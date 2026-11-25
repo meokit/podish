@@ -1795,7 +1795,7 @@ public class OverlayInode : MappingBackedInode
         bool noWait = false)
         => ResolveSourceForFile(file)?.ReadToHostAsync(task, file, buffer, offset, noWait) ?? ValueTask.FromResult(0);
 
-    public override async ValueTask<int> PrepareWriteAsync(FiberTask? task, LinuxFile file)
+    public override async ValueTask<int> PrepareWriteAsync(FiberTask? task, LinuxFile file, bool noWait = false)
     {
         if (UpperInode != null || LowerInode is not { SupportsAsyncRead: true, Type: InodeType.File } lower ||
             task == null)
@@ -1808,7 +1808,7 @@ public class OverlayInode : MappingBackedInode
         while (offset < (long)lower.Size)
         {
             var chunk = new byte[(int)Math.Min(64 * 1024, (long)lower.Size - offset)];
-            var count = await lower.ReadToHostAsync(task, file, chunk, offset);
+            var count = await lower.ReadToHostAsync(task, file, chunk, offset, noWait);
             if (UpperInode != null) return 0;
             if (count < 0) return count;
             if (count == 0 || count > chunk.Length) return -(int)Errno.EIO;

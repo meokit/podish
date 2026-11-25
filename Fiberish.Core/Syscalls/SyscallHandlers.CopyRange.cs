@@ -57,6 +57,10 @@ public partial class SyscallManager
             var writesToPipe = accessMode != FileFlags.O_RDONLY;
             var nonBlock = (flags & SpliceFNonBlock) != 0 || (file.Flags & FileFlags.O_NONBLOCK) != 0;
 
+            if (!writesToPipe)
+                return await rentedIovs.Track(ReadVmspliceToGuest(engine, task, file, pipe,
+                    new ArraySegment<Iovec>(iovs, 0, (int)nrSegs), nonBlock), task);
+
             var buffer = ArrayPool<byte>.Shared.Rent(32 * 1024);
             var rented = new TaskIoBuffer<byte>(buffer);
             try
@@ -71,67 +75,37 @@ public partial class SyscallManager
                     while (remaining > 0)
                     {
                         var chunk = (int)Math.Min(remaining, buffer.Length);
-                        if (writesToPipe)
+                        var copy = engine.CopyUserIoAsync(baseAddr, buffer.AsMemory(0, chunk), write: false);
+                        if (!copy.IsCompleted) rentedIovs.TrackPending(task);
+                        var copyError = await rented.Track(copy, task);
+                        if (copyError != 0) return total > 0 ? total : copyError;
+
+                        var written = pipe.WriteFromHost(task, file, buffer.AsSpan(0, chunk), 0);
+                        if (written == -(int)Errno.EAGAIN)
                         {
-                            var copy = engine.CopyUserIoAsync(baseAddr, buffer.AsMemory(0, chunk), write: false);
-                            if (!copy.IsCompleted) rentedIovs.TrackPending(task);
-                            var copyError = await rented.Track(copy, task);
-                            if (copyError != 0) return total > 0 ? total : copyError;
-
-                            var written = pipe.WriteFromHost(task, file, buffer.AsSpan(0, chunk), 0);
-                            if (written == -(int)Errno.EAGAIN)
-                            {
-                                if (total > 0) return total;
-                                if (nonBlock) return -(int)Errno.EAGAIN;
-                                var minWritableBytes = chunk <= PipeInode.PipeBuf ? chunk : 1;
-                                var operation = pipe.WaitForWrite(file, task, minWritableBytes);
-                                if (!operation.IsCompleted) rentedIovs.TrackPending(task);
-                                var wait = await rented.Track(operation, task);
-                                if (wait == AwaitResult.Interrupted)
-                                    return total > 0 ? total : -(int)Errno.ERESTARTSYS;
-                                continue;
-                            }
-
-                            if (written == -(int)Errno.EPIPE)
-                            {
-                                if (total > 0) return total;
-                                task.PostSignal((int)Signal.SIGPIPE);
-                                return written;
-                            }
-
-                            if (written < 0) return total > 0 ? total : written;
-                            total += written;
-                            baseAddr += (uint)written;
-                            remaining -= written;
-                            if (written < chunk) return total;
+                            if (total > 0) return total;
+                            if (nonBlock) return -(int)Errno.EAGAIN;
+                            var minWritableBytes = chunk <= PipeInode.PipeBuf ? chunk : 1;
+                            var operation = pipe.WaitForWrite(file, task, minWritableBytes);
+                            if (!operation.IsCompleted) rentedIovs.TrackPending(task);
+                            var wait = await rented.Track(operation, task);
+                            if (wait == AwaitResult.Interrupted)
+                                return total > 0 ? total : -(int)Errno.ERESTARTSYS;
+                            continue;
                         }
-                        else
+
+                        if (written == -(int)Errno.EPIPE)
                         {
-                            var read = pipe.ReadToHost(task, file, buffer.AsSpan(0, chunk), 0);
-                            if (read == -(int)Errno.EAGAIN)
-                            {
-                                if (total > 0) return total;
-                                if (nonBlock) return -(int)Errno.EAGAIN;
-                                var operation = pipe.WaitForRead(file, task);
-                                if (!operation.IsCompleted) rentedIovs.TrackPending(task);
-                                var wait = await rented.Track(operation, task);
-                                if (wait == AwaitResult.Interrupted)
-                                    return total > 0 ? total : -(int)Errno.ERESTARTSYS;
-                                continue;
-                            }
-
-                            if (read == 0) return total;
-                            if (read < 0) return total > 0 ? total : read;
-                            var copy = engine.CopyUserIoAsync(baseAddr, buffer.AsMemory(0, read), write: true);
-                            if (!copy.IsCompleted) rentedIovs.TrackPending(task);
-                            var copyError = await rented.Track(copy, task);
-                            if (copyError != 0)
-                                return total > 0 ? total : copyError == -(int)Errno.ERESTARTSYS ? -(int)Errno.EFAULT : copyError;
-                            total += read;
-                            baseAddr += (uint)read;
-                            remaining -= read;
-                            if (read < chunk) return total;
+                            if (total > 0) return total;
+                            task.PostSignal((int)Signal.SIGPIPE);
+                            return written;
                         }
+
+                        if (written < 0) return total > 0 ? total : written;
+                        total += written;
+                        baseAddr += (uint)written;
+                        remaining -= written;
+                        if (written < chunk) return total;
                     }
                 }
 
@@ -145,6 +119,67 @@ public partial class SyscallManager
         finally
         {
             rentedIovs.Dispose();
+        }
+    }
+
+    private static async ValueTask<int> ReadVmspliceToGuest(Engine engine, FiberTask task, LinuxFile file,
+        PipeInode pipe, ArraySegment<Iovec> iovs, bool nonBlock)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(32 * 1024);
+        var rented = new TaskIoBuffer<byte>(buffer);
+        try
+        {
+            var total = 0;
+            foreach (var iov in iovs)
+            {
+                var remaining = (int)iov.Len;
+                var address = iov.BaseAddr;
+                while (remaining > 0)
+                {
+                    var capacity = Math.Min(remaining, buffer.Length);
+                    var count = pipe.PeekReadableLength(capacity);
+                    if (count == -(int)Errno.EAGAIN)
+                    {
+                        if (total > 0 || nonBlock) return total > 0 ? total : count;
+                        if (await rented.Track(pipe.WaitForRead(file, task), task) == AwaitResult.Interrupted)
+                            return -(int)Errno.ERESTARTSYS;
+                        continue;
+                    }
+                    if (count <= 0) return total > 0 ? total : count;
+
+                    if ((ulong)address + (uint)count > 1UL << 32)
+                        return total > 0 ? total : -(int)Errno.EFAULT;
+
+                    // Recheck the pipe head and every destination page after a
+                    // wait. Other readers can consume the head, and any guest
+                    // mapping already checked can be replaced while we sleep.
+                    var restart = false;
+                    for (var checkedBytes = 0; checkedBytes < count;)
+                    {
+                        var at = address + (uint)checkedBytes;
+                        var resolve = engine.ResolveUserIoPageAsync(at, write: true);
+                        restart = !resolve.IsCompleted;
+                        var (_, error) = await rented.Track(resolve, task);
+                        if (error != 0) return total > 0 ? total : error;
+                        if (restart) break;
+                        checkedBytes += LinuxConstants.PageSize - (int)(at & LinuxConstants.PageOffsetMask);
+                    }
+                    if (restart) continue;
+
+                    var read = pipe.ReadToPreparedUser(engine, address, buffer.AsSpan(0, count));
+                    if (read == -(int)Errno.EAGAIN) continue;
+                    if (read <= 0) return total > 0 ? total : read;
+                    total += read;
+                    address += (uint)read;
+                    remaining -= read;
+                    if (read < capacity) return total;
+                }
+            }
+            return total;
+        }
+        finally
+        {
+            rented.Dispose();
         }
     }
 

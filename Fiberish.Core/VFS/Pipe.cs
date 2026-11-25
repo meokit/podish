@@ -519,82 +519,72 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             : QueueReadinessRegistration.RegisterHandle(callback, _waitQueues.Scheduler, observe, read, write);
     }
 
-    public override int ReadToHost(FiberTask? task, LinuxFile linuxFile, Span<byte> buffer,
-        long offset)
+    public override int ReadToHost(FiberTask? task, LinuxFile linuxFile, Span<byte> buffer, long offset)
     {
-        _ = task;
-        using (EnterStateScope())
-        {
-            if (buffer.Length == 0) return 0;
-            if (_lifecycleClosed)
-                return 0;
-
-            if (_count > 0)
-            {
-                // Read data
-                var consumed = _packetMode ? _packetLengths.Peek() - _packetReadOffset : Math.Min(buffer.Length, _count);
-                var available = Math.Min(buffer.Length, consumed);
-                var firstChunk = Math.Min(available, _capacity - _tail);
-
-                if (firstChunk > 0)
-                    new ReadOnlySpan<byte>(_buffer, _tail, firstChunk).CopyTo(buffer[..firstChunk]);
-
-                if (available > firstChunk)
-                {
-                    var secondChunk = available - firstChunk;
-                    new ReadOnlySpan<byte>(_buffer, 0, secondChunk).CopyTo(buffer.Slice(firstChunk, secondChunk));
-                }
-
-                // A short packet read discards the unread tail of that packet.
-                _tail = (_tail + consumed) % _capacity;
-                _count -= consumed;
-                if (_packetMode)
-                {
-                    _packetLengths.Dequeue();
-                    _packetReadOffset = 0;
-                }
-
-                // Update handles
-                if (_count == 0) _readHandle.Reset();
-                _writeHandle.Set(); // Space available
-
-                return available;
-            }
-
-            if (_writersClosed) return 0; // EOF
-
-            return -(int)Errno.EAGAIN;
-        }
+        using var scope = EnterStateScope();
+        if (buffer.IsEmpty) return 0;
+        var count = GetReadableLength(buffer.Length);
+        if (count <= 0) return count;
+        CopyReadableBytes(buffer[..count]);
+        CompleteRead(count);
+        return count;
     }
 
     public int Peek(Span<byte> buffer)
     {
-        using (EnterStateScope())
+        using var scope = EnterStateScope();
+        var count = GetReadableLength(buffer.Length);
+        if (count > 0) CopyReadableBytes(buffer[..count]);
+        return count;
+    }
+
+    internal int PeekReadableLength(int capacity)
+    {
+        using var scope = EnterStateScope();
+        return GetReadableLength(capacity);
+    }
+
+    internal int ReadToPreparedUser(Engine engine, uint address, Span<byte> scratch)
+    {
+        using var scope = EnterStateScope();
+        var count = GetReadableLength(scratch.Length);
+        if (count <= 0) return count;
+        var bytes = scratch[..count];
+        CopyReadableBytes(bytes);
+        if (!engine.CopyToUser(address, bytes)) return -(int)Errno.EFAULT;
+        CompleteRead(count);
+        return count;
+    }
+
+    private int GetReadableLength(int capacity)
+    {
+        if (_lifecycleClosed) return 0;
+        if (_count > 0)
+            return Math.Min(capacity, _packetMode ? _packetLengths.Peek() - _packetReadOffset : _count);
+        return _writersClosed ? 0 : -(int)Errno.EAGAIN;
+    }
+
+    private void CopyReadableBytes(Span<byte> buffer)
+    {
+        var firstChunk = Math.Min(buffer.Length, _capacity - _tail);
+        new ReadOnlySpan<byte>(_buffer, _tail, firstChunk).CopyTo(buffer);
+        if (buffer.Length > firstChunk)
+            new ReadOnlySpan<byte>(_buffer, 0, buffer.Length - firstChunk).CopyTo(buffer[firstChunk..]);
+    }
+
+    private void CompleteRead(int count)
+    {
+        if (_packetMode)
         {
-            if (_lifecycleClosed)
-                return 0;
-
-            if (_count > 0)
-            {
-                var available = Math.Min(buffer.Length, _packetMode ? _packetLengths.Peek() - _packetReadOffset : _count);
-                var firstChunk = Math.Min(available, _capacity - _tail);
-
-                if (firstChunk > 0)
-                    new ReadOnlySpan<byte>(_buffer, _tail, firstChunk).CopyTo(buffer[..firstChunk]);
-
-                if (available > firstChunk)
-                {
-                    var secondChunk = available - firstChunk;
-                    new ReadOnlySpan<byte>(_buffer, 0, secondChunk).CopyTo(buffer.Slice(firstChunk, secondChunk));
-                }
-
-                return available;
-            }
-
-            if (_writersClosed) return 0; // EOF
-
-            return -(int)Errno.EAGAIN;
+            // A short packet read discards the unread tail of that packet.
+            count = _packetLengths.Dequeue() - _packetReadOffset;
+            _packetReadOffset = 0;
         }
+
+        _tail = (_tail + count) % _capacity;
+        _count -= count;
+        if (_count == 0) _readHandle.Reset();
+        _writeHandle.Set();
     }
 
     // splice/sendfile advance by accepted bytes, not read(2)'s packet-tail discard.

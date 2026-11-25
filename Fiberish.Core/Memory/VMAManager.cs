@@ -3283,15 +3283,39 @@ public class VMAManager
         return 0;
     }
 
-    internal async ValueTask<int> PrepareLockRangeAsync(FiberTask task, uint start, uint end)
+    private static NativeFaultAccess GetLockPageAccess(VmArea vma)
+    {
+        return (vma.Perms & Protection.Read) != 0 ? NativeFaultAccess.Read :
+            (vma.Perms & Protection.Exec) != 0 ? NativeFaultAccess.Execute : NativeFaultAccess.Write;
+    }
+
+    internal bool HasColdLockPages(uint start, uint end)
+    {
+        if (!TryGetVmAreaWindow(start, end, out var first, out var last)) return false;
+        for (var i = first; i < last; i++)
+        {
+            var vma = _vmas[i];
+            if (!vma.IsFileBacked) continue;
+            var access = GetLockPageAccess(vma);
+            var endOfRange = Math.Min(end, vma.End);
+            for (var address = Math.Max(start, vma.Start); address < endOfRange; address += LinuxConstants.PageSize)
+                if (TryGetFilePageRead(address, access, out _))
+                    return true;
+        }
+        return false;
+    }
+
+    internal async ValueTask<int> PrepareLockRangeAsync(FiberTask task, uint start, uint end, bool skipUnmapped = false)
     {
         for (var address = start; address < end; address += LinuxConstants.PageSize)
         {
             var vma = FindVmArea(address);
-            if (vma == null) return -(int)Errno.ENOMEM;
-            var access = (vma.Perms & Protection.Read) != 0 ? NativeFaultAccess.Read :
-                (vma.Perms & Protection.Exec) != 0 ? NativeFaultAccess.Execute : NativeFaultAccess.Write;
-            var rc = await PrepareFilePageAsync(task, address, access);
+            if (vma == null)
+            {
+                if (skipUnmapped) continue;
+                return -(int)Errno.ENOMEM;
+            }
+            var rc = await PrepareFilePageAsync(task, address, GetLockPageAccess(vma));
             if (rc < 0) return rc;
         }
         return 0;

@@ -1406,7 +1406,7 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         bool noWait = false)
         => ValueTask.FromResult(ReadToHost(task, file!, buffer.Span, offset));
 
-    public virtual ValueTask<int> PrepareWriteAsync(FiberTask? task, LinuxFile file)
+    public virtual ValueTask<int> PrepareWriteAsync(FiberTask? task, LinuxFile file, bool noWait = false)
         => ValueTask.FromResult(0);
 
     public virtual int WriteFromHost(FiberTask? task, LinuxFile file, ReadOnlySpan<byte> buffer, long offset = -1)
@@ -1578,6 +1578,26 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
         return await WriteVViaHostBuffer(engine, file, task, iovs, offset, flags);
     }
 
+    protected bool TryGetFileWriteLimit(FiberTask? task, out long fileLimit)
+    {
+        if (Type == InodeType.File &&
+            task?.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_FSIZE, out var limit) == true &&
+            limit.Soft != ulong.MaxValue)
+        {
+            fileLimit = (long)Math.Min(limit.Soft, (ulong)long.MaxValue);
+            return true;
+        }
+
+        fileLimit = long.MaxValue;
+        return false;
+    }
+
+    protected static int FileSizeLimitError(FiberTask? task)
+    {
+        task?.PostSignal((int)Signal.SIGXFSZ);
+        return -(int)Errno.EFBIG;
+    }
+
     protected async ValueTask<int> WriteVViaHostBuffer(Engine engine, LinuxFile file, FiberTask? task,
         ArraySegment<Iovec> iovs, long offset, int flags)
     {
@@ -1609,6 +1629,8 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                 var chunkLen = Math.Min(iov.Len - iovProcessed, 4096 - pageOffset);
                 while (true)
                 {
+                    if (TryGetFileWriteLimit(task, out var preLimit) && currentOffset >= preLimit)
+                        return FinalizeWriteResult(totalWritten > 0 ? totalWritten : FileSizeLimitError(task));
                     var (ptr, pageError) = await engine.ResolveUserIoPageAsync(currAddr, false, (flags & 8) != 0);
                     if (pageError != 0)
                         return FinalizeWriteResult(totalWritten > 0 ? totalWritten : pageError);
@@ -1635,10 +1657,18 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                             return FinalizeWriteResult(totalWritten);
                         currentOffset = writeOffset;
                     }
+                    // Read the limit and shared offset after the page wait, then
+                    // commit the bounded write without yielding again.
+                    var hasLimit = TryGetFileWriteLimit(task, out var fileLimit);
+                    if (hasLimit && currentOffset >= fileLimit)
+                        return FinalizeWriteResult(totalWritten > 0 ? totalWritten : FileSizeLimitError(task));
+                    var writeLength = hasLimit && currentOffset >= 0
+                        ? (int)Math.Min((long)chunkLen, fileLimit - currentOffset)
+                        : (int)chunkLen;
                     int n;
                     unsafe
                     {
-                        var span = new ReadOnlySpan<byte>((void*)ptr, (int)chunkLen);
+                        var span = new ReadOnlySpan<byte>((void*)ptr, writeLength);
                         n = WriteFromHost(task, file, span, currentOffset);
                     }
 
@@ -1671,7 +1701,8 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
                         currentOffset += n;
                         if (updatePosition) file.Position = currentOffset;
                         iovProcessed += (uint)n;
-                        if (n < chunkLen) return FinalizeWriteResult(totalWritten);
+                        if (n < chunkLen || (hasLimit && currentOffset >= fileLimit))
+                            return FinalizeWriteResult(totalWritten);
                         break; // Processed this chunk
                     }
 
@@ -3449,7 +3480,6 @@ public abstract class MappingBackedInode : Inode
     {
         if (OperatingSystem.IsBrowser() && task != null)
             return WriteVViaHostBuffer(engine, file, task, iovs, offset, flags);
-        _ = task;
         _ = flags;
         if (offset < -1)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
@@ -3461,9 +3491,12 @@ public abstract class MappingBackedInode : Inode
         if (currentOffset < 0)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
 
+        var hasLimit = TryGetFileWriteLimit(task, out var fileLimit);
+        if (hasLimit && currentOffset >= fileLimit)
+            return ValueTask.FromResult(iovs.Any(iov => iov.Len != 0) ? FileSizeLimitError(task) : 0);
         var rc = SuperBlock.MemoryContext.HostMemoryMapGeometry.SupportsMappedFileBackend
-            ? WriteVHostMapped(engine, file, iovs, ref currentOffset)
-            : WriteVBuffered(engine, file, iovs, ref currentOffset);
+            ? WriteVHostMapped(engine, file, iovs, fileLimit, ref currentOffset)
+            : WriteVBuffered(engine, file, iovs, fileLimit, ref currentOffset);
 
         if (offset == -1 && rc >= 0)
             file.Position = currentOffset;
@@ -3522,7 +3555,8 @@ public abstract class MappingBackedInode : Inode
         }
     }
 
-    private int WriteVBuffered(Engine engine, LinuxFile file, ArraySegment<Iovec> iovs, ref long currentOffset)
+    private int WriteVBuffered(Engine engine, LinuxFile file, ArraySegment<Iovec> iovs, long fileLimit,
+        ref long currentOffset)
     {
         var totalWritten = 0;
         var iovIndex = 0;
@@ -3530,14 +3564,14 @@ public abstract class MappingBackedInode : Inode
         var guestSegments = ArrayPool<ResolvedBufferSegment>.Shared.Rent(256);
         try
         {
-            while (iovIndex < iovs.Count)
+            while (iovIndex < iovs.Count && currentOffset < fileLimit)
             {
                 var segmentCount = engine.GatherUserBufferSegments(
                     iovs,
                     iovIndex,
                     iovOffset,
                     false,
-                    64 * 1024,
+                    (int)Math.Min(64 * 1024L, fileLimit - currentOffset),
                     guestSegments,
                     out var bytesResolved,
                     out var nextIovIndex,
@@ -3646,7 +3680,8 @@ public abstract class MappingBackedInode : Inode
         }
     }
 
-    private int WriteVHostMapped(Engine engine, LinuxFile file, ArraySegment<Iovec> iovs, ref long currentOffset)
+    private int WriteVHostMapped(Engine engine, LinuxFile file, ArraySegment<Iovec> iovs, long fileLimit,
+        ref long currentOffset)
     {
         var mapping = Mapping;
         var scratch = GetMappingIoScratch(1024, 0);
@@ -3655,9 +3690,9 @@ public abstract class MappingBackedInode : Inode
         var iovIndex = 0;
         uint iovOffset = 0;
 
-        while (iovIndex < iovs.Count)
+        while (iovIndex < iovs.Count && currentOffset < fileLimit)
         {
-            var maxChunkBytes = GetHostMappedBatchBytes(currentOffset, long.MaxValue);
+            var maxChunkBytes = GetHostMappedBatchBytes(currentOffset, fileLimit - currentOffset);
             var guestSegmentCount = engine.GatherUserBufferSegments(
                 iovs,
                 iovIndex,

@@ -844,58 +844,15 @@ public partial class SyscallManager
 
         if (new ArraySegment<Iovec>(iovs, 0, iovCnt).Any(iov => iov.Len != 0))
         {
-            var prepare = await f.IoInode!.PrepareWriteAsync(task, f);
+            var prepare = await f.IoInode!.PrepareWriteAsync(task, f, noWait: (flags & RwfNowait) != 0);
             if (prepare < 0) return prepare;
         }
 
         var writeStartOffset = offset == -1
             ? (f.Flags & FileFlags.O_APPEND) != 0 ? (long)f.OpenedInode.Size : f.Position
             : offset;
-        var writeIovs = new ArraySegment<Iovec>(iovs, 0, iovCnt);
-        Iovec[]? limitedIovs = null;
-
-        // Only a non-empty write at/above the limit raises SIGXFSZ. A write that
-        // straddles the limit succeeds for the prefix, including across iovecs.
-        if (f.OpenedInode.Type == InodeType.File && task?.Process != null &&
-            task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_FSIZE, out var fsizeLimit) &&
-            fsizeLimit.Soft != ulong.MaxValue)
-        {
-            var limit = (long)Math.Min(fsizeLimit.Soft, (ulong)long.MaxValue);
-            long requested = 0;
-            foreach (var iov in writeIovs)
-                requested += iov.Len;
-            if (requested > 0 && writeStartOffset >= limit)
-            {
-                task.PostSignal((int)Signal.SIGXFSZ);
-                return -(int)Errno.EFBIG;
-            }
-            if (requested > 0 && writeStartOffset >= 0 && requested > limit - writeStartOffset)
-            {
-                limitedIovs = ArrayPool<Iovec>.Shared.Rent(iovCnt);
-                var remaining = limit - writeStartOffset;
-                for (var i = 0; i < iovCnt; i++)
-                {
-                    limitedIovs[i] = iovs[i];
-                    limitedIovs[i].Len = (uint)Math.Min(iovs[i].Len, remaining);
-                    remaining -= limitedIovs[i].Len;
-                }
-                writeIovs = new ArraySegment<Iovec>(limitedIovs, 0, iovCnt);
-            }
-        }
-
         var sizeBeforeWrite = (long)f.OpenedInode.Size;
-        var rentedLimited = limitedIovs == null ? default : new TaskIoBuffer<Iovec>(limitedIovs);
-        int rc;
-        try
-        {
-            var operation = f.IoInode!.WriteV(engine, f, task, writeIovs, offset, flags);
-            if (limitedIovs != null && !operation.IsCompleted) rentedLimited.TrackPending(task);
-            rc = await operation;
-        }
-        finally
-        {
-            rentedLimited.Dispose();
-        }
+        var rc = await f.IoInode!.WriteV(engine, f, task, new ArraySegment<Iovec>(iovs, 0, iovCnt), offset, flags);
 
         if (rc > 0 && f.OpenedInode is Inode inode)
         {
@@ -912,9 +869,8 @@ public partial class SyscallManager
         return rc;
     }
 
-    private int ValidatePositionedIo(int fd, long offset, bool allowCurrentPosition = false)
+    private static int ValidatePositionedIo(LinuxFile? file, long offset, bool allowCurrentPosition = false)
     {
-        var file = GetFD(fd);
         if (file?.OpenedInode == null || file.IsPathOnly) return -(int)Errno.EBADF;
         if (offset < 0 && !(allowCurrentPosition && offset == -1)) return -(int)Errno.EINVAL;
         if (offset != -1 && file.OpenedInode.Type is InodeType.Fifo or InodeType.Socket)
@@ -999,7 +955,7 @@ public partial class SyscallManager
     private async ValueTask<int> SysPRead(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
         var offset = a4 | ((long)a5 << 32);
-        var error = ValidatePositionedIo((int)a1, offset);
+        var error = ValidatePositionedIo(GetFD((int)a1), offset);
         if (error != 0) return error;
         var iovs = ArrayPool<Iovec>.Shared.Rent(1);
         var rented = new TaskIoBuffer<Iovec>(iovs);
@@ -1017,7 +973,7 @@ public partial class SyscallManager
     private async ValueTask<int> SysPWrite(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
         var offset = a4 | ((long)a5 << 32);
-        var error = ValidatePositionedIo((int)a1, offset);
+        var error = ValidatePositionedIo(GetFD((int)a1), offset);
         if (error != 0) return error;
         var iovs = ArrayPool<Iovec>.Shared.Rent(1);
         var rented = new TaskIoBuffer<Iovec>(iovs);
@@ -1032,14 +988,43 @@ public partial class SyscallManager
         }
     }
 
-    private async ValueTask<int> SysReadV(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    private ValueTask<int> DoFileVectorIo(Engine engine, int fd, uint iovAddr, int iovCount, long? offset,
+        int flags, bool write, bool allowCurrentPosition = false)
     {
-        var (iovs, error) = await ReadFileIovecsAsync(engine, a2, (int)a3);
+        var file = GetFD(fd);
+        if (file == null) return ValueTask.FromResult(-(int)Errno.EBADF);
+        if (offset is { } position)
+        {
+            var error = ValidatePositionedIo(file, position, allowCurrentPosition);
+            if (error != 0) return ValueTask.FromResult(error);
+        }
+
+        // The iovec itself may fault in from a file. Hold the open description
+        // before reading it so a concurrent close and reopen cannot retarget I/O.
+        var lease = new FileIoLease(file);
+        try
+        {
+            return lease.Complete(DoFileVectorIoAsync(engine, file, iovAddr, iovCount, offset ?? -1, flags, write),
+                engine.Owner as FiberTask);
+        }
+        finally
+        {
+            lease.Dispose();
+        }
+    }
+
+    private async ValueTask<int> DoFileVectorIoAsync(Engine engine, LinuxFile file, uint iovAddr, int iovCount,
+        long offset, int flags, bool write)
+    {
+        var (iovs, error) = await ReadFileIovecsAsync(engine, iovAddr, iovCount);
         if (iovs == null) return error;
         var rented = new TaskIoBuffer<Iovec>(iovs);
         try
         {
-            return await rented.Track(DoReadV(this, engine, (int)a1, iovs, (int)a3, -1, 0), engine.Owner as FiberTask);
+            var operation = write
+                ? DoWriteVCore(this, engine, file, iovs, iovCount, offset, flags)
+                : DoReadVCore(engine, file, iovs, iovCount, offset, flags);
+            return await rented.Track(operation, engine.Owner as FiberTask);
         }
         finally
         {
@@ -1047,98 +1032,32 @@ public partial class SyscallManager
         }
     }
 
-    private async ValueTask<int> SysWriteV(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var (iovs, error) = await ReadFileIovecsAsync(engine, a2, (int)a3);
-        if (iovs == null) return error;
-        var rented = new TaskIoBuffer<Iovec>(iovs);
-        try
-        {
-            return await rented.Track(DoWriteV(this, engine, (int)a1, iovs, (int)a3, -1, 0), engine.Owner as FiberTask);
-        }
-        finally
-        {
-            rented.Dispose();
-        }
-    }
+    private ValueTask<int> SysReadV(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => DoFileVectorIo(engine, (int)a1, a2, (int)a3, null, 0, write: false);
 
-    private async ValueTask<int> SysPReadV(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var offset = a4 | ((long)a5 << 32);
-        var positionError = ValidatePositionedIo((int)a1, offset);
-        if (positionError != 0) return positionError;
-        var (iovs, error) = await ReadFileIovecsAsync(engine, a2, (int)a3);
-        if (iovs == null) return error;
-        var rented = new TaskIoBuffer<Iovec>(iovs);
-        try
-        {
-            return await rented.Track(DoReadV(this, engine, (int)a1, iovs, (int)a3, offset, 0), engine.Owner as FiberTask);
-        }
-        finally
-        {
-            rented.Dispose();
-        }
-    }
+    private ValueTask<int> SysWriteV(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => DoFileVectorIo(engine, (int)a1, a2, (int)a3, null, 0, write: true);
 
-    private async ValueTask<int> SysPWriteV(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var offset = a4 | ((long)a5 << 32);
-        var positionError = ValidatePositionedIo((int)a1, offset);
-        if (positionError != 0) return positionError;
-        var (iovs, error) = await ReadFileIovecsAsync(engine, a2, (int)a3);
-        if (iovs == null) return error;
-        var rented = new TaskIoBuffer<Iovec>(iovs);
-        try
-        {
-            return await rented.Track(DoWriteV(this, engine, (int)a1, iovs, (int)a3, offset, 0), engine.Owner as FiberTask);
-        }
-        finally
-        {
-            rented.Dispose();
-        }
-    }
+    private ValueTask<int> SysPReadV(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), 0, write: false);
 
-    private async ValueTask<int> SysPReadV2(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var offset = a4 | ((long)a5 << 32);
-        var flags = (int)a6;
-        const int KnownRwfFlags = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20;
-        if ((flags & ~KnownRwfFlags) != 0) return -(int)Errno.EOPNOTSUPP;
-        var positionError = ValidatePositionedIo((int)a1, offset, true);
-        if (positionError != 0) return positionError;
-        var (iovs, error) = await ReadFileIovecsAsync(engine, a2, (int)a3);
-        if (iovs == null) return error;
-        var rented = new TaskIoBuffer<Iovec>(iovs);
-        try
-        {
-            return await rented.Track(DoReadV(this, engine, (int)a1, iovs, (int)a3, offset, flags), engine.Owner as FiberTask);
-        }
-        finally
-        {
-            rented.Dispose();
-        }
-    }
+    private ValueTask<int> SysPWriteV(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), 0, write: true);
 
-    private async ValueTask<int> SysPWriteV2(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var offset = a4 | ((long)a5 << 32);
-        var flags = (int)a6;
-        const int KnownRwfFlags = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20;
-        if ((flags & ~KnownRwfFlags) != 0) return -(int)Errno.EOPNOTSUPP;
-        var positionError = ValidatePositionedIo((int)a1, offset, true);
-        if (positionError != 0) return positionError;
-        var (iovs, error) = await ReadFileIovecsAsync(engine, a2, (int)a3);
-        if (iovs == null) return error;
-        var rented = new TaskIoBuffer<Iovec>(iovs);
-        try
-        {
-            return await rented.Track(DoWriteV(this, engine, (int)a1, iovs, (int)a3, offset, flags), engine.Owner as FiberTask);
-        }
-        finally
-        {
-            rented.Dispose();
-        }
-    }
+    private const uint KnownRwfFlags = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20;
+    private const int RwfNowait = 0x8;
+
+    private ValueTask<int> SysPReadV2(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => (a6 & ~KnownRwfFlags) != 0
+            ? ValueTask.FromResult(-(int)Errno.EOPNOTSUPP)
+            : DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), (int)a6, write: false,
+                allowCurrentPosition: true);
+
+    private ValueTask<int> SysPWriteV2(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => (a6 & ~KnownRwfFlags) != 0
+            ? ValueTask.FromResult(-(int)Errno.EOPNOTSUPP)
+            : DoFileVectorIo(engine, (int)a1, a2, (int)a3, a4 | ((long)a5 << 32), (int)a6, write: true,
+                allowCurrentPosition: true);
 
     private async ValueTask<int> SysLseek(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {

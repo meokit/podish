@@ -539,27 +539,32 @@ public partial class SyscallManager
         var taskSize = Mem.Layout?.TaskSize ?? LinuxConstants.TaskSize32;
         if (end <= start || end > taskSize) return -(int)Errno.ENOMEM;
 
-        if (!Mem.TryGetContiguousVmaWindow(start, (uint)end, out _, out _))
-            return -(int)Errno.ENOMEM;
-
-        if (engine.Owner is FiberTask task && task.Process != null &&
-            task.Process.EUID != 0 && task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var limit))
-        {
-            if (limit.Soft == 0) return -(int)Errno.EPERM;
-            var totalLockedAfter = Mem.GetTotalLockedVmBytes() + Mem.GetAdditionalLockBytes(start, (uint)end);
-            if ((ulong)totalLockedAfter > limit.Soft) return -(int)Errno.ENOMEM;
-        }
-
         var memory = Mem;
+        var task = engine.Owner as FiberTask;
         var onFault = (flags & MLOCK_ONFAULT) != 0;
-        if (!onFault && engine.Owner is FiberTask lockingTask)
+        while (true)
         {
-            var prepared = await memory.PrepareLockRangeAsync(lockingTask, start, (uint)end);
-            if (prepared < 0) return prepared == -(int)Errno.EFAULT ? -(int)Errno.ENOMEM : prepared;
-        }
+            if (!memory.TryGetContiguousVmaWindow(start, (uint)end, out _, out _))
+                return -(int)Errno.ENOMEM;
 
-        using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
-        return memory.LockRange(start, (uint)(end - start), onFault, engine);
+            if (task?.Process is { EUID: not 0 } process &&
+                process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var limit))
+            {
+                if (limit.Soft == 0) return -(int)Errno.EPERM;
+                var totalLockedAfter = memory.GetTotalLockedVmBytes() + memory.GetAdditionalLockBytes(start, (uint)end);
+                if ((ulong)totalLockedAfter > limit.Soft) return -(int)Errno.ENOMEM;
+            }
+
+            if (!onFault && task != null && memory.HasColdLockPages(start, (uint)end))
+            {
+                var prepared = await memory.PrepareLockRangeAsync(task, start, (uint)end);
+                if (prepared < 0) return prepared == -(int)Errno.EFAULT ? -(int)Errno.ENOMEM : prepared;
+                continue;
+            }
+
+            using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
+            return memory.LockRange(start, (uint)(end - start), onFault, engine);
+        }
     }
 
     private async ValueTask<int> SysMunlock(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -589,29 +594,36 @@ public partial class SyscallManager
         if ((flags & MCL_ONFAULT) != 0 && (flags & (MCL_CURRENT | MCL_FUTURE)) == 0)
             return -(int)Errno.EINVAL;
 
-        if (engine.Owner is FiberTask task && task.Process != null && task.Process.EUID != 0 &&
-            task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var limit))
-        {
-            if (limit.Soft == 0) return -(int)Errno.EPERM;
-            if ((flags & MCL_CURRENT) != 0 && (ulong)Mem.GetTotalVmBytes() > limit.Soft)
-                return -(int)Errno.ENOMEM;
-        }
-
         var memory = Mem;
+        var task = engine.Owner as FiberTask;
         var current = (flags & MCL_CURRENT) != 0;
         var onFault = (flags & MCL_ONFAULT) != 0;
-        if (current && !onFault && engine.Owner is FiberTask lockTask)
+        while (true)
         {
-            var ranges = memory.VMAs.Where(vma => vma.IsFileBacked).Select(vma => (vma.Start, vma.End)).ToArray();
-            foreach (var (start, end) in ranges)
+            if (task?.Process is { EUID: not 0 } process &&
+                process.TryGetResourceLimit(LinuxConstants.RLIMIT_MEMLOCK, out var limit))
             {
-                var prepared = await memory.PrepareLockRangeAsync(lockTask, start, end);
-                if (prepared < 0) return prepared == -(int)Errno.EFAULT ? -(int)Errno.ENOMEM : prepared;
+                if (limit.Soft == 0) return -(int)Errno.EPERM;
+                if (current && (ulong)memory.GetTotalVmBytes() > limit.Soft)
+                    return -(int)Errno.ENOMEM;
             }
-        }
 
-        using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
-        return memory.MlockAll(current, (flags & MCL_FUTURE) != 0, onFault, engine);
+            if (current && !onFault && task != null && memory.HasColdLockPages(0, uint.MaxValue))
+            {
+                // The current VMA set can change while preparing these ranges.
+                // Check it and the resource limit again before locking any pages.
+                var ranges = memory.VMAs.Where(vma => vma.IsFileBacked).Select(vma => (vma.Start, vma.End)).ToArray();
+                foreach (var (start, end) in ranges)
+                {
+                    var prepared = await memory.PrepareLockRangeAsync(task, start, end, skipUnmapped: true);
+                    if (prepared < 0) return prepared == -(int)Errno.EFAULT ? -(int)Errno.ENOMEM : prepared;
+                }
+                continue;
+            }
+
+            using var scope = ProcessAddressSpaceSync.EnterAddressSpaceScope(engine);
+            return memory.MlockAll(current, (flags & MCL_FUTURE) != 0, onFault, engine);
+        }
     }
 
     private async ValueTask<int> SysMunlockall(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)

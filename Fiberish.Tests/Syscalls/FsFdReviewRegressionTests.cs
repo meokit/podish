@@ -527,7 +527,8 @@ public partial class FsFdReviewRegressionTests
         public KernelScheduler Scheduler { get; } = new();
         public FiberTask Task { get; }
 
-        public TestEnv(bool overlay = false, LayerContent? layerContent = null)
+        public TestEnv(bool overlay = false, LayerContent? layerContent = null,
+            Func<MemoryRuntimeContext, SuperBlock>? lower = null)
         {
             Engine = _runtime.CreateEngine();
             Mem = _runtime.CreateAddressSpace();
@@ -535,20 +536,20 @@ public partial class FsFdReviewRegressionTests
             Process = new Process(100, Mem, Sm);
             Task = new FiberTask(100, Process, Engine, Scheduler);
             var type = new FileSystemType { Name = "tmpfs" };
-            var lower = layerContent?.Mount(Sm.MemoryContext) ??
+            var lowerRoot = lower?.Invoke(Sm.MemoryContext) ?? layerContent?.Mount(Sm.MemoryContext) ??
                 new Tmpfs(memoryContext: _runtime.MemoryContext).ReadSuper(type, 0, "review-root", null);
-            SuperBlock root = lower;
+            SuperBlock root = lowerRoot;
             if (overlay)
             {
-                if (layerContent == null)
+                if (layerContent == null && lower == null)
                 {
-                    var file = new Dentry(FsName.FromString("lower-file"), null, lower.Root, lower);
-                    Assert.Equal(0, lower.Root.Inode!.Create(file, 0x1B6, 0, 0));
+                    var file = new Dentry(FsName.FromString("lower-file"), null, lowerRoot.Root, lowerRoot);
+                    Assert.Equal(0, lowerRoot.Root.Inode!.Create(file, 0x1B6, 0, 0));
                 }
                 var upper = new Tmpfs(memoryContext: _runtime.MemoryContext).ReadSuper(type, 0, "review-upper", null);
                 root = new OverlayFileSystem(memoryContext: _runtime.MemoryContext).ReadSuper(
                     new FileSystemType { Name = "overlay" }, 0, "review-overlay",
-                    new OverlayMountOptions { Lower = lower, Upper = upper });
+                    new OverlayMountOptions { Lower = lowerRoot, Upper = upper });
             }
             Sm.InitializeRoot(root.Root, new Mount(root, root.Root));
             for (var addr = PathPtr; addr <= InfoPtr; addr += 4096)
