@@ -105,6 +105,7 @@ struct Memory {
 #if FIBERCPU_LLVM_JIT
     void (*observe_hot_block)(void*, detail::BasicBlock&) = nullptr;
     bool retain_region_context = false;
+    bool track_llvm_entries = false;
 #endif
 #ifdef ENABLE_TLB_STATS
     mem::TlbStats* stats = nullptr;

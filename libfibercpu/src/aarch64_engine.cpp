@@ -256,6 +256,7 @@ int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, 
     }
 #if FIBERCPU_LLVM_JIT
     memory.retain_region_context = LLVMPageRegionsEnabled(engine);
+    memory.track_llvm_entries = LLVMJitHotThreshold(engine) != 0;
     memory.observe_hot_block = [](void* opaque, aarch64::detail::BasicBlock& block) {
         ObserveLLVMArmHotBlock(*static_cast<EmuState*>(opaque), block);
     };

@@ -1,0 +1,1639 @@
+{
+  "baseline_commit": "59935ff1168cb3974f6e3b378fd1d3e8455a2502",
+  "candidate": "exp/a64-intra-bcond-minimal",
+  "toolchains": {
+    "macos": "27.2.1",
+    "macos_build": "26B131",
+    "cpu": "Apple M5 Max",
+    "clang": "Homebrew clang version 21.1.8",
+    "emscripten": "emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 5.0.4-git",
+    "dotnet": "11.0.100",
+    "node": "v22.21.1"
+  },
+  "protocol": {
+    "baking_preset": "3m",
+    "build": "Release ThinLTO, dual guest. Native LLVM support configured on, with JIT off for workloads.",
+    "benchmark_lock": "/tmp/x86emu-agsci-benchmark.lock",
+    "timing": "Five serialized rounds with AB, BA, AB, BA, AB order. Each workload speedup is the median of the paired baseline/candidate ratios. Geomeans weight workloads equally.",
+    "outputs": "Frozen corpus. Each recorded SHA-256 was checked against canonical output using scripts/nested_baking_workloads.py.",
+    "cache": "One separately instrumented corpus pass per arm, under the same lock. Relaxed counters at successful Arm MMU allocation count requested bytes and allocations, including redecodes. Allocator padding and metadata are excluded.",
+    "wasm": "Standalone Emscripten reactors exporting both guests. CODE, DATA and ELEM sizes are section payload bytes. Node validates the Wasm, verifies the five exports, and checks the Brotli-11 round trip.",
+    "native": "Mach-O __text from llvm-size. llvm-nm identifies all local B.cond handlers. llvm-objdump checks entire handler bodies for branch-and-link and stack pointer operands."
+  },
+  "workload_groups": {
+    "training": [
+      {
+        "id": "gzip",
+        "group": "compression",
+        "shell": "gzip -n -6 -c input.txt",
+        "sha256": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+        "repetitions": 1,
+        "verify": "gzip",
+        "cwd": "/opt/nested-training",
+        "family": "gzip"
+      },
+      {
+        "id": "gunzip",
+        "group": "compression",
+        "shell": "gzip -dc input.gz",
+        "sha256": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+        "repetitions": 3,
+        "verify": "bytes",
+        "cwd": "/opt/nested-training",
+        "family": "gzip"
+      },
+      {
+        "id": "sed",
+        "group": "text",
+        "shell": "sed -e 's/row=/record=/g' -e 's/otherxx/plainxx/g' input.txt",
+        "sha256": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+        "repetitions": 2,
+        "verify": "bytes",
+        "cwd": "/opt/nested-training",
+        "family": "sed"
+      },
+      {
+        "id": "sort",
+        "group": "sort",
+        "shell": "sort input.txt",
+        "sha256": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+        "repetitions": 2,
+        "verify": "bytes",
+        "cwd": "/opt/nested-training",
+        "family": "coreutils"
+      },
+      {
+        "id": "sha256",
+        "group": "integrity",
+        "shell": "sha256sum input.txt",
+        "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+        "repetitions": 3,
+        "verify": "bytes",
+        "cwd": "/opt/nested-training",
+        "family": "coreutils"
+      },
+      {
+        "id": "tar",
+        "group": "archive",
+        "shell": "tar --format=ustar -cf - tar-input",
+        "sha256": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+        "repetitions": 3,
+        "verify": "tar",
+        "cwd": "/opt/nested-training",
+        "family": "tar"
+      },
+      {
+        "id": "du",
+        "group": "filesystem",
+        "shell": "du -ab project-*",
+        "sha256": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+        "repetitions": 6,
+        "verify": "du",
+        "cwd": "/opt/nested-training",
+        "family": "coreutils"
+      },
+      {
+        "id": "ls",
+        "group": "filesystem",
+        "shell": "ls -1R project-*",
+        "sha256": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+        "repetitions": 6,
+        "verify": "ls",
+        "cwd": "/opt/nested-training",
+        "family": "coreutils"
+      }
+    ],
+    "regression": [
+      {
+        "id": "grep-fixed",
+        "group": "search",
+        "shell": "grep -F -c needle input.txt",
+        "sha256": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+        "repetitions": 4,
+        "verify": "bytes",
+        "cwd": "/opt/nested-training",
+        "family": "grep"
+      },
+      {
+        "id": "grep-regex",
+        "group": "search",
+        "shell": "grep -E -c 'group=(07|13|42)' input.txt",
+        "sha256": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+        "repetitions": 3,
+        "verify": "bytes",
+        "cwd": "/opt/nested-training",
+        "family": "grep"
+      },
+      {
+        "id": "node-minify",
+        "group": "node",
+        "shell": "/opt/bench/node --random-seed=20261119 -e \"$(cat /opt/nested-training/minify.cjs)\"",
+        "sha256": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+        "repetitions": 1,
+        "verify": "bytes",
+        "cwd": "/opt/bench/webpack",
+        "family": "node"
+      },
+      {
+        "id": "mawk-aggregate",
+        "family": "mawk",
+        "cwd": "/opt/fiber-external-AhMf9j",
+        "repetitions": 3,
+        "verify": "bytes",
+        "sha256": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+        "shell": "/usr/bin/mawk '$3 % 5 != 0 {n[$2]++; sums[$2]+=$3} END {for (g=0;g<101;g++) printf \"%d %d %d\\n\",g,n[g],sums[g]}' before.txt"
+      },
+      {
+        "id": "diff-revisions",
+        "family": "diffutils",
+        "cwd": "/opt/fiber-external-AhMf9j",
+        "repetitions": 5,
+        "verify": "bytes",
+        "sha256": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+        "shell": "rc=0; /usr/bin/diff before.txt after.txt || rc=$?; test \"$rc\" -eq 1"
+      }
+    ],
+    "blind": [
+      {
+        "cwd": "/opt/fiber-joint-blind-v1",
+        "verify": "bytes",
+        "id": "blind-perl-groups",
+        "family": "perl",
+        "shell": "/usr/bin/perl -ne 'if (/^[0-9]+\\|([0-9]+)\\|([0-9]+)\\|/ && $2 % 3) { $n[0+$1]++; $s[0+$1] += $2 } END { for ($i=0; $i<97; $i++) { printf \"%02d %d %d\\n\",$i,$n[$i],$s[$i] } }' records.txt",
+        "sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+        "repetitions": 2
+      },
+      {
+        "cwd": "/opt/fiber-joint-blind-v1",
+        "verify": "bytes",
+        "id": "blind-rev-lines",
+        "family": "util-linux",
+        "shell": "/usr/bin/rev records.txt",
+        "sha256": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+        "repetitions": 2
+      }
+    ],
+    "compiler": [
+      {
+        "cwd": "/opt/fiber-joint-blind-v1",
+        "verify": "bytes",
+        "id": "codegen-gzip-o1",
+        "family": "gzip",
+        "shell": "./gzip-O1 -dc records.gz",
+        "sha256": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+        "repetitions": 4
+      },
+      {
+        "cwd": "/opt/fiber-joint-blind-v1",
+        "verify": "bytes",
+        "id": "codegen-gzip-o3",
+        "family": "gzip",
+        "shell": "./gzip-O3 -dc records.gz",
+        "sha256": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+        "repetitions": 4
+      }
+    ]
+  },
+  "timing": {
+    "manifest": "benchmark/optimization/results/20261126-default-3m/measurements.json",
+    "manifest_sha256": "f66019f98bf549c11d819ce80d1a7a0dbb2a5aa735493c64f991de924035ee4c",
+    "native_sha256": {
+      "Baseline": "c17ec366d664a1641e97c34b9c35f30f9914ade1738eab6f46d6dddea4f09c70",
+      "Minimal": "d41ec0c44e554b8db310aaa4af5afe71c6d18fb5795a1d967c113461a793734d"
+    },
+    "cli_sha256": "4a264aae389159667eb5b26999cc0566ac628af69dd5c8842835242f5c02e1e5",
+    "guest_jit": "off",
+    "block_cache_mib": 64,
+    "guest_memory_gib": 1,
+    "host_dotnet_tiered_compilation": false,
+    "rounds": [
+      {
+        "round": 1,
+        "order": [
+          "Baseline",
+          "Minimal"
+        ],
+        "arms": {
+          "Baseline": {
+            "seconds": {
+              "gzip": 0.20825462497305125,
+              "gunzip": 0.08561537502100691,
+              "sed": 0.2395671249832958,
+              "sort": 0.06612691603368148,
+              "sha256": 0.08064233302138746,
+              "tar": 0.04969050001818687,
+              "du": 0.17789429205004126,
+              "ls": 0.07986470899777487,
+              "grep-fixed": 0.04927812499227002,
+              "grep-regex": 0.06397708394797519,
+              "node-minify": 1.3853172090020962,
+              "mawk-aggregate": 0.2960099580232054,
+              "diff-revisions": 0.15484525001375005,
+              "blind-perl-groups": 0.5424669999629259,
+              "blind-rev-lines": 0.5513399580377154,
+              "codegen-gzip-o1": 0.1415045409812592,
+              "codegen-gzip-o3": 0.141127041017171
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          },
+          "Minimal": {
+            "seconds": {
+              "gzip": 0.20453570800600573,
+              "gunzip": 0.08445724996272475,
+              "sed": 0.22958929202286527,
+              "sort": 0.061400082951877266,
+              "sha256": 0.07971641700714827,
+              "tar": 0.03716166695812717,
+              "du": 0.17606045794673264,
+              "ls": 0.07793208298971877,
+              "grep-fixed": 0.047989459009841084,
+              "grep-regex": 0.06387583399191499,
+              "node-minify": 1.2933836670126766,
+              "mawk-aggregate": 0.2908153749885969,
+              "diff-revisions": 0.1499952920130454,
+              "blind-perl-groups": 0.5039761670050211,
+              "blind-rev-lines": 0.5618261669878848,
+              "codegen-gzip-o1": 0.1440934999845922,
+              "codegen-gzip-o3": 0.14462529198499396
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          }
+        }
+      },
+      {
+        "round": 2,
+        "order": [
+          "Minimal",
+          "Baseline"
+        ],
+        "arms": {
+          "Minimal": {
+            "seconds": {
+              "gzip": 0.20484545797808096,
+              "gunzip": 0.08465983299538493,
+              "sed": 0.22779658396029845,
+              "sort": 0.06273041700478643,
+              "sha256": 0.07985312497476116,
+              "tar": 0.03694729198468849,
+              "du": 0.1774949170066975,
+              "ls": 0.0776709170313552,
+              "grep-fixed": 0.0477883749990724,
+              "grep-regex": 0.06410933297593147,
+              "node-minify": 1.289057333022356,
+              "mawk-aggregate": 0.29007750004529953,
+              "diff-revisions": 0.15007800003513694,
+              "blind-perl-groups": 0.5063934169593267,
+              "blind-rev-lines": 0.5336098750121891,
+              "codegen-gzip-o1": 0.14392883295658976,
+              "codegen-gzip-o3": 0.14369312499184161
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          },
+          "Baseline": {
+            "seconds": {
+              "gzip": 0.20469483296619728,
+              "gunzip": 0.08443466702010483,
+              "sed": 0.2266944579896517,
+              "sort": 0.06369437498506159,
+              "sha256": 0.07977387495338917,
+              "tar": 0.037017958995420486,
+              "du": 0.17480787500971928,
+              "ls": 0.07715479104081169,
+              "grep-fixed": 0.04747037502238527,
+              "grep-regex": 0.06316233304096386,
+              "node-minify": 1.3059944580309093,
+              "mawk-aggregate": 0.2892180000199005,
+              "diff-revisions": 0.15184733300702646,
+              "blind-perl-groups": 0.5107164590153843,
+              "blind-rev-lines": 0.5436562080285512,
+              "codegen-gzip-o1": 0.14376587502192706,
+              "codegen-gzip-o3": 0.14875041699269786
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          }
+        }
+      },
+      {
+        "round": 3,
+        "order": [
+          "Baseline",
+          "Minimal"
+        ],
+        "arms": {
+          "Baseline": {
+            "seconds": {
+              "gzip": 0.2060405000229366,
+              "gunzip": 0.08447470900136977,
+              "sed": 0.24180866702226922,
+              "sort": 0.06168295902898535,
+              "sha256": 0.07962329196743667,
+              "tar": 0.037819832970853895,
+              "du": 0.17515462497249246,
+              "ls": 0.07792749995132908,
+              "grep-fixed": 0.04807766596786678,
+              "grep-regex": 0.06414187501650304,
+              "node-minify": 1.2904537499998696,
+              "mawk-aggregate": 0.2898237079498358,
+              "diff-revisions": 0.15051120799034834,
+              "blind-perl-groups": 0.512114874960389,
+              "blind-rev-lines": 0.5403873749892227,
+              "codegen-gzip-o1": 0.14245699997991323,
+              "codegen-gzip-o3": 0.14308108401019126
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          },
+          "Minimal": {
+            "seconds": {
+              "gzip": 0.20592625002609566,
+              "gunzip": 0.08481429197127,
+              "sed": 0.2257973329978995,
+              "sort": 0.06503354100277647,
+              "sha256": 0.0800525420345366,
+              "tar": 0.03667412500362843,
+              "du": 0.17568783299066126,
+              "ls": 0.07730329199694097,
+              "grep-fixed": 0.047996000037528574,
+              "grep-regex": 0.06447129201842472,
+              "node-minify": 1.2955022499663755,
+              "mawk-aggregate": 0.28973870899062604,
+              "diff-revisions": 0.15098954201675951,
+              "blind-perl-groups": 0.5086943749920465,
+              "blind-rev-lines": 0.5422029159963131,
+              "codegen-gzip-o1": 0.1419465410290286,
+              "codegen-gzip-o3": 0.14560812496347353
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          }
+        }
+      },
+      {
+        "round": 4,
+        "order": [
+          "Minimal",
+          "Baseline"
+        ],
+        "arms": {
+          "Minimal": {
+            "seconds": {
+              "gzip": 0.20569962495937943,
+              "gunzip": 0.08516045799478889,
+              "sed": 0.22980304202064872,
+              "sort": 0.06225745804840699,
+              "sha256": 0.08008958300342783,
+              "tar": 0.036918000027071685,
+              "du": 0.17783112498000264,
+              "ls": 0.07777704100590199,
+              "grep-fixed": 0.04786420799791813,
+              "grep-regex": 0.0649045409518294,
+              "node-minify": 1.307605667039752,
+              "mawk-aggregate": 0.28735745802987367,
+              "diff-revisions": 0.15292279195273295,
+              "blind-perl-groups": 0.5528385829529725,
+              "blind-rev-lines": 0.5495407090056688,
+              "codegen-gzip-o1": 0.1440689159790054,
+              "codegen-gzip-o3": 0.14638395799556747
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          },
+          "Baseline": {
+            "seconds": {
+              "gzip": 0.2129347919835709,
+              "gunzip": 0.08613762498134747,
+              "sed": 0.22921079100342467,
+              "sort": 0.06696104200091213,
+              "sha256": 0.08053070801543072,
+              "tar": 0.03718945803120732,
+              "du": 0.1794762919889763,
+              "ls": 0.07878687500488013,
+              "grep-fixed": 0.04794079199200496,
+              "grep-regex": 0.06517216702923179,
+              "node-minify": 1.302794500021264,
+              "mawk-aggregate": 0.292923333006911,
+              "diff-revisions": 0.150753874971997,
+              "blind-perl-groups": 0.515564874978736,
+              "blind-rev-lines": 0.5699703749851324,
+              "codegen-gzip-o1": 0.14404970896430314,
+              "codegen-gzip-o3": 0.14551483298419043
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          }
+        }
+      },
+      {
+        "round": 5,
+        "order": [
+          "Baseline",
+          "Minimal"
+        ],
+        "arms": {
+          "Baseline": {
+            "seconds": {
+              "gzip": 0.20715616701636463,
+              "gunzip": 0.08660391700686887,
+              "sed": 0.22952345805242658,
+              "sort": 0.06190149998292327,
+              "sha256": 0.0804225830361247,
+              "tar": 0.0368981669889763,
+              "du": 0.17593199998373166,
+              "ls": 0.07770216697826982,
+              "grep-fixed": 0.04794437502278015,
+              "grep-regex": 0.06490829196991399,
+              "node-minify": 1.283283292024862,
+              "mawk-aggregate": 0.289613000000827,
+              "diff-revisions": 0.15026933298213407,
+              "blind-perl-groups": 0.527238542039413,
+              "blind-rev-lines": 0.5482600419782102,
+              "codegen-gzip-o1": 0.14426779199857265,
+              "codegen-gzip-o3": 0.1446506250067614
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          },
+          "Minimal": {
+            "seconds": {
+              "gzip": 0.2096045829821378,
+              "gunzip": 0.08523216703906655,
+              "sed": 0.2316135000437498,
+              "sort": 0.06235362502047792,
+              "sha256": 0.08046500000637025,
+              "tar": 0.036746750003658235,
+              "du": 0.1753769579809159,
+              "ls": 0.07799141603754833,
+              "grep-fixed": 0.04806537495460361,
+              "grep-regex": 0.06485075003001839,
+              "node-minify": 1.2908677909872495,
+              "mawk-aggregate": 0.29131754097761586,
+              "diff-revisions": 0.1519123749458231,
+              "blind-perl-groups": 0.5086180840153247,
+              "blind-rev-lines": 0.5401546250213869,
+              "codegen-gzip-o1": 0.14039699995191768,
+              "codegen-gzip-o3": 0.14044070802628994
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            }
+          }
+        }
+      }
+    ],
+    "verified_outputs": 170,
+    "comparisons": {
+      "Minimal": {
+        "workloads": {
+          "gzip": {
+            "speedup": 1.0005548102625406,
+            "baseline_ms": 207.15616701636463,
+            "candidate_ms": 205.69962495937943
+          },
+          "gunzip": {
+            "speedup": 1.0114744214576485,
+            "baseline_ms": 28.538458340335637,
+            "candidate_ms": 28.271430657089997
+          },
+          "sed": {
+            "speedup": 0.997422788610558,
+            "baseline_ms": 114.76172902621329,
+            "candidate_ms": 114.79464601143263
+          },
+          "sort": {
+            "speedup": 1.015366675789858,
+            "baseline_ms": 31.847187492530793,
+            "candidate_ms": 31.17681251023896
+          },
+          "sha256": {
+            "speedup": 0.9994728519201866,
+            "baseline_ms": 26.807527678708237,
+            "candidate_ms": 26.684180678178866
+          },
+          "tar": {
+            "speedup": 1.0073529986439294,
+            "baseline_ms": 12.396486010402441,
+            "candidate_ms": 12.306000009023895
+          },
+          "du": {
+            "speedup": 1.0031648513533697,
+            "baseline_ms": 29.32199999728861,
+            "candidate_ms": 29.343409657788772
+          },
+          "ls": {
+            "speedup": 1.008074791360927,
+            "baseline_ms": 12.987916658554846,
+            "candidate_ms": 12.962840167650333
+          },
+          "grep-fixed": {
+            "speedup": 1.0016000263514266,
+            "baseline_ms": 11.986093755695038,
+            "candidate_ms": 11.997364752460271
+          },
+          "grep-regex": {
+            "speedup": 1.0008872979860521,
+            "baseline_ms": 21.380625005501013,
+            "candidate_ms": 21.49043067280824
+          },
+          "node-minify": {
+            "speedup": 0.9963206285046318,
+            "baseline_ms": 1302.794500021264,
+            "candidate_ms": 1293.3836670126766
+          },
+          "mawk-aggregate": {
+            "speedup": 1.0002933641814926,
+            "baseline_ms": 96.60790264994527,
+            "candidate_ms": 96.69250001509984
+          },
+          "diff-revisions": {
+            "speedup": 0.9968320055811675,
+            "baseline_ms": 30.1507749943994,
+            "candidate_ms": 30.197908403351903
+          },
+          "blind-perl-groups": {
+            "speedup": 1.0085369238842314,
+            "baseline_ms": 257.782437489368,
+            "candidate_ms": 254.30904200766236
+          },
+          "blind-rev-lines": {
+            "speedup": 1.0150057346199755,
+            "baseline_ms": 274.1300209891051,
+            "candidate_ms": 271.10145799815655
+          },
+          "codegen-gzip-o1": {
+            "speedup": 0.9998666817573261,
+            "baseline_ms": 35.941468755481765,
+            "candidate_ms": 35.98220823914744
+          },
+          "codegen-gzip-o3": {
+            "speedup": 0.9940627031590213,
+            "baseline_ms": 36.16265625169035,
+            "candidate_ms": 36.15632299624849
+          }
+        },
+        "panels": {
+          "training": 1.0053434808092117,
+          "regression": 0.9991842915177621,
+          "blind": 1.0117661594056626,
+          "compiler": 0.9969604688583839,
+          "overall": 1.0032913143291673
+        }
+      }
+    }
+  },
+  "cache": {
+    "manifest": "benchmark/optimization/results/20261126-default-3m/measurements.json",
+    "manifest_sha256": "f66019f98bf549c11d819ce80d1a7a0dbb2a5aa735493c64f991de924035ee4c",
+    "native_sha256": {
+      "Baseline": "54484233a76489013697a4a4a48a990900bf8064efe409ec9970a8fc4b280f7a",
+      "Minimal": "f00e2a4a207cb31ac294ee49ba4bf561989591fb661cbd3b556b96e4e741ff7b"
+    },
+    "cli_sha256": "4a264aae389159667eb5b26999cc0566ac628af69dd5c8842835242f5c02e1e5",
+    "guest_jit": "off",
+    "block_cache_mib": 64,
+    "guest_memory_gib": 1,
+    "host_dotnet_tiered_compilation": false,
+    "rounds": [
+      {
+        "round": 1,
+        "order": [
+          "Baseline",
+          "Minimal"
+        ],
+        "arms": {
+          "Baseline": {
+            "seconds": {
+              "gzip": 0.2119484159629792,
+              "gunzip": 0.08517983404453844,
+              "sed": 0.23832483403384686,
+              "sort": 0.06419020897010341,
+              "sha256": 0.0848552500247024,
+              "tar": 0.04137641697889194,
+              "du": 0.18374112498713657,
+              "ls": 0.07993441697908565,
+              "grep-fixed": 0.04917808301979676,
+              "grep-regex": 0.0652414170326665,
+              "node-minify": 1.2895602919743396,
+              "mawk-aggregate": 0.3032949579646811,
+              "diff-revisions": 0.1590461659943685,
+              "blind-perl-groups": 0.5162155830184929,
+              "blind-rev-lines": 0.5717454169644043,
+              "codegen-gzip-o1": 0.141833542031236,
+              "codegen-gzip-o3": 0.1465795420226641
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            },
+            "blocks": 233217,
+            "bytes": 53939824,
+            "mean_bytes": 231.2859868705969,
+            "allocation_totals_by_process": [
+              {
+                "blocks": 233217,
+                "bytes": 53939824
+              }
+            ]
+          },
+          "Minimal": {
+            "seconds": {
+              "gzip": 0.20844929199665785,
+              "gunzip": 0.08557183301309124,
+              "sed": 0.25045383401447907,
+              "sort": 0.06309987499844283,
+              "sha256": 0.08281012496445328,
+              "tar": 0.03753941599279642,
+              "du": 0.18161541601875797,
+              "ls": 0.07880725001450628,
+              "grep-fixed": 0.05073566600913182,
+              "grep-regex": 0.06753149995347485,
+              "node-minify": 1.2944871250074357,
+              "mawk-aggregate": 0.3101834579720162,
+              "diff-revisions": 0.15602850000141189,
+              "blind-perl-groups": 0.5342209580121562,
+              "blind-rev-lines": 0.5682792500010692,
+              "codegen-gzip-o1": 0.1566459159948863,
+              "codegen-gzip-o3": 0.1516804579878226
+            },
+            "sha256": {
+              "gzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "gunzip": "b6c8d023b153e79acf9f5b2fc69d4cb8be536fd3d91f78bba8378a6198265eeb",
+              "sed": "f825b9c6c7bdb5a8963d223dbdfb9abf2d95d478e363ac1c4efaaec4f6f0248e",
+              "sort": "e8006c09e8b716ab11a0dd901cf03e7d2a6cbb92aebbeae3b1ceac89a5cdae55",
+              "sha256": "a402f632e461036e11bbb6f623ef83c8235ec25c7f620d7c6d466d25d7abec25",
+              "tar": "069c18e5c0bc2356a386e83f8c5de99b0e282a05ec093977338ed058c5fe08bf",
+              "du": "6fac0d8624658d3fac296a73b81ea1597dc962d43cc5d1d7d86a0754f066d5b7",
+              "ls": "76ee0c39c77fe441c31c01b902817d4e220fef17194226f2e444d5f3c333395d",
+              "grep-fixed": "1cdffe0aecec97b9e00f54f7f29e10fbdc53cee147a1e7394b87d41b6307a278",
+              "grep-regex": "41f610c24cd3eb47c8e7a404827190f003bacda359f3beb2debf85da76a6ee88",
+              "node-minify": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+              "mawk-aggregate": "8a17f48da9fb6a22aef1ab3120856d92581c585aeab9df504864440a4ac2b8cf",
+              "diff-revisions": "6a077745c2bd8400b78a9f534e6db1a8c17e967543ceeceaca2996924352e19c",
+              "blind-perl-groups": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+              "blind-rev-lines": "bf8e6055bbe210614184156b85c3e853ec85634d8dd434af0efae2506751e9a0",
+              "codegen-gzip-o1": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+              "codegen-gzip-o3": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+            },
+            "blocks": 232598,
+            "bytes": 53739120,
+            "mean_bytes": 231.03861598122083,
+            "allocation_totals_by_process": [
+              {
+                "blocks": 232598,
+                "bytes": 53739120
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "verified_outputs": 34
+  },
+  "native": {
+    "Baseline": {
+      "text_bytes": 4445644,
+      "dispatch_wrappers": 15772,
+      "baked_wrappers": 14871,
+      "intra_handlers": []
+    },
+    "Minimal": {
+      "text_bytes": 4448620,
+      "dispatch_wrappers": 15772,
+      "baked_wrappers": 14871,
+      "intra_handlers": [
+        {
+          "condition": 0,
+          "direction": "backward",
+          "address": "0x13660",
+          "instructions": [
+            "13660: tbnz w23, #0x1e, 0x1366c <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj0ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0xc>",
+            "13664: ldr x0, [x21, #0x10]!",
+            "13668: br x0",
+            "1366c: tbnz x22, #0x3f, 0x13694 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj0ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x34>",
+            "13670: ldr w8, [x21, #0x8]",
+            "13674: mov w9, #-0x1               ; =-1",
+            "13678: eor w9, w9, w8, lsr #7",
+            "1367c: orr x9, x9, #0xffffffffffffffe0",
+            "13680: sbfiz w8, w8, #4, #7",
+            "13684: add x21, x21, w8, sxtw",
+            "13688: ldr x0, [x21]",
+            "1368c: add x22, x22, x9",
+            "13690: br x0",
+            "13694: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 1,
+          "direction": "backward",
+          "address": "0x13698",
+          "instructions": [
+            "13698: tbnz w23, #0x1e, 0x136c4 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj1ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x2c>",
+            "1369c: tbnz x22, #0x3f, 0x136cc <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj1ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x34>",
+            "136a0: ldr w8, [x21, #0x8]",
+            "136a4: mov w9, #-0x1               ; =-1",
+            "136a8: eor w9, w9, w8, lsr #7",
+            "136ac: orr x9, x9, #0xffffffffffffffe0",
+            "136b0: sbfiz w8, w8, #4, #7",
+            "136b4: add x21, x21, w8, sxtw",
+            "136b8: ldr x0, [x21]",
+            "136bc: add x22, x22, x9",
+            "136c0: br x0",
+            "136c4: ldr x0, [x21, #0x10]!",
+            "136c8: br x0",
+            "136cc: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 2,
+          "direction": "backward",
+          "address": "0x136d0",
+          "instructions": [
+            "136d0: tbnz w23, #0x1d, 0x136dc <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj2ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0xc>",
+            "136d4: ldr x0, [x21, #0x10]!",
+            "136d8: br x0",
+            "136dc: tbnz x22, #0x3f, 0x13704 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj2ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x34>",
+            "136e0: ldr w8, [x21, #0x8]",
+            "136e4: mov w9, #-0x1               ; =-1",
+            "136e8: eor w9, w9, w8, lsr #7",
+            "136ec: orr x9, x9, #0xffffffffffffffe0",
+            "136f0: sbfiz w8, w8, #4, #7",
+            "136f4: add x21, x21, w8, sxtw",
+            "136f8: ldr x0, [x21]",
+            "136fc: add x22, x22, x9",
+            "13700: br x0",
+            "13704: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 3,
+          "direction": "backward",
+          "address": "0x13708",
+          "instructions": [
+            "13708: tbnz w23, #0x1d, 0x13734 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj3ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x2c>",
+            "1370c: tbnz x22, #0x3f, 0x1373c <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj3ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x34>",
+            "13710: ldr w8, [x21, #0x8]",
+            "13714: mov w9, #-0x1               ; =-1",
+            "13718: eor w9, w9, w8, lsr #7",
+            "1371c: orr x9, x9, #0xffffffffffffffe0",
+            "13720: sbfiz w8, w8, #4, #7",
+            "13724: add x21, x21, w8, sxtw",
+            "13728: ldr x0, [x21]",
+            "1372c: add x22, x22, x9",
+            "13730: br x0",
+            "13734: ldr x0, [x21, #0x10]!",
+            "13738: br x0",
+            "1373c: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 4,
+          "direction": "backward",
+          "address": "0x13740",
+          "instructions": [
+            "13740: tbnz w23, #0x1f, 0x1374c <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj4ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0xc>",
+            "13744: ldr x0, [x21, #0x10]!",
+            "13748: br x0",
+            "1374c: tbnz x22, #0x3f, 0x13774 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj4ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x34>",
+            "13750: ldr w8, [x21, #0x8]",
+            "13754: mov w9, #-0x1               ; =-1",
+            "13758: eor w9, w9, w8, lsr #7",
+            "1375c: orr x9, x9, #0xffffffffffffffe0",
+            "13760: sbfiz w8, w8, #4, #7",
+            "13764: add x21, x21, w8, sxtw",
+            "13768: ldr x0, [x21]",
+            "1376c: add x22, x22, x9",
+            "13770: br x0",
+            "13774: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 5,
+          "direction": "backward",
+          "address": "0x13778",
+          "instructions": [
+            "13778: tbnz w23, #0x1f, 0x137a4 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj5ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x2c>",
+            "1377c: tbnz x22, #0x3f, 0x137ac <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj5ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x34>",
+            "13780: ldr w8, [x21, #0x8]",
+            "13784: mov w9, #-0x1               ; =-1",
+            "13788: eor w9, w9, w8, lsr #7",
+            "1378c: orr x9, x9, #0xffffffffffffffe0",
+            "13790: sbfiz w8, w8, #4, #7",
+            "13794: add x21, x21, w8, sxtw",
+            "13798: ldr x0, [x21]",
+            "1379c: add x22, x22, x9",
+            "137a0: br x0",
+            "137a4: ldr x0, [x21, #0x10]!",
+            "137a8: br x0",
+            "137ac: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 6,
+          "direction": "backward",
+          "address": "0x137b0",
+          "instructions": [
+            "137b0: tbnz w23, #0x1c, 0x137bc <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj6ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0xc>",
+            "137b4: ldr x0, [x21, #0x10]!",
+            "137b8: br x0",
+            "137bc: tbnz x22, #0x3f, 0x137e4 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj6ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x34>",
+            "137c0: ldr w8, [x21, #0x8]",
+            "137c4: mov w9, #-0x1               ; =-1",
+            "137c8: eor w9, w9, w8, lsr #7",
+            "137cc: orr x9, x9, #0xffffffffffffffe0",
+            "137d0: sbfiz w8, w8, #4, #7",
+            "137d4: add x21, x21, w8, sxtw",
+            "137d8: ldr x0, [x21]",
+            "137dc: add x22, x22, x9",
+            "137e0: br x0",
+            "137e4: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 7,
+          "direction": "backward",
+          "address": "0x137e8",
+          "instructions": [
+            "137e8: tbnz w23, #0x1c, 0x13814 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj7ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x2c>",
+            "137ec: tbnz x22, #0x3f, 0x1381c <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj7ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x34>",
+            "137f0: ldr w8, [x21, #0x8]",
+            "137f4: mov w9, #-0x1               ; =-1",
+            "137f8: eor w9, w9, w8, lsr #7",
+            "137fc: orr x9, x9, #0xffffffffffffffe0",
+            "13800: sbfiz w8, w8, #4, #7",
+            "13804: add x21, x21, w8, sxtw",
+            "13808: ldr x0, [x21]",
+            "1380c: add x22, x22, x9",
+            "13810: br x0",
+            "13814: ldr x0, [x21, #0x10]!",
+            "13818: br x0",
+            "1381c: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 8,
+          "direction": "backward",
+          "address": "0x13820",
+          "instructions": [
+            "13820: and w8, w23, #0x60000000",
+            "13824: mov w9, #0x20000000         ; =536870912",
+            "13828: cmp w8, w9",
+            "1382c: b.ne 0x13858 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj8ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x38>",
+            "13830: tbnz x22, #0x3f, 0x13860 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj8ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x40>",
+            "13834: ldr w8, [x21, #0x8]",
+            "13838: mov w9, #-0x1               ; =-1",
+            "1383c: eor w9, w9, w8, lsr #7",
+            "13840: orr x9, x9, #0xffffffffffffffe0",
+            "13844: sbfiz w8, w8, #4, #7",
+            "13848: add x21, x21, w8, sxtw",
+            "1384c: ldr x0, [x21]",
+            "13850: add x22, x22, x9",
+            "13854: br x0",
+            "13858: ldr x0, [x21, #0x10]!",
+            "1385c: br x0",
+            "13860: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 9,
+          "direction": "backward",
+          "address": "0x13864",
+          "instructions": [
+            "13864: and w8, w23, #0x60000000",
+            "13868: mov w9, #0x20000000         ; =536870912",
+            "1386c: cmp w8, w9",
+            "13870: b.ne 0x1387c <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj9ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x18>",
+            "13874: ldr x0, [x21, #0x10]!",
+            "13878: br x0",
+            "1387c: tbnz x22, #0x3f, 0x138a4 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj9ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x40>",
+            "13880: ldr w8, [x21, #0x8]",
+            "13884: mov w9, #-0x1               ; =-1",
+            "13888: eor w9, w9, w8, lsr #7",
+            "1388c: orr x9, x9, #0xffffffffffffffe0",
+            "13890: sbfiz w8, w8, #4, #7",
+            "13894: add x21, x21, w8, sxtw",
+            "13898: ldr x0, [x21]",
+            "1389c: add x22, x22, x9",
+            "138a0: br x0",
+            "138a4: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 10,
+          "direction": "backward",
+          "address": "0x138a8",
+          "instructions": [
+            "138a8: ubfx w8, w23, #28, #1",
+            "138ac: cmp w8, w23, lsr #31",
+            "138b0: b.ne 0x138dc <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj10ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x34>",
+            "138b4: tbnz x22, #0x3f, 0x138e4 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj10ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x3c>",
+            "138b8: ldr w8, [x21, #0x8]",
+            "138bc: mov w9, #-0x1               ; =-1",
+            "138c0: eor w9, w9, w8, lsr #7",
+            "138c4: orr x9, x9, #0xffffffffffffffe0",
+            "138c8: sbfiz w8, w8, #4, #7",
+            "138cc: add x21, x21, w8, sxtw",
+            "138d0: ldr x0, [x21]",
+            "138d4: add x22, x22, x9",
+            "138d8: br x0",
+            "138dc: ldr x0, [x21, #0x10]!",
+            "138e0: br x0",
+            "138e4: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 11,
+          "direction": "backward",
+          "address": "0x138e8",
+          "instructions": [
+            "138e8: ubfx w8, w23, #28, #1",
+            "138ec: cmp w8, w23, lsr #31",
+            "138f0: b.ne 0x138fc <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj11ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x14>",
+            "138f4: ldr x0, [x21, #0x10]!",
+            "138f8: br x0",
+            "138fc: tbnz x22, #0x3f, 0x13924 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj11ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x3c>",
+            "13900: ldr w8, [x21, #0x8]",
+            "13904: mov w9, #-0x1               ; =-1",
+            "13908: eor w9, w9, w8, lsr #7",
+            "1390c: orr x9, x9, #0xffffffffffffffe0",
+            "13910: sbfiz w8, w8, #4, #7",
+            "13914: add x21, x21, w8, sxtw",
+            "13918: ldr x0, [x21]",
+            "1391c: add x22, x22, x9",
+            "13920: br x0",
+            "13924: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 12,
+          "direction": "backward",
+          "address": "0x13928",
+          "instructions": [
+            "13928: tbnz w23, #0x1e, 0x13964 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj12ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x3c>",
+            "1392c: lsr w8, w23, #31",
+            "13930: ubfx w9, w23, #28, #1",
+            "13934: cmp w8, w9",
+            "13938: b.ne 0x13964 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj12ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x3c>",
+            "1393c: tbnz x22, #0x3f, 0x1396c <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj12ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x44>",
+            "13940: ldr w8, [x21, #0x8]",
+            "13944: mov w9, #-0x1               ; =-1",
+            "13948: eor w9, w9, w8, lsr #7",
+            "1394c: orr x9, x9, #0xffffffffffffffe0",
+            "13950: sbfiz w8, w8, #4, #7",
+            "13954: add x21, x21, w8, sxtw",
+            "13958: ldr x0, [x21]",
+            "1395c: add x22, x22, x9",
+            "13960: br x0",
+            "13964: ldr x0, [x21, #0x10]!",
+            "13968: br x0",
+            "1396c: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 13,
+          "direction": "backward",
+          "address": "0x13970",
+          "instructions": [
+            "13970: tbnz w23, #0x1e, 0x1398c <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj13ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x1c>",
+            "13974: lsr w8, w23, #31",
+            "13978: ubfx w9, w23, #28, #1",
+            "1397c: cmp w8, w9",
+            "13980: b.ne 0x1398c <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj13ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x1c>",
+            "13984: ldr x0, [x21, #0x10]!",
+            "13988: br x0",
+            "1398c: tbnz x22, #0x3f, 0x139b4 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj13ELb1EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x44>",
+            "13990: ldr w8, [x21, #0x8]",
+            "13994: mov w9, #-0x1               ; =-1",
+            "13998: eor w9, w9, w8, lsr #7",
+            "1399c: orr x9, x9, #0xffffffffffffffe0",
+            "139a0: sbfiz w8, w8, #4, #7",
+            "139a4: add x21, x21, w8, sxtw",
+            "139a8: ldr x0, [x21]",
+            "139ac: add x22, x22, x9",
+            "139b0: br x0",
+            "139b4: b 0x43c108 <__ZN8fiberish7aarch6412_GLOBAL__N_120ExitIntraBlockBranchERNS0_5StateEPKNS0_6detail9DecodedOpExjyy>"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 0,
+          "direction": "forward",
+          "address": "0x133e8",
+          "instructions": [
+            "133e8: tbnz w23, #0x1e, 0x133f4 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj0ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0xc>",
+            "133ec: ldr x0, [x21, #0x10]!",
+            "133f0: br x0",
+            "133f4: ldr x8, [x21, #0x8]",
+            "133f8: ubfx x9, x8, #7, #5",
+            "133fc: sbfiz w8, w8, #4, #7",
+            "13400: add x21, x21, w8, sxtw",
+            "13404: ldr x0, [x21]",
+            "13408: add x22, x9, x22",
+            "1340c: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 1,
+          "direction": "forward",
+          "address": "0x13410",
+          "instructions": [
+            "13410: tbnz w23, #0x1e, 0x13430 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj1ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x20>",
+            "13414: ldr x8, [x21, #0x8]",
+            "13418: ubfx x9, x8, #7, #5",
+            "1341c: sbfiz w8, w8, #4, #7",
+            "13420: add x21, x21, w8, sxtw",
+            "13424: ldr x0, [x21]",
+            "13428: add x22, x9, x22",
+            "1342c: br x0",
+            "13430: ldr x0, [x21, #0x10]!",
+            "13434: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 2,
+          "direction": "forward",
+          "address": "0x13438",
+          "instructions": [
+            "13438: tbnz w23, #0x1d, 0x13444 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj2ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0xc>",
+            "1343c: ldr x0, [x21, #0x10]!",
+            "13440: br x0",
+            "13444: ldr x8, [x21, #0x8]",
+            "13448: ubfx x9, x8, #7, #5",
+            "1344c: sbfiz w8, w8, #4, #7",
+            "13450: add x21, x21, w8, sxtw",
+            "13454: ldr x0, [x21]",
+            "13458: add x22, x9, x22",
+            "1345c: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 3,
+          "direction": "forward",
+          "address": "0x13460",
+          "instructions": [
+            "13460: tbnz w23, #0x1d, 0x13480 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj3ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x20>",
+            "13464: ldr x8, [x21, #0x8]",
+            "13468: ubfx x9, x8, #7, #5",
+            "1346c: sbfiz w8, w8, #4, #7",
+            "13470: add x21, x21, w8, sxtw",
+            "13474: ldr x0, [x21]",
+            "13478: add x22, x9, x22",
+            "1347c: br x0",
+            "13480: ldr x0, [x21, #0x10]!",
+            "13484: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 4,
+          "direction": "forward",
+          "address": "0x13488",
+          "instructions": [
+            "13488: tbnz w23, #0x1f, 0x13494 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj4ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0xc>",
+            "1348c: ldr x0, [x21, #0x10]!",
+            "13490: br x0",
+            "13494: ldr x8, [x21, #0x8]",
+            "13498: ubfx x9, x8, #7, #5",
+            "1349c: sbfiz w8, w8, #4, #7",
+            "134a0: add x21, x21, w8, sxtw",
+            "134a4: ldr x0, [x21]",
+            "134a8: add x22, x9, x22",
+            "134ac: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 5,
+          "direction": "forward",
+          "address": "0x134b0",
+          "instructions": [
+            "134b0: tbnz w23, #0x1f, 0x134d0 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj5ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x20>",
+            "134b4: ldr x8, [x21, #0x8]",
+            "134b8: ubfx x9, x8, #7, #5",
+            "134bc: sbfiz w8, w8, #4, #7",
+            "134c0: add x21, x21, w8, sxtw",
+            "134c4: ldr x0, [x21]",
+            "134c8: add x22, x9, x22",
+            "134cc: br x0",
+            "134d0: ldr x0, [x21, #0x10]!",
+            "134d4: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 6,
+          "direction": "forward",
+          "address": "0x134d8",
+          "instructions": [
+            "134d8: tbnz w23, #0x1c, 0x134e4 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj6ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0xc>",
+            "134dc: ldr x0, [x21, #0x10]!",
+            "134e0: br x0",
+            "134e4: ldr x8, [x21, #0x8]",
+            "134e8: ubfx x9, x8, #7, #5",
+            "134ec: sbfiz w8, w8, #4, #7",
+            "134f0: add x21, x21, w8, sxtw",
+            "134f4: ldr x0, [x21]",
+            "134f8: add x22, x9, x22",
+            "134fc: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 7,
+          "direction": "forward",
+          "address": "0x13500",
+          "instructions": [
+            "13500: tbnz w23, #0x1c, 0x13520 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj7ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x20>",
+            "13504: ldr x8, [x21, #0x8]",
+            "13508: ubfx x9, x8, #7, #5",
+            "1350c: sbfiz w8, w8, #4, #7",
+            "13510: add x21, x21, w8, sxtw",
+            "13514: ldr x0, [x21]",
+            "13518: add x22, x9, x22",
+            "1351c: br x0",
+            "13520: ldr x0, [x21, #0x10]!",
+            "13524: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 8,
+          "direction": "forward",
+          "address": "0x13528",
+          "instructions": [
+            "13528: and w8, w23, #0x60000000",
+            "1352c: mov w9, #0x20000000         ; =536870912",
+            "13530: cmp w8, w9",
+            "13534: b.ne 0x13554 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj8ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x2c>",
+            "13538: ldr x8, [x21, #0x8]",
+            "1353c: ubfx x9, x8, #7, #5",
+            "13540: sbfiz w8, w8, #4, #7",
+            "13544: add x21, x21, w8, sxtw",
+            "13548: ldr x0, [x21]",
+            "1354c: add x22, x9, x22",
+            "13550: br x0",
+            "13554: ldr x0, [x21, #0x10]!",
+            "13558: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 9,
+          "direction": "forward",
+          "address": "0x1355c",
+          "instructions": [
+            "1355c: and w8, w23, #0x60000000",
+            "13560: mov w9, #0x20000000         ; =536870912",
+            "13564: cmp w8, w9",
+            "13568: b.ne 0x13574 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj9ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x18>",
+            "1356c: ldr x0, [x21, #0x10]!",
+            "13570: br x0",
+            "13574: ldr x8, [x21, #0x8]",
+            "13578: ubfx x9, x8, #7, #5",
+            "1357c: sbfiz w8, w8, #4, #7",
+            "13580: add x21, x21, w8, sxtw",
+            "13584: ldr x0, [x21]",
+            "13588: add x22, x9, x22",
+            "1358c: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 10,
+          "direction": "forward",
+          "address": "0x13590",
+          "instructions": [
+            "13590: ubfx w8, w23, #28, #1",
+            "13594: cmp w8, w23, lsr #31",
+            "13598: b.ne 0x135b8 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj10ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x28>",
+            "1359c: ldr x8, [x21, #0x8]",
+            "135a0: ubfx x9, x8, #7, #5",
+            "135a4: sbfiz w8, w8, #4, #7",
+            "135a8: add x21, x21, w8, sxtw",
+            "135ac: ldr x0, [x21]",
+            "135b0: add x22, x9, x22",
+            "135b4: br x0",
+            "135b8: ldr x0, [x21, #0x10]!",
+            "135bc: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 11,
+          "direction": "forward",
+          "address": "0x135c0",
+          "instructions": [
+            "135c0: ubfx w8, w23, #28, #1",
+            "135c4: cmp w8, w23, lsr #31",
+            "135c8: b.ne 0x135d4 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj11ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x14>",
+            "135cc: ldr x0, [x21, #0x10]!",
+            "135d0: br x0",
+            "135d4: ldr x8, [x21, #0x8]",
+            "135d8: ubfx x9, x8, #7, #5",
+            "135dc: sbfiz w8, w8, #4, #7",
+            "135e0: add x21, x21, w8, sxtw",
+            "135e4: ldr x0, [x21]",
+            "135e8: add x22, x9, x22",
+            "135ec: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 12,
+          "direction": "forward",
+          "address": "0x135f0",
+          "instructions": [
+            "135f0: tbnz w23, #0x1e, 0x13620 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj12ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x30>",
+            "135f4: lsr w8, w23, #31",
+            "135f8: ubfx w9, w23, #28, #1",
+            "135fc: cmp w8, w9",
+            "13600: b.ne 0x13620 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj12ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x30>",
+            "13604: ldr x8, [x21, #0x8]",
+            "13608: ubfx x9, x8, #7, #5",
+            "1360c: sbfiz w8, w8, #4, #7",
+            "13610: add x21, x21, w8, sxtw",
+            "13614: ldr x0, [x21]",
+            "13618: add x22, x9, x22",
+            "1361c: br x0",
+            "13620: ldr x0, [x21, #0x10]!",
+            "13624: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        },
+        {
+          "condition": 13,
+          "direction": "forward",
+          "address": "0x13628",
+          "instructions": [
+            "13628: tbnz w23, #0x1e, 0x13644 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj13ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x1c>",
+            "1362c: lsr w8, w23, #31",
+            "13630: ubfx w9, w23, #28, #1",
+            "13634: cmp w8, w9",
+            "13638: b.ne 0x13644 <__ZN8fiberish7aarch6412_GLOBAL__N_119IntraBlockConditionILj13ELb0EEExRNS0_5StateEPKNS0_6detail9DecodedOpExjyy+0x1c>",
+            "1363c: ldr x0, [x21, #0x10]!",
+            "13640: br x0",
+            "13644: ldr x8, [x21, #0x8]",
+            "13648: ubfx x9, x8, #7, #5",
+            "1364c: sbfiz w8, w8, #4, #7",
+            "13650: add x21, x21, w8, sxtw",
+            "13654: ldr x0, [x21]",
+            "13658: add x22, x9, x22",
+            "1365c: br x0"
+          ],
+          "calls": [],
+          "stack_pointer_instructions": []
+        }
+      ]
+    }
+  },
+  "wasm": {
+    "Baseline": {
+      "raw_bytes": 3464172,
+      "code_bytes": 3105317,
+      "data_bytes": 309343,
+      "elem_bytes": 32640,
+      "brotli_11_bytes": 427604,
+      "sha256": "7b524a3ff429ed276c8bad37c6e22949f60adaebd342860b5f76c07498eefab1",
+      "node_validated": true,
+      "brotli_round_trip": true
+    },
+    "Minimal": {
+      "raw_bytes": 3468436,
+      "code_bytes": 3109384,
+      "data_bytes": 309455,
+      "elem_bytes": 32696,
+      "brotli_11_bytes": 428604,
+      "sha256": "e356a662dcfceb507eadea5490e3639a050f9ca2055ab8e02e8c368e49c531ab",
+      "node_validated": true,
+      "brotli_round_trip": true
+    }
+  },
+  "deltas": {
+    "cache": {
+      "blocks": -619,
+      "bytes": -200704,
+      "mean_bytes": -0.24737088937607155
+    },
+    "cache_fraction": {
+      "blocks": -0.0026541804413914936,
+      "bytes": -0.0037208871871736177,
+      "mean_bytes": -0.0010695455125626528
+    },
+    "native": {
+      "text_bytes": 2976,
+      "baked_wrappers": 0,
+      "dispatch_wrappers": 0
+    },
+    "wasm": {
+      "raw_bytes": 4264,
+      "code_bytes": 4067,
+      "brotli_11_bytes": 1000,
+      "data_bytes": 112,
+      "elem_bytes": 56
+    }
+  },
+  "verification": {
+    "ctest": {
+      "passed": 24,
+      "total": 24,
+      "log": "Internal ctest changing into directory: $SCRATCH/native-Minimal\nTest project $SCRATCH/native-Minimal\n      Start  1: aarch64_instructions\n 1/24 Test  #1: aarch64_instructions .............   Passed    0.40 sec\n      Start  2: aarch64_mmu\n 2/24 Test  #2: aarch64_mmu ......................   Passed    0.68 sec\n      Start  3: aarch64_jit_exact\n 3/24 Test  #3: aarch64_jit_exact ................   Passed    0.51 sec\n      Start  4: aarch64_jit_region_0\n 4/24 Test  #4: aarch64_jit_region_0 .............   Passed    0.30 sec\n      Start  5: aarch64_jit_region_2\n 5/24 Test  #5: aarch64_jit_region_2 .............   Passed    0.40 sec\n      Start  6: specialization_index\n 6/24 Test  #6: specialization_index .............   Passed    0.53 sec\n      Start  7: decode_storage\n 7/24 Test  #7: decode_storage ...................   Passed    0.43 sec\n      Start  8: llvm_block_disabled\n 8/24 Test  #8: llvm_block_disabled ..............   Passed    0.40 sec\n      Start  9: llvm_block_generic\n 9/24 Test  #9: llvm_block_generic ...............   Passed    0.52 sec\n      Start 10: llvm_block_specialized\n10/24 Test #10: llvm_block_specialized ...........   Passed    0.66 sec\n      Start 11: llvm_block_folded\n11/24 Test #11: llvm_block_folded ................   Passed    0.67 sec\n      Start 12: llvm_block_hot\n12/24 Test #12: llvm_block_hot ...................   Passed    0.14 sec\n      Start 13: llvm_block_reuse\n13/24 Test #13: llvm_block_reuse .................   Passed    0.13 sec\n      Start 14: llvm_block_reuse_generic\n14/24 Test #14: llvm_block_reuse_generic .........   Passed    0.13 sec\n      Start 15: llvm_block_budget\n15/24 Test #15: llvm_block_budget ................   Passed    0.30 sec\n      Start 16: llvm_block_packed\n16/24 Test #16: llvm_block_packed ................   Passed    0.13 sec\n      Start 17: llvm_block_async\n17/24 Test #17: llvm_block_async .................   Passed    0.17 sec\n      Start 18: llvm_block_async_folded\n18/24 Test #18: llvm_block_async_folded ..........   Passed    0.18 sec\n      Start 19: llvm_page_region_0\n19/24 Test #19: llvm_page_region_0 ...............   Passed    0.34 sec\n      Start 20: llvm_page_region_2\n20/24 Test #20: llvm_page_region_2 ...............   Passed    1.82 sec\n      Start 21: llvm_cpu_run_options\n21/24 Test #21: llvm_cpu_run_options .............   Passed    0.13 sec\n      Start 22: llvm_block_weighted_bundle\n22/24 Test #22: llvm_block_weighted_bundle .......   Passed    0.43 sec\n      Start 23: llvm_block_profile\n23/24 Test #23: llvm_block_profile ...............   Passed    0.02 sec\n      Start 24: llvm_block_linked_bundle\n24/24 Test #24: llvm_block_linked_bundle .........   Passed    0.60 sec\n\n100% tests passed, 0 tests failed out of 24\n\nTotal Test time (real) =  10.03 sec\n"
+    },
+    "dotnet": {
+      "passed": 3276,
+      "total": 3276,
+      "log": "Test run for $SCRATCH/Fiberish.X86.Tests/bin/Release/net11.0/Fiberish.X86.Tests.dll (.NETCoreApp,Version=v11.0)\nA total of 1 test files matched the specified pattern.\n\nPassed!  - Failed:     0, Passed:  3276, Skipped:     0, Total:  3276, Duration: 1 s - Fiberish.X86.Tests.dll (net11.0)\n"
+    },
+    "hardware_differential": {
+      "script": "tests/aarch64/run-native-differential.sh",
+      "log": "276 AArch64 instructions matched native hardware directly and through block dispatch\nusing 80 states per encoding (seed 194629).\n82 baked instructions matched the same reference. 8 invalid encodings trapped in both.\n22 dead-NZCV handlers preserved the input flags and matched all other native outputs.\n"
+    },
+    "native_handler_audit": {
+      "forward": {
+        "handlers": 14,
+        "instruction_bytes": 632,
+        "budget_tests": 0,
+        "state_memory_operands": 0,
+        "stack_frames": 0,
+        "stack_spills": 0,
+        "branch_and_link": 0
+      },
+      "backward": {
+        "handlers": 14,
+        "instruction_bytes": 856,
+        "budget_tests": 14,
+        "state_memory_operands": 0,
+        "stack_frames": 0,
+        "stack_spills": 0,
+        "branch_and_link": 0
+      }
+    },
+    "rebuilt_artifacts_match_measured_sha256": true
+  },
+  "reproduction": {
+    "scratch_setup": [
+      "SCRATCH=$(mktemp -d /tmp/fiber-bcond-minimal.XXXXXX)",
+      "git archive 59935ff1168cb3974f6e3b378fd1d3e8455a2502 | tar -xf - -C \"$SCRATCH\"",
+      "cp -cR /tmp/fiber-shared-baking.263hQ9/aarch64 \"$SCRATCH/rootfs\"",
+      "Write the script strings below to their named files in $SCRATCH and run from the candidate repository.",
+      "chmod +x \"$SCRATCH/dotnet-benchmark\""
+    ],
+    "commands": [
+      "bash \"$SCRATCH/build.sh\" native Baseline 0",
+      "bash \"$SCRATCH/build.sh\" native Minimal 0",
+      "python3 \"$SCRATCH/bench.py\" native",
+      "python3 \"$SCRATCH/audit.py\" \"$SCRATCH/native-Baseline/libfibercpu.dylib\" \"$SCRATCH/native-Minimal/libfibercpu.dylib\"",
+      "cmake --build \"$SCRATCH/native-Minimal\" -j 6",
+      "ctest --test-dir \"$SCRATCH/native-Minimal\" --output-on-failure",
+      "CXX=/opt/homebrew/opt/llvm/bin/clang++ tests/aarch64/run-native-differential.sh",
+      "/tmp/fiber-a64-sdk/dotnet build \"$SCRATCH/Fiberish.X86.Tests/Fiberish.X86.Tests.csproj\" -c Release -p:FiberishSkipNativeBuild=true -p:NativeBuildDir=\"$SCRATCH/native-Baseline\"",
+      "cp \"$SCRATCH/native-Minimal/libfibercpu.dylib\" \"$SCRATCH/Fiberish.X86.Tests/bin/Release/net11.0/libfibercpu.dylib\"",
+      "/tmp/fiber-a64-sdk/dotnet test \"$SCRATCH/Fiberish.X86.Tests/Fiberish.X86.Tests.csproj\" -c Release --no-build",
+      "python3 \"$SCRATCH/cache.py\"",
+      "python3 \"$SCRATCH/bench.py\" stats",
+      "bash \"$SCRATCH/build.sh\" wasm Baseline 0",
+      "bash \"$SCRATCH/build.sh\" wasm Minimal 0",
+      "bash \"$SCRATCH/link.sh\" Baseline",
+      "bash \"$SCRATCH/link.sh\" Minimal",
+      "node \"$SCRATCH/wasm.cjs\" \"$SCRATCH/Baseline.wasm\" \"$SCRATCH/Minimal.wasm\""
+    ],
+    "files": {
+      "build.sh": "#!/bin/bash\nset -euo pipefail\nscratch=$(cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")\" && pwd)\nrepo=$PWD\nkind=$1\narm=$2\nmode=$3\nsrc=$repo\n[[ $arm != Baseline ]] || src=$scratch\ndir=$scratch/$kind-$arm\nextra=()\nif [[ $kind == wasm ]]; then\n    extra+=(-DCMAKE_TOOLCHAIN_FILE=/opt/homebrew/opt/emscripten/libexec/cmake/Modules/Platform/Emscripten.cmake -DBUILD_SHARED_LIBS=OFF)\nelse\n    extra+=(-DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ -DFIBERCPU_ENABLE_LLVM_JIT=ON -DLLVM_DIR=/opt/homebrew/opt/llvm/lib/cmake/llvm -DCMAKE_PROJECT_INCLUDE=\"$scratch/workaround.cmake\" -DFIBERCPU_TEST_AARCH64=ON -DFIBERCPU_TEST_SPECIALIZATION_INDEX=ON)\nfi\n[[ $kind != stats ]] || extra+=(-DENABLE_TLB_STATS=ON)\nif [[ $mode != 0 ]]; then extra+=(-DFIBERCPU_AARCH64_INTRA_BLOCK_MODE=\"$mode\"); fi\ncmake -S \"$src/libfibercpu\" -B \"$dir\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON -DFETCHCONTENT_SOURCE_DIR_SIMDE=/Users/jiangyiheng/repos/x86emu/Fiberish.X86/build_native/host/_deps/simde-src -DFETCHCONTENT_SOURCE_DIR_ANKERL_UNORDERED_DENSE=/Users/jiangyiheng/repos/x86emu/Fiberish.X86/build_native/host/_deps/unordered_dense-src \"${extra[@]}\"\ncmake --build \"$dir\" -j \"${JOBS:-6}\" --target fibercpu\n",
+      "workaround.cmake": "function(fiber_infinity)\n    if(TARGET specialization_index_test)\n        target_compile_definitions(specialization_index_test PRIVATE \"INFINITY=__builtin_inff()\")\n    endif()\nendfunction()\ncmake_language(DEFER CALL fiber_infinity)\n",
+      "link.sh": "#!/bin/bash\nset -eu\nscratch=$(cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")\" && pwd)\narm=$1\ndir=\"$scratch/wasm-$arm\"\nem++ -O3 -flto=thin -msimd128 -mtail-call --no-entry '-sEXPORTED_FUNCTIONS=[\"_X86_Create\",\"_X86_Destroy\",\"_X86_Run\",\"_AArch64_Reset\",\"_AArch64_Run\"]' \"$dir/libfibercpu.a\" \"$dir/3rdparty/softfloat/libsoftfloat.a\" -o \"$scratch/$arm.wasm\"\n",
+      "bench.py": "import argparse\nimport json\nimport math\nimport re\nimport statistics\nimport sys\nfrom pathlib import Path\n\nscratch = Path(__file__).resolve().parent\nrepo = Path.cwd()\nsys.path.insert(0, str(repo / \"scripts\"))\nfrom nested_baking_workloads import benchmark_lock, file_digest, run_workloads, stage_cli, write_json\n\nparser = argparse.ArgumentParser()\nparser.add_argument(\"kind\", choices=[\"native\", \"stats\"])\nparser.add_argument(\"--smoke\", action=\"store_true\")\nargs = parser.parse_args()\nmanifest = repo / \"benchmark/optimization/results/20261126-default-3m/measurements.json\"\ngroups = json.loads(manifest.read_text())[\"groups\"]\ncases = [c for group in groups.values() for c in group]\nassert len(cases) == 17\narms = [\"Baseline\", \"Minimal\"]\nrounds = 5 if args.kind == \"native\" else 1\nif args.smoke:\n    arms, rounds = [\"Baseline\"], 1\ncli = {}\nhashes = {}\nfor arm in arms:\n    dylib = scratch / f\"{args.kind}-{arm}/libfibercpu.dylib\"\n    hashes[arm] = file_digest(dylib)\n    cli[arm] = stage_cli(Path(\"/tmp/fiber-main-managed-b2\"), scratch / f\"cli-{args.kind}-{arm}\", dylib)\ncfg = {\"rootfs\": str(scratch / \"rootfs\"), \"guest\": \"aarch64\", \"dotnet\": str(scratch / \"dotnet-benchmark\"),\n       \"workload_timeout\": 180}\ndata = {\"manifest\": str(manifest.relative_to(repo)), \"manifest_sha256\": file_digest(manifest),\n        \"native_sha256\": hashes, \"cli_sha256\": file_digest(cli[\"Baseline\"]),\n        \"guest_jit\": \"off\", \"block_cache_mib\": 64, \"guest_memory_gib\": 1,\n        \"host_dotnet_tiered_compilation\": False, \"rounds\": []}\noutput = scratch / (f\"{args.kind}-smoke.json\" if args.smoke else f\"{args.kind}-results.json\")\norders = [(0, 1), (1, 0)] * 2 + [(0, 1)]\nfor n in range(rounds):\n    order = [arms[i] for i in orders[n] if i < len(arms)]\n    row = {\"round\": n + 1, \"order\": order, \"arms\": {}}\n    with benchmark_lock(\"/tmp/x86emu-agsci-benchmark.lock\"):\n        for arm in order:\n            log = scratch / f\"workloads-{args.kind}-{arm}-{n + 1}.log\"\n            times = run_workloads(cfg, cli[arm], cases, log, native_defaults=True, jit_mode=\"off\")\n            arm_row = {\"seconds\": times, \"sha256\": {case[\"id\"]: case[\"sha256\"] for case in cases}}\n            if args.kind == \"stats\":\n                counts = re.findall(r\"^intra_block_cache (\\d+) (\\d+)$\", log.read_text(), re.M)\n                processes = [{\"blocks\": int(blocks), \"bytes\": int(size)} for blocks, size in counts]\n                if not processes:\n                    raise RuntimeError(f\"missing cache counters: {log}\")\n                blocks = sum(process[\"blocks\"] for process in processes)\n                requested_bytes = sum(process[\"bytes\"] for process in processes)\n                arm_row.update(blocks=blocks, bytes=requested_bytes, mean_bytes=requested_bytes / blocks,\n                               allocation_totals_by_process=processes)\n            row[\"arms\"][arm] = arm_row\n            print(f\"Round {n + 1}, {arm}: {len(times)} outputs verified, {sum(times.values()):.4f} s total\", flush=True)\n    data[\"rounds\"].append(row)\n    write_json(output, data)\ndata[\"verified_outputs\"] = len(cases) * len(arms) * rounds\nif args.kind == \"native\":\n    data[\"comparisons\"] = {}\n    for arm in arms[1:]:\n        speedups = {}\n        rows = {}\n        for panel, members in groups.items():\n            for case in members:\n                name = case[\"id\"]\n                before = [r[\"arms\"][\"Baseline\"][\"seconds\"][name] for r in data[\"rounds\"]]\n                after = [r[\"arms\"][arm][\"seconds\"][name] for r in data[\"rounds\"]]\n                speedups[name] = statistics.median(a / b for a, b in zip(before, after, strict=True))\n                rows[name] = {\"speedup\": speedups[name], \"baseline_ms\": statistics.median(before) * 1000 / case[\"repetitions\"],\n                              \"candidate_ms\": statistics.median(after) * 1000 / case[\"repetitions\"]}\n        data[\"comparisons\"][arm] = {\"workloads\": rows, \"panels\": {\n            **{panel: statistics.geometric_mean(speedups[c[\"id\"]] for c in members) for panel, members in groups.items()},\n            \"overall\": statistics.geometric_mean(speedups.values())}}\nwrite_json(output, data)\n",
+      "dotnet-benchmark": "#!/opt/homebrew/bin/python3\nimport os\nimport sys\n\ndotnet = \"/tmp/fiber-a64-sdk/dotnet\"\nargs = sys.argv[1:]\nindex = args.index(\"--\")\nos.environ.update(DOTNET_TieredCompilation=\"0\", FIBERCPU_DYNAMIC_SPECIALIZATION=\"0\",\n                  FIBERCPU_LINKED_BLOCK_CACHE=\"0\", FIBERCPU_LLVM_JIT=\"0\")\nos.execv(dotnet, [dotnet, *args[:index], \"-XX:BlockCacheSize=64m\", *args[index:]])\n",
+      "cache.py": "import os\nimport shutil\nimport subprocess\nfrom pathlib import Path\n\nscratch = Path(__file__).resolve().parent\nrepo = Path.cwd()\narms_by_tree = {\n    scratch: [\"Baseline\"],\n    repo: [\"Minimal\"],\n}\nfor source_dir, arms in arms_by_tree.items():\n    source = source_dir / \"libfibercpu/src/mem/arm_mmu.cpp\"\n    original = source.read_bytes()\n    patched = original.decode().replace(\n        '#include \"mmu.h\"',\n        '#include \"mmu.h\"\\n\\n#include <atomic>\\n#include <cstdio>')\n    patched = patched.replace(\n        'namespace fiberish::mem {',\n        '''namespace fiberish::mem {\nnamespace {\nstruct BlockAllocationTotals {\n    std::atomic<unsigned long long> blocks{0};\n    std::atomic<unsigned long long> bytes{0};\n\n    ~BlockAllocationTotals() {\n        std::fprintf(stderr, \"intra_block_cache %llu %llu\\\\n\", blocks.load(), bytes.load());\n    }\n};\nBlockAllocationTotals allocations;\n}  // namespace\n''')\n    location = '    cache.NoteAllocatedBlockBytes(size);'\n    assert patched.count(location) == 1\n    patched = patched.replace(location, location + '''\n    allocations.blocks.fetch_add(1, std::memory_order_relaxed);\n    allocations.bytes.fetch_add(size, std::memory_order_relaxed);''')\n    try:\n        source.write_text(patched)\n        for arm in arms:\n            directory = scratch / f\"native-{arm}\"\n            library = directory / \"libfibercpu.dylib\"\n            backup = scratch / \"perf-libs\" / f\"{arm}.dylib\"\n            backup.parent.mkdir(exist_ok=True)\n            shutil.copy2(library, backup)\n            try:\n                with (scratch / f\"stats-build-{arm}.log\").open(\"wb\") as log:\n                    subprocess.run([\"cmake\", \"--build\", directory, \"-j\", \"4\", \"--target\", \"fibercpu\"],\n                                   stdout=log, stderr=subprocess.STDOUT, check=True)\n                stats_dir = scratch / f\"stats-{arm}\"\n                stats_dir.mkdir(exist_ok=True)\n                shutil.copy2(library, stats_dir / library.name)\n            finally:\n                shutil.copy2(backup, library)\n    finally:\n        source.write_bytes(original)\n        os.utime(source, None)\n",
+      "audit.py": "import json\nimport re\nimport subprocess\nimport sys\nfrom pathlib import Path\n\nllvm = Path(\"/opt/homebrew/opt/llvm/bin\")\n\ndef audit(lib):\n    symbols = subprocess.check_output([llvm / \"llvm-nm\", \"--defined-only\", \"--demangle\", lib], text=True)\n    addresses = set()\n    conditions = {}\n    symbol_counts = {\"dispatch_wrappers\": 0, \"baked_wrappers\": 0}\n    for line in symbols.splitlines():\n        symbol = re.match(r\"^([0-9a-f]+) [tT] (.+)\", line)\n        if not symbol:\n            continue\n        address, name = int(symbol[1], 16), symbol[2]\n        addresses.add(address)\n        if \"::aarch64::detail::DispatchWrapper<\" in name:\n            symbol_counts[\"dispatch_wrappers\"] += 1\n            if \"::BakedLogic<\" in name:\n                symbol_counts[\"baked_wrappers\"] += 1\n        handler = re.search(r\"::IntraBlockCondition<(\\d+)u, (true|false)>\", name)\n        if handler:\n            conditions[address] = {\"condition\": int(handler[1]), \"direction\": \"backward\" if handler[2] == \"true\"\n                                   else \"forward\", \"address\": f\"0x{address:x}\", \"instructions\": [],\n                                   \"calls\": [], \"stack_pointer_instructions\": []}\n    size = subprocess.check_output([llvm / \"llvm-size\", \"--format=sysv\", lib], text=True)\n    if conditions:\n        process = subprocess.Popen(\n            [llvm / \"llvm-objdump\", \"--disassemble\", \"--no-show-raw-insn\", \"--section=__text\", lib],\n            stdout=subprocess.PIPE, text=True,\n        )\n        current = None\n        for line in process.stdout:\n            instruction = re.match(r\"\\s*([0-9a-f]+):\\s+(\\S+)(?:\\s+(.*))?\", line)\n            if not instruction:\n                continue\n            address = int(instruction[1], 16)\n            if address in addresses:\n                current = conditions.get(address)\n            if current is None:\n                continue\n            opcode, operands = instruction[2], instruction[3] or \"\"\n            assembly = f\"{address:x}: {opcode} {operands}\".rstrip()\n            current[\"instructions\"].append(assembly)\n            if opcode in {\"bl\", \"blr\", \"blraa\", \"blrab\", \"blraaz\", \"blrabz\"}:\n                current[\"calls\"].append(assembly)\n            if re.search(r\"\\b(?:sp|wsp)\\b\", operands):\n                current[\"stack_pointer_instructions\"].append(assembly)\n        assert process.wait() == 0\n    handlers = sorted(conditions.values(), key=lambda h: (h[\"direction\"], h[\"condition\"]))\n    return {\"text_bytes\": int(re.search(r\"__text\\s+(\\d+)\", size)[1]), **symbol_counts,\n            \"intra_handlers\": handlers}\n\nbaseline, candidate = (audit(lib) for lib in sys.argv[1:])\nhandlers = candidate[\"intra_handlers\"]\nassert not baseline[\"intra_handlers\"]\nassert {(h[\"direction\"], h[\"condition\"]) for h in handlers} == {\n    (direction, condition) for direction in (\"forward\", \"backward\") for condition in range(14)}\nassert len(handlers) == 28\nassert all(h[\"instructions\"] and not h[\"calls\"] and not h[\"stack_pointer_instructions\"] for h in handlers)\nassert baseline[\"baked_wrappers\"] == candidate[\"baked_wrappers\"]\nprint(json.dumps({\"Baseline\": baseline, \"Minimal\": candidate}, indent=2))\n",
+      "wasm.cjs": "const fs = require('node:fs');\nconst { createHash } = require('node:crypto');\nconst zlib = require('node:zlib');\nconst results = {};\nfor (const path of process.argv.slice(2)) {\n  const bytes = fs.readFileSync(path);\n  if (!WebAssembly.validate(bytes)) throw new Error(`Invalid WebAssembly: ${path}`);\n  const module = new WebAssembly.Module(bytes);\n  const exports = WebAssembly.Module.exports(module).map(x => x.name);\n  for (const name of ['X86_Create', 'X86_Destroy', 'X86_Run', 'AArch64_Reset', 'AArch64_Run']) {\n    if (!exports.includes(name)) throw new Error(`Missing WebAssembly export: ${name}`);\n  }\n  let offset = 8;\n  const sections = {};\n  while (offset < bytes.length) {\n    const id = bytes[offset++];\n    let size = 0;\n    let shift = 0;\n    let byte;\n    do {\n      byte = bytes[offset++];\n      size += (byte & 127) * 2**shift;\n      shift += 7;\n    } while (byte & 128);\n    sections[id] = size;\n    offset += size;\n  }\n  const br = zlib.brotliCompressSync(bytes, {params: {[zlib.constants.BROTLI_PARAM_QUALITY]: 11}});\n  if (!bytes.equals(zlib.brotliDecompressSync(br))) throw new Error(`Brotli round trip failed: ${path}`);\n  const key = require('node:path').basename(path, '.wasm');\n  results[key] = {raw_bytes: bytes.length, code_bytes: sections[10], data_bytes: sections[11],\n    elem_bytes: sections[9], brotli_11_bytes: br.length, sha256: createHash('sha256').update(bytes).digest('hex'),\n    node_validated: true, brotli_round_trip: true};\n}\nconsole.log(JSON.stringify(results, null, 2));\n"
+    }
+  }
+}

@@ -213,9 +213,36 @@ void switch_address_space() {
 }
 #endif
 
+void self_modifying_condition_loop() {
+    constexpr char Options[] = "JitMode=off";
+    char error[256]{};
+    auto* context = X86_CreateRun(Options, sizeof(Options), error, sizeof(error));
+    assert(context);
+    auto* state = X86_CreateForRun(context);
+    assert(state);
+    AArch64_Reset(state);
+    alignas(PageSize) std::array<uint8_t, PageSize> code{};
+    put(code.data(), 0x91000400u);      // add x0, x0, #1
+    put(code.data() + 4, 0xf1000404u);  // subs x4, x0, #1
+    put(code.data() + 8, 0x54000040u);  // b.eq HighPc + 16
+    put(code.data() + 12, 0xb9000041u); // str w1, [x2]
+    put(code.data() + 16, 0x54ffff85u); // b.pl HighPc
+    put(code.data() + 20, 0xd4000001u); // svc #0
+    assert(AArch64_MemMapHostPage(state, HighPc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, Alias, code.data(), 3));
+    AArch64_RegWrite(state, 1, 0xd503201f); // replace the backedge with nop
+    AArch64_RegWrite(state, 2, Alias + 16);
+    run(state, HighPc, 12);
+    assert(AArch64_RegRead(state, 0) == 2 && AArch64_RegRead(state, 32) == HighPc + 24);
+    assert(AArch64_MemIsDirty(state, Alias));
+    X86_Destroy(state);
+    X86_DestroyRun(context);
+}
+
 } // namespace
 
 int main() {
+    self_modifying_condition_loop();
     profile_block_boundaries();
 #if defined(__unix__) || defined(__APPLE__)
     fault_unmaps_executable_backing();

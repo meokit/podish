@@ -1,5 +1,6 @@
 #include "aarch64/aarch64.h"
 #include "aarch64/baked.h"
+#include "aarch64/compare_branch.h"
 #include "aarch64/lowering.h"
 
 #include <algorithm>
@@ -1906,7 +1907,8 @@ bool ExhaustiveCompactBitfieldOperands() {
 }
 
 struct CachedBacking : Backing {
-    alignas(detail::BasicBlock) std::array<std::array<std::byte, 1024>, 4> storage;
+    static constexpr auto MaxBlockBytes = detail::BasicBlock::CalculateSize(2 * detail::BlockMax, true, false, 0);
+    alignas(detail::BasicBlock) std::array<std::array<std::byte, MaxBlockBytes>, 4> storage;
     std::array<detail::BasicBlock*, 4> blocks{};
     std::array<size_t, 4> sizes{};
     unsigned allocations = 0;
@@ -1934,6 +1936,140 @@ struct CachedBacking : Backing {
         return memory;
     }
 };
+
+#if FIBERCPU_AARCH64_TAIL_DISPATCH
+bool IntraBlockConditionsForward() {
+    using namespace detail;
+    constexpr uint32_t Eq = 0x54000080;   // b.eq Base + 16
+    constexpr uint32_t Wide = 0xb2410043; // orr x3, x2, #0x8000000000000000
+    constexpr uint32_t Cbz = 0xb4000040;  // cbz x0, Base + 24
+    constexpr uint32_t Tbnz = 0x37000021; // tbnz w1, #0, Base + 24
+    constexpr uint32_t Svc = 0xd4000001;
+    constexpr auto baked_cbz = GetBakedHandler<CanonicalizeBakedWord(DecodeFields(Cbz))>();
+    constexpr auto baked_tbnz = GetBakedHandler<CanonicalizeBakedWord(DecodeFields(Tbnz))>();
+    const Profile baked{.resolve = [](const DecodedInstruction& op, bool) -> HandlerFunc {
+        if (op.word == Eq)
+            return GetBakedHandler<CanonicalizeBakedWord(DecodeFields(Eq))>();
+        if (op.word == Cbz)
+            return baked_cbz;
+        if (op.word == Tbnz)
+            return baked_tbnz;
+        return nullptr;
+    }};
+    for (const auto& profile : {Profile{}, baked}) {
+        CachedBacking backing;
+        backing.Code(Base, {Eq, Wide, NopWord, 0x91000484, Cbz, Tbnz, Svc}); // add x4, x4, #1
+        for (const bool taken : {true, false}) {
+            State state{};
+            state.pc = Base;
+            state.nzcv = taken ? Zero : 0;
+            state.x[0] = 1;
+            const auto result = Run(state, backing.Callbacks(), 7, profile);
+            if (result.reason != Stop::Syscall || result.executed != (taken ? 4u : 7u) || state.pc != Base + 28 ||
+                state.x[4] != !taken || state.x[3] != (taken ? 0 : uint64_t{1} << 63))
+                return false;
+        }
+        if (backing.allocations != 1)
+            return false;
+        const auto* first = backing.blocks[0]->FirstOp();
+        const auto* cbz = first->LastOp(4);
+        const auto* tbnz = cbz->NextOp();
+        if (first->Has(HasDataSlot) || first->Has(HasBranchLink) || first->BranchSuffix() != 6 ||
+            first->IntraBlockForwardDelta() != 3 || first->IntraBlockUnits() != 4 ||
+            first->Advance(first->IntraBlockUnits()) != cbz || !first->NextOp()->Has(HasDataSlot) ||
+            !cbz->Has(HasBranchLink) || !cbz->Has(HasDataSlot) || !tbnz->Has(HasBranchLink) || !tbnz->Has(HasDataSlot))
+            return false;
+        if (profile.resolve && (cbz->handler != baked_cbz || tbnz->handler != baked_tbnz))
+            return false;
+    }
+
+    CachedBacking folded;
+    folded.Code(Base, {0x54000020, NopWord, Svc}); // b.eq to an absorbed NOP
+    State state{};
+    state.pc = Base;
+    state.nzcv = Zero;
+    const auto result = Run(state, folded.Callbacks(), 3);
+    const auto* branch = folded.blocks[0]->FirstOp();
+    return result.reason == Stop::Syscall && result.executed == 3 && folded.allocations == 2 &&
+           branch->Has(HasDataSlot) && branch->Has(HasBranchLink);
+}
+
+bool IntraBlockConditionBudgets() {
+    using namespace detail;
+    for (const unsigned target : {0u, 1u, 3u}) {
+        const auto backedge = 0x54000001u | (((target - 3) & 0x7ffffu) << 5); // b.ne to target
+        for (unsigned budget = 1; budget <= 128; ++budget) {
+            CachedBacking backing;
+            backing.Code(Base, {0x91000484, 0x910004e7, 0xf1000400, backedge, 0xd4000001});
+            State threaded{}, scalar{};
+            threaded.pc = scalar.pc = Base;
+            threaded.x[0] = scalar.x[0] = 30;
+            const auto actual = Run(threaded, backing.Callbacks(), budget);
+            const auto expected = Run(scalar, backing.Backing::Callbacks(false), budget);
+            if (actual.reason != expected.reason || actual.executed != expected.executed ||
+                actual.address != expected.address || threaded.pc != scalar.pc || threaded.x != scalar.x ||
+                threaded.nzcv != scalar.nzcv)
+                return false;
+            const auto* first = backing.blocks[0]->FirstOp();
+            const auto* branch = first->LastOp(4);
+            if (branch->Has(HasDataSlot) || branch->Has(HasBranchLink) || branch->IntraBlockTarget() != target ||
+                branch->IntraBlockBackwardCharge() != 4 - target || branch->BranchSuffix() != 1 ||
+                branch->Advance(branch->IntraBlockUnits()) != first->LastOp(target + 1))
+                return false;
+        }
+    }
+
+    CachedBacking longest;
+    for (unsigned i = 0; i < BlockMax - 1; ++i)
+        longest.Put(Base + i * 4, 0xb2410043);          // wide logical immediate
+    longest.Put(Base + (BlockMax - 1) * 4, 0x54fffc21); // b.ne Base
+    State state{};
+    state.pc = Base;
+    const auto result = Run(state, longest.Callbacks(), 64, {}, BudgetMode::Block);
+    const auto* branch = longest.blocks[0]->FirstOp()->LastOp(BlockMax);
+    return result.reason == Stop::Budget && result.executed == 64 && state.pc == Base && longest.allocations == 1 &&
+           branch->IntraBlockUnits() == -62 && branch->IntraBlockBackwardCharge() == 32;
+}
+
+bool IntraBlockConditionsPreserveFusions() {
+    using namespace detail;
+    constexpr uint32_t Add = 0x91000400;      // add x0, x0, #1
+    constexpr uint32_t Cmp = 0xf1000c1f;      // cmp x0, #3
+    constexpr uint32_t Backedge = 0x54ffffc3; // b.lo Base
+    constexpr uint32_t Key = 0x54000003;
+    const Profile baked_pair{.resolve_pair = [](uint32_t first, uint32_t second, uint32_t dead) {
+        return first == Cmp && second == Key ? BindBakedFusion<Cmp, Key>(dead) : HandlerFunc{};
+    }};
+    const Profile baked_sequence{
+        .resolve_sequence = [](const uint32_t* words, unsigned count, unsigned* matched, uint32_t dead) {
+            if (count < 3 || words[0] != Add || words[1] != Cmp || words[2] != Key)
+                return HandlerFunc{};
+            *matched = 3;
+            return BindBakedFusion<Add, Cmp, Key>(dead);
+        }};
+    for (const auto profile : {Profile{}, baked_pair, baked_sequence}) {
+        CachedBacking backing;
+        backing.Code(Base, {Add, Cmp, Backedge, 0xd4000001});
+        State state{};
+        state.pc = Base;
+        const auto result = Run(state, backing.Callbacks(), 64, profile);
+        if (result.reason != Stop::Syscall || result.executed != 10 || state.pc != Base + 16 || state.x[0] != 3)
+            return false;
+        const auto* first = backing.blocks[0]->FirstOp();
+        const auto* compare = first->NextOp();
+        const auto* branch = compare->NextOp();
+        if (!branch->Has(HasDataSlot) || !branch->Has(HasBranchLink) || GetExtraOperands(*branch).primary != Base)
+            return false;
+        if (profile.resolve_sequence && (first->Span() != 3 || first->handler != BindBakedFusion<Add, Cmp, Key>(0)))
+            return false;
+        if (profile.resolve_pair && (compare->Span() != 2 || compare->handler != BindBakedFusion<Cmp, Key>(0)))
+            return false;
+        if (!profile.resolve_pair && compare->handler != LowerCompareBranch(Decode(Cmp), Decode(Backedge)))
+            return false;
+    }
+    return true;
+}
+#endif
 
 bool CompactSlotsAndFoldedNopBudgets() {
     constexpr uint32_t Add = 0x91000421; // add x1, x1, #1
@@ -2350,6 +2486,9 @@ int main() {
 #if FIBERCPU_AARCH64_TAIL_DISPATCH
         {"pin-free dispatch preserves live pins on TLB hits, scalar replay and block exits",
          PinFreeDispatchKeepsLivePins()},
+        {"local B.cond forward dispatch preserves folded NOPs and baked CBZ/TBNZ", IntraBlockConditionsForward()},
+        {"local B.cond backedges preserve exact and block budget accounting", IntraBlockConditionBudgets()},
+        {"local B.cond selection preserves baked and lowered branch fusions", IntraBlockConditionsPreserveFusions()},
 #endif
         {"fused PC-relative address, link and conditional branch use each member PC", FusedPCRelativeMembers()},
         {"fused load fault and instruction refetch", FusedLoadRefetch()},

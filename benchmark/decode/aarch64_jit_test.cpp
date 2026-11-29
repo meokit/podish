@@ -328,6 +328,24 @@ void CheckConditionalFallthrough(EmuState* state, bool region) {
     AArch64_MemUnmap(state, Pc, PageBytes);
 }
 
+void CheckLocalConditionLayout(EmuState* state) {
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    Put(code.data(), std::array{0x54000040u,   // b.eq Pc + 8
+                                0x91000442u,   // add x2, x2, #1
+                                0xf1000400u,   // subs x0, x0, #1
+                                0x54ffffa1u,   // b.ne Pc
+                                0x14000000u}); // b .
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    state->arm->nzcv = 0;
+    WaitForJit(state, Pc, 64, code.data(), 1);
+    const auto* block = Lookup(state, Pc, code.data());
+    const auto* forward = block->FirstOp();
+    const auto* backward = forward->LastOp(4);
+    assert(forward->Has(HasDataSlot) && forward->Has(HasBranchLink) && GetExtraOperands(*forward).primary == Pc + 8);
+    assert(backward->Has(HasDataSlot) && backward->Has(HasBranchLink) && GetExtraOperands(*backward).primary == Pc);
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
 void CheckRegionOverlappingFallthrough(EmuState* state) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
     Put(code.data(), std::array{0xb4000200u,   // cbz x0, Pc+0x40
@@ -683,6 +701,7 @@ int main(int argc, char**) {
     CheckLoop(state, region);
     CheckBudgetModes(state, region);
     CheckConditionalFallthrough(state, region);
+    CheckLocalConditionLayout(state);
     CheckMemory(state);
     CheckCompactSlots(state);
     CheckRegisterAndRefetch(state, region);

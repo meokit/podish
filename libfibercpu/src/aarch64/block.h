@@ -33,6 +33,11 @@ struct alignas(16) DecodedOp {
     mutable uint64_t payload = 0;
 
     static constexpr unsigned BranchSuffixShift = 46;
+    // Compact B.cond carries a signed slot delta, budget adjustment, and
+    // target ordinal. A backward branch stores its cycle length minus one.
+    static constexpr unsigned IntraBlockUnitsBits = 7;
+    static constexpr unsigned IntraBlockBudgetBits = 5;
+    static constexpr unsigned IntraBlockTargetShift = IntraBlockUnitsBits + IntraBlockBudgetBits;
     static constexpr unsigned SpanShift = 51;
     static constexpr unsigned FlagsShift = 56;
     static constexpr unsigned GuestIndexShift = 59;
@@ -46,6 +51,16 @@ struct alignas(16) DecodedOp {
     static_assert(BlockMax - 1 <= SpanMask && MaxBakedFusionLength <= BlockMax);
     static_assert((HasDataSlot | RetainsPage | HasBranchLink) <= FlagsMask);
     static_assert(BranchSuffixShift >= 32);
+    static_assert(IntraBlockTargetShift + 5 <= BranchSuffixShift);
+    static_assert(2 * (BlockMax - 1) < (1u << (IntraBlockUnitsBits - 1)));
+    static_assert(BlockMax <= (1u << IntraBlockBudgetBits));
+
+    static constexpr uint64_t PackIntraBlockOperands(int units, unsigned budget, unsigned target) {
+        assert(target <= GuestIndexMask && budget < (1u << IntraBlockBudgetBits));
+        assert(units >= -(1 << (IntraBlockUnitsBits - 1)) && units < (1 << (IntraBlockUnitsBits - 1)));
+        return (unsigned(units) & ((1u << IntraBlockUnitsBits) - 1)) | (budget << IntraBlockUnitsBits) |
+               (target << IntraBlockTargetShift);
+    }
 
     static constexpr uint64_t Pack(uint64_t operands, unsigned ordinal, uint8_t flags, uint8_t span,
                                    unsigned branch_suffix) {
@@ -61,10 +76,20 @@ struct alignas(16) DecodedOp {
     unsigned GuestIndex() const { return payload >> GuestIndexShift; }
     unsigned Span() const { return ((payload >> SpanShift) & SpanMask) + 1; }
     unsigned BranchSuffix() const { return (payload >> BranchSuffixShift) & BranchSuffixMask; }
+    int IntraBlockUnits() const {
+        constexpr unsigned shift = 32 - IntraBlockUnitsBits;
+        return int32_t(uint32_t(payload) << shift) >> shift;
+    }
+    unsigned IntraBlockForwardDelta() const {
+        return (payload >> IntraBlockUnitsBits) & ((1u << IntraBlockBudgetBits) - 1);
+    }
+    unsigned IntraBlockBackwardCharge() const { return IntraBlockForwardDelta() + 1; }
+    unsigned IntraBlockTarget() const { return (payload >> IntraBlockTargetShift) & GuestIndexMask; }
     bool Has(SlotFlag flag) const { return (payload >> FlagsShift) & flag; }
 
-    const DecodedOp* Advance(unsigned units) const {
-        return reinterpret_cast<const DecodedOp*>(reinterpret_cast<const std::byte*>(this) + units * sizeof(DecodedOp));
+    const DecodedOp* Advance(int units) const {
+        return reinterpret_cast<const DecodedOp*>(reinterpret_cast<const std::byte*>(this) +
+                                                  units * int(sizeof(DecodedOp)));
     }
 
     template <bool wide>

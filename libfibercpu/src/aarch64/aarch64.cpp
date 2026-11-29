@@ -159,6 +159,41 @@ namespace {
 
 using namespace detail;
 
+#if FIBERCPU_AARCH64_TAIL_DISPATCH
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+[[gnu::cold, gnu::noinline]]
+#endif
+FIBERCPU_AARCH64_HANDLER_ABI int64_t ExitIntraBlockBranch(A64_HANDLER_PARAMS) {
+    CommitDispatchState(state, state.last_block->start_pc() + uint64_t{current->IntraBlockTarget()} * 4,
+                        flags_cache A64_HANDLER_PIN_ARGS);
+    state.active_run->exit = {};
+    return instr_limit + current->BranchSuffix();
+}
+
+template <unsigned condition, bool backward>
+FIBERCPU_AARCH64_HANDLER_ABI int64_t IntraBlockCondition(A64_HANDLER_PARAMS) {
+    if (ConditionHolds(flags_cache, condition)) {
+        if constexpr (backward) {
+            if (instr_limit < 0) [[unlikely]] {
+                ATTR_MUSTTAIL return ExitIntraBlockBranch(A64_HANDLER_ARGS);
+            }
+            instr_limit -= current->IntraBlockBackwardCharge();
+        } else {
+            instr_limit += current->IntraBlockForwardDelta();
+        }
+        A64_DISPATCH_NEXT(current->Advance(current->IntraBlockUnits()));
+    }
+    A64_DISPATCH_NEXT(current->NextOp<false>());
+}
+
+template <bool backward, size_t... condition>
+constexpr auto IntraBlockConditionVariants(std::index_sequence<condition...>) {
+    return std::array<HandlerFunc, sizeof...(condition)>{&IntraBlockCondition<condition, backward>...};
+}
+#endif
+
 using Resolver = decltype(Profile::resolve);
 
 constexpr bool UsesRawWordOperands(Kind kind) {
@@ -276,6 +311,71 @@ std::byte* WriteDecodedSlot(std::byte* bytes, const DecodedOpBinding& binding, u
     return bytes + sizeof(DecodedOp);
 }
 
+#if FIBERCPU_AARCH64_TAIL_DISPATCH
+bool IsFusedCondition(const DecodedOpBinding* decoded, unsigned index) {
+    const auto& branch = decoded[index];
+    unsigned head = index;
+    // A baked fusion can start at any preceding contiguous, followable slot.
+    while (head && decoded[head - 1].can_follow && decoded[head - 1].ordinal + 1 == decoded[head].ordinal) {
+        --head;
+        if (head + decoded[head].span > index) return true;
+    }
+    if (head == index) return false;
+    const auto& previous = decoded[index - 1];
+    // LowerCompareBranch leaves its head at span one.
+    return previous.handler == LowerCompareBranch(previous.op, branch.op);
+}
+
+uint32_t SelectIntraBlockConditions(uint32_t bcond_mask, DecodedOpBinding* decoded, unsigned slot_count, uint64_t pc,
+                                    unsigned count) {
+    constexpr auto conditions = std::make_index_sequence<ConditionalBranchCount>{};
+    constexpr auto forward = IntraBlockConditionVariants<false>(conditions);
+    constexpr auto backward = IntraBlockConditionVariants<true>(conditions);
+    uint32_t selected = 0;
+    while (bcond_mask) {
+        const unsigned i = std::countr_zero(bcond_mask);
+        bcond_mask &= bcond_mask - 1;
+        auto& branch = decoded[i];
+        if (branch.op.target_pc < pc || branch.op.target_pc >= pc + count * 4) continue;
+        const unsigned target = unsigned((branch.op.target_pc - pc) / 4);
+        // The slot index can be smaller than its ordinal when NOPs are folded.
+        unsigned target_slot = std::min(target, slot_count - 1);
+        while (decoded[target_slot].ordinal > target) --target_slot;
+        if (decoded[target_slot].ordinal != target || IsFusedCondition(decoded, i)) continue;
+        branch.handler = (target > branch.ordinal ? forward : backward)[branch.op.shift];
+        branch.flags &= ~(HasDataSlot | HasBranchLink);
+        selected |= uint32_t{1} << i;
+    }
+    return selected;
+}
+
+std::byte* WriteIntraBlockSlots(std::byte* bytes, const DecodedOpBinding* decoded, unsigned slot_count, uint64_t pc,
+                                unsigned count, uint32_t selected) {
+    std::array<int, BlockMax> unit_offsets;
+    int units = 0;
+    for (unsigned i = 0; i < slot_count; ++i) {
+        unit_offsets[decoded[i].ordinal] = units;
+        units += 1 + decoded[i].Has(HasDataSlot);
+    }
+    for (unsigned i = 0; i < slot_count; ++i) {
+        const auto& slot = decoded[i];
+        if (!(selected & (uint32_t{1} << i))) {
+            bytes = WriteDecodedSlot(bytes, slot, pc, count);
+            continue;
+        }
+        const unsigned target = unsigned((slot.op.target_pc - pc) / 4);
+        const unsigned budget = target > slot.ordinal ? target - slot.ordinal - 1 : slot.ordinal - target;
+        const auto operands =
+            DecodedOp::PackIntraBlockOperands(unit_offsets[target] - unit_offsets[slot.ordinal], budget, target);
+        new (bytes) DecodedOp{
+            .handler = slot.handler,
+            .payload = DecodedOp::Pack(operands, slot.ordinal, slot.flags, slot.span, count - slot.ordinal - 1)};
+        bytes += sizeof(DecodedOp);
+    }
+    return bytes;
+}
+#endif
+
 const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Profile& profile, const Memory& memory
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
                               ,
@@ -324,6 +424,9 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
     if (memory.retain_region_context) fallthrough_limit = 1;
 #endif
     unsigned continued_branches = 0;
+#if FIBERCPU_AARCH64_TAIL_DISPATCH
+    uint32_t bcond_mask = 0;
+#endif
     while (count < limit) {
         uint32_t raw_word;
         std::memcpy(&raw_word, code + count * 4, sizeof(raw_word));
@@ -339,6 +442,10 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
         slot.ordinal = ordinal;
         BindBlockOperands(slot.op, pc + ordinal * 4);
         if (!slot.can_follow) {
+#if FIBERCPU_AARCH64_TAIL_DISPATCH
+            if (slot.op.kind == Kind::BranchCondition && slot.op.shift < ConditionalBranchCount)
+                bcond_mask |= uint32_t{1} << (slot_count - 1);
+#endif
             if (!IsConditionalBranch(slot.op.kind) || continued_branches == fallthrough_limit) break;
             ++continued_branches;
         }
@@ -403,38 +510,61 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
     const bool retain_region_context = false;
 #endif
     const bool has_sentinel = decoded[slot_count - 1].op.kind != Kind::BranchImmediate;
-    const auto size =
-        BasicBlock::CalculateSize(units, has_sentinel, retain_region_context, has_inline_words ? count : 0);
+    const auto store = [&]<bool compact>(uint32_t selected = 0) -> const BasicBlock* {
+        const unsigned stored_units = units - (compact ? std::popcount(selected) : 0);
+        const auto size =
+            BasicBlock::CalculateSize(stored_units, has_sentinel, retain_region_context, has_inline_words ? count : 0);
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
-    auto* storage = memory.allocate_block ? memory.allocate_block(memory.context, size, pc)
-                                          : local->pool.allocate(size, alignof(BasicBlock));
+        auto* storage = memory.allocate_block ? memory.allocate_block(memory.context, size, pc)
+                                              : local->pool.allocate(size, alignof(BasicBlock));
 #else
-    auto* storage = memory.allocate_block(memory.context, size, pc);
+        auto* storage = memory.allocate_block(memory.context, size, pc);
 #endif
-    if (!storage) return nullptr;
-    auto& block = *new (storage) BasicBlock;
-    block.header.chain = BasicBlockChainPrefix::Pack(pc, count, retain_region_context);
-    block.sentinel_slot_index = uint8_t(units);
-    block.flags =
-        (has_sentinel ? BasicBlock::HasSentinelFlag : 0) | (has_inline_words ? BasicBlock::HasInlineWordsFlag : 0);
-    block.executable_page = executable;
+        if (!storage) return nullptr;
+        auto& block = *new (storage) BasicBlock;
+        block.header.chain = BasicBlockChainPrefix::Pack(pc, count, retain_region_context);
+        block.sentinel_slot_index = uint8_t(stored_units);
+        block.flags =
+            (has_sentinel ? BasicBlock::HasSentinelFlag : 0) | (has_inline_words ? BasicBlock::HasInlineWordsFlag : 0);
+        block.executable_page = executable;
 
-    auto* bytes = reinterpret_cast<std::byte*>(&block + 1);
-    for (unsigned i = 0; i < slot_count; ++i) bytes = WriteDecodedSlot(bytes, decoded[i], pc, count);
-    if (has_sentinel)
-        new (bytes) DecodedOp{.handler = GetExitHandlerFallthrough(), .payload = BlockLink(&BasicBlock::Invalid)};
-    if (retain_region_context) block.SetRegionContext(nullptr);
-    if (has_inline_words) std::memcpy(const_cast<uint32_t*>(block.Words()), words.data(), count * sizeof(uint32_t));
-    block.header.entry = block.FirstOp()->handler;
-#if FIBERCPU_AARCH64_UNMANAGED_CACHE
-    if (memory.cache_block)
-        memory.cache_block(memory.context, &block);
-    else
-        local->by_pc[pc] = &block;
-#else
-    memory.cache_block(memory.context, &block);
+        auto* bytes = reinterpret_cast<std::byte*>(&block + 1);
+#if FIBERCPU_AARCH64_TAIL_DISPATCH
+        if constexpr (compact) {
+            bytes = WriteIntraBlockSlots(bytes, decoded.data(), slot_count, pc, count, selected);
+        } else
 #endif
-    return &block;
+        {
+            for (unsigned i = 0; i < slot_count; ++i) bytes = WriteDecodedSlot(bytes, decoded[i], pc, count);
+        }
+        if (has_sentinel)
+            new (bytes) DecodedOp{.handler = GetExitHandlerFallthrough(), .payload = BlockLink(&BasicBlock::Invalid)};
+        if (retain_region_context) block.SetRegionContext(nullptr);
+        if (has_inline_words) std::memcpy(const_cast<uint32_t*>(block.Words()), words.data(), count * sizeof(uint32_t));
+        block.header.entry = block.FirstOp()->handler;
+#if FIBERCPU_AARCH64_UNMANAGED_CACHE
+        if (memory.cache_block)
+            memory.cache_block(memory.context, &block);
+        else
+            local->by_pc[pc] = &block;
+#else
+        memory.cache_block(memory.context, &block);
+#endif
+        return &block;
+    };
+
+#if FIBERCPU_AARCH64_TAIL_DISPATCH
+    // LLVM capture uses the wide branch layout and observes entries via links.
+    if (bcond_mask
+#if FIBERCPU_LLVM_JIT
+        && !retain_region_context && !memory.track_llvm_entries
+#endif
+    ) {
+        if (const auto selected = SelectIntraBlockConditions(bcond_mask, decoded.data(), slot_count, pc, count))
+            return store.operator()<true>(selected);
+    }
+#endif
+    return store.operator()<false>();
 }
 
 struct SingleStepResult {
