@@ -8,12 +8,29 @@
 #include <bit>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <limits>
+#if defined(__APPLE__) && !defined(INFINITY)
+// The macOS 27 SDK can omit INFINITY with a non-Apple Clang's libc++ headers.
+#define INFINITY HUGE_VALF
 #include <random>
+#undef INFINITY
+#else
+#include <random>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef FIBERCPU_TEST_ARM_LLVM
+#include "aarch64/operation_binding.h"
+#include "bindings.h"
+#include "state.h"
+
+#include <memory>
+#include <string_view>
+#endif
 
 using namespace fiberish::aarch64;
 
@@ -180,6 +197,59 @@ bool LastStateMatches(const TestCase& test, unsigned trial, const State& got, co
     return false;
 }
 
+#ifdef FIBERCPU_TEST_ARM_LLVM
+class JitCorpus {
+    static constexpr uint64_t Address(size_t index) {
+        return CodeAddress + index * 8;
+    }
+
+    alignas(4096) CodePage page_{};
+    std::unique_ptr<X86_RunContext, decltype(&X86_DestroyRun)> run_{nullptr, X86_DestroyRun};
+    std::unique_ptr<EmuState, decltype(&X86_Destroy)> cpu_{nullptr, X86_Destroy};
+
+public:
+    bool Initialize() {
+        static_assert(std::size(Cases) * 8 <= sizeof(page_));
+        for (size_t i = 0; i < std::size(Cases); ++i) {
+            detail::WriteLittle(page_.data() + i * 8, Cases[i].word);
+            detail::WriteLittle(page_.data() + i * 8 + 4, 0x17ffffffu); // b to the instruction under test
+        }
+        using namespace std::string_view_literals;
+        constexpr auto options = "JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0"sv;
+        char error[256]{};
+        run_.reset(X86_CreateRun(options.data(), options.size(), error, sizeof(error)));
+        if (!run_) {
+            std::fprintf(stderr, "Cannot create AArch64 JIT: %s\n", error);
+            return false;
+        }
+        cpu_.reset(X86_CreateForRun(run_.get()));
+        if (!cpu_)
+            return false;
+        AArch64_Reset(cpu_.get());
+        return AArch64_MemMapHostPage(cpu_.get(), CodeAddress, page_.data(), 5);
+    }
+
+    bool RunCase(const TestCase& test, unsigned trial, const State& initial, const State& expected) {
+        const auto pc = Address(size_t(&test - Cases));
+        const auto run = [&] {
+            *cpu_->arm = initial;
+            AArch64_RegWrite(cpu_.get(), 32, pc);
+            return AArch64_Run(cpu_.get(), 0, 2, 0) && cpu_->arm->pc == pc;
+        };
+        if (!trial) {
+            if (!run())
+                return false;
+            const auto* block = cpu_->mmu.lookup_arm_block(pc, page_.data());
+            if (!block || block->header.entry == block->FirstOp()->handler) {
+                std::fprintf(stderr, "%08" PRIx32 " %s did not install a JIT entry\n", test.word, test.mnemonic);
+                return false;
+            }
+        }
+        return run() && LastStateMatches(test, trial, *cpu_->arm, expected);
+    }
+};
+#endif
+
 bool RelocatedBlockOperands() {
     constexpr uint32_t adr = 0x10000000;
     constexpr uint32_t adrp = 0x90000001;
@@ -296,6 +366,12 @@ int main() {
     unsigned failing = 0;
     unsigned baked_cases = 0;
     unsigned dead_nzcv_cases = 0;
+#ifdef FIBERCPU_TEST_ARM_LLVM
+    JitCorpus jit;
+    if (!jit.Initialize())
+        return 1;
+    unsigned jit_cases = 0;
+#endif
     for (const auto& test : Cases) {
         const auto op = Decode(test.word);
         const auto binding = detail::Lower(op);
@@ -312,6 +388,10 @@ int main() {
         }
         baked_cases += test.handler != nullptr;
         dead_nzcv_cases += dead_nzcv.handler != nullptr;
+#ifdef FIBERCPU_TEST_ARM_LLVM
+        const bool jit_supported = detail::BindOperation(op).id != detail::OperationId::Unsupported;
+        jit_cases += jit_supported;
+#endif
         detail::WriteLittle(executable_page.data(), test.word);
         for (unsigned trial = 0; trial < TrialsPerCase; ++trial) {
             auto expected = MakeState(random, trial);
@@ -333,6 +413,14 @@ int main() {
                 ++failing;
                 break;
             }
+#ifdef FIBERCPU_TEST_ARM_LLVM
+            if (jit_supported && !jit.RunCase(test, trial, initial, expected)) {
+                std::fprintf(stderr, "%08" PRIx32 " %s trial %u failed through LLVM JIT\n", test.word, test.mnemonic,
+                             trial);
+                ++failing;
+                break;
+            }
+#endif
             if (test.handler) {
                 baked.pc = CodeAddress;
                 const auto baked_step = Run(baked, uncached, 1, profile);
@@ -389,5 +477,9 @@ int main() {
                 "%u baked instructions matched the same reference. %zu invalid encodings trapped in both.\n"
                 "%u dead-NZCV handlers preserved the input flags and matched all other native outputs.\n",
                 std::size(Cases), TrialsPerCase, Seed, baked_cases, std::size(InvalidCases), dead_nzcv_cases);
+#ifdef FIBERCPU_TEST_ARM_LLVM
+    std::printf("%u encodings also matched through installed LLVM JIT entries. %zu are unsupported by LLVM JIT.\n",
+                jit_cases, std::size(Cases) - jit_cases);
+#endif
     return 0;
 }

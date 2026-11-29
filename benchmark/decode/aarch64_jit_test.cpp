@@ -944,6 +944,115 @@ void CheckJitIntegerFlags(EmuState* state) {
     AArch64_MemUnmap(state, Pc, PageBytes);
 }
 
+void CheckJitFlagConsumers(EmuState* state) {
+    using namespace std::string_view_literals;
+    constexpr auto options = "JitMode=off\0"sv;
+    char error[256]{};
+    auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
+    assert(run);
+    auto* reference = X86_CreateForRun(run);
+    assert(reference);
+    AArch64_Reset(reference);
+
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    constexpr std::array producers{
+        0x2b020023u, // adds w3, w1, w2
+        0x6b020023u, // subs w3, w1, w2
+        0x3a020023u, // adcs w3, w1, w2
+        0x7a020023u, // sbcs w3, w1, w2
+        0x2b02003fu, // cmn w1, w2
+        0x7100043fu, // cmp w1, #1
+        0x6b224c3fu, // cmp w1, w2, uxtw #3
+        0x7200003fu, // tst w1, #1
+        0x6a020423u, // ands w3, w1, w2, lsl #1
+        0x6a220023u, // bics w3, w1, w2
+    };
+    constexpr auto conditions = 14u;
+    constexpr auto count = producers.size() + 2 * conditions;
+    constexpr auto steps = conditions + 3;
+    static_assert(count * steps * 4 <= PageBytes);
+    constexpr std::array<uint64_t, 9> inputs{
+        0, 1, 2, 0x7fffffff, 0x80000000, UINT32_MAX, INT64_MAX, uint64_t{1} << 63, UINT64_MAX,
+    };
+    for (auto width_bit : {0u, 0x80000000u}) {
+        for (unsigned op = 0; op < count; ++op) {
+            const auto producer = op < producers.size()
+                                      ? producers[op]
+                                      : ((op - producers.size() < conditions ? 0x7a420025u : 0x3a420825u) |
+                                         (((op - producers.size()) % conditions) << 12));
+            std::array<uint32_t, steps> words{};
+            words.front() = producer | width_bit;
+            for (unsigned cond = 0; cond < conditions; ++cond) {
+                // Rotate through CSEL, CSINC, CSINV and CSNEG.
+                words[1 + cond] =
+                    0x1a820020u | width_bit | ((cond & 1) << 10) | ((cond & 2) << 29) | (cond << 12) | (cond + 4);
+            }
+            words[steps - 2] = 0xd53b4212u; // mrs x18, nzcv
+            words.back() = 0x14000000u | ((1u - steps) & 0x03ffffffu);
+            Put(code.data() + op * steps * 4, words);
+        }
+        assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+        assert(AArch64_MemMapHostPage(reference, Pc, code.data(), 5));
+        for (unsigned op = 0; op < count; ++op) {
+            const auto pc = Pc + op * steps * 4;
+            WaitForJit(state, pc, steps, code.data(), 1);
+            for (auto left : inputs) {
+                for (auto right : inputs) {
+                    for (unsigned flags = 0; flags < 16; ++flags) {
+                        for (auto* cpu : {state, reference}) {
+                            cpu->arm->x = {};
+                            AArch64_RegWrite(cpu, 1, left);
+                            AArch64_RegWrite(cpu, 2, right);
+                            AArch64_RegWrite(cpu, 3, UINT64_MAX);
+                            cpu->arm->nzcv = flags << 28;
+                            Run(cpu, pc, steps);
+                        }
+                        assert(state->arm->pc == pc && state->arm->pc == reference->arm->pc);
+                        assert(state->arm->x == reference->arm->x && state->arm->nzcv == reference->arm->nzcv);
+                    }
+                }
+            }
+        }
+        AArch64_MemUnmap(reference, Pc, PageBytes);
+        AArch64_MemUnmap(state, Pc, PageBytes);
+    }
+    X86_Destroy(reference);
+    X86_DestroyRun(run);
+}
+
+void CheckRegionNZCVJoin(EmuState* state) {
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    Put(code.data(), std::array{0xb4000200u,                       // cbz x0, Pc + 0x40
+                                0xeb02003fu,                       // cmp x1, x2
+                                0x1400001eu});                     // b Pc + 0x80
+    Put(code.data() + 0x40, std::array{0xea02003fu, 0x1400000fu}); // tst x1, x2; b Pc + 0x80
+    Put(code.data() + 0x80, std::array{0x9a82d023u,                // csel x3, x1, x2, le
+                                       0x9a1f03e4u,                // adc x4, xzr, xzr
+                                       0x17ffffdeu});              // b Pc
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    Run(state, Pc + 0x40, 1);
+    Run(state, Pc + 0x80, 1);
+    WaitForJit(state, Pc, 6, code.data(), 3);
+
+    AArch64_RegWrite(state, 1, 4);
+    AArch64_RegWrite(state, 2, 3);
+    const auto check = [&](uint64_t entry, unsigned budget, uint32_t flags, uint64_t selected, uint64_t carry) {
+        Run(state, entry, budget);
+        assert(state->arm->pc == Pc && state->arm->nzcv == flags);
+        assert(state->arm->x[3] == selected && state->arm->x[4] == carry);
+    };
+    AArch64_RegWrite(state, 0, 1);
+    check(Pc, 6, Carry, 3, 1);
+    AArch64_RegWrite(state, 0, 0);
+    check(Pc, 6, Zero, 4, 0);
+    state->arm->nzcv = Negative;
+    check(Pc + 0x80, 3, Negative, 4, 0);
+
+    Run(state, Pc, 3);
+    assert(state->arm->pc == Pc + 0x80 && state->arm->nzcv == Zero);
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
 void CheckStandaloneReuse(EmuState* state) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
     constexpr uint64_t Other = 128;
@@ -1018,7 +1127,9 @@ int main(int argc, char** argv) {
     CheckAtomicAndSystemReplay(state);
     CheckVectorStructureReplay(state);
     CheckJitIntegerFlags(state);
+    CheckJitFlagConsumers(state);
     if (region) {
+        CheckRegionNZCVJoin(state);
         CheckMultiplePageRegions();
         CheckRegionRejectedRoot();
         CheckRegionReplay(state);

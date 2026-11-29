@@ -1138,7 +1138,8 @@ if(FIBERCPU_ENABLE_LLVM_JIT)
     target_include_directories(fibercpu SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
     target_sources(fibercpu PRIVATE src/jit/llvm_block_jit.cpp src/jit/llvm_block_memory.cpp)
     if(FIBERCPU_GUEST_AARCH64)
-        fibercpu_add_llvm_template_ir(fibercpu_arm_block_ir src/jit/llvm_arm_kernel.cpp INCLUDE_DIRS src)
+        fibercpu_add_llvm_template_ir(fibercpu_arm_block_ir src/jit/llvm_arm_kernel.cpp
+            INCLUDE_DIRS src DEFINITIONS FIBERCPU_LLVM_ARM_TEMPLATE=1)
         fibercpu_embed_llvm_template_bitcode(fibercpu_arm_block_ir "${_llvm_dir}/llvm_arm_bitcode.inc")
         target_sources(fibercpu PRIVATE src/jit/llvm_arm_ir.cpp src/jit/llvm_arm_jit.cpp)
         set_property(SOURCE src/jit/llvm_arm_ir.cpp APPEND PROPERTY COMPILE_DEFINITIONS
@@ -1238,6 +1239,20 @@ if(FIBERCPU_GUEST_AARCH64 AND FIBERCPU_TEST_AARCH64)
             set_tests_properties(aarch64_jit_region_${_arm_region_workers} PROPERTIES
                 ENVIRONMENT "FIBERCPU_LLVM_JIT_WORKERS=${_arm_region_workers}")
         endforeach()
+        if(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+            add_executable(fibercpu_aarch64_differential_test
+                ../tests/aarch64/native-differential.cpp src/aarch64/aarch64.cpp)
+            target_compile_definitions(fibercpu_aarch64_differential_test PRIVATE
+                $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>
+                FIBERCPU_AARCH64_UNMANAGED_CACHE=1 FIBERCPU_TEST_ARM_LLVM=1)
+            target_include_directories(fibercpu_aarch64_differential_test PRIVATE
+                $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
+            target_link_libraries(fibercpu_aarch64_differential_test PRIVATE fibercpu unordered_dense::unordered_dense)
+            if(_aarch64_software_fp)
+                target_link_libraries(fibercpu_aarch64_differential_test PRIVATE softfloat)
+            endif()
+            add_test(NAME aarch64_jit_hardware_differential COMMAND fibercpu_aarch64_differential_test)
+        endif()
     endif()
 endif()
 
