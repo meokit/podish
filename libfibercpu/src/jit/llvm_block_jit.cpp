@@ -917,6 +917,10 @@ struct RegionResult {
     std::string recipe;
     std::vector<PageRegionEntry> entries;
     std::vector<std::vector<HandlerFunc>> replay;
+
+    bool Contains(uint32_t eip) const {
+        return std::ranges::find(entries, eip, &PageRegionEntry::address) != entries.end();
+    }
 };
 
 bool PublishRegion(EmuState& state, const RegionResult& result) {
@@ -1131,7 +1135,8 @@ struct CompilationJob {
         auto compiled_region =
             output && region && JobActive(epoch, control.get()) ? region->Compile(epoch, control.get()) : std::nullopt;
         output.reset();
-        const auto entry = compiled_region || control->IsClosed() ? nullptr : Compile(plan, control.get());
+        const auto entry =
+            compiled_region && compiled_region->Contains(input.eip) ? nullptr : Compile(plan, control.get());
         const auto cpu_ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
         if (tracing) {
             traced_worker_cpu_ns.fetch_add(cpu_ns, std::memory_order_relaxed);
@@ -1692,7 +1697,9 @@ void CompileHotLLVMBlock(EmuState* state, BasicBlock* block) {
     }
     if (mode == JitMode::Region) {
         if (auto captured = CapturePage(*state, *block)) {
-            if (auto region = captured->Compile(LLVMJitCacheEpoch()); region && PublishRegion(*state, *region)) return;
+            if (auto region = captured->Compile(LLVMJitCacheEpoch());
+                region && PublishRegion(*state, *region) && region->Contains(block->start_eip()))
+                return;
         }
     }
     block_recipe::Plan plan;
@@ -1717,13 +1724,15 @@ void PollLLVMBlockCompilations(EmuState* state) {
     async->Poll(
         63, [](const PendingBlock& candidate) { return candidate.result->done.load(std::memory_order_acquire); },
         [&](const PendingBlock& candidate) {
-            if (candidate.result->region && PublishRegion(*state, *candidate.result->region)) return;
+            const auto& region = candidate.result->region;
+            const bool root_in_region = region && region->Contains(candidate.eip);
+            if (region && PublishRegion(*state, *region) && root_in_region) return;
             auto* trace = JitSchedulerTrace();
             auto* block = state->mmu.lookup_cached_block(candidate.eip);
             if (block != candidate.block) return;
             if (block->invalidation_revision != candidate.revision) {
                 if (block->entry == block->FirstOp()->handler) block->chain.llvm_hot_count = 1;
-            } else if (candidate.result->region && block_recipe::CanPromoteBlock(*state, *block)) {
+            } else if (root_in_region && block_recipe::CanPromoteBlock(*state, *block)) {
                 block->chain.llvm_hot_count = 1;
             } else if (candidate.result->entry && block_recipe::CanPromoteBlock(*state, *block)) {
                 block_recipe::InstallBlockHandler(*block, candidate.result->replay, candidate.result->entry);

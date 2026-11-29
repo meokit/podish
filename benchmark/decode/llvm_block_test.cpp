@@ -1382,6 +1382,52 @@ bool VerifyPageRegion(bool cross_page = false) {
            (observer.flags & flag_mask) == initial_flags && !region_context(alias);
 }
 
+bool VerifyRegionRejectedRoot() {
+    constexpr uint32_t first = code_address + 16;
+    constexpr uint32_t second = code_address + 32;
+    alignas(4096) std::array<uint8_t, 4096> code{};
+    constexpr uint8_t root[] = {0x40, 0x86, 0x01, 0xeb, 11}; // INC EAX; XCHG [ECX],AL; JMP first
+    constexpr uint8_t a[] = {0x40, 0xeb, 13};                // INC EAX; JMP second
+    constexpr uint8_t b[] = {0x42, 0xeb, uint8_t(-35)};      // INC EDX; JMP root
+    std::copy(std::begin(root), std::end(root), code.begin());
+    std::copy(std::begin(a), std::end(a), code.begin() + 16);
+    std::copy(std::begin(b), std::end(b), code.begin() + 32);
+    using namespace std::string_view_literals;
+    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0"sv;
+    char error[256]{};
+    const std::unique_ptr<X86_RunContext, decltype(&X86_DestroyRun)> run{
+        X86_CreateRun(options.data(), options.size(), error, sizeof(error)), X86_DestroyRun};
+    if (!run)
+        return false;
+    State state{X86_CreateForRun(run.get())};
+    auto* cpu = state.get();
+    if (!cpu || !X86_MemMapHostPage(cpu, code_address, code.data(), 5))
+        return false;
+    auto* data = state.MapPage(data_address, 3);
+    X86_RegWrite(cpu, 1, data_address);
+    const auto step = [&](uint32_t address, unsigned budget) {
+        X86_SetEIP(cpu, address);
+        return X86_Run(cpu, 0, budget);
+    };
+    // Decode both neighbors below threshold so only the root queues compilation.
+    if (!step(first, 2) || !step(second, 2))
+        return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        X86_RegWrite(cpu, 0, 6);
+        *data = std::byte{11};
+        if (!step(code_address, 3) || X86_RegRead(cpu, 0) != 11 || *data != std::byte{7})
+            return false;
+        const auto* a_block = FindCompiledBlock(cpu, first);
+        const auto* b_block = FindCompiledBlock(cpu, second);
+        if (const auto* compiled = FindCompiledBlock(cpu); compiled && a_block && b_block && a_block->RegionContext()) {
+            return !compiled->RegionContext() && a_block->RegionContext() == b_block->RegionContext();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
 bool VerifyRegionFlagsAtExits() {
     constexpr uint32_t next = code_address + 0x10;
     // ADD EAX,[ESI]; DEC ECX; JMP next
@@ -1594,7 +1640,7 @@ int main(int argc, char** argv) {
 #if FIBERCPU_LLVM_JIT
     if (argc == 2 && std::strcmp(argv[1], "region") == 0) {
         if (VerifyPageRegion() && VerifyPageRegion(true) && VerifyConditionalFallthrough(true) &&
-            VerifyRegionFlagsAtExits() && VerifyMultiplePageRegions())
+            VerifyRegionFlagsAtExits() && VerifyMultiplePageRegions() && VerifyRegionRejectedRoot())
             return 0;
         std::fprintf(stderr, "LLVM page region publication, relocation or memory restart mismatch\n");
         return 1;

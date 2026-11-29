@@ -216,6 +216,34 @@ void CheckMultiplePageRegions() {
     X86_DestroyRun(run);
 }
 
+void CheckRegionRejectedRoot() {
+    using namespace std::string_view_literals;
+    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0"sv;
+    char error[256]{};
+    auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
+    assert(run);
+    auto* state = X86_CreateForRun(run);
+    assert(state);
+    AArch64_Reset(state);
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    Put(code.data(), std::array{0x91000421u, 0xd4200000u});      // add x1, x1, #1; brk #0
+    Put(code.data() + 16, std::array{0x91000442u, 0x14000001u}); // add x2, x2, #1; b .+4
+    Put(code.data() + 24, std::array{0x91000463u, 0x17fffff9u}); // add x3, x3, #1; b root
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    Run(state, Pc + 16, 2);
+    Run(state, Pc + 24, 2);
+    WaitForJit(state, Pc, 2, code.data(), 1);
+    const auto* root = Lookup(state, Pc, code.data());
+    const auto* first = Lookup(state, Pc + 16, code.data());
+    const auto* second = Lookup(state, Pc + 24, code.data());
+    assert(!root->RegionContext() && first->RegionContext() && first->RegionContext() == second->RegionContext());
+    AArch64_RegWrite(state, 1, 0);
+    Run(state, Pc, 2);
+    assert(AArch64_RegRead(state, 1) == 1 && X86_GetFaultVector(state) == 3);
+    X86_Destroy(state);
+    X86_DestroyRun(run);
+}
+
 void CheckRegionReplay(EmuState* state) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{}, data{};
     Put(code.data(), std::array{0xb1000421u,   // adds x1, x1, #1
@@ -710,6 +738,7 @@ int main(int argc, char**) {
     CheckJitIntegerFlags(state);
     if (region) {
         CheckMultiplePageRegions();
+        CheckRegionRejectedRoot();
         CheckRegionReplay(state);
         CheckRegionOverlappingFallthrough(state);
         CheckRegionExternalLink(state, false);

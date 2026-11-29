@@ -80,6 +80,10 @@ struct CapturedRegion {
     ArmRegionStamp stamp;
     std::vector<ArmRegionEntry> entries;
     std::vector<arm_jit::Member> members;
+
+    bool Contains(uint64_t pc) const {
+        return std::ranges::find(entries, pc, &ArmRegionEntry::address) != entries.end();
+    }
 };
 
 struct ArmCompilation {
@@ -220,9 +224,9 @@ bool CompileRegion(CapturedRegion& region, uint64_t epoch, const AsyncSignals* s
 
 void Compile(ArmCompilation& job, const AsyncSignals* signals = nullptr) {
     if (signals && signals->IsClosed()) return;
-    if (job.region && CompileRegion(*job.region, job.epoch, signals)) return;
+    if (job.region && !CompileRegion(*job.region, job.epoch, signals)) job.region.reset();
+    if (job.region && job.region->Contains(job.root.pc)) return;
     if (signals && signals->IsClosed()) return;
-    job.region.reset();
     job.entry = CompileBlock(job.input, job.epoch, signals);
 }
 
@@ -239,14 +243,13 @@ void Publish(EmuState& engine, const ArmCompilation& job) {
         return;
     if (job.region && engine.mmu.publish_arm_page_region(job.region->stamp, job.region->entries)) {
         arm_jit::TraceRegion(job.page, job.region->entries.size());
-        return;
     }
     if (IsCurrent(engine, job.root, job.backing) && CanPromote(*job.root.block) &&
         reinterpret_cast<const uint8_t*>(engine.mmu.try_arm_executable_page(job.page)) == job.backing) {
         if (job.entry) {
             job.root.block->header.chain.llvm_hot_count = 0;
             job.root.block->header.entry = job.entry;
-        } else if (job.region) {
+        } else if (job.region && job.region->Contains(job.root.pc)) {
             job.root.block->header.chain.llvm_hot_count = 1;
         }
     }
