@@ -68,6 +68,8 @@ struct CyclicStatePromotionSpec {
     // register file loads/stores on its own (avoids over-promoting large
     // 32-GPR reducible loops on AArch64 after O2).
     bool only_irreducible = false;
+    // Zero leaves the set uncapped. A cap favors fields with more cyclic uses.
+    size_t max_fields = 0;
 };
 
 // Promote scalar fields of `arg(0)` accessed inside cyclic SCCs of a region

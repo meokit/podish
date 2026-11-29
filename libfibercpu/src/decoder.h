@@ -512,6 +512,7 @@ struct BasicBlockChainPrefix {
 };
 
 struct alignas(16) BasicBlock {
+    static constexpr size_t MaxRegionMembers = 12;
     BasicBlockChainPrefix chain{};
     HandlerFunc entry = nullptr;
 #if INTPTR_MAX == INT32_MAX

@@ -418,11 +418,7 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
     std::array<uint32_t, BlockMax> words;
     unsigned count = 0;
     unsigned slot_count = 0;
-    unsigned fallthrough_limit = 3;
-#if FIBERCPU_LLVM_JIT
-    // Keep region members short so hot pages can compile during a guest run.
-    if (memory.retain_region_context) fallthrough_limit = 1;
-#endif
+    constexpr unsigned fallthrough_limit = 3;
     unsigned continued_branches = 0;
 #if FIBERCPU_AARCH64_TAIL_DISPATCH
     uint32_t bcond_mask = 0;

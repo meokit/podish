@@ -94,12 +94,15 @@ void PromoteRegionGprs(llvm::Function& entry) {
         }
         return result;
     }();
+    // The threaded ABI, TLB probes and exit state also need host registers.
+    constexpr size_t max_promoted_gprs = 8;
     PromoteCyclicStateFields(entry, {
                                         .field_bits = 64,
                                         .offsets = kOffsets,
                                         .use_alias_analysis = false,
                                         .clear_aa_metadata = false,
                                         .only_irreducible = true,
+                                        .max_fields = max_promoted_gprs,
                                     });
 }
 
@@ -159,6 +162,7 @@ class Builder {
     }
 
     llvm::Value* MemberFirst(size_t index) {
+        if (!region_ops_) return current_;
         auto* field = ir_.CreateConstGEP1_64(ir_.getPtrTy(), region_ops_, index);
         return ir_.CreateConstGEP1_64(ir_.getInt8Ty(), LoadInvariantRegionField(ir_, ir_.getPtrTy(), field),
                                       sizeof(BasicBlock));
@@ -376,20 +380,15 @@ public:
         }
 
         for (size_t i = 0; i < members.size(); ++i) {
-            auto* first = current_;
             if (members.size() > 1) {
                 ir_.SetInsertPoint(bodies[i]);
                 auto* exhausted = Block("region.budget");
                 ir_.CreateCondBr(ir_.CreateICmpSGE(Load64(remaining_), ir_.getInt64(0)), run_bodies[i], exhausted);
                 ir_.SetInsertPoint(exhausted);
                 Leave(PC(members[i].offset), MemberFirst(i));
-
-                ir_.SetInsertPoint(run_bodies[i]);
-                first = MemberFirst(i);
-            } else {
-                ir_.SetInsertPoint(run_bodies[i]);
             }
-            EmitMember(members, bodies, i, first);
+            ir_.SetInsertPoint(run_bodies[i]);
+            EmitMember(members, bodies, i);
         }
 
         ir_.SetInsertPoint(leave_);
@@ -402,7 +401,7 @@ public:
 
     llvm::ConstantInt* Flow(OperationFlow flow) { return ir_.getInt32(static_cast<uint32_t>(flow)); }
 
-    void ExitOnFlow(llvm::Value* flow, llvm::Value* first, llvm::Value* slot, uint64_t offset, llvm::Value* remaining,
+    void ExitOnFlow(llvm::Value* flow, size_t member, unsigned slot_offset, uint64_t offset, llvm::Value* remaining,
                     bool mandatory_refetch) {
         llvm::BasicBlock* next = nullptr;
         if (!mandatory_refetch) {
@@ -412,6 +411,8 @@ public:
             ir_.SetInsertPoint(exit);
         }
         ir_.CreateStore(remaining, remaining_);
+        auto* first = MemberFirst(member);
+        auto* slot = Slot(first, slot_offset);
         PublishMember(first);
         auto* pc = PC(offset);
         auto* replay = Block("step.replay");
@@ -425,20 +426,23 @@ public:
         if (next) ir_.SetInsertPoint(next);
     }
 
-    void EmitMember(std::span<const Member> members, std::span<llvm::BasicBlock* const> bodies, size_t index,
-                    llvm::Value* first) {
+    void EmitMember(std::span<const Member> members, std::span<llvm::BasicBlock* const> bodies, size_t index) {
         const auto& member = members[index];
         const auto count = EmittedStepCount(members, index);
         auto* budget = Load64(remaining_);
         const auto retire = [&](unsigned count) {
             ir_.CreateStore(ir_.CreateSub(budget, ir_.getInt64(count)), remaining_);
         };
-        const auto branch_to = [&](uint64_t target, llvm::Value* slot, BlockExitLink form) {
+        const auto chain = [&](unsigned slot_offset, BlockExitLink form, uint64_t target) {
+            auto* first = MemberFirst(index);
+            ChainBlock(first, Slot(first, slot_offset), form, target);
+        };
+        const auto branch_to = [&](uint64_t target, unsigned slot_offset, BlockExitLink form) {
             const auto it = std::ranges::find(members, target, &Member::offset);
             if (members.size() > 1 && it != members.end())
                 ir_.CreateBr(bodies[size_t(it - members.begin())]);
             else
-                ChainBlock(first, slot, form, target);
+                chain(slot_offset, form, target);
         };
         uint32_t dead_flags = 0;
 #if FIBERCPU_AARCH64_DFE
@@ -449,25 +453,26 @@ public:
         }
 #endif
         auto offset = uint64_t(member.offset);
-        unsigned slot_offset = 0;
+        unsigned next_slot = 0;
         for (unsigned i = 0; i < count; ++i, offset += 4) {
             const auto& step = member.steps[i];
-            auto* slot = Slot(first, slot_offset);
-            slot_offset += step.slots;
+            const auto slot_offset = next_slot;
+            next_slot += step.slots;
             const auto op = DecodeFields(step.word);
             const auto binding = BindOperation(op);
             if (binding.id == OperationId::Nop) continue;
             const auto* name = KernelName(binding.id);
             if (!name) {
                 retire(i);
+                auto* first = MemberFirst(index);
                 PublishMember(first);
-                TailToColdExit(replay_, "FiberArmJitRetry", slot, PC(offset));
+                TailToColdExit(replay_, "FiberArmJitRetry", Slot(first, slot_offset), PC(offset));
                 return;
             }
 
             auto* pc = PC(offset);
-            llvm::SmallVector<llvm::Value*, 10 + FIBERCPU_AARCH64_PIN_COUNT> args{
-                state_, slot, ConstantOperands(module_, op), pc, tlb_};
+            llvm::SmallVector<llvm::Value*, 10 + FIBERCPU_AARCH64_PIN_COUNT> args{state_, ConstantOperands(module_, op),
+                                                                                  pc, tlb_};
 #if FIBERCPU_AARCH64_MICRO_TLB
             args.push_back(tags_);
             args.push_back(addend_);
@@ -481,7 +486,7 @@ public:
             if (binding.may_exit || binding.refetch) {
                 // Publish the prefix only for an exit. Refetch retires the
                 // current instruction in the handler; replay has not run it.
-                ExitOnFlow(flow, first, slot, offset, ir_.CreateSub(budget, ir_.getInt64(i)), binding.refetch);
+                ExitOnFlow(flow, index, slot_offset, offset, ir_.CreateSub(budget, ir_.getInt64(i)), binding.refetch);
                 if (binding.refetch) return;
             }
             if (binding.branch == BranchForm::Conditional) {
@@ -490,11 +495,11 @@ public:
                 ir_.CreateCondBr(ir_.CreateICmpEQ(flow, Flow(OperationFlow::Branch)), taken, fallthrough);
                 ir_.SetInsertPoint(taken);
                 retire(i + 1);
-                branch_to(offset + op.immediate, slot, BlockExitLink::Direct);
+                branch_to(offset + op.immediate, slot_offset, BlockExitLink::Direct);
                 ir_.SetInsertPoint(fallthrough);
             } else if (binding.branch == BranchForm::Direct) {
                 retire(i + 1);
-                branch_to(offset + op.immediate, slot, BlockExitLink::Direct);
+                branch_to(offset + op.immediate, slot_offset, BlockExitLink::Direct);
                 return;
             } else if (binding.branch == BranchForm::Indirect) {
                 retire(i + 1);
@@ -506,12 +511,12 @@ public:
                         lookup->addCase(ir_.getInt64(members[j].offset), bodies[j]);
                     ir_.SetInsertPoint(outside);
                 }
-                ChainBlock(first, slot, BlockExitLink::Indirect, member.offset + member.steps.size() * 4);
+                chain(slot_offset, BlockExitLink::Indirect, member.offset + member.steps.size() * 4);
                 return;
             }
         }
         retire(count);
-        branch_to(offset, Slot(first, slot_offset), BlockExitLink::Fallthrough);
+        branch_to(offset, next_slot, BlockExitLink::Fallthrough);
     }
 
     bool Optimize(llvm::StringRef pipeline, bool fold_operand_loads, llvm::function_ref<bool()> should_cancel) {

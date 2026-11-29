@@ -3,10 +3,10 @@
 #include "aarch64/memory.h"
 #include "aarch64/operation_binding.h"
 
-#define ARM_OPERATION_KERNEL(Name)                                                                       \
-    extern "C" OperationFlow FiberArmJit##Name(                                                          \
-        State& state, [[maybe_unused]] const DecodedOp& slot, const DecodedInstruction& op, uint64_t pc, \
-        const mem::SoftTlb* tlb A64_UTLB_REF_PARAMS, uint32_t& nzcv, bool dead, uint64_t& target A64_HOT_PIN_REF)
+#define ARM_OPERATION_KERNEL(Name)                                                                                     \
+    extern "C" OperationFlow FiberArmJit##Name(State& state, const DecodedInstruction& op, uint64_t pc,                \
+                                               const mem::SoftTlb* tlb A64_UTLB_REF_PARAMS, uint32_t& nzcv, bool dead, \
+                                               uint64_t& target A64_HOT_PIN_REF)
 
 namespace fiberish::aarch64::detail {
 
@@ -40,9 +40,19 @@ extern "C" HandlerFunc FiberArmJitTryLink(State& state, const DecodedOp* slot, i
 }
 
 template <Kind kind>
-OperationFlow RunInteger(State& state, const DecodedOp& slot, const DecodedInstruction& op, uint64_t pc, uint32_t& nzcv,
-                         bool dead, uint64_t& target A64_HOT_PIN_REF) {
-    const auto bound_target = GetBoundTarget<kind>(slot);
+uint64_t JitTarget(const DecodedInstruction& op, uint64_t pc) {
+    if constexpr (HasBlockTarget(kind)) {
+        auto bound = op;
+        BindBlockOperands(bound, pc);
+        return BlockTarget<kind>(bound);
+    }
+    return 0;
+}
+
+template <Kind kind>
+OperationFlow RunInteger(State& state, const DecodedInstruction& op, uint64_t pc, uint32_t& nzcv, bool dead,
+                         uint64_t& target A64_HOT_PIN_REF) {
+    const auto bound_target = JitTarget<kind>(op, pc);
     if constexpr (kind == Kind::AddSubImmediate || kind == Kind::AddSubShifted || kind == Kind::AddSubExtended ||
                   kind == Kind::AddSubCarry || kind == Kind::LogicalImmediate || kind == Kind::LogicalShifted ||
                   kind == Kind::ConditionalCompare) {
@@ -61,15 +71,15 @@ OperationFlow RunInteger(State& state, const DecodedOp& slot, const DecodedInstr
     return OperationFlow::Continue;
 }
 
-#define ARM_INTEGER(Name)                                                                            \
-    ARM_OPERATION_KERNEL(Name) {                                                                     \
-        [[clang::always_inline]]                                                                     \
-        return RunInteger<Kind::Name>(state, slot, op, pc, nzcv, dead, target A64_HANDLER_PIN_ARGS); \
+#define ARM_INTEGER(Name)                                                                      \
+    ARM_OPERATION_KERNEL(Name) {                                                               \
+        [[clang::always_inline]]                                                               \
+        return RunInteger<Kind::Name>(state, op, pc, nzcv, dead, target A64_HANDLER_PIN_ARGS); \
     }
 #define ARM_BRANCH(Name, Form) ARM_INTEGER(Name)
 #define ARM_MEMORY(Name, FallbackWidth)                                                               \
     ARM_OPERATION_KERNEL(Name) {                                                                      \
-        const auto address = GetBoundTarget<Kind::Name>(slot);                                        \
+        const auto address = JitTarget<Kind::Name>(op, pc);                                           \
         return ProbeLoadStore<Kind::Name>(state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS) \
                    ? OperationFlow::Continue                                                          \
                    : OperationFlow::Replay;                                                           \

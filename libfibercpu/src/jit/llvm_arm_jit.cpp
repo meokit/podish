@@ -6,6 +6,7 @@
 #include <bitset>
 #include <memory>
 #include <optional>
+#include <tuple>
 
 #include "aarch64/decoder.h"
 #include "aarch64/dispatch.h"
@@ -172,8 +173,37 @@ std::optional<CapturedRegion> CapturePage(const EmuState& engine, ArmBlock& root
         return words;
     };
     std::ranges::sort(available, {}, address);
-    const auto selected =
-        SelectPageRegion(std::span<const RegionCandidate>(available), root, has_edge, add_instructions);
+    const auto entry = std::ranges::find(available, &root, &RegionCandidate::block);
+    if (entry == available.end()) return std::nullopt;
+
+    // Keep loops rooted at the hot entry together before adding their one-way
+    // predecessors or exits. Selection stays connected and emission is in PC order.
+    const auto reachable = [&](bool reverse) {
+        const auto start = size_t(entry - available.begin());
+        llvm::SmallBitVector visited(available.size());
+        visited.set(start);
+        llvm::SmallVector<size_t, 16> work{start};
+        for (size_t next = 0; next < work.size(); ++next) {
+            const auto& source = available[work[next]];
+            for (size_t i = 0; i < available.size(); ++i) {
+                if (visited.test(i)) continue;
+                const auto& target = available[i];
+                if (!(reverse ? has_edge(target, source) : has_edge(source, target))) continue;
+                visited.set(i);
+                work.push_back(i);
+            }
+        }
+        return visited;
+    };
+    const auto cycle = reachable(false) & reachable(true);
+    const auto rank = [&](const RegionCandidate* candidate) {
+        const auto pc = address(*candidate);
+        const auto start = root.start_pc();
+        return std::tuple{!cycle.test(candidate - available.data()), candidate->block->header.chain.llvm_hot_count,
+                          pc < start ? start - pc : pc - start, pc};
+    };
+    const auto selected = SelectPageRegion(std::span<const RegionCandidate>(available), root, has_edge,
+                                           add_instructions, [&](auto* a, auto* b) { return rank(a) < rank(b); });
     if (selected.empty()) return std::nullopt;
 
     CapturedRegion region{*stamp, {}, {}};

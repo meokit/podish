@@ -162,17 +162,18 @@ page offsets and recipes, so the region can be reused at another guest
 address. Known local edges use a branch and the target's fixed instruction
 count. Indirect targets are matched against the compiled page offsets.
 
-Region compilation currently considers up to twelve blocks and 192 guest
-instructions per job. Members need a complete recipe and must leave the
-shared function before any helper that may invoke a guest observer.
+Region compilation considers up to 12 i386 blocks or 24 AArch64 blocks
+and 192 guest instructions per job. Members need a complete recipe and
+must leave the shared function before any helper that may invoke a guest observer.
 External chains and memory replay materialize the current block and use
-the normal dispatcher. Publication validates the entire snapshot. A
-member invalidation revokes every entry of that page's region and restores
+the normal dispatcher. A hot block excluded from its region can compile
+as a standalone entry in the same job. Publication validates the entire snapshot.
+A member invalidation revokes every entry of the region and restores
 the interpreter entries at their first decoded slots.
 
 Set FIBERCPU_LLVM_SHARED_REGION_EXITS=ON at CMake configure time to share
 flag packing and exit code among region edges with the same exit action.
-The default is OFF. This setting applies to online regions and to regions
+The default is ON. This setting applies to online regions and to regions
 compiled by fibercpu_llvm_cache.
 
 Worker count, pipeline, operand load folding and JIT arena capacity are
@@ -225,15 +226,15 @@ by recent visits and expected dispatch savings and expires inactive
 candidates. Standalone recipes can share machine code across guest page
 offsets. Concurrent requests for an identical recipe share a compilation.
 The recipe records the physical width of each decoded step. The compiler
-accumulates those widths and binds each kernel to the member's first
-slot plus its constant offset. Each region member publishes its own
+accumulates those widths to recover the original decoded slot for replay
+and external links. Each region member publishes its own
 threaded wrapper. The wrapper reads the optional region table pointer
 from the block footer and enters the shared body. Links and replay use
 the original slots and the interpreter's block-header validation.
 
 The AArch64 operation catalog supplies interpreter bindings and LLVM
 operation IDs from the same instruction families. The LLVM template takes
-the original slot, decoded operands, guest PC, TLB and live handler state, and returns
+decoded operands, guest PC, TLB and live handler state, and returns
 one of Continue, Branch, Replay or Refetch. The existing tail ABI holds
 NZCV and any pinned GPR across ordinary dispatch. The JIT inlines the
 same operation implementations for integer, FP, NEON, ordinary and atomic
@@ -244,9 +245,10 @@ Replay leaves the instruction unretired and starts at its original
 slot. The fast transfers check permissions before guest-visible effects.
 Refetch retires one instruction and leaves the region with the next guest
 PC. Folded NOPs still consume guest instruction budget. Region members
-are connected decoded blocks on a read-only executable page. Each guest
-page publishes one region. Hot blocks outside it can compile as standalone
-entries. Invalidation restores the members' interpreter entries and
+are connected decoded blocks on a read-only executable page. Selection
+prioritizes cycles through the hot entry and favors frequently visited
+neighbors. A page can hold multiple nonoverlapping regions. Invalidation
+restores the members' interpreter entries and
 clears their region contexts before releasing the table. Host backing
 invalidation also covers blocks decoded through guest aliases.
 

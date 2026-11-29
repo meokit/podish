@@ -165,6 +165,7 @@ struct alignas(16) BasicBlockHeader {
 };
 
 struct alignas(16) BasicBlock {
+    static constexpr size_t MaxRegionMembers = 24;
     static const BasicBlock Invalid;
 
     enum : uint8_t { HasSentinelFlag = 1, HasInlineWordsFlag = 2 };

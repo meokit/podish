@@ -151,7 +151,7 @@ void CheckMultiplePageRegions() {
     assert(state);
     AArch64_Reset(state);
     using Region = fiberish::mem::PageRegion<ArmBlock>;
-    constexpr unsigned blocks = 18;
+    constexpr unsigned blocks = Region::MaxMembers + 2;
     constexpr unsigned stride = 8;
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
     for (unsigned i = 0; i < blocks; ++i) {
@@ -350,7 +350,7 @@ void CheckConditionalFallthrough(EmuState* state, bool region) {
         check(1, 1, 3, 0, Pc + 0x80, Negative);
     };
     verify_paths();
-    assert(Lookup(state, Pc, code.data())->inst_count() == (region ? 3 : 5));
+    assert(Lookup(state, Pc, code.data())->inst_count() == 5);
     WaitForJit(state, Pc, 20, code.data(), region ? 2 : 1);
     verify_paths();
     AArch64_MemUnmap(state, Pc, PageBytes);

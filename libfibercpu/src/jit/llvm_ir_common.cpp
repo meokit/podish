@@ -340,8 +340,8 @@ void PromoteCyclicStateFields(llvm::Function& body, const CyclicStatePromotionSp
     const size_t count = spec.offsets.size();
 
     std::vector<llvm::SmallVector<llvm::Instruction*, 8>> accesses(count);
+    llvm::SmallVector<unsigned, 32> cyclic_uses(count, 0);
     llvm::SmallBitVector eligible(count, true);
-    llvm::SmallBitVector in_cycle(count, false);
     llvm::SmallBitVector written(count, false);
     llvm::SmallVector<llvm::Instruction*, 8> exits;
 
@@ -380,7 +380,7 @@ void PromoteCyclicStateFields(llvm::Function& body, const CyclicStatePromotionSp
             if (field != spec.offsets.end()) {
                 const size_t slot = static_cast<size_t>(field - spec.offsets.begin());
                 accesses[slot].push_back(&inst);
-                if (cyclic.contains(inst.getParent())) in_cycle.set(slot);
+                if (cyclic.contains(inst.getParent())) ++cyclic_uses[slot];
                 if (is_store) written.set(slot);
             }
         }
@@ -395,7 +395,7 @@ void PromoteCyclicStateFields(llvm::Function& body, const CyclicStatePromotionSp
         }
         auto& aa = fam->getResult<llvm::AAManager>(body);
         for (size_t slot = 0; slot < count; ++slot) {
-            if (!in_cycle.test(slot)) {
+            if (!cyclic_uses[slot]) {
                 eligible.reset(slot);
                 continue;
             }
@@ -447,7 +447,7 @@ void PromoteCyclicStateFields(llvm::Function& body, const CyclicStatePromotionSp
                 if (field != spec.offsets.end() && type == field_ty && (load ? load->isSimple() : store->isSimple())) {
                     const size_t slot = static_cast<size_t>(field - spec.offsets.begin());
                     accesses[slot].push_back(inst);
-                    if (cyclic.contains(inst->getParent())) in_cycle.set(slot);
+                    if (cyclic.contains(inst->getParent())) ++cyclic_uses[slot];
                     if (store) written.set(slot);
                 } else {
                     const auto size = layout.getTypeStoreSize(type);
@@ -460,7 +460,8 @@ void PromoteCyclicStateFields(llvm::Function& body, const CyclicStatePromotionSp
                 }
             }
         }
-        eligible &= in_cycle;
+        for (size_t slot = 0; slot < count; ++slot)
+            if (!cyclic_uses[slot]) eligible.reset(slot);
         for (auto& inst : llvm::instructions(body)) {
             if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst); call && call->isMustTailCall())
                 exits.push_back(&inst);
@@ -469,6 +470,14 @@ void PromoteCyclicStateFields(llvm::Function& body, const CyclicStatePromotionSp
                                                                          !cyclic.contains(load->getParent()))
                 exits.push_back(&inst);
         }
+    }
+
+    if (spec.max_fields && eligible.count() > spec.max_fields) {
+        llvm::SmallVector<unsigned, 32> ranked(eligible.set_bits());
+        llvm::stable_sort(ranked, [&](unsigned a, unsigned b) {
+            return std::pair{cyclic_uses[a], written.test(a)} > std::pair{cyclic_uses[b], written.test(b)};
+        });
+        for (auto slot : llvm::drop_begin(ranked, spec.max_fields)) eligible.reset(slot);
     }
 
     llvm::IRBuilder<> entry(&*body.getEntryBlock().getFirstInsertionPt());
