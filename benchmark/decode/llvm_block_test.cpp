@@ -751,6 +751,69 @@ bool VerifyCallReturn(bool enabled) {
            X86_RegRead(state.get(), 4) == data_address + 32 && HasCompiledEntry(state.get()) == enabled;
 }
 
+bool VerifyPolymorphicIndirectLinks() {
+    // Group 5 uses the sentinel link, RET uses its own slot, and RET imm16
+    // keeps the immediate in the first slot and the link in the second.
+    constexpr std::array<std::array<uint8_t, 3>, 3> sources{{{0xff, 0xe0}, {0xc3}, {0xc2, 4, 0}}};
+    constexpr std::array lengths{2u, 1u, 3u};
+    constexpr uint32_t first = code_address + 0x3000;
+    constexpr uint32_t second = code_address + 0x8000;
+    constexpr uint32_t collision = first + 0x100000;
+    constexpr uint32_t stack = data_address + 32;
+
+    for (size_t form = 0; form < sources.size(); ++form) {
+        auto state = LoadCode(sources[form].data(), lengths[form]);
+        state.MapPage(data_address, 3);
+        const auto add_target = [&](uint32_t target, uint8_t output) {
+            state.MapPage(target, 7);
+            const uint8_t code[]{0xb9, output, 0, 0, 0}; // MOV ECX, output
+            X86_MemWrite(state.get(), target, code, sizeof(code));
+            X86_SetEIP(state.get(), target);
+            return X86_Run(state.get(), target + sizeof(code), 1) && X86_RegRead(state.get(), 1) == output;
+        };
+        const auto run_source = [&](uint32_t target, uint32_t output) {
+            X86_SetEIP(state.get(), code_address);
+            X86_RegWrite(state.get(), 0, target);
+            X86_RegWrite(state.get(), 1, 0);
+            X86_RegWrite(state.get(), 4, stack);
+            X86_MemWrite(state.get(), stack, reinterpret_cast<const uint8_t*>(&target), sizeof(target));
+            const uint32_t expected_esp = stack + (form == 0 ? 0 : form == 1 ? 4 : 8);
+            return X86_Run(state.get(), target + 5, 2) && X86_GetEIP(state.get()) == target + 5 &&
+                   X86_RegRead(state.get(), 1) == output && X86_RegRead(state.get(), 4) == expected_esp;
+        };
+        const auto linked_target = [&] {
+            std::vector<BasicBlock*> blocks(X86_GetBlockCount(state.get()));
+            X86_GetBlockList(state.get(), blocks.data(), blocks.size());
+            for (auto* block : blocks) {
+                if (!block->MatchesChainTarget(code_address))
+                    continue;
+                auto* link = form == 0 ? block->Sentinel() : block->FirstOp() + (form == 2);
+                return link->LoadBlockLink()->start_eip();
+            }
+            return uint32_t{0};
+        };
+
+        if (!add_target(first, 11) || !add_target(second, 22) || !add_target(collision, 33) || !run_source(first, 11) ||
+            !run_source(second, 22) || linked_target() != second || !run_source(first, 11) ||
+            linked_target() != second || !run_source(collision, 33) || !run_source(first, 11) ||
+            linked_target() != first)
+            return false;
+
+        // Remapping a cached target must invalidate the IBTC hit while the
+        // old decoded block is still allocated.
+        if (!run_source(second, 22) || linked_target() != first)
+            return false;
+        X86_MemUnmap(state.get(), second, 4096);
+        if (!add_target(second, 44) || !run_source(second, 44) || linked_target() != second)
+            return false;
+
+        X86_ResetAllCodeCache(state.get());
+        if (!run_source(first, 11) || !run_source(second, 44))
+            return false;
+    }
+    return true;
+}
+
 bool VerifyTsc(bool enabled) {
     constexpr uint8_t code[] = {0x0f, 0x31, 0x89, 0xc3, 0x0f, 0x31}; // RDTSC; MOV EBX, EAX; RDTSC
     for (int mode = 0; mode < 2; ++mode) {
@@ -1688,7 +1751,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "region") == 0) {
         if (VerifyPageRegion() && VerifyPageRegion(true) && VerifyConditionalFallthrough(true) &&
             VerifyRegionFlagsAtExits() && VerifyMultiplePageRegions() && VerifyRegionRejectedRoot() &&
-            VerifyRegionRmwWriteMiss())
+            VerifyRegionRmwWriteMiss() && VerifyPolymorphicIndirectLinks())
             return 0;
         std::fprintf(stderr, "LLVM page region publication, relocation or memory restart mismatch\n");
         return 1;
@@ -1775,7 +1838,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!VerifyStackWidths(enabled) || !VerifyStackReplay(enabled) || !VerifyCallReturn(enabled) ||
-        !VerifyTsc(enabled) || X86_GetLLVMJitLiveBlockCount() != 0) {
+        !VerifyPolymorphicIndirectLinks() || !VerifyTsc(enabled) || X86_GetLLVMJitLiveBlockCount() != 0) {
         std::fprintf(stderr, "LLVM generic stack width, call or return mismatch\n");
         return 1;
     }

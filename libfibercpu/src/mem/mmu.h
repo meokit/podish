@@ -369,6 +369,17 @@ struct CodeCacheState {
     using PageRegions = PageRegionCache<BasicBlock, uint32_t, HandlerFunc>;
     using PageRegionEntry = PageRegions::Entry;
 
+#if FIBERCPU_GUEST_I386
+    // As with decoded links, the block header supplies the full EIP tag and
+    // validity. The block pool keeps stale targets allocated until hard reset.
+    struct IndirectBranchCache {
+        BasicBlock*& Slot(uint32_t eip) { return targets[(eip ^ (eip >> PAGE_SHIFT)) & (targets.size() - 1)]; }
+
+    private:
+        std::array<BasicBlock*, 256> targets{};
+    };
+#endif
+
 #if FIBERCPU_GUEST_AARCH64
     struct ArmBlockCacheKey {
         uintptr_t host_page_base = 0;
@@ -496,6 +507,9 @@ struct CodeCacheState {
     bool has_weighted_profile = false;
     bool has_jit_trace = false;
     std::shared_ptr<const CpuRunOptions> run_options;
+#if FIBERCPU_GUEST_I386
+    std::unique_ptr<IndirectBranchCache> indirect_targets;
+#endif
 #if FIBERCPU_GUEST_AARCH64
     std::unique_ptr<ArmBlocks> arm_blocks;
     std::unique_ptr<aarch64::detail::IndirectBranchCache> arm_indirect_targets;
@@ -522,6 +536,9 @@ struct CodeCacheState {
     }
 
     void InvalidateAll() {
+#if FIBERCPU_GUEST_I386
+        indirect_targets.reset();
+#endif
 #if FIBERCPU_GUEST_AARCH64
         // A reset requested during execution still has a live RunFrame.
         if (arm_indirect_targets) arm_indirect_targets->Clear();

@@ -205,13 +205,29 @@ static FORCE_INLINE ATTR_PRESERVE_NONE int64_t ChainToKnownBlock(EmuState* RESTR
                                            std::numeric_limits<uint32_t>::max(), flags_cache FIBERCPU_PIN_RELOAD);
 }
 
-template <unsigned LinkSlot>
+template <unsigned LinkSlot, bool Indirect = false>
 static ATTR_PRESERVE_NONE int64_t ResolveBranchTargetSlowImpl(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
                                                               int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
                                                               mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
                                                               uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
     FIBERCPU_PIN_ASSUME;
     const uint32_t target_eip = branch;
+    if constexpr (Indirect) {
+        if (auto* cache = state->mmu.code_cache().indirect_targets.get()) {
+            auto* target = cache->Slot(target_eip);
+            if (target && target->MatchesChainTarget(target_eip)) {
+#ifdef ENABLE_TLB_STATS
+                auto& stats = state->mmu.dispatch_stats;
+                ++stats.direct_links;
+                stats.cross_page_links += ((state->last_block->start_eip() ^ target_eip) & ~mem::PAGE_MASK) != 0;
+#endif
+                // Keep the monomorphic link intact when other targets recur.
+                state->last_block = target;
+                ATTR_MUSTTAIL return ChainToKnownBlock(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                                       flags_cache FIBERCPU_PIN_RELOAD);
+            }
+        }
+    }
     BasicBlock* next_block = state->mmu.lookup_cached_block(target_eip);
     if (!next_block) next_block = state->mmu.invalid_code_block();
 
@@ -231,6 +247,11 @@ static ATTR_PRESERVE_NONE int64_t ResolveBranchTargetSlowImpl(EmuState* RESTRICT
     dispatch_stats.cross_page_links += ((state->last_block->start_eip() ^ target_eip) & ~mem::PAGE_MASK) != 0;
 #endif
     (op + LinkSlot)->StoreBlockLink(next_block);
+    if constexpr (Indirect) {
+        auto& cache = state->mmu.code_cache().indirect_targets;
+        if (!cache) cache = std::make_unique<mem::CodeCacheState::IndirectBranchCache>();
+        cache->Slot(target_eip) = next_block;
+    }
 
     state->last_block = next_block;
     ATTR_MUSTTAIL return ChainToKnownBlock(state, op, instr_limit, utlb_tags, utlb_addend, branch,
@@ -253,6 +274,24 @@ ATTR_PRESERVE_NONE int64_t ResolveBranchTargetSlowDoubleSlot(EmuState* RESTRICT 
     FIBERCPU_PIN_ASSUME;
     ATTR_MUSTTAIL return ResolveBranchTargetSlowImpl<1>(state, op, instr_limit, utlb_tags, utlb_addend, branch,
                                                         flags_cache FIBERCPU_PIN_RELOAD);
+}
+
+ATTR_PRESERVE_NONE int64_t ResolveIndirectBranchTarget(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                       int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                       mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                       uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    FIBERCPU_PIN_ASSUME;
+    ATTR_MUSTTAIL return ResolveBranchTargetSlowImpl<0, true>(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                                              flags_cache FIBERCPU_PIN_RELOAD);
+}
+
+ATTR_PRESERVE_NONE int64_t ResolveIndirectBranchTargetDoubleSlot(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                                 int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                                 mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                                 uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    FIBERCPU_PIN_ASSUME;
+    ATTR_MUSTTAIL return ResolveBranchTargetSlowImpl<1, true>(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                                              flags_cache FIBERCPU_PIN_RELOAD);
 }
 
 // Sentinel Handlers

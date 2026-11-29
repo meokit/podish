@@ -154,9 +154,9 @@ FORCE_INLINE LogicFlow OpReturnNear(LogicFuncParams) {
     *branch = *target;
     if constexpr (Adjustment == RetStackAdjustment::Immediate) {
         gpr.SetReg(state, ESP, gpr.GetReg(state, ESP) + static_cast<uint16_t>(imm));
-        return LogicFlow::ExitToBranch;
+        return LogicFlow::ExitToIndirectBranchWithDataSlot;
     }
-    return LogicFlow::ExitToBranchSingleSlot;
+    return LogicFlow::ExitToIndirectBranch;
 }
 
 template <RetStackAdjustment Adjustment, class Operands = OperandSpec::Dynamic>

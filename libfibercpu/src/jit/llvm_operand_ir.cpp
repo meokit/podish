@@ -1051,17 +1051,20 @@ struct RegionLabel {
 #ifdef FIBERCPU_LLVM_SHARED_REGION_EXITS
 bool IsRegionChainExit(const llvm::CallInst& call) {
     const auto* callee = call.getCalledFunction();
-    return callee &&
-           (callee->getName() == "FiberLLVMRegionChainSingle" || callee->getName() == "FiberLLVMRegionChainDouble");
+    return callee && callee->getName().starts_with("FiberLLVMRegionChain");
 }
 
 void ShareRegionTailExits(llvm::Function& body, const llvm::DenseMap<llvm::CallInst*, llvm::Value*>& sources) {
     auto& module = *body.getParent();
     const auto* memory_exits = module.getNamedGlobal("FiberLLVMRegionMemoryExits");
     const auto* memory = memory_exits ? memory_exits->getInitializer() : nullptr;
-    const std::array<const llvm::Value*, 5> targets = {
-        module.getFunction("FiberLLVMRegionChainSingle"),   module.getFunction("FiberLLVMRegionChainDouble"),
-        module.getFunction("FiberLLVMRegionReturn"),        memory ? memory->getAggregateElement(0u) : nullptr,
+    const std::array<const llvm::Value*, 7> targets = {
+        module.getFunction("FiberLLVMRegionChainSingle"),
+        module.getFunction("FiberLLVMRegionChainDouble"),
+        module.getFunction("FiberLLVMRegionChainIndirectSingle"),
+        module.getFunction("FiberLLVMRegionChainIndirectDouble"),
+        module.getFunction("FiberLLVMRegionReturn"),
+        memory ? memory->getAggregateElement(0u) : nullptr,
         memory ? memory->getAggregateElement(1u) : nullptr,
     };
     std::array<llvm::SmallVector<llvm::CallInst*, 8>, targets.size()> groups;

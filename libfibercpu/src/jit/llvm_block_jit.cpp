@@ -527,6 +527,8 @@ public:
             {"_ZN8fiberish13MemoryOpRetryE", MemoryOpRetry},
             {"_ZN8fiberish27ResolveBranchTargetSlowLinkE", ResolveBranchTargetSlowLink},
             {"_ZN8fiberish33ResolveBranchTargetSlowDoubleSlotE", ResolveBranchTargetSlowDoubleSlot},
+            {"_ZN8fiberish27ResolveIndirectBranchTargetE", ResolveIndirectBranchTarget},
+            {"_ZN8fiberish37ResolveIndirectBranchTargetDoubleSlotE", ResolveIndirectBranchTargetDoubleSlot},
         };
         for (const auto& function : *ir.module) {
             if (!function.isDeclaration()) continue;

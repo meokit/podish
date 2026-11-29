@@ -39,16 +39,18 @@ extern "C"
     return instr_limit;
 }
 
-#define FIBERCPU_DEFINE_REGION_CHAIN(Name, LinkSlot)                                                                 \
+#define FIBERCPU_DEFINE_REGION_CHAIN(Name, LinkSlot, Indirect)                                                       \
     extern "C" [[gnu::noinline]] ATTR_PRESERVE_NONE int64_t Name(                                                    \
         EmuState* state, DecodedOp* op, int64_t instr_limit, mem::MicroTlbAbiWord tags, mem::MicroTlbAbiWord addend, \
         uint32_t eip, uint64_t flags_cache FIBERCPU_PIN_PARAMS) {                                                    \
         __builtin_assume(instr_limit > 0);                                                                           \
-        ATTR_MUSTTAIL return ResolveBranchTargetInline<LinkSlot, false>(state, op, instr_limit, tags, addend, eip,   \
-                                                                        flags_cache FIBERCPU_PIN_ARGS);              \
+        ATTR_MUSTTAIL return ResolveBranchTargetInline<LinkSlot, false, Indirect>(                                   \
+            state, op, instr_limit, tags, addend, eip, flags_cache FIBERCPU_PIN_ARGS);                               \
     }
-FIBERCPU_DEFINE_REGION_CHAIN(FiberLLVMRegionChainSingle, 0)
-FIBERCPU_DEFINE_REGION_CHAIN(FiberLLVMRegionChainDouble, 1)
+FIBERCPU_DEFINE_REGION_CHAIN(FiberLLVMRegionChainSingle, 0, false)
+FIBERCPU_DEFINE_REGION_CHAIN(FiberLLVMRegionChainDouble, 1, false)
+FIBERCPU_DEFINE_REGION_CHAIN(FiberLLVMRegionChainIndirectSingle, 0, true)
+FIBERCPU_DEFINE_REGION_CHAIN(FiberLLVMRegionChainIndirectDouble, 1, true)
 #undef FIBERCPU_DEFINE_REGION_CHAIN
 
 extern "C" const HandlerFunc FiberLLVMRegionMemoryExits[] = {&MemoryOpRestart, &MemoryOpRetry};

@@ -24,6 +24,8 @@ extern "C" [[gnu::const]] bool FiberLLVMShareRegionExits();
                                                uint64_t flags_cache FIBERCPU_PIN_PARAMS)
 FIBERCPU_REGION_EXIT_DECL(FiberLLVMRegionChainSingle);
 FIBERCPU_REGION_EXIT_DECL(FiberLLVMRegionChainDouble);
+FIBERCPU_REGION_EXIT_DECL(FiberLLVMRegionChainIndirectSingle);
+FIBERCPU_REGION_EXIT_DECL(FiberLLVMRegionChainIndirectDouble);
 FIBERCPU_REGION_EXIT_DECL(FiberLLVMRegionReturn);
 #undef FIBERCPU_REGION_EXIT_DECL
 #endif
@@ -76,6 +78,13 @@ extern ATTR_PRESERVE_NONE int64_t ResolveBranchTargetSlowDoubleSlot(EmuState* RE
                                                                     int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
                                                                     mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
                                                                     uint64_t flags_cache FIBERCPU_PIN_PARAMS);
+extern ATTR_PRESERVE_NONE int64_t ResolveIndirectBranchTarget(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                              int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                              mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                              uint64_t flags_cache FIBERCPU_PIN_PARAMS);
+extern ATTR_PRESERVE_NONE int64_t ResolveIndirectBranchTargetDoubleSlot(
+    EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+    mem::MicroTlbAbiWord utlb_addend, uint32_t branch, uint64_t flags_cache FIBERCPU_PIN_PARAMS);
 
 // Return true when the entry needs profiling before it can dispatch.
 FORCE_INLINE bool CountLLVMBlockEntryFast(EmuState* state, BasicBlock* block, BasicBlockChainPrefix chain) {
@@ -211,7 +220,7 @@ FORCE_INLINE BlockChainTarget TryChainBlock(EmuState* state, DecodedOp* op, uint
     return {next_head, entry, needs_profile};
 }
 
-template <unsigned LinkSlot, bool EmitRegionEdge = true>
+template <unsigned LinkSlot, bool EmitRegionEdge = true, bool Indirect = false>
 FORCE_INLINE ATTR_PRESERVE_NONE int64_t ResolveBranchTargetInline(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
                                                                   int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
                                                                   mem::MicroTlbAbiWord utlb_addend, uint32_t target_eip,
@@ -242,7 +251,9 @@ FORCE_INLINE ATTR_PRESERVE_NONE int64_t ResolveBranchTargetInline(EmuState* REST
     if constexpr (EmitRegionEdge) {
         if (FiberLLVMShareRegionExits()) {
             RestoreLLVMBlockOnExit(state);
-            constexpr auto exit = LinkSlot == 0 ? FiberLLVMRegionChainSingle : FiberLLVMRegionChainDouble;
+            constexpr auto exit =
+                Indirect ? (LinkSlot == 0 ? FiberLLVMRegionChainIndirectSingle : FiberLLVMRegionChainIndirectDouble)
+                         : (LinkSlot == 0 ? FiberLLVMRegionChainSingle : FiberLLVMRegionChainDouble);
             ATTR_MUSTTAIL return exit(state, op, instr_limit, utlb_tags, utlb_addend, target_eip,
                                       flags_cache FIBERCPU_PIN_RELOAD);
         }
@@ -262,13 +273,11 @@ FORCE_INLINE ATTR_PRESERVE_NONE int64_t ResolveBranchTargetInline(EmuState* REST
 
     // The successful chain above publishes its target. A miss still needs the source.
     RestoreLLVMBlockOnExit(state);
-    if constexpr (LinkSlot == 0) {
-        ATTR_MUSTTAIL return ResolveBranchTargetSlowLink(state, op, instr_limit, utlb_tags, utlb_addend, target_eip,
-                                                         flags_cache FIBERCPU_PIN_RELOAD);
-    } else {
-        ATTR_MUSTTAIL return ResolveBranchTargetSlowDoubleSlot(state, op, instr_limit, utlb_tags, utlb_addend,
-                                                               target_eip, flags_cache FIBERCPU_PIN_RELOAD);
-    }
+    constexpr auto resolve = Indirect
+                                 ? (LinkSlot == 0 ? ResolveIndirectBranchTarget : ResolveIndirectBranchTargetDoubleSlot)
+                                 : (LinkSlot == 0 ? ResolveBranchTargetSlowLink : ResolveBranchTargetSlowDoubleSlot);
+    ATTR_MUSTTAIL return resolve(state, op, instr_limit, utlb_tags, utlb_addend, target_eip,
+                                 flags_cache FIBERCPU_PIN_RELOAD);
 }
 
 template <bool UseBranch>
@@ -281,8 +290,8 @@ FORCE_INLINE ATTR_PRESERVE_NONE int64_t OpExitBlockImpl(EmuState* RESTRICT state
     // Group 5's indirect target can use the full guest address range.
     const uint32_t target_eip =
         UseBranch ? branch : BakeableBlockEip<LLVMBlockEipField::Fallthrough>(op, state->last_block->sentinel_eip);
-    ATTR_MUSTTAIL return ResolveBranchTargetInline<0>(state, op, instr_limit, utlb_tags, utlb_addend, target_eip,
-                                                      flags_cache FIBERCPU_PIN_RELOAD);
+    ATTR_MUSTTAIL return ResolveBranchTargetInline<0, true, UseBranch>(state, op, instr_limit, utlb_tags, utlb_addend,
+                                                                       target_eip, flags_cache FIBERCPU_PIN_RELOAD);
 }
 
 template <LogicFunc Live, LogicFunc Dead>
@@ -395,10 +404,14 @@ ATTR_PRESERVE_NONE int64_t DispatchWrapper(EmuState* RESTRICT state, DecodedOp* 
             RecordBlockHandlersThrough(state, op);
             ATTR_MUSTTAIL return ResolveBranchTargetInline<1>(state, op, instr_limit, utlb_tags, utlb_addend, branch,
                                                               flags_cache FIBERCPU_PIN_RELOAD);
-        case LogicFlow::ExitToBranchSingleSlot:
+        case LogicFlow::ExitToIndirectBranch:
             RecordBlockHandlersThrough(state, op);
-            ATTR_MUSTTAIL return ResolveBranchTargetInline<0>(state, op, instr_limit, utlb_tags, utlb_addend, branch,
-                                                              flags_cache FIBERCPU_PIN_RELOAD);
+            ATTR_MUSTTAIL return ResolveBranchTargetInline<0, true, true>(
+                state, op, instr_limit, utlb_tags, utlb_addend, branch, flags_cache FIBERCPU_PIN_RELOAD);
+        case LogicFlow::ExitToIndirectBranchWithDataSlot:
+            RecordBlockHandlersThrough(state, op);
+            ATTR_MUSTTAIL return ResolveBranchTargetInline<1, true, true>(
+                state, op, instr_limit, utlb_tags, utlb_addend, branch, flags_cache FIBERCPU_PIN_RELOAD);
         default:
             FIBERCPU_PIN_COMMIT(state);
             CommitFlagsCache(state, flags_cache);
