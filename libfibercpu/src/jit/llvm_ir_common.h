@@ -67,9 +67,10 @@ struct CyclicStatePromotionSpec {
     // Restrict promotion to irreducible CFGs where LLVM LICM cannot hoist
     // register file loads/stores on its own (avoids over-promoting large
     // 32-GPR reducible loops on AArch64 after O2).
-    bool only_irreducible = false;
     // Zero leaves the set uncapped. A cap favors fields with more cyclic uses.
     size_t max_fields = 0;
+    bool prefer_short_cycles = false;
+    bool split_zero_stores = false;
 };
 
 // Promote scalar fields of `arg(0)` accessed inside cyclic SCCs of a region

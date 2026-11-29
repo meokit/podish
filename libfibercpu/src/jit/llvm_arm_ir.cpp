@@ -95,14 +95,15 @@ void PromoteRegionGprs(llvm::Function& entry) {
         return result;
     }();
     // The threaded ABI, TLB probes and exit state also need host registers.
-    constexpr size_t max_promoted_gprs = 8;
+    constexpr size_t max_promoted_gprs = 6;
     PromoteCyclicStateFields(entry, {
                                         .field_bits = 64,
                                         .offsets = kOffsets,
                                         .use_alias_analysis = false,
                                         .clear_aa_metadata = false,
-                                        .only_irreducible = true,
                                         .max_fields = max_promoted_gprs,
+                                        .prefer_short_cycles = true,
+                                        .split_zero_stores = true,
                                     });
 }
 
