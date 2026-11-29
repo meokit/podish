@@ -21,6 +21,10 @@ const detail::BasicBlock detail::BasicBlock::Invalid{};
 
 namespace detail {
 
+void DisableIndirectBranchCache(State& state) {
+    if (state.active_run) state.active_run->indirect_targets = nullptr;
+}
+
 namespace {
 
 #if defined(_MSC_VER)
@@ -107,6 +111,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
                                  ? nullptr
                                  : memory.lookup_cached_block(memory.context, target_pc, nullptr);
         if (target && target->IsValid()) {
+            if (frame.exit_indirect && frame.indirect_targets) frame.indirect_targets->Insert(target_pc, target);
             *frame.exit_link = BlockLink(target);
             if (instr_limit >= 0 || instr_limit + frame.budget_reserve + 1 >= target->inst_count()) {
 #ifdef ENABLE_TLB_STATS
@@ -142,7 +147,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitBlock(A64_HANDLER_PARAMS) {
     const uint64_t target = state.last_block->end_pc();
-    A64_RESOLVE_BRANCH_TARGET_INLINE(current->payload, target);
+    A64_RESOLVE_BRANCH_TARGET_INLINE(current->payload, target, false);
 }
 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitSingleStep(A64_HANDLER_PARAMS) {

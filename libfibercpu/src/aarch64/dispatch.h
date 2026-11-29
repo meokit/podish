@@ -5,6 +5,7 @@
 #include "../mem/tlb.h"
 #include "../musttail.h"
 #include "block.h"
+#include "indirect_branch_cache.h"
 
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
 #include <cstring>
@@ -28,6 +29,8 @@ struct RunFrame {
     StepResult exit{};
     uint64_t* exit_link = nullptr;
     uint64_t exit_target = 0;
+    IndirectBranchCache* indirect_targets = memory.indirect_targets;
+    bool exit_indirect = false;
 #if FIBERCPU_LLVM_JIT
     const BasicBlock* llvm_hot_block = nullptr;
 #endif
@@ -113,6 +116,7 @@ A64_FORCE_INLINE void CountLLVMBlockEntry(State& state, const BasicBlock& block,
 }
 #endif
 
+template <bool indirect = false>
 A64_FORCE_INLINE HandlerFunc TryChainBlock(State& state, const BasicBlock*& target, uint64_t link, uint64_t target_pc,
                                            int64_t& instr_limit) {
 #if !FIBERCPU_AARCH64_TAIL_DISPATCH
@@ -125,9 +129,21 @@ A64_FORCE_INLINE HandlerFunc TryChainBlock(State& state, const BasicBlock*& targ
 #else
     if (instr_limit < 0) return nullptr;
     target = LoadBlockLink(link);
-    const auto bits = *reinterpret_cast<const volatile __uint128_t*>(&target->header);
-    const auto header = std::bit_cast<BasicBlockHeader>(bits);
-    if (!header.IsValid() || header.start_pc() != target_pc) return nullptr;
+    const auto load_header = [](const BasicBlock* block) {
+        return std::bit_cast<BasicBlockHeader>(*reinterpret_cast<const volatile __uint128_t*>(&block->header));
+    };
+    auto header = load_header(target);
+    if (!header.IsValid() || header.start_pc() != target_pc) {
+        if constexpr (indirect) {
+            const auto* cache = state.active_run->indirect_targets;
+            if (!cache) return nullptr;
+            target = cache->Find(target_pc);
+            header = load_header(target);
+            if (!header.IsValid() || header.start_pc() != target_pc) return nullptr;
+        } else {
+            return nullptr;
+        }
+    }
 #ifdef ENABLE_TLB_STATS
     if (auto* stats = state.active_run->memory.dispatch_stats) {
         ++stats->direct_links;
@@ -162,12 +178,12 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitSingleStep(A64_HANDLER_PARAMS);
     ATTR_MUSTTAIL return ::fiberish::aarch64::detail::MemoryOpGeneric(state, (slot), instr_limit A64_UTLB_ARGS, \
                                                                       flags_cache A64_HANDLER_PIN_ARGS)
 
-#define A64_RESOLVE_BRANCH_TARGET_INLINE(link, target_pc)                                                 \
+#define A64_RESOLVE_BRANCH_TARGET_INLINE(link, target_pc, indirect)                                       \
     do {                                                                                                  \
         auto& a64_link = (link);                                                                          \
         const auto a64_target_pc = (target_pc);                                                           \
         const ::fiberish::aarch64::detail::BasicBlock* a64_target_block;                                  \
-        if (const auto a64_entry = ::fiberish::aarch64::detail::TryChainBlock(                            \
+        if (const auto a64_entry = ::fiberish::aarch64::detail::TryChainBlock<indirect>(                  \
                 state, a64_target_block, a64_link, a64_target_pc, instr_limit)) [[likely]] {              \
             ATTR_MUSTTAIL return a64_entry(state, a64_target_block->FirstOp(), instr_limit A64_UTLB_ARGS, \
                                            flags_cache A64_HANDLER_PIN_ARGS);                             \
@@ -175,6 +191,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitSingleStep(A64_HANDLER_PARAMS);
         auto& a64_frame = *state.active_run;                                                              \
         a64_frame.exit_link = &a64_link;                                                                  \
         a64_frame.exit_target = a64_target_pc;                                                            \
+        a64_frame.exit_indirect = (indirect);                                                             \
         ATTR_MUSTTAIL return ::fiberish::aarch64::detail::ResolveBranchTargetSlow(A64_HANDLER_ARGS);      \
     } while (false)
 
@@ -232,12 +249,12 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t DispatchWrapper(A64_HANDLER_PARAMS) {
                 const auto& extra = GetExtraOperands(*current);
                 A64_RESOLVE_BRANCH_TARGET_INLINE(
                     step.address == extra.primary + 4 ? current->NextOp<true>()->payload : extra.secondary,
-                    step.address);
+                    step.address, true);
             } else {
                 if constexpr (Policy.branch == DispatchBranch::DirectConditional)
                     instr_limit += current->BranchSuffix();
                 const auto& branch = GetExtraOperands(*current);
-                A64_RESOLVE_BRANCH_TARGET_INLINE(branch.secondary, branch.primary);
+                A64_RESOLVE_BRANCH_TARGET_INLINE(branch.secondary, branch.primary, false);
             }
         }
     }

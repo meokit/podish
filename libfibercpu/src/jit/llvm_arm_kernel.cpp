@@ -28,13 +28,17 @@ extern "C" HandlerFunc FiberArmJitTryLink(State& state, const DecodedOp* slot, i
                                                                               : &branch.secondary;
     }
     const BasicBlock* target;
-    if (const auto entry = TryChainBlock(state, target, *link, target_pc, remaining)) [[likely]] {
+    const bool indirect = kind == BlockExitLink::Indirect;
+    const auto entry = indirect ? TryChainBlock<true>(state, target, *link, target_pc, remaining)
+                                : TryChainBlock(state, target, *link, target_pc, remaining);
+    if (entry) [[likely]] {
         next = target->FirstOp();
         return entry;
     }
     auto& frame = *state.active_run;
     frame.exit_target = target_pc;
     frame.exit_link = link;
+    frame.exit_indirect = indirect;
     next = slot;
     return nullptr;
 }

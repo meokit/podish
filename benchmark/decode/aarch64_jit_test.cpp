@@ -495,6 +495,130 @@ void CheckRegionExternalLink(EmuState* state, bool indirect) {
     AArch64_MemUnmap(state, Pc, 2 * PageBytes);
 }
 
+void CheckIndirectTargets(EmuState* state, bool jit, bool region) {
+    alignas(PageBytes) std::array<uint8_t, PageBytes> source{}, targets{}, replacement{};
+    constexpr uint64_t dest = Pc + PageBytes;
+    constexpr unsigned stride = 16;
+    constexpr unsigned collision = 1 + (256 * 4) / stride;
+    constexpr unsigned budget = BlockMax + 8;
+    constexpr uint32_t add_x1 = 0x91000021u;
+    constexpr uint32_t loop = 0x14000000u;
+    constexpr uint64_t blr = Pc + 4;
+    constexpr uint64_t ret = Pc + stride + 4;
+    constexpr uint64_t svc = Pc + 2 * stride;
+    Put(source.data(), std::array{0x14000001u, 0xd63f00e0u});          // b .+4; blr x7
+    Put(source.data() + stride, std::array{0x14000001u, 0xd65f03c0u}); // b .+4; ret
+    Put(source.data() + 2 * stride, std::array{0xd4000001u});          // svc #0
+    for (unsigned i = 1; i <= 4; ++i)
+        Put(targets.data() + stride * i, std::array{add_x1 | (i << 10), loop});
+    Put(targets.data() + stride * collision, std::array{add_x1 | (7u << 10), loop});
+    assert(AArch64_MemMapHostPage(state, Pc, source.data(), 5));
+    assert(AArch64_MemMapHostPage(state, dest, targets.data(), 5));
+    assert(AArch64_MemMapHostPage(state, Alias, targets.data(), 3));
+
+    const auto branch = [&](uint64_t site, unsigned i, unsigned value, bool fault = false) {
+        const auto pc = dest + stride * i;
+        AArch64_RegWrite(state, 1, 0);
+        AArch64_RegWrite(state, site == blr ? 7 : 30, pc);
+        Run(state, site - 4, budget);
+        assert(AArch64_RegRead(state, 1) == value);
+        if (fault) {
+            assert(X86_GetFaultVector(state) == 14 && AArch64_GetFaultAddress(state) == pc);
+        } else {
+            assert(X86_GetFaultVector(state) == -1 && AArch64_RegRead(state, 32) == pc + 4);
+        }
+        assert(AArch64_RegRead(state, 30) == (site == blr ? site + 4 : pc));
+    };
+    for (unsigned i = 1; i <= 4; ++i)
+        Run(state, dest + stride * i, 2);
+    Run(state, dest + stride * collision, 2);
+    const auto warm_source = [&](uint64_t site) {
+        AArch64_RegWrite(state, site == blr ? 7 : 30, dest + stride);
+        if (jit)
+            WaitForJit(state, site - 4, budget, source.data(), region ? 2 : 1);
+        else
+            Run(state, site - 4, budget);
+    };
+    warm_source(blr);
+    warm_source(ret);
+    auto& blr_link = BranchLink(*Lookup(state, blr, source.data()));
+    auto& ret_link = BranchLink(*Lookup(state, ret, source.data()));
+
+    const auto target = [&](unsigned i) { return Lookup(state, dest + stride * i, targets.data()); };
+    auto* cache = state->mmu.code_cache().arm_indirect_targets.get();
+    assert(cache);
+    blr_link = ret_link = BlockLink(&ArmBlock::Invalid);
+    cache->Clear();
+    branch(blr, 1, 1);
+    branch(blr, 2, 2);
+    branch(ret, 3, 3);
+    branch(ret, 4, 4);
+    branch(ret, 2, 2);
+    assert(LoadBlockLink(blr_link) == target(2));
+    assert(LoadBlockLink(ret_link) == target(4));
+    assert(cache->Find(dest + stride) == target(1) && cache->Find(dest + 3 * stride) == target(3));
+    for (unsigned i = 0; i < 4; ++i) {
+        branch(blr, 1, 1);
+        branch(blr, 2, 2);
+        branch(ret, 2, 2);
+        branch(ret, 3, 3);
+        branch(ret, 4, 4);
+        // A cache hit bypasses the slow resolver and leaves the inline link in place.
+        assert(LoadBlockLink(blr_link) == target(2) && LoadBlockLink(ret_link) == target(4));
+    }
+    branch(blr, collision, 7);
+    assert(cache->Find(dest + stride) == target(collision));
+    branch(blr, 1, 1);
+    assert(cache->Find(dest + stride) == target(1));
+    branch(blr, 2, 2);
+
+    // An aliased write invalidates the destination while the source stays live.
+    const uint32_t changed = add_x1 | (5u << 10);
+    const auto* stale = target(1);
+    AArch64_MemWrite(state, Alias + stride, reinterpret_cast<const uint8_t*>(&changed), sizeof(changed));
+    assert(!stale->IsValid());
+    branch(blr, 1, 5);
+    branch(blr, 2, 2);
+    blr_link = BlockLink(&ArmBlock::Invalid);
+    branch(blr, 1, 5);
+    assert(cache->Find(dest + stride) == target(1));
+
+    AArch64_MemProtect(state, dest, PageBytes, 1);
+    branch(blr, 1, 0, true);
+    AArch64_MemUnmap(state, dest, PageBytes);
+    branch(ret, 3, 0, true);
+    Put(replacement.data() + stride, std::array{add_x1 | (6u << 10), loop});
+    assert(AArch64_MemMapHostPage(state, dest, replacement.data(), 5));
+    branch(blr, 1, 6);
+    blr_link = BlockLink(&ArmBlock::Invalid);
+    branch(blr, 1, 6);
+    assert(cache->Find(dest + stride) == Lookup(state, dest + stride, replacement.data()));
+
+    auto generation = state->mmu.code_cache().generation;
+    bool requested_reset = false;
+    X86_SetInterruptHook(
+        state, 0x80,
+        [](EmuState* cpu, uint32_t, void* userdata) {
+            *static_cast<bool*>(userdata) = true;
+            X86_ResetAllCodeCache(cpu);
+            return 1;
+        },
+        &requested_reset);
+    Run(state, svc, 1);
+    X86_SetInterruptHook(state, 0x80, nullptr, nullptr);
+    assert(requested_reset && state->mmu.code_cache().pending_flush);
+    assert(state->mmu.code_cache().generation == generation && cache->Find(dest + stride) == &ArmBlock::Invalid);
+    branch(blr, 1, 6);
+    assert(state->mmu.code_cache().generation != generation);
+
+    generation = state->mmu.code_cache().generation;
+    X86_ResetAllCodeCache(state);
+    assert(state->mmu.code_cache().generation != generation && !state->mmu.code_cache().arm_indirect_targets);
+    branch(blr, 1, 6);
+    AArch64_MemUnmap(state, Alias, PageBytes);
+    AArch64_MemUnmap(state, Pc, 2 * PageBytes);
+}
+
 void CheckMemory(EmuState* state) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{}, data{};
     alignas(PageBytes) std::array<uint8_t, PageBytes> next{};
@@ -861,10 +985,13 @@ void CheckDetachedPeerTeardown(X86_RunContext* run) {
 }
 } // namespace
 
-int main(int argc, char**) {
-    const bool region = argc > 1;
+int main(int argc, char** argv) {
     using namespace std::string_view_literals;
-    const auto options = region ? "JitMode=region\0JitHotThreshold=1\0"sv : "JitMode=exact\0JitHotThreshold=1\0"sv;
+    const bool region = argc > 1 && argv[1] == "region"sv;
+    const bool jit = argc == 1 || argv[1] != "off"sv;
+    const auto options = !jit     ? "JitMode=off\0"sv
+                         : region ? "JitMode=region\0JitHotThreshold=1\0"sv
+                                  : "JitMode=exact\0JitHotThreshold=1\0"sv;
     char error[256]{};
     auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
     if (!run)
@@ -873,6 +1000,12 @@ int main(int argc, char**) {
     auto* state = X86_CreateForRun(run);
     assert(state);
     AArch64_Reset(state);
+    CheckIndirectTargets(state, jit, region);
+    if (!jit) {
+        X86_Destroy(state);
+        X86_DestroyRun(run);
+        return 0;
+    }
     const auto before = X86_GetLLVMJitBlockCount();
     CheckLoop(state, region);
     CheckBudgetModes(state, region);

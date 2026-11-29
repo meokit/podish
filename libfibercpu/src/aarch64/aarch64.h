@@ -53,6 +53,7 @@ struct DispatchStats;
 namespace fiberish::aarch64 {
 
 namespace detail {
+struct IndirectBranchCache;
 struct RunFrame;
 struct BasicBlock;
 }  // namespace detail
@@ -111,6 +112,7 @@ struct Memory {
     mem::TlbStats* stats = nullptr;
     mem::DispatchStats* dispatch_stats = nullptr;
 #endif
+    detail::IndirectBranchCache* indirect_targets = nullptr;
 };
 
 enum class Stop : uint8_t {

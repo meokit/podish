@@ -15,7 +15,7 @@
 #include "../decoder.h"
 #include "block_page_hash_index.h"
 #if FIBERCPU_GUEST_AARCH64
-#include "../aarch64/block.h"
+#include "../aarch64/indirect_branch_cache.h"
 #include "arm_page_table.h"
 #endif
 #include "page_region.h"
@@ -498,6 +498,7 @@ struct CodeCacheState {
     std::shared_ptr<const CpuRunOptions> run_options;
 #if FIBERCPU_GUEST_AARCH64
     std::unique_ptr<ArmBlocks> arm_blocks;
+    std::unique_ptr<aarch64::detail::IndirectBranchCache> arm_indirect_targets;
     size_t arm_block_allocations = 0;
 #if FIBERCPU_LLVM_JIT
     std::shared_ptr<LLVMArmJobs> llvm_arm_jobs;
@@ -522,6 +523,8 @@ struct CodeCacheState {
 
     void InvalidateAll() {
 #if FIBERCPU_GUEST_AARCH64
+        // A reset requested during execution still has a live RunFrame.
+        if (arm_indirect_targets) arm_indirect_targets->Clear();
         if (arm_blocks) {
             arm_blocks->InvalidateAll();
             arm_blocks.reset();
