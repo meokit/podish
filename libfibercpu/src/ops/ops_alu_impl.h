@@ -21,8 +21,7 @@ FORCE_INLINE LogicFlow OpBinaryRmwValue(LogicFuncParams) {
     const T source = ReadRegGeneric<T>(state, gpr, (operand_modrm >> 3) & 7);
     uint64_t updated_flags = flags_cache;
     const T result = Calculate(state, updated_flags, *destination, source);
-    if (!operand.template Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, result, utlb))
-        return LogicFlow::ExitOnCurrentEIP;
+    if (const auto flow = operand.WriteRmw(state, gpr, op, result, utlb); flow != LogicFlow::Continue) return flow;
     flags_cache = updated_flags;
     return LogicFlow::Continue;
 }

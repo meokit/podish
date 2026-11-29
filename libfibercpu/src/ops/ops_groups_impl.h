@@ -137,8 +137,7 @@ FORCE_INLINE LogicFlow OpXadd_T_Internal(LogicFuncParams) {
     // in the destination address and must not be modified before that write.
     uint64_t updated_flags = flags_cache;
     const T result = AluAdd<T, Flags != FlagsSpec::Dead>(state, updated_flags, *destination, source);
-    if (!operand.template Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, result, utlb))
-        return LogicFlow::ExitOnCurrentEIP;
+    if (const auto flow = operand.WriteRmw(state, gpr, op, result, utlb); flow != LogicFlow::Continue) return flow;
     flags_cache = updated_flags;
     WriteRegGeneric<T>(state, gpr, reg, *destination);
     return LogicFlow::Continue;

@@ -618,6 +618,22 @@ FORCE_INLINE MemResult<void> WriteMem(EmuState* state, GprCache& gpr, uint32_t a
     }
 }
 
+// Use only before the instruction has committed any effects. LLVM hands a
+// write miss to the scalar handler, which performs the blocking transaction
+// and computes flags from the original value. A miss must not queue a store
+// that could change the value before the scalar handler reads it.
+template <typename T>
+FORCE_INLINE LogicFlow WriteRestartableRmw(EmuState* state, GprCache& gpr, const DecodedOp* op, uint32_t address,
+                                           T value, mem::MicroTLB* utlb) {
+#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
+    return state->mmu.write<T, true>(address, value, utlb, op) ? LogicFlow::Continue : LogicFlow::ReplayInInterpreter;
+#else
+    return WriteMem<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, address, value, utlb, op)
+               ? LogicFlow::Continue
+               : LogicFlow::ExitOnCurrentEIP;
+#endif
+}
+
 // Resolve the destination once for one attempt at a read-modify-write.
 // A restarted instruction constructs a new operand before consuming its pending read.
 template <AddrModeSpec Form = AddrModeSpec::Dynamic>
@@ -644,6 +660,14 @@ public:
             return {};
         }
         return WriteMem<T, Strategy>(state, gpr, Address(), value, utlb, op);
+    }
+
+    template <typename T>
+    FORCE_INLINE LogicFlow WriteRmw(EmuState* state, GprCache& gpr, const DecodedOp* op, T value,
+                                    mem::MicroTLB* utlb) const {
+        if (!IsRegister()) return WriteRestartableRmw(state, gpr, op, Address(), value, utlb);
+        WriteRegGeneric<T>(state, gpr, Reg(), value);
+        return LogicFlow::Continue;
     }
 
 private:

@@ -99,6 +99,12 @@ extern "C" ATTR_PRESERVE_NONE int64_t FiberLLVMStep(EmuState* RESTRICT state, De
                      : op->HasMemory()             ? GetSingleSlotMemoryImmediate(op)
                                                    : op->Primary();
     auto flow = FiberLLVMPlaceholder(0, 0, 0, state, op, &utlb, imm, 0, &branch, flags_cache, FIBERCPU_GPR_CACHE);
+    if (flow == LogicFlow::ReplayInInterpreter) {
+        RestoreLLVMBlockOnExit(state);
+        mem::EncodeMicroTlbAbi(utlb, utlb_tags, utlb_addend);
+        ATTR_MUSTTAIL return op->handler(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                         flags_cache FIBERCPU_PIN_RELOAD);
+    }
     if (flow != LogicFlow::Continue) {
         HANDLE_SUPEROPCODE_FLOW(flow, state, op, instr_limit, utlb, utlb_tags, utlb_addend, branch, flags_cache,
                                 FiberLLVMBranchSuffix());

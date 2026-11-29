@@ -1428,6 +1428,53 @@ bool VerifyRegionRejectedRoot() {
     return false;
 }
 
+bool VerifyRegionRmwWriteMiss() {
+    constexpr uint32_t second = code_address + 16;
+    alignas(4096) std::array<uint8_t, 4096> code{};
+    constexpr uint8_t a[] = {0x39, 0xc0, 0xf9, 0xeb, 11};     // CMP EAX,EAX; STC; JMP second
+    constexpr uint8_t b[] = {0x11, 0x01, 0xeb, uint8_t(-20)}; // ADC [ECX],EAX; JMP first
+    std::ranges::copy(a, code.begin());
+    std::ranges::copy(b, code.begin() + 16);
+    State state{X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS)};
+    auto* cpu = state.get();
+    if (!X86_MemMapHostPage(cpu, code_address, code.data(), 5))
+        return false;
+    auto* data = state.MapPage(data_address, 3);
+    X86_RegWrite(cpu, 0, 0);
+    X86_RegWrite(cpu, 1, data_address);
+    const auto run = [&] {
+        X86_SetEIP(cpu, code_address);
+        return X86_Run(cpu, 0, 5);
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        if (!run())
+            return false;
+        const auto* first = FindCompiledBlock(cpu);
+        const auto* last = FindCompiledBlock(cpu, second);
+        if (first && last && first->RegionContext() && first->RegionContext() == last->RegionContext()) {
+            constexpr uint32_t input = 0x7fffffff;
+            constexpr uint32_t mask = 0x8d5;
+            std::memcpy(data, &input, sizeof(input));
+            X86_MemProtect(cpu, data_address, 4096, 1);
+            uint32_t value;
+            if (!run() || X86_GetFaultVector(cpu) != 14 || X86_GetFaultAddress(cpu) != data_address ||
+                X86_GetEIP(cpu) != second || (X86_GetEFLAGS(cpu) & mask) != 0x45)
+                return false;
+            std::memcpy(&value, data, sizeof(value));
+            if (value != input)
+                return false;
+            X86_MemProtect(cpu, data_address, 4096, 3);
+            if (!run())
+                return false;
+            std::memcpy(&value, data, sizeof(value));
+            return X86_GetEIP(cpu) == code_address && value == 0x80000000 && (X86_GetEFLAGS(cpu) & mask) == 0x894;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
 bool VerifyRegionFlagsAtExits() {
     constexpr uint32_t next = code_address + 0x10;
     // ADD EAX,[ESI]; DEC ECX; JMP next
@@ -1640,7 +1687,8 @@ int main(int argc, char** argv) {
 #if FIBERCPU_LLVM_JIT
     if (argc == 2 && std::strcmp(argv[1], "region") == 0) {
         if (VerifyPageRegion() && VerifyPageRegion(true) && VerifyConditionalFallthrough(true) &&
-            VerifyRegionFlagsAtExits() && VerifyMultiplePageRegions() && VerifyRegionRejectedRoot())
+            VerifyRegionFlagsAtExits() && VerifyMultiplePageRegions() && VerifyRegionRejectedRoot() &&
+            VerifyRegionRmwWriteMiss())
             return 0;
         std::fprintf(stderr, "LLVM page region publication, relocation or memory restart mismatch\n");
         return 1;

@@ -69,8 +69,7 @@ FORCE_INLINE LogicFlow OpGroup2_T_Internal(LogicFuncParams) {
             __builtin_unreachable();  // The three-bit group extension is exhaustive.
     }
 
-    if (!operand.template Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, result, utlb))
-        return LogicFlow::ExitOnCurrentEIP;
+    if (const auto flow = operand.WriteRmw(state, gpr, op, result, utlb); flow != LogicFlow::Continue) return flow;
     flags_cache = updated_flags;
     return LogicFlow::Continue;
 }
@@ -121,9 +120,9 @@ FORCE_INLINE LogicFlow OpBitRegister_Internal(LogicFuncParams, const Operands& o
         const auto value = ReadMem<uint8_t, OpOnTLBMiss::Restart>(state, gpr, address, utlb, op);
         if (!value) return LogicFlow::RestartMemoryOp;
         if constexpr (Operation != GroupOpSpec::Ext4) {
-            if (!WriteMem<uint8_t, OpOnTLBMiss::BlockingRestartable>(state, gpr, address,
-                                                                     ModifyBit(*value, offset, subop), utlb, op))
-                return LogicFlow::ExitOnCurrentEIP;
+            if (const auto flow = WriteRestartableRmw(state, gpr, op, address, ModifyBit(*value, offset, subop), utlb);
+                flow != LogicFlow::Continue)
+                return flow;
         }
         if constexpr (Flags != FlagsSpec::Dead) AssignCF(flags_cache, (*value >> offset) & 1);
     }
@@ -151,8 +150,9 @@ FORCE_INLINE LogicFlow OpGroup8_T_Internal(LogicFuncParams) {
     if (subop >= 5) {
         const T result = ModifyBit(value, offset, subop);
         if (memory) {
-            if (!WriteMem<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, address, result, utlb, op))
-                return LogicFlow::ExitOnCurrentEIP;
+            if (const auto flow = WriteRestartableRmw(state, gpr, op, address, result, utlb);
+                flow != LogicFlow::Continue)
+                return flow;
         } else {
             WriteRegGeneric<T>(state, gpr, rm, result);
         }

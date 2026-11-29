@@ -61,8 +61,8 @@ FORCE_INLINE LogicFlow Helper_Group1(EmuState* state, GprCache& gpr, DecodedOp* 
 
     if (register_operand) {
         WriteRegGeneric<T>(state, gpr, rm, res);
-    } else if (!WriteMem<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, address, res, utlb, op)) {
-        return LogicFlow::ExitOnCurrentEIP;
+    } else if (const auto flow = WriteRestartableRmw(state, gpr, op, address, res, utlb); flow != LogicFlow::Continue) {
+        return flow;
     }
     flags_cache = updated_flags;
     return LogicFlow::Continue;
