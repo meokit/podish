@@ -16,8 +16,6 @@ public class EngineMmuTransferTests : IDisposable
     private const uint CodeAddr = 0x00401000;
     private const uint CrossPageCodeAddr = CodeAddr + LinuxConstants.PageSize - 1;
     private const uint BudgetTestCodeBaseAddr = 0x00500000;
-    // Holds the source and successor, with pressure triggered by the concatenated block.
-    private const ulong DirectJmpConcatBudget = 288;
     private static readonly byte[] SimpleCode = [0x90, 0x90];
     private readonly List<UnmanagedPageFixture> _backingPages = [];
 
@@ -338,84 +336,96 @@ public class EngineMmuTransferTests : IDisposable
         Assert.False(engine.HasSlowWrite(rwAddr));
     }
 
-    [Fact]
-    public void CodeCacheBudgetFlush_SuccessorDecodeDefersReclamationUntilNextRun()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CodeCacheBudgetFlush_DirectJumpDefersReclamationUntilNextRun(bool warmSource)
     {
         var runtime = new TestRuntimeFactory();
         using var engine = runtime.CreateEngine();
-        InstallConcatDirectJmpCode(engine, BudgetTestCodeBaseAddr);
-        engine.SetCodeCacheBudgetBytesForTesting(200);
+        const uint source = BudgetTestCodeBaseAddr;
+        const uint target = source + 4;
+        const uint end = target + 2;
+        InstallDirectJumpCode(engine, source);
 
-        engine.Eip = BudgetTestCodeBaseAddr;
-        engine.Run(BudgetTestCodeBaseAddr + 6, 32);
+        var targetBytes = RunSingleBlock(engine, target, end);
+        engine.ResetAllCodeCache();
+        var sourceBytes = RunSingleBlock(engine, source, target);
+        if (!warmSource) engine.ResetAllCodeCache();
+
+        // Each block fits by itself. The target is too large for the remaining budget.
+        engine.SetCodeCacheBudgetBytesForTesting(Math.Max(sourceBytes, targetBytes));
+        var before = ReadCodeCacheStats(engine);
+        engine.RegWrite(Reg.EAX, 0);
+        engine.Eip = source;
+        engine.Run(end, 32);
 
         Assert.Equal(EmuStatus.CachePressure, engine.Status);
-        Assert.Equal(BudgetTestCodeBaseAddr + 4, engine.Eip);
-        Assert.Equal(0ul, ReadCodeCacheStats(engine).CodeCacheFlushCount);
+        Assert.Equal(target + 1, engine.Eip);
+        Assert.Equal(2u, engine.RegRead(Reg.EAX));
+        var underPressure = ReadCodeCacheStats(engine);
+        Assert.Equal(1, underPressure.AllBlocksCount);
+        Assert.Equal(1, underPressure.BlockCacheSize);
+        Assert.Equal(sourceBytes, underPressure.CodeCacheBytesRequested);
+        Assert.Equal(before.CodeCacheGeneration, underPressure.CodeCacheGeneration);
+        Assert.Equal(before.CodeCacheFlushCount, underPressure.CodeCacheFlushCount);
 
-        engine.Run(BudgetTestCodeBaseAddr + 6, 32);
+        engine.Run(end, 32);
         Assert.Equal(EmuStatus.Stopped, engine.Status);
-        Assert.Equal(BudgetTestCodeBaseAddr + 6, engine.Eip);
-        Assert.True(ReadCodeCacheStats(engine).CodeCacheFlushCount > 0);
+        Assert.Equal(end, engine.Eip);
+        Assert.Equal(3u, engine.RegRead(Reg.EAX));
+        var resumed = ReadCodeCacheStats(engine);
+        Assert.Equal(before.CodeCacheGeneration + 1, resumed.CodeCacheGeneration);
+        Assert.Equal(before.CodeCacheFlushCount + 1, resumed.CodeCacheFlushCount);
     }
 
     [Fact]
-    public void CodeCacheBudgetFlush_ConcatAllocationFallsBackToSourceBlock()
+    public void ResetFromBudgetWarning_DuringTargetDecodeInvalidatesSourceAndDefersReclamation()
     {
         var runtime = new TestRuntimeFactory();
         using var engine = runtime.CreateEngine();
-        InstallConcatDirectJmpCode(engine, BudgetTestCodeBaseAddr);
-        engine.SetCodeCacheBudgetBytesForTesting(DirectJmpConcatBudget);
+        const uint source = BudgetTestCodeBaseAddr;
+        const uint target = source + 4;
+        const uint end = target + 2;
+        InstallDirectJumpCode(engine, source);
 
-        engine.Eip = BudgetTestCodeBaseAddr;
-        engine.Run(BudgetTestCodeBaseAddr + 6, 32);
+        var targetBytes = RunSingleBlock(engine, target, end);
+        engine.ResetAllCodeCache();
+        var sourceBytes = RunSingleBlock(engine, source, target);
+        engine.SetCodeCacheBudgetBytesForTesting(Math.Max(sourceBytes, targetBytes));
 
-        Assert.Equal(EmuStatus.CachePressure, engine.Status);
-        Assert.Equal(BudgetTestCodeBaseAddr + 4, engine.Eip);
-        var afterFirstRun = ReadCodeCacheStats(engine);
-        Assert.Equal(0ul, afterFirstRun.CodeCacheFlushCount);
-        Assert.Equal(2, afterFirstRun.AllBlocksCount);
-        Assert.True(afterFirstRun.BlockCacheSize > 0);
-        Assert.True(afterFirstRun.CodeCacheBytesRequested <= afterFirstRun.CodeCacheLimitBytes);
-        Assert.Equal(0ul, engine.GetBlockStats().BlockConcatSuccess);
-
-        engine.Run(BudgetTestCodeBaseAddr + 6, 32);
-
-        Assert.Equal(EmuStatus.Stopped, engine.Status);
-        Assert.Equal(BudgetTestCodeBaseAddr + 6, engine.Eip);
-        Assert.Equal(afterFirstRun.CodeCacheFlushCount + 1, ReadCodeCacheStats(engine).CodeCacheFlushCount);
-    }
-
-    [Fact]
-    public void ResetFromBudgetWarning_DuringConcatDoesNotPublishOldSource()
-    {
-        var runtime = new TestRuntimeFactory();
-        using var engine = runtime.CreateEngine();
-        InstallConcatDirectJmpCode(engine, BudgetTestCodeBaseAddr);
-        engine.SetCodeCacheBudgetBytesForTesting(DirectJmpConcatBudget);
-        var resetInWarning = false;
+        var warnings = new List<string>();
         engine.LogHandler = (cpu, _, message) =>
         {
             if (!message.Contains("CodeCacheBudgetFlush", StringComparison.Ordinal)) return;
-            resetInWarning = true;
+            warnings.Add(message);
             cpu.ResetAllCodeCache();
         };
 
-        engine.Eip = BudgetTestCodeBaseAddr;
-        var generationBefore = ReadCodeCacheStats(engine).CodeCacheGeneration;
-        engine.Run(BudgetTestCodeBaseAddr + 6, 32);
+        var before = ReadCodeCacheStats(engine);
+        engine.RegWrite(Reg.EAX, 0);
+        engine.Eip = source;
+        engine.Run(end, 32);
 
-        Assert.True(resetInWarning);
+        Assert.Contains($"guest_eip=0x{target:x8}", Assert.Single(warnings), StringComparison.Ordinal);
         Assert.Equal(EmuStatus.CachePressure, engine.Status);
-        Assert.Equal(BudgetTestCodeBaseAddr + 4, engine.Eip);
-        Assert.Equal(0, ReadCodeCacheStats(engine).BlockCacheSize);
-        Assert.Equal(generationBefore, ReadCodeCacheStats(engine).CodeCacheGeneration);
+        Assert.Equal(target + 1, engine.Eip);
+        Assert.Equal(2u, engine.RegRead(Reg.EAX));
+        var reset = ReadCodeCacheStats(engine);
+        Assert.Equal(0, reset.BlockCacheSize);
+        Assert.Equal(1, reset.AllBlocksCount);
+        Assert.Equal(sourceBytes, reset.CodeCacheBytesRequested);
+        Assert.Equal(before.CodeCacheGeneration, reset.CodeCacheGeneration);
+        Assert.Equal(before.CodeCacheFlushCount, reset.CodeCacheFlushCount);
 
         engine.LogHandler = null;
-        engine.Run(BudgetTestCodeBaseAddr + 6, 32);
+        engine.Run(end, 32);
         Assert.Equal(EmuStatus.Stopped, engine.Status);
-        Assert.Equal(BudgetTestCodeBaseAddr + 6, engine.Eip);
-        Assert.True(ReadCodeCacheStats(engine).CodeCacheGeneration > generationBefore);
+        Assert.Equal(end, engine.Eip);
+        Assert.Equal(3u, engine.RegRead(Reg.EAX));
+        var resumed = ReadCodeCacheStats(engine);
+        Assert.Equal(before.CodeCacheGeneration + 1, resumed.CodeCacheGeneration);
+        Assert.Equal(before.CodeCacheFlushCount + 1, resumed.CodeCacheFlushCount);
     }
 
     [Fact]
@@ -440,27 +450,48 @@ public class EngineMmuTransferTests : IDisposable
     [Theory]
     [InlineData(false, 4u)]
     [InlineData(true, 2u)]
-    public void CodeCacheBudgetFlush_JccConcatRejectsAllocationForBothPaths(bool branchTaken, uint expectedIncrements)
+    public void CodeCacheBudgetFlush_ConditionalJumpResumesTheSelectedPath(bool branchTaken, uint expectedIncrements)
     {
         var runtime = new TestRuntimeFactory();
         using var engine = runtime.CreateEngine();
-        const uint addr = BudgetTestCodeBaseAddr;
-        var page = AllocateTestPage(engine, addr, (byte)(Protection.Read | Protection.Write | Protection.Exec));
-        Marshal.Copy(new byte[] { 0x74, 0x02, 0x40, 0x40, 0x40, 0x40 }, 0, page, 6);
-        engine.SetCodeCacheBudgetBytesForTesting(320);
+        const uint fallthrough = BudgetTestCodeBaseAddr + LinuxConstants.PageSize;
+        const uint branch = fallthrough - 2;
+        const uint end = fallthrough + 4;
+        var successor = branchTaken ? fallthrough + 2 : fallthrough;
+        const Protection perms = Protection.Read | Protection.Write | Protection.Exec;
+        var branchPage = AllocateTestPage(engine, BudgetTestCodeBaseAddr, (byte)perms);
+        var successorPage = AllocateTestPage(engine, fallthrough, (byte)perms);
+        // Put both successors on the next page so the decoder cannot extend the source block into them.
+        Marshal.Copy(new byte[] { 0x74, 0x02 }, 0, branchPage + (int)LinuxConstants.PageSize - 2, 2);
+        Marshal.Copy(new byte[] { 0x40, 0x40, 0x40, 0x40 }, 0, successorPage, 4);
+
+        var successorBytes = RunSingleBlock(engine, successor, end);
+        engine.ResetAllCodeCache();
         engine.Eflags = branchTaken ? 0x40u : 0u;
-        engine.Eip = addr;
+        var branchBytes = RunSingleBlock(engine, branch, successor);
+        engine.SetCodeCacheBudgetBytesForTesting(Math.Max(branchBytes, successorBytes));
+        var before = ReadCodeCacheStats(engine);
+        engine.Eflags = branchTaken ? 0x40u : 0u;
+        engine.RegWrite(Reg.EAX, 0);
+        engine.Eip = branch;
+        engine.Run(end, 32);
 
-        engine.Run(addr + 6, 32);
         Assert.Equal(EmuStatus.CachePressure, engine.Status);
-        Assert.Equal(branchTaken ? addr + 4 : addr + 2, engine.Eip);
-        Assert.Equal(0ul, engine.GetBlockStats().BlockConcatSuccess);
-        Assert.Equal(0ul, ReadCodeCacheStats(engine).CodeCacheFlushCount);
+        Assert.Equal(successor + 1, engine.Eip);
+        Assert.Equal(1u, engine.RegRead(Reg.EAX));
+        var underPressure = ReadCodeCacheStats(engine);
+        Assert.Equal(1, underPressure.BlockCacheSize);
+        Assert.Equal(branchBytes, underPressure.CodeCacheBytesRequested);
+        Assert.Equal(before.CodeCacheGeneration, underPressure.CodeCacheGeneration);
+        Assert.Equal(before.CodeCacheFlushCount, underPressure.CodeCacheFlushCount);
 
-        engine.Run(addr + 6, 32);
+        engine.Run(end, 32);
         Assert.Equal(EmuStatus.Stopped, engine.Status);
+        Assert.Equal(end, engine.Eip);
         Assert.Equal(expectedIncrements, engine.RegRead(Reg.EAX));
-        Assert.Equal(1ul, ReadCodeCacheStats(engine).CodeCacheFlushCount);
+        var resumed = ReadCodeCacheStats(engine);
+        Assert.Equal(before.CodeCacheGeneration + 1, resumed.CodeCacheGeneration);
+        Assert.Equal(before.CodeCacheFlushCount + 1, resumed.CodeCacheFlushCount);
     }
 
     [Fact]
@@ -949,7 +980,7 @@ public class EngineMmuTransferTests : IDisposable
 #endif
 
     [Fact]
-    public void ResetDuringFailedSpeculativeSuccessor_DoesNotCacheTheOldSource()
+    public void ResetDuringUnmappedBranchTarget_PreservesFaultAndDefersReclamation()
     {
         var runtime = new TestRuntimeFactory();
         using var engine = runtime.CreateEngine();
@@ -973,14 +1004,21 @@ public class EngineMmuTransferTests : IDisposable
         var generationBefore = ReadCodeCacheStats(engine).CodeCacheGeneration;
         engine.Run(maxInsts: 16);
         Assert.True(resetDuringSuccessor);
-        Assert.Equal(EmuStatus.CachePressure, engine.Status);
+        Assert.Equal(EmuStatus.Fault, engine.Status);
         Assert.Equal(missingSuccessor, engine.Eip);
-        Assert.Equal(0, ReadCodeCacheStats(engine).BlockCacheSize);
-        Assert.Equal(generationBefore, ReadCodeCacheStats(engine).CodeCacheGeneration);
+        var faulted = ReadCodeCacheStats(engine);
+        Assert.Equal(0, faulted.BlockCacheSize);
+        Assert.Equal(1, faulted.AllBlocksCount);
+        Assert.Equal(generationBefore, faulted.CodeCacheGeneration);
 
         engine.Run(maxInsts: 16);
         Assert.Equal(EmuStatus.Fault, engine.Status);
-        Assert.True(ReadCodeCacheStats(engine).CodeCacheGeneration > generationBefore);
+        Assert.Equal(missingSuccessor, engine.Eip);
+        var reclaimed = ReadCodeCacheStats(engine);
+        Assert.Equal(generationBefore + 1, reclaimed.CodeCacheGeneration);
+        Assert.Equal(0, reclaimed.AllBlocksCount);
+        Assert.Equal(0ul, reclaimed.CodeCacheBytesRequested);
+        Assert.Equal(faulted.CodeCacheFlushCount, reclaimed.CodeCacheFlushCount);
     }
 
     [Fact]
@@ -1755,12 +1793,13 @@ public class EngineMmuTransferTests : IDisposable
         Marshal.Copy(SimpleCode, 0, page, SimpleCode.Length);
     }
 
-    private void InstallConcatDirectJmpCode(Engine engine, uint addr)
+    private void InstallDirectJumpCode(Engine engine, uint addr)
     {
         var perms = (byte)(Protection.Read | Protection.Write | Protection.Exec);
         var page = AllocateTestPage(engine, addr, perms);
         Assert.NotEqual(IntPtr.Zero, page);
-        byte[] code = [0xEB, 0x02, 0x90, 0x90, 0x40, 0x40];
+        // INC EAX; JMP target; DEC EAX (skipped); target: INC EAX; INC EAX.
+        byte[] code = [0x40, 0xEB, 0x01, 0x48, 0x40, 0x40];
         Marshal.Copy(code, 0, page, code.Length);
     }
 
@@ -1904,6 +1943,18 @@ public class EngineMmuTransferTests : IDisposable
         Assert.Equal(EmuStatus.Stopped, engine.Status);
         Assert.Equal(codeAddr + 2, engine.Eip);
         Assert.Equal(expectedEax, engine.RegRead(Reg.EAX));
+    }
+
+    private static ulong RunSingleBlock(Engine engine, uint start, uint end)
+    {
+        engine.Eip = start;
+        engine.Run(end, 32);
+        Assert.Equal(EmuStatus.Stopped, engine.Status);
+        Assert.Equal(end, engine.Eip);
+        var stats = ReadCodeCacheStats(engine);
+        Assert.Equal(1, stats.BlockCacheSize);
+        Assert.True(stats.CodeCacheBytesRequested > 0);
+        return stats.CodeCacheBytesRequested;
     }
 
     private static CodeCacheStats ReadCodeCacheStats(Engine engine)
