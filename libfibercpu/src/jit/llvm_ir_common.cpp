@@ -1,6 +1,7 @@
 #include "jit/llvm_ir_common.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -8,6 +9,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallBitVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
@@ -30,6 +32,7 @@
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/Scalar/InstSimplifyPass.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
@@ -317,8 +320,12 @@ void PromoteCyclicStateFields(llvm::Function& body, const CyclicStatePromotionSp
                               llvm::FunctionAnalysisManager* functions) {
     if (spec.offsets.empty()) return;
     llvm::SmallPtrSet<const llvm::BasicBlock*, 32> cyclic;
-    for (auto scc = llvm::scc_begin(&body); !scc.isAtEnd(); ++scc)
-        if (scc.hasCycle()) cyclic.insert(scc->begin(), scc->end());
+    llvm::SmallVector<std::vector<llvm::BasicBlock*>, 8> components;
+    for (auto scc = llvm::scc_begin(&body); !scc.isAtEnd(); ++scc) {
+        if (!scc.hasCycle()) continue;
+        cyclic.insert(scc->begin(), scc->end());
+        if (spec.per_scc) components.push_back(*scc);
+    }
     if (cyclic.empty()) return;
 
     llvm::DenseMap<const llvm::BasicBlock*, unsigned> weights;
@@ -533,22 +540,32 @@ void PromoteCyclicStateFields(llvm::Function& body, const CyclicStatePromotionSp
         }
     }
 
-    if (spec.max_fields && eligible.count() > spec.max_fields) {
-        llvm::SmallVector<unsigned, 32> ranked(eligible.set_bits());
-        llvm::stable_sort(ranked, [&](unsigned a, unsigned b) {
-            return std::pair{cyclic_uses[a], written.test(a)} > std::pair{cyclic_uses[b], written.test(b)};
-        });
-        for (auto slot : llvm::drop_begin(ranked, spec.max_fields)) eligible.reset(slot);
-    }
+    const auto limit_fields = [&](llvm::SmallBitVector& selected, llvm::ArrayRef<unsigned> scores,
+                                  const llvm::SmallBitVector& stores) {
+        if (!spec.max_fields || selected.count() <= spec.max_fields) return;
+        llvm::SmallVector<unsigned, 32> ranked(selected.set_bits());
+        const auto rank = [&](unsigned slot) {
+            // Local invariants need no writeback on SCC exits.
+            const bool preferred = spec.per_scc ? !stores.test(slot) : stores.test(slot);
+            return std::pair{scores[slot], preferred};
+        };
+        llvm::stable_sort(ranked, [&](unsigned a, unsigned b) { return rank(a) > rank(b); });
+        for (auto slot : llvm::drop_begin(ranked, spec.max_fields)) selected.reset(slot);
+    };
 
     llvm::IRBuilder<> entry(&*body.getEntryBlock().getFirstInsertionPt());
     llvm::SmallVector<llvm::AllocaInst*, 16> shadows;
-    for (auto slot : eligible.set_bits()) {
+    const auto promote = [&](unsigned slot, llvm::ArrayRef<llvm::Instruction*> uses,
+                             llvm::ArrayRef<llvm::Instruction*> inputs, llvm::ArrayRef<llvm::Instruction*> outputs,
+                             bool writes) {
         auto* field = entry.CreateConstGEP1_64(entry.getInt8Ty(), state, spec.offsets[slot]);
         auto* shadow = entry.CreateAlloca(field_ty);
-        entry.CreateStore(entry.CreateLoad(field_ty, field), shadow);
         shadows.push_back(shadow);
-        for (auto* inst : accesses[slot]) {
+        for (auto* input : inputs) {
+            llvm::IRBuilder<> in(input);
+            in.CreateStore(in.CreateLoad(field_ty, field), shadow);
+        }
+        for (auto* inst : uses) {
             if (auto* load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
                 load->setOperand(0, shadow);
                 load->setAlignment(llvm::Align(field_bytes));
@@ -559,21 +576,69 @@ void PromoteCyclicStateFields(llvm::Function& body, const CyclicStatePromotionSp
             }
             if (spec.clear_aa_metadata) inst->setAAMetadata(llvm::AAMDNodes());
         }
-        if (!written.test(slot)) continue;
-        for (auto* exit : exits) {
+        if (!writes) return;
+        for (auto* exit : outputs) {
             llvm::IRBuilder<> out(exit);
             out.CreateStore(out.CreateLoad(field_ty, shadow), field);
         }
+    };
+    if (!spec.per_scc) {
+        auto selected = eligible;
+        limit_fields(selected, cyclic_uses, written);
+        const auto inputs = std::array{&*entry.GetInsertPoint()};
+        for (auto slot : selected.set_bits()) promote(slot, accesses[slot], inputs, exits, written.test(slot));
+    } else {
+        for (const auto& component : components) {
+            llvm::SmallPtrSet<llvm::BasicBlock*, 32> blocks(component.begin(), component.end());
+            std::vector<llvm::SmallVector<llvm::Instruction*, 8>> local_accesses(count);
+            llvm::SmallVector<unsigned, 32> local_scores(count, 0);
+            llvm::SmallBitVector selected(count), local_stores(count);
+            for (auto slot : eligible.set_bits()) {
+                for (auto* inst : accesses[slot]) {
+                    if (!blocks.contains(inst->getParent())) continue;
+                    selected.set(slot);
+                    if (llvm::isa<llvm::StoreInst>(inst)) local_stores.set(slot);
+                    local_accesses[slot].push_back(inst);
+                    local_scores[slot] += cyclic_score(*inst);
+                }
+            }
+            limit_fields(selected, local_scores, local_stores);
+            if (selected.none()) continue;
+
+            // The entry switch can reach several members of the same SCC.
+            // Initialize on every incoming edge. On exit, publish before any
+            // other SCC, replay handler, or external chain can read State.
+            llvm::SmallVector<llvm::Instruction*, 8> inputs, outputs;
+            for (auto* block : component) {
+                llvm::SetVector<llvm::BasicBlock*> incoming, outgoing;
+                for (auto* pred : llvm::predecessors(block))
+                    if (!blocks.contains(pred)) incoming.insert(pred);
+                for (auto* succ : llvm::successors(block))
+                    if (!blocks.contains(succ)) outgoing.insert(succ);
+                for (auto* pred : incoming) {
+                    auto* edge = llvm::SplitBlockPredecessors(block, {pred}, ".gpr.in",
+                                                              static_cast<llvm::DominatorTree*>(nullptr));
+                    inputs.push_back(edge->getTerminator());
+                }
+                for (auto* succ : outgoing) {
+                    auto* edge = llvm::SplitBlockPredecessors(succ, {block}, ".gpr.out",
+                                                              static_cast<llvm::DominatorTree*>(nullptr));
+                    outputs.push_back(edge->getTerminator());
+                }
+            }
+            for (auto slot : selected.set_bits())
+                promote(slot, local_accesses[slot], inputs, outputs, local_stores.test(slot));
+        }
     }
     if (shadows.empty()) return;
-    if (functions) {
+    if (functions && !spec.per_scc) {
         auto& dom = functions->getResult<llvm::DominatorTreeAnalysis>(body);
         llvm::PromoteMemToReg(shadows, dom);
-        functions->invalidate(body, llvm::PreservedAnalyses::none());
     } else {
         llvm::DominatorTree dom(body);
         llvm::PromoteMemToReg(shadows, dom);
     }
+    if (functions) functions->invalidate(body, llvm::PreservedAnalyses::none());
 }
 
 }  // namespace fiberish

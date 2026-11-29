@@ -82,7 +82,7 @@ unsigned EmittedStepCount(std::span<const Member> members, size_t index) {
     return count;
 }
 
-void PromoteRegionGprs(llvm::Function& entry) {
+void PromoteRegionGprs(llvm::Function& entry, size_t member_count) {
     constexpr size_t kWordBytes = sizeof(uint64_t);
     constexpr size_t kGprCount = 32;
     static_assert(offsetof(State, x) == 0 && offsetof(State, sp) == (kGprCount - 1) * kWordBytes);
@@ -94,8 +94,9 @@ void PromoteRegionGprs(llvm::Function& entry) {
         }
         return result;
     }();
-    // The threaded ABI, TLB probes and exit state also need host registers.
-    constexpr size_t max_promoted_gprs = 6;
+    // Larger regions need more registers for dispatch, TLB probes and exits.
+    constexpr size_t small_region_members = 8;
+    const size_t max_promoted_gprs = member_count <= small_region_members ? 9 : 6;
     PromoteCyclicStateFields(entry, {
                                         .field_bits = 64,
                                         .offsets = kOffsets,
@@ -104,6 +105,7 @@ void PromoteRegionGprs(llvm::Function& entry) {
                                         .max_fields = max_promoted_gprs,
                                         .prefer_short_cycles = true,
                                         .split_zero_stores = true,
+                                        .per_scc = true,
                                     });
 }
 
@@ -520,7 +522,8 @@ public:
         branch_to(offset, next_slot, BlockExitLink::Fallthrough);
     }
 
-    bool Optimize(llvm::StringRef pipeline, bool fold_operand_loads, llvm::function_ref<bool()> should_cancel) {
+    bool Optimize(size_t member_count, llvm::StringRef pipeline, bool fold_operand_loads,
+                  llvm::function_ref<bool()> should_cancel) {
         if (should_cancel && should_cancel()) return false;
         // Native FP kernels use constrained arithmetic for guest FPCR.
         // Retain that contract when their bodies become part of this function.
@@ -546,7 +549,7 @@ public:
                                   }) ||
             (should_cancel && should_cancel()))
             return false;
-        if (region_ops_ && pipeline.empty()) PromoteRegionGprs(entry_);
+        if (region_ops_ && pipeline.empty()) PromoteRegionGprs(entry_, member_count);
         return (!should_cancel || !should_cancel()) && !llvm::verifyModule(module_, &llvm::errs());
     }
 };
@@ -582,7 +585,7 @@ std::unique_ptr<llvm::Module> Prepare(std::span<const Member> members, llvm::Str
     for (auto& function : *module)
         if (!function.isDeclaration()) function.setLinkage(llvm::GlobalValue::InternalLinkage);
     Builder builder(*module, name, members);
-    if (!builder.Optimize(pipeline, fold_operand_loads, should_cancel)) return {};
+    if (!builder.Optimize(members.size(), pipeline, fold_operand_loads, should_cancel)) return {};
     return module;
 }
 

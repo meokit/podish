@@ -292,6 +292,50 @@ void CheckRegionReplay(EmuState* state) {
     AArch64_MemUnmap(state, Pc, PageBytes);
 }
 
+void CheckRegionLoadTemporaries(EmuState* state) {
+    constexpr uint64_t first = Data - 4 * PageBytes;
+    constexpr uint64_t second = Data - 2 * PageBytes;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{}, a{}, b{};
+    Put(code.data(), std::array{0xb8404451u,   // ldr w17, [x2], #4
+                                0xb8404472u,   // ldr w18, [x3], #4
+                                0x0b120226u,   // add w6, w17, w18
+                                0xf1000400u,   // subs x0, x0, #1
+                                0x54000041u,   // b.ne .+8
+                                0x14000000u,   // b .
+                                0x17fffffau}); // b .-24
+    Put(a.data(), std::array{13u, 19u});
+    Put(a.data() + PageBytes - 4, std::array{17u});
+    Put(b.data(), std::array{29u});
+    Put(b.data() + PageBytes - 4, std::array{31u});
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, first, a.data(), 3));
+    assert(AArch64_MemMapHostPage(state, second, b.data(), 3));
+    AArch64_RegWrite(state, 2, first);
+    AArch64_RegWrite(state, 3, second);
+    WaitForJit(state, Pc, 32, code.data(), 2);
+
+    const auto check = [&](uint64_t a_address, uint64_t b_address, uint64_t fault_pc, uint64_t fault_address,
+                           uint64_t expected_x17, uint64_t expected_x18) {
+        AArch64_RegWrite(state, 0, 3);
+        AArch64_RegWrite(state, 2, a_address);
+        AArch64_RegWrite(state, 3, b_address);
+        AArch64_RegWrite(state, 17, 0);
+        AArch64_RegWrite(state, 18, 0);
+        Run(state, Pc, 12);
+        assert(X86_GetFaultVector(state) == 14 && AArch64_GetFaultAddress(state) == fault_address);
+        assert(AArch64_RegRead(state, 32) == fault_pc);
+        assert(AArch64_RegRead(state, 0) == 2);
+        assert(AArch64_RegRead(state, 17) == expected_x17 && AArch64_RegRead(state, 18) == expected_x18);
+    };
+    // The first replay needs both previous-iteration results. The second
+    // replay needs the new x17 and the previous x18.
+    check(first + PageBytes - 4, second, Pc, first + PageBytes, 17, 29);
+    check(first, second + PageBytes - 4, Pc + 4, second + PageBytes, 19, 31);
+    AArch64_MemUnmap(state, second, PageBytes);
+    AArch64_MemUnmap(state, first, PageBytes);
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
 void CheckBudgetModes(EmuState* state, bool region) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
     Put(code.data(), std::array{0x91000421u,   // add x1, x1, #1
@@ -845,6 +889,7 @@ int main(int argc, char**) {
         CheckMultiplePageRegions();
         CheckRegionRejectedRoot();
         CheckRegionReplay(state);
+        CheckRegionLoadTemporaries(state);
         CheckExclusiveAcrossRegion(state);
         CheckRegionOverlappingFallthrough(state);
         CheckRegionExternalLink(state, false);
