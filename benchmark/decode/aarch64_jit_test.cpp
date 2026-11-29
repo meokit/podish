@@ -593,6 +593,39 @@ void CheckAtomicAndSystemReplay(EmuState* state) {
     AArch64_MemUnmap(state, Pc, PageBytes);
 }
 
+void CheckExclusiveAcrossRegion(EmuState* state) {
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{}, atomics{}, data{};
+    Put(code.data(), std::array{0xf9000082u,         // str x2, [x4]
+                                0x14000007u});       // b Pc + 32
+    Put(code.data() + 32, std::array{0xf9000482u,    // str x2, [x4, #8]
+                                     0x140003fbu});  // b Pc + PageBytes + 16
+    Put(atomics.data(), std::array{0xc85f7c6au,      // ldxr x10, [x3]
+                                   0x17fffbffu});    // b Pc
+    Put(atomics.data() + 16, std::array{0xc80b7c62u, // stxr w11, x2, [x3]
+                                        0x14000000u});
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, Pc + PageBytes, atomics.data(), 5));
+    assert(AArch64_MemMapHostPage(state, Data, data.data(), 3));
+    AArch64_RegWrite(state, 2, 0);
+    AArch64_RegWrite(state, 3, Data);
+    AArch64_RegWrite(state, 4, Data);
+    // Decode both members before the region reaches its hot threshold.
+    Run(state, Pc + 32, 1);
+    WaitForJit(state, Pc, 4, code.data(), 2);
+    assert(Lookup(state, Pc, code.data())->RegionContext() == Lookup(state, Pc + 32, code.data())->RegionContext());
+
+    // Store the same value back so STXR can fail only if the store cleared the monitor.
+    for (const bool overlap : {false, true}) {
+        AArch64_RegWrite(state, 4, Data + (overlap ? 0 : 8));
+        AArch64_RegWrite(state, 11, UINT64_MAX);
+        Run(state, Pc + PageBytes, 7);
+        assert(AArch64_RegRead(state, 32) == Pc + PageBytes + 20);
+        assert(AArch64_RegRead(state, 10) == 0 && AArch64_RegRead(state, 11) == unsigned(overlap));
+    }
+    AArch64_MemUnmap(state, Data, PageBytes);
+    AArch64_MemUnmap(state, Pc, 2 * PageBytes);
+}
+
 void CheckVectorStructureReplay(EmuState* state) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{}, data{};
     Put(code.data(), std::array{0x4cdfa063u,   // ld1 {v3.16b, v4.16b}, [x3], #32
@@ -740,6 +773,7 @@ int main(int argc, char**) {
         CheckMultiplePageRegions();
         CheckRegionRejectedRoot();
         CheckRegionReplay(state);
+        CheckExclusiveAcrossRegion(state);
         CheckRegionOverlappingFallthrough(state);
         CheckRegionExternalLink(state, false);
         CheckRegionExternalLink(state, true);
