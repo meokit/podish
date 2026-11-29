@@ -152,16 +152,12 @@ public partial class SyscallManager
         if ((flags & ~(supportedFlags | exitSignal)) != 0)
             return -(int)Errno.EINVAL;
 
-        // CLONE_PTRACE / CLONE_UNTRACED are ptrace-facing hints; ptrace itself is not modeled,
-        // so we accept them as no-ops for compatibility. CLONE_DETACHED is obsolete and ignored
-        // on Linux as well.
-
         return 0;
     }
 
     private async ValueTask<int> SysFork(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-        // fork = clone(0, 0, NULL, NULL, NULL) - no flags, copy everything
+        // fork = clone(SIGCHLD, 0, NULL, NULL, NULL)
         return await SysClone(engine, 0, 0, 0, 0, 0, 0);
     }
 
@@ -194,18 +190,19 @@ public partial class SyscallManager
         if (engine.Owner is not FiberTask fiberTask) return -(int)Errno.ECHILD;
 
         var currentProc = fiberTask.Process;
-        var task = (FiberTask)engine.Owner!;
-        var kernel = task.CommonKernel;
+        var kernel = fiberTask.CommonKernel;
 
         // Loop for retrying wait
         while (true)
         {
-            // Scan children
-            var hasChildren = false;
-
-            // Iterate over copy to allow modification if needed? No, removing from dict is what matters.
-            // currentProc.Children is List<int>.
-            // We can iterate it directly.
+            var trace = FindPtraceWait(fiberTask, pidVal, options, true, true, out var hasChildren);
+            if (trace != null)
+            {
+                var rc = WritePtraceWaitResult(engine, trace, statusPtr, 0, rusagePtr);
+                if (rc < 0) return rc;
+                if (!noReap) ConsumePtraceWait(fiberTask, trace);
+                return trace.Tracee.TID;
+            }
 
             foreach (var childPid in currentProc.Children)
             {
@@ -221,7 +218,7 @@ public partial class SyscallManager
                 if (match)
                 {
                     hasChildren = true;
-                    if (childProc.State == ProcessState.Zombie)
+                    if (childProc.State == ProcessState.Zombie && childProc.PtraceExit == null)
                     {
                         // Found REAPABLE child
                         if (statusPtr != 0)
@@ -237,11 +234,7 @@ public partial class SyscallManager
                         // Reap only if WNOWAIT is not set
                         if (!noReap)
                         {
-                            currentProc.AccumulateChildrenCpuTime(childProc.GetReapedCpuTimeSnapshot());
-                            currentProc.Children.Remove(childPid);
-                            childProc.State = ProcessState.Dead;
-                            kernel.UnregisterProcess(childPid);
-                            kernel.CleanupDeadProcess(childProc);
+                            ReapWaitChild(fiberTask, childProc);
                         }
 
                         // Also remove from global table? Or let it be garbage collected if no other refs?
@@ -250,7 +243,8 @@ public partial class SyscallManager
                         return childPid;
                     }
 
-                    if (wantStopped && childProc.State == ProcessState.Stopped && childProc.HasWaitableStop)
+                    if (wantStopped && childProc.State == ProcessState.Stopped && childProc.HasWaitableStop &&
+                        !IsPtraceWaitChild(fiberTask, childPid, options))
                     {
                         if (statusPtr != 0)
                         {
@@ -283,7 +277,7 @@ public partial class SyscallManager
 
             if (hang) return 0;
 
-            await new ChildStateAwaitable(currentProc, fiberTask, pidVal, wantStopped, wantContinued);
+            await new ChildStateAwaitable(currentProc, fiberTask, pidVal, wantStopped, wantContinued, options: options);
             if (fiberTask.HasInterruptingPendingSignal())
                 return -(int)Errno.ERESTARTSYS;
         }
@@ -301,7 +295,7 @@ public partial class SyscallManager
     {
         if (engine.Owner is not FiberTask fiberTask) return -(int)Errno.ECHILD;
 
-        const uint ValidWaitIdOptions = 0x0100000Fu; // WNOHANG(1) | WSTOPPED(2) | WEXITED(4) | WCONTINUED(8) | WNOWAIT(0x01000000)
+        const uint ValidWaitIdOptions = 0xE100000Fu; // WNOHANG(1) | WSTOPPED(2) | WEXITED(4) | WCONTINUED(8) | WNOWAIT(0x01000000)
         if ((options & ~ValidWaitIdOptions) != 0)
             return -(int)Errno.EINVAL;
 
@@ -325,16 +319,27 @@ public partial class SyscallManager
                 return -(int)Errno.EINVAL;
         }
 
-        // Logic similar to SysWait4 but with idtype
         var currentProc = fiberTask.Process;
-        var task = (FiberTask)engine.Owner!;
-        var kernel = task.CommonKernel;
-        // P_PGID with id 0 targets the caller's process group, not pid/pgid 0.
+        var kernel = fiberTask.CommonKernel;
         var waitPgid = (int)id == 0 ? currentProc.PGID : (int)id;
+        var targetPid = idType switch
+        {
+            IdType.P_PID => (int)id,
+            IdType.P_PGID when (int)id == 0 => 0,
+            IdType.P_PGID => -waitPgid,
+            _ => -1
+        };
 
         while (true)
         {
-            var hasChildren = false;
+            var trace = FindPtraceWait(fiberTask, targetPid, options, wstopped, wexited, out var hasChildren);
+            if (trace != null)
+            {
+                var rc = WritePtraceWaitResult(engine, trace, 0, infop, rusagePtr);
+                if (rc < 0) return rc;
+                if (!wnowait) ConsumePtraceWait(fiberTask, trace);
+                return 0;
+            }
 
             foreach (var childPid in currentProc.Children)
             {
@@ -349,7 +354,7 @@ public partial class SyscallManager
                 if (match)
                 {
                     hasChildren = true;
-                    if (wexited && childProc.State == ProcessState.Zombie)
+                    if (wexited && childProc.State == ProcessState.Zombie && childProc.PtraceExit == null)
                     {
                         // Found
                         if (infop != 0)
@@ -364,18 +369,14 @@ public partial class SyscallManager
 
                         if (!wnowait)
                         {
-                            currentProc.AccumulateChildrenCpuTime(childProc.GetReapedCpuTimeSnapshot());
-                            currentProc.Children.Remove(childPid);
-
-                            childProc.State = ProcessState.Dead;
-                            kernel.UnregisterProcess(childPid);
-                            kernel.CleanupDeadProcess(childProc);
+                            ReapWaitChild(fiberTask, childProc);
                         }
 
                         return 0; // Success
                     }
 
-                    if (wstopped && childProc.State == ProcessState.Stopped && childProc.HasWaitableStop)
+                    if (wstopped && childProc.State == ProcessState.Stopped && childProc.HasWaitableStop &&
+                        !IsPtraceWaitChild(fiberTask, childPid, options))
                     {
                         if (infop != 0)
                         {
@@ -421,21 +422,75 @@ public partial class SyscallManager
                 return 0;
             }
 
-            var targetPid = idType switch
-            {
-                IdType.P_ALL => -1,
-                IdType.P_PID => (int)id,
-                IdType.P_PGID => -waitPgid,
-                _ => -1
-            };
-
-            await new ChildStateAwaitable(currentProc, fiberTask, targetPid, wstopped, wcontinued);
+            await new ChildStateAwaitable(currentProc, fiberTask, targetPid, wstopped, wcontinued, wexited, options);
             if (fiberTask.HasInterruptingPendingSignal())
                 return -(int)Errno.ERESTARTSYS;
         }
     }
 
-    private static int EncodeWaitExitStatus(Process childProc)
+    private static PtraceState? FindPtraceWait(FiberTask task, int pid, uint options, bool wantStopped,
+        bool wantExited, out bool hasChildren)
+    {
+        hasChildren = false;
+        if (task.Process.PtraceChildren is not { } children) return null;
+        foreach (var trace in children.Values)
+        {
+            if (!trace.Matches(task, pid, (options & 0x20000000) != 0)) continue;
+            hasChildren = true;
+            if (trace.Waitable && (trace.Exited ? wantExited : wantStopped)) return trace;
+        }
+        return null;
+    }
+
+    internal static bool IsPtraceWaitChild(FiberTask task, int pid, uint options) =>
+        task.Process.PtraceChildren?.TryGetValue(pid, out var trace) == true &&
+        ((options & 0x20000000) == 0 || trace.Tracer == task);
+
+    private static int WritePtraceWaitResult(Engine engine, PtraceState trace, ulong statusPtr, ulong infoPtr,
+        ulong rusagePtr)
+    {
+        var process = trace.Tracee.Process;
+        if (statusPtr != 0)
+        {
+            Span<byte> status = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(status, trace.Status);
+            if (!engine.CopyToUser(statusPtr, status)) return -(int)Errno.EFAULT;
+        }
+        if (infoPtr != 0)
+        {
+            var info = trace.Exited ? trace.SignalInfo
+                : new SigInfo { Signo = (int)Signal.SIGCHLD, Code = 4, Status = trace.Status >> 8 };
+            info.Pid = trace.Tracee.TID;
+            info.Uid = (uint)process.UID;
+            if (!WriteSigInfo(engine, infoPtr, info)) return -(int)Errno.EFAULT;
+        }
+        return rusagePtr != 0 && !WriteRusage(engine, rusagePtr, process.GetSelfCpuTimeSnapshot())
+            ? -(int)Errno.EFAULT : 0;
+    }
+
+    private static void ConsumePtraceWait(FiberTask waiter, PtraceState trace)
+    {
+        trace.Waitable = false;
+        if (!trace.Exited) return;
+        var process = trace.Tracee.Process;
+        if (trace.IsLeader && process.PPID == waiter.PID)
+        {
+            process.PtraceExit = null;
+            ReapWaitChild(waiter, process);
+        }
+        trace.Detach();
+    }
+
+    private static void ReapWaitChild(FiberTask waiter, Process child)
+    {
+        waiter.Process.AccumulateChildrenCpuTime(child.GetReapedCpuTimeSnapshot());
+        waiter.Process.Children.Remove(child.TGID);
+        child.State = ProcessState.Dead;
+        waiter.CommonKernel.UnregisterProcess(child.TGID);
+        waiter.CommonKernel.CleanupDeadProcess(child);
+    }
+
+    internal static int EncodeWaitExitStatus(Process childProc)
     {
         if (childProc.ExitedBySignal)
         {
@@ -452,7 +507,7 @@ public partial class SyscallManager
         return 0x7f | ((stopSignal & 0xff) << 8);
     }
 
-    private static SigInfo BuildSigchldInfoForExit(Process childProc)
+    internal static SigInfo BuildSigchldInfoForExit(Process childProc)
     {
         if (!childProc.ExitedBySignal)
             return new SigInfo
@@ -525,11 +580,22 @@ public partial class SyscallManager
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(12, 4), (int)info.Band);
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(16, 4), info.Fd);
         }
+        else if (info.HasAddr)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(12, 4), info.Addr);
+        }
         else
         {
             BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(12, 4), info.Pid);
             BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(16, 4), info.Uid);
-            BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(20, 4), info.Status);
+            if (info.Signo == (int)Signal.SIGCHLD && info.Code > 0)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(20, 4), info.Status);
+                BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(24, 4), (int)info.Utime);
+                BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(28, 4), (int)info.Stime);
+            }
+            else
+                BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(20, 4), (uint)info.Value);
         }
         return engine.CopyToUser(addr, buf);
     }
@@ -549,6 +615,14 @@ public partial class SyscallManager
             sm.SysVShm.OnProcessExit(task.Process.TGID, sm.Mem, task.CPU, task.Process);
         MarkProcessExitAndReparent(task, exitStatus, exitedBySignal, termSignal, coreDumped);
 
+        if (task.Process.PtraceExit == null)
+            NotifyParentOfProcessExit(task);
+    }
+
+    internal static void NotifyParentOfProcessExit(FiberTask task)
+    {
+        task.Process.StateChangeEvent.Set();
+        if (task.CommonKernel.TryAutoReapZombie(task.Process)) return;
         var ppid = task.Process.PPID;
         if (ppid > 0)
         {
@@ -598,6 +672,8 @@ public partial class SyscallManager
         task.Process.StateChangeEvent.Set();
         task.CommonKernel.TryReleaseProcessMemory(task.Process, task.CPU);
         task.CommonKernel.DetachProcessTasks(task.Process.TGID);
+        if (task.Process.PtraceExit is { } trace)
+            trace.ReportExit(EncodeWaitExitStatus(task.Process), BuildSigchldInfoForExit(task.Process));
 
         if (task.CommonKernel.TryAutoReapZombie(task.Process))
             Logger.LogDebug("[Exit] Auto-reaped zombie PID {Pid} by engine init reaper", task.Process.TGID);
@@ -707,6 +783,7 @@ public partial class SyscallManager
                 task.Process.HasExeced = true;
                 CredentialService.ApplyExecIdentity(task.Process, identity);
                 ProcFsManager.OnProcessExec(this, task.Process);
+                task.PtraceExec();
                 task.SignalVforkDone();
                 return 0;
             }

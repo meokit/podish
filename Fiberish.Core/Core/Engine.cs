@@ -155,7 +155,7 @@ public partial class Engine : IGuestCpu, IDisposable
             $"Engine accessed after disposal in {caller}. state=0x{State.ToInt64():X} disposed={_disposed} {ownerDetails}");
     }
 
-    private void EnsureAddressSpaceSynchronized()
+    internal void EnsureAddressSpaceSynchronized()
     {
         AssertNotDisposed();
         AssertSchedulerThread();

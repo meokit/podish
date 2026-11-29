@@ -342,6 +342,7 @@ public class KernelScheduler : IDisposable
         // The task's slices are already in the live bucket; move them to the exited bucket.
         task.Process.RemoveAccumulatedLiveCpuTime(cpu);
         task.Process.AccumulateExitedThreadCpuTime(cpu);
+        task.PtraceRetire();
         task.CancelAsyncSyscallForRetirement();
         task.BeginTaskRetirement();
         if (task.Process.Threads.Count == 1)
@@ -531,7 +532,7 @@ public class KernelScheduler : IDisposable
     {
         AssertSchedulerThread();
         if (!EngineInitReaperEnabled) return false;
-        if (process.State != ProcessState.Zombie) return false;
+        if (process.State != ProcessState.Zombie || process.PtraceExit != null) return false;
         if (process.TGID == InitPid || process.PPID != InitPid) return false;
 
         Process? initProc;
@@ -1457,7 +1458,7 @@ public class KernelScheduler : IDisposable
             }
 
             // A blocked ignored signal remains waitable through sigwaitinfo.
-            if (ignored && !process.Threads.Any(t => t.IsSignalMasked(signal)))
+            if (ignored && !process.Threads.Any(t => t.Ptrace != null || t.IsSignalMasked(signal)))
                 return true;
         }
 

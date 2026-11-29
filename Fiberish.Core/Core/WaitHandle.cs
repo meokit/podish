@@ -459,23 +459,28 @@ public readonly struct ChildStateAwaitable
     private readonly int _targetPid; // -1=any, 0=same pgid, >0=specific, <-1=pgid
     private readonly bool _wantStopped;
     private readonly bool _wantContinued;
+    private readonly bool _wantExited;
+    private readonly uint _options;
     private readonly KernelScheduler _scheduler;
     private readonly FiberTask _task;
 
     public ChildStateAwaitable(Process parent, FiberTask task, int targetPid, bool wantStopped = true,
-        bool wantContinued = true)
+        bool wantContinued = true, bool wantExited = true, uint options = 0)
     {
         _parent = parent;
         _targetPid = targetPid;
         _wantStopped = wantStopped;
         _wantContinued = wantContinued;
+        _wantExited = wantExited;
+        _options = options;
         _scheduler = task.CommonKernel;
         _task = task;
     }
 
     public ChildStateAwaiter GetAwaiter()
     {
-        return new ChildStateAwaiter(_parent, _targetPid, _wantStopped, _wantContinued, _scheduler, _task);
+        return new ChildStateAwaiter(_parent, _targetPid, _wantStopped, _wantContinued, _wantExited, _options,
+            _scheduler, _task);
     }
 
     public readonly struct ChildStateAwaiter : INotifyCompletion
@@ -484,17 +489,21 @@ public readonly struct ChildStateAwaitable
         private readonly int _targetPid;
         private readonly bool _wantStopped;
         private readonly bool _wantContinued;
+        private readonly bool _wantExited;
+        private readonly uint _options;
         private readonly KernelScheduler _scheduler;
         private readonly FiberTask _task;
         private readonly FiberTask.WaitToken _token;
 
         public ChildStateAwaiter(Process parent, int targetPid, bool wantStopped, bool wantContinued,
-            KernelScheduler scheduler, FiberTask task)
+            bool wantExited, uint options, KernelScheduler scheduler, FiberTask task)
         {
             _parent = parent;
             _targetPid = targetPid;
             _wantStopped = wantStopped;
             _wantContinued = wantContinued;
+            _wantExited = wantExited;
+            _options = options;
             _scheduler = scheduler;
             _task = task;
             _token = task.BeginWaitToken();
@@ -504,14 +513,21 @@ public readonly struct ChildStateAwaitable
         {
             get
             {
+                if (_parent.PtraceChildren is { } traces)
+                    foreach (var trace in traces.Values)
+                        if (trace.Waitable && trace.Matches(_task, _targetPid, (_options & 0x20000000) != 0) &&
+                            (trace.Exited ? _wantExited : _wantStopped))
+                            return true;
+
                 // Check if any matching child already has a waitable state
                 foreach (var childPid in _parent.Children)
                 {
                     var childProc = _scheduler.GetProcess(childPid);
                     if (childProc == null) continue;
                     if (!MatchesTarget(childPid, childProc)) continue;
-                    if (childProc.State == ProcessState.Zombie ||
-                        (_wantStopped && childProc.HasWaitableStop) ||
+                    if ((_wantExited && childProc.State == ProcessState.Zombie && childProc.PtraceExit == null) ||
+                        (_wantStopped && childProc.HasWaitableStop &&
+                         !Fiberish.Syscalls.SyscallManager.IsPtraceWaitChild(_task, childPid, _options)) ||
                         (_wantContinued && childProc.HasWaitableContinue))
                         return true;
                 }
@@ -543,6 +559,16 @@ public readonly struct ChildStateAwaitable
                 state.TryRegister(childProc.StateChangeEvent.RegisterCancelable(state.OnChildStateChanged, _scheduler));
                 registered = true;
             }
+
+            if (_parent.PtraceWaitEvent is { } ptraceWait)
+                foreach (var trace in _parent.PtraceChildren!.Values)
+                {
+                    if (!trace.Matches(_task, _targetPid, (_options & 0x20000000) != 0)) continue;
+                    if (ptraceWait.IsSignaled) ptraceWait.Reset();
+                    state.TryRegister(ptraceWait.RegisterCancelable(state.OnChildStateChanged, _scheduler));
+                    registered = true;
+                    break;
+                }
 
             // If no registrations happened (all events already signaled), schedule immediately
             if (!registered)

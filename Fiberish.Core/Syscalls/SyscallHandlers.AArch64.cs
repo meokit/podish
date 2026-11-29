@@ -111,6 +111,7 @@ public partial class SyscallManager
         113 => (X86SyscallNumbers.clock_gettime64, 0),
         114 => (X86SyscallNumbers.clock_getres_time64, 0),
         115 => (X86SyscallNumbers.clock_nanosleep_time64, 0),
+        117 => (X86SyscallNumbers.ptrace, 0),
         120 => (X86SyscallNumbers.sched_getscheduler, 0),
         121 => (X86SyscallNumbers.sched_getparam, 0),
         123 => (X86SyscallNumbers.sched_getaffinity, 0),
@@ -295,6 +296,8 @@ public partial class SyscallManager
                 return SysRtSigAction(engine, a1, args[1], args[2], 8, 0, 0);
             case X86SyscallNumbers.sigaltstack:
                 return SysSigAltStack(engine, args[0], args[1], 0, 0, 0, 0);
+            case X86SyscallNumbers.ptrace:
+                return ValueTask.FromResult(Ptrace(engine, (PtraceRequest)args[0], (int)a2, args[2], args[3]));
             case X86SyscallNumbers.execve:
                 return SysExecve(engine, args[0], args[1], args[2], 0, 0, 0);
             case X86SyscallNumbers.clone:

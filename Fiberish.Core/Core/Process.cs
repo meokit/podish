@@ -213,6 +213,7 @@ public class Process
         CommandLineArgumentBytes.Select(a => FsEncoding.DecodeUtf8Lossy(a)).ToArray();
 
     public byte[] CommandLineRaw { get; private set; } = EmptyCmdline;
+    internal byte[] AuxiliaryVector { get; private set; } = [];
     public string Comm { get; private set; } = "process";
     public ResourceLimit[] ResourceLimits { get; }
 
@@ -221,6 +222,10 @@ public class Process
         get => Comm;
         set => Comm = value;
     }
+
+    internal Dictionary<int, PtraceState>? PtraceChildren { get; set; }
+    internal AsyncWaitQueue? PtraceWaitEvent { get; set; }
+    internal PtraceState? PtraceExit { get; set; }
 
     public AsyncWaitQueue StateChangeEvent => _stateChangeEvent
                                               ?? throw new InvalidOperationException(
@@ -479,7 +484,8 @@ public class Process
             ResolveExecutableImage(dentry, guestPathRaw, argsRaw, mount);
         var identity = execIdentity ?? CredentialService.ComputeExecIdentity(this,
             preparedMain?.File.OpenedInode ?? resolved.Dentry.Inode!,
-            (resolved.Mount.Flags & LinuxConstants.MS_NOSUID) == 0);
+            (resolved.Mount.Flags & LinuxConstants.MS_NOSUID) == 0 &&
+            Syscalls.CurrentSyscallEngine.Owner is not FiberTask { Ptrace: not null });
         UpdateProcessImage(resolved.ExecutablePathRaw, execFnPathRaw ?? guestPathRaw, resolved.ArgvRaw,
             takeArgvOwnership);
 
@@ -506,6 +512,7 @@ public class Process
 
         if (!engine.CopyToUser(spBase, stackData.AsSpan()))
             throw new InvalidOperationException("Failed to write initial stack content to guest memory");
+        AuxiliaryVector = res.AuxiliaryVector.AsSpan().ToArray();
         return identity;
     }
 
@@ -607,6 +614,7 @@ public class Process
         var oldExecutablePathRaw = ExecutablePathRaw;
         var oldCommandLineArgumentBytes = CommandLineArgumentBytes;
         var oldCommandLineRaw = CommandLineRaw;
+        var oldAuxiliaryVector = AuxiliaryVector;
         var oldComm = Comm;
 
         // Stage privately. All recoverable failures (including FD unshare) restore
@@ -677,6 +685,7 @@ public class Process
                 ExecutablePathRaw = oldExecutablePathRaw;
                 CommandLineArgumentBytes = oldCommandLineArgumentBytes;
                 CommandLineRaw = oldCommandLineRaw;
+                AuxiliaryVector = oldAuxiliaryVector;
                 Comm = oldComm;
             }
             commitStarted |= ex is FatalExecException;
@@ -733,6 +742,7 @@ public class Process
         ExecutablePathRaw = [.. src.ExecutablePathRaw];
         CommandLineArgumentBytes = src.CommandLineArgumentBytes.Select(a => a.ToArray()).ToArray();
         CommandLineRaw = [.. src.CommandLineRaw];
+        AuxiliaryVector = src.AuxiliaryVector;
         Comm = src.Comm;
     }
 

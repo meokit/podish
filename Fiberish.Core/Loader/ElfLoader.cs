@@ -21,6 +21,7 @@ public struct LoaderResult
     ///     consume it before the result goes out of scope.
     /// </summary>
     public ArraySegment<byte> InitialStack { get; set; }
+    internal ArraySegment<byte> AuxiliaryVector { get; set; }
     public ulong BrkAddr { get; set; }
     public GuestAddressSpaceLayout Layout { get; set; }
 }
@@ -317,6 +318,7 @@ public class ElfLoader
             Entry = mainInfo.InterpPathRaw != null ? interpEntry : mainInfo.EntryPoint,
             SP = finalSp,
             InitialStack = new ArraySegment<byte>(stackData),
+            AuxiliaryVector = new ArraySegment<byte>(stackData, auxvOffset, auxv.Length * wordSize),
             BrkAddr = mainInfo.BrkAddr,
             Layout = layout
         };

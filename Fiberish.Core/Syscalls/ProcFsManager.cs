@@ -23,22 +23,14 @@ public static class ProcFsManager
     private static char GetProcessTaskState(Process process)
     {
         var leader = process.Threads.FirstOrDefault(t => t.TID == process.TGID) ?? process.Threads.FirstOrDefault();
-        if (leader != null)
-        {
-            return leader.Status switch
-            {
-                FiberTaskStatus.Waiting => 'S',
-                FiberTaskStatus.Zombie => 'Z',
-                FiberTaskStatus.Terminated => 'X',
-                _ => 'R'
-            };
-        }
+        if (leader != null) return GetTaskState(leader);
 
         return 'R';
     }
 
     public static char GetTaskState(FiberTask task)
     {
+        if (task.Ptrace is { Stopped: true } or { Listening: true }) return 't';
         return task.Status switch
         {
             FiberTaskStatus.Waiting => 'S',
@@ -78,11 +70,12 @@ public static class ProcFsManager
             'R' => "R (running)",
             'S' => "S (sleeping)",
             'T' => "T (stopped)",
+            't' => "t (tracing stop)",
             'Z' => "Z (zombie)",
             'X' => "X (dead)",
             _ => "R (running)"
         };
-        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{task.TID}\nPPid:\t{process.PPID}\n";
+        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{task.TID}\nPPid:\t{process.PPID}\nTracerPid:\t{task.Ptrace?.Tracer.TID ?? 0}\n";
     }
 
     public static void OnProcessStart(SyscallManager sm, Process process)
@@ -120,6 +113,7 @@ public static class ProcFsManager
             'R' => "R (running)",
             'S' => "S (sleeping)",
             'T' => "T (stopped)",
+            't' => "t (tracing stop)",
             'Z' => "Z (zombie)",
             'X' => "X (dead)",
             _ => "R (running)"
@@ -139,7 +133,8 @@ public static class ProcFsManager
                 lockedKb += vmaKb;
         }
 
-        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nPid:\t{process.TGID}\nPPid:\t{process.PPID}\nVmSize:\t{vmSizeKb,8} kB\nVmLck:\t{lockedKb,8} kB\nVmRSS:\t{vmRssKb,8} kB\n";
+        var tracerPid = process.Threads.FirstOrDefault(t => t.TID == process.TGID)?.Ptrace?.Tracer.TID ?? 0;
+        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{process.TGID}\nPPid:\t{process.PPID}\nTracerPid:\t{tracerPid}\nVmSize:\t{vmSizeKb,8} kB\nVmLck:\t{lockedKb,8} kB\nVmRSS:\t{vmRssKb,8} kB\n";
     }
 
     public static string GenerateCmdline(Process process)

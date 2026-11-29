@@ -323,6 +323,15 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
                 var p = task.CommonKernel.GetProcess(_pid);
                 return p == null ? [] : p.CommandLineRaw;
             });
+        else if (name.SequenceEqual("auxv"u8))
+            created = CreateRawFile(dir, childName, 0x124, context =>
+            {
+                var process = context.Scheduler?.GetProcess(_pid);
+                var reader = context.Task?.Process;
+                return process != null && reader != null &&
+                       (reader == process || SyscallManager.CanTrace(reader, process, filesystemCredentials: true))
+                    ? process.AuxiliaryVector : [];
+            });
         else if (name.SequenceEqual("stat"u8))
             created = CreateFile(dir, childName, 0x124, _ =>
             {
@@ -405,6 +414,7 @@ file sealed class ProcPidDirectoryInode : Inode, IContextualDirectoryInode
 
         entries.Add(new DirectoryEntry { Name = FsName.FromString("status"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("cmdline"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("auxv"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("stat"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("comm"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("timerslack_ns"), Ino = 0, Type = InodeType.File });

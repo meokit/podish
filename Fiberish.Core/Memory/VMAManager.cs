@@ -3160,9 +3160,10 @@ public class VMAManager
         return FaultResult.Handled;
     }
 
-    private FaultResult ResolvePrivateFault(VmArea vma, ulong pageStart, uint pageIndex, bool isWrite, Engine engine)
+    private FaultResult ResolvePrivateFault(VmArea vma, ulong pageStart, uint pageIndex, bool isWrite, Engine engine,
+        bool force = false)
     {
-        if (isWrite && (vma.Perms & Protection.Write) == 0)
+        if (isWrite && !force && (vma.Perms & Protection.Write) == 0)
         {
             // A write fault on a populated private page must terminate, not be
             // "handled" by reinstalling the same read-only permissions (which
@@ -3235,6 +3236,47 @@ public class VMAManager
         return InstallPrivatePageAndMap(privateObject, pageStart, pageIndex, ref privatePageHandle, (byte)vma.Perms,
             engine,
             true);
+    }
+
+    internal unsafe bool AccessPtraceWord(Engine engine, ulong address, Span<byte> word, bool write)
+    {
+        if (!engine.IsUserRange(address, (ulong)word.Length)) return false;
+        engine.EnsureAddressSpaceSynchronized();
+        while (!word.IsEmpty)
+        {
+            var vma = FindVmArea(address);
+            if (vma == null) return false;
+            var page = address & LinuxConstants.PageMask64;
+            var offset = (int)(address - page);
+            var count = Math.Min(word.Length, (int)LinuxConstants.PageSize - offset);
+            var privateMapping = IsPrivateVma(vma);
+            if (write && !privateMapping && (vma.Perms & Protection.Write) == 0) return false;
+            if (vma.IsFileBacked) SyncFileBackedVmaMapping(vma, engine);
+            ApplyPendingMetadataOnlyNativeRemap(page, engine);
+
+            var index = GetVmaPageIndex(vma, page);
+            if (write || !PageMapping.TryGet(page, out _))
+            {
+                var result = privateMapping
+                    ? ResolvePrivateFault(vma, page, index, write, engine, force: true)
+                    : ResolveSharedMappingFault(vma, address, page, index, write, engine);
+                if (result != FaultResult.Handled) return false;
+            }
+            if (!PageMapping.TryGet(page, out var pointer)) return false;
+            var pageBytes = new Span<byte>((byte*)pointer + offset, count);
+            if (write)
+            {
+                TbCoh.OnWriteFault(this, page, pointer);
+                word[..count].CopyTo(pageBytes);
+                engine.ResetCodeCacheByRange(address, (ulong)count);
+            }
+            else
+                pageBytes.CopyTo(word);
+
+            word = word[count..];
+            address += (ulong)count;
+        }
+        return true;
     }
 
     internal readonly record struct FilePageRead(LayerInode Inode, uint PageIndex, long Offset, int Length);

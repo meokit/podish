@@ -641,8 +641,7 @@ public partial class FiberTask
     {
         FiberTaskLog.HandleInterruptVector(Logger, vector);
 
-        // 0x80 is Syscall
-        if (vector == 0x80) return Process.Syscalls.Handle(engine, vector);
+        if (vector is 3 or 0x80) return Process.Syscalls.Handle(engine, vector);
 
         // #DE (Divide Error) and #UD (Invalid Opcode)
         if (vector == 0 || vector == 6)
@@ -745,7 +744,7 @@ public partial class FiberTask
         var isBlocked = false;
         using (EnterTaskStateScope())
         {
-            if (sig != 9 && sig != 19)
+            if (sig != 9 && sig != 19 && Ptrace == null)
             {
                 if (Process.SignalActions.TryGetValue(sig, out var action))
                 {
@@ -848,7 +847,31 @@ public partial class FiberTask
     private void ProcessPendingSignals()
     {
         using var scope = EnterTaskStateScope();
-        if ((PendingSignals | Process.PendingProcessSignals) == 0) return;
+        if (PtraceResumeSignal is { } resume)
+        {
+            PtraceResumeSignal = null;
+            if (IsSignalMasked(resume.Signo))
+            {
+                // A replacement signal can be blocked by the tracee.
+                PostSignalInfoCore(resume);
+            }
+            else
+            {
+                var mask = SignalMask;
+                var hasAction = Process.SignalActions.TryGetValue(resume.Signo, out var action);
+                PtraceResolveInterruptedSyscall(resume.Signo, action);
+                if (hasAction) ApplySignalHandlerEntryStateUnsafe(resume.Signo, action, 1UL << (resume.Signo - 1),
+                    "Ptrace signal delivery");
+                DeliverSignal(resume.Signo, action, hasAction, mask, resume);
+                return;
+            }
+        }
+
+        if ((PendingSignals | Process.PendingProcessSignals) == 0)
+        {
+            PtraceResolveInterruptedSyscall();
+            return;
+        }
 
         for (var i = 1; i <= 64; i++)
         {
@@ -895,8 +918,11 @@ public partial class FiberTask
                         Process.PendingProcessSignals &= ~mask;
                 }
 
+                if (PtraceSignalStop(dequeuedInfo)) return;
+
                 oldMask = SignalMask;
                 hasAction = Process.SignalActions.TryGetValue(i, out action);
+                PtraceResolveInterruptedSyscall(i, action);
 
                 // ATOMIC MASKING: Apply mask before delivering to guest.
                 // This prevents reentrancy if another signal arrives during stack setup,
@@ -906,8 +932,9 @@ public partial class FiberTask
             }
 
             DeliverSignal(i, action, hasAction, oldMask, dequeuedInfo);
-            break; // Only one per slice
+            return; // Only one per slice
         }
+        PtraceResolveInterruptedSyscall();
     }
 
     private void ApplySignalHandlerEntryStateUnsafe(int sig, SigAction action, ulong signalBit, string source)
@@ -1376,9 +1403,17 @@ public partial class FiberTask
         }
     }
 
-    private void TerminateBySignal(int sig, bool coreDumped)
+    private void TerminateBySignal(int sig, bool coreDumped, bool reportPtraceEvent = true)
     {
         if (Exited) return;
+        if (reportPtraceEvent && Ptrace is { } state && (state.Options & PtraceOptions.Exit) != 0)
+        {
+            _ptraceFatalExit = sig;
+            _ptraceCoreDumped = coreDumped;
+            state.Stop(PtraceStop.Event, (int)Signal.SIGTRAP, PtraceEvent.Exit,
+                (uint)(sig | (coreDumped ? 0x80 : 0)));
+            return;
+        }
 
         SignalVforkDone();
         ExitRobustList();
@@ -1403,6 +1438,9 @@ public partial class FiberTask
         // Put the task in stopped state
         ExecutionMode = TaskExecutionMode.Stopped;
         Status = FiberTaskStatus.Waiting;
+
+        if (Ptrace is { Seized: true } trace)
+            trace.Stop(PtraceStop.Event, sig, PtraceEvent.Stop);
 
         // Wake up parent's wait4
         var ppid = Process.PPID;
@@ -1755,6 +1793,7 @@ public partial class FiberTask
         CommonKernel.CurrentTask = this;
         try
         {
+            if (PtraceParked()) return;
             ProcessAddressSpaceSync.SyncEngineBeforeRun(Process.Mem, CPU, Process);
 
             // We must NOT process pending signals if we are in the middle of waiting
@@ -1764,7 +1803,11 @@ public partial class FiberTask
             // creating a nested sigreturn that restores SyscallNr and causes userspace to read the 
             // wrong return value (like returning 240 instead of -4).
             if (PendingSyscall == null && Continuation == null && !HasPendingAsyncSyscallCompletion())
+            {
+                if (PtraceReportSyscallCompletion() || PtraceBeforeGuestRun()) return;
                 ProcessPendingSignals();
+            }
+            if (Exited || PtraceParked()) return;
 
             if (_pendingFilePage != null)
             {
@@ -1797,8 +1840,6 @@ public partial class FiberTask
                         "[RunSlice] Continuation crashed. Terminating task TID={Tid} PID={Pid} mode={Mode}",
                         TID, PID, ExecutionMode);
                     TerminateBySignal((int)Signal.SIGSEGV, false);
-                    Status = FiberTaskStatus.Terminated;
-                    ExecutionMode = TaskExecutionMode.Terminated;
                     return;
                 }
 
@@ -1876,10 +1917,13 @@ public partial class FiberTask
             if (Process.Syscalls?.Strace == true)
                 Logger.LogTrace("[RunSlice] Enter Run, PC=0x{Pc:X} result=0x{Result:X}", CPU.InstructionPointer, CPU.ReturnValue);
 
+            var stepping = Ptrace?.SingleStep == true;
+            PtraceInSyscall = false;
             BeginGuestCpuAccounting();
             try
             {
-                CPU.RunSlice((ulong)instructionLimit);
+                if (stepping) CPU.Step();
+                else CPU.RunSlice((ulong)instructionLimit);
             }
             finally
             {
@@ -1902,6 +1946,16 @@ public partial class FiberTask
                 ExecutionMode = TaskExecutionMode.WaitingFilePage;
                 Status = FiberTaskStatus.Waiting;
                 _ = ReadFilePageAsync(fault);
+                return;
+            }
+
+            if (PtraceParked()) return;
+            if (stepping && Ptrace is { SingleStep: true } trace &&
+                CPU.Status is EmuStatus.Running or EmuStatus.Stopped or EmuStatus.Yield &&
+                PendingSyscall == null && !_pendingFaultFromInterrupt &&
+                (GetVisiblePendingSignals() & ~SignalMask) == 0)
+            {
+                PtraceStepComplete(trace);
                 return;
             }
 
@@ -1973,13 +2027,9 @@ public partial class FiberTask
             // SIGSEGV that should be delivered inside the SIGBUS handler.
             _pendingMemoryFaultSignal = null;
             _pendingFaultFromInterrupt = false;
-            if (MustForceDefaultForSynchronousFault((int)postedSignal))
-                ApplyDefaultSignalAction((int)postedSignal, GetDefaultSignalAction((int)postedSignal));
-            else
-            {
-                Status = FiberTaskStatus.Ready;
-                CommonKernel.Schedule(this);
-            }
+            if (ForceDefaultForSynchronousFault((int)postedSignal)) return;
+            Status = FiberTaskStatus.Ready;
+            CommonKernel.Schedule(this);
             return;
         }
 
@@ -2013,14 +2063,7 @@ public partial class FiberTask
             faultName, CPU.InstructionPointer, sig);
         LogGuestExecutionDiagnostics($"cpu fault {faultName}");
 
-        if (MustForceDefaultForSynchronousFault((int)sig))
-        {
-            Logger.LogWarning(
-                "Synchronous fault signal {Sig} is blocked or ignored; forcing default action.",
-                sig);
-            ApplyDefaultSignalAction((int)sig, GetDefaultSignalAction((int)sig));
-            return;
-        }
+        if (ForceDefaultForSynchronousFault((int)sig)) return;
 
         if (vector == 6 && CPU.InstructionPointer <= uint.MaxValue)
         {
@@ -2054,6 +2097,23 @@ public partial class FiberTask
         // Re-schedule to allow signal processing (either handler or default action)
         Status = FiberTaskStatus.Ready;
         CommonKernel.Schedule(this);
+    }
+
+    private bool ForceDefaultForSynchronousFault(int signal)
+    {
+        if (!MustForceDefaultForSynchronousFault(signal)) return false;
+
+        if (Ptrace != null)
+        {
+            // Synchronous faults remain visible to a tracer even if the guest masked or ignored them.
+            SignalMask &= ~(1UL << (signal - 1));
+            Process.SignalActions.Remove(signal);
+            return false;
+        }
+
+        Logger.LogWarning("Synchronous fault signal {Sig} is blocked or ignored; forcing default action.", signal);
+        ApplyDefaultSignalAction(signal, GetDefaultSignalAction(signal));
+        return true;
     }
 
     private bool MustForceDefaultForSynchronousFault(int sig)
@@ -2454,6 +2514,8 @@ public partial class FiberTask
                 linkedToParentChildren = true;
             }
 
+            PtraceClone(child, (uint)flags);
+
             if (cloneVfork)
             {
                 // vfork semantics: parent is suspended until child calls exec or exit.
@@ -2468,6 +2530,8 @@ public partial class FiberTask
                 await vforkEvent.WaitAsync(this);
                 Logger.LogInformation("[Clone] CLONE_VFORK: parent TID={ParentTid} resumed after child TID={ChildTid}",
                     TID, child.TID);
+                if (Ptrace is { } trace && (trace.Options & PtraceOptions.VforkDone) != 0)
+                    trace.Stop(PtraceStop.Event, (int)Signal.SIGTRAP, PtraceEvent.VforkDone, (uint)child.TID);
             }
 
             return child;
@@ -2608,6 +2672,7 @@ public partial class FiberTask
                 if (!Exited)
                 {
                     PrepareFreshWakeAfterAsyncWait();
+                    if (PtraceSyscallCompleted()) return;
                     CommonKernel.Schedule(this);
                 }
 
@@ -2640,6 +2705,19 @@ public partial class FiberTask
                                     break;
                                 }
                     }
+
+                if (Ptrace != null)
+                {
+                    // The signal-delivery stop decides whether the syscall is restarted.
+                    RestoreDeferredSignalMaskIfAny();
+                    _ptraceInterruptedSyscall = result;
+                    CPU.SetSyscallResult(result);
+                    PendingSyscall = null;
+                    PrepareFreshWakeAfterAsyncWait();
+                    if (PtraceSyscallCompleted()) return;
+                    CommonKernel.Schedule(this);
+                    return;
+                }
 
                 var executeHandler = false;
                 var hasRestart = false;
@@ -2734,6 +2812,7 @@ public partial class FiberTask
                     SyscallArg3);
 
             PrepareFreshWakeAfterAsyncWait();
+            if (PtraceSyscallCompleted()) return;
             // Reschedule the task
             FiberTaskLog.HandleAsyncSyscallFinalizeScheduling(Logger, TID, Environment.CurrentManagedThreadId,
                 CommonKernel.OwnerThreadId, Status, IsReadyQueued);

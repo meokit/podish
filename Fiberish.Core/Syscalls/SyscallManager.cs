@@ -1398,19 +1398,33 @@ public partial class SyscallManager
 
     public bool Handle(Engine engine, uint vector)
     {
+        if (vector == 3)
+        {
+            if (engine.Owner is FiberTask task)
+            {
+                task.PostSignalInfo(new SigInfo
+                {
+                    Signo = (int)Signal.SIGTRAP,
+                    Code = engine.IsAArch64 ? 1 : 128, // TRAP_BRKPT / SI_KERNEL
+                    HasAddr = engine.IsAArch64,
+                    ArmFaultAddress = engine.IsAArch64 ? engine.InstructionPointer : null
+                });
+                engine.Yield();
+            }
+            return true;
+        }
+
+        return vector == 0x80 && HandleSyscall(engine, deferred: false);
+    }
+
+    internal void HandlePtraceDeferredSyscall(FiberTask task) => HandleSyscall(task.CPU, deferred: true);
+
+    private bool HandleSyscall(Engine engine, bool deferred)
+    {
         var previous = engine.CurrentSyscallManager;
         engine.CurrentSyscallManager = this;
         try
         {
-            // Handle Breakpoint (INT 3)
-            if (vector == 3)
-            {
-                if (engine.Owner is FiberTask t) t.PostSignal((int)Signal.SIGTRAP);
-                return true;
-            }
-
-            if (vector != 0x80) return false;
-
             // Update current engine context (GIL ensures safety)
             CurrentSyscallEngine = engine;
             MemoryContext.AddressSpacePolicy.MaybeRunMaintenance(Mem, engine);
@@ -1420,12 +1434,35 @@ public partial class SyscallManager
 
             // The CPU has advanced past the syscall instruction.
             var isAArch64 = engine.IsAArch64;
-            if (fiberTask != null)
+            if (fiberTask != null && !deferred)
                 fiberTask.SyscallEip = engine.InstructionPointer - (isAArch64 ? 4u : 2u);
 
             SyscallCpu cpu = engine;
             Span<ulong> args = stackalloc ulong[6];
             var number = cpu.ReadSyscall(args);
+            if (deferred)
+            {
+                number = fiberTask!.PtraceSyscallNumber;
+                if (number == uint.MaxValue)
+                {
+                    if (fiberTask.PtraceSyscallCompleted()) engine.Yield();
+                    return true;
+                }
+            }
+            else if (fiberTask?.Ptrace is { } trace)
+            {
+                fiberTask.PtraceSyscallNumber = number;
+                fiberTask.PtraceInSyscall = true;
+                if (trace.SyscallTracing)
+                {
+                    fiberTask.PtraceDeferredSyscall = true;
+                    if (!isAArch64) engine.SetSyscallResult(-(int)Errno.ENOSYS);
+                    trace.Stop(PtraceStop.SyscallEntry, FiberTask.PtraceSyscallSignal(trace), message: 1);
+                    engine.Yield();
+                    return true;
+                }
+            }
+            if (fiberTask?.Ptrace != null) fiberTask.PtraceSyscallArg0 = args[0];
             var (operation, sizes) = isAArch64
                 ? DecodeAArch64Syscall(number)
                 : (number, 0u);
@@ -1441,6 +1478,16 @@ public partial class SyscallManager
                 else
                     SyscallTracer.TraceEntry(Logger, this, tid, operation, a1, a2, a3,
                         (uint)args[3], (uint)args[4], (uint)args[5]);
+            }
+
+            if (operation is X86SyscallNumbers.exit or X86SyscallNumbers.exit_group &&
+                fiberTask?.Ptrace is { } exitTrace && (exitTrace.Options & PtraceOptions.Exit) != 0 &&
+                exitTrace is not { Event: PtraceEvent.Exit })
+            {
+                fiberTask.PtraceDeferredSyscall = true;
+                exitTrace.Stop(PtraceStop.Event, (int)Signal.SIGTRAP, PtraceEvent.Exit, (a1 & 0xff) << 8);
+                engine.Yield();
+                return true;
             }
 
             ValueTask<int> retTask;
@@ -1460,6 +1507,7 @@ public partial class SyscallManager
                 var ret = MapSyscallExceptionToErrno(ex);
                 LogDispatchSyscallFailure(ex, number, tid, ret);
                 Complete(ret);
+                if (fiberTask?.PtraceSyscallCompleted() == true) engine.Yield();
                 return true;
             }
 
@@ -1477,6 +1525,7 @@ public partial class SyscallManager
                     var ret = MapSyscallExceptionToErrno(ex);
                     LogCompletedSyscallFailure(ex, number, tid, ret);
                     Complete(ret);
+                    if (fiberTask?.PtraceSyscallCompleted() == true) engine.Yield();
                     return true;
                 }
             else
@@ -1495,6 +1544,10 @@ public partial class SyscallManager
                 var awaitRestart = isCompleted && completedRet == -(int)Errno.ERESTARTSYS;
                 LogAsyncSyscallSuspend(fiberTask.TID, number, retTask.IsCompleted, awaitRestart);
 
+                // A tracer can attach while this syscall is blocked.
+                fiberTask.PtraceSyscallNumber = number;
+                fiberTask.PtraceSyscallArg0 = args[0];
+                fiberTask.PtraceInSyscall = true;
                 fiberTask.SyscallNr = operation;
                 fiberTask.SyscallArg1 = a1;
                 fiberTask.SyscallArg2 = a2;
@@ -1525,6 +1578,7 @@ public partial class SyscallManager
 
             if (fiberTask != null)
             {
+                if (!fiberTask.Exited && fiberTask.PtraceSyscallCompleted()) shouldYield = true;
                 if (fiberTask.PendingSyscall != null) shouldYield = true;
                 if (fiberTask.Exited) shouldYield = true;
                 if ((fiberTask.GetVisiblePendingSignals() & ~fiberTask.SignalMask) != 0) shouldYield = true;
