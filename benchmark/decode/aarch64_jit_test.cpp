@@ -1,4 +1,5 @@
 #undef NDEBUG
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
@@ -490,6 +491,76 @@ void CheckMemory(EmuState* state) {
     AArch64_MemUnmap(state, Pc, 2 * PageBytes);
 }
 
+void CheckMemoryAddressBounds(EmuState* state) {
+    constexpr uint64_t top = fiberish::mem::ArmTaskSize;
+    constexpr uint64_t sentinel_address = 0x0000'0fff'ffff'f000;
+    constexpr uint64_t wrapped_address = 0xffff'ffff'ffff'ffff;
+    static_assert(fiberish::mem::ArmPageTag(sentinel_address) == fiberish::mem::kInvalidMicroTlbTag);
+
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{}, low{}, high{};
+    low.fill(0x5a);
+    const std::array loads{0x39400043u, 0x79400043u, 0xb9400043u, 0xf9400043u, 0x3dc00043u};
+    const std::array stores{0x39000083u, 0x79000083u, 0xb9000083u, 0xf9000083u, 0x3d800083u};
+    for (size_t i = 0; i < loads.size(); ++i) {
+        // Load from x2, store to x4, and loop on the counter in x0.
+        Put(code.data() + 16 * i, std::array{loads[i], stores[i], 0xf1000400u, 0x54ffffa1u});
+    }
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, 0, low.data(), 3));
+
+    for (size_t i = 0; i < loads.size(); ++i) {
+        const auto width = size_t{1} << i;
+        const auto pc = Pc + 16 * i;
+        AArch64_RegWrite(state, 2, 0);
+        AArch64_RegWrite(state, 4, 16);
+        WaitForJit(state, pc, 16, code.data(), 1);
+        const auto run_once = [&](uint64_t read, uint64_t write) {
+            AArch64_RegWrite(state, 0, 1);
+            AArch64_RegWrite(state, 2, read);
+            AArch64_RegWrite(state, 4, write);
+            Run(state, pc, 4);
+        };
+        const auto check_fault = [&](uint64_t address) {
+            run_once(address, 16);
+            assert(X86_GetFaultVector(state) == 14 && AArch64_GetFaultAddress(state) == address);
+            assert(AArch64_RegRead(state, 32) == pc);
+            run_once(0, address);
+            assert(X86_GetFaultVector(state) == 14 && AArch64_GetFaultAddress(state) == address);
+            assert(AArch64_RegRead(state, 32) == pc + 4);
+        };
+
+        // The tag would match an empty entry if it were zero-extended.
+        check_fault(sentinel_address);
+        check_fault(0xffff'ffff'ffff'f000);
+        check_fault(wrapped_address);
+        // The low 32 tag bits match the populated entry for guest page zero.
+        check_fault(uint64_t{1} << 44);
+        check_fault(top);
+
+        high.fill(0);
+        assert(AArch64_MemMapHostPage(state, Data, high.data(), 3));
+        run_once(0, top - width);
+        assert(AArch64_RegRead(state, 32) == pc + 16);
+        assert(std::equal(high.end() - width, high.end(), low.begin()));
+        std::fill_n(low.begin() + 16, width, 0);
+        run_once(top - width, 16);
+        assert(AArch64_RegRead(state, 32) == pc + 16);
+        assert(std::equal(low.begin() + 16, low.begin() + 16 + width, low.begin()));
+        if (width > 1) {
+            check_fault(top - 1);
+            if (width > 4)
+                check_fault(top - 4);
+        }
+        if (width <= 4) {
+            run_once(top - 4, 16);
+            assert(AArch64_RegRead(state, 32) == pc + 16);
+        }
+        AArch64_MemUnmap(state, Data, PageBytes);
+    }
+    AArch64_MemUnmap(state, 0, PageBytes);
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
 void CheckCompactSlots(EmuState* state) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
     Put(code.data(), std::array{0x10ffffe5u,   // adr x5, .-4
@@ -764,6 +835,7 @@ int main(int argc, char**) {
     CheckConditionalFallthrough(state, region);
     CheckLocalConditionLayout(state);
     CheckMemory(state);
+    CheckMemoryAddressBounds(state);
     CheckCompactSlots(state);
     CheckRegisterAndRefetch(state, region);
     CheckAtomicAndSystemReplay(state);

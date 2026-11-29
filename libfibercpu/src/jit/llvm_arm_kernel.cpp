@@ -77,12 +77,13 @@ OperationFlow RunInteger(State& state, const DecodedInstruction& op, uint64_t pc
         return RunInteger<Kind::Name>(state, op, pc, nzcv, dead, target A64_HANDLER_PIN_ARGS); \
     }
 #define ARM_BRANCH(Name, Form) ARM_INTEGER(Name)
-#define ARM_MEMORY(Name, FallbackWidth)                                                               \
-    ARM_OPERATION_KERNEL(Name) {                                                                      \
-        const auto address = JitTarget<Kind::Name>(op, pc);                                           \
-        return ProbeLoadStore<Kind::Name>(state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS) \
-                   ? OperationFlow::Continue                                                          \
-                   : OperationFlow::Replay;                                                           \
+#define ARM_MEMORY(Name, FallbackWidth)                                                                 \
+    ARM_OPERATION_KERNEL(Name) {                                                                        \
+        const auto address = JitTarget<Kind::Name>(op, pc);                                             \
+        return ProbeLoadStore<Kind::Name, 0, -1, -1, -1, -1, /*TouchesPin=*/true, /*FullTlbTag=*/true>( \
+                   state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)                          \
+                   ? OperationFlow::Continue                                                            \
+                   : OperationFlow::Replay;                                                             \
     }
 #define ARM_EXTRA(Name)
 #include "aarch64/operation_catalog.def"
