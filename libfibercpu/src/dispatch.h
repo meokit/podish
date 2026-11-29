@@ -141,6 +141,39 @@ FORCE_INLINE ATTR_PRESERVE_NONE int64_t ReturnFromBlock(EmuState* RESTRICT state
     return instr_limit;
 }
 
+enum class IntraBlockDirection : uint8_t { Forward, Backward };
+
+[[gnu::cold, gnu::noinline]] ATTR_PRESERVE_NONE int64_t ExitIntraBlockBranch(
+    EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+    mem::MicroTlbAbiWord utlb_addend, uint32_t branch, uint64_t flags_cache FIBERCPU_PIN_PARAMS);
+
+template <IntraBlockDirection Direction>
+FORCE_INLINE ATTR_PRESERVE_NONE int64_t DispatchIntraBlockBranch(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                                 int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                                 mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                                 uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    // A restarted read can hit the now-warm TLB without consuming its
+    // pending result. The next loop iteration can revisit the same op at
+    // a different guest address, so retire the result on this taken edge.
+    state->clear_pending_mem_op();
+    const uint32_t jump = (op + 1)->intra_block_jump;
+    if constexpr (Direction == IntraBlockDirection::Backward) {
+        // The block's suffix was prepaid. Refund it before applying the
+        // same budget test as the normal taken-edge resolver.
+        const int64_t remaining = instr_limit + (jump >> 16);
+        if (remaining <= 0) [[unlikely]] {
+            ATTR_MUSTTAIL return ExitIntraBlockBranch(state, op, remaining, utlb_tags, utlb_addend, branch,
+                                                      flags_cache FIBERCPU_PIN_ARGS);
+        }
+    }
+    auto* target = op + static_cast<int8_t>(jump);
+    instr_limit += static_cast<int8_t>(jump >> 8);
+    ATTR_MUSTTAIL return target->handler(state, target, instr_limit, utlb_tags, utlb_addend,
+                                         std::numeric_limits<uint32_t>::max(), flags_cache FIBERCPU_PIN_ARGS);
+}
+
+HandlerFunc IntraBlockScalarHandler(uint16_t opcode, IntraBlockDirection direction);
+
 struct BlockChainTarget {
     DecodedOp* op;
     HandlerFunc entry;

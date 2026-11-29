@@ -10,6 +10,42 @@
 
 namespace fiberish {
 
+ATTR_PRESERVE_NONE int64_t ExitIntraBlockBranch(EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit,
+                                                mem::MicroTlbAbiWord utlb_tags, mem::MicroTlbAbiWord utlb_addend,
+                                                uint32_t branch, uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    state->ctx.eip = op->Primary();
+    ATTR_MUSTTAIL return ReturnFromBlock(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                         flags_cache FIBERCPU_PIN_ARGS);
+}
+
+template <IntraBlockDirection Direction, unsigned Condition>
+static ATTR_PRESERVE_NONE int64_t IntraBlockScalarBranch(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                         int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                         mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                         uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    if constexpr (Condition < 16) {
+        if (!CheckConditionFixed<Condition>(flags_cache)) {
+            auto* next = op + 2;
+            ATTR_MUSTTAIL return next->handler(state, next, instr_limit, utlb_tags, utlb_addend, branch,
+                                               flags_cache FIBERCPU_PIN_ARGS);
+        }
+    }
+    ATTR_MUSTTAIL return DispatchIntraBlockBranch<Direction>(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                                             flags_cache FIBERCPU_PIN_ARGS);
+}
+
+template <IntraBlockDirection Direction, size_t... Condition>
+static constexpr auto IntraBlockScalarHandlers(std::index_sequence<Condition...>) {
+    return std::array<HandlerFunc, sizeof...(Condition)>{IntraBlockScalarBranch<Direction, Condition>...};
+}
+
+HandlerFunc IntraBlockScalarHandler(uint16_t opcode, IntraBlockDirection direction) {
+    constexpr auto forward = IntraBlockScalarHandlers<IntraBlockDirection::Forward>(std::make_index_sequence<17>{});
+    constexpr auto backward = IntraBlockScalarHandlers<IntraBlockDirection::Backward>(std::make_index_sequence<17>{});
+    const unsigned condition = opcode == 0xe9 || opcode == 0xeb ? 16 : opcode & 15;
+    return (direction == IntraBlockDirection::Forward ? forward : backward)[condition];
+}
+
 #if FIBERCPU_BLOCK_COMPILATION
 extern "C" ATTR_PRESERVE_NONE int64_t FiberX86ProfiledChain(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
                                                             int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,

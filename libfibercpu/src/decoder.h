@@ -337,7 +337,13 @@ constexpr bool HasExtraOperandSlot(uint8_t metadata, uint8_t prefixes, uint32_t 
 }
 
 struct alignas(16) DecodedOp {
-    HandlerFunc handler;
+    union {
+        HandlerFunc handler;
+        // Only used in a branch's second slot. Keep the inter-block link
+        // in payload for a fused predecessor or a replayed scalar op.
+        // The low three bytes hold physical delta, budget delta, and suffix.
+        uint32_t intra_block_jump;
+    };
 #if INTPTR_MAX == INT32_MAX
     uint32_t handler_padding;
 #endif

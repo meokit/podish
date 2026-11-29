@@ -487,6 +487,45 @@ static bool IsDirectRelativeJccHandlerIndex(uint16_t handler_index) {
 
 static bool IsDirectRelativeCallHandlerIndex(uint16_t handler_index) { return handler_index == 0xE8; }
 
+static bool HasScalarIntraBlockHandler(uint16_t opcode) {
+    return IsJccHandlerIndex(opcode) || IsDirectRelativeJmpHandlerIndex(opcode);
+}
+
+static uint64_t FindIntraBlockBranchTargets(std::span<const DecodedInstTmp> ops, std::span<const uint16_t> opcodes,
+                                            std::span<uint8_t> targets) {
+    static_assert(BlockMax <= 32);
+    uint64_t branches = 0;
+    for (unsigned i = 0; i < opcodes.size(); ++i) {
+        const auto opcode = opcodes[i];
+        if (!HasScalarIntraBlockHandler(opcode)) continue;
+        const auto& op = ops[i].head;
+        if (!HasBranchLinkSlot(op.meta.all) || op.ext.control.relative_width == RelativeBranchWidth::Word) continue;
+        const auto target_eip = GetControlTargetEip(&op);
+        for (unsigned j = 0; j < opcodes.size(); ++j) {
+            const auto& target = ops[j].head;
+            if (target_eip != target.next_eip - target.len) continue;
+            targets[i] = j + 1;
+            branches |= uint64_t{1} << i;
+            break;
+        }
+    }
+    return branches;
+}
+
+static void WriteIntraBlockBranchTargets(BasicBlock& block, std::span<const uint8_t> targets, uint64_t branches) {
+    for (; branches; branches &= branches - 1) {
+        const unsigned ordinal = std::countr_zero(branches);
+        const unsigned target = targets[ordinal] - 1;
+        auto* op = block.LogicalOp(ordinal);
+        const auto physical_delta = block.LogicalOp(target) - op;
+        const int budget_delta = static_cast<int>(target) - static_cast<int>(ordinal) - 1;
+        assert(op->HasBranchOperands() && physical_delta >= INT8_MIN && physical_delta <= INT8_MAX);
+        (op + 1)->intra_block_jump = uint32_t(static_cast<uint8_t>(physical_delta)) |
+                                     (uint32_t(static_cast<uint8_t>(budget_delta)) << 8) |
+                                     (uint32_t(op->BranchSuffix()) << 16);
+    }
+}
+
 static bool UsesBranchCarryingSentinel(uint16_t handler_index, const DecodedInstruction& op) {
     if (handler_index != 0xFF) return false;
     const uint8_t subop = (op.modrm >> 3) & 7;
@@ -968,7 +1007,29 @@ finalize:
 #elif FIBERCPU_WASM_JIT
     hot_count = decoded_inst_count ? WasmJitHotThreshold(*state) : 0;
 #endif
+    std::array<uint8_t, BlockMax> branch_targets{};
+    uint64_t intra_branches = 0;
+#if !defined(FIBERCPU_ENABLE_BLOCK_PROFILE) && !defined(FIBERCPU_ENABLE_HANDLER_PROFILE) && \
+    !defined(FIBERCPU_ENABLE_SEQUENCE_PROFILE)
+    // JIT entry counting and the profiling builds depend on the normal
+    // dispatch edges. Blocks built for them retain the original handlers.
+    if (!hot_count) {
+        intra_branches = FindIntraBlockBranchTargets(
+            std::span(op_storage).first(decoded_inst_count),
+            std::span(index_storage).first(std::min<size_t>(decoded_inst_count, index_count)), branch_targets);
+    }
+#endif
     ApplySuperOpcodesToBlockOps(scalar_ops, decoded_inst_count, binding_indices);
+    if (intra_branches) {
+        for (uint64_t branches = intra_branches; branches; branches &= branches - 1) {
+            const unsigned i = std::countr_zero(branches);
+            const auto opcode = index_storage[i];
+            const auto direction = branch_targets[i] - 1 > static_cast<int>(i) ? IntraBlockDirection::Forward
+                                                                               : IntraBlockDirection::Backward;
+            scalar_ops[i].handler = IntraBlockScalarHandler(opcode, direction);
+            scalar_ops[i].meta.flags.operand_lowered = 1;
+        }
+    }
     if (!candidate_has_jit && matches_candidate(false)) {
         invalidated_candidate->Revalidate();
         return invalidated_candidate;
@@ -1015,6 +1076,7 @@ finalize:
     block->chain.has_exec_count = retain_exec_count;
 
     block->WriteOps(layout, final_ops, state->mmu.invalid_code_block(), binding_indices);
+    if (intra_branches) WriteIntraBlockBranchTargets(*block, branch_targets, intra_branches);
     if (retain_region_context) block->SetRegionContext(nullptr);
     if (retain_exec_count) block->ExecCountStorage() = 0;
 #if FIBERCPU_BLOCK_COMPILATION
