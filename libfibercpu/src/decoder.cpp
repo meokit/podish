@@ -701,11 +701,7 @@ BasicBlock* DecodeBlock(EmuState* state, uint32_t start_eip, uint32_t limit_eip,
 
     uint32_t end_eip = start_eip;
     bool success = true;
-    unsigned fallthrough_limit = 2;
-#if FIBERCPU_LLVM_JIT
-    // Larger members can amortize i386 region compilation and dispatch.
-    if (LLVMPageRegionsEnabled(*state)) fallthrough_limit = BlockMax;
-#endif
+    constexpr unsigned fallthrough_limit = 2;
     unsigned continued_branches = 0;
     BlockStopReason stop_reason = BlockStopReason::Unknown;
 
