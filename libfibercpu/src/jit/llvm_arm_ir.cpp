@@ -8,9 +8,11 @@
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
@@ -46,7 +48,7 @@ constexpr llvm::StringLiteral TestFlags = "FiberArmTestCondition";
 // needs only one predicate from each path. An ABI or MRS read needs the word.
 class DeferredNZCV {
 public:
-    bool Lower(llvm::Function& entry);
+    bool Lower(llvm::Function& entry, bool region);
 
 private:
     enum class Flag { N, Z, C, V };
@@ -71,6 +73,7 @@ private:
     static llvm::Value* Field(const Producer& p, Flag bit, llvm::IRBuilder<>& ir);
     llvm::Value* Condition(llvm::Value* flags, unsigned cond, llvm::IRBuilder<>& ir);
     llvm::Value* Pack(llvm::Value* flags, llvm::IRBuilder<>& ir);
+    void PackStandaloneProducers(llvm::ArrayRef<llvm::Value*> deferred, llvm::ArrayRef<llvm::CallInst*> tests);
 
     template <typename Lower>
     static llvm::Value* Merge(llvm::Value* flags, llvm::Value*& cached, llvm::Type* type, Lower lower) {
@@ -128,7 +131,8 @@ llvm::Value* DeferredNZCV::Field(const Producer& p, Flag bit, llvm::IRBuilder<>&
 llvm::Value* DeferredNZCV::Condition(llvm::Value* flags, unsigned cond, llvm::IRBuilder<>& ir) {
     if (cond >= 14) return ir.getTrue();
     const auto found = nodes_.find(flags);
-    if (found != nodes_.end()) {
+    const bool symbolic = found != nodes_.end() && !found->second.packed;
+    if (symbolic) {
         auto& node = found->second;
         const auto& p = node.producer;
         if (!p.result) {
@@ -161,7 +165,8 @@ llvm::Value* DeferredNZCV::Condition(llvm::Value* flags, unsigned cond, llvm::IR
     }
 
     const auto bit = [&](Flag b) {
-        return found == nodes_.end() ? Bit(flags, b, ir) : Field(found->second.producer, b, ir);
+        if (symbolic) return Field(found->second.producer, b, ir);
+        return Bit(found == nodes_.end() ? flags : found->second.packed, b, ir);
     };
     llvm::Value* test;
     switch (cond >> 1) {
@@ -194,19 +199,78 @@ llvm::Value* DeferredNZCV::Pack(llvm::Value* flags, llvm::IRBuilder<>& ir) {
     const auto found = nodes_.find(flags);
     if (found == nodes_.end()) return flags;
     auto& node = found->second;
+    if (node.packed) return node.packed;
     if (!node.producer.result) {
         return Merge(flags, node.packed, ir.getInt32Ty(),
                      [&](llvm::Value* value, llvm::IRBuilder<>& edge) { return Pack(value, edge); });
     }
-    llvm::Value* packed = ir.getInt32(0);
-    for (const auto bit : {Flag::N, Flag::Z, Flag::C, Flag::V}) {
-        auto* field = ir.CreateZExt(Field(node.producer, bit, ir), ir.getInt32Ty());
-        packed = ir.CreateOr(packed, ir.CreateShl(field, 31 - unsigned(bit)));
+    // The AArch64 JIT ABI carries an architectural NZCV word across exits.
+    // Compute it with host flags while leaving predicate users in LLVM IR.
+    const auto& p = node.producer;
+    const bool narrow = p.result->getType()->isIntegerTy(32);
+    const auto* left = narrow ? "${1:w}" : "${1:x}";
+    const auto* right = narrow ? "${2:w}" : "${2:x}";
+    const auto* zero = narrow ? "wzr" : "xzr";
+    llvm::SmallVector<llvm::Value*, 3> operands;
+    std::string code;
+    const char* constraints;
+    if (!p.left) {
+        code = (llvm::Twine("tst ") + left + ", " + left).str();
+        operands = {p.result};
+        constraints = "=r,r,~{cc}";
+    } else if (p.carry->get() == ir.getInt1(p.subtract)) {
+        code = (llvm::Twine(p.subtract ? "cmp " : "cmn ") + left + ", " + right).str();
+        operands = {p.left, p.right};
+        constraints = "=r,r,rI,~{cc}";
+    } else {
+        code =
+            (llvm::Twine("cmp ${3:w}, #1\n\t") + (p.subtract ? "sbcs " : "adcs ") + zero + ", " + left + ", " + right)
+                .str();
+        operands = {p.left, p.right, ir.CreateZExt(p.carry->get(), ir.getInt32Ty())};
+        constraints = "=r,r,r,r,~{cc}";
     }
+    code += "\n\tmrs ${0:x}, nzcv";
+    llvm::SmallVector<llvm::Type*, 3> types;
+    for (auto* operand : operands) types.push_back(operand->getType());
+    auto* type = llvm::FunctionType::get(ir.getInt32Ty(), types, false);
+    auto* packed = ir.CreateCall(llvm::InlineAsm::get(type, code, constraints, false), operands);
+    packed->setDoesNotAccessMemory();
+    packed->setDoesNotThrow();
     return packed;
 }
 
-bool DeferredNZCV::Lower(llvm::Function& entry) {
+void DeferredNZCV::PackStandaloneProducers(llvm::ArrayRef<llvm::Value*> deferred,
+                                           llvm::ArrayRef<llvm::CallInst*> tests) {
+    llvm::SmallPtrSet<llvm::User*, 16> predicates(tests.begin(), tests.end());
+    llvm::SmallSetVector<llvm::Value*, 16> escaping;
+    for (auto* value : deferred) {
+        for (auto* user : value->users()) {
+            if (!nodes_.contains(user) && !predicates.contains(user)) {
+                escaping.insert(value);
+                break;
+            }
+        }
+    }
+    // Keep one packed value live when a standalone block may have to return
+    // it through multiple tail exits. The block can also use it for tests.
+    for (size_t i = 0; i < escaping.size(); ++i) {
+        auto* value = escaping[i];
+        auto& node = nodes_.find(value)->second;
+        if (node.producer.result) {
+            llvm::IRBuilder<> ir(llvm::cast<llvm::Instruction>(value));
+            node.packed = Pack(value, ir);
+        } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+            for (const auto& incoming : phi->incoming_values())
+                if (nodes_.contains(incoming.get())) escaping.insert(incoming.get());
+        } else {
+            auto* select = llvm::cast<llvm::SelectInst>(value);
+            for (auto* incoming : {select->getTrueValue(), select->getFalseValue()})
+                if (nodes_.contains(incoming)) escaping.insert(incoming);
+        }
+    }
+}
+
+bool DeferredNZCV::Lower(llvm::Function& entry, bool region) {
     llvm::SmallVector<llvm::Value*, 16> deferred;
     llvm::SmallVector<llvm::CallInst*, 16> tests;
     for (auto& inst : llvm::instructions(entry)) {
@@ -243,6 +307,7 @@ bool DeferredNZCV::Lower(llvm::Function& entry) {
                 deferred.push_back(user);
         }
     }
+    if (!region) PackStandaloneProducers(deferred, tests);
     for (auto* test : tests) {
         llvm::IRBuilder<> ir(test);
         const auto cond = llvm::cast<llvm::ConstantInt>(test->getArgOperand(1))->getZExtValue();
@@ -785,7 +850,7 @@ public:
                 return;
             }
             llvm::PromoteMemToReg({slot}, analyses.getResult<llvm::DominatorTreeAnalysis>(entry));
-            lowered = DeferredNZCV().Lower(entry);
+            lowered = DeferredNZCV().Lower(entry, region_ops_ != nullptr);
         };
         if (llvm::verifyModule(module_, &llvm::errs()) ||
             !OptimizeLLVMFunction(entry_,
