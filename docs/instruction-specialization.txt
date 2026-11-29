@@ -97,9 +97,10 @@ rejects results for the previous revision.
 FIBERCPU_LLVM_JIT_WORKERS selects 0–8 workers. Set it to 0 for synchronous
 promotion. Profile collection records block recipes synchronously.
 
-The asynchronous scheduler samples recent block visits from the existing
-entry countdown. It ranks a bounded candidate list by visit rate, expected
-dispatch savings over the installed static handlers, and estimated work.
+Both guests use the same asynchronous scheduler to sample recent block visits
+from the existing entry countdown. It ranks a bounded candidate list by visit
+rate, expected dispatch savings over the installed static handlers, and
+estimated work.
 Older candidates age out before their instructions are copied. The shared
 pool allows an initial burst of 64 ms of compiler CPU and replenishes the
 budget at half of the configured workers' CPU capacity. Completed jobs
@@ -161,17 +162,18 @@ page offsets and recipes, so the region can be reused at another guest
 address. Known local edges use a branch and the target's fixed instruction
 count. Indirect targets are matched against the compiled page offsets.
 
-Region compilation currently considers up to twelve blocks and 192 guest
-instructions per job. Members need a complete recipe and must leave the
-shared function before any helper that may invoke a guest observer.
+Region compilation considers up to 12 i386 blocks or 24 AArch64 blocks
+and 192 guest instructions per job. Members need a complete recipe and
+must leave the shared function before any helper that may invoke a guest observer.
 External chains and memory replay materialize the current block and use
-the normal dispatcher. Publication validates the entire snapshot. A
-member invalidation revokes every entry of that page's region and restores
-the independent LLVM handlers with their scalar replay slots.
+the normal dispatcher. A hot block excluded from its region can compile
+as a standalone entry in the same job. Publication validates the entire snapshot.
+A member invalidation revokes every entry of the region and restores
+the interpreter entries at their first decoded slots.
 
 Set FIBERCPU_LLVM_SHARED_REGION_EXITS=ON at CMake configure time to share
 flag packing and exit code among region edges with the same exit action.
-The default is OFF. This setting applies to online regions and to regions
+The default is ON. This setting applies to online regions and to regions
 compiled by fibercpu_llvm_cache.
 
 Worker count, pipeline, operand load folding and JIT arena capacity are
@@ -209,6 +211,57 @@ and the LLVM portion in llvm_code_cache_bytes. The configured capacity is
 jit_arena_capacity_bytes. A zero capacity means the arena has yet to be
 mapped. X86_GetLLVMJitBlockCount counts online block materializations.
 
+AArch64 online JIT
+------------------
+The same native macOS ARM64 build supports online JIT with either or both
+guests enabled. Use -XX:JitMode=exact for single blocks or -XX:JitMode=region
+for same-page regions. Both guests share the LLVM workers, optimization
+pipeline, executable arena and cache generations. AArch64 generic mode
+uses the same specialized instruction-word recipes as exact mode.
+
+AArch64 counts entries in the existing dispatch and block-link paths.
+An expired counter records a candidate for the VM thread to process after
+the threaded chain returns. The worker queue ranks asynchronous candidates
+by recent visits and expected dispatch savings and expires inactive
+candidates. Standalone recipes can share machine code across guest page
+offsets. Concurrent requests for an identical recipe share a compilation.
+The recipe records the physical width of each decoded step. The compiler
+accumulates those widths to recover the original decoded slot for replay
+and external links. Each region member publishes its own
+threaded wrapper. The wrapper reads the optional region table pointer
+from the block footer and enters the shared body. Links and replay use
+the original slots and the interpreter's block-header validation.
+
+The AArch64 operation catalog supplies interpreter bindings and LLVM
+operation IDs from the same instruction families. The LLVM template takes
+decoded operands, guest PC, TLB and live handler state, and returns
+one of Continue, Branch, Replay or Refetch. The existing tail ABI holds
+NZCV and any pinned GPR across ordinary dispatch. The JIT inlines the
+same operation implementations for integer, FP, NEON, ordinary and atomic
+transfers and supported system instructions. Syscalls and unsupported
+encodings use the interpreter at the original decoded slot.
+
+Replay leaves the instruction unretired and starts at its original
+slot. The fast transfers check permissions before guest-visible effects.
+Refetch retires one instruction and leaves the region with the next guest
+PC. Folded NOPs still consume guest instruction budget. Region members
+are connected decoded blocks on a read-only executable page. Selection
+prioritizes cycles through the hot entry and favors frequently visited
+neighbors. A page can hold multiple nonoverlapping regions. Invalidation
+restores the members' interpreter entries and
+clears their region contexts before releasing the table. Host backing
+invalidation also covers blocks decoded through guest aliases.
+
+FIBERCPU_LLVM_SHARED_REGION_EXITS defaults to ON for both guests. Region
+bodies share cold tails by destination. i386 also shares flag packing at
+those exits. AArch64 shares retry, refetch and slow branch resolution tails.
+Setting the CMake option to OFF disables this exit sharing.
+
+FIBERCPU_LLVM_JIT_SCHEDULER_TRACE records AArch64 region installations as
+arm_region_install events. WeightedProfilePath and the offline linked
+block-cache format still apply to i386 recipes. AArch64ProfilePath
+continues to collect interpreter baking data.
+
 Linked LLVM block cache
 -----------------------
 Use an LLVM-enabled producer to collect exact block recipes with an
@@ -235,7 +288,7 @@ independent block recipes. Supply a region trace to compile page regions.
 
 A block key contains the exit and ordered catalog-assigned operation IDs.
 Exact keys include decoded operand shapes and the relative guest EIP
-layout, including discontinuities introduced by concatenation. Compiled
+layout. Compiled
 handlers derive their guest EIP base from the installed block, so identical
 recipes can share code across guest addresses. The profile and linked bundle
 must be regenerated for the relative EIP key format. LLVM
@@ -257,8 +310,9 @@ To add page regions, collect a block profile with JitMode=profile. Run the
 workload again with JitMode=region and FIBERCPU_LLVM_JIT_SCHEDULER_TRACE set
 to a file. The trace records the relative member offsets and exact recipes of
 published regions. Pass the trace as --regions to fibercpu_llvm_cache along
-with the block profile. The tool emits independent fallback objects and one
-object per compiled region.
+with the block profile. The tool emits standalone objects from the profile
+and one object per compiled region. Region members are selected from the
+trace independently of the standalone object limit.
 The consumer publishes a region once all registered member blocks match its
 recipes and backing page. FIBERCPU_LINKED_PAGE_REGIONS=0 keeps the
 independent cache active and skips region installation.

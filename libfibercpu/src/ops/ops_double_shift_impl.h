@@ -25,8 +25,7 @@ FORCE_INLINE LogicFlow OpDoubleShiftValue(LogicFuncParams, uint8_t count) {
     const T dst = *destination;
     const T src = ReadRegGeneric<T>(state, gpr, (operand_modrm >> 3) & 7);
     const T result = left ? (dst << count) | (src >> (width - count)) : (dst >> count) | (src << (width - count));
-    if (!operand.template Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, result, utlb))
-        return LogicFlow::ExitOnCurrentEIP;
+    if (const auto flow = operand.WriteRmw(state, gpr, op, result, utlb); flow != LogicFlow::Continue) return flow;
     if constexpr (Flags != FlagsSpec::Dead) {
         uint32_t flags = GetFlags32(flags_cache) & ~(CF_MASK | PF_MASK | ZF_MASK | SF_MASK | OF_MASK);
         if ((dst >> (left ? width - count : count - 1)) & 1) flags |= CF_MASK;

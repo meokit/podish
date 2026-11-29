@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
@@ -8,36 +9,12 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include "block_handler_storage.h"
+#include "block_limits.h"
 #include "common.h"
 #include "handler_abi.h"
 #include "mem/tlb.h"
-
-#if __has_cpp_attribute(clang::musttail)
-#define ATTR_MUSTTAIL [[clang::musttail]]
-#elif __has_cpp_attribute(gnu::musttail)
-#define ATTR_MUSTTAIL [[gnu::musttail]]
-#elif __has_cpp_attribute(msvc::musttail)
-#define ATTR_MUSTTAIL [[msvc::musttail]]
-#else
-#define ATTR_MUSTTAIL
-#endif
-
-// Probe the GNU spelling used below. Clang also recognizes the namespaced
-// C++ attribute clang::preserve_none, but the unqualified C++ attribute probe
-// silently selected the platform ABI and its nonvolatile register saves.
-// Use the GNU probe on x64 and ARM64: Apple Clang supports preserve_none on
-// AArch64 but reports 0 for the unqualified C++ attribute probe.
-#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64))
-#if __has_attribute(preserve_none)
-#define ATTR_PRESERVE_NONE __attribute__((preserve_none))
-#else
-#define ATTR_PRESERVE_NONE
-#endif
-#elif __has_cpp_attribute(preserve_none)
-#define ATTR_PRESERVE_NONE __attribute__((preserve_none))
-#else
-#define ATTR_PRESERVE_NONE
-#endif
+#include "musttail.h"
 
 #if defined(_MSC_VER)
 #define FORCE_INLINE __forceinline
@@ -61,8 +38,8 @@ struct GprCache;
 struct DecodedOp;
 struct DecodedInstruction;
 
-// Index into the generated scalar binding table. Used only during decoding.
-enum class ScalarBindingIndex : uint16_t { Unknown };
+// Index into the generated scalar binding table.
+enum class ScalarBindingIndex : BlockHandlerIndex { Unknown };
 
 // Handler Function (Preserve None ABI, functionality + dispatch)
 using HandlerFunc = int64_t(ATTR_PRESERVE_NONE*)(EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit,
@@ -76,7 +53,9 @@ enum class LogicFlow : uint8_t {
     RestartMemoryOp = 4,
     RetryMemoryOp = 5,
     ExitToBranch = 6,
-    ExitToBranchSingleSlot,
+    ExitToIndirectBranch,
+    ReplayInInterpreter,
+    ExitToIndirectBranchWithDataSlot,
 };
 
 #define LogicFuncParams                                                                                         \
@@ -360,21 +339,17 @@ constexpr bool HasExtraOperandSlot(uint8_t metadata, uint8_t prefixes, uint32_t 
 }
 
 struct alignas(16) DecodedOp {
-    HandlerFunc handler;
-#if FIBERCPU_WASM_HOT_DISPATCH
-    uint32_t hot_dispatch_id;
-#elif INTPTR_MAX == INT32_MAX
+    union {
+        HandlerFunc handler;
+        // Only used in a branch's second slot. Keep the inter-block link
+        // in payload for a fused predecessor or a replayed scalar op.
+        // The low three bytes hold physical delta, budget delta, and suffix.
+        uint32_t intra_block_jump;
+    };
+#if INTPTR_MAX == INT32_MAX
     uint32_t handler_padding;
 #endif
     uint64_t payload;
-
-#if FIBERCPU_WASM_HOT_DISPATCH
-    void SetDispatchHandler(HandlerFunc target);
-    HandlerFunc OriginalHandler() const;
-#else
-    FORCE_INLINE void SetDispatchHandler(HandlerFunc target) { handler = target; }
-    FORCE_INLINE HandlerFunc OriginalHandler() const { return handler; }
-#endif
 
     // The fields shared by handlers have fixed offsets in all operand forms.
     // The primary value is an immediate, memory displacement or absolute
@@ -388,6 +363,9 @@ struct alignas(16) DecodedOp {
     static constexpr unsigned kPrefixShift = 40;
     static constexpr unsigned kMetaShift = 48;
     static constexpr unsigned kAddressShift = 54;
+    // Relative branches use these bits for the prepaid suffix length.
+    static constexpr unsigned kBranchSuffixShift = kAddressShift;
+    static constexpr unsigned kBranchSuffixMask = 31;
     static constexpr unsigned kBranchWidthShift = kModRMShift + 3;
     static constexpr uint64_t kBranchTag = uint64_t{1} << (kModRMShift + 7);
     static constexpr uint64_t kHasMemory = uint64_t{2} << kMetaShift;
@@ -448,6 +426,8 @@ struct alignas(16) DecodedOp {
     FORCE_INLINE RelativeBranchWidth BranchWidth() const {
         return RelativeBranchWidth((payload >> kBranchWidthShift) & 3);
     }
+    FORCE_INLINE unsigned BranchSuffix() const { return (payload >> kBranchSuffixShift) & kBranchSuffixMask; }
+    static constexpr size_t BranchSuffixAfter(size_t inst_count, size_t index) { return inst_count - index - 1; }
     FORCE_INLINE BasicBlock* LoadBlockLink() const {
         return reinterpret_cast<BasicBlock*>(static_cast<uintptr_t>(payload));
     }
@@ -458,11 +438,6 @@ struct alignas(16) DecodedOp {
 static_assert(sizeof(DecodedOp) == 16, "DecodedOp must be exactly 16 bytes");
 static_assert(offsetof(DecodedOp, handler) == 0);
 static_assert(offsetof(DecodedOp, payload) == 8);
-
-ATTR_PRESERVE_NONE int64_t ForwardMemoryImmediateSlot(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
-                                                      int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
-                                                      mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
-                                                      uint64_t flags_cache FIBERCPU_PIN_PARAMS);
 
 FORCE_INLINE const DecodedInstruction* NextOp(const DecodedInstruction* op) { return op + 1; }
 
@@ -519,16 +494,10 @@ FORCE_INLINE uint32_t GetControlTargetEip(const DecodedOp* op) {
 
 struct BlockSlotLayout {
     uint8_t logical_slot_count;
-    uint8_t anchor_count;
     uint8_t data_slot_count;
 
     constexpr size_t PhysicalSlotCount() const { return size_t(logical_slot_count) + data_slot_count; }
-    static BlockSlotLayout Inspect(uint32_t start_eip, std::span<const DecodedInstruction> ops);
-};
-
-struct BlockDataSlotMask {
-    uint64_t logical;
-    uint64_t physical[2];
+    static BlockSlotLayout Inspect(std::span<const DecodedInstruction> ops);
 };
 
 struct BasicBlockChainPrefix {
@@ -538,44 +507,47 @@ struct BasicBlockChainPrefix {
     uint64_t weighted_profile : 1;
     uint64_t jit_execution_profile : 1;
     uint64_t has_region_context : 1;
-    uint64_t reserved : 4;
+    uint64_t has_exec_count : 1;
+    uint64_t reserved : 3;
     uint64_t llvm_hot_count : 16;
 };
 
 struct alignas(16) BasicBlock {
+    static constexpr size_t MaxRegionMembers = 12;
     BasicBlockChainPrefix chain{};
     HandlerFunc entry = nullptr;
 #if INTPTR_MAX == INT32_MAX
     uint32_t entry_padding = 0;
 #endif
-    uint32_t end_eip;
-    uint8_t slot_count;  // Physical slots, including data and sentinel.
-    uint8_t sentinel_slot_index;
-    uint8_t anchor_count;
+    uint32_t end_eip = 0;
+    uint32_t sentinel_eip = 0;
+    uint8_t slot_count = 0;  // Physical slots, including data and sentinel.
+    uint8_t sentinel_slot_index = 0;
+    uint8_t reserved = 0;  // Preserve the managed header offsets.
     // LOCK is invalid for RET, leaving that bit free to mark a link-only tail.
     uint8_t link_only_return_prefixes = 0;
-    uint32_t sentinel_eip;
-    uint32_t branch_target_eip = 0;
-    uint32_t fallthrough_eip = 0;
     uint8_t terminal_kind_raw = 0;
-    bool has_unfused_handlers = false;
+    BlockHandlerStorage unfused_storage = BlockHandlerStorage::None;
     uint16_t invalidation_revision = 0;
-    uint64_t exec_count = 0;  // Number of times block was executed
 
     // Flexible Array Member - fixed-size decoded op stream.
     alignas(16) std::byte slots[sizeof(DecodedOp)];
 
     static constexpr size_t AlignFooter(size_t offset) { return (offset + 7) & ~size_t{7}; }
 
-    static constexpr size_t CalculateSize(BlockSlotLayout layout, bool retain_scalar_handlers = false,
-                                          bool retain_region_context = false) {
+    // Relative to FirstOp(), also used by the LLVM region entry wrapper.
+    static constexpr size_t SlotStorageSize(size_t physical_slots, bool has_data_slots) {
+        return sizeof(DecodedOp) * physical_slots + (has_data_slots ? sizeof(uint64_t) : 0);
+    }
+
+    static constexpr size_t CalculateSize(BlockSlotLayout layout,
+                                          BlockHandlerStorage unfused = BlockHandlerStorage::None,
+                                          bool retain_region_context = false, bool retain_exec_count = false) {
         if (!layout.logical_slot_count) return sizeof(BasicBlock);
-        size_t size = offsetof(BasicBlock, slots) + sizeof(DecodedOp) * layout.PhysicalSlotCount();
-        if (layout.data_slot_count) size = AlignFooter(size) + sizeof(BlockDataSlotMask);
+        size_t size = offsetof(BasicBlock, slots) + SlotStorageSize(layout.PhysicalSlotCount(), layout.data_slot_count);
         if (retain_region_context) size += sizeof(void*);
-        size +=
-            (layout.logical_slot_count - 1) * (sizeof(uint16_t) + (retain_scalar_handlers ? sizeof(HandlerFunc) : 0));
-        if (layout.anchor_count) size = AlignFooter(size) + sizeof(uint64_t) + sizeof(uint32_t) * layout.anchor_count;
+        size += (layout.logical_slot_count - 1) * (sizeof(uint16_t) + BlockHandlerWidth<HandlerFunc>(unfused));
+        if (retain_exec_count) size = AlignFooter(size) + sizeof(uint64_t);
         return size;
     }
 
@@ -586,36 +558,45 @@ struct alignas(16) BasicBlock {
 
     FORCE_INLINE bool HasDataSlots() const { return slot_count > inst_count() + 1; }
 
-    FORCE_INLINE size_t SlotsEndOffset() const { return offsetof(BasicBlock, slots) + sizeof(DecodedOp) * slot_count; }
-    size_t DataSlotMaskOffset() const { return AlignFooter(SlotsEndOffset()); }
+    size_t DataSlotMaskOffset() const { return offsetof(BasicBlock, slots) + sizeof(DecodedOp) * slot_count; }
 
     FORCE_INLINE bool IsLinkOnlyReturn(const DecodedOp* op) const {
         return (link_only_return_prefixes & prefix::LOCK) && op + 1 == Sentinel();
     }
-    const BlockDataSlotMask* DataSlotMask() const {
-        return reinterpret_cast<const BlockDataSlotMask*>(reinterpret_cast<const std::byte*>(this) +
-                                                          DataSlotMaskOffset());
+    uint64_t DataSlotMask() const {
+        return *reinterpret_cast<const uint64_t*>(reinterpret_cast<const std::byte*>(this) + DataSlotMaskOffset());
     }
 
-    static FORCE_INLINE uint64_t SlotsBefore(size_t ordinal) {
-        return ordinal == 64 ? UINT64_MAX : (uint64_t{1} << ordinal) - 1;
+    static FORCE_INLINE size_t PhysicalIndex(size_t logical, uint64_t mask) {
+        return logical + std::popcount(mask & ((uint64_t{1} << logical) - 1));
     }
 
     FORCE_INLINE size_t LogicalIndex(const DecodedOp* op) const {
         const size_t physical = op - FirstOp();
         if (!HasDataSlots()) [[likely]]
             return physical;
-        if (physical == sentinel_slot_index) return inst_count();
-        const auto* mask = DataSlotMask();
-        const auto word = physical / 64;
-        const auto earlier_words = word ? std::popcount(mask->physical[0]) : 0;
-        return physical - earlier_words - std::popcount(mask->physical[word] & SlotsBefore(physical % 64));
+        const size_t count = inst_count();
+        if (physical == sentinel_slot_index) return count;
+        // Invert the monotonic head positions within the range allowed by the
+        // total number of data slots. Each instruction can add at most one.
+        const auto mask = DataSlotMask();
+        size_t first = physical - std::min(physical / 2, sentinel_slot_index - count);
+        size_t last = std::min(physical, count - 1);
+        while (first < last) {
+            const size_t mid = first + (last - first) / 2;
+            if (PhysicalIndex(mid, mask) < physical)
+                first = mid + 1;
+            else
+                last = mid;
+        }
+        return first;
     }
 
     FORCE_INLINE const DecodedOp* LogicalOp(size_t slot) const {
-        if (HasDataSlots()) [[unlikely]]
-            slot += std::popcount(DataSlotMask()->logical & SlotsBefore(slot));
-        return FirstOp() + slot;
+        if (!HasDataSlots()) [[likely]]
+            return FirstOp() + slot;
+        if (slot == inst_count()) return Sentinel();
+        return FirstOp() + PhysicalIndex(slot, DataSlotMask());
     }
     FORCE_INLINE DecodedOp* LogicalOp(size_t slot) {
         return const_cast<DecodedOp*>(std::as_const(*this).LogicalOp(slot));
@@ -623,62 +604,89 @@ struct alignas(16) BasicBlock {
 
     FORCE_INLINE const DecodedOp* NextOp(const DecodedOp* op) const {
         const auto* next = op + 1;
-        if (HasDataSlots() && next != Sentinel()) {
-            const auto physical = next - FirstOp();
-            next += (DataSlotMask()->physical[physical / 64] >> (physical % 64)) & 1;
-        }
+        // A link-only RET immediately precedes the sentinel and stores a
+        // pointer in its payload. Only inspect instruction payloads here.
+        if (next != Sentinel() && (op->HasMemoryImmediate() || op->HasBranchOperands())) ++next;
         return next;
     }
     FORCE_INLINE DecodedOp* NextOp(DecodedOp* op) { return const_cast<DecodedOp*>(std::as_const(*this).NextOp(op)); }
 
-    // Scalar handlers and PC offsets are indexed by guest instruction, never data slot.
+    HandlerFunc& EntryHandler() { return entry; }
+    bool HasRegionContext() const { return chain.has_region_context; }
+    const void* RegionContext() const {
+        if (!HasRegionContext()) return nullptr;
+        return *reinterpret_cast<const void* const*>(reinterpret_cast<const std::byte*>(this) + RegionContextOffset());
+    }
+
     void SetRegionContext(const void* context) {
-        assert(chain.has_region_context);
+        assert(HasRegionContext());
         auto* slot = reinterpret_cast<const void**>(reinterpret_cast<std::byte*>(this) + RegionContextOffset());
         *slot = context;
     }
 
     size_t RegionContextOffset() const {
-        return HasDataSlots() ? DataSlotMaskOffset() + sizeof(BlockDataSlotMask) : SlotsEndOffset();
+        return offsetof(BasicBlock, slots) + SlotStorageSize(slot_count, HasDataSlots());
     }
 
-    HandlerFunc* UnfusedHandlers() { return const_cast<HandlerFunc*>(std::as_const(*this).UnfusedHandlers()); }
-    const HandlerFunc* UnfusedHandlers() const {
+    // Scalar handlers and PC offsets are indexed by guest instruction, never data slot.
+    bool HasUnfusedHandlers() const { return unfused_storage != BlockHandlerStorage::None; }
+
+    const std::byte* UnfusedFooter() const {
         const size_t offset = RegionContextOffset() + (chain.has_region_context ? sizeof(void*) : 0);
-        return reinterpret_cast<const HandlerFunc*>(reinterpret_cast<const std::byte*>(this) + offset);
+        return reinterpret_cast<const std::byte*>(this) + offset;
     }
+    std::byte* UnfusedFooter() { return const_cast<std::byte*>(std::as_const(*this).UnfusedFooter()); }
+
+    const ScalarBindingIndex* UnfusedIndices() const {
+        return reinterpret_cast<const ScalarBindingIndex*>(UnfusedFooter());
+    }
+    ScalarBindingIndex* UnfusedIndices() {
+        return const_cast<ScalarBindingIndex*>(std::as_const(*this).UnfusedIndices());
+    }
+
+    HandlerFunc UnfusedHandler(size_t ordinal) const;
+    uint32_t UnfusedTrainingId(size_t ordinal) const;
 
     const uint16_t* PCEnds() const {
-        return reinterpret_cast<const uint16_t*>(UnfusedHandlers() + (has_unfused_handlers ? inst_count() : 0));
+        return reinterpret_cast<const uint16_t*>(UnfusedFooter() +
+                                                 inst_count() * BlockHandlerWidth<HandlerFunc>(unfused_storage));
     }
 
-    size_t AnchorOffset() const {
+    size_t ExecCountOffset() const {
         return AlignFooter(reinterpret_cast<const std::byte*>(PCEnds() + inst_count()) -
                            reinterpret_cast<const std::byte*>(this));
+    }
+
+    uint64_t& ExecCountStorage() {
+        assert(chain.has_exec_count);
+        return *reinterpret_cast<uint64_t*>(reinterpret_cast<std::byte*>(this) + ExecCountOffset());
+    }
+    uint64_t ExecCount() const {
+        if (!chain.has_exec_count) return 0;
+        return *reinterpret_cast<const uint64_t*>(reinterpret_cast<const std::byte*>(this) + ExecCountOffset());
     }
 
     FORCE_INLINE BasicBlock* FallthroughLink() const { return Sentinel()->LoadBlockLink(); }
     FORCE_INLINE void SetFallthroughLink(BasicBlock* target) { Sentinel()->StoreBlockLink(target); }
 
-    FORCE_INLINE uint32_t PCAdjustment(size_t slot) const {
-        const auto* anchors =
-            reinterpret_cast<const uint64_t*>(reinterpret_cast<const std::byte*>(this) + AnchorOffset());
-        const auto mask = *anchors & (UINT64_MAX >> (63 - slot));
-        if (!mask) return 0;
-        const auto* adjustments = reinterpret_cast<const uint32_t*>(anchors + 1);
-        return adjustments[std::popcount(mask) - 1];
-    }
     [[gnu::pure, gnu::noinline]] inline uint32_t GetNextEip(size_t slot) const {
         if (slot == inst_count()) return sentinel_eip;
-        return start_eip() + PCEnds()[slot] + (anchor_count ? PCAdjustment(slot) : 0);
+        return start_eip() + PCEnds()[slot];
     }
     FORCE_INLINE uint32_t GetNextEip(const DecodedOp* op) const { return GetNextEip(LogicalIndex(op)); }
-    FORCE_INLINE uint32_t GetStartEip(const DecodedOp* op) const {
+    // Keep the native handlers' EIP recovery out of line. LLVM region
+    // compilation still binds the current block while inlining its template.
+#if defined(FIBERCPU_LLVM_BLOCK_TEMPLATE)
+    FORCE_INLINE
+#else
+    [[gnu::pure, gnu::noinline]] inline
+#endif
+    uint32_t GetStartEip(const DecodedOp* op) const {
         const auto slot = LogicalIndex(op);
         if (slot == inst_count()) [[unlikely]]
             return sentinel_eip;
         const auto offset = slot ? PCEnds()[slot - 1] : 0;
-        return start_eip() + offset + (anchor_count ? PCAdjustment(slot) : 0);
+        return start_eip() + offset;
     }
     FORCE_INLINE uint8_t GetOpLength(size_t slot) const {
         if (slot == inst_count()) return 0;
@@ -687,12 +695,11 @@ struct alignas(16) BasicBlock {
     }
 
     void WriteOps(BlockSlotLayout layout, std::span<const DecodedInstruction> ops, BasicBlock* invalid,
-                  bool preserve_handlers = false, std::span<const ScalarBindingIndex> binding_indices = {});
+                  std::span<const ScalarBindingIndex> binding_indices = {});
     DecodedInstruction ReadOp(size_t slot) const;
 
     BlockTerminalKind terminal_kind() const { return static_cast<BlockTerminalKind>(terminal_kind_raw); }
     void set_terminal_kind(BlockTerminalKind kind) { terminal_kind_raw = static_cast<uint8_t>(kind); }
-
     uint32_t start_eip() const { return static_cast<uint32_t>(chain.start_eip); }
     void set_start_eip(uint32_t start_eip) { chain.start_eip = start_eip; }
     bool is_valid() const { return chain.valid != 0; }
@@ -714,10 +721,11 @@ static_assert(offsetof(BasicBlock, entry) == 8, "BasicBlock: entry must start at
 static_assert(sizeof(BasicBlockChainPrefix) == 8, "BasicBlockChainPrefix must be exactly 8 bytes");
 
 static_assert(offsetof(BasicBlock, end_eip) == 16);
-static_assert(offsetof(BasicBlock, slot_count) == 20);
-static_assert(offsetof(BasicBlock, branch_target_eip) == 28);
-static_assert(offsetof(BasicBlock, exec_count) == 40);
-static_assert(offsetof(BasicBlock, slots) == 48, "BasicBlock: slots must start at offset 48");
+static_assert(offsetof(BasicBlock, sentinel_eip) == 20);
+static_assert(offsetof(BasicBlock, slot_count) == 24);
+static_assert(offsetof(BasicBlock, sentinel_slot_index) == 25);
+static_assert(offsetof(BasicBlock, terminal_kind_raw) == 28);
+static_assert(offsetof(BasicBlock, slots) == 32, "BasicBlock: slots must start at offset 32");
 
 // Decoder Logic
 enum class InstructionDecodeResult : uint8_t { Success, NeedMoreBytes, Invalid, FetchFault };
@@ -733,7 +741,8 @@ bool DecodeInstruction(const uint8_t* code, DecodedInstTmp* inst, uint16_t* hand
 // architectural opcode before any handler-specific remapping.
 InstructionDecodeResult FetchAndDecodeInstruction(EmuState* state, uint32_t eip, uint8_t* buffer, DecodedInstTmp* inst,
                                                   uint16_t* handler_index, uint16_t* raw_opcode = nullptr,
-                                                  DecodeHandlerMode mode = DecodeHandlerMode::Native);
+                                                  DecodeHandlerMode mode = DecodeHandlerMode::Native,
+                                                  bool stay_on_page = false);
 // Shared Step/block preparation, without dead-flags analysis.
 void FinalizeDecodedInstruction(EmuState* state, uint32_t eip, uint16_t handler_index, DecodedInstruction* op,
                                 DecodeHandlerMode mode = DecodeHandlerMode::Native);

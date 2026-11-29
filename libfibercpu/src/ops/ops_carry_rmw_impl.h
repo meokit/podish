@@ -39,6 +39,13 @@ __attribute__((noinline, cold)) LogicFlow CarryRmwSlow(EmuState* state, DecodedO
 template <CarryRmwKind Kind, typename T, bool UpdateFlags>
 FORCE_INLINE LogicFlow ExecuteCarryMemRmw(EmuState* state, GprCache& gpr, DecodedOp* op, uint32_t addr, T dest, T src,
                                           mem::MicroTLB* utlb, uint64_t& flags_cache) {
+#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
+    uint64_t updated_flags = flags_cache;
+    const T result = CalculateCarryRmw<Kind, T, UpdateFlags>(state, updated_flags, dest, src);
+    if (const auto flow = WriteRestartableRmw(state, gpr, op, addr, result, utlb); flow != LogicFlow::Continue)
+        return flow;
+    flags_cache = updated_flags;
+#else
     // Move, don't duplicate, the existing write-TLB check. Once this succeeds,
     // pure ALU work and a direct store cannot trigger a guest fault or callback.
     auto target = state->mmu.try_write_target_tlb<T>(addr, utlb);
@@ -52,6 +59,7 @@ FORCE_INLINE LogicFlow ExecuteCarryMemRmw(EmuState* state, GprCache& gpr, Decode
     }
     const T result = CalculateCarryRmw<Kind, T, UpdateFlags>(state, flags_cache, dest, src);
     mem::StoreGuestValue(state, *target, result);
+#endif
     return LogicFlow::Continue;
 }
 

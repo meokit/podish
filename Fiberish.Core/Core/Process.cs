@@ -8,7 +8,6 @@ using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
-using Fiberish.X86.Native;
 
 namespace Fiberish.Core;
 
@@ -72,9 +71,9 @@ public class UTSNamespace
 
 public struct SigAction
 {
-    public uint Handler;
+    public ulong Handler;
     public uint Flags;
-    public uint Restorer;
+    public ulong Restorer;
     public ulong Mask;
 }
 
@@ -214,6 +213,7 @@ public class Process
         CommandLineArgumentBytes.Select(a => FsEncoding.DecodeUtf8Lossy(a)).ToArray();
 
     public byte[] CommandLineRaw { get; private set; } = EmptyCmdline;
+    internal byte[] AuxiliaryVector { get; private set; } = [];
     public string Comm { get; private set; } = "process";
     public ResourceLimit[] ResourceLimits { get; }
 
@@ -222,6 +222,10 @@ public class Process
         get => Comm;
         set => Comm = value;
     }
+
+    internal Dictionary<int, PtraceState>? PtraceChildren { get; set; }
+    internal AsyncWaitQueue? PtraceWaitEvent { get; set; }
+    internal PtraceState? PtraceExit { get; set; }
 
     public AsyncWaitQueue StateChangeEvent => _stateChangeEvent
                                               ?? throw new InvalidOperationException(
@@ -480,7 +484,8 @@ public class Process
             ResolveExecutableImage(dentry, guestPathRaw, argsRaw, mount);
         var identity = execIdentity ?? CredentialService.ComputeExecIdentity(this,
             preparedMain?.File.OpenedInode ?? resolved.Dentry.Inode!,
-            (resolved.Mount.Flags & LinuxConstants.MS_NOSUID) == 0);
+            (resolved.Mount.Flags & LinuxConstants.MS_NOSUID) == 0 &&
+            Syscalls.CurrentSyscallEngine.Owner is not FiberTask { Ptrace: not null });
         UpdateProcessImage(resolved.ExecutablePathRaw, execFnPathRaw ?? guestPathRaw, resolved.ArgvRaw,
             takeArgvOwnership);
 
@@ -488,7 +493,6 @@ public class Process
         var randBytes = Mem.MemoryContext.CreateExecRandomBytes(32, resolved.ExecutablePathRaw.AsSpan());
         var layout = GuestAddressSpaceLayout.CreateCompat32(stackLimit, randBytes);
         Syscalls.Mem.Layout = layout;
-        Syscalls.SetupVDSO();
 
         var res = ElfLoader.Load(resolved.Dentry, resolved.ExecutablePathRaw,
             execFnPathRaw ?? guestPathRaw, Syscalls, resolved.ArgvRaw, envsRaw,
@@ -496,35 +500,19 @@ public class Process
         Syscalls.BrkAddr = res.BrkAddr;
 
         var engine = Syscalls.CurrentSyscallEngine;
-        engine.Eip = res.Entry;
-        engine.RegWrite(Reg.ESP, res.SP);
-        // execve resets the general register file. This matters on i386:
-        // glibc's _start forwards the inherited %edx to __libc_start_main as
-        // rtld_fini. A stale value is registered as an exit handler and later
-        // demangles into a bogus pointer in __run_exit_handlers.
-        engine.RegWrite(Reg.EAX, 0);
-        engine.RegWrite(Reg.EBX, 0);
-        engine.RegWrite(Reg.ECX, 0);
-        engine.RegWrite(Reg.EDX, 0);
-        engine.RegWrite(Reg.ESI, 0);
-        engine.RegWrite(Reg.EDI, 0);
-        engine.RegWrite(Reg.EBP, 0);
-        // i386 start_thread() clears the FS/GS selectors; both bases therefore
-        // read as zero in the new image. Programs install their own TLS later.
-        engine.SetSegBase(Seg.FS, 0);
-        engine.SetSegBase(Seg.GS, 0);
-        engine.Eflags = 0x202;
+        engine.ResetForExec(engine.Architecture, res.Entry, res.SP);
 
         var spBase = res.SP;
         var stackData = res.InitialStack;
-        var stackStart = spBase & LinuxConstants.PageMask;
+        var stackStart = spBase & LinuxConstants.PageMask64;
         var stackLength = ((spBase + (uint)stackData.Count + LinuxConstants.PageSize - 1) &
-                           LinuxConstants.PageMask) - stackStart;
+                           LinuxConstants.PageMask64) - stackStart;
         if (!Syscalls.Mem.PrefaultRange(stackStart, stackLength, engine, true))
             throw new OutOfMemoryException($"Failed to allocate initial stack pages at 0x{stackStart:x}");
 
         if (!engine.CopyToUser(spBase, stackData.AsSpan()))
             throw new InvalidOperationException("Failed to write initial stack content to guest memory");
+        AuxiliaryVector = res.AuxiliaryVector.AsSpan().ToArray();
         return identity;
     }
 
@@ -626,6 +614,7 @@ public class Process
         var oldExecutablePathRaw = ExecutablePathRaw;
         var oldCommandLineArgumentBytes = CommandLineArgumentBytes;
         var oldCommandLineRaw = CommandLineRaw;
+        var oldAuxiliaryVector = AuxiliaryVector;
         var oldComm = Comm;
 
         // Stage privately. All recoverable failures (including FD unshare) restore
@@ -673,17 +662,6 @@ public class Process
             if (oldMem.GetSharedRefCount() == 1)
                 Syscalls.SysVShm.OnProcessExit(TGID, oldMem, oldEngine, this);
 
-            var stagedEip = stagedEngine.Eip;
-            var stagedEsp = stagedEngine.RegRead(Reg.ESP);
-            var stagedFlags = stagedEngine.Eflags;
-            var stagedEax = stagedEngine.RegRead(Reg.EAX);
-            var stagedEbx = stagedEngine.RegRead(Reg.EBX);
-            var stagedEcx = stagedEngine.RegRead(Reg.ECX);
-            var stagedEdx = stagedEngine.RegRead(Reg.EDX);
-            var stagedEsi = stagedEngine.RegRead(Reg.ESI);
-            var stagedEdi = stagedEngine.RegRead(Reg.EDI);
-            var stagedEbp = stagedEngine.RegRead(Reg.EBP);
-
             ExecCommitFaultForTesting?.Invoke(ExecCommitCheckpoint.BeforeAddressSpaceSwitch);
             ProcessAddressSpaceSync.RebindEngineAddressSpace(oldMem, stagedMem, oldEngine);
             oldMem.ReleaseSharedRef(oldEngine);
@@ -695,18 +673,7 @@ public class Process
             installed = true;
             ExecCommitFaultForTesting?.Invoke(ExecCommitCheckpoint.AfterAddressSpaceSwitch);
 
-            oldEngine.Eip = stagedEip;
-            oldEngine.RegWrite(Reg.ESP, stagedEsp);
-            oldEngine.RegWrite(Reg.EAX, stagedEax);
-            oldEngine.RegWrite(Reg.EBX, stagedEbx);
-            oldEngine.RegWrite(Reg.ECX, stagedEcx);
-            oldEngine.RegWrite(Reg.EDX, stagedEdx);
-            oldEngine.RegWrite(Reg.ESI, stagedEsi);
-            oldEngine.RegWrite(Reg.EDI, stagedEdi);
-            oldEngine.RegWrite(Reg.EBP, stagedEbp);
-            oldEngine.SetSegBase(Seg.FS, 0);
-            oldEngine.SetSegBase(Seg.GS, 0);
-            oldEngine.Eflags = stagedFlags;
+            oldEngine.ResetForExec(stagedEngine.Architecture, stagedEngine.InstructionPointer, stagedEngine.StackPointer);
         }
         catch (Exception ex)
         {
@@ -718,6 +685,7 @@ public class Process
                 ExecutablePathRaw = oldExecutablePathRaw;
                 CommandLineArgumentBytes = oldCommandLineArgumentBytes;
                 CommandLineRaw = oldCommandLineRaw;
+                AuxiliaryVector = oldAuxiliaryVector;
                 Comm = oldComm;
             }
             commitStarted |= ex is FatalExecException;
@@ -774,6 +742,7 @@ public class Process
         ExecutablePathRaw = [.. src.ExecutablePathRaw];
         CommandLineArgumentBytes = src.CommandLineArgumentBytes.Select(a => a.ToArray()).ToArray();
         CommandLineRaw = [.. src.CommandLineRaw];
+        AuxiliaryVector = src.AuxiliaryVector;
         Comm = src.Comm;
     }
 

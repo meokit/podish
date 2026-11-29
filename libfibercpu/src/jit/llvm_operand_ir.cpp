@@ -1,5 +1,7 @@
 #include "jit/llvm_operand_ir.h"
 #include "exec_utils.h"
+#include "jit/llvm_ir_common.h"
+#include "jit/llvm_kernel_module.h"
 #include "state.h"
 
 #include <array>
@@ -7,24 +9,23 @@
 #include <vector>
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallBitVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/SimplifyQuery.h>
 #include <llvm/Analysis/ValueTracking.h>
-#include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/KnownBits.h>
-#include <llvm/Support/TargetSelect.h>
-#include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
-#include <llvm/Transforms/Scalar/InstSimplifyPass.h>
 #include <llvm/Transforms/Scalar/SROA.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/Cloning.h>
@@ -164,6 +165,84 @@ void BakeLLVMOperandLoads(llvm::Function& entry, block_recipe::BlockKeyView key)
 
 constexpr int64_t kFirstOpOffset = offsetof(BasicBlock, slots);
 
+void LowerX86MemoryAccesses(llvm::Function& entry, llvm::Value* region_table = nullptr) {
+    auto& module = *entry.getParent();
+    auto* guest_address = module.getFunction("FiberLLVMGuestAddress");
+    auto* chain_target = module.getFunction("FiberLLVMChainTarget");
+    auto& context = entry.getContext();
+    llvm::MDBuilder metadata(context);
+    auto* domain = metadata.createAnonymousAliasScopeDomain("x86 JIT storage");
+    const std::array scopes = {
+        metadata.createAnonymousAliasScope(domain, "EmuState"),
+        metadata.createAnonymousAliasScope(domain, "PageRegion"),
+        metadata.createAnonymousAliasScope(domain, "guest RAM"),
+        metadata.createAnonymousAliasScope(domain, "decoded blocks"),
+    };
+    auto* state = entry.getArg(0);
+    const auto classify = [&](const llvm::Value* ptr) {
+        llvm::SmallVector<const llvm::Value*, 4> objects;
+        llvm::getUnderlyingObjects(ptr, objects);
+        unsigned mask = 0;
+        for (const auto* object : objects) {
+            const auto* call = llvm::dyn_cast<llvm::CallInst>(object);
+            if (object == state)
+                mask |= 1;
+            else if (object == region_table)
+                mask |= 2;
+            else if (guest_address && call && call->getCalledFunction() == guest_address)
+                mask |= 4;
+            else if (chain_target && call && call->getCalledFunction() == chain_target)
+                mask |= 8;
+            else if (!region_table && object == entry.getArg(1))
+                mask |= 8;
+            else if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(object);
+                     region_table && load && load->getMetadata(llvm::LLVMContext::MD_invariant_load) &&
+                     llvm::getUnderlyingObject(load->getPointerOperand()) == region_table)
+                mask |= 8;  // A pointer loaded from an immutable member slot.
+            else
+                return 0u;
+        }
+        return mask;
+    };
+    // Only annotate accesses whose storage is known. The volatile chain
+    // check stays volatile, and calls still observe the published state.
+    for (auto& inst : llvm::instructions(entry)) {
+        unsigned mask = 0;
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst); load && !load->isAtomic()) {
+            mask = classify(load->getPointerOperand());
+        } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst); store && store->isSimple()) {
+            mask = classify(store->getPointerOperand());
+        } else if (auto* mem = llvm::dyn_cast<llvm::MemIntrinsic>(&inst); mem && !mem->isVolatile()) {
+            mask = classify(mem->getRawDest());
+            if (auto* transfer = llvm::dyn_cast<llvm::MemTransferInst>(mem)) {
+                const auto source = classify(transfer->getRawSource());
+                mask = mask && source ? mask | source : 0;
+            }
+        }
+        if (!mask) continue;
+        llvm::SmallVector<llvm::Metadata*, 4> alias, noalias;
+        for (auto [i, scope] : llvm::enumerate(scopes)) ((mask & (1u << i)) ? alias : noalias).push_back(scope);
+        for (auto [kind, list] : {std::pair{llvm::LLVMContext::MD_alias_scope, &alias},
+                                  std::pair{llvm::LLVMContext::MD_noalias, &noalias}}) {
+            if (list->empty()) continue;
+            inst.setMetadata(kind,
+                             llvm::MDNode::concatenate(inst.getMetadata(kind), llvm::MDNode::get(context, *list)));
+        }
+    }
+    for (auto* marker : {guest_address, chain_target}) {
+        if (!marker) continue;
+        for (auto* user : llvm::make_early_inc_range(marker->users())) {
+            auto* call = llvm::cast<llvm::CallInst>(user);
+            llvm::IRBuilder<> builder(call);
+            auto* value = call->getArgOperand(0);
+            if (value->getType()->isIntegerTy()) value = builder.CreateIntToPtr(value, call->getType());
+            call->replaceAllUsesWith(value);
+            call->eraseFromParent();
+        }
+        marker->eraseFromParent();
+    }
+}
+
 llvm::Value* LoadBlockEip(llvm::IRBuilder<>& builder, llvm::Value* first_op) {
     constexpr auto offset = int64_t(offsetof(BasicBlock, chain)) - kFirstOpOffset;
     auto* header = builder.CreateGEP(builder.getInt8Ty(), first_op, builder.getInt64(offset));
@@ -242,144 +321,6 @@ void LowerBlockEipReads(llvm::Function& entry, block_recipe::BlockKeyView key, s
     }
 }
 
-std::optional<bool> KnownBit(llvm::Value* value, unsigned bit, const llvm::SimplifyQuery& query) {
-    const auto known = llvm::computeKnownBits(value, query);
-    if (known.Zero[bit]) return false;
-    if (known.One[bit]) return true;
-    return {};
-}
-
-struct BitSource {
-    llvm::Value* predicate = nullptr;
-    bool inverted = false;
-
-    bool operator==(const BitSource&) const = default;
-};
-
-BitSource TracePackedBit(llvm::Value* value, unsigned bit, bool inverted, const llvm::SimplifyQuery& query,
-                         unsigned& remaining) {
-    const auto constant = [&](bool set) -> BitSource {
-        return {llvm::ConstantInt::getBool(value->getContext(), set != inverted)};
-    };
-    // Bound each search, including both arms of a select, for online
-    // compilation. Loads and PHIs end the search.
-    while (remaining) {
-        --remaining;
-        if (auto* bits = llvm::dyn_cast<llvm::ConstantInt>(value)) return constant(bits->getValue()[bit]);
-        if (value->getType()->isIntegerTy(1)) return {value, inverted};
-        auto* inst = llvm::dyn_cast<llvm::Instruction>(value);
-        if (!inst || !inst->getNumOperands()) return {};
-        auto* input = inst->getOperand(0);
-        switch (inst->getOpcode()) {
-            case llvm::Instruction::Trunc:
-            case llvm::Instruction::ZExt:
-            case llvm::Instruction::SExt: {
-                const auto width = input->getType()->getIntegerBitWidth();
-                if (bit >= width && inst->getOpcode() == llvm::Instruction::ZExt) return constant(false);
-                bit = std::min(bit, width - 1);
-                break;
-            }
-            case llvm::Instruction::Shl:
-            case llvm::Instruction::LShr:
-            case llvm::Instruction::AShr: {
-                const auto width = value->getType()->getIntegerBitWidth();
-                const auto* shift = llvm::dyn_cast<llvm::ConstantInt>(inst->getOperand(1));
-                if (!shift || shift->getValue().uge(width)) return {};
-                const auto amount = unsigned(shift->getZExtValue());
-                if (inst->getOpcode() == llvm::Instruction::Shl) {
-                    if (bit < amount) return constant(false);
-                    bit -= amount;
-                } else {
-                    bit += amount;
-                    if (bit >= width && inst->getOpcode() == llvm::Instruction::LShr) return constant(false);
-                    bit = std::min(bit, width - 1);
-                }
-                break;
-            }
-            case llvm::Instruction::And:
-            case llvm::Instruction::Or:
-            case llvm::Instruction::Xor: {
-                auto* other = inst->getOperand(1);
-                auto known = KnownBit(other, bit, query);
-                if (!known) {
-                    known = KnownBit(input, bit, query);
-                    if (!known) return {};
-                    input = other;
-                }
-                if (inst->getOpcode() == llvm::Instruction::Xor) {
-                    inverted ^= *known;
-                } else if (*known == (inst->getOpcode() == llvm::Instruction::Or)) {
-                    return constant(*known);
-                }
-                break;
-            }
-            case llvm::Instruction::Select: {
-                const auto yes = KnownBit(inst->getOperand(1), bit, query);
-                const auto no = KnownBit(inst->getOperand(2), bit, query);
-                if (yes && no) {
-                    if (*yes == *no) return constant(*yes);
-                    return {input, inverted != !*yes};
-                }
-                // Packing another flag can select between words that
-                // both carry the same predicate in the requested bit.
-                const auto true_source = TracePackedBit(inst->getOperand(1), bit, inverted, query, remaining);
-                if (!true_source.predicate) return {};
-                const auto false_source = TracePackedBit(inst->getOperand(2), bit, inverted, query, remaining);
-                return true_source == false_source ? true_source : BitSource{};
-            }
-            default:
-                return {};
-        }
-        value = input;
-    }
-    return {};
-}
-
-class ForwardPackedBitTestsPass : public llvm::PassInfoMixin<ForwardPackedBitTestsPass> {
-public:
-    llvm::PreservedAnalyses run(llvm::Function& entry, llvm::FunctionAnalysisManager&);
-};
-
-llvm::PreservedAnalyses ForwardPackedBitTestsPass::run(llvm::Function& entry, llvm::FunctionAnalysisManager&) {
-    using namespace llvm::PatternMatch;
-    const auto query = llvm::SimplifyQuery(entry.getParent()->getDataLayout()).getWithoutUndef();
-    llvm::SmallVector<llvm::WeakTrackingVH, 16> dead;
-    for (auto& inst : llvm::instructions(entry)) {
-        if (!inst.getType()->isIntegerTy(1) || inst.use_empty()) continue;
-        llvm::Value* packed = nullptr;
-        unsigned bit = 0;
-        bool inverted = false;
-        if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst); cmp && cmp->isEquality()) {
-            llvm::Value* masked = cmp->getOperand(0);
-            auto* expected = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1));
-            if (!expected) {
-                masked = cmp->getOperand(1);
-                expected = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(0));
-            }
-            const llvm::APInt* mask;
-            if (!expected || !match(masked, m_c_And(m_Value(packed), m_APInt(mask))) || !mask->isPowerOf2() ||
-                (!expected->isZero() && expected->getValue() != *mask))
-                continue;
-            bit = mask->logBase2();
-            inverted = (cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ) == expected->isZero();
-        } else if (!match(&inst, m_Trunc(m_Value(packed)))) {
-            continue;
-        }
-        unsigned remaining = 16;
-        const auto source = TracePackedBit(packed, bit, inverted, query.getWithInstruction(&inst), remaining);
-        if (!source.predicate) continue;
-        llvm::IRBuilder<> builder(&inst);
-        auto* predicate = source.inverted ? builder.CreateNot(source.predicate) : source.predicate;
-        inst.replaceAllUsesWith(predicate);
-        dead.emplace_back(&inst);
-    }
-    if (dead.empty()) return llvm::PreservedAnalyses::all();
-    llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
-    llvm::PreservedAnalyses preserved;
-    preserved.preserveSet<llvm::CFGAnalyses>();
-    return preserved;
-}
-
 bool InlineLLVMKernel(llvm::CallInst& call, llvm::Function& kernel, BoundOperandShape binding,
                       const DecodedOperandShape* shape) {
     if (kernel.isDeclaration() || kernel.getFunctionType() != call.getFunctionType()) return false;
@@ -387,14 +328,14 @@ bool InlineLLVMKernel(llvm::CallInst& call, llvm::Function& kernel, BoundOperand
     const auto bind = [&](unsigned arg, uint32_t value) {
         call.setArgOperand(arg, llvm::ConstantInt::get(call.getArgOperand(arg)->getType(), value));
     };
-    // The placeholder includes the four template operands followed by the
+    // The placeholder includes the three template operands followed by the
     // logic ABI. ModRM is a constant in both generic and exact blocks.
-    bind(8, binding.modrm);
+    bind(7, binding.modrm);
     if (shape) {
-        bind(1, shape->encoding);
-        bind(2, shape->ea_desc);
-        bind(3, shape->displacement);
-        bind(7, shape->immediate);
+        bind(0, shape->encoding);
+        bind(1, shape->ea_desc);
+        bind(2, shape->displacement);
+        bind(6, shape->immediate);
     }
     llvm::InlineFunctionInfo info;
     return llvm::InlineFunction(call, info).isSuccess();
@@ -402,6 +343,7 @@ bool InlineLLVMKernel(llvm::CallInst& call, llvm::Function& kernel, BoundOperand
 
 constexpr llvm::StringLiteral kWriteArithmeticFlags = "FiberLLVMWriteArithmeticFlags";
 constexpr llvm::StringLiteral kWriteLogicalFlags = "FiberLLVMWriteLogicalFlags";
+constexpr llvm::StringLiteral kWriteIncDecFlags = "FiberLLVMWriteIncDecFlags";
 constexpr llvm::StringLiteral kReadFlag = "FiberLLVMReadFlag";
 #ifdef FIBERCPU_LLVM_SHARED_REGION_EXITS
 constexpr llvm::StringLiteral kPackRegionFlags = "FiberLLVMPackRegionFlags";
@@ -409,11 +351,29 @@ constexpr llvm::StringLiteral kPackRegionFlags = "FiberLLVMPackRegionFlags";
 
 // Keep the arithmetic flag fields independent across control-flow joins.
 // Their positions are the same as in the ABI word, so packing is just an OR.
-constexpr uint64_t kFlagsBaseMask = ~(uint64_t(ARITHMETIC_FLAGS_MASK & ~PF_MASK) | FLAGS_CACHE_PF_STATE_MASK);
+constexpr uint64_t kFlagsArithmeticMask = uint64_t(ARITHMETIC_FLAGS_MASK) | FLAGS_CACHE_PF_STATE_MASK;
+constexpr uint64_t kFlagsBaseMask = ~kFlagsArithmeticMask;
+
 constexpr std::array kFlagFields = {
     kFlagsBaseMask,    uint64_t(CF_MASK), uint64_t(ZF_MASK),         uint64_t(SF_MASK),
     uint64_t(OF_MASK), uint64_t(AF_MASK), FLAGS_CACHE_PF_STATE_MASK,
 };
+
+bool IsFlagWriter(llvm::StringRef name) {
+    return name == kWriteArithmeticFlags || name == kWriteLogicalFlags || name == kWriteIncDecFlags;
+}
+
+template <typename Materialize>
+void AddFlagPhiInputs(llvm::PHINode& flags, llvm::PHINode& part, Materialize materialize) {
+    for (auto [index, incoming] : llvm::enumerate(flags.incoming_values())) {
+        auto* predecessor = flags.getIncomingBlock(index);
+        llvm::IRBuilder<> edge(predecessor->getTerminator());
+        // Multiple switch edges from the same block must reuse the same SSA value.
+        const auto previous = part.getBasicBlockIndex(predecessor);
+        auto* value = previous < 0 ? materialize(incoming, edge) : part.getIncomingValue(previous);
+        part.addIncoming(value, predecessor);
+    }
+}
 
 class DeferredFlags {
 public:
@@ -422,10 +382,19 @@ public:
 private:
     struct ValueFields {
         llvm::CallInst* producer = nullptr;
+        llvm::Value* arithmetic = nullptr;
+        llvm::Value* logical_result = nullptr;
+        llvm::ConstantInt* logical_width = nullptr;
         std::array<llvm::Value*, kFlagFields.size()> values{};
     };
 
     llvm::Value* Field(llvm::Value* packed, size_t index, llvm::IRBuilder<>& builder);
+    static llvm::Value* ResultField(llvm::Value* result, llvm::Value* width, uint64_t mask, llvm::IRBuilder<>& builder,
+                                    llvm::Value* decrement = nullptr);
+    static llvm::Value* ResultFlags(llvm::Value* result, llvm::Value* width, llvm::IRBuilder<>& builder,
+                                    llvm::Value* decrement = nullptr);
+    llvm::Value* Arithmetic(llvm::Value* packed, llvm::IRBuilder<>& builder);
+    llvm::Value* MergeLogicalResults(llvm::PHINode& phi, ValueFields& fields);
     llvm::Value* Pack(llvm::Value* packed, llvm::IRBuilder<>& builder);
     llvm::DenseMap<llvm::Value*, ValueFields> fields_;
 };
@@ -442,11 +411,8 @@ llvm::Value* DeferredFlags::Field(llvm::Value* packed, size_t index, llvm::IRBui
     if (auto* phi = llvm::dyn_cast<llvm::PHINode>(packed)) {
         auto* part = builder.CreatePHI(builder.getInt64Ty(), phi->getNumIncomingValues(), "flag");
         cached = part;  // A loop may use this field on one of its own incoming edges.
-        for (auto [i, incoming] : llvm::enumerate(phi->incoming_values())) {
-            auto* predecessor = phi->getIncomingBlock(i);
-            llvm::IRBuilder<> edge(predecessor->getTerminator());
-            part->addIncoming(Field(incoming, index, edge), predecessor);
-        }
+        AddFlagPhiInputs(*phi, *part,
+                         [&](llvm::Value* incoming, llvm::IRBuilder<>& edge) { return Field(incoming, index, edge); });
     } else if (auto* choice = llvm::dyn_cast<llvm::SelectInst>(packed)) {
         auto* yes = Field(choice->getTrueValue(), index, builder);
         auto* no = Field(choice->getFalseValue(), index, builder);
@@ -454,35 +420,154 @@ llvm::Value* DeferredFlags::Field(llvm::Value* packed, size_t index, llvm::IRBui
     } else {
         auto& call = *fields.producer;
         auto* value = call.getArgOperand(1);
-        const bool logical = call.getCalledFunction()->getName() == kWriteLogicalFlags;
+        const auto name = call.getCalledFunction()->getName();
         if (mask == kFlagsBaseMask) {
-            auto* base = Field(call.getArgOperand(0), index, builder);
-            cached = builder.CreateAnd(base, builder.getInt64(~uint64_t(PF_MASK)));
-        } else if (mask == FLAGS_CACHE_PF_STATE_MASK) {
-            auto* parity = logical ? builder.CreateTrunc(value, builder.getInt8Ty()) : call.getArgOperand(2);
-            cached = builder.CreateShl(builder.CreateZExt(parity, builder.getInt64Ty()), FLAGS_CACHE_PF_STATE_SHIFT);
-        } else if (!logical) {
-            cached = builder.CreateZExt(builder.CreateAnd(value, uint32_t(mask)), builder.getInt64Ty());
-        } else if (mask == ZF_MASK) {
-            auto* zero = builder.CreateICmpEQ(value, builder.getInt32(0));
-            cached = builder.CreateSelect(zero, builder.getInt64(ZF_MASK), builder.getInt64(0));
-        } else if (mask == SF_MASK) {
-            // The bit width is a constant supplied by the C++ kernel.
-            auto* top = builder.CreateSub(call.getArgOperand(2), builder.getInt32(8));
-            auto* sign = builder.CreateAnd(builder.CreateLShr(value, top), SF_MASK);
-            cached = builder.CreateZExt(sign, builder.getInt64Ty());
+            cached = Field(call.getArgOperand(0), index, builder);
+        } else if (name == kWriteArithmeticFlags) {
+            if (mask == FLAGS_CACHE_PF_STATE_MASK) {
+                cached = builder.CreateShl(builder.CreateZExt(call.getArgOperand(2), builder.getInt64Ty()),
+                                           FLAGS_CACHE_PF_STATE_SHIFT);
+            } else {
+                cached = builder.CreateZExt(builder.CreateAnd(value, uint32_t(mask)), builder.getInt64Ty());
+            }
+        } else if (name == kWriteIncDecFlags && mask == CF_MASK) {
+            cached = Field(call.getArgOperand(0), index, builder);
         } else {
-            cached = builder.getInt64(0);
+            auto* width = call.getArgOperand(2);
+            auto* decrement = name == kWriteIncDecFlags ? call.getArgOperand(3) : nullptr;
+            cached = ResultField(value, width, mask, builder, decrement);
         }
     }
     return cached;
 }
 
-llvm::Value* DeferredFlags::Pack(llvm::Value* packed, llvm::IRBuilder<>& builder) {
+llvm::Value* DeferredFlags::ResultField(llvm::Value* result, llvm::Value* width, uint64_t mask,
+                                        llvm::IRBuilder<>& builder, llvm::Value* decrement) {
+    if (mask == ZF_MASK) {
+        auto* zero = builder.CreateICmpEQ(result, builder.getInt32(0));
+        return builder.CreateSelect(zero, builder.getInt64(ZF_MASK), builder.getInt64(0));
+    }
+    if (mask == SF_MASK) {
+        auto* shift = builder.CreateSub(width, builder.getInt32(8));
+        auto* sign = builder.CreateAnd(builder.CreateLShr(result, shift), SF_MASK);
+        return builder.CreateZExt(sign, builder.getInt64Ty());
+    }
+    if (mask == FLAGS_CACHE_PF_STATE_MASK) {
+        auto* byte = builder.CreateTrunc(result, builder.getInt8Ty());
+        return builder.CreateShl(builder.CreateZExt(byte, builder.getInt64Ty()), FLAGS_CACHE_PF_STATE_SHIFT);
+    }
+    if (decrement && mask == OF_MASK) {
+        // INC overflows to the signed minimum and DEC to the signed maximum.
+        auto* top_bit = builder.CreateSub(width, builder.getInt32(1));
+        auto* sign = builder.CreateShl(builder.getInt32(1), top_bit);
+        auto* limit = builder.CreateSelect(decrement, builder.CreateSub(sign, builder.getInt32(1)), sign);
+        return builder.CreateSelect(builder.CreateICmpEQ(result, limit), builder.getInt64(OF_MASK),
+                                    builder.getInt64(0));
+    }
+    if (decrement && mask == AF_MASK) {
+        // The result's low nibble is 0 after a carry and 15 after a borrow.
+        auto* nibble = builder.CreateAnd(result, 15);
+        auto* limit = builder.CreateSelect(decrement, builder.getInt32(15), builder.getInt32(0));
+        return builder.CreateSelect(builder.CreateICmpEQ(nibble, limit), builder.getInt64(AF_MASK),
+                                    builder.getInt64(0));
+    }
+    return builder.getInt64(0);
+}
+
+llvm::Value* DeferredFlags::ResultFlags(llvm::Value* result, llvm::Value* width, llvm::IRBuilder<>& builder,
+                                        llvm::Value* decrement) {
     llvm::Value* word = builder.getInt64(0);
-    for (size_t index = 0; index < kFlagFields.size(); ++index)
-        word = builder.CreateOr(word, Field(packed, index, builder));
+    for (auto mask : {uint64_t(ZF_MASK), uint64_t(SF_MASK), FLAGS_CACHE_PF_STATE_MASK})
+        word = builder.CreateOr(word, ResultField(result, width, mask, builder));
+    if (decrement) {
+        for (auto mask : {uint64_t(OF_MASK), uint64_t(AF_MASK)})
+            word = builder.CreateOr(word, ResultField(result, width, mask, builder, decrement));
+    }
     return word;
+}
+
+// A join between a logical writer and an incoming ABI word can carry the
+// result of the guest operation across the hot edge. Tag the incoming
+// arithmetic bits in bit 63, which is outside their mask.
+llvm::Value* DeferredFlags::MergeLogicalResults(llvm::PHINode& phi, ValueFields& fields) {
+    if (fields.logical_result) return fields.logical_result;
+    llvm::ConstantInt* width = nullptr;
+    for (llvm::Value* incoming : phi.incoming_values()) {
+        if (incoming == &phi) continue;
+        const auto found = fields_.find(incoming);
+        if (found == fields_.end()) continue;
+        const auto* call = found->second.producer;
+        if (!call || call->getCalledFunction()->getName() != kWriteLogicalFlags) return nullptr;
+        auto* bits = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(2));
+        if (!bits || (width && width != bits)) return nullptr;
+        width = bits;
+    }
+    if (!width) return nullptr;
+
+    constexpr uint64_t tag = uint64_t{1} << 63;
+    llvm::IRBuilder<> builder(&phi);
+    auto* result = builder.CreatePHI(builder.getInt64Ty(), phi.getNumIncomingValues(), "flag.result");
+    AddFlagPhiInputs(phi, *result, [&](llvm::Value* incoming, llvm::IRBuilder<>& edge) -> llvm::Value* {
+        if (incoming == &phi) return result;
+        if (const auto writer = fields_.find(incoming); writer != fields_.end())
+            return edge.CreateZExt(writer->second.producer->getArgOperand(1), edge.getInt64Ty());
+        auto* bits = edge.CreateAnd(incoming, edge.getInt64(kFlagsArithmeticMask));
+        return edge.CreateOr(bits, edge.getInt64(tag));
+    });
+    fields.logical_width = width;
+    return fields.logical_result = result;
+}
+
+llvm::Value* DeferredFlags::Arithmetic(llvm::Value* packed, llvm::IRBuilder<>& builder) {
+    auto found = fields_.find(packed);
+    if (found == fields_.end()) return builder.CreateAnd(packed, builder.getInt64(kFlagsArithmeticMask));
+    auto& fields = found->second;
+    if (fields.arithmetic) return fields.arithmetic;
+
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(packed)) {
+        if (auto* encoded = MergeLogicalResults(*phi, fields)) {
+            auto* result = builder.CreateTrunc(encoded, builder.getInt32Ty());
+            auto* word = ResultFlags(result, fields.logical_width, builder);
+            auto* raw = builder.CreateAnd(encoded, builder.getInt64(kFlagsArithmeticMask));
+            return builder.CreateSelect(builder.CreateICmpSLT(encoded, builder.getInt64(0)), raw, word);
+        }
+        llvm::IRBuilder<> join(phi);
+        auto* part = join.CreatePHI(join.getInt64Ty(), phi->getNumIncomingValues(), "arithmetic.flags");
+        fields.arithmetic = part;
+        AddFlagPhiInputs(*phi, *part,
+                         [&](llvm::Value* incoming, llvm::IRBuilder<>& edge) { return Arithmetic(incoming, edge); });
+        return part;
+    }
+    if (auto* choice = llvm::dyn_cast<llvm::SelectInst>(packed)) {
+        // Both input words are already available before the select.
+        llvm::IRBuilder<> select(choice);
+        auto* yes = Arithmetic(choice->getTrueValue(), select);
+        auto* no = Arithmetic(choice->getFalseValue(), select);
+        return fields.arithmetic = select.CreateSelect(choice->getCondition(), yes, no);
+    }
+
+    auto& call = *fields.producer;
+    const auto name = call.getCalledFunction()->getName();
+    auto* result = call.getArgOperand(1);
+    if (name == kWriteArithmeticFlags) {
+        // The kernel supplied a packed set of low bits. Keep it together at a
+        // full-word use, even if a separate consumer also requested one bit.
+        auto* parity = builder.CreateZExt(call.getArgOperand(2), builder.getInt64Ty());
+        return builder.CreateOr(builder.CreateZExt(result, builder.getInt64Ty()),
+                                builder.CreateShl(parity, FLAGS_CACHE_PF_STATE_SHIFT));
+    }
+    auto* width = call.getArgOperand(2);
+    if (name == kWriteLogicalFlags) return ResultFlags(result, width, builder);
+
+    constexpr auto carry_index = std::ranges::find(kFlagFields, CF_MASK) - kFlagFields.begin();
+    auto* carry = Field(call.getArgOperand(0), carry_index, builder);
+    return builder.CreateOr(carry, ResultFlags(result, width, builder, call.getArgOperand(3)));
+}
+
+llvm::Value* DeferredFlags::Pack(llvm::Value* packed, llvm::IRBuilder<>& builder) {
+    // Keep sticky bits and arithmetic bits independent through region joins.
+    auto* base = Field(packed, 0, builder);
+    return builder.CreateOr(base, Arithmetic(packed, builder));
 }
 
 void DeferredFlags::Lower(llvm::Function& entry) {
@@ -492,7 +577,7 @@ void DeferredFlags::Lower(llvm::Function& entry) {
         auto* call = llvm::dyn_cast<llvm::CallInst>(&instruction);
         const auto* fn = call ? call->getCalledFunction() : nullptr;
         if (!fn) continue;
-        if (fn->getName() == kWriteLogicalFlags || fn->getName() == kWriteArithmeticFlags) {
+        if (IsFlagWriter(fn->getName())) {
             fields_[call].producer = call;
             deferred.push_back(call);
         } else if (fn->getName() == kReadFlag) {
@@ -531,92 +616,36 @@ void DeferredFlags::Lower(llvm::Function& entry) {
     for (auto* value : deferred) llvm::cast<llvm::Instruction>(value)->eraseFromParent();
 }
 
-bool OptimizeLLVMModule(llvm::Function& entry, bool prune_dead_globals, llvm::StringRef custom_pipeline,
-                        bool fold_operand_loads) {
-    llvm::LoopAnalysisManager loops;
-    llvm::FunctionAnalysisManager functions;
-    llvm::CGSCCAnalysisManager call_graph;
-    llvm::ModuleAnalysisManager modules;
-    llvm::PassBuilder passes;
-    passes.registerModuleAnalyses(modules);
-    passes.registerCGSCCAnalyses(call_graph);
-    passes.registerFunctionAnalyses(functions);
-    passes.registerLoopAnalyses(loops);
-    passes.crossRegisterProxies(loops, functions, call_graph, modules);
-    // Promote the C++ flags reference before lowering its symbolic producers.
-    llvm::FunctionPassManager promote;
-    promote.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
-    promote.addPass(llvm::SimplifyCFGPass());
-    promote.run(entry, functions);
-    DeferredFlags().Lower(entry);
+bool OptimizeX86Module(llvm::Function& entry, bool prune_dead_globals, llvm::StringRef custom_pipeline,
+                       bool fold_operand_loads, llvm::function_ref<bool()> should_cancel = {}) {
+    const auto pre = [](llvm::Function& fn, llvm::FunctionAnalysisManager& functions) {
+        // Promote the C++ flags reference before lowering its symbolic producers.
+        llvm::FunctionPassManager promote;
+        promote.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+        promote.addPass(llvm::SimplifyCFGPass());
+        promote.run(fn, functions);
+        DeferredFlags().Lower(fn);
 #ifdef FIBERCPU_LLVM_SHARED_REGION_EXITS
-    if (auto* pack = entry.getParent()->getFunction(kPackRegionFlags)) {
-        for (auto* user : llvm::make_early_inc_range(pack->users())) {
-            auto* call = llvm::cast<llvm::CallInst>(user);
-            call->replaceAllUsesWith(call->getArgOperand(0));
-            call->eraseFromParent();
+        if (auto* pack = fn.getParent()->getFunction(kPackRegionFlags)) {
+            for (auto* user : llvm::make_early_inc_range(pack->users())) {
+                auto* call = llvm::cast<llvm::CallInst>(user);
+                call->replaceAllUsesWith(call->getArgOperand(0));
+                call->eraseFromParent();
+            }
+            pack->eraseFromParent();
         }
-        pack->eraseFromParent();
-    }
 #endif
-    functions.clear(entry, entry.getName());
-    llvm::ModulePassManager pipeline;
-    // The copied kernels have already been inlined into the entry. Prune
-    // unreachable definitions before spending optimization time on them.
-    if (prune_dead_globals) pipeline.addPass(llvm::GlobalDCEPass());
-    if (custom_pipeline.empty()) {
-        pipeline.addPass(passes.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2));
-    } else {
-        if (fold_operand_loads) pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::InstSimplifyPass()));
-        // Resolve the constantized step and exit guards even for a minimal
-        // user pipeline. Unused template bodies must never reach codegen.
-        pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::SimplifyCFGPass()));
-        if (auto error = passes.parsePassPipeline(pipeline, custom_pipeline)) {
-            llvm::logAllUnhandledErrors(std::move(error), llvm::errs(), "LLVM block pipeline: ");
-            return false;
-        }
-        pipeline.addPass(llvm::GlobalDCEPass());
-    }
-    pipeline.run(*entry.getParent(), modules);
-    // Work on the optimized SSA so the result is independent of which guest
-    // kernels supplied or consumed this bit. Packed exit values stay live.
-    llvm::FunctionPassManager entry_passes;
-    entry_passes.addPass(ForwardPackedBitTestsPass());
-    entry_passes.run(entry, functions);
-    return true;
+    };
+    return OptimizeLLVMFunction(entry, {
+                                           .prune_dead_globals = prune_dead_globals,
+                                           .custom_pipeline = custom_pipeline,
+                                           .fold_operand_loads = fold_operand_loads,
+                                           .should_cancel = should_cancel,
+                                           .pre_pipeline = pre,
+                                       });
 }
 
 }  // namespace
-
-llvm::Expected<std::string> ParseLLVMBlockPipeline(llvm::StringRef level, llvm::StringRef passes) {
-    if (!level.empty() && !passes.empty())
-        return llvm::createStringError("select an LLVM optimization level or a pass pipeline");
-    if (!passes.empty()) {
-        llvm::PassBuilder builder;
-        llvm::ModulePassManager pipeline;
-        if (auto error = builder.parsePassPipeline(pipeline, passes)) return std::move(error);
-        return passes.str();
-    }
-    level.consume_front("-");
-    if (level.empty() || level == "O2") return std::string{};
-    if (level != "O0" && level != "O1" && level != "O3" && level != "Os" && level != "Oz")
-        return llvm::createStringError("invalid LLVM optimization level: %s", level.str().c_str());
-    return "default<" + level.str() + ">";
-}
-
-bool InitializeLLVMTarget() {
-    static const bool initialized = !llvm::InitializeNativeTarget() && !llvm::InitializeNativeTargetAsmPrinter();
-    return initialized;
-}
-
-llvm::Expected<std::unique_ptr<llvm::TargetMachine>> CreateLLVMObjectTarget(const llvm::Module& templates) {
-    auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
-    if (!target) return target.takeError();
-    // Host CPU code generation with the deployment target embedded in the interpreter bitcode.
-    target->getTargetTriple() = templates.getTargetTriple();
-    target->setRelocationModel(llvm::Reloc::PIC_).setOptions(llvm::TargetOptions{});
-    return target->createTargetMachine();
-}
 
 LLVMOperandTemplates::LLVMOperandTemplates(const llvm::Module* module) : module_(module) {
     if (!module_) return;
@@ -634,9 +663,8 @@ LLVMOperandTemplates::LLVMOperandTemplates(const llvm::Module* module) : module_
         const auto* fn = llvm::dyn_cast<llvm::Function>(array->getOperand(i)->stripPointerCasts());
         if (!fn || fn->isDeclaration()) return;
         functions_[i] = fn;
-        kernels_.insert(fn);
     }
-    table_ = table;
+    valid_ = true;
 }
 
 const llvm::Function* LLVMOperandTemplates::Get(block_recipe::OpId id, bool exact) const {
@@ -644,16 +672,37 @@ const llvm::Function* LLVMOperandTemplates::Get(block_recipe::OpId id, bool exac
     return index < block_recipe::kOpIdCount ? functions_[2 * index + exact] : nullptr;
 }
 
-bool LLVMOperandTemplates::IsTemplateGlobal(const llvm::GlobalValue* value) const {
-    return value == table_ || kernels_.contains(value);
-}
-
 namespace {
+
+bool KernelAlwaysContinues(const llvm::Function& kernel) {
+    bool saw_return = false;
+    for (const auto& block : kernel) {
+        const auto* ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());
+        if (!ret) continue;
+        saw_return = true;
+        const auto* value = llvm::dyn_cast_or_null<llvm::ConstantInt>(ret->getReturnValue());
+        if (!value || !value->isZero()) return false;
+    }
+    return saw_return;
+}
 
 std::unique_ptr<llvm::Module> CloneBlockModule(const LLVMOperandTemplates& templates,
                                                std::span<const BlockKeyView> keys) {
     if (!templates.IsValid()) return {};
-    llvm::SmallPtrSet<const llvm::GlobalValue*, 32> kernels;
+    const auto& source = templates.Module();
+    const auto* step_full = source.getFunction("FiberLLVMStep");
+    const auto* step_continue = source.getFunction("FiberLLVMStepContinue");
+    const auto* tail = source.getFunction("FiberLLVMTail");
+    if (!step_full || !step_continue || !tail) return {};
+    llvm::SmallSetVector<const llvm::GlobalValue*, 32> roots;
+    roots.insert(tail);
+#ifdef FIBERCPU_LLVM_SHARED_REGION_EXITS
+    // The region builder reads this table directly when grouping memory exits.
+    if (keys.size() > 1)
+        if (const auto* memory_exits = source.getNamedGlobal("FiberLLVMRegionMemoryExits")) roots.insert(memory_exits);
+#endif
+    bool need_full_step = false;
+    bool need_continue_step = false;
     for (const auto key : keys) {
         if (key.operations.size() > block_recipe::kMaxOps ||
             (key.IsExact() && key.operands.size() != key.operations.size()) ||
@@ -663,113 +712,154 @@ std::unique_ptr<llvm::Module> CloneBlockModule(const LLVMOperandTemplates& templ
             if (step.shape.slots < 1 || step.shape.slots > 2) return {};
             const auto* kernel = templates.Get(step.id, key.IsExact());
             if (!kernel) return {};
-            kernels.insert(kernel);
+            roots.insert(kernel);
+            if (KernelAlwaysContinues(*kernel))
+                need_continue_step = true;
+            else
+                need_full_step = true;
         }
     }
-    llvm::ValueToValueMapTy values;
-    return llvm::CloneModule(templates.Module(), values, [&](const llvm::GlobalValue* def) {
-        return kernels.contains(def) || !templates.IsTemplateGlobal(def);
-    });
+    if (need_full_step) roots.insert(step_full);
+    if (need_continue_step) roots.insert(step_continue);
+    auto module = KernelModule().Clone(source, roots.getArrayRef());
+    // The catalog normally stays in the source module. Let DCE remove it
+    // if LLVM had to clone the entire module for module-level constructs.
+    if (auto* table = module->getNamedGlobal("FiberLLVMOperationTable"))
+        table->setLinkage(llvm::GlobalValue::InternalLinkage);
+    return module;
 }
 
-bool SpecializeBlockEntry(const LLVMOperandTemplates& templates, llvm::Function& entry, BlockKeyView key,
-                          bool fold_operand_loads, std::optional<uint32_t> member_offset = {}) {
-    auto& module = *entry.getParent();
+llvm::Function* BuildBlockEntry(const LLVMOperandTemplates& templates, llvm::Module& module, llvm::StringRef entry_name,
+                                llvm::GlobalValue::LinkageTypes linkage, BlockKeyView key, bool fold_operand_loads,
+                                std::optional<uint32_t> member_offset = {}) {
+    auto* tail_fn = module.getFunction("FiberLLVMTail");
+    if (!tail_fn) return nullptr;
+    auto* step_full = module.getFunction("FiberLLVMStep");
+    auto* step_continue = module.getFunction("FiberLLVMStepContinue");
+    auto* next_step_fn = module.getFunction("FiberLLVMNextStep");
+    auto* placeholder_fn = module.getFunction("FiberLLVMPlaceholder");
+    auto* operand_layout_fn = module.getFunction("FiberLLVMOperandLayout");
+    auto* branch_suffix_fn = module.getFunction("FiberLLVMBranchSuffix");
+    auto* exit_kind_fn = module.getFunction("FiberLLVMExit");
+    if (!exit_kind_fn) return nullptr;
+    if (!key.operations.empty() && (!next_step_fn || !placeholder_fn || !operand_layout_fn)) return nullptr;
+
+    auto* entry = llvm::Function::Create(tail_fn->getFunctionType(), linkage, entry_name, module);
+    entry->copyAttributesFrom(tail_fn);
+    entry->setLinkage(linkage);
+    entry->setCallingConv(tail_fn->getCallingConv());
+
+    auto& context = module.getContext();
+    auto* start = llvm::BasicBlock::Create(context, "entry", entry);
+    llvm::IRBuilder<> builder(start);
+    llvm::SmallVector<llvm::Value*, 9> entry_args;
+    for (auto& arg : entry->args()) entry_args.push_back(&arg);
+    llvm::Function* initial_target = key.operations.empty() ? tail_fn : next_step_fn;
+    auto* continuation = builder.CreateCall(initial_target, entry_args);
+    continuation->setCallingConv(entry->getCallingConv());
+    continuation->setTailCallKind(llvm::CallInst::TCK_MustTail);
+    builder.CreateRet(continuation);
+
     const bool exact = key.IsExact();
     fold_operand_loads &= exact;
     std::array<size_t, block_recipe::kMaxOps> slot_offsets;
     size_t next_offset = 0;
-    size_t step_index = 0;
-    for (const auto& step : key.operations) {
-        slot_offsets[step_index++] = next_offset;
-        next_offset += step.shape.slots * sizeof(DecodedOp);
+    for (size_t i = 0; i < key.operations.size(); ++i) {
+        slot_offsets[i] = next_offset;
+        next_offset += key.operations[i].shape.slots * sizeof(DecodedOp);
     }
-    const auto* placeholder = module.getFunction("FiberLLVMPlaceholder");
-    const auto* use_step = module.getFunction("FiberLLVMUseStep");
-    const auto* exit_kind = module.getFunction("FiberLLVMExit");
-    const auto* operand_layout = module.getFunction("FiberLLVMOperandLayout");
-    if (!placeholder || !use_step || !exit_kind || !operand_layout) return false;
 
-    std::vector<llvm::CallInst*> guards;
-    llvm::CallInst* exit_site = nullptr;
-    for (auto& inst : llvm::instructions(entry)) {
-        auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        if (call && call->getCalledFunction() == use_step) guards.push_back(call);
-        if (call && call->getCalledFunction() == exit_kind) exit_site = call;
-    }
-    if (guards.size() != block_recipe::kMaxOps || !exit_site) return false;
-    exit_site->replaceAllUsesWith(llvm::ConstantInt::get(exit_site->getType(), static_cast<uint8_t>(key.exit)));
-    exit_site->eraseFromParent();
-    for (auto* guard : guards) {
-        const auto* index = llvm::dyn_cast<llvm::ConstantInt>(guard->getArgOperand(0));
-        if (!index) return false;
-        guard->replaceAllUsesWith(
-            llvm::ConstantInt::get(guard->getType(), index->getZExtValue() < key.operations.size()));
-        guard->eraseFromParent();
-    }
-    llvm::removeUnreachableBlocks(entry);
+    const auto replace_in_entry = [&](llvm::Function* fn, auto&& callback) {
+        if (!fn) return;
+        for (auto* user : llvm::make_early_inc_range(fn->users())) {
+            auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+            if (call && call->getFunction() == entry) callback(*call);
+        }
+    };
 
-    std::vector<llvm::CallInst*> sites;
-    std::vector<llvm::CallInst*> advances;
-    for (auto& inst : llvm::instructions(entry)) {
-        auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
-        if (!call) continue;
-        if (call->getCalledFunction() == placeholder) sites.push_back(call);
-        if (call->getCalledFunction() == operand_layout) advances.push_back(call);
-    }
-    for (auto* advance : advances) {
-        const auto* index = llvm::dyn_cast<llvm::ConstantInt>(advance->getArgOperand(0));
-        if (!index || index->getZExtValue() >= key.operations.size()) return false;
-        const auto& operation = key.operations[index->getZExtValue()];
-        const auto id = static_cast<size_t>(operation.id);
-        const auto layout = block_recipe::kHasBranchLinkSlot[id] ? kLLVMBranchLinkSlot : operation.shape.slots;
-        assert((layout & 3) == operation.shape.slots);
-        advance->replaceAllUsesWith(llvm::ConstantInt::get(advance->getType(), layout));
-        advance->eraseFromParent();
-    }
-    if (sites.size() != key.operations.size()) return false;
-    llvm::SmallBitVector slots(key.operations.size());
-    for (auto* call : sites) {
-        const auto* index = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(0));
-        if (!index || index->getZExtValue() >= key.operations.size() || slots.test(index->getZExtValue())) return false;
-        slots.set(index->getZExtValue());
-        const auto slot = index->getZExtValue();
+    for (size_t slot = 0; slot < key.operations.size(); ++slot) {
         const auto& operation = key.operations[slot];
         const auto* source = templates.Get(operation.id, exact);
         auto* target = source ? module.getFunction(source->getName()) : nullptr;
-        if (fold_operand_loads || !key.eips.empty()) {
-            // A kernel runs only at its step. The running cursor also flows
-            // into exits, so its incoming PHIs need not name that same slot.
-            // Give the kernel a direct pointer before inlining its loads.
-            llvm::IRBuilder<> builder(call);
-            auto* op =
-                builder.CreateInBoundsGEP(builder.getInt8Ty(), entry.getArg(1), builder.getInt64(slot_offsets[slot]));
-            call->setArgOperand(5, op);  // DecodedOp* in LogicFuncParams.
-        }
-        if (!target || !InlineLLVMKernel(*call, *target, operation.shape, exact ? &key.operands[slot] : nullptr))
-            return false;
-    }
-#ifdef FIBERCPU_LLVM_SHARED_REGION_EXITS
-    auto* share_exits = module.getFunction("FiberLLVMShareRegionExits");
-    if (share_exits) {
-        for (auto* user : llvm::make_early_inc_range(share_exits->users())) {
-            auto* call = llvm::cast<llvm::CallInst>(user);
-            if (call->getFunction() != &entry) continue;
-            call->replaceAllUsesWith(llvm::ConstantInt::getBool(entry.getContext(), member_offset.has_value()));
-            call->eraseFromParent();
-        }
-    }
-#endif
-    LowerBlockEipReads(entry, key, std::span(slot_offsets).first(step_index), member_offset);
-    if (fold_operand_loads) BakeLLVMOperandLoads(entry, key);
+        if (!target) return nullptr;
+        const bool always_continues = KernelAlwaysContinues(*target);
+        auto* step_template = always_continues ? step_continue : step_full;
+        if (!step_template) return nullptr;
 
-    return true;
+        if (slot > 0) {
+            llvm::IRBuilder<> pos(continuation);
+            continuation->setArgOperand(
+                1, pos.CreateInBoundsGEP(pos.getInt8Ty(), entry->getArg(1), pos.getInt64(slot_offsets[slot])));
+        }
+        continuation->setCalledFunction(step_template);
+        llvm::InlineFunctionInfo step_info;
+        if (!llvm::InlineFunction(*continuation, step_info).isSuccess()) return nullptr;
+
+        const auto id = static_cast<size_t>(operation.id);
+        const auto layout = block_recipe::kHasBranchLinkSlot[id] ? kLLVMBranchLinkSlot : operation.shape.slots;
+        assert((layout & 3) == operation.shape.slots);
+        replace_in_entry(operand_layout_fn, [&](llvm::CallInst& call) {
+            call.replaceAllUsesWith(llvm::ConstantInt::get(call.getType(), layout));
+            call.eraseFromParent();
+        });
+        const auto inst_count = key.operations.size() + key.uncompiled_ops;
+        const auto remaining =
+            block_recipe::kHasBranchLinkSlot[id] ? DecodedOp::BranchSuffixAfter(inst_count, slot) : 0;
+        replace_in_entry(branch_suffix_fn, [&](llvm::CallInst& call) {
+            call.replaceAllUsesWith(llvm::ConstantInt::get(call.getType(), remaining));
+            call.eraseFromParent();
+        });
+
+        llvm::SmallVector<llvm::CallInst*, 2> sites;
+        replace_in_entry(placeholder_fn, [&](llvm::CallInst& call) { sites.push_back(&call); });
+        if (sites.size() != 1) return nullptr;
+        if (fold_operand_loads || !key.eips.empty()) {
+            llvm::IRBuilder<> pos(sites[0]);
+            auto* op = pos.CreateInBoundsGEP(pos.getInt8Ty(), entry->getArg(1), pos.getInt64(slot_offsets[slot]));
+            sites[0]->setArgOperand(4, op);  // DecodedOp* in LogicFuncParams.
+        }
+        if (!InlineLLVMKernel(*sites[0], *target, operation.shape, exact ? &key.operands[slot] : nullptr))
+            return nullptr;
+
+        llvm::SmallVector<llvm::CallInst*, 2> next_calls;
+        replace_in_entry(next_step_fn, [&](llvm::CallInst& call) { next_calls.push_back(&call); });
+        if (next_calls.size() != 1) return nullptr;
+        continuation = next_calls[0];
+    }
+
+    if (!key.operations.empty()) {
+        llvm::IRBuilder<> pos(continuation);
+        continuation->setArgOperand(
+            1, pos.CreateInBoundsGEP(pos.getInt8Ty(), entry->getArg(1), pos.getInt64(next_offset)));
+        continuation->setCalledFunction(tail_fn);
+    }
+    llvm::InlineFunctionInfo tail_info;
+    if (!llvm::InlineFunction(*continuation, tail_info).isSuccess()) return nullptr;
+    replace_in_entry(exit_kind_fn, [&](llvm::CallInst& call) {
+        call.replaceAllUsesWith(llvm::ConstantInt::get(call.getType(), static_cast<uint8_t>(key.exit)));
+        call.eraseFromParent();
+    });
+
+#ifdef FIBERCPU_LLVM_SHARED_REGION_EXITS
+    replace_in_entry(module.getFunction("FiberLLVMShareRegionExits"), [&](llvm::CallInst& call) {
+        call.replaceAllUsesWith(llvm::ConstantInt::getBool(context, member_offset.has_value()));
+        call.eraseFromParent();
+    });
+#endif
+    LowerBlockEipReads(*entry, key, std::span(slot_offsets).first(key.operations.size()), member_offset);
+    if (fold_operand_loads) BakeLLVMOperandLoads(*entry, key);
+    return entry;
 }
 
 void RemoveBlockMarkers(llvm::Module& module) {
 #ifdef FIBERCPU_LLVM_SHARED_REGION_EXITS
     if (auto* memory_exits = module.getNamedGlobal("FiberLLVMRegionMemoryExits")) memory_exits->eraseFromParent();
 #endif
+    for (const auto name :
+         {"FiberLLVMStep", "FiberLLVMStepContinue", "FiberLLVMTail", "FiberLLVMNextStep", "FiberLLVMOperandLayout",
+          "FiberLLVMBranchSuffix", "FiberLLVMPlaceholder", "FiberLLVMExit", "FiberLLVMShareRegionExits"}) {
+        if (auto* fn = module.getFunction(name); fn && fn->use_empty()) fn->eraseFromParent();
+    }
     for (const auto name : {"FiberLLVMReadEip", "FiberLLVMRegionEdge", "FiberLLVMRegionExit"}) {
         auto* function = module.getFunction(name);
         if (!function) continue;
@@ -795,17 +885,20 @@ void RemoveBlockMarkers(llvm::Module& module) {
 
 std::unique_ptr<llvm::Module> PrepareLLVMBlock(const LLVMOperandTemplates& templates, block_recipe::BlockKeyView key,
                                                llvm::StringRef entry_name, bool prune_dead_globals,
-                                               llvm::StringRef custom_pipeline, bool fold_operand_loads) {
+                                               llvm::StringRef custom_pipeline, bool fold_operand_loads,
+                                               llvm::function_ref<bool()> should_cancel) {
+    if (should_cancel && should_cancel()) return {};
     auto module = CloneBlockModule(templates, std::span(&key, 1));
     if (!module) return {};
-    auto* entry = module->getFunction("FiberLLVMEntry");
-    if (!entry || !SpecializeBlockEntry(templates, *entry, key, fold_operand_loads)) return {};
+    auto* entry =
+        BuildBlockEntry(templates, *module, entry_name, llvm::GlobalValue::ExternalLinkage, key, fold_operand_loads);
+    if (!entry) return {};
     RemoveBlockMarkers(*module);
-    entry->setName(entry_name);
+    LowerX86MemoryAccesses(*entry);
     for (auto& function : *module) {
         if (&function != entry && !function.isDeclaration()) function.setLinkage(llvm::GlobalValue::InternalLinkage);
     }
-    if (!OptimizeLLVMModule(*entry, prune_dead_globals, custom_pipeline, fold_operand_loads) ||
+    if (!OptimizeX86Module(*entry, prune_dead_globals, custom_pipeline, fold_operand_loads, should_cancel) ||
         llvm::verifyModule(*module))
         return {};
     for (auto& inst : llvm::instructions(*entry)) {
@@ -827,10 +920,11 @@ bool CanInlinePageMember(const llvm::Function& entry) {
         const auto name = callee->getName();
         // These calls cannot run a guest observer or invalidate the page.
         // GetNextEip receives the block itself, which is bound before inlining.
-        if (!callee->isIntrinsic() && name != kWriteArithmeticFlags && name != kWriteLogicalFlags &&
-            name != kReadFlag && name != "FiberLLVMRegionEdge" && name != "FiberLLVMRegionExit" &&
-            name != "FiberLLVMRegionBase" && name != "_ZNK8fiberish10BasicBlock10GetNextEipEm" && name != "memcpy" &&
-            name != "memmove" && name != "memset" && name != "memcmp")
+        if (!callee->isIntrinsic() && !IsFlagWriter(name) && name != kReadFlag && name != "FiberLLVMRegionEdge" &&
+            name != "FiberLLVMRegionExit" && name != "FiberLLVMRegionBase" &&
+            name != "_ZNK8fiberish10BasicBlock10GetNextEipEm" && name != "FiberLLVMGuestAddress" &&
+            name != "FiberLLVMChainTarget" && name != "memcpy" && name != "memmove" && name != "memset" &&
+            name != "memcmp")
             return false;
     }
     return true;
@@ -838,6 +932,29 @@ bool CanInlinePageMember(const llvm::Function& entry) {
 
 llvm::Value* BlockPointerSlot(llvm::IRBuilder<>& builder, llvm::Value* state) {
     return builder.CreateGEP(builder.getInt8Ty(), state, builder.getInt64(offsetof(EmuState, last_block)));
+}
+
+// A region can enter a cycle at any member. Promote independent context
+// fields across these edges even when the CFG has no single loop header.
+void PromoteRegionRegisters(llvm::Function& body, llvm::FunctionAnalysisManager& functions) {
+    constexpr size_t kRegisterCount = sizeof(Context::regs) / sizeof(uint32_t);
+    constexpr size_t kSegmentCount = sizeof(Context::seg_base) / sizeof(uint32_t);
+    constexpr size_t kRegisterOffset = offsetof(EmuState, ctx) + offsetof(Context, regs);
+    constexpr size_t kSegmentOffset = offsetof(EmuState, ctx) + offsetof(Context, seg_base);
+    static constexpr auto kOffsets = [] {
+        std::array<size_t, kRegisterCount + kSegmentCount> result{};
+        for (size_t i = 0; i < kRegisterCount; ++i) result[i] = kRegisterOffset + i * sizeof(uint32_t);
+        for (size_t i = 0; i < kSegmentCount; ++i) result[kRegisterCount + i] = kSegmentOffset + i * sizeof(uint32_t);
+        return result;
+    }();
+    PromoteCyclicStateFields(body,
+                             {
+                                 .field_bits = 32,
+                                 .offsets = kOffsets,
+                                 .use_alias_analysis = true,
+                                 .clear_aa_metadata = true,
+                             },
+                             &functions);
 }
 
 void BindCurrentBlock(llvm::Function& entry) {
@@ -888,6 +1005,27 @@ std::optional<uint32_t> ConstantPageOffset(llvm::Value* target, llvm::Value* pag
     return std::nullopt;
 }
 
+llvm::Value* RegionEdgeTarget(llvm::CallInst& edge) {
+    auto* target = edge.getArgOperand(5);
+    auto* choice = llvm::dyn_cast<llvm::SelectInst>(target);
+    if (!choice) return target;
+    // A conditional branch may select an unused EIP for the other edge.
+    // Resolve the select while building the region so dead predecessors
+    // cannot keep flag state live through the resulting PHIs.
+    auto* block = edge.getParent();
+    for (unsigned depth = 0; depth < 4; ++depth) {
+        auto* predecessor = block->getSinglePredecessor();
+        if (!predecessor) break;
+        auto* branch = llvm::dyn_cast<llvm::BranchInst>(predecessor->getTerminator());
+        if (!branch) break;
+        if (branch->isConditional() && branch->getCondition() == choice->getCondition() &&
+            branch->getSuccessor(0) != branch->getSuccessor(1))
+            return branch->getSuccessor(0) == block ? choice->getTrueValue() : choice->getFalseValue();
+        block = predecessor;
+    }
+    return target;
+}
+
 bool FoldRegionPageOffsets(llvm::Function& body, llvm::Value* page) {
     using namespace llvm::PatternMatch;
     bool changed = false;
@@ -913,17 +1051,20 @@ struct RegionLabel {
 #ifdef FIBERCPU_LLVM_SHARED_REGION_EXITS
 bool IsRegionChainExit(const llvm::CallInst& call) {
     const auto* callee = call.getCalledFunction();
-    return callee &&
-           (callee->getName() == "FiberLLVMRegionChainSingle" || callee->getName() == "FiberLLVMRegionChainDouble");
+    return callee && callee->getName().starts_with("FiberLLVMRegionChain");
 }
 
 void ShareRegionTailExits(llvm::Function& body, const llvm::DenseMap<llvm::CallInst*, llvm::Value*>& sources) {
     auto& module = *body.getParent();
     const auto* memory_exits = module.getNamedGlobal("FiberLLVMRegionMemoryExits");
     const auto* memory = memory_exits ? memory_exits->getInitializer() : nullptr;
-    const std::array<const llvm::Value*, 5> targets = {
-        module.getFunction("FiberLLVMRegionChainSingle"),   module.getFunction("FiberLLVMRegionChainDouble"),
-        module.getFunction("FiberLLVMRegionReturn"),        memory ? memory->getAggregateElement(0u) : nullptr,
+    const std::array<const llvm::Value*, 7> targets = {
+        module.getFunction("FiberLLVMRegionChainSingle"),
+        module.getFunction("FiberLLVMRegionChainDouble"),
+        module.getFunction("FiberLLVMRegionChainIndirectSingle"),
+        module.getFunction("FiberLLVMRegionChainIndirectDouble"),
+        module.getFunction("FiberLLVMRegionReturn"),
+        memory ? memory->getAggregateElement(0u) : nullptr,
         memory ? memory->getAggregateElement(1u) : nullptr,
     };
     std::array<llvm::SmallVector<llvm::CallInst*, 8>, targets.size()> groups;
@@ -941,7 +1082,7 @@ void ShareRegionTailExits(llvm::Function& body, const llvm::DenseMap<llvm::CallI
         const bool inline_chain = chain && llvm::all_of(group, [&](auto* call) { return sources.contains(call); });
         auto* state = body.getArg(0);
         const auto restore_source = [&](llvm::IRBuilder<>& builder, llvm::Value* record) {
-            auto* block = builder.CreateLoad(builder.getPtrTy(), record);
+            auto* block = LoadInvariantRegionField(builder, builder.getPtrTy(), record);
             builder.CreateStore(block, BlockPointerSlot(builder, state));
         };
         if (chain && !inline_chain) {
@@ -1010,13 +1151,16 @@ void ShareRegionTailExits(llvm::Function& body, const llvm::DenseMap<llvm::CallI
 std::unique_ptr<llvm::Module> PrepareLLVMPageRegion(const LLVMOperandTemplates& templates,
                                                     std::span<const LLVMPageMember> candidates, llvm::StringRef name,
                                                     llvm::StringRef pipeline, bool fold_operand_loads,
-                                                    std::vector<size_t>& included) {
+                                                    std::vector<size_t>& included,
+                                                    llvm::function_ref<bool()> should_cancel) {
+    if (should_cancel && should_cancel()) return {};
+    using Region = mem::PageRegion<BasicBlock>;
+    if (candidates.size() < 2 || candidates.size() > Region::MaxMembers) return {};
+
     llvm::SmallVector<BlockKeyView, 16> keys;
     for (const auto& candidate : candidates) keys.push_back(candidate.key);
     auto module = CloneBlockModule(templates, keys);
     if (!module || !module->getDataLayout().isLittleEndian()) return {};
-    auto* pattern = module->getFunction("FiberLLVMEntry");
-    if (!pattern) return {};
 
     llvm::LoopAnalysisManager loops;
     llvm::FunctionAnalysisManager functions;
@@ -1036,11 +1180,11 @@ std::unique_ptr<llvm::Module> PrepareLLVMPageRegion(const LLVMOperandTemplates& 
     llvm::SmallVector<llvm::Function*, 16> members;
     included.clear();
     for (auto [index, candidate] : llvm::enumerate(candidates)) {
-        llvm::ValueToValueMapTy values;
-        auto* member = llvm::CloneFunction(pattern, values);
-        member->setLinkage(llvm::GlobalValue::InternalLinkage);
-        if (!SpecializeBlockEntry(templates, *member, candidate.key, fold_operand_loads, candidate.page_offset))
-            return {};
+        if (should_cancel && should_cancel()) return {};
+        auto* member = BuildBlockEntry(templates, *module, "region.member." + std::to_string(index),
+                                       llvm::GlobalValue::InternalLinkage, candidate.key, fold_operand_loads,
+                                       candidate.page_offset);
+        if (!member) return {};
         BindCurrentBlock(*member);
         prepare.run(*member, functions);
         if (!CanInlinePageMember(*member)) {
@@ -1051,23 +1195,24 @@ std::unique_ptr<llvm::Module> PrepareLLVMPageRegion(const LLVMOperandTemplates& 
         included.push_back(index);
         members.push_back(member);
     }
-    pattern->eraseFromParent();
     if (members.size() < 2) return {};
 
     auto* body = llvm::Function::Create(members[0]->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                         name + "_body", *module);
     body->setCallingConv(members[0]->getCallingConv());
     body->addFnAttr(llvm::Attribute::NoInline);
+    body->getArg(0)->addAttr(llvm::Attribute::NoAlias);
+    body->addDereferenceableParamAttr(0, sizeof(Context));
+    body->getArg(1)->addAttr(llvm::Attribute::NoAlias);
     auto& context = module->getContext();
     auto* start = llvm::BasicBlock::Create(context, "entry", body);
     auto* bad_selector = llvm::BasicBlock::Create(context, "invalid.selector", body);
     llvm::IRBuilder<>(bad_selector).CreateUnreachable();
     llvm::IRBuilder<> builder(start);
-    auto* selector = body->getArg(5);
-    auto* page = builder.CreateAnd(selector, builder.getInt32(~uint32_t(mem::PAGE_MASK)), "guest.page");
-    auto* index = builder.CreateAnd(selector, builder.getInt32(mem::PAGE_MASK), "member.index");
+    const auto [index, table, page] =
+        DecodeRegionSelector(builder, body->getArg(1), Region::MemberMask, offsetof(Region, guest_page),
+                             builder.getInt32Ty(), builder.getInt32Ty());
     auto* state = body->getArg(0);
-    auto* table = body->getArg(1);
     auto* start_switch = builder.CreateSwitch(index, bad_selector, members.size());
 
     llvm::SmallVector<RegionLabel, 16> labels;
@@ -1099,9 +1244,8 @@ std::unique_ptr<llvm::Module> PrepareLLVMPageRegion(const LLVMOperandTemplates& 
             label.arguments.push_back(phi);
             args.push_back(supplied);
         }
-        label.member_record = builder.CreateGEP(builder.getInt8Ty(), table,
-                                                builder.getInt64(i * sizeof(mem::CodeCacheState::PageRegionFallback)));
-        auto* block = builder.CreateLoad(builder.getPtrTy(), label.member_record);
+        label.member_record = builder.CreateConstGEP1_64(builder.getPtrTy(), table, i);
+        auto* block = LoadInvariantRegionField(builder, builder.getPtrTy(), label.member_record);
         args[1] = builder.CreateGEP(builder.getInt8Ty(), block, builder.getInt64(kFirstOpOffset));
         auto* call = builder.CreateCall(member, args);
         call->setCallingConv(member->getCallingConv());
@@ -1147,12 +1291,12 @@ std::unique_ptr<llvm::Module> PrepareLLVMPageRegion(const LLVMOperandTemplates& 
             continue;
         }
 #endif
-        auto* block = builder.CreateLoad(builder.getPtrTy(), record);
+        auto* block = LoadInvariantRegionField(builder, builder.getPtrTy(), record);
         builder.CreateStore(block, BlockPointerSlot(builder, state));
         call->eraseFromParent();
     }
     for (auto* call : edges) {
-        const auto known_offset = ConstantPageOffset(call->getArgOperand(5), page);
+        const auto known_offset = ConstantPageOffset(RegionEdgeTarget(*call), page);
         const auto known =
             known_offset ? std::ranges::find(labels, *known_offset, &RegionLabel::page_offset) : labels.end();
         if (!known_offset || known != labels.end()) {
@@ -1195,33 +1339,21 @@ std::unique_ptr<llvm::Module> PrepareLLVMPageRegion(const LLVMOperandTemplates& 
     ShareRegionTailExits(*body, chain_sources);
 #endif
 
+    llvm::SmallVector<size_t, 16> wrapper_offsets;
+    wrapper_offsets.reserve(members.size());
     for (auto [i, member] : llvm::enumerate(members)) {
         functions.clear(*member, member->getName());
         member->eraseFromParent();
-        auto* wrapper = llvm::Function::Create(body->getFunctionType(), llvm::GlobalValue::ExternalLinkage,
-                                               name + "_" + llvm::Twine(i), *module);
-        wrapper->setCallingConv(body->getCallingConv());
-        builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", wrapper));
-        llvm::SmallVector<llvm::Value*, 9> args;
-        for (auto& arg : wrapper->args()) args.push_back(&arg);
         const auto& key = candidates[included[i]].key;
         size_t physical_count = 1;  // Include the sentinel.
         for (const auto& step : key.operations) physical_count += step.shape.slots;
-        const auto context_offset = physical_count * sizeof(DecodedOp) +
-                                    (physical_count > key.operations.size() + 1 ? sizeof(BlockDataSlotMask) : 0);
-        auto* slot = builder.CreateGEP(builder.getInt8Ty(), args[1], builder.getInt64(context_offset));
-        auto* base = builder.CreateAnd(LoadBlockEip(builder, args[1]), builder.getInt32(~uint32_t(mem::PAGE_MASK)));
-        // Pass the immutable member table in the Op register, and the guest
-        // page plus the entry ordinal in the otherwise unused branch register.
-        args[1] = builder.CreateAlignedLoad(builder.getPtrTy(), slot, llvm::Align(alignof(void*)));
-        args[5] = builder.CreateOr(base, builder.getInt32(i));
-        auto* call = builder.CreateCall(body, args);
-        call->setCallingConv(body->getCallingConv());
-        call->setTailCallKind(llvm::CallInst::TCK_MustTail);
-        builder.CreateRet(call);
+        wrapper_offsets.push_back(
+            BasicBlock::SlotStorageSize(physical_count, physical_count > key.operations.size() + 1));
     }
+    EmitRegionEntryWrappers(*module, *body, name, wrapper_offsets);
 
     RemoveBlockMarkers(*module);
+    LowerX86MemoryAccesses(*body, table);
     for (auto& function : *module) {
         if (function.isDeclaration()) continue;
         function.removeFnAttr(llvm::Attribute::UWTable);
@@ -1229,7 +1361,9 @@ std::unique_ptr<llvm::Module> PrepareLLVMPageRegion(const LLVMOperandTemplates& 
         if (!function.getName().starts_with(name)) function.setLinkage(llvm::GlobalValue::InternalLinkage);
     }
     const llvm::WeakTrackingVH page_base(page);
-    if (llvm::verifyModule(*module) || !OptimizeLLVMModule(*body, true, pipeline, fold_operand_loads)) return {};
+    if (llvm::verifyModule(*module) || !OptimizeX86Module(*body, true, pipeline, fold_operand_loads, should_cancel))
+        return {};
+    if (should_cancel && should_cancel()) return {};
     // CFG simplification can expose a constant target only after the region's edges have been built.
     if (page_base && FoldRegionPageOffsets(*body, page_base)) {
         llvm::FunctionPassManager cleanup;
@@ -1237,7 +1371,8 @@ std::unique_ptr<llvm::Module> PrepareLLVMPageRegion(const LLVMOperandTemplates& 
         cleanup.addPass(llvm::SimplifyCFGPass());
         cleanup.run(*body, functions);
     }
-    if (llvm::verifyModule(*module)) return {};
+    PromoteRegionRegisters(*body, functions);
+    if ((should_cancel && should_cancel()) || llvm::verifyModule(*module)) return {};
     return module;
 }
 

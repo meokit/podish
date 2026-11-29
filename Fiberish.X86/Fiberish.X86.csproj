@@ -12,9 +12,10 @@
         <NativeBuildDir Condition="'$(IsBrowserWasm)' == 'true'">$(FibercpuWasmNativeBuildDir)</NativeBuildDir>
         <NativeBuildDir Condition="'$(IsBrowserWasm)' != 'true' And '$(RuntimeIdentifier)' != ''">build_native/$(RuntimeIdentifier)</NativeBuildDir>
         <NativeBuildDir Condition="'$(IsBrowserWasm)' != 'true' And '$(RuntimeIdentifier)' == ''">build_native/host</NativeBuildDir>
-        <NativeBuildDir Condition="'$(IsBrowserWasm)' != 'true' And '$(FibercpuIsolatedPreset)' == 'true'">$(NativeBuildDir)/$(FibercpuBakingPreset)</NativeBuildDir>
-        <NativeBakingPreset>$(FibercpuBakingPreset)</NativeBakingPreset>
-        <NativeBakingPreset Condition="'$(IsBrowserWasm)' == 'true'">$(FibercpuWasmBakingPreset)</NativeBakingPreset>
+        <NativeBuildDir Condition="'$(IsBrowserWasm)' != 'true' And '$(FibercpuIsolatedPreset)' == 'true'">$(NativeBuildDir)/$(FibercpuResolvedBakingPreset)</NativeBuildDir>
+        <NativeBuildDir Condition="'$(IsBrowserWasm)' != 'true'">$(NativeBuildDir)$(FibercpuGuestSuffix)</NativeBuildDir>
+        <NativeBakingPreset>$(FibercpuResolvedBakingPreset)</NativeBakingPreset>
+        <NativeBakingPreset Condition="'$(IsBrowserWasm)' == 'true'">$(FibercpuResolvedWasmBakingPreset)</NativeBakingPreset>
         <FusionStrategy Condition="'$(FusionStrategy)' == ''">AUTO</FusionStrategy>
         <OperandBudget Condition="'$(OperandBudget)' == ''">AUTO</OperandBudget>
         <PinSpecialization Condition="'$(PinSpecialization)' == ''">AUTO</PinSpecialization>
@@ -23,8 +24,13 @@
         <DynamicInstructionSpecialization Condition="'$(DynamicInstructionSpecialization)' == '' And '$(IsBrowserWasm)' == 'true'">OFF</DynamicInstructionSpecialization>
         <DynamicInstructionSpecialization Condition="'$(DynamicInstructionSpecialization)' == ''">ON</DynamicInstructionSpecialization>
         <LlvmBlockJit Condition="'$(LlvmBlockJit)' == ''">OFF</LlvmBlockJit>
+        <WasmBlockJit Condition="'$(WasmBlockJit)' == '' And '$(IsBrowserWasm)' == 'true' And '$(FiberGuestI386)' != 'false'">ON</WasmBlockJit>
+        <WasmBlockJit Condition="'$(WasmBlockJit)' == ''">OFF</WasmBlockJit>
         <GprPin Condition="'$(GprPin)' == '' And '$(IsBrowserWasm)' == 'true'">OFF</GprPin>
         <GprPin Condition="'$(GprPin)' == ''">AUTO</GprPin>
+        <AArch64PinRegister Condition="'$(AArch64PinRegister)' == ''">-1</AArch64PinRegister>
+        <AArch64PinRegisters Condition="'$(AArch64PinRegisters)' == '' And '$(IsBrowserWasm)' == 'true'">OFF</AArch64PinRegisters>
+        <AArch64PinRegisters Condition="'$(AArch64PinRegisters)' == ''">AUTO</AArch64PinRegisters>
         <GprPinRegisters Condition="'$(GprPinRegisters)' == ''">EAX,ESP</GprPinRegisters>
         <GprWriteBack Condition="'$(GprWriteBack)' == ''">ON</GprWriteBack>
         <SuperOpcodeTop Condition="'$(SuperOpcodeTop)' == ''">128</SuperOpcodeTop>
@@ -70,8 +76,6 @@
         <NativeBuildInput Include="$(EmscriptenToolchainFile)" Condition="'$(IsBrowserWasm)' == 'true'" />
         <NativeBuildInput Include="$(MSBuildThisFileDirectory)../scripts/gen_operand_specializations.py" />
         <NativeBuildInput Include="$(MSBuildThisFileDirectory)../scripts/gen_instruction_catalog.py" />
-        <NativeBuildInput Include="$(MSBuildThisFileDirectory)../scripts/gen_wasm_hot_dispatch.py" Condition="'$(IsBrowserWasm)' == 'true' And '$(WasmHotDispatchHandlers)' != '0'" />
-        <NativeBuildInput Include="$(WasmHotDispatchPlan)" Condition="'$(IsBrowserWasm)' == 'true' And '$(WasmHotDispatchPlan)' != ''" />
         <NativeBuildInput Include="$(MSBuildThisFileDirectory)../scripts/scalar_modrm.py" />
         <NativeBuildInput Include="$(MSBuildThisFileDirectory)../scripts/check_native_text_budget.py" />
         <NativeBuildInput Include="$(MSBuildThisFileDirectory)../scripts/embed_llvm_bitcode.py" />
@@ -82,6 +86,7 @@
         <NativeBuildInput Include="$(SuperOpcodeGenerationDir)/native-options.txt" />
         <NativeBuildInput Include="$(LibFibercpuSourceDir)/src/**/*" />
         <NativeBuildInput Include="$(LibFibercpuSourceDir)/3rdparty/**/*" />
+        <NativeBuildInput Include="$(AArch64OperandPlanFile)" Condition="'$(AArch64OperandPlanFile)' != ''" />
         <NativeBuildInput Include="$(OperandPlanFile)" Condition="'$(OperandPlanFile)' != ''" />
         <NativeBuildInput Include="$(DynamicOperandPlanFile)" Condition="'$(DynamicOperandPlanFile)' != ''" />
         <NativeBuildInput Include="$(SuperOpcodeSource)" Condition="'$(SuperOpcodeSource)' != ''" />
@@ -110,11 +115,11 @@
 
     <Target Name="PrepareNativeOptions" BeforeTargets="BuildNativeLib"
             Condition="'$(DesignTimeBuild)' != 'true' And '$(FiberishSkipNativeBuild)' != 'true'">
-        <Error Condition="'$(NativeBakingPreset)' != 'custom' And '$(NativeBakingPreset)' != '1.75m' And '$(NativeBakingPreset)' != '3.5m' And '$(NativeBakingPreset)' != '10m'"
-               Text="Unknown FibercpuBakingPreset '$(NativeBakingPreset)'. Choose custom, 1.75m, 3.5m or 10m." />
+        <Error Condition="'$(NativeBakingPreset)' != 'custom' And '$(NativeBakingPreset)' != '1.5m' And '$(NativeBakingPreset)' != '3m' And '$(NativeBakingPreset)' != '10m'"
+               Text="Unknown FibercpuBakingPreset '$(NativeBakingPreset)'. Choose custom, 1.5m, 3m or 10m." />
         <MakeDir Directories="$(SuperOpcodeGenerationDir)" />
         <WriteLinesToFile File="$(SuperOpcodeGenerationDir)/native-options.txt"
-            Lines="baking_preset=$(NativeBakingPreset);fusion=$(FusionStrategy);budget=$(OperandBudget);pin=$(GprPin);pins=$(GprPinRegisters);writeback=$(GprWriteBack);coverage=$(PinSpecialization);plan=$(OperandPlanFile);static=$(StaticInstructionSpecialization);dynamic=$(DynamicInstructionSpecialization);dynamic_plan=$(DynamicOperandPlanFile);llvm=$(LlvmBlockJit);llvm_dir=$(LlvmConfigDir);native_clang=$(NativeClangDir);super=$(EnableSuperOpcodes);source=$(SuperOpcodeSource);handler=$(EnableHandlerProfile);block=$(EnableBlockProfile);sequence=$(EnableSequenceProfile);wasm_hot_dispatch=$(WasmHotDispatchHandlers);wasm_hot_plan=$(WasmHotDispatchPlan)"
+            Lines="i386=$(FiberGuestI386);aarch64=$(FiberGuestAArch64);aarch64_plan=$(AArch64OperandPlanFile);aarch64_pin=$(AArch64PinRegister);aarch64_pins=$(AArch64PinRegisters);baking_preset=$(NativeBakingPreset);fusion=$(FusionStrategy);budget=$(OperandBudget);pin=$(GprPin);pins=$(GprPinRegisters);writeback=$(GprWriteBack);coverage=$(PinSpecialization);plan=$(OperandPlanFile);static=$(StaticInstructionSpecialization);dynamic=$(DynamicInstructionSpecialization);dynamic_plan=$(DynamicOperandPlanFile);llvm=$(LlvmBlockJit);wasm_jit=$(WasmBlockJit);llvm_dir=$(LlvmConfigDir);native_clang=$(NativeClangDir);super=$(EnableSuperOpcodes);source=$(SuperOpcodeSource);handler=$(EnableHandlerProfile);block=$(EnableBlockProfile);sequence=$(EnableSequenceProfile)"
             Overwrite="true" WriteOnlyWhenDifferent="true" />
     </Target>
 
@@ -153,15 +158,15 @@
             <CMakeSequenceProfile Condition="'$(EnableSequenceProfile)' == 'true'">ON</CMakeSequenceProfile>
             <CMakeSequenceProfile Condition="'$(CMakeSequenceProfile)' == ''">OFF</CMakeSequenceProfile>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_ENABLE_SEQUENCE_PROFILE=$(CMakeSequenceProfile)</CMakeArgs>
+            <CMakeArgs>$(CMakeArgs) -DFIBERCPU_GUEST_I386=$(FiberGuestI386) -DFIBERCPU_GUEST_AARCH64=$(FiberGuestAArch64) -DFIBERCPU_AARCH64_PIN_REG=$(AArch64PinRegister) -DFIBERCPU_AARCH64_PIN_REGISTERS=&quot;$(AArch64PinRegisters)&quot; -DFIBERCPU_AARCH64_OPERAND_PLAN_FILE=&quot;$(AArch64OperandPlanFile)&quot;</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_BAKING_PRESET=$(NativeBakingPreset)</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_FUSION_STRATEGY=$(FusionStrategy) -DFIBERCPU_OPERAND_BUDGET=$(OperandBudget) -DFIBERCPU_GPR_PIN=$(GprPin) -DFIBERCPU_GPR_PIN_REGISTERS=&quot;$(GprPinRegisters)&quot; -DFIBERCPU_GPR_WRITE_BACK=$(GprWriteBack) -DFIBERCPU_PIN_SPECIALIZATION=$(PinSpecialization) -DFIBERCPU_OPERAND_PLAN_FILE=&quot;$(OperandPlanFile)&quot;</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_GENERATED_SUPEROPCODES_FILE=&quot;$(SuperOpcodeSource)&quot;</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_DYNAMIC_OPERAND_PLAN_FILE=&quot;$(DynamicOperandPlanFile)&quot;</CMakeArgs>
             <CMakeArgs>$(CMakeArgs) -DFIBERCPU_STATIC_SPECIALIZATION=$(StaticInstructionSpecialization) -DFIBERCPU_ENABLE_DYNAMIC_SPECIALIZATION=$(DynamicInstructionSpecialization) -DFIBERCPU_ENABLE_LLVM_JIT=$(LlvmBlockJit)</CMakeArgs>
-            <CMakeArgs Condition="'$(IsBrowserWasm)' == 'true'">$(CMakeArgs) -DFIBERCPU_WASM_HOT_DISPATCH_HANDLERS=$(WasmHotDispatchHandlers) -DFIBERCPU_WASM_HOT_DISPATCH_PLAN=&quot;$(WasmHotDispatchPlan)&quot;</CMakeArgs>
             <CMakeArgs Condition="'$(LlvmConfigDir)' != ''">$(CMakeArgs) -DLLVM_DIR=&quot;$(LlvmConfigDir)&quot;</CMakeArgs>
             <CMakeGeneratorArgs Condition="'$(IsBrowserWasm)' == 'true'">-G Ninja</CMakeGeneratorArgs>
-            <CMakeArgs Condition="'$(IsBrowserWasm)' == 'true'">$(CMakeArgs) -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_TOOLCHAIN_FILE=&quot;$(EmscriptenToolchainFile)&quot; -DCMAKE_CROSSCOMPILING_EMULATOR=&quot;$(BrowserWasmNodeExecutable)&quot;</CMakeArgs>
+            <CMakeArgs Condition="'$(IsBrowserWasm)' == 'true'">$(CMakeArgs) -DFIBERCPU_ENABLE_WASM_JIT=$(WasmBlockJit) -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_TOOLCHAIN_FILE=&quot;$(EmscriptenToolchainFile)&quot; -DCMAKE_CROSSCOMPILING_EMULATOR=&quot;$(BrowserWasmNodeExecutable)&quot;</CMakeArgs>
         </PropertyGroup>
 
         <Message Text="Building libfibercpu with CMake (Incremental check passed)..." Importance="High"/>

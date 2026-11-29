@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -24,6 +25,9 @@
 #endif
 #if FIBERCPU_LLVM_JIT
 #include "jit/llvm_block_jit.h"
+#endif
+#if FIBERCPU_WASM_JIT
+#include "jit/wasm_block_jit.h"
 #endif
 #if FIBERCPU_LINKED_BLOCK_CACHE
 #include "jit/linked_block_cache.h"
@@ -40,6 +44,10 @@
 #include "runtime_options.h"
 #include "state.h"
 #include "superopcodes.h"
+#if FIBERCPU_GUEST_AARCH64
+#include "aarch64/aarch64.h"
+#include "aarch64_engine.h"
+#endif
 
 #if defined(__SSE__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
 #include <xmmintrin.h>
@@ -110,6 +118,22 @@ private:
 // callback run another engine (or Step) while block pointers are borrowed.
 static thread_local bool g_native_execution_active = false;
 
+void BasicBlock::Invalidate() {
+    if (!is_valid()) return;
+#if FIBERCPU_LLVM_JIT && FIBERCPU_GUEST_I386
+    if (chain.jit_execution_profile) {
+        TraceLLVMJitRetirement(*this);
+        chain.jit_execution_profile = false;
+    }
+#endif
+#if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
+    WasmJitOnBlockInvalidate(*this);
+#endif
+    set_valid(false);
+    ++invalidation_revision;
+    // No unlinking needed because chained exits validate the cached block header on dispatch.
+}
+
 class ScopedNativeExecution {
 public:
     explicit ScopedNativeExecution(EmuState* state) : state_(state) {
@@ -134,6 +158,25 @@ private:
     EmuState* state_;
     bool entered_ = false;
 };
+
+#if FIBERCPU_GUEST_AARCH64
+template <class Mapping>
+static size_t CollectArmMappedPages(EmuState* state, uint64_t address, uint64_t size, Mapping* buffer,
+                                    size_t capacity) {
+    if (!state || !buffer || !capacity || !size) return 0;
+    size_t count = 0;
+    state->mmu.visit_arm_mappings(address, size, [&](uint64_t page, mem::HostAddr backing, mem::Property perms) {
+        auto& slot = buffer[count++];
+        slot.guest_page = static_cast<decltype(slot.guest_page)>(page);
+        slot.host_page = backing;
+        slot.perms = static_cast<uint8_t>(perms & mem::Property::RWX);
+        slot.flags = mem::has_property(perms, mem::Property::Dirty) ? X86_PAGE_FLAG_DIRTY : 0;
+        slot.reserved = 0;
+        return count < capacity;
+    });
+    return count;
+}
+#endif
 
 extern "C" {
 
@@ -219,144 +262,10 @@ static void InternalSmcBridge(void* opaque, uint32_t addr) {
     X86_InvalidateCodeCacheByPage(state, addr);
 }
 
-static bool BlockCrossesPage(const BasicBlock* block) {
-    if (!block || block->inst_count() == 0 || block->end_eip <= block->start_eip()) return false;
-    return ((block->start_eip() ^ (block->end_eip - 1)) & 0xFFFFF000u) != 0;
-}
-
-static bool BlockIsConcatCandidateTerminal(const BasicBlock* block) {
-    if (!block) return false;
-    return block->terminal_kind() == BlockTerminalKind::DirectJmpRel ||
-           block->terminal_kind() == BlockTerminalKind::DirectJccRel;
-}
-
-static bool BlockFormsSmallLoopWith(const BasicBlock* source, const BasicBlock* target) {
-    if (!source || !target) return false;
-    if (source->start_eip() == target->start_eip()) return true;
-    return target->branch_target_eip == source->start_eip();
-}
-
-static BasicBlock* CacheDecodedBlock(EmuState* state, uint32_t cache_eip, BasicBlock* block) {
-    return state->mmu.cache_decoded_block(cache_eip, block);
-}
-
-static BasicBlock* LookupOrDecodeBlockConcatSuccessor(EmuState* state, uint32_t eip, uint32_t end_eip) {
-    BasicBlock* cached_block = state->mmu.lookup_cached_block(eip);
-    if (cached_block && cached_block->is_valid()) return cached_block;
-
-    const EmuStatus saved_status = state->status;
-    const uint8_t saved_fault_vector = state->fault_vector;
-    const uint32_t saved_fault_addr = state->fault_addr;
-    BasicBlock* block = DecodeBlock(state, eip, end_eip, 0, cached_block);
-    state->status = saved_status;
-    state->fault_vector = saved_fault_vector;
-    state->fault_addr = saved_fault_addr;
-    if (!block) return nullptr;
-    return CacheDecodedBlock(state, eip, block);
-}
-
-static bool CanBlockConcatWithSuccessor(const BasicBlock* a, const BasicBlock* b, bool remove_source_terminal_inst,
-                                        BlockStats* stats) {
-    if (!a || !b || !a->is_valid() || !b->is_valid() || a->inst_count() == 0 || b->inst_count() == 0) {
-        stats->block_concat_reject_target_missing++;
-        return false;
-    }
-
-    if (BlockCrossesPage(a) || BlockCrossesPage(b) || ((a->start_eip() ^ b->start_eip()) & 0xFFFFF000u) != 0) {
-        stats->block_concat_reject_cross_page++;
-        return false;
-    }
-
-    if (BlockFormsSmallLoopWith(a, b)) {
-        stats->block_concat_reject_loop++;
-        return false;
-    }
-
-    const uint32_t removed_inst_count = remove_source_terminal_inst ? 1u : 0u;
-    const uint32_t concat_inst_count = a->inst_count() - removed_inst_count + b->inst_count();
-
-    if (concat_inst_count > 64) {
-        stats->block_concat_reject_size_limit++;
-        return false;
-    }
-
-    return true;
-}
-
-static BasicBlock* BuildBlockConcat(EmuState* state, const BasicBlock* a, const BasicBlock* b, bool remove_terminal) {
-    std::array<DecodedInstruction, 65> staged_ops;
-    const uint32_t source_count = a->inst_count() - (remove_terminal ? 1u : 0u);
-    const uint32_t concat_count = source_count + b->inst_count();
-    const uint32_t start_eip = a->start_eip();
-    auto ops = std::span(staged_ops).first(concat_count + 1);
-
-    for (uint32_t i = 0; i < source_count; ++i) {
-        ops[i] = a->ReadOp(i);
-    }
-    for (uint32_t i = 0; i < b->inst_count(); ++i) {
-        ops[source_count + i] = b->ReadOp(i);
-    }
-    ops.back() = b->ReadOp(b->inst_count());
-
-    const bool retain_scalar_handlers = a->has_unfused_handlers && b->has_unfused_handlers;
-#if FIBERCPU_BLOCK_COMPILATION
-    if (retain_scalar_handlers) {
-        for (uint32_t i = 0; i < source_count; ++i) {
-            ops[i].handler = a->UnfusedHandlers()[i];
-            ops[i].meta.flags.operand_lowered = 0;
-        }
-        for (uint32_t i = 0; i < b->inst_count(); ++i) {
-            auto& op = ops[source_count + i];
-            op.handler = b->UnfusedHandlers()[i];
-            op.meta.flags.operand_lowered = 0;
-        }
-    }
-#endif
-    const auto layout = BlockSlotLayout::Inspect(start_eip, ops);
-    const bool retain_region_context = a->chain.has_region_context && b->chain.has_region_context;
-    void* mem = state->mmu.try_allocate_block_bytes(
-        BasicBlock::CalculateSize(layout, retain_scalar_handlers, retain_region_context), start_eip);
-    if (!mem) return nullptr;
-    // Static scalar lowering depends on each instruction's original operands.
-    // In this build the published slots already carry the correct handlers.
-#if !FIBERCPU_ENABLE_SUPEROPCODES && !FIBERCPU_DYNAMIC_OPERANDS
-    const bool preserve_handlers = !retain_scalar_handlers;
-#else
-    constexpr bool preserve_handlers = false;
-#endif
-    if (!preserve_handlers) ApplySuperOpcodesToBlockOps(ops.data(), concat_count, !retain_scalar_handlers);
-    auto* concat = new (mem) BasicBlock;
-    state->mmu.remember_allocated_block(concat);
-
-    concat->set_start_eip(start_eip);
-    concat->set_valid(true);
-    concat->end_eip = b->end_eip;
-    concat->set_inst_count(concat_count);
-    concat->branch_target_eip = b->branch_target_eip;
-    concat->fallthrough_eip = b->fallthrough_eip;
-    concat->set_terminal_kind(b->terminal_kind());
-    concat->has_unfused_handlers = retain_scalar_handlers;
-    concat->chain.has_region_context = retain_region_context;
-    concat->WriteOps(layout, ops, state->mmu.invalid_code_block(), preserve_handlers);
-    if (retain_region_context) concat->SetRegionContext(nullptr);
-
-#if FIBERCPU_BLOCK_COMPILATION
-    if (retain_scalar_handlers) {
-        auto* handlers = concat->UnfusedHandlers();
-        std::copy_n(a->UnfusedHandlers(), source_count, handlers);
-        std::copy_n(b->UnfusedHandlers(), b->inst_count(), handlers + source_count);
-        concat->chain.weighted_profile = a->chain.weighted_profile;
-        concat->chain.llvm_hot_count =
-            concat->chain.weighted_profile ? block_recipe::HotThreshold(*state) : a->chain.llvm_hot_count;
-    }
-#endif
-    return concat;
-}
-
-static __attribute__((noinline, cold)) BasicBlock* ResolveBlockForRunSlow(EmuState* state, uint32_t eip,
-                                                                          uint32_t end_eip, BasicBlock* cached_block,
-                                                                          bool* use_single_step) {
-    const uint64_t reset_request_epoch = state->mmu.code_cache().reset_request_epoch;
+#if FIBERCPU_GUEST_I386
+static __attribute__((noinline, cold))
+BasicBlock* ResolveBlockForRunSlow(EmuState* state, uint32_t eip, uint32_t end_eip, BasicBlock* cached_block,
+                                   bool* use_single_step) {
     BasicBlock* new_block = DecodeBlock(state, eip, end_eip, 0, cached_block, use_single_step);
 
     if (!new_block) {
@@ -370,58 +279,10 @@ static __attribute__((noinline, cold)) BasicBlock* ResolveBlockForRunSlow(EmuSta
         }
         return nullptr;
     }
-
-    if (new_block->entry != new_block->FirstOp()->handler) {
-        return CacheDecodedBlock(state, eip, new_block);
-    }
-    if (!BlockIsConcatCandidateTerminal(new_block)) {
-        state->block_stats.block_concat_reject_not_concat_terminal++;
-        return CacheDecodedBlock(state, eip, new_block);
-    }
-
-    state->block_stats.block_concat_attempts++;
-    const bool is_direct_jmp = new_block->terminal_kind() == BlockTerminalKind::DirectJmpRel;
-    const uint32_t successor_eip = is_direct_jmp ? new_block->branch_target_eip : new_block->fallthrough_eip;
-    if (successor_eip == eip) {
-        state->block_stats.block_concat_reject_loop++;
-        return CacheDecodedBlock(state, eip, new_block);
-    }
-
-    const uint64_t new_block_generation = state->mmu.code_cache().generation;
-    BasicBlock* successor_block = LookupOrDecodeBlockConcatSuccessor(state, successor_eip, end_eip);
-    if (state->mmu.code_cache().reset_request_epoch != reset_request_epoch) {
-        *use_single_step = true;
-        return nullptr;
-    }
-    if (!successor_block) {
-        state->block_stats.block_concat_reject_target_missing++;
-        return CacheDecodedBlock(state, eip, new_block);
-    }
-    if (state->mmu.code_cache().generation != new_block_generation) {
-        *use_single_step = true;
-        return nullptr;
-    }
-
-    if (!CanBlockConcatWithSuccessor(new_block, successor_block, is_direct_jmp, &state->block_stats)) {
-        return CacheDecodedBlock(state, eip, new_block);
-    }
-
-    BasicBlock* concat_block = BuildBlockConcat(state, new_block, successor_block, is_direct_jmp);
-    // The budget warning itself invokes a host log callback. An explicit
-    // reset from that callback must not publish the pre-reset source block.
-    if (state->mmu.code_cache().reset_request_epoch != reset_request_epoch) {
-        *use_single_step = true;
-        return nullptr;
-    }
-    if (!concat_block) return CacheDecodedBlock(state, eip, new_block);
-    state->block_stats.block_concat_success++;
-    if (is_direct_jmp) {
-        state->block_stats.block_concat_success_direct_jmp++;
-    } else {
-        state->block_stats.block_concat_success_jcc_fallthrough++;
-    }
-    return CacheDecodedBlock(state, eip, concat_block);
+    return state->mmu.cache_decoded_block(eip, new_block);
 }
+
+#endif
 
 // Signal Handler for safety
 #if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
@@ -505,6 +366,17 @@ EmuState* X86_Clone(EmuState* parent, int share_mem) {
 
     // 1. Copy Context (Registers, Segments, etc.)
     state->ctx = parent->ctx;
+#if FIBERCPU_GUEST_AARCH64
+    if (parent->arm) {
+        state->arm = std::make_shared<aarch64::State>(*parent->arm);
+        state->arm->active_run = nullptr;  // The invocation frame belongs to the parent's native stack.
+        state->arm->ClearExclusive();
+    }
+    if (parent->arm_mmu) {
+        state->mmu.set_arm_fault_callback(parent->arm_mmu->fault_handler, parent->arm_mmu->fault_userdata);
+        state->mmu.set_arm_mem_hook(parent->arm_mmu->mem_hook, parent->arm_mmu->mem_userdata);
+    }
+#endif
 
     // 2. Memory Handling
     if (share_mem) {
@@ -662,11 +534,99 @@ void X86_SegBaseWrite(EmuState* state, int seg_index, uint32_t base) {
 // Memory Access
 // ----------------------------------------------------------------------------
 
+#if FIBERCPU_GUEST_AARCH64
+static uint64_t CompatRangeSize(uint32_t address, uint32_t size) {
+    return std::min(static_cast<uint64_t>(size), (uint64_t{1} << 32) - address);
+}
+
+int AArch64_MemMapHostPage(EmuState* state, uint64_t address, void* host_page, uint8_t perms) {
+    return state && state->mmu.map_arm_host_page(address, static_cast<mem::HostAddr>(host_page), perms) ? 1 : 0;
+}
+
+void AArch64_MemUnmap(EmuState* state, uint64_t address, uint64_t size) {
+    if (!state) return;
+    state->mmu.enable_arm_address_space();
+    state->mmu.unmap_arm_range(address, size);
+}
+
+void AArch64_MemProtect(EmuState* state, uint64_t address, uint64_t size, uint8_t perms) {
+    if (!state) return;
+    state->mmu.enable_arm_address_space();
+    state->mmu.protect_arm_mapped_range(address, size, perms);
+}
+
+void AArch64_MemWrite(EmuState* state, uint64_t address, const uint8_t* data, uint32_t size) {
+    if (!state || !data || !size || !mem::ArmAddressRangeValid(address, size)) return;
+    state->mmu.enable_arm_address_space();
+    for (uint32_t i = 0; i < size; ++i) (void)state->mmu.write_arm_no_utlb<uint8_t>(address + i, data[i]);
+}
+
+void AArch64_MemRead(EmuState* state, uint64_t address, uint8_t* data, uint32_t size) {
+    if (!state || !data || !size || !mem::ArmAddressRangeValid(address, size)) return;
+    state->mmu.enable_arm_address_space();
+    for (uint32_t i = 0; i < size; ++i) data[i] = state->mmu.read_arm_no_utlb<uint8_t>(address + i).value_or(0);
+}
+
+int AArch64_MemIsDirty(EmuState* state, uint64_t address) {
+    if (!state) return 0;
+    state->mmu.enable_arm_address_space();
+    return mem::has_property(state->mmu.get_arm_property(address), mem::Property::Dirty) ? 1 : 0;
+}
+
+int AArch64_MemHasSlowWrite(EmuState* state, uint64_t address) {
+    if (!state) return 0;
+    state->mmu.enable_arm_address_space();
+    return mem::has_property(state->mmu.get_arm_property(address), mem::Property::ForceWriteSlow) ? 1 : 0;
+}
+
+void* AArch64_ResolvePtrForRead(EmuState* state, uint64_t address) {
+    if (!state) return nullptr;
+    state->mmu.enable_arm_address_space();
+    return state->mmu.resolve_arm_safe_for_read(address);
+}
+
+void* AArch64_ResolvePtrForWrite(EmuState* state, uint64_t address) {
+    if (!state) return nullptr;
+    state->mmu.enable_arm_address_space();
+    return state->mmu.resolve_arm_safe_for_write(address);
+}
+
+size_t AArch64_CollectMappedPages(EmuState* state, uint64_t address, uint64_t size, AArch64_PageMapping* buffer,
+                                  size_t max_count) {
+    if (state) state->mmu.enable_arm_address_space();
+    return CollectArmMappedPages(state, address, size, buffer, max_count);
+}
+
+void AArch64_SetExtendedFaultCallback(EmuState* state, AArch64_FaultHandler handler, void* userdata) {
+    if (state && (handler || state->arm_mmu)) state->mmu.set_arm_fault_callback(handler, userdata);
+}
+
+void AArch64_SetMemHook(EmuState* state, AArch64_MemHook hook, void* userdata) {
+    if (state && (hook || state->arm_mmu)) state->mmu.set_arm_mem_hook(hook, userdata);
+    if (state && state->arm && hook) aarch64::detail::DisableIndirectBranchCache(*state->arm);
+}
+
+uint64_t AArch64_GetFaultAddress(EmuState* state) { return state ? state->arm_fault_address : 0; }
+
+void AArch64_ResetCodeCacheByRange(EmuState* state, uint64_t address, uint64_t size) {
+    if (!state) return;
+    state->mmu.enable_arm_address_space();
+    state->mmu.invalidate_arm_code_cache_range(address, size);
+}
+#endif
+
 int X86_MemMapHostPage(EmuState* state, uint32_t addr, void* host_page, uint8_t perms) {
+#if FIBERCPU_GUEST_AARCH64
+    if (state && state->mmu.has_arm_address_space()) return AArch64_MemMapHostPage(state, addr, host_page, perms);
+#endif
     return state && state->mmu.map_host_page(addr, static_cast<mem::HostAddr>(host_page), perms) ? 1 : 0;
 }
 
 void X86_MemProtect(EmuState* state, uint32_t addr, uint32_t size, uint8_t perms) {
+#if FIBERCPU_GUEST_AARCH64
+    if (state && state->mmu.has_arm_address_space())
+        return AArch64_MemProtect(state, addr, CompatRangeSize(addr, size), perms);
+#endif
     if (state) state->mmu.protect_mapped_range(addr, size, perms);
 }
 
@@ -721,11 +681,18 @@ int X86_EngineAttachMmuForExec(EmuState* state, X86_MmuHandle* mmu) {
     const auto* previous = state->mmu.core_handle();
     // The current dispatch already holds the execution lock for this run.
     if (previous && previous->code_cache.run_options != mmu->core->code_cache.run_options) return 0;
-    return state->mmu.attach_core_for_exec(mmu->core, true) ? 1 : 0;
+    if (!state->mmu.attach_core_for_exec(mmu->core, true)) return 0;
+#if FIBERCPU_GUEST_AARCH64
+    if (previous != mmu->core && state->arm) aarch64::detail::DisableIndirectBranchCache(*state->arm);
+#endif
+    return 1;
 }
 
 void X86_MemUnmap(EmuState* state, uint32_t addr, uint32_t size) {
     if (!state || size == 0) return;
+#if FIBERCPU_GUEST_AARCH64
+    if (state->mmu.has_arm_address_space()) return AArch64_MemUnmap(state, addr, CompatRangeSize(addr, size));
+#endif
     auto host_page_bases = state->mmu.collect_host_page_bases_for_guest_range(addr, size);
     state->mmu.munmap(addr, size);
     state->mmu.invalidate_code_cache_host_pages(host_page_bases);
@@ -733,6 +700,10 @@ void X86_MemUnmap(EmuState* state, uint32_t addr, uint32_t size) {
 
 void X86_MemWrite(EmuState* state, uint32_t addr, const uint8_t* data, uint32_t size) {
     if (!state || !data || size == 0) return;
+#if FIBERCPU_GUEST_AARCH64
+    if (state->mmu.has_arm_address_space())
+        return AArch64_MemWrite(state, addr, data, static_cast<uint32_t>(CompatRangeSize(addr, size)));
+#endif
 
     state->mmu.sync_runtime_tlb_shootdowns();
     [[maybe_unused]] auto runtime_tlb_batch = state->mmu.scoped_runtime_tlb_publish_batch();
@@ -744,6 +715,10 @@ void X86_MemWrite(EmuState* state, uint32_t addr, const uint8_t* data, uint32_t 
 
 void X86_MemRead(EmuState* state, uint32_t addr, uint8_t* val, uint32_t size) {
     if (!state || !val || size == 0) return;
+#if FIBERCPU_GUEST_AARCH64
+    if (state->mmu.has_arm_address_space())
+        return AArch64_MemRead(state, addr, val, static_cast<uint32_t>(CompatRangeSize(addr, size)));
+#endif
 
     state->mmu.sync_runtime_tlb_shootdowns();
     for (uint32_t i = 0; i < size; ++i) {
@@ -754,27 +729,43 @@ void X86_MemRead(EmuState* state, uint32_t addr, uint8_t* val, uint32_t size) {
 }
 
 int X86_MemIsDirty(EmuState* state, uint32_t addr) {
+#if FIBERCPU_GUEST_AARCH64
+    if (state && state->mmu.has_arm_address_space()) return AArch64_MemIsDirty(state, addr);
+#endif
     mem::Property p = state->mmu.get_property(addr);
     return mem::has_property(p, mem::Property::Dirty) ? 1 : 0;
 }
 
 int X86_MemHasSlowWrite(EmuState* state, uint32_t addr) {
+#if FIBERCPU_GUEST_AARCH64
+    if (state && state->mmu.has_arm_address_space()) return AArch64_MemHasSlowWrite(state, addr);
+#endif
     mem::Property p = state->mmu.get_property(addr);
     return mem::has_property(p, mem::Property::ForceWriteSlow) ? 1 : 0;
 }
 
 void* X86_ResolvePtrForRead(EmuState* state, uint32_t addr) {
     if (!state) return nullptr;
+#if FIBERCPU_GUEST_AARCH64
+    if (state->mmu.has_arm_address_space()) return AArch64_ResolvePtrForRead(state, addr);
+#endif
     return state->mmu.resolve_safe_for_read(addr);
 }
 
 void* X86_ResolvePtrForWrite(EmuState* state, uint32_t addr) {
     if (!state) return nullptr;
+#if FIBERCPU_GUEST_AARCH64
+    if (state->mmu.has_arm_address_space()) return AArch64_ResolvePtrForWrite(state, addr);
+#endif
     return state->mmu.resolve_safe_for_write(addr);
 }
 
 size_t X86_CollectMappedPages(EmuState* state, uint32_t addr, uint32_t size, X86_PageMapping* buffer,
                               size_t max_count) {
+#if FIBERCPU_GUEST_AARCH64
+    if (state && state->mmu.has_arm_address_space())
+        return CollectArmMappedPages(state, addr, CompatRangeSize(addr, size), buffer, max_count);
+#endif
     auto* page_dir = state ? state->mmu.page_directory() : nullptr;
     if (!state || !buffer || max_count == 0 || size == 0 || !page_dir) return 0;
 
@@ -820,6 +811,7 @@ size_t X86_CollectMappedPages(EmuState* state, uint32_t addr, uint32_t size, X86
 // Unlike DecodeBlock(..., 1), this has no block-pool allocation. Keep the
 // caller's status, counters, and SMC policy intact (X86_Step resets those at
 // its public API boundary, so it cannot be called from inside X86_Run).
+#if FIBERCPU_GUEST_I386
 static bool ExecuteSingleInstructionOnStack(EmuState* state) {
 #ifdef FIBERCPU_ENABLE_SEQUENCE_PROFILE
     state->sequence_expected_op = nullptr;
@@ -847,10 +839,10 @@ static bool ExecuteSingleInstructionOnStack(EmuState* state) {
     ops.back().next_eip = inst.head.next_eip;
     SetExtKind(&ops.back(), ExtKind::Link);
 
-    alignas(BasicBlock) std::byte block_storage[BasicBlock::CalculateSize({2, 1, 1})];
+    alignas(BasicBlock) std::byte block_storage[BasicBlock::CalculateSize({2, 1})];
     auto* scratch = new (block_storage) BasicBlock;
     scratch->set_start_eip(state->ctx.eip);
-    scratch->WriteOps(BlockSlotLayout::Inspect(state->ctx.eip, ops), ops, state->mmu.invalid_code_block());
+    scratch->WriteOps(BlockSlotLayout::Inspect(ops), ops, state->mmu.invalid_code_block());
     auto* head = scratch->FirstOp();
     auto* previous_block = state->last_block;
     state->last_block = scratch;
@@ -879,6 +871,10 @@ static bool ExecuteSingleInstructionOnStack(EmuState* state) {
 
 int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
     if (!state || g_native_execution_active || state->native_execution_active) return 0;
+#if FIBERCPU_GUEST_AARCH64
+    if (state->mmu.has_arm_address_space()) [[unlikely]]
+        state->mmu.enable_i386_address_space();
+#endif
 #if FIBERCPU_LLVM_JIT
     ScopedLLVMJitExecution jit_execution(*state);
 #endif
@@ -906,7 +902,7 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
 
     // Reset chaining state for this run
     state->last_block = state->mmu.invalid_code_block();
-#if FIBERCPU_BLOCK_COMPILATION
+#if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
     state->llvm_hot_block = nullptr;
     const auto compile_hot_block = [&] {
 #if FIBERCPU_LLVM_JIT
@@ -919,6 +915,9 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
 #endif
 #if FIBERCPU_LLVM_JIT
         CompileHotLLVMBlock(state, block);
+#endif
+#if FIBERCPU_WASM_JIT
+        CompileHotWasmBlock(state, block);
 #endif
     };
 #endif
@@ -972,7 +971,7 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
             state->sequence_history_length = 0;
 #endif
 #if defined(FIBERCPU_ENABLE_BLOCK_PROFILE) || defined(FIBERCPU_ENABLE_HANDLER_PROFILE)
-            block_ptr->exec_count++;
+            block_ptr->ExecCountStorage()++;
 #endif
 
             if (state->last_block->inst_count() > 0) {
@@ -981,7 +980,7 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
             state->last_block = block_ptr;
             if (block_ptr->inst_count() == 0) return;
 
-#if FIBERCPU_BLOCK_COMPILATION
+#if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
             CountLLVMBlockEntry(state, block_ptr, block_ptr->chain);
             compile_hot_block();
 #endif
@@ -1049,6 +1048,10 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
 
         BasicBlock* block_ptr = state->mmu.lookup_cached_block(eip);
         bool use_single_step = false;
+#ifdef ENABLE_TLB_STATS
+        auto& dispatch_stats = state->mmu.dispatch_stats;
+        ++(block_ptr && block_ptr->is_valid() ? dispatch_stats.block_lookup_hits : dispatch_stats.block_lookup_misses);
+#endif
         if (!block_ptr || !block_ptr->is_valid()) {
             block_ptr = ResolveBlockForRunSlow(state, eip, end_eip, block_ptr, &use_single_step);
         }
@@ -1070,7 +1073,7 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
         }
 
         execute_block(block_ptr);
-#if FIBERCPU_BLOCK_COMPILATION
+#if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
         compile_hot_block();
 #endif
         if (state->status != EmuStatus::Running) break;
@@ -1085,26 +1088,46 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
 #ifdef FIBERCPU_ENABLE_HANDLER_PROFILE
     state->current_block_head = nullptr;
 #endif
+#if FIBERCPU_WASM_JIT
+    WasmJitRecordExecutedInsts(total_run_insts);
+#endif
     return 1;
 }
+
+#else
+int X86_Run(EmuState*, uint32_t, uint64_t) { return 0; }
+#endif
+
+#if FIBERCPU_GUEST_AARCH64
+static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, bool block_budget) {
+    if (!state || g_native_execution_active || state->native_execution_active) return step ? -1 : 0;
+    if (!state->mmu.has_arm_address_space()) [[unlikely]]
+        state->mmu.enable_arm_address_space();
+#if FIBERCPU_LLVM_JIT
+    ScopedLLVMJitExecution jit_execution(*state);
+#endif
+    state->mmu.flush_pending_code_cache_before_run();
+    ScopedNativeExecution execution(state);
+    if (!execution) return step ? -1 : 0;
+    return RunArmEngine(*state, end_pc, budget, step, block_budget);
+}
+
+int AArch64_Run(EmuState* state, uint64_t end_pc, uint64_t budget, int step) {
+    return RunArm(state, end_pc, budget, step != 0, false);
+}
+
+int AArch64_RunSlice(EmuState* state, uint64_t budget) { return RunArm(state, 0, budget, false, true); }
+#endif
 
 void X86_GetBlockStats(EmuState* state, X86_BlockStats* stats) {
     if (!state || !stats) return;
 
+    *stats = {};
     const auto& src = state->block_stats;
     stats->block_count = src.block_count;
     stats->total_block_insts = src.total_block_insts;
     std::memcpy(stats->stop_reason_counts, src.stop_reason_counts, sizeof(stats->stop_reason_counts));
     std::memcpy(stats->inst_histogram, src.inst_histogram, sizeof(stats->inst_histogram));
-    stats->block_concat_attempts = src.block_concat_attempts;
-    stats->block_concat_success = src.block_concat_success;
-    stats->block_concat_success_direct_jmp = src.block_concat_success_direct_jmp;
-    stats->block_concat_success_jcc_fallthrough = src.block_concat_success_jcc_fallthrough;
-    stats->block_concat_reject_not_concat_terminal = src.block_concat_reject_not_concat_terminal;
-    stats->block_concat_reject_cross_page = src.block_concat_reject_cross_page;
-    stats->block_concat_reject_size_limit = src.block_concat_reject_size_limit;
-    stats->block_concat_reject_loop = src.block_concat_reject_loop;
-    stats->block_concat_reject_target_missing = src.block_concat_reject_target_missing;
 }
 
 void X86_GetBlockExecStats(EmuState* state, X86_BlockExecStats* stats) {
@@ -1128,10 +1151,11 @@ void X86_GetBlockExecStats(EmuState* state, X86_BlockExecStats* stats) {
     for (const auto& entry : state->mmu.code_cache().block_entries) {
         const BasicBlock* block = entry.block;
         if (!block || block == invalid_block || !block->is_valid() || block->inst_count() == 0) continue;
-        stats->executed_block_entries += block->exec_count;
-        stats->executed_inst_total += block->exec_count * block->inst_count();
-        stats->exec_weighted_histogram[std::min<uint32_t>(block->inst_count(), 64)] += block->exec_count;
-        try_insert_top(block->start_eip(), block->inst_count(), block->exec_count);
+        const auto exec_count = block->ExecCount();
+        stats->executed_block_entries += exec_count;
+        stats->executed_inst_total += exec_count * block->inst_count();
+        stats->exec_weighted_histogram[std::min<uint32_t>(block->inst_count(), 64)] += exec_count;
+        try_insert_top(block->start_eip(), block->inst_count(), exec_count);
     }
 
     stats->exec_weighted_avg_block_insts =
@@ -1272,9 +1296,16 @@ void X86_EmuYield(EmuState* state) {
     if (state) state->status = EmuStatus::Yield;
 }
 
+#if FIBERCPU_GUEST_I386
 int X86_Step(EmuState* state) {
-#if FIBERCPU_LLVM_JIT
+#if FIBERCPU_LLVM_JIT || FIBERCPU_GUEST_AARCH64
     if (!state || g_native_execution_active || state->native_execution_active) return -1;
+#endif
+#if FIBERCPU_GUEST_AARCH64
+    if (state->mmu.has_arm_address_space()) [[unlikely]]
+        state->mmu.enable_i386_address_space();
+#endif
+#if FIBERCPU_LLVM_JIT
     ScopedLLVMJitExecution jit_execution(*state);
     state->mmu.flush_pending_code_cache_before_run();
 #endif
@@ -1309,6 +1340,10 @@ int X86_Step(EmuState* state) {
     return (int)state->status;
 }
 
+#else
+int X86_Step(EmuState*) { return -1; }
+#endif
+
 int X86_GetStatus(EmuState* state) { return (int)state->status; }
 
 // ----------------------------------------------------------------------------
@@ -1329,6 +1364,10 @@ void X86_SetExtendedFaultCallback(EmuState* state, fiberish::FaultHandler handle
 void X86_SetMemHook(EmuState* state, MemHook hook, void* userdata) {
     state->mem_hook = hook;
     state->mem_userdata = userdata;
+#if FIBERCPU_GUEST_AARCH64
+    state->mmu.flush_arm_tlb_for_hook();
+    if (state->arm && hook) aarch64::detail::DisableIndirectBranchCache(*state->arm);
+#endif
 
     if (hook) {
         state->mmu.set_mem_hook(InternalMemHookBridge, state);
@@ -1382,6 +1421,10 @@ int X86_IsExecuting(EmuState* state) { return state && state->native_execution_a
 
 void X86_ResetCodeCacheByRange(EmuState* state, uint32_t addr, uint32_t size) {
     if (!state) return;
+#if FIBERCPU_GUEST_AARCH64
+    if (state->mmu.has_arm_address_space())
+        return AArch64_ResetCodeCacheByRange(state, addr, CompatRangeSize(addr, size));
+#endif
     state->mmu.invalidate_code_cache_range(addr, size);
 }
 
@@ -1463,7 +1506,10 @@ void X86_GetTlbStats(EmuState* state, X86_TlbStats* stats) {
 
 void X86_ResetTlbStats(EmuState* state) {
 #ifdef ENABLE_TLB_STATS
-    if (state) state->mmu.stats.reset();
+    if (state) {
+        state->mmu.stats.reset();
+        state->mmu.dispatch_stats = {};
+    }
 #endif
 }
 
@@ -1481,23 +1527,32 @@ int X86_DumpStats(EmuState* state, char* buffer, size_t buffer_size) {
 #endif
 #ifdef ENABLE_TLB_STATS
     auto& s = state->mmu.stats;
-    int n = snprintf(buffer, buffer_size,
-                     "{\"l1_read_hits\":%llu,\"l1_write_hits\":%llu,"
-                     "\"l2_read_hits\":%llu,\"l2_write_hits\":%llu,"
-                     "\"read_misses\":%llu,\"write_misses\":%llu,"
-                     "\"total_reads\":%llu,\"total_writes\":%llu,"
-                     "\"all_blocks_count\":%zu,\"block_cache_size\":%zu,\"page_to_blocks_size\":%zu,"
-                     "\"code_cache_bytes_requested\":%llu,\"code_cache_limit_bytes\":%llu,"
-                     "\"code_cache_flush_count\":%llu,\"code_cache_generation\":%llu,\"llvm_code_cache_bytes\":%zu,"
-                     "\"jit_arena_used_bytes\":%zu,\"jit_arena_capacity_bytes\":%zu}",
-                     (unsigned long long)s.l1_read_hits, (unsigned long long)s.l1_write_hits,
-                     (unsigned long long)s.l2_read_hits, (unsigned long long)s.l2_write_hits,
-                     (unsigned long long)s.read_misses, (unsigned long long)s.write_misses,
-                     (unsigned long long)s.total_reads, (unsigned long long)s.total_writes,
-                     code_cache.all_blocks.size(), code_cache.CountValidBlocks(), code_cache.page_to_blocks.size(),
-                     (unsigned long long)code_cache.requested_block_bytes,
-                     (unsigned long long)code_cache.block_budget_bytes, (unsigned long long)code_cache.flush_count,
-                     (unsigned long long)code_cache.generation, arena.llvm, arena.total, arena.capacity);
+    const auto& dispatch_stats = state->mmu.dispatch_stats;
+    int n = snprintf(
+        buffer, buffer_size,
+        "{\"l1_read_hits\":%llu,\"l1_write_hits\":%llu,"
+        "\"l2_read_hits\":%llu,\"l2_write_hits\":%llu,"
+        "\"read_misses\":%llu,\"write_misses\":%llu,"
+        "\"total_reads\":%llu,\"total_writes\":%llu,"
+        "\"direct_links\":%llu,\"resolved_links\":%llu,\"cross_page_links\":%llu,\"link_misses\":%llu,"
+        "\"block_lookup_hits\":%llu,\"block_lookup_misses\":%llu,\"block_allocations\":%llu,"
+        "\"block_allocated_bytes\":%llu,\"memory_replays\":%llu,"
+        "\"all_blocks_count\":%zu,\"block_cache_size\":%zu,\"page_to_blocks_size\":%zu,"
+        "\"code_cache_bytes_requested\":%llu,\"code_cache_limit_bytes\":%llu,"
+        "\"code_cache_flush_count\":%llu,\"code_cache_generation\":%llu,\"llvm_code_cache_bytes\":%zu,"
+        "\"jit_arena_used_bytes\":%zu,\"jit_arena_capacity_bytes\":%zu}",
+        (unsigned long long)s.l1_read_hits, (unsigned long long)s.l1_write_hits, (unsigned long long)s.l2_read_hits,
+        (unsigned long long)s.l2_write_hits, (unsigned long long)s.read_misses, (unsigned long long)s.write_misses,
+        (unsigned long long)s.total_reads, (unsigned long long)s.total_writes,
+        (unsigned long long)dispatch_stats.direct_links, (unsigned long long)dispatch_stats.resolved_links,
+        (unsigned long long)dispatch_stats.cross_page_links, (unsigned long long)dispatch_stats.link_misses,
+        (unsigned long long)dispatch_stats.block_lookup_hits, (unsigned long long)dispatch_stats.block_lookup_misses,
+        (unsigned long long)dispatch_stats.block_allocations, (unsigned long long)dispatch_stats.block_allocated_bytes,
+        (unsigned long long)dispatch_stats.memory_replays, code_cache.AllocatedBlockCount(),
+        code_cache.CountValidBlocks(), code_cache.CachedPageCount(),
+        (unsigned long long)code_cache.requested_block_bytes, (unsigned long long)code_cache.block_budget_bytes,
+        (unsigned long long)code_cache.flush_count, (unsigned long long)code_cache.generation, arena.llvm, arena.total,
+        arena.capacity);
     return n;
 #else
     return snprintf(buffer, buffer_size,
@@ -1505,7 +1560,7 @@ int X86_DumpStats(EmuState* state, char* buffer, size_t buffer_size) {
                     "\"code_cache_bytes_requested\":%llu,\"code_cache_limit_bytes\":%llu,"
                     "\"code_cache_flush_count\":%llu,\"code_cache_generation\":%llu,\"llvm_code_cache_bytes\":%zu,"
                     "\"jit_arena_used_bytes\":%zu,\"jit_arena_capacity_bytes\":%zu}",
-                    code_cache.all_blocks.size(), code_cache.CountValidBlocks(), code_cache.page_to_blocks.size(),
+                    code_cache.AllocatedBlockCount(), code_cache.CountValidBlocks(), code_cache.CachedPageCount(),
                     (unsigned long long)code_cache.requested_block_bytes,
                     (unsigned long long)code_cache.block_budget_bytes, (unsigned long long)code_cache.flush_count,
                     (unsigned long long)code_cache.generation, arena.llvm, arena.total, arena.capacity);
@@ -1530,12 +1585,13 @@ size_t X86_GetBlockList(EmuState* state, BasicBlock** buffer, size_t max_count) 
 }
 
 int X86_ReadBlockDump(const BasicBlock* block, X86_BlockDumpHeader* header, X86_BlockDumpOp* ops, uint32_t capacity) {
+#if FIBERCPU_GUEST_I386
     static_assert(sizeof(X86_BlockDumpHeader) == 24);
     static_assert(sizeof(X86_BlockDumpOp) == 32);
     if (!block || !header) return 0;
     const auto count = block->inst_count();
     if (count > capacity || (count && !ops)) return 0;
-    *header = {block->exec_count, block->start_eip(), block->end_eip, count, 0};
+    *header = {block->ExecCount(), block->start_eip(), block->end_eip, count, 0};
     for (uint32_t i = 0; i < count; ++i) {
         const auto op = block->ReadOp(i);
         const auto memory = HasMem(&op) ? (uint64_t{op.ext.data.ea_desc} << 32) | op.ext.data.disp : 0;
@@ -1550,8 +1606,12 @@ int X86_ReadBlockDump(const BasicBlock* block, X86_BlockDumpHeader* header, X86_
                   0};
     }
     return 1;
+#else
+    return 0;
+#endif
 }
 
+#if FIBERCPU_GUEST_I386
 int32_t X86_GetOpIdForHandler(void* handler) {
     auto fn = reinterpret_cast<HandlerFunc>(handler);
 #if FIBERCPU_DYNAMIC_OPERANDS
@@ -1576,6 +1636,20 @@ uint32_t X86_GetTrainingHandlerId(void* handler) {
 uint32_t X86_GetTrainingOperationIdAt(uint32_t index) { return TrainingOperationIdAt(index); }
 
 const char* X86_GetTrainingOperationName(uint32_t id) { return FindTrainingOperationName(id); }
+
+#else
+int32_t X86_GetOpIdForHandler(void*) { return -1; }
+uint32_t X86_GetTrainingHandlerId(void*) { return 0; }
+uint32_t X86_GetTrainingOperationIdAt(uint32_t) { return 0; }
+const char* X86_GetTrainingOperationName(uint32_t) { return nullptr; }
+int32_t X86_GetHandlerCount() { return 0; }
+int32_t X86_GetHandlerId(void*) { return -1; }
+void* X86_GetHandlerById(int32_t) { return nullptr; }
+const char* X86_GetHandlerSymbolById(int32_t) { return nullptr; }
+const char* X86_GetInstructionCatalogHash() { return nullptr; }
+int32_t X86_GetInstructionVariantCount() { return 0; }
+int32_t X86_GetInstructionVariant(int32_t, X86_InstructionVariant*) { return 0; }
+#endif
 
 uint64_t X86_GetLLVMJitBlockCount() {
 #if FIBERCPU_LLVM_JIT
@@ -1612,7 +1686,51 @@ uint64_t X86_GetLinkedPageRegionHitCount() {
 int X86_FinishRun(const X86_RunContext* run, char* error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!run) return 0;
-#if FIBERCPU_LLVM_JIT
+#if FIBERCPU_GUEST_AARCH64
+    if (const auto& profile = run->options->arm_profile) {
+        if (g_native_execution_active) return 0;
+        std::lock_guard guard(profile->mutex);
+        std::ofstream output(profile->path);
+        output << R"({"version":2,"architecture":"aarch64","entries":[)";
+        bool first = true;
+        for (const auto& [word, count] : profile->words) {
+            if (!first) output << ',';
+            first = false;
+            output << R"({"word":)" << word << R"(,"count":)" << count << '}';
+        }
+        output << R"(],"pairs":[)";
+        first = true;
+        for (const auto& [key, count] : profile->pairs) {
+            if (!first) output << ',';
+            first = false;
+            output << R"({"first":)" << (key >> 32) << R"(,"second":)" << static_cast<uint32_t>(key) << R"(,"count":)"
+                   << count << '}';
+        }
+        auto write_sequences = [&](const char* name, const auto& histogram) {
+            output << "],\"" << name << "\":[";
+            bool separator = false;
+            for (const auto& [words, count] : histogram) {
+                if (separator) output << ',';
+                separator = true;
+                output << R"({"words":[)";
+                for (size_t i = 0; i < words.size(); ++i) {
+                    if (i) output << ',';
+                    output << words[i];
+                }
+                output << R"(],"count":)" << count << '}';
+            }
+        };
+        write_sequences("sequences", profile->sequences);
+        write_sequences("blocks", profile->blocks);
+        output << "]}\n";
+        output.close();
+        if (!output) {
+            if (error && error_size) std::snprintf(error, error_size, "Cannot write %s", profile->path.c_str());
+            return 0;
+        }
+    }
+#endif
+#if FIBERCPU_LLVM_JIT && FIBERCPU_GUEST_I386
     if (run->options->profile) {
         std::string diagnostic;
         if (g_native_execution_active) {
@@ -1635,7 +1753,7 @@ int X86_BuildLinkedLLVMBlockCache(const char* profile_path, const char* cache_pa
 
 int X86_BuildLinkedLLVMBlockCacheWithOptions(const char* profile_path, const char* cache_path, uint32_t limit,
                                              const char* opt_level, const char* pass_pipeline) {
-#if FIBERCPU_LLVM_JIT
+#if FIBERCPU_LLVM_JIT && FIBERCPU_GUEST_I386
     return BuildLinkedLLVMBlockCache(profile_path, cache_path, limit, opt_level, pass_pipeline);
 #else
     (void)profile_path;
@@ -1644,6 +1762,67 @@ int X86_BuildLinkedLLVMBlockCacheWithOptions(const char* profile_path, const cha
     (void)opt_level;
     (void)pass_pipeline;
     return -1;
+#endif
+}
+
+void X86_SetWasmJitEnabled(int enabled) {
+#if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
+    SetWasmJitEnabled(enabled != 0);
+#else
+    (void)enabled;
+#endif
+}
+
+int X86_GetWasmJitEnabled(void) {
+#if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
+    return WasmJitEnabled() ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+void X86_SetWasmJitHotThreshold(uint16_t threshold) {
+#if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
+    SetWasmJitHotThreshold(threshold);
+#else
+    (void)threshold;
+#endif
+}
+
+void X86_SetWasmJitPoolSize(uint32_t pool_size) {
+#if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
+    SetWasmJitPoolSize(pool_size);
+#else
+    (void)pool_size;
+#endif
+}
+
+void X86_SetWasmJitStatsEnabled(int enabled) {
+#if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
+    SetWasmJitStatsEnabled(enabled != 0);
+#else
+    (void)enabled;
+#endif
+}
+
+int X86_DumpWasmJitStats(char* buffer, size_t buffer_size) {
+#if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
+    return WasmJitDumpStats(buffer, buffer_size);
+#else
+    if (!buffer || buffer_size == 0) return -1;
+    return std::snprintf(buffer, buffer_size, "{\"enabled\":0}");
+#endif
+}
+
+void X86_ResetWasmJitStats(void) {
+#if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
+    WasmJitResetStats();
+#endif
+}
+
+void X86_ResetWasmJitPool(void) {
+#if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
+    WasmJitResetPool();
 #endif
 }
 

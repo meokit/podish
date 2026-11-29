@@ -7,7 +7,7 @@ slots so execution can resume at the instruction that faulted.
 
 ## Build inputs
 
-CMake uses the trained `3.5m` preset by default. Each preset supplies a set of
+CMake uses the trained `3m` preset by default. Each preset supplies a set of
 fusion recipes and their exact operand shapes. Select
 `FIBERCPU_BAKING_PRESET=custom` to change the individual baking options.
 In a custom build, `FIBERCPU_FUSION_STRATEGY=BASE` selects the legacy
@@ -17,8 +17,8 @@ bindings.
 
 | Default input | Role |
 | --- | --- |
-| [Sequence manifest](../libfibercpu/presets/3.5m/recipes.json) | Orders candidates by their numeric, catalog-assigned operation IDs. |
-| [Fusion operand plan](../libfibercpu/presets/3.5m/fusion-operands.json) | Lists the exact operand shapes to compile for those sequences. |
+| [Sequence manifest](../libfibercpu/presets/3m/recipes.json) | Orders candidates by their numeric, catalog-assigned operation IDs. |
+| [Fusion operand plan](../libfibercpu/presets/3m/fusion-operands.json) | Lists the exact operand shapes to compile for those sequences. |
 | [Instruction catalog](../libfibercpu/src/instruction_catalog.json) | Defines instruction identities, kernel bindings, and eligible family aliases. |
 
 `Podish.PerfTools gen-superopcodes` reads the version 3 manifest and emits
@@ -42,8 +42,7 @@ A match replaces the current entry handler. The matcher steps to the next
 instruction in the decoded array, so another entry can also start a fusion.
 The compiled handler advances by the baked slot widths, including the data slot
 for any two-slot instruction. An entry with no matching operand clone uses the
-scalar binding. Block concat can restore the canonical identities and run
-matching again on the joined instruction array. See
+scalar binding. See
 [superopcodes.cpp](../libfibercpu/src/superopcodes.cpp),
 [the sequence generator](../Podish.PerfTools/Program.SuperopcodeSequences.cs)
 and [bindings.cpp](../libfibercpu/src/bindings.cpp).
@@ -52,8 +51,8 @@ The decoder's reverse lookup relies on distinct handler addresses. For example,
 opposite SUB encodings can produce identical machine code for one pair of
 registers while still requiring different ModRM interpretations. Windows links
 libfibercpu and the NativeAOT CLI with `/OPT:NOICF` to preserve those identities.
-The [block concat regression](../Fiberish.X86.Tests/Regression/BlockConcatTests.cs)
-checks the operand direction after a Jcc fallthrough concat.
+The [conditional branch regression](../Fiberish.X86.Tests/Regression/ConditionalBranchTests.cs)
+checks the operand direction across a Jcc fallthrough.
 
 ## Execution and replay
 

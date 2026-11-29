@@ -37,10 +37,6 @@ static bool CheckCompactSlots(EmuState* state) {
     uint32_t guest_pc = start;
     std::array<DecodedInstruction, std::size(cases) + 1> ops{};
     for (size_t i = 0; i < std::size(cases); ++i) {
-        if (i == 2)
-            guest_pc += 0x1234;
-        if (i == 7)
-            guest_pc -= 0x4567;
         auto bytes = cases[i].bytes;
         DecodedInstTmp decoded{};
         uint16_t opcode = 0;
@@ -58,10 +54,10 @@ static bool CheckCompactSlots(EmuState* state) {
     ops.back().next_eip = guest_pc;
     SetExtKind(&ops.back(), ExtKind::Link);
     constexpr uint8_t count = std::tuple_size_v<decltype(ops)>;
-    alignas(BasicBlock) std::byte storage[BasicBlock::CalculateSize({count, count, count})];
+    alignas(BasicBlock) std::byte storage[BasicBlock::CalculateSize({count, count})];
     auto* block = new (storage) BasicBlock;
     block->set_start_eip(start);
-    block->WriteOps(BlockSlotLayout::Inspect(start, ops), ops, state->mmu.invalid_code_block());
+    block->WriteOps(BlockSlotLayout::Inspect(ops), ops, state->mmu.invalid_code_block());
     for (size_t i = 0; i < std::size(cases); ++i) {
         auto* slot = block->LogicalOp(i);
         const auto got = block->ReadOp(i);
@@ -81,8 +77,7 @@ static bool CheckCompactSlots(EmuState* state) {
         if (HasMem(&expected) && (GetAddressDescriptor(&got) != GetAddressDescriptor(&expected) ||
                                   GetDisplacement(&got) != GetDisplacement(&expected)))
             return false;
-        if (cases[i].separate_immediate &&
-            ((slot + 1)->handler != ForwardMemoryImmediateSlot || GetImm(slot) != GetImm(&expected)))
+        if (cases[i].separate_immediate && ((slot + 1)->handler != nullptr || GetImm(slot) != GetImm(&expected)))
             return false;
         if (GetExtKind(&expected) == ExtKind::ControlFlow) {
             auto* link = slot + 1;
@@ -103,7 +98,7 @@ static bool CheckCompactSlots(EmuState* state) {
 
 static bool CheckMaximalPhysicalSlots(EmuState* state, uint32_t address, std::byte* page) {
     constexpr uint8_t code[] = {0x80, 0x83, 0x78, 0x56, 0x34, 0x12, 0xab};
-    constexpr uint32_t count = 64;
+    constexpr uint32_t count = BlockMax;
     for (unsigned i = 0; i < count; ++i)
         std::memcpy(page + i * sizeof(code), code, sizeof(code));
     state->mmu.reset_code_cache();
@@ -119,7 +114,7 @@ static bool CheckMaximalPhysicalSlots(EmuState* state, uint32_t address, std::by
             block->GetStartEip(slot) != address + i * sizeof(code) || block->GetOpLength(i) != sizeof(code))
             return false;
     }
-    // The branch's second slot stays adjacent even in a full 129-slot block.
+    // The branch's second slot stays adjacent even in a full block.
     std::array<DecodedInstruction, count + 1> ops;
     for (unsigned i = 0; i <= count; ++i)
         ops[i] = block->ReadOp(i);
@@ -131,7 +126,7 @@ static bool CheckMaximalPhysicalSlots(EmuState* state, uint32_t address, std::by
     branch.head.SetLength(sizeof(code));
     FinalizeDecodedInstruction(state, address, opcode, &branch.head);
     ops[0] = branch.head;
-    const auto layout = BlockSlotLayout::Inspect(address, ops);
+    const auto layout = BlockSlotLayout::Inspect(ops);
     auto* storage = state->mmu.try_allocate_block_bytes(BasicBlock::CalculateSize(layout), address);
     if (!storage)
         return false;
@@ -234,6 +229,145 @@ static bool CheckTestBranches() {
     return true;
 }
 
+static bool CheckIntraBlockBranches() {
+    constexpr uint32_t address = 0x8000;
+    TestPageBacking pages;
+    std::unique_ptr<EmuState, decltype(&X86_Destroy)> state(X86_Create(), X86_Destroy);
+    auto* cpu = state.get();
+    if (!pages.MapPage(cpu, address, 7))
+        return false;
+
+    auto prepare = [&](std::span<const uint8_t> code) {
+        X86_ResetAllCodeCache(cpu);
+        X86_MemWrite(cpu, address, code.data(), code.size());
+        cpu->status = EmuStatus::Running;
+        X86_SetEIP(cpu, address);
+        X86_RegWrite(cpu, EAX, 0);
+        X86_RegWrite(cpu, EBX, 0);
+        X86_RegWrite(cpu, ECX, 5);
+        SetArchitecturalEflags(cpu, ZF_MASK);
+    };
+
+    // JZ skips the INC EAX and lands on the retained INC EBX.
+    constexpr uint8_t forward[] = {0x74, 1, 0x40, 0x43};
+    prepare(forward);
+    auto* block = DecodeBlock(cpu, address, address + sizeof(forward), 0);
+    if (!block || block->inst_count() != 3)
+        return false;
+    const auto decoded = block->ReadOp(0);
+    DecodedInstruction generic{};
+    if (!decoded.meta.flags.operand_lowered || block->FirstOp()->BranchSuffix() != 2 ||
+        !block->FirstOp()->HasBranchOperands() || block->FirstOp()->Primary() != address + 3 ||
+        block->NextOp(block->FirstOp()) != block->FirstOp() + 2 ||
+        !RedecodeGenericInstruction(std::span(forward).first(2), decoded, generic))
+        return false;
+    block->set_valid(false);
+    if (DecodeBlock(cpu, address, address + sizeof(forward), 0, block) != block || !block->is_valid())
+        return false;
+    X86_Run(cpu, address + sizeof(forward), 8);
+    if (X86_GetEIP(cpu) != address + sizeof(forward) || X86_RegRead(cpu, EAX) || X86_RegRead(cpu, EBX) != 1)
+        return false;
+
+    // Charge DEC/JNZ each time through the loop and refund the unexecuted
+    // INC EAX at the budget boundary.
+    constexpr uint8_t backward[] = {0x43, 0x49, 0x75, 0xfd, 0x40};
+    for (unsigned prefix : {0u, 1u}) {
+        const auto code = std::span(backward).subspan(1 - prefix);
+        for (unsigned extra : {0u, 1u}) {
+            prepare(code);
+            X86_Run(cpu, address + code.size(), 6 + prefix + extra);
+            if (X86_GetEIP(cpu) != address + prefix || X86_RegRead(cpu, ECX) != 2 - extra || X86_RegRead(cpu, EAX) ||
+                X86_RegRead(cpu, EBX) != prefix)
+                return false;
+        }
+    }
+
+    constexpr uint8_t short_self[] = {0xeb, 0xfe};
+    constexpr uint8_t near_self[] = {0xe9, 0xfb, 0xff, 0xff, 0xff};
+    for (auto code : {std::span<const uint8_t>(short_self), std::span<const uint8_t>(near_self)}) {
+        prepare(code);
+        for (uint64_t budget : {1u, 7u, 100001u}) {
+            X86_Run(cpu, 0, budget);
+            if (X86_GetEIP(cpu) != address || cpu->status != EmuStatus::Stopped)
+                return false;
+        }
+    }
+
+    // Both jumps enter offset 3. It is an absorbed NOP in the first case
+    // and the first immediate byte of MOV EAX in the second.
+    constexpr uint8_t absorbed_nop[] = {0x74, 1, 0x40, 0x90, 0x43};
+    constexpr uint8_t mid_instruction[] = {0x74, 1, 0xb8, 0x90, 0x90, 0x90, 0x90, 0x43};
+    for (auto code : {std::span<const uint8_t>(absorbed_nop), std::span<const uint8_t>(mid_instruction)}) {
+        prepare(code);
+        block = DecodeBlock(cpu, address, address + code.size(), 0);
+        if (!block || block->ReadOp(0).meta.flags.operand_lowered || block->FirstOp()->Primary() != address + 3)
+            return false;
+        X86_Run(cpu, address + code.size(), 8);
+        if (X86_GetEIP(cpu) != address + code.size() || X86_RegRead(cpu, EAX) || X86_RegRead(cpu, EBX) != 1)
+            return false;
+    }
+
+    // TEST EAX,EAX + JNZ rel8 has a stock 3m SuperOpcode. Stop from its
+    // taken edge and verify the deferred flags were committed.
+    constexpr uint8_t fused_exit[] = {0x85, 0xc0, 0x75, 1, 0x43};
+    constexpr uint8_t fused[] = {0x85, 0xc0, 0x75, 0xfc, 0x43};
+    prepare(fused_exit);
+    block = DecodeBlock(cpu, address, address + sizeof(fused_exit), 0);
+    if (!block)
+        return false;
+    const auto inter_block = block->ReadOp(0);
+    prepare(fused);
+    block = DecodeBlock(cpu, address, address + sizeof(fused), 0);
+    if (!block)
+        return false;
+    const auto intra_block = block->ReadOp(0);
+    if (inter_block.meta.flags.operand_lowered) {
+        if (intra_block.handler != inter_block.handler)
+            return false;
+    }
+    X86_RegWrite(cpu, EAX, 1);
+    X86_Run(cpu, address + sizeof(fused), 6);
+    if (X86_GetEIP(cpu) != address || X86_RegRead(cpu, EBX) || (GetArchitecturalEflags(cpu) & ZF_MASK))
+        return false;
+
+    // A restarted read can warm the TLB without consuming its pending
+    // result. Subsequent iterations execute the same op on cold pages.
+    constexpr uint8_t memory_loop[] = {
+        0x03, 0x1e,                // add ebx, [esi]
+        0x81, 0xc6, 0, 0x10, 0, 0, // add esi, 4096
+        0x49,                      // dec ecx
+        0x75, 0xf5,                // jnz start
+    };
+    for (unsigned i = 0; i < 3; ++i) {
+        auto* page = pages.MapPage(cpu, address + (i + 1) * 4096, 3);
+        if (!page)
+            return false;
+        *page = std::byte{static_cast<uint8_t>(1u << i)};
+    }
+    prepare(memory_loop);
+    X86_RegWrite(cpu, ECX, 3);
+    X86_RegWrite(cpu, ESI, address + 4096);
+    X86_Run(cpu, address + sizeof(memory_loop), 16);
+    if (X86_GetEIP(cpu) != address + sizeof(memory_loop) || X86_RegRead(cpu, EBX) != 7)
+        return false;
+
+    // Take a backward edge before changing its displacement on the same
+    // page. The next execution must see the modified forward exit.
+    constexpr uint8_t smc[] = {
+        0x49,                         // dec ecx
+        0x83, 0xf9, 2,                // cmp ecx, 2
+        0x75, 0xfa,                   // jne start
+        0xc6, 0x05, 5, 0x80, 0, 0, 9, // mov byte [address + 5], 9
+        0xeb, 0xf1,                   // jmp start
+    };
+    prepare(smc);
+    X86_RegWrite(cpu, ECX, 4);
+    X86_Run(cpu, address + sizeof(smc), 100);
+    uint8_t displacement = 0;
+    X86_MemRead(cpu, address + 5, &displacement, 1);
+    return X86_GetEIP(cpu) == address + sizeof(smc) && X86_RegRead(cpu, ECX) == 1 && displacement == 9;
+}
+
 static bool CheckWordCompareFlags() {
     struct Case {
         uint16_t dest;
@@ -268,22 +402,22 @@ static bool CheckPendingMemoryReplay(EmuState* state) {
 
     if (state->request_read_and_check_pending<uint32_t>(address, &slots[0]))
         return false;
-    std::memcpy(state->mem_op.read.data.data(), &value, sizeof(value));
-    state->mem_op.read.done = true;
+    std::memcpy(state->mem_op.data.data(), &value, sizeof(value));
+    state->mem_op.done = true;
     if (state->request_read_and_check_pending<uint32_t>(address, &slots[1]))
         return false;
-    std::memcpy(state->mem_op.read.data.data(), &value, sizeof(value));
-    state->mem_op.read.done = true;
+    std::memcpy(state->mem_op.data.data(), &value, sizeof(value));
+    state->mem_op.done = true;
     const auto read = state->request_read_and_check_pending<uint32_t>(address, &slots[1]);
     if (!read || *read != value || state->mem_op_type != PendingMemOp::None)
         return false;
 
     if (state->request_write_and_check_pending(address, value, &slots[0]))
         return false;
-    state->mem_op.write.done = true;
+    state->mem_op.done = true;
     if (state->request_write_and_check_pending(address, value, &slots[1]))
         return false;
-    state->mem_op.write.done = true;
+    state->mem_op.done = true;
     return state->request_write_and_check_pending(address, value, &slots[1]).has_value() &&
            state->mem_op_type == PendingMemOp::None;
 }
@@ -408,16 +542,15 @@ static bool CheckBoundScalarWidths() {
     return true;
 }
 
-static bool CheckMemoryFaultEip(bool write, bool single_step, bool concat = false) {
+static bool CheckMemoryFaultEip(bool write, bool single_step, bool jump_to_access = false) {
     constexpr uint32_t code_address = 0x1000;
     constexpr uint32_t data_address = 0x2000;
-    // INC EDX, optionally followed by a JMP over UD2. The concatenated block
-    // removes the JMP and has a PC discontinuity before the replaying access.
+    // INC EDX, optionally followed by a JMP over UD2 to the faulting access.
     constexpr uint8_t prefix[] = {0x42, 0xeb, 0x02, 0x0f, 0x0b};
     constexpr uint8_t load[] = {0x8b, 0x01, 0x42};
     constexpr uint8_t store[] = {0xc7, 0x01, 0x78, 0x56, 0x34, 0x12, 0x42};
     const auto code = write ? std::span<const uint8_t>(store) : std::span<const uint8_t>(load);
-    const uint32_t prefix_size = concat ? sizeof(prefix) : 1;
+    const uint32_t prefix_size = jump_to_access ? sizeof(prefix) : 1;
     const auto fault_eip = code_address + prefix_size;
     TestPageBacking pages;
     std::unique_ptr<EmuState, decltype(&X86_Destroy)> state(X86_Create(), X86_Destroy);
@@ -447,9 +580,9 @@ static bool CheckMemoryFaultEip(bool write, bool single_step, bool concat = fals
     } else {
         X86_Run(state.get(), fault_eip + static_cast<uint32_t>(code.size()), 16);
     }
-    return (!concat || state->block_stats.block_concat_success_direct_jmp == 1) && fault.count == 1 && fault.matched &&
-           state->status == EmuStatus::Fault && X86_GetEIP(state.get()) == fault_eip &&
-           X86_RegRead(state.get(), EDX) == 1 && state->mem_op_type == PendingMemOp::None;
+    return fault.count == 1 && fault.matched && state->status == EmuStatus::Fault &&
+           X86_GetEIP(state.get()) == fault_eip && X86_RegRead(state.get(), EDX) == 1 &&
+           state->mem_op_type == PendingMemOp::None;
 }
 
 static bool CheckPageLocalBlockCache() {
@@ -524,7 +657,7 @@ int main() {
         }
         return true;
     };
-    bool ok = check(0, 0, 64, address + 64) && check(0, 1, 1, address + 1) &&
+    bool ok = check(0, 0, BlockMax, address + BlockMax) && check(0, 1, 1, address + 1) &&
               check(address + 17, 0, 17, address + 17) && CheckCompactSlots(state);
     if (!CheckBoundScalarWidths()) {
         std::fprintf(stderr, "LEA or immediate MOV width binding failed\n");
@@ -535,8 +668,8 @@ int main() {
         ok = false;
     }
     // Invalid 15-byte prefix sequence at the last available decoded-op slot.
-    std::memset(page + 63, 0x66, 15);
-    ok = check(0, 0, 64, address + 64) && ok;
+    std::memset(page + BlockMax - 1, 0x66, 15);
+    ok = check(0, 0, BlockMax, address + BlockMax) && ok;
     // A one-byte instruction at the end of a page must not fetch the next page.
     page[4095] = std::byte{0x40};
     uint8_t buffer[15]{};
@@ -556,6 +689,19 @@ int main() {
     next[1] = std::byte{0xc0};
     result = FetchAndDecodeInstruction(state, address + 4095, buffer, &decoded, &handler, &raw);
     ok = ok && result == InstructionDecodeResult::Success && raw == 0x8b && decoded.head.GetLength() == 3;
+
+    // Continue past JNE through the last complete instruction on this page.
+    // The split MOV belongs to the next block even with both pages mapped.
+    page[4092] = std::byte{0x75};
+    page[4093] = std::byte{0x01};
+    page[4094] = std::byte{0x40};
+    const auto* continued = DecodeBlock(state, address + 4092, address + 4098, 0);
+    if (!continued || continued->inst_count() != 2 || continued->end_eip != address + 4095 ||
+        continued->FirstOp()->BranchSuffix() != 1) {
+        std::fprintf(stderr, "Conditional fallthrough crossed an executable page\n");
+        ok = false;
+    }
+
     // MOV keeps the canonical handler index until the slot is bound.
     page[0] = std::byte{0x8b};
     page[1] = std::byte{0xc0};
@@ -593,6 +739,10 @@ int main() {
     }
     ok = CheckPendingMemoryReplay(state) && CheckDeadFlagsAcrossReplay() && CheckWordCompareFlags() &&
          CheckTestBranches() && ok;
+    if (!CheckIntraBlockBranches()) {
+        std::fprintf(stderr, "Intra-block branch, budget, revalidation or SMC check failed\n");
+        ok = false;
+    }
     ok = CheckMemoryFaultEip(false, false) && CheckMemoryFaultEip(true, false) && CheckMemoryFaultEip(false, true) &&
          CheckMemoryFaultEip(true, true) && CheckMemoryFaultEip(false, false, true) &&
          CheckMemoryFaultEip(true, false, true) && ok;

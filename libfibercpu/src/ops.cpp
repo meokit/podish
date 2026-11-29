@@ -10,6 +10,56 @@
 
 namespace fiberish {
 
+ATTR_PRESERVE_NONE int64_t ExitIntraBlockBranch(EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit,
+                                                mem::MicroTlbAbiWord utlb_tags, mem::MicroTlbAbiWord utlb_addend,
+                                                uint32_t branch, uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    state->ctx.eip = op->Primary();
+    ATTR_MUSTTAIL return ReturnFromBlock(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                         flags_cache FIBERCPU_PIN_ARGS);
+}
+
+template <IntraBlockDirection Direction, unsigned Condition>
+static ATTR_PRESERVE_NONE int64_t IntraBlockScalarBranch(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                         int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                         mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                         uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    if constexpr (Condition < 16) {
+        if (!CheckConditionFixed<Condition>(flags_cache)) {
+            auto* next = op + 2;
+            ATTR_MUSTTAIL return next->handler(state, next, instr_limit, utlb_tags, utlb_addend, branch,
+                                               flags_cache FIBERCPU_PIN_ARGS);
+        }
+    }
+    ATTR_MUSTTAIL return DispatchIntraBlockBranch<Direction>(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                                             flags_cache FIBERCPU_PIN_ARGS);
+}
+
+template <IntraBlockDirection Direction, size_t... Condition>
+static constexpr auto IntraBlockScalarHandlers(std::index_sequence<Condition...>) {
+    return std::array<HandlerFunc, sizeof...(Condition)>{IntraBlockScalarBranch<Direction, Condition>...};
+}
+
+HandlerFunc IntraBlockScalarHandler(uint16_t opcode, IntraBlockDirection direction) {
+    constexpr auto forward = IntraBlockScalarHandlers<IntraBlockDirection::Forward>(std::make_index_sequence<17>{});
+    constexpr auto backward = IntraBlockScalarHandlers<IntraBlockDirection::Backward>(std::make_index_sequence<17>{});
+    const unsigned condition = opcode == 0xe9 || opcode == 0xeb ? 16 : opcode & 15;
+    return (direction == IntraBlockDirection::Forward ? forward : backward)[condition];
+}
+
+#if FIBERCPU_BLOCK_COMPILATION
+extern "C" ATTR_PRESERVE_NONE int64_t FiberX86ProfiledChain(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                            int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                            mem::MicroTlbAbiWord utlb_addend, uint32_t,
+                                                            uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    // The dispatch thread owns the published entry, including any JIT installation.
+    auto* block = state->last_block;
+    const auto entry = block->entry;
+    CountLLVMBlockEntry(state, block, block->chain);
+    ATTR_MUSTTAIL return entry(state, op, instr_limit, utlb_tags, utlb_addend, std::numeric_limits<uint32_t>::max(),
+                               flags_cache FIBERCPU_PIN_ARGS);
+}
+#endif
+
 extern "C" uint64_t FiberReadRealtimeTsc(const EmuState* state) {
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - state->tsc_start_time)
@@ -65,73 +115,57 @@ static inline bool PerformMemOp(EmuState* state, mem::MicroTLB& utlb, uint32_t a
     }
 }
 
+// Keep the two tail-call entries for the interpreter and the JIT. Both
+// enter the same replay routine, with the pending operation carrying the
+// data and the entry selecting where execution resumes.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline]]
+#endif
+static bool ReplayPendingMemory(EmuState* state, const DecodedOp* op, mem::MicroTLB& utlb, bool restart) {
+    // Alignment faults have already published their fault state.
+    if (state->status != EmuStatus::Running) return false;
+    const auto type = state->mem_op_type;
+    if (type == PendingMemOp::None) return true;
+
+#ifdef ENABLE_TLB_STATS
+    ++state->mmu.dispatch_stats.memory_replays;
+#endif
+    // Publish the faulting EIP before an observer can inspect it.
+    state->sync_eip_to_op_start(op);
+    const bool write = type == PendingMemOp::Write;
+    auto& transfer = state->mem_op;
+    state->can_restart_memory_fault = write ? transfer.can_restart : restart;
+    const bool fault = PerformMemOp(state, utlb, transfer.addr, transfer.size, transfer.data.data(), write);
+    state->can_restart_memory_fault = false;
+    if (!fault) transfer.done = true;
+    return !fault;
+}
+
 template <bool restart>
-ATTR_PRESERVE_NONE int64_t MemoryOpGeneric(EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit,
-                                           mem::MicroTlbAbiWord utlb_tags, mem::MicroTlbAbiWord utlb_addend,
-                                           uint32_t branch, uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+static FORCE_INLINE ATTR_PRESERVE_NONE int64_t MemoryOpGeneric(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                               int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                               mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                               uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
     FIBERCPU_PIN_ASSUME;
     FIBERCPU_PIN_COMMIT(state);
-    mem::MicroTLB utlb = mem::DecodeMicroTlbAbi(utlb_tags, utlb_addend);
-    // An architectural alignment fault has already completed fault setup and
-    // must not restart the same instruction or consume an older pending read.
-    if (state->status != EmuStatus::Running) {
+    auto utlb = mem::DecodeMicroTlbAbi(utlb_tags, utlb_addend);
+    if (!ReplayPendingMemory(state, op, utlb, restart)) {
+        // Fault and SMC exits must expose the flags produced by prior ops.
         CommitFlagsCache(state, flags_cache);
         state->clear_pending_mem_op();
         return instr_limit;
     }
-    // A TLB-only attempt never calls a guest observer. Recover the faulting
-    // instruction's EIP once, before replay can invoke callbacks or fault.
-    if (state->mem_op_type != PendingMemOp::None) state->sync_eip_to_op_start(op);
-    if (state->mem_op_type == PendingMemOp::Read) {
-        auto& mem_op = state->mem_op.read;
-        state->can_restart_memory_fault = restart;
-        const bool fault = PerformMemOp(state, utlb, mem_op.addr, mem_op.size, mem_op.data.data(), false);
-        state->can_restart_memory_fault = false;
-        if (!fault) {
-            mem_op.done = true;
-        } else {
-            // Flags produced by earlier instructions in this block are still
-            // only in the local cache. Commit them before leaving, otherwise the
-            // resumed execution sees stale flags (SMC interception exits here).
-            CommitFlagsCache(state, flags_cache);
-            state->clear_pending_mem_op();
-            return instr_limit;
-        }
-    } else if (state->mem_op_type == PendingMemOp::Write) {
-        auto& mem_op = state->mem_op.write;
-        state->can_restart_memory_fault = mem_op.can_restart;
-        const bool fault = PerformMemOp(state, utlb, mem_op.addr, mem_op.size, mem_op.data.data(), true);
-        state->can_restart_memory_fault = false;
-        if (!fault) {
-            mem_op.done = true;
-        } else {
-            CommitFlagsCache(state, flags_cache);
-            state->clear_pending_mem_op();
-            return instr_limit;
-        }
-    }
-
     mem::EncodeMicroTlbAbi(utlb, utlb_tags, utlb_addend);
-    if constexpr (restart) {
-        // Don't clear mem_op, it's pending for restart
-        ATTR_MUSTTAIL return op->handler(state, op, instr_limit, utlb_tags, utlb_addend, branch,
-                                         flags_cache FIBERCPU_PIN_RESUME);
+    auto* resume = op;
+    if constexpr (!restart) {
+        state->clear_pending_mem_op();
+        resume = state->last_block->NextOp(op);
     }
-
-    state->clear_pending_mem_op();
-    DecodedOp* next_op = state->last_block->NextOp(op);
-    ATTR_MUSTTAIL return next_op->handler(state, next_op, instr_limit, utlb_tags, utlb_addend, branch,
-                                          flags_cache FIBERCPU_PIN_RESUME);
+    ATTR_MUSTTAIL return resume->handler(state, resume, instr_limit, utlb_tags, utlb_addend, branch,
+                                         flags_cache FIBERCPU_PIN_RESUME);
 }
-
-template ATTR_PRESERVE_NONE int64_t MemoryOpGeneric<true>(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
-                                                          int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
-                                                          mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
-                                                          uint64_t flags_cache FIBERCPU_PIN_PARAMS);
-template ATTR_PRESERVE_NONE int64_t MemoryOpGeneric<false>(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
-                                                           int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
-                                                           mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
-                                                           uint64_t flags_cache FIBERCPU_PIN_PARAMS);
 
 ATTR_PRESERVE_NONE int64_t MemoryOpRestart(EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit,
                                            mem::MicroTlbAbiWord utlb_tags, mem::MicroTlbAbiWord utlb_addend,
@@ -161,7 +195,7 @@ static FORCE_INLINE ATTR_PRESERVE_NONE int64_t ChainToKnownBlock(EmuState* RESTR
     DecodedOp* next_head = next_block->FirstOp();
     CountLLVMBlockEntry(state, next_block, next_block->chain);
 #if defined(FIBERCPU_ENABLE_BLOCK_PROFILE) || defined(FIBERCPU_ENABLE_HANDLER_PROFILE)
-    next_block->exec_count++;
+    next_block->ExecCountStorage()++;
 #endif
 #ifdef FIBERCPU_ENABLE_HANDLER_PROFILE
     state->current_block_head = next_head;
@@ -171,24 +205,53 @@ static FORCE_INLINE ATTR_PRESERVE_NONE int64_t ChainToKnownBlock(EmuState* RESTR
                                            std::numeric_limits<uint32_t>::max(), flags_cache FIBERCPU_PIN_RELOAD);
 }
 
-template <unsigned LinkSlot>
+template <unsigned LinkSlot, bool Indirect = false>
 static ATTR_PRESERVE_NONE int64_t ResolveBranchTargetSlowImpl(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
                                                               int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
                                                               mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
                                                               uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
     FIBERCPU_PIN_ASSUME;
     const uint32_t target_eip = branch;
+    if constexpr (Indirect) {
+        if (auto* cache = state->mmu.code_cache().indirect_targets.get()) {
+            auto* target = cache->Slot(target_eip);
+            if (target && target->MatchesChainTarget(target_eip)) {
+#ifdef ENABLE_TLB_STATS
+                auto& stats = state->mmu.dispatch_stats;
+                ++stats.direct_links;
+                stats.cross_page_links += ((state->last_block->start_eip() ^ target_eip) & ~mem::PAGE_MASK) != 0;
+#endif
+                // Keep the monomorphic link intact when other targets recur.
+                state->last_block = target;
+                ATTR_MUSTTAIL return ChainToKnownBlock(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                                       flags_cache FIBERCPU_PIN_RELOAD);
+            }
+        }
+    }
     BasicBlock* next_block = state->mmu.lookup_cached_block(target_eip);
     if (!next_block) next_block = state->mmu.invalid_code_block();
 
     if (!next_block->MatchesChainTarget(target_eip)) {
+#ifdef ENABLE_TLB_STATS
+        ++state->mmu.dispatch_stats.link_misses;
+#endif
         FIBERCPU_PIN_COMMIT(state);
         CommitFlagsCache(state, flags_cache);
         state->ctx.eip = target_eip;
         return instr_limit;
     }
 
+#ifdef ENABLE_TLB_STATS
+    auto& dispatch_stats = state->mmu.dispatch_stats;
+    ++dispatch_stats.resolved_links;
+    dispatch_stats.cross_page_links += ((state->last_block->start_eip() ^ target_eip) & ~mem::PAGE_MASK) != 0;
+#endif
     (op + LinkSlot)->StoreBlockLink(next_block);
+    if constexpr (Indirect) {
+        auto& cache = state->mmu.code_cache().indirect_targets;
+        if (!cache) cache = std::make_unique<mem::CodeCacheState::IndirectBranchCache>();
+        cache->Slot(target_eip) = next_block;
+    }
 
     state->last_block = next_block;
     ATTR_MUSTTAIL return ChainToKnownBlock(state, op, instr_limit, utlb_tags, utlb_addend, branch,
@@ -213,15 +276,22 @@ ATTR_PRESERVE_NONE int64_t ResolveBranchTargetSlowDoubleSlot(EmuState* RESTRICT 
                                                         flags_cache FIBERCPU_PIN_RELOAD);
 }
 
-// Scalar handlers use physical next-slot dispatch. The data slot only forwards the
-// threaded state, and logical traversals skip it.
-ATTR_PRESERVE_NONE int64_t ForwardMemoryImmediateSlot(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
-                                                      int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
-                                                      mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
-                                                      uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
-    auto* next = op + 1;
-    ATTR_MUSTTAIL return next->handler(state, next, instr_limit, utlb_tags, utlb_addend, branch,
-                                       flags_cache FIBERCPU_PIN_ARGS);
+ATTR_PRESERVE_NONE int64_t ResolveIndirectBranchTarget(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                       int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                       mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                       uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    FIBERCPU_PIN_ASSUME;
+    ATTR_MUSTTAIL return ResolveBranchTargetSlowImpl<0, true>(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                                              flags_cache FIBERCPU_PIN_RELOAD);
+}
+
+ATTR_PRESERVE_NONE int64_t ResolveIndirectBranchTargetDoubleSlot(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                                 int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                                 mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                                 uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
+    FIBERCPU_PIN_ASSUME;
+    ATTR_MUSTTAIL return ResolveBranchTargetSlowImpl<1, true>(state, op, instr_limit, utlb_tags, utlb_addend, branch,
+                                                              flags_cache FIBERCPU_PIN_RELOAD);
 }
 
 // Sentinel Handlers

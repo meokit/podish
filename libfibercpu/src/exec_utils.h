@@ -167,6 +167,7 @@ constexpr uint32_t ARITHMETIC_FLAGS_MASK = CF_MASK | PF_MASK | AF_MASK | ZF_MASK
 // Block assembly lowers them before the resulting code is emitted.
 extern "C" uint64_t FiberLLVMWriteArithmeticFlags(uint64_t, uint32_t, uint8_t) __attribute__((const));
 extern "C" uint64_t FiberLLVMWriteLogicalFlags(uint64_t, uint32_t, unsigned) __attribute__((const));
+extern "C" uint64_t FiberLLVMWriteIncDecFlags(uint64_t, uint32_t, unsigned, bool) __attribute__((const));
 extern "C" bool FiberLLVMReadFlag(uint64_t, unsigned) __attribute__((const));
 #endif
 
@@ -617,6 +618,22 @@ FORCE_INLINE MemResult<void> WriteMem(EmuState* state, GprCache& gpr, uint32_t a
     }
 }
 
+// Use only before the instruction has committed any effects. LLVM hands a
+// write miss to the scalar handler, which performs the blocking transaction
+// and computes flags from the original value. A miss must not queue a store
+// that could change the value before the scalar handler reads it.
+template <typename T>
+FORCE_INLINE LogicFlow WriteRestartableRmw(EmuState* state, GprCache& gpr, const DecodedOp* op, uint32_t address,
+                                           T value, mem::MicroTLB* utlb) {
+#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
+    return state->mmu.write<T, true>(address, value, utlb, op) ? LogicFlow::Continue : LogicFlow::ReplayInInterpreter;
+#else
+    return WriteMem<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, address, value, utlb, op)
+               ? LogicFlow::Continue
+               : LogicFlow::ExitOnCurrentEIP;
+#endif
+}
+
 // Resolve the destination once for one attempt at a read-modify-write.
 // A restarted instruction constructs a new operand before consuming its pending read.
 template <AddrModeSpec Form = AddrModeSpec::Dynamic>
@@ -643,6 +660,14 @@ public:
             return {};
         }
         return WriteMem<T, Strategy>(state, gpr, Address(), value, utlb, op);
+    }
+
+    template <typename T>
+    FORCE_INLINE LogicFlow WriteRmw(EmuState* state, GprCache& gpr, const DecodedOp* op, T value,
+                                    mem::MicroTLB* utlb) const {
+        if (!IsRegister()) return WriteRestartableRmw(state, gpr, op, Address(), value, utlb);
+        WriteRegGeneric<T>(state, gpr, Reg(), value);
+        return LogicFlow::Continue;
     }
 
 private:
@@ -755,6 +780,12 @@ FORCE_INLINE T AluAdd(EmuState* state, uint64_t& flags_cache, T dest, T src) {
     if constexpr (UpdateFlags) {
         uint32_t msb_idx = sizeof(T) * 8 - 1;
         T sign_mask = (T)1 << msb_idx;
+#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
+        const uint32_t flags =
+            (res == 0 ? ZF_MASK : 0) | ((res >> msb_idx) ? SF_MASK : 0) | (res < dest ? CF_MASK : 0) |
+            (!((dest ^ src) & sign_mask) && ((dest ^ res) & sign_mask) ? OF_MASK : 0) | ((dest ^ src ^ res) & AF_MASK);
+        WriteArithmeticFlags(flags_cache, flags, static_cast<uint8_t>(res));
+#else
         ClearArithmeticFlags(flags_cache);
         AssignZF(flags_cache, res == 0);
         AssignSF(flags_cache, ((res >> msb_idx) & 1) != 0);
@@ -762,9 +793,12 @@ FORCE_INLINE T AluAdd(EmuState* state, uint64_t& flags_cache, T dest, T src) {
         AssignOF(flags_cache, !((dest ^ src) & sign_mask) && ((dest ^ res) & sign_mask));
         AssignAF(flags_cache, ((dest ^ src ^ res) & AF_MASK) != 0);
         SetParityState(flags_cache, static_cast<uint8_t>(res));
+#endif
     }
     return res;
 }
+
+enum class CompareRelation { UnsignedLess, UnsignedLessEqual, SignedLess, SignedLessEqual };
 
 template <typename T>
 struct SubtractionResultFlags {
@@ -774,6 +808,35 @@ struct SubtractionResultFlags {
 
     FORCE_INLINE Difference GetDifference() const { return Difference(dest) - Difference(src); }
     FORCE_INLINE bool IsZero() const { return dest == src; }
+
+    template <CompareRelation relation>
+    FORCE_INLINE bool Matches() const {
+        using Signed = std::make_signed_t<T>;
+        if constexpr (relation == CompareRelation::UnsignedLess) return dest < src;
+        if constexpr (relation == CompareRelation::UnsignedLessEqual) return dest <= src;
+        if constexpr (relation == CompareRelation::SignedLess)
+            return static_cast<Signed>(dest) < static_cast<Signed>(src);
+        return static_cast<Signed>(dest) <= static_cast<Signed>(src);
+    }
+
+    template <CompareRelation relation>
+    FORCE_INLINE void PackRelation(uint64_t& flags_cache, bool matched) const {
+        constexpr bool inclusive =
+            relation == CompareRelation::UnsignedLessEqual || relation == CompareRelation::SignedLessEqual;
+        constexpr bool signed_relation =
+            relation == CompareRelation::SignedLess || relation == CompareRelation::SignedLessEqual;
+        constexpr T sign_bit = T{1} << (sizeof(T) * 8 - 1);
+        const T result = static_cast<T>(GetDifference());
+        const bool zero = (inclusive ? matched : !matched) && IsZero();
+        const bool less = inclusive ? matched && !zero : matched;
+        const bool negative = (result & sign_bit) != 0;
+        // Signed less is SF != OF; unsigned less is CF. The already-taken edge supplies one of these predicates.
+        const bool overflow = signed_relation ? negative != less : ((dest ^ src) & (dest ^ result) & sign_bit) != 0;
+        const bool borrow = signed_relation ? dest < src : less;
+        const uint32_t flags = (zero ? ZF_MASK : 0) | (negative ? SF_MASK : 0) | (borrow ? CF_MASK : 0) |
+                               (overflow ? OF_MASK : 0) | ((dest ^ src ^ result) & AF_MASK);
+        WriteArithmeticFlags(flags_cache, flags, static_cast<uint8_t>(result));
+    }
 
     FORCE_INLINE void Pack(uint64_t& flags_cache, bool zero) const {
         const Difference difference = GetDifference();
@@ -815,6 +878,21 @@ FORCE_INLINE T AluSub(EmuState* state, uint64_t& flags_cache, T dest, T src) {
     const auto difference = flags.GetDifference();
     if constexpr (UpdateFlags) flags.Pack(flags_cache, difference == 0);
     return static_cast<T>(difference);
+}
+
+template <typename T, bool UpdateFlags = true>
+FORCE_INLINE T AluIncDec(EmuState* state, uint64_t& flags_cache, T dest, bool decrement) {
+#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
+    const T result = decrement ? dest - T{1} : dest + T{1};
+    if constexpr (UpdateFlags) flags_cache = FiberLLVMWriteIncDecFlags(flags_cache, result, sizeof(T) * 8, decrement);
+    return result;
+#else
+    const bool carry = ReadCF(flags_cache);
+    const T result = decrement ? AluSub<T, UpdateFlags>(state, flags_cache, dest, T{1})
+                               : AluAdd<T, UpdateFlags>(state, flags_cache, dest, T{1});
+    if constexpr (UpdateFlags) AssignCF(flags_cache, carry);
+    return result;
+#endif
 }
 
 template <typename T, bool UpdateFlags = true>
@@ -901,12 +979,7 @@ template <typename T, bool UpdateFlags = true>
 inline T AluOr(EmuState* state, uint64_t& flags_cache, T dest, T src) {
     T res = dest | src;
 
-    if constexpr (UpdateFlags) {
-        ClearArithmeticFlags(flags_cache);
-        AssignZF(flags_cache, res == 0);
-        AssignSF(flags_cache, ((res >> (sizeof(T) * 8 - 1)) & 1) != 0);
-        SetParityState(flags_cache, static_cast<uint8_t>(res));
-    }
+    if constexpr (UpdateFlags) SetLogicalResultFlags(flags_cache, res);
     return res;
 }
 
@@ -914,12 +987,7 @@ template <typename T, bool UpdateFlags = true>
 FORCE_INLINE T AluXor(EmuState* state, uint64_t& flags_cache, T dest, T src) {
     T res = dest ^ src;
 
-    if constexpr (UpdateFlags) {
-        ClearArithmeticFlags(flags_cache);
-        AssignZF(flags_cache, res == 0);
-        AssignSF(flags_cache, ((res >> (sizeof(T) * 8 - 1)) & 1) != 0);
-        SetParityState(flags_cache, static_cast<uint8_t>(res));
-    }
+    if constexpr (UpdateFlags) SetLogicalResultFlags(flags_cache, res);
     return res;
 }
 

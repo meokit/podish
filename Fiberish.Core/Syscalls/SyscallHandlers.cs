@@ -323,6 +323,9 @@ public partial class SyscallManager
             case X86SyscallNumbers.setpriority:
                 handled = true;
                 return SysSetPriority(engine, ebx, ecx, edx, esi, edi, ebp);
+            case X86SyscallNumbers.ptrace:
+                handled = true;
+                return ValueTask.FromResult(Ptrace(engine, (PtraceRequest)ebx, (int)ecx, edx, esi));
             case X86SyscallNumbers.personality:
                 handled = true;
                 return SysPersonality(engine, ebx, ecx, edx, esi, edi, ebp);

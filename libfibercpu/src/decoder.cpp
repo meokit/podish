@@ -18,6 +18,9 @@
 #if FIBERCPU_BLOCK_COMPILATION
 #include "jit/block_recipe.h"
 #endif
+#if FIBERCPU_WASM_JIT
+#include "jit/wasm_block_jit.h"
+#endif
 #if FIBERCPU_LINKED_BLOCK_CACHE
 #include "jit/linked_block_cache.h"
 #endif
@@ -390,12 +393,10 @@ InstructionDecodeResult DecodeInstructionBounded(const uint8_t* code, size_t ava
 
     op->SetLength(ptr - start);
 
-    // For these scalar SSE encodings F3 selects the instruction, so it
-    // cannot repeat or change EIP. Keep the legacy repeat boundary otherwise.
-    const bool scalar_single = map == 1 &&
-                               (op->prefixes.all & (prefix::REP | prefix::REPNE | prefix::OPSIZE)) == prefix::REP &&
-                               (opcode == 0x10 || opcode == 0x11 || opcode == 0x58 || opcode == 0x59);
-    bool is_rep = map <= 1 && (op->prefixes.flags.rep || op->prefixes.flags.repne) && !scalar_single;
+    // Legacy REP/REPNE repeat prefixes only apply to map 0 string instructions.
+    // On map 1 (0x0F ...) and extended maps, 0xF2/0xF3 are mandatory opcode
+    // prefixes (SSE/SSE2/SSE3/etc.) and never repeat or modify EIP.
+    bool is_rep = map == 0 && (op->prefixes.flags.rep || op->prefixes.flags.repne);
 
     // Rule 2: Table-based lookup for branching opcodes
     // Access bitmap using map & 1 to ensure safe indexing.
@@ -434,8 +435,8 @@ bool DecodeInstruction(const uint8_t* code, DecodedInstTmp* inst, uint16_t* hand
 }
 
 InstructionDecodeResult FetchAndDecodeInstruction(EmuState* state, uint32_t eip, uint8_t* buffer, DecodedInstTmp* inst,
-                                                  uint16_t* handler_index, uint16_t* raw_opcode,
-                                                  DecodeHandlerMode mode) {
+                                                  uint16_t* handler_index, uint16_t* raw_opcode, DecodeHandlerMode mode,
+                                                  bool stay_on_page) {
     const auto fetch = [&](uint32_t address) -> const std::byte* {
         if (mode == DecodeHandlerMode::Generic) {
             return state->mmu.resolve_safe_for_read(address, mem::Property::Exec);
@@ -458,7 +459,7 @@ InstructionDecodeResult FetchAndDecodeInstruction(EmuState* state, uint32_t eip,
                                            raw_opcode, mode);
     if (result == InstructionDecodeResult::Success) return result;
     std::memcpy(buffer, code, available);
-    if (result != InstructionDecodeResult::NeedMoreBytes) return result;
+    if (result != InstructionDecodeResult::NeedMoreBytes || stay_on_page) return result;
     for (;;) {
         // Bounded decoding returns Invalid rather than requesting a 16th byte.
         code = fetch(eip + static_cast<uint32_t>(available));
@@ -476,12 +477,54 @@ static bool IsDirectRelativeJmpHandlerIndex(uint16_t handler_index) {
     return handler_index == 0xE9 || handler_index == 0xEB;
 }
 
+static bool IsJccHandlerIndex(uint16_t handler_index) {
+    return (handler_index >= 0x70 && handler_index <= 0x7F) || (handler_index >= 0x180 && handler_index <= 0x18F);
+}
+
 static bool IsDirectRelativeJccHandlerIndex(uint16_t handler_index) {
-    return (handler_index >= 0xE0 && handler_index <= 0xE3) || (handler_index >= 0x70 && handler_index <= 0x7F) ||
-           (handler_index >= 0x180 && handler_index <= 0x18F);
+    return (handler_index >= 0xE0 && handler_index <= 0xE3) || IsJccHandlerIndex(handler_index);
 }
 
 static bool IsDirectRelativeCallHandlerIndex(uint16_t handler_index) { return handler_index == 0xE8; }
+
+static bool HasScalarIntraBlockHandler(uint16_t opcode) {
+    return IsJccHandlerIndex(opcode) || IsDirectRelativeJmpHandlerIndex(opcode);
+}
+
+static uint64_t FindIntraBlockBranchTargets(std::span<const DecodedInstTmp> ops, std::span<const uint16_t> opcodes,
+                                            std::span<uint8_t> targets) {
+    static_assert(BlockMax <= 32);
+    uint64_t branches = 0;
+    for (unsigned i = 0; i < opcodes.size(); ++i) {
+        const auto opcode = opcodes[i];
+        if (!HasScalarIntraBlockHandler(opcode)) continue;
+        const auto& op = ops[i].head;
+        if (!HasBranchLinkSlot(op.meta.all) || op.ext.control.relative_width == RelativeBranchWidth::Word) continue;
+        const auto target_eip = GetControlTargetEip(&op);
+        for (unsigned j = 0; j < opcodes.size(); ++j) {
+            const auto& target = ops[j].head;
+            if (target_eip != target.next_eip - target.len) continue;
+            targets[i] = j + 1;
+            branches |= uint64_t{1} << i;
+            break;
+        }
+    }
+    return branches;
+}
+
+static void WriteIntraBlockBranchTargets(BasicBlock& block, std::span<const uint8_t> targets, uint64_t branches) {
+    for (; branches; branches &= branches - 1) {
+        const unsigned ordinal = std::countr_zero(branches);
+        const unsigned target = targets[ordinal] - 1;
+        auto* op = block.LogicalOp(ordinal);
+        const auto physical_delta = block.LogicalOp(target) - op;
+        const int budget_delta = static_cast<int>(target) - static_cast<int>(ordinal) - 1;
+        assert(op->HasBranchOperands() && physical_delta >= INT8_MIN && physical_delta <= INT8_MAX);
+        (op + 1)->intra_block_jump = uint32_t(static_cast<uint8_t>(physical_delta)) |
+                                     (uint32_t(static_cast<uint8_t>(budget_delta)) << 8) |
+                                     (uint32_t(op->BranchSuffix()) << 16);
+    }
+}
 
 static bool UsesBranchCarryingSentinel(uint16_t handler_index, const DecodedInstruction& op) {
     if (handler_index != 0xFF) return false;
@@ -607,20 +650,18 @@ bool RedecodeGenericInstruction(EmuState* state, const DecodedInstruction& publi
 
 static bool BasicBlockMatchesDecodedCandidate(const BasicBlock* candidate, uint32_t start_eip, uint32_t end_eip,
                                               uint32_t inst_count, uint32_t slot_count, BlockTerminalKind terminal_kind,
-                                              uint32_t branch_target_eip, uint32_t fallthrough_eip, bool compare_scalar,
-                                              std::span<const DecodedInstTmp> temp_ops,
+                                              bool compare_scalar, std::span<const DecodedInstTmp> temp_ops,
                                               std::span<const ScalarBindingIndex> binding_indices) {
     if (!candidate || candidate->is_valid()) return false;
     if (candidate->canonical_start_eip() != start_eip || candidate->end_eip != end_eip ||
-        candidate->inst_count() != inst_count || candidate->terminal_kind() != terminal_kind ||
-        candidate->branch_target_eip != branch_target_eip || candidate->fallthrough_eip != fallthrough_eip) {
+        candidate->inst_count() != inst_count || candidate->terminal_kind() != terminal_kind) {
         return false;
     }
 
     for (uint32_t i = 0; i < slot_count; ++i) {
         auto slot = candidate->ReadOp(i);
         if (compare_scalar && i < inst_count) {
-            slot.handler = candidate->UnfusedHandlers()[i];
+            slot.handler = candidate->UnfusedHandler(i);
             slot.meta.flags.operand_lowered = 0;
         }
         auto decoded = temp_ops[i].head;
@@ -642,25 +683,26 @@ BasicBlock* DecodeBlock(EmuState* state, uint32_t start_eip, uint32_t limit_eip,
         if (use_single_step) *use_single_step = true;
         return nullptr;
     }
-    // At most 64 decoded ops, followed by a sentinel. A fault can append a
+    // At most BlockMax decoded ops, followed by a sentinel. A fault can append a
     // synthetic op and sentinel while the loop still has room for an op.
-    constexpr size_t MAX_INSTS = 64;
-    std::array<DecodedInstTmp, MAX_INSTS + 1> op_storage;
+    std::array<DecodedInstTmp, BlockMax + 1> op_storage;
     size_t op_count = 0;
-    std::array<uint16_t, MAX_INSTS> index_storage;
-    std::array<ScalarBindingIndex, MAX_INSTS> binding_storage;
+    std::array<uint16_t, BlockMax> index_storage;
+    std::array<ScalarBindingIndex, BlockMax> binding_storage;
     size_t index_count = 0;
 
     uint32_t current_eip = start_eip;
     uint32_t inst_count = 0;
 
-    uint64_t effective_limit = std::min<uint64_t>(MAX_INSTS, max_insts == 0 ? MAX_INSTS : max_insts);
+    uint64_t effective_limit = std::min<uint64_t>(BlockMax, max_insts == 0 ? BlockMax : max_insts);
 
     // DFE Live Flags - declared here to avoid goto skip error
     uint32_t live_flags = DFE_ALL_FLAGS;
 
     uint32_t end_eip = start_eip;
     bool success = true;
+    constexpr unsigned fallthrough_limit = 2;
+    unsigned continued_branches = 0;
     BlockStopReason stop_reason = BlockStopReason::Unknown;
 
     while (op_count < effective_limit) {
@@ -675,8 +717,9 @@ BasicBlock* DecodeBlock(EmuState* state, uint32_t start_eip, uint32_t limit_eip,
         // to a fresh block without invoking a guest fault resolver speculatively.
         if (op_count != 0) {
             const uint32_t remaining = 0x1000u - (current_eip & 0xFFFu);
-            if (!state->mmu.probe_exec(current_eip) ||
-                (remaining < 15 && !state->mmu.probe_exec(current_eip + remaining))) {
+            if ((continued_branches && ((current_eip ^ start_eip) & ~mem::PAGE_MASK)) ||
+                !state->mmu.probe_exec(current_eip) ||
+                (!continued_branches && remaining < 15 && !state->mmu.probe_exec(current_eip + remaining))) {
                 stop_reason = BlockStopReason::PageCross;
                 break;
             }
@@ -686,7 +729,12 @@ BasicBlock* DecodeBlock(EmuState* state, uint32_t start_eip, uint32_t limit_eip,
         uint16_t handler_index = 0;
         uint16_t raw_opcode = 0;
         const auto decode_result =
-            FetchAndDecodeInstruction(state, current_eip, buf, &inst, &handler_index, &raw_opcode);
+            FetchAndDecodeInstruction(state, current_eip, buf, &inst, &handler_index, &raw_opcode,
+                                      DecodeHandlerMode::Native, continued_branches != 0);
+        if (decode_result == InstructionDecodeResult::NeedMoreBytes) {
+            stop_reason = BlockStopReason::PageCross;
+            break;
+        }
         if (decode_result == InstructionDecodeResult::FetchFault) {
             success = false;
             stop_reason = BlockStopReason::FetchFault;
@@ -752,26 +800,22 @@ BasicBlock* DecodeBlock(EmuState* state, uint32_t start_eip, uint32_t limit_eip,
         binding_storage[op_count] = binding;
         op_storage[op_count++] = inst;
         inst_count++;
-        uint32_t inst_len = inst.head.GetLength();
+        current_eip += inst.head.GetLength();
 
-        // Stop if Control Flow
+        // An undefined instruction reached through fallthrough cannot
+        // execute its suffix, whether decoded explicitly or as a fallback.
+        if (continued_branches && inst.head.handler == g_Handlers[0x10B]) {
+            stop_reason = BlockStopReason::ControlFlow;
+            break;
+        }
         if (IsControlFlow(inst)) {
-            current_eip += inst_len;
-            stop_reason = BlockStopReason::ControlFlow;
-            break;
+            if (!IsJccHandlerIndex(raw_opcode) || continued_branches == fallthrough_limit ||
+                ((current_eip ^ start_eip) & ~mem::PAGE_MASK)) {
+                stop_reason = BlockStopReason::ControlFlow;
+                break;
+            }
+            ++continued_branches;
         }
-
-        // Advance
-        current_eip += inst_len;
-
-        // Stop if Control Flow (checked again on last op? redundancy from original code)
-        if (IsControlFlow(op_storage[op_count - 1])) {
-            stop_reason = BlockStopReason::ControlFlow;
-            break;
-        }
-
-        // Continue across mapped executable pages. The next iteration probes
-        // before decoding so a missing mapping cannot fault this block early.
     }
 
     if (stop_reason == BlockStopReason::Unknown && op_count >= effective_limit) {
@@ -893,6 +937,8 @@ BasicBlock* DecodeBlock(EmuState* state, uint32_t start_eip, uint32_t limit_eip,
 
         // A restart or fault may expose the flags from before the instruction.
         if (HasMem(&op) && flat_idx != 0x8d) reads |= DFE_ALL_FLAGS;  // LEA has no memory access.
+        // The taken edge exposes every flag even if fallthrough overwrites it.
+        if (IsJccHandlerIndex(h_idx)) live_flags |= DFE_ALL_FLAGS;
 
         if (writes != 0 && (writes & live_flags) == 0) op.meta.flags.no_flags = 1;
         live_flags &= ~writes;
@@ -903,9 +949,8 @@ BasicBlock* DecodeBlock(EmuState* state, uint32_t start_eip, uint32_t limit_eip,
 finalize:
     if (!success || op_count == 0) return nullptr;
 
-    // An executable-fetch callback may have invalidated the candidate (or the
-    // source block held by a concatenation builder). The pool is still alive,
-    // but neither the candidate nor the decoded bytes may now be published.
+    // An executable-fetch callback may have invalidated the candidate. The
+    // pool is still alive, but neither the candidate nor the decoded bytes may be published.
     if (state->mmu.code_cache_flush_pending() || state->mmu.code_cache().reset_request_epoch != reset_request_epoch) {
         if (use_single_step) *use_single_step = true;
         return nullptr;
@@ -919,17 +964,13 @@ finalize:
     const auto binding_indices = std::span(binding_storage).first(decoded_inst_count);
 
     BlockTerminalKind terminal_kind = BlockTerminalKind::None;
-    uint32_t branch_target_eip = 0;
-    uint32_t fallthrough_eip = end_eip;
     if (decoded_inst_count != 0 && index_count != 0) {
         const uint16_t last_handler_index = index_storage[index_count - 1];
         const DecodedInstruction& last_op = op_storage[decoded_inst_count - 1].head;
         if (IsDirectRelativeJmpHandlerIndex(last_handler_index)) {
             terminal_kind = BlockTerminalKind::DirectJmpRel;
-            branch_target_eip = GetControlTargetEip(&last_op);
         } else if (IsDirectRelativeJccHandlerIndex(last_handler_index)) {
             terminal_kind = BlockTerminalKind::DirectJccRel;
-            branch_target_eip = GetControlTargetEip(&last_op);
         } else if (last_op.meta.flags.is_control_flow) {
             terminal_kind = BlockTerminalKind::OtherControlFlow;
         }
@@ -937,12 +978,13 @@ finalize:
 
     const auto matches_candidate = [&](bool compare_scalar) {
         return BasicBlockMatchesDecodedCandidate(invalidated_candidate, start_eip, end_eip, inst_count, slot_count,
-                                                 terminal_kind, branch_target_eip, fallthrough_eip, compare_scalar,
-                                                 std::span(op_storage.data(), op_count), binding_indices);
+                                                 terminal_kind, compare_scalar, std::span(op_storage.data(), op_count),
+                                                 binding_indices);
     };
-    const bool candidate_has_jit = invalidated_candidate && invalidated_candidate->has_unfused_handlers &&
+    const bool candidate_has_jit = invalidated_candidate && invalidated_candidate->HasUnfusedHandlers() &&
                                    invalidated_candidate->entry != invalidated_candidate->FirstOp()->handler;
     uint16_t hot_count = 0;
+    auto unfused = BlockHandlerStorage::None;
 #if FIBERCPU_BLOCK_COMPILATION
     if (candidate_has_jit && matches_candidate(true)) {
         invalidated_candidate->Revalidate();
@@ -950,19 +992,47 @@ finalize:
     }
     hot_count = decoded_inst_count ? block_recipe::HotThreshold(*state) : 0;
     if (hot_count && candidate_has_jit) hot_count = 1;
-    std::array<HandlerFunc, MAX_INSTS> scalar_handlers;
+    std::array<HandlerFunc, BlockMax> scalar_handlers;
     if (hot_count) {
-        for (uint32_t i = 0; i < decoded_inst_count; ++i) scalar_handlers[i] = scalar_ops[i].handler;
+        // Runtime registrations have no generated scalar binding index.
+        const bool indexed = std::ranges::find(binding_indices, ScalarBindingIndex::Unknown) == binding_indices.end();
+        unfused = indexed ? BlockHandlerStorage::Indexed : BlockHandlerStorage::Pointers;
+        if (!indexed)
+            for (uint32_t i = 0; i < decoded_inst_count; ++i) scalar_handlers[i] = scalar_ops[i].handler;
+    }
+#elif FIBERCPU_WASM_JIT
+    hot_count = decoded_inst_count ? WasmJitHotThreshold(*state) : 0;
+#endif
+    std::array<uint8_t, BlockMax> branch_targets{};
+    uint64_t intra_branches = 0;
+#if !defined(FIBERCPU_ENABLE_BLOCK_PROFILE) && !defined(FIBERCPU_ENABLE_HANDLER_PROFILE) && \
+    !defined(FIBERCPU_ENABLE_SEQUENCE_PROFILE)
+    // JIT entry counting and the profiling builds depend on the normal
+    // dispatch edges. Blocks built for them retain the original handlers.
+    if (!hot_count) {
+        intra_branches = FindIntraBlockBranchTargets(
+            std::span(op_storage).first(decoded_inst_count),
+            std::span(index_storage).first(std::min<size_t>(decoded_inst_count, index_count)), branch_targets);
     }
 #endif
-    ApplySuperOpcodesToBlockOps(scalar_ops, decoded_inst_count, false, binding_indices);
+    ApplySuperOpcodesToBlockOps(scalar_ops, decoded_inst_count, binding_indices);
+    if (intra_branches) {
+        for (uint64_t branches = intra_branches; branches; branches &= branches - 1) {
+            const unsigned i = std::countr_zero(branches);
+            const auto opcode = index_storage[i];
+            const auto direction = branch_targets[i] - 1 > static_cast<int>(i) ? IntraBlockDirection::Forward
+                                                                               : IntraBlockDirection::Backward;
+            scalar_ops[i].handler = IntraBlockScalarHandler(opcode, direction);
+            scalar_ops[i].meta.flags.operand_lowered = 1;
+        }
+    }
     if (!candidate_has_jit && matches_candidate(false)) {
         invalidated_candidate->Revalidate();
         return invalidated_candidate;
     }
 
     const std::span<const DecodedInstruction> final_ops(scalar_ops, slot_count);
-    const auto layout = BlockSlotLayout::Inspect(start_eip, final_ops);
+    const auto layout = BlockSlotLayout::Inspect(final_ops);
     bool retain_region_context = false;
 #if FIBERCPU_LLVM_JIT
     retain_region_context = hot_count && LLVMPageRegionsEnabled(*state);
@@ -970,7 +1040,18 @@ finalize:
 #if FIBERCPU_LINKED_BLOCK_CACHE
     retain_region_context |= hot_count && LinkedPageRegionsEnabled();
 #endif
-    size_t alloc_size = BasicBlock::CalculateSize(layout, hot_count != 0, retain_region_context);
+    bool weighted_profile = false;
+#if FIBERCPU_LLVM_JIT
+    weighted_profile = hot_count && LLVMWeightedProfileEnabled(*state);
+#endif
+#if defined(FIBERCPU_ENABLE_BLOCK_PROFILE) || defined(FIBERCPU_ENABLE_HANDLER_PROFILE)
+    const bool retain_exec_count = true;
+#elif FIBERCPU_LLVM_JIT
+    const bool retain_exec_count = weighted_profile || (hot_count && LLVMJitTraceEnabled());
+#else
+    const bool retain_exec_count = false;
+#endif
+    size_t alloc_size = BasicBlock::CalculateSize(layout, unfused, retain_region_context, retain_exec_count);
     void* mem = state->mmu.try_allocate_block_bytes(alloc_size, start_eip);
     if (!mem) {
         if (use_single_step) *use_single_step = true;
@@ -983,21 +1064,22 @@ finalize:
     block->set_valid(true);
     block->end_eip = end_eip;
     block->set_inst_count(inst_count);
-    block->exec_count = 0;
-    block->branch_target_eip = branch_target_eip;
-    block->fallthrough_eip = fallthrough_eip;
     block->set_terminal_kind(terminal_kind);
     block->chain.llvm_hot_count = hot_count;
-#if FIBERCPU_LLVM_JIT
-    block->chain.weighted_profile = hot_count && LLVMWeightedProfileEnabled(*state);
-#endif
-    block->has_unfused_handlers = hot_count != 0;
+    block->chain.weighted_profile = weighted_profile;
+    block->unfused_storage = unfused;
     block->chain.has_region_context = retain_region_context;
+    block->chain.has_exec_count = retain_exec_count;
 
-    block->WriteOps(layout, final_ops, state->mmu.invalid_code_block(), false, binding_indices);
+    block->WriteOps(layout, final_ops, state->mmu.invalid_code_block(), binding_indices);
+    if (intra_branches) WriteIntraBlockBranchTargets(*block, branch_targets, intra_branches);
     if (retain_region_context) block->SetRegionContext(nullptr);
+    if (retain_exec_count) block->ExecCountStorage() = 0;
 #if FIBERCPU_BLOCK_COMPILATION
-    if (hot_count) std::copy_n(scalar_handlers.data(), decoded_inst_count, block->UnfusedHandlers());
+    if (unfused == BlockHandlerStorage::Indexed)
+        std::ranges::copy(binding_indices, block->UnfusedIndices());
+    else if (unfused == BlockHandlerStorage::Pointers)
+        std::copy_n(scalar_handlers.data(), decoded_inst_count, reinterpret_cast<HandlerFunc*>(block->UnfusedFooter()));
 #endif
 
     return block;
@@ -1006,6 +1088,19 @@ finalize:
 // ----------------------------------------------------------------------------
 // BasicBlock Implementation
 // ----------------------------------------------------------------------------
+
+HandlerFunc BasicBlock::UnfusedHandler(size_t ordinal) const {
+    assert(HasUnfusedHandlers());
+    return unfused_storage == BlockHandlerStorage::Indexed
+               ? ScalarBindingHandler(UnfusedIndices()[ordinal])
+               : reinterpret_cast<const HandlerFunc*>(UnfusedFooter())[ordinal];
+}
+
+uint32_t BasicBlock::UnfusedTrainingId(size_t ordinal) const {
+    if (unfused_storage == BlockHandlerStorage::Indexed)
+        return TrainingOperationIdAt(static_cast<BlockHandlerIndex>(UnfusedIndices()[ordinal]) - 1u);
+    return FindScalarTrainingId(UnfusedHandler(ordinal));
+}
 
 namespace {
 
@@ -1029,48 +1124,33 @@ uint64_t PackOperand(const DecodedInstruction& op) {
 
 }  // namespace
 
-BlockSlotLayout BlockSlotLayout::Inspect(uint32_t start_eip, std::span<const DecodedInstruction> ops) {
-    assert(!ops.empty() && ops.size() <= 65);
-    BlockSlotLayout layout{static_cast<uint8_t>(ops.size()), 0, 0};
-    auto expected = start_eip;
+BlockSlotLayout BlockSlotLayout::Inspect(std::span<const DecodedInstruction> ops) {
+    assert(!ops.empty() && ops.size() <= BlockMax + 1);
+    BlockSlotLayout layout{static_cast<uint8_t>(ops.size()), 0};
     for (const auto& op : ops.first(ops.size() - 1)) {
-        if (op.next_eip - op.len != expected) ++layout.anchor_count;
-        expected = op.next_eip;
         if (HasExtraOperandSlot(op.meta.all, op.prefixes.all, GetImm(&op))) ++layout.data_slot_count;
     }
     return layout;
 }
 
 void BasicBlock::WriteOps(BlockSlotLayout layout, std::span<const DecodedInstruction> ops, BasicBlock* invalid,
-                          bool preserve_handlers, std::span<const ScalarBindingIndex> binding_indices) {
+                          std::span<const ScalarBindingIndex> binding_indices) {
+    static_assert(BlockMax - 1 <= DecodedOp::kBranchSuffixMask);
     slot_count = static_cast<uint8_t>(layout.PhysicalSlotCount());
     sentinel_slot_index = slot_count - 1;
     set_inst_count(layout.logical_slot_count - 1);
     link_only_return_prefixes = 0;
-    anchor_count = layout.anchor_count;
     sentinel_eip = ops.back().next_eip;
 
-    const auto anchor_offset = AnchorOffset();
-    auto* anchors =
-        anchor_count ? reinterpret_cast<uint64_t*>(reinterpret_cast<std::byte*>(this) + anchor_offset) : nullptr;
-    auto* adjustments = anchors ? reinterpret_cast<uint32_t*>(anchors + 1) : nullptr;
-    auto* data_mask = HasDataSlots() ? const_cast<BlockDataSlotMask*>(DataSlotMask()) : nullptr;
-    if (data_mask) *data_mask = {};
-    if (anchors) *anchors = 0;
+    uint64_t data_mask = 0;
     uint16_t offset = 0;
-    uint32_t expected = start_eip();
     auto* ends = const_cast<uint16_t*>(PCEnds());
     uint32_t physical_index = 0;
     for (unsigned i = 0; i < inst_count(); ++i) {
         const auto& op = ops[i];
         const uint64_t bit = uint64_t{1} << i;
-        if (op.next_eip - op.len != expected) {
-            *anchors |= bit;
-            *adjustments++ = op.next_eip - op.len - (start_eip() + offset);
-        }
         offset += op.len;
         ends[i] = offset;
-        expected = op.next_eip;
         auto& slot = FirstOp()[physical_index++];
         if (fiberish::IsLinkOnlyReturn(op.meta.all)) {
             assert(i + 1 == inst_count() && !op.prefixes.flags.lock);
@@ -1079,30 +1159,28 @@ void BasicBlock::WriteOps(BlockSlotLayout layout, std::span<const DecodedInstruc
         } else {
             slot.payload = PackOperand(op);
         }
-        HandlerFunc target = op.handler;
-        if (!preserve_handlers) {
-            const auto index = binding_indices.empty() ? ScalarBindingIndex::Unknown : binding_indices[i];
-            const auto binding = BindScalarHandler(op, index);
-            if (binding.handler) target = binding.handler;
-        }
-        slot.SetDispatchHandler(target);
+        const auto index = binding_indices.empty() ? ScalarBindingIndex::Unknown : binding_indices[i];
+        const auto binding = BindScalarHandler(op, index);
+        slot.handler = binding.handler ? binding.handler : op.handler;
         const bool branch_link = HasBranchLinkSlot(op.meta.all);
         const bool memory_immediate = compact_imm::NeedsSeparateSlot(op);
         if (branch_link || memory_immediate) {
-            data_mask->logical |= bit;
-            data_mask->physical[physical_index / 64] |= uint64_t{1} << (physical_index % 64);
+            data_mask |= bit;
             auto& data = FirstOp()[physical_index++];
+            data.handler = nullptr;
             if (branch_link) {
-                data.SetDispatchHandler(nullptr);
+                slot.payload |= uint64_t{DecodedOp::BranchSuffixAfter(inst_count(), i)}
+                                << DecodedOp::kBranchSuffixShift;
                 data.StoreBlockLink(invalid);
             } else {
-                data.SetDispatchHandler(ForwardMemoryImmediateSlot);
                 data.payload = GetImm(&op);
             }
         }
     }
     assert(physical_index == sentinel_slot_index);
-    Sentinel()->SetDispatchHandler(ops.back().handler);
+    if (HasDataSlots())
+        *reinterpret_cast<uint64_t*>(reinterpret_cast<std::byte*>(this) + DataSlotMaskOffset()) = data_mask;
+    Sentinel()->handler = ops.back().handler;
     entry = FirstOp()->handler;
     SetFallthroughLink(invalid);
 }
@@ -1110,7 +1188,7 @@ void BasicBlock::WriteOps(BlockSlotLayout layout, std::span<const DecodedInstruc
 DecodedInstruction BasicBlock::ReadOp(size_t slot) const {
     const auto& op = *LogicalOp(slot);
     DecodedInstruction result{};
-    result.handler = op.OriginalHandler();
+    result.handler = op.handler;
     result.next_eip = GetNextEip(slot);
     if (slot == inst_count()) {
         SetExtKind(&result, ExtKind::Link);
@@ -1125,7 +1203,7 @@ DecodedInstruction BasicBlock::ReadOp(size_t slot) const {
         return result;
     }
     // Runtime handlers get a bound constant. Only the decoded snapshot
-    // needs the original encoding for concatenation, re-decode and export.
+    // needs the original encoding for re-decode and export.
     result.modrm = uint8_t(op.payload >> DecodedOp::kModRMShift);
     if (op.HasBranchOperands()) result.modrm &= 7;
     result.prefixes = op.GetPrefixes();
@@ -1154,19 +1232,6 @@ DecodedInstruction BasicBlock::ReadOp(size_t slot) const {
         result.ext.data.imm = op.Primary();
     }
     return result;
-}
-
-void BasicBlock::Invalidate() {
-    if (!is_valid()) return;
-#if FIBERCPU_LLVM_JIT
-    if (chain.jit_execution_profile) {
-        TraceLLVMJitRetirement(*this);
-        chain.jit_execution_profile = false;
-    }
-#endif
-    set_valid(false);
-    ++invalidation_revision;
-    // No unlinking needed because chained exits validate the cached block header on dispatch.
 }
 
 void BasicBlock::Revalidate() { set_valid(true); }

@@ -3,6 +3,7 @@
 #if FIBERCPU_LLVM_JIT
 #include "jit/executable_arena.h"
 #include "jit/llvm_block_jit.h"
+#include "mem/page_region.h"
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
@@ -28,6 +29,7 @@ namespace {
 constexpr uint32_t code_address = 0x10000;
 constexpr uint32_t data_address = 0x20000;
 constexpr int ss_segment = 2;
+constexpr size_t kStatsBufferSize = 2048; // Include the dispatch counters when ENABLE_TLB_STATS is set.
 class State {
 public:
     explicit State(EmuState* cpu)
@@ -324,7 +326,7 @@ bool VerifyFlagConsumers(bool enabled) {
     return true;
 }
 
-bool VerifyGenericConcat(bool enabled) {
+bool VerifyGenericAcrossJump(bool enabled) {
     // MOVSX EDX, CX; NOP; JMP past UD2; ADD EDX, -1; LEA EAX, [EDX+8]; MOVZX ESI, AL.
     constexpr uint8_t code[] = {0x0f, 0xbf, 0xd1, 0x90, 0xeb, 2,    0x0f, 0x0b, 0x83,
                                 0xc2, 0xff, 0x8d, 0x42, 8,    0x0f, 0xb6, 0xf0};
@@ -337,13 +339,16 @@ bool VerifyGenericConcat(bool enabled) {
         X86_RegRead(state.get(), 6) != 6)
         return false;
     auto* block = FindCompiledBlock(state.get());
+    const auto* target = FindCompiledBlock(state.get(), code_address + 8);
     if (!enabled)
-        return block == nullptr;
-    if (!block || block->inst_count() != 4 || block->GetOpLength(0) != 4)
+        return !block && !target;
+    if (!block || block->inst_count() != 2 || block->GetOpLength(0) != 4 ||
+        X86_GetOpIdForHandler(reinterpret_cast<void*>(block->FirstOp()->handler)) != 0x1bf || !target ||
+        target->inst_count() != 3)
         return false;
-    const int32_t opcodes[] = {0x1bf, 0x83, 0x8d, 0x1b6};
+    const int32_t opcodes[] = {0x83, 0x8d, 0x1b6};
     for (unsigned i = 0; i < std::size(opcodes); ++i) {
-        if (X86_GetOpIdForHandler(reinterpret_cast<void*>(block->LogicalOp(i)->handler)) != opcodes[i])
+        if (X86_GetOpIdForHandler(reinterpret_cast<void*>(target->LogicalOp(i)->handler)) != opcodes[i])
             return false;
     }
     return true;
@@ -746,6 +751,69 @@ bool VerifyCallReturn(bool enabled) {
            X86_RegRead(state.get(), 4) == data_address + 32 && HasCompiledEntry(state.get()) == enabled;
 }
 
+bool VerifyPolymorphicIndirectLinks() {
+    // Group 5 uses the sentinel link, RET uses its own slot, and RET imm16
+    // keeps the immediate in the first slot and the link in the second.
+    constexpr std::array<std::array<uint8_t, 3>, 3> sources{{{0xff, 0xe0}, {0xc3}, {0xc2, 4, 0}}};
+    constexpr std::array lengths{2u, 1u, 3u};
+    constexpr uint32_t first = code_address + 0x3000;
+    constexpr uint32_t second = code_address + 0x8000;
+    constexpr uint32_t collision = first + 0x100000;
+    constexpr uint32_t stack = data_address + 32;
+
+    for (size_t form = 0; form < sources.size(); ++form) {
+        auto state = LoadCode(sources[form].data(), lengths[form]);
+        state.MapPage(data_address, 3);
+        const auto add_target = [&](uint32_t target, uint8_t output) {
+            state.MapPage(target, 7);
+            const uint8_t code[]{0xb9, output, 0, 0, 0}; // MOV ECX, output
+            X86_MemWrite(state.get(), target, code, sizeof(code));
+            X86_SetEIP(state.get(), target);
+            return X86_Run(state.get(), target + sizeof(code), 1) && X86_RegRead(state.get(), 1) == output;
+        };
+        const auto run_source = [&](uint32_t target, uint32_t output) {
+            X86_SetEIP(state.get(), code_address);
+            X86_RegWrite(state.get(), 0, target);
+            X86_RegWrite(state.get(), 1, 0);
+            X86_RegWrite(state.get(), 4, stack);
+            X86_MemWrite(state.get(), stack, reinterpret_cast<const uint8_t*>(&target), sizeof(target));
+            const uint32_t expected_esp = stack + (form == 0 ? 0 : form == 1 ? 4 : 8);
+            return X86_Run(state.get(), target + 5, 2) && X86_GetEIP(state.get()) == target + 5 &&
+                   X86_RegRead(state.get(), 1) == output && X86_RegRead(state.get(), 4) == expected_esp;
+        };
+        const auto linked_target = [&] {
+            std::vector<BasicBlock*> blocks(X86_GetBlockCount(state.get()));
+            X86_GetBlockList(state.get(), blocks.data(), blocks.size());
+            for (auto* block : blocks) {
+                if (!block->MatchesChainTarget(code_address))
+                    continue;
+                auto* link = form == 0 ? block->Sentinel() : block->FirstOp() + (form == 2);
+                return link->LoadBlockLink()->start_eip();
+            }
+            return uint32_t{0};
+        };
+
+        if (!add_target(first, 11) || !add_target(second, 22) || !add_target(collision, 33) || !run_source(first, 11) ||
+            !run_source(second, 22) || linked_target() != second || !run_source(first, 11) ||
+            linked_target() != second || !run_source(collision, 33) || !run_source(first, 11) ||
+            linked_target() != first)
+            return false;
+
+        // Remapping a cached target must invalidate the IBTC hit while the
+        // old decoded block is still allocated.
+        if (!run_source(second, 22) || linked_target() != first)
+            return false;
+        X86_MemUnmap(state.get(), second, 4096);
+        if (!add_target(second, 44) || !run_source(second, 44) || linked_target() != second)
+            return false;
+
+        X86_ResetAllCodeCache(state.get());
+        if (!run_source(first, 11) || !run_source(second, 44))
+            return false;
+    }
+    return true;
+}
+
 bool VerifyTsc(bool enabled) {
     constexpr uint8_t code[] = {0x0f, 0x31, 0x89, 0xc3, 0x0f, 0x31}; // RDTSC; MOV EBX, EAX; RDTSC
     for (int mode = 0; mode < 2; ++mode) {
@@ -811,6 +879,48 @@ bool VerifyUncompiledSuffix() {
     return hot == first && hot->LogicalOp(2)->handler == suffix;
 }
 
+bool VerifyBranchBeforeUncompiledSuffix() {
+    constexpr uint32_t target = code_address + 0x40;
+    constexpr uint32_t end = code_address + 0x80;
+    constexpr uint8_t prefix[] = {0x83, 0xfa, 1, 0x74, 59}; // CMP EDX,1; JE target
+    constexpr uint8_t locked[] = {0xf0, 0x83, 0x0e, 0};     // LOCK OR dword [ESI],0
+    constexpr uint8_t target_code[] = {0x43, 0xeb, 61};     // INC EBX; JMP end
+    std::array states{State{nullptr}, State{nullptr}};
+    for (size_t i = 0; i < states.size(); ++i) {
+        std::array<uint8_t, 4096> bytes{};
+        auto* after_lock = std::ranges::copy(locked, std::ranges::copy(prefix, bytes.begin()).out).out;
+        if (i)
+            *after_lock++ = 0x45; // INC EBP gives the same LLVM prefix a different decoded block budget.
+        *after_lock++ = 0xeb;
+        *after_lock = static_cast<uint8_t>(-(after_lock - bytes.begin() + 1));
+        std::ranges::copy(target_code, bytes.begin() + (target - code_address));
+        auto& state = states[i];
+        state = LoadCode(bytes.data(), bytes.size());
+        auto* cpu = state.get();
+        X86_RegWrite(cpu, 2, 1);
+        for (int warm = 0; warm < 5; ++warm) {
+            X86_SetEIP(cpu, code_address);
+            if (!X86_Run(cpu, 0, 2) || X86_GetEIP(cpu) != target) {
+                std::fprintf(stderr, "Branch before native suffix %zu, warm %d: EIP=%x\n", i, warm, X86_GetEIP(cpu));
+                return false;
+            }
+        }
+        const auto* block = FindCompiledBlock(cpu);
+        if (!block || block->start_eip() != code_address || block->inst_count() != 4 + i) {
+            std::fprintf(stderr, "Branch before native suffix %zu: compiled=%d, count=%u\n", i, block != nullptr,
+                         block ? block->inst_count() : 0);
+            return false;
+        }
+        X86_SetEIP(cpu, code_address);
+        if (!X86_Run(cpu, 0, 3) || X86_GetEIP(cpu) != end || X86_RegRead(cpu, 3) != 1) {
+            std::fprintf(stderr, "Branch before native suffix %zu: EIP=%x, EBX=%u\n", i, X86_GetEIP(cpu),
+                         X86_RegRead(cpu, 3));
+            return false;
+        }
+    }
+    return true;
+}
+
 bool VerifyCodeReuse() {
     const auto* mode = std::getenv("FIBERCPU_LLVM_JIT");
     const bool exact = !mode || std::strcmp(mode, "generic") != 0;
@@ -858,7 +968,7 @@ bool VerifyCodeReuse() {
 }
 
 uint64_t ReadJitCacheBytes(EmuState* state) {
-    char stats[512];
+    char stats[kStatsBufferSize];
     X86_DumpStats(state, stats, sizeof(stats));
     constexpr char key[] = "\"llvm_code_cache_bytes\":";
     const char* field = std::strstr(stats, key);
@@ -877,7 +987,7 @@ bool VerifyPackedArena() {
         X86_ConfigureCodeCache(peer.get(), 0, arena_bytes * 2))
         return false;
 
-    char stats[512];
+    char stats[kStatsBufferSize];
     X86_DumpStats(a.get(), stats, sizeof(stats));
     if (!std::strstr(stats, "\"jit_arena_capacity_bytes\":33554432"))
         return false;
@@ -1000,7 +1110,7 @@ bool VerifyPackedBudget() {
     state.MapPage(data_address, 3);
     X86_RegWrite(state.get(), 1, data_address);
     auto forked = state.Clone(false);
-    char stats[512];
+    char stats[kStatsBufferSize];
     X86_DumpStats(forked.get(), stats, sizeof(stats));
     if (!std::strstr(stats, "\"code_cache_limit_bytes\":1048576") || !std::strstr(stats, arena_field.c_str()))
         return false;
@@ -1172,6 +1282,56 @@ bool VerifyCpuRunOptions(const char* path) {
 #endif
 
 #if FIBERCPU_LLVM_JIT
+bool VerifyConditionalFallthrough(bool region) {
+    constexpr uint32_t first = code_address + 0x40;
+    constexpr uint32_t second = code_address + 0x80;
+    constexpr uint8_t entry[] = {
+        0x83, 0xfa, 1, 0x74, 59,           // CMP EDX,1; JE first
+        0x83, 0xfb, 1, 0x74, 118,          // CMP EBX,1; JE second
+        0x83, 0xf8, 0, 0xeb, uint8_t(-15), // CMP EAX,0; JMP entry
+    };
+    constexpr uint8_t first_code[] = {0x0f, 0x44, 0xf7, 0xeb, uint8_t(-0x45)}; // CMOVZ ESI,EDI; JMP entry
+    constexpr uint8_t second_code[] = {0x0f, 0x44, 0xf7, 0xe9, 0x78, 0xff, 0xff, 0xff};
+    alignas(4096) std::array<uint8_t, 4096> code{};
+    std::ranges::copy(entry, code.begin());
+    std::ranges::copy(first_code, code.begin() + (first - code_address));
+    std::ranges::copy(second_code, code.begin() + (second - code_address));
+    State state{X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS)};
+    auto* cpu = state.get();
+    if (!X86_MemMapHostPage(cpu, code_address, code.data(), 5))
+        return false;
+    X86_RegWrite(cpu, 7, 11);
+    for (const auto target : {first, second}) {
+        X86_SetEIP(cpu, target);
+        if (!X86_Run(cpu, 0, 2) || X86_GetEIP(cpu) != code_address)
+            return false;
+    }
+    const auto check = [&](unsigned edx, unsigned ebx, unsigned budget, uint32_t next, unsigned esi, uint32_t flags) {
+        X86_SetEIP(cpu, code_address);
+        X86_RegWrite(cpu, 0, 2);
+        X86_RegWrite(cpu, 2, edx);
+        X86_RegWrite(cpu, 3, ebx);
+        X86_RegWrite(cpu, 6, 7);
+        X86_SetEFLAGS(cpu, 2);
+        return X86_Run(cpu, 0, budget) && X86_GetEIP(cpu) == next && X86_RegRead(cpu, 6) == esi &&
+               (X86_GetEFLAGS(cpu) & 0x8d5) == flags;
+    };
+    const auto verify_paths = [&] {
+        return check(1, 0, 2, first, 7, 0x44) && check(0, 1, 4, second, 7, 0x44) &&
+               check(1, 0, 4, code_address, 11, 0x44) && check(0, 1, 6, code_address, 11, 0x44) &&
+               check(0, 0, 6, code_address, 7, 0);
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        if (!verify_paths())
+            return false;
+        if (const auto* block = FindCompiledBlock(cpu); block && (!region || block->RegionContext()))
+            return block->inst_count() == 6 && verify_paths();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
 bool VerifyPageRegion(bool cross_page = false) {
     constexpr uint32_t first = code_address;
     constexpr uint32_t external = first + 4096;
@@ -1224,22 +1384,17 @@ bool VerifyPageRegion(bool cross_page = false) {
                X86_RegRead(state.get(), 0) == eax && X86_RegRead(state.get(), 6) == esi &&
                (X86_GetEFLAGS(state.get()) & flag_mask) == flags;
     };
-    const auto region_context = [](const BasicBlock* block) -> const void* {
-        if (!block || !block->chain.has_region_context)
-            return nullptr;
-        const void* context;
-        std::memcpy(&context, reinterpret_cast<const std::byte*>(block) + block->RegionContextOffset(),
-                    sizeof(context));
-        return context;
-    };
+    const auto region_context = [](const BasicBlock* block) { return block ? block->RegionContext() : nullptr; };
     const auto warm = [&](uint32_t start) -> BasicBlock* {
         for (int attempt = 0; attempt < 150; ++attempt) {
             if (!run(start, 10000, 3750, start, 11, cmp_flags))
                 return nullptr;
             auto* a = FindCompiledBlock(state.get(), start);
             auto* b = FindCompiledBlock(state.get(), start + (second - first));
-            if (region_context(a) && region_context(a) == region_context(b) && a->entry != b->entry)
-                return a;
+            if (const auto* table = region_context(a); table && table == region_context(b) && a->entry != b->entry) {
+                using Region = fiberish::mem::PageRegion<BasicBlock>;
+                return reinterpret_cast<uintptr_t>(table) & Region::MemberMask ? nullptr : a;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         return nullptr;
@@ -1265,9 +1420,12 @@ bool VerifyPageRegion(bool cross_page = false) {
     struct Observer {
         uint8_t* bytes;
         std::byte* data_page;
+        const BasicBlock* first;
+        const BasicBlock* alias;
         bool called = false;
+        bool restored = false;
         uint32_t flags = 0;
-    } observer{bytes.data(), data_page};
+    } observer{bytes.data(), data_page, a, alias};
     X86_SetFaultCallback(
         state.get(),
         +[](EmuState* s, uint32_t address, int write, void* userdata) -> int {
@@ -1278,12 +1436,239 @@ bool VerifyPageRegion(bool cross_page = false) {
             observer.flags = X86_GetEFLAGS(s);
             observer.bytes[(local_second - first) + 5] = 9;
             X86_ResetCodeCacheByRange(s, first, 4096);
+            observer.restored = observer.first->entry == observer.first->FirstOp()->handler &&
+                                observer.alias->entry == observer.alias->FirstOp()->handler;
             return X86_MemMapHostPage(s, data_address, observer.data_page, 3);
         },
         &observer);
-    return run(first, 8, 10, first, 11, cmp_flags) && observer.called &&
+    return run(first, 8, 10, first, 11, cmp_flags) && observer.called && observer.restored &&
            (observer.flags & flag_mask) == initial_flags && !region_context(alias);
 }
+
+bool VerifyRegionRejectedRoot() {
+    constexpr uint32_t first = code_address + 16;
+    constexpr uint32_t second = code_address + 32;
+    alignas(4096) std::array<uint8_t, 4096> code{};
+    constexpr uint8_t root[] = {0x40, 0x86, 0x01, 0xeb, 11}; // INC EAX; XCHG [ECX],AL; JMP first
+    constexpr uint8_t a[] = {0x40, 0xeb, 13};                // INC EAX; JMP second
+    constexpr uint8_t b[] = {0x42, 0xeb, uint8_t(-35)};      // INC EDX; JMP root
+    std::copy(std::begin(root), std::end(root), code.begin());
+    std::copy(std::begin(a), std::end(a), code.begin() + 16);
+    std::copy(std::begin(b), std::end(b), code.begin() + 32);
+    using namespace std::string_view_literals;
+    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0"sv;
+    char error[256]{};
+    const std::unique_ptr<X86_RunContext, decltype(&X86_DestroyRun)> run{
+        X86_CreateRun(options.data(), options.size(), error, sizeof(error)), X86_DestroyRun};
+    if (!run)
+        return false;
+    State state{X86_CreateForRun(run.get())};
+    auto* cpu = state.get();
+    if (!cpu || !X86_MemMapHostPage(cpu, code_address, code.data(), 5))
+        return false;
+    auto* data = state.MapPage(data_address, 3);
+    X86_RegWrite(cpu, 1, data_address);
+    const auto step = [&](uint32_t address, unsigned budget) {
+        X86_SetEIP(cpu, address);
+        return X86_Run(cpu, 0, budget);
+    };
+    // Decode both neighbors below threshold so only the root queues compilation.
+    if (!step(first, 2) || !step(second, 2))
+        return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        X86_RegWrite(cpu, 0, 6);
+        *data = std::byte{11};
+        if (!step(code_address, 3) || X86_RegRead(cpu, 0) != 11 || *data != std::byte{7})
+            return false;
+        const auto* a_block = FindCompiledBlock(cpu, first);
+        const auto* b_block = FindCompiledBlock(cpu, second);
+        if (const auto* compiled = FindCompiledBlock(cpu); compiled && a_block && b_block && a_block->RegionContext()) {
+            return !compiled->RegionContext() && a_block->RegionContext() == b_block->RegionContext();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+bool VerifyRegionRmwWriteMiss() {
+    constexpr uint32_t second = code_address + 16;
+    alignas(4096) std::array<uint8_t, 4096> code{};
+    constexpr uint8_t a[] = {0x39, 0xc0, 0xf9, 0xeb, 11};     // CMP EAX,EAX; STC; JMP second
+    constexpr uint8_t b[] = {0x11, 0x01, 0xeb, uint8_t(-20)}; // ADC [ECX],EAX; JMP first
+    std::ranges::copy(a, code.begin());
+    std::ranges::copy(b, code.begin() + 16);
+    State state{X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS)};
+    auto* cpu = state.get();
+    if (!X86_MemMapHostPage(cpu, code_address, code.data(), 5))
+        return false;
+    auto* data = state.MapPage(data_address, 3);
+    X86_RegWrite(cpu, 0, 0);
+    X86_RegWrite(cpu, 1, data_address);
+    const auto run = [&] {
+        X86_SetEIP(cpu, code_address);
+        return X86_Run(cpu, 0, 5);
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        if (!run())
+            return false;
+        const auto* first = FindCompiledBlock(cpu);
+        const auto* last = FindCompiledBlock(cpu, second);
+        if (first && last && first->RegionContext() && first->RegionContext() == last->RegionContext()) {
+            constexpr uint32_t input = 0x7fffffff;
+            constexpr uint32_t mask = 0x8d5;
+            std::memcpy(data, &input, sizeof(input));
+            X86_MemProtect(cpu, data_address, 4096, 1);
+            uint32_t value;
+            if (!run() || X86_GetFaultVector(cpu) != 14 || X86_GetFaultAddress(cpu) != data_address ||
+                X86_GetEIP(cpu) != second || (X86_GetEFLAGS(cpu) & mask) != 0x45)
+                return false;
+            std::memcpy(&value, data, sizeof(value));
+            if (value != input)
+                return false;
+            X86_MemProtect(cpu, data_address, 4096, 3);
+            if (!run())
+                return false;
+            std::memcpy(&value, data, sizeof(value));
+            return X86_GetEIP(cpu) == code_address && value == 0x80000000 && (X86_GetEFLAGS(cpu) & mask) == 0x894;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+bool VerifyRegionFlagsAtExits() {
+    constexpr uint32_t next = code_address + 0x10;
+    // ADD EAX,[ESI]; DEC ECX; JMP next
+    constexpr uint8_t first[] = {0x03, 0x06, 0x49, 0xeb, 0x0b};
+    // XOR EAX,EDX; LEA ESI,[ESI+4]; JMP code_address
+    constexpr uint8_t second[] = {0x31, 0xd0, 0x8d, 0x76, 4, 0xeb, 0xe9};
+    alignas(4096) std::array<uint8_t, 4096> code{};
+    std::ranges::copy(first, code.begin());
+    std::ranges::copy(second, code.begin() + (next - code_address));
+    State state{X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS)};
+    auto* cpu = state.get();
+    auto* data = state.MapPage(data_address, 3);
+    if (!X86_MemMapHostPage(cpu, code_address, code.data(), 5) || !data)
+        return false;
+    data[4092] = std::byte{1};
+
+    constexpr uint32_t sticky = 0x602; // DF, IF and the reserved bit.
+    constexpr uint32_t mask = sticky | 0x8d5;
+    const auto run = [&](uint32_t source, int64_t budget) {
+        X86_SetEIP(cpu, code_address);
+        X86_RegWrite(cpu, 0, UINT32_MAX);
+        X86_RegWrite(cpu, 1, 0x80000000);
+        X86_RegWrite(cpu, 2, 0x80000003);
+        X86_RegWrite(cpu, 6, source);
+        X86_SetEFLAGS(cpu, sticky | 0x41);
+        return X86_Run(cpu, 0, budget);
+    };
+    const auto flags = [&] { return X86_GetEFLAGS(cpu) & mask; };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        if (!run(data_address, 12))
+            return false;
+        const auto* a = FindCompiledBlock(cpu);
+        const auto* b = FindCompiledBlock(cpu, next);
+        if (a && b && a->RegionContext() && a->RegionContext() == b->RegionContext()) {
+            constexpr uint32_t last_word = data_address + 4092;
+            // DEC preserves ADD's CF, sets OF and AF, and has even parity.
+            if (!run(last_word, 3) || X86_GetEIP(cpu) != next || flags() != (sticky | 0x815))
+                return false;
+            // XOR replaces the arithmetic flags on the backedge budget exit.
+            if (!run(last_word, 6) || X86_GetEIP(cpu) != code_address || flags() != (sticky | 0x84))
+                return false;
+            // A fault on the following iteration observes the same XOR flags.
+            return run(last_word, 9) && X86_GetFaultVector(cpu) == 14 &&
+                   X86_GetFaultAddress(cpu) == data_address + 4096 && X86_GetEIP(cpu) == code_address &&
+                   flags() == (sticky | 0x84);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+bool VerifyMultiplePageRegions() {
+    using Region = fiberish::mem::PageRegion<BasicBlock>;
+    constexpr unsigned blocks = 18;
+    constexpr unsigned stride = 4;
+    constexpr uint32_t alias = 0x30000;
+    alignas(4096) std::array<uint8_t, 4096> code{};
+    for (unsigned i = 0; i < blocks; ++i) {
+        const auto at = stride * i;
+        code[at] = 0x40; // INC EAX
+        code[at + 1] = 0xeb;
+        code[at + 2] = i + 1 == blocks ? uint8_t(1 - stride * blocks) : 1;
+    }
+    using namespace std::string_view_literals;
+    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0"sv;
+    char error[256]{};
+    const std::unique_ptr<X86_RunContext, decltype(&X86_DestroyRun)> run{
+        X86_CreateRun(options.data(), options.size(), error, sizeof(error)), X86_DestroyRun};
+    if (!run)
+        return false;
+    State state{X86_CreateForRun(run.get())};
+    auto* cpu = state.get();
+    if (!cpu || !X86_MemMapHostPage(cpu, code_address, code.data(), 5) ||
+        !X86_MemMapHostPage(cpu, alias, code.data(), 5))
+        return false;
+    const auto step = [&](uint32_t address, unsigned budget = 2) {
+        X86_SetEIP(cpu, address);
+        return X86_Run(cpu, 0, budget);
+    };
+    const auto wait_for_region = [&](uint32_t address) -> BasicBlock* {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        do {
+            if (!step(address))
+                return nullptr;
+            if (auto* block = FindCompiledBlock(cpu, address); block && block->RegionContext())
+                return block;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return nullptr;
+    };
+
+    std::vector<const BasicBlock*> members;
+    for (const auto page : {code_address, alias}) {
+        for (unsigned i = 0; i < blocks; ++i)
+            if (!step(page + stride * i))
+                return false;
+        const auto* first = wait_for_region(page);
+        if (!first)
+            return false;
+        const auto* table = static_cast<const Region*>(first->RegionContext());
+        const auto entry = first->entry;
+        if (table->count != Region::MaxMembers)
+            return false;
+        unsigned offset = 0;
+        while (offset < stride * blocks && FindCompiledBlock(cpu, page + offset))
+            offset += stride;
+        if (offset == stride * blocks)
+            return false;
+        const auto* second = wait_for_region(page + offset);
+        if (!second || first->RegionContext() != table || first->entry != entry)
+            return false;
+        const auto* other_table = static_cast<const Region*>(second->RegionContext());
+        if (other_table == table || other_table->count != blocks - Region::MaxMembers)
+            return false;
+        for (unsigned i = 0; i < blocks; ++i) {
+            const auto* block = FindCompiledBlock(cpu, page + stride * i);
+            if (!block || (block->RegionContext() != table && block->RegionContext() != other_table))
+                return false;
+            members.push_back(block);
+        }
+    }
+    X86_RegWrite(cpu, 0, 0);
+    if (!step(code_address, 2 * blocks) || X86_RegRead(cpu, 0) != blocks || X86_GetEIP(cpu) != code_address)
+        return false;
+    X86_ResetCodeCacheByRange(cpu, alias, 1);
+    return std::ranges::all_of(members, [](const BasicBlock* block) {
+        return !block->is_valid() && !block->RegionContext() && block->entry == block->FirstOp()->handler;
+    });
+}
+
 #endif
 
 bool VerifyAsyncCompilations() {
@@ -1364,7 +1749,9 @@ int main(int argc, char** argv) {
     }
 #if FIBERCPU_LLVM_JIT
     if (argc == 2 && std::strcmp(argv[1], "region") == 0) {
-        if (VerifyPageRegion() && VerifyPageRegion(true))
+        if (VerifyPageRegion() && VerifyPageRegion(true) && VerifyConditionalFallthrough(true) &&
+            VerifyRegionFlagsAtExits() && VerifyMultiplePageRegions() && VerifyRegionRejectedRoot() &&
+            VerifyRegionRmwWriteMiss() && VerifyPolymorphicIndirectLinks())
             return 0;
         std::fprintf(stderr, "LLVM page region publication, relocation or memory restart mismatch\n");
         return 1;
@@ -1376,9 +1763,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (argc == 2 && std::strcmp(argv[1], "budget") == 0) {
-        if (VerifyPackedBudget())
+        if (VerifyPackedBudget() && VerifyConditionalFallthrough(false))
             return 0;
-        std::fprintf(stderr, "LLVM cache pressure did not safely reset the shared generation\n");
+        std::fprintf(stderr, "LLVM cache pressure or conditional branch budget mismatch\n");
         return 1;
     }
 #endif
@@ -1389,7 +1776,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (argc == 2 && std::strcmp(argv[1], "hot") == 0) {
-        if (VerifyHotLoop() && VerifyUncompiledSuffix())
+        if (VerifyHotLoop() && VerifyUncompiledSuffix() && VerifyBranchBeforeUncompiledSuffix())
             return 0;
         std::fprintf(stderr, "LLVM hot backedge admission or native suffix mismatch\n");
         return 1;
@@ -1424,8 +1811,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "LLVM flag consumers, exit flags or memory replay mismatch\n");
         return 1;
     }
-    if (!VerifyGenericConcat(enabled) || X86_GetLLVMJitLiveBlockCount() != 0) {
-        std::fprintf(stderr, "LLVM generic re-decode or concatenated block mismatch\n");
+    if (!VerifyGenericAcrossJump(enabled) || X86_GetLLVMJitLiveBlockCount() != 0) {
+        std::fprintf(stderr, "LLVM re-decode across a direct jump mismatch\n");
         return 1;
     }
     if (!VerifyGroup1Registers(enabled) || !VerifyGroup1Memory(enabled) || X86_GetLLVMJitLiveBlockCount() != 0) {
@@ -1451,7 +1838,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!VerifyStackWidths(enabled) || !VerifyStackReplay(enabled) || !VerifyCallReturn(enabled) ||
-        !VerifyTsc(enabled) || X86_GetLLVMJitLiveBlockCount() != 0) {
+        !VerifyPolymorphicIndirectLinks() || !VerifyTsc(enabled) || X86_GetLLVMJitLiveBlockCount() != 0) {
         std::fprintf(stderr, "LLVM generic stack width, call or return mismatch\n");
         return 1;
     }

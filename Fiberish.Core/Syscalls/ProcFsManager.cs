@@ -23,22 +23,14 @@ public static class ProcFsManager
     private static char GetProcessTaskState(Process process)
     {
         var leader = process.Threads.FirstOrDefault(t => t.TID == process.TGID) ?? process.Threads.FirstOrDefault();
-        if (leader != null)
-        {
-            return leader.Status switch
-            {
-                FiberTaskStatus.Waiting => 'S',
-                FiberTaskStatus.Zombie => 'Z',
-                FiberTaskStatus.Terminated => 'X',
-                _ => 'R'
-            };
-        }
+        if (leader != null) return GetTaskState(leader);
 
         return 'R';
     }
 
     public static char GetTaskState(FiberTask task)
     {
+        if (task.Ptrace is { Stopped: true } or { Listening: true }) return 't';
         return task.Status switch
         {
             FiberTaskStatus.Waiting => 'S',
@@ -78,11 +70,12 @@ public static class ProcFsManager
             'R' => "R (running)",
             'S' => "S (sleeping)",
             'T' => "T (stopped)",
+            't' => "t (tracing stop)",
             'Z' => "Z (zombie)",
             'X' => "X (dead)",
             _ => "R (running)"
         };
-        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{task.TID}\nPPid:\t{process.PPID}\n";
+        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{task.TID}\nPPid:\t{process.PPID}\nTracerPid:\t{task.Ptrace?.Tracer.TID ?? 0}\n";
     }
 
     public static void OnProcessStart(SyscallManager sm, Process process)
@@ -120,6 +113,7 @@ public static class ProcFsManager
             'R' => "R (running)",
             'S' => "S (sleeping)",
             'T' => "T (stopped)",
+            't' => "t (tracing stop)",
             'Z' => "Z (zombie)",
             'X' => "X (dead)",
             _ => "R (running)"
@@ -132,14 +126,15 @@ public static class ProcFsManager
         for (var i = 0; i < vmas.Count; i++)
         {
             var vma = vmas[i];
-            var vmaKb = vma.Length / 1024;
+            var vmaKb = (long)(vma.Length / 1024);
             vmSizeKb += vmaKb;
             vmRssKb += CountVmaResidentKb(process, vma);
             if ((vma.Flags & MapFlags.Locked) != 0)
                 lockedKb += vmaKb;
         }
 
-        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nPid:\t{process.TGID}\nPPid:\t{process.PPID}\nVmSize:\t{vmSizeKb,8} kB\nVmLck:\t{lockedKb,8} kB\nVmRSS:\t{vmRssKb,8} kB\n";
+        var tracerPid = process.Threads.FirstOrDefault(t => t.TID == process.TGID)?.Ptrace?.Tracer.TID ?? 0;
+        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{process.TGID}\nPPid:\t{process.PPID}\nTracerPid:\t{tracerPid}\nVmSize:\t{vmSizeKb,8} kB\nVmLck:\t{lockedKb,8} kB\nVmRSS:\t{vmRssKb,8} kB\n";
     }
 
     public static string GenerateCmdline(Process process)
@@ -191,8 +186,13 @@ public static class ProcFsManager
         return sb.ToString();
     }
 
-    public static string GenerateCpuInfo()
+    public static string GenerateCpuInfo() => GenerateCpuInfo(false);
+
+    internal static string GenerateCpuInfo(bool isAArch64)
     {
+        if (isAArch64)
+            return "processor\t: 0\nmodel name\t: AArch64\nCPU architecture: 8\n\n";
+
         return
             "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t: 1\nmodel name\t: x86emu\nstepping\t: 1\nmicrocode\t: 0x1\ncpu MHz\t\t: 1000.000\ncache size\t: 16384 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\napicid\t\t: 0\ninitial apicid\t: 0\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 1\nwp\t\t: yes\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2\n\n";
     }
@@ -401,9 +401,22 @@ public static class ProcFsManager
         if (pageMapping.Count == 0 && anonCount == 0)
             return 0;
 
-        var vmaPageCount = (ulong)vma.Length / LinuxConstants.PageSize;
-        if (anonCount == 0 && vmaPageCount > (ulong)pageMapping.Count * 2)
-            return (long)pageMapping.CountInRange(vma.Start, vma.End) * 4;
+        var vmaPageCount = vma.Length / LinuxConstants.PageSize;
+        if (vmaPageCount > (ulong)pageMapping.Count * 2 + (ulong)anonCount)
+        {
+            var residentPages = pageMapping.CountInRange(vma.Start, vma.End);
+            if (anon != null)
+            {
+                var first = vma.GetPageIndex(vma.Start);
+                var last = vma.GetPageIndex(vma.End);
+                anon.Pages.VisitResidentPagesInRange(first, last, (index, page) =>
+                {
+                    if (!pageMapping.TryGet(vma.GetGuestPageStart(index), out _))
+                        residentPages++;
+                });
+            }
+            return residentPages * 4L;
+        }
 
         var residentKb = 0L;
         for (var p = vma.Start; p < vma.End; p += LinuxConstants.PageSize)
@@ -471,7 +484,10 @@ public static class ProcFsManager
     public static int ReadPagemap(Process? process, long offset, Span<byte> destination)
     {
         if (process == null || destination.Length <= 0 || offset < 0) return 0;
-        var taskSize = process.Mem.Layout?.TaskSize ?? LinuxConstants.TaskSize32;
+        var taskSize = process.Mem.Layout?.TaskSize ??
+                       (process.Threads.FirstOrDefault()?.CPU.IsAArch64 == true
+                           ? LinuxConstants.TaskSizeAArch64
+                           : LinuxConstants.TaskSize32);
         var maxBytes = (long)((taskSize / LinuxConstants.PageSize) * 8);
         if (offset >= maxBytes) return 0;
 
@@ -488,14 +504,13 @@ public static class ProcFsManager
             var pageAddr = (ulong)pageIndex * LinuxConstants.PageSize;
             if (pageAddr >= taskSize) break;
 
-            var addr = (uint)pageAddr;
-            var vma = process.Mem.FindVmArea(addr);
+            var vma = process.Mem.FindVmArea(pageAddr);
             var isPresent = false;
             if (vma != null)
             {
-                if (process.Mem.PageMapping.TryGet(addr, out _))
+                if (process.Mem.PageMapping.TryGet(pageAddr, out _))
                     isPresent = true;
-                else if (vma.VmAnonVma is { } anon && anon.PeekPage(vma.GetPageIndex(addr)) != IntPtr.Zero)
+                else if (vma.VmAnonVma is { } anon && anon.PeekPage(vma.GetPageIndex(pageAddr)) != IntPtr.Zero)
                     isPresent = true;
             }
 

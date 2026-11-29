@@ -414,7 +414,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         }
     }
 
-    public override int Ioctl(LinuxFile linuxFile, FiberTask task, uint request, uint arg)
+    public override int Ioctl(LinuxFile linuxFile, FiberTask task, uint request, ulong arg)
     {
         if (request == LinuxConstants.FIONREAD)
         {
@@ -544,7 +544,7 @@ public class PipeInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         return GetReadableLength(capacity);
     }
 
-    internal int ReadToPreparedUser(Engine engine, uint address, Span<byte> scratch)
+    internal int ReadToPreparedUser(Engine engine, ulong address, Span<byte> scratch)
     {
         using var scope = EnterStateScope();
         var count = GetReadableLength(scratch.Length);
