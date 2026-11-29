@@ -4,6 +4,7 @@
 #include <limits>
 #include "aarch64/aarch64.h"
 #include "aarch64/baked.h"
+#include "aarch64/dispatch.h"
 #include "bindings.h"
 #include "mem/mmu_impl.h"
 #include "runtime_options.h"
@@ -271,6 +272,14 @@ int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, 
         PollLLVMArmCompilations(engine);
 #endif
         const auto mode = block_budget ? aarch64::BudgetMode::Block : aarch64::BudgetMode::Exact;
+#if FIBERCPU_AARCH64_TAIL_DISPATCH
+        memory.indirect_targets = nullptr;
+        if (!engine.mmu.has_arm_mem_hook() && !engine.mem_hook && !profile.record) {
+            auto& targets = engine.mmu.code_cache().arm_indirect_targets;
+            if (!targets) targets = std::make_unique<aarch64::detail::IndirectBranchCache>();
+            memory.indirect_targets = targets.get();
+        }
+#endif
         auto result = aarch64::Run(cpu, memory, end_pc ? 1 : remaining, profile, mode);
         remaining -= std::min(remaining, result.executed);
         const bool cache_pressure = result.reason == aarch64::Stop::CachePressure;

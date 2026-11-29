@@ -518,12 +518,12 @@ inline bool FloatRegisterOp(State& state, const DecodedInstruction& op, uint32_t
         return true;
     }
     if constexpr (family == FloatFamily::ConditionalCompare) {
-        flags = ConditionHolds(flags, Field(word, 12, 4)) ? FPCompareFlags(state, left, right, width, Field(word, 4, 1))
-                                                          : Field(word, 0, 4) << 28;
+        flags = TestCondition(flags, Field(word, 12, 4)) ? FPCompareFlags(state, left, right, width, Field(word, 4, 1))
+                                                         : Field(word, 0, 4) << 28;
         return true;
     }
     if constexpr (family == FloatFamily::Select) {
-        WriteFloatResult(state, op.rd, ConditionHolds(flags, Field(word, 12, 4)) ? left : right);
+        WriteFloatResult(state, op.rd, TestCondition(flags, Field(word, 12, 4)) ? left : right);
         return true;
     }
     if constexpr (family == FloatFamily::Binary) {

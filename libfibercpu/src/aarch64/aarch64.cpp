@@ -21,6 +21,10 @@ const detail::BasicBlock detail::BasicBlock::Invalid{};
 
 namespace detail {
 
+void DisableIndirectBranchCache(State& state) {
+    if (state.active_run) state.active_run->indirect_targets = nullptr;
+}
+
 namespace {
 
 #if defined(_MSC_VER)
@@ -107,7 +111,8 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
                                  ? nullptr
                                  : memory.lookup_cached_block(memory.context, target_pc, nullptr);
         if (target && target->IsValid()) {
-            *frame.exit_link = BlockLink(target);
+            if (frame.ExitIsIndirect() && frame.indirect_targets) frame.indirect_targets->Insert(target_pc, target);
+            *frame.ExitLink() = BlockLink(target);
             if (instr_limit >= 0 || instr_limit + frame.budget_reserve + 1 >= target->inst_count()) {
 #ifdef ENABLE_TLB_STATS
                 if (stats) {
@@ -115,7 +120,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
                     stats->cross_page_links += ((state.last_block->start_pc() ^ target_pc) & ~PageMask) != 0;
                 }
 #endif
-                frame.exit_link = nullptr;
+                frame.SetExitLink(nullptr);
                 state.last_block = target;
 #if FIBERCPU_LLVM_JIT
                 CountLLVMBlockEntry(state, *target, target->header.chain);
@@ -140,9 +145,29 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
     return instr_limit;
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline]]
+#endif
+FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveIndirectBranchTarget(A64_HANDLER_PARAMS) {
+    auto& frame = *state.active_run;
+    const auto target_pc = frame.exit_target;
+    const BasicBlock* target;
+    if (const auto entry = TryChainBlock<ChainProbe::IndirectCache>(state, target, 0, target_pc, instr_limit)) {
+        ATTR_MUSTTAIL return entry(state, target->FirstOp(), instr_limit A64_UTLB_ARGS,
+                                   flags_cache A64_HANDLER_PIN_ARGS);
+    }
+
+    const auto& branch = GetExtraOperands(*current);
+    auto& link = target_pc == branch.primary + 4 ? current->NextOp<true>()->payload : branch.secondary;
+    frame.SetExitLink(&link, true);
+    ATTR_MUSTTAIL return ResolveBranchTargetSlow(A64_HANDLER_ARGS);
+}
+
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitBlock(A64_HANDLER_PARAMS) {
     const uint64_t target = state.last_block->end_pc();
-    A64_RESOLVE_BRANCH_TARGET_INLINE(current->payload, target);
+    A64_RESOLVE_BRANCH_TARGET_INLINE(current->payload, target, false);
 }
 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitSingleStep(A64_HANDLER_PARAMS) {
@@ -592,7 +617,7 @@ SingleStepResult ExecuteSingleInstructionOnStack(State& state, RunFrame& frame, 
     std::memcpy(const_cast<uint32_t*>(block.Words()), &raw_word, sizeof(raw_word));
 
     const auto* saved_block = std::exchange(state.last_block, &block);
-    frame.exit_link = nullptr;
+    frame.SetExitLink(nullptr);
     frame.exit = {};
     // Keep both instr_limit < 0 and instr_limit + budget_reserve < 0 so neither
     // TryChainBlock nor ResolveBranchTargetSlow can chain out of this stack block.
@@ -600,7 +625,7 @@ SingleStepResult ExecuteSingleInstructionOnStack(State& state, RunFrame& frame, 
     const int64_t remaining =
         binding.handler(state, block.FirstOp(), initial_limit A64_UTLB_INIT, state.nzcv A64_HANDLER_PIN_INIT);
     state.last_block = saved_block;
-    frame.exit_link = nullptr;
+    frame.SetExitLink(nullptr);
     const unsigned retired = unsigned((initial_limit + 1) - remaining);
     return {frame.exit, retired};
 }
@@ -663,7 +688,7 @@ RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile
 
         if (full_block) {
             state.last_block = block;
-            frame.exit_link = nullptr;
+            frame.SetExitLink(nullptr);
             const auto* slots = block->FirstOp();
 #if FIBERCPU_LLVM_JIT
             CountLLVMBlockEntry(state, *block, block->header.chain);
@@ -674,11 +699,11 @@ RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile
                 block->header.entry(state, slots, available - count A64_UTLB_INIT, state.nzcv A64_HANDLER_PIN_INIT);
             executed += uint64_t(available - remaining);
             const auto step = frame.exit;
-            if (frame.exit_link) {
+            if (auto* link = frame.ExitLink()) {
                 const auto* source = state.last_block;
                 if (source->IsValid()) {
                     previous = source;
-                    previous_link = frame.exit_link;
+                    previous_link = link;
                     frame.executable = source->executable_page;
                     mapped_page = source->start_pc() & ~PageMask;
                 }

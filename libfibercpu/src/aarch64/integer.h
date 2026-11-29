@@ -22,6 +22,14 @@ constexpr uint32_t Carry = 1u << 29;
 constexpr uint32_t Overflow = 1u << 28;
 constexpr uint32_t FlagMask = Negative | Zero | Carry | Overflow;
 
+#ifdef FIBERCPU_LLVM_ARM_TEMPLATE
+// Lower these pure calls after inlining the kernels and promoting NZCV to SSA.
+extern "C" [[gnu::const]] uint32_t FiberArmWriteArithmeticFlags(uint64_t left, uint64_t right, uint64_t result,
+                                                                unsigned width, bool subtract, bool carry);
+extern "C" [[gnu::const]] uint32_t FiberArmWriteLogicalFlags(uint64_t result, unsigned width);
+extern "C" [[gnu::const]] bool FiberArmTestCondition(uint32_t flags, unsigned condition);
+#endif
+
 inline uint64_t ReadRegister(const State& state, unsigned reg, unsigned width, bool use_sp = false) {
     const auto value = reg < 31 ? state.x[reg] : use_sp ? state.sp : 0;
     return value & Ones(width);
@@ -205,6 +213,15 @@ A64_INTEGER_INLINE Word NativeAndFlags(uint32_t& nzcv, Word left, Word right) {
 template <bool use_carry, bool write_nzcv = true>
 A64_INTEGER_INLINE uint64_t AddSub(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width, bool subtract,
                                    bool set_flags) {
+#ifdef FIBERCPU_LLVM_ARM_TEMPLATE
+    const bool carry = use_carry ? FiberArmTestCondition(nzcv, 2) : subtract;
+    const auto adjusted = subtract ? right ^ Ones(width) : right;
+    const auto result = AddWithCarry<false>(nzcv, left, adjusted, width, carry, set_flags);
+    if constexpr (write_nzcv) {
+        if (set_flags) nzcv = FiberArmWriteArithmeticFlags(left, right, result, width, subtract, carry);
+    }
+    return result;
+#else
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     if constexpr (write_nzcv) {
         if (set_flags)
@@ -215,12 +232,15 @@ A64_INTEGER_INLINE uint64_t AddSub(uint32_t& nzcv, uint64_t left, uint64_t right
     if (subtract) right ^= Ones(width);
     const bool carry = use_carry ? (nzcv & Carry) != 0 : subtract;
     return AddWithCarry<write_nzcv>(nzcv, left, right, width, carry, set_flags);
+#endif
 }
 
 template <bool write_nzcv>
 A64_INTEGER_INLINE uint64_t AndWithFlags(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width) {
     if constexpr (write_nzcv) {
-#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if defined(FIBERCPU_LLVM_ARM_TEMPLATE)
+        nzcv = FiberArmWriteLogicalFlags(left & right, width);
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
         return width == 32 ? NativeAndFlags<uint32_t>(nzcv, left, right) : NativeAndFlags<uint64_t>(nzcv, left, right);
 #else
         nzcv = NZ(left & right, width);
@@ -261,6 +281,14 @@ constexpr bool ConditionHolds(uint32_t flags, unsigned condition) {
             return true;
     }
     return holds != bool(condition & 1);
+}
+
+A64_INTEGER_INLINE bool TestCondition(uint32_t flags, unsigned condition) {
+#ifdef FIBERCPU_LLVM_ARM_TEMPLATE
+    return FiberArmTestCondition(flags, condition);
+#else
+    return ConditionHolds(flags, condition);
+#endif
 }
 
 inline uint64_t ReverseBits(uint64_t value, unsigned width) {
@@ -492,7 +520,7 @@ A64_INTEGER_INLINE StepResult IntegerKernel(const Registers& registers, const De
         }
     } else if constexpr (kind == Kind::ConditionalCompare) {
         if constexpr (write_nzcv) {
-            if (ConditionHolds(nzcv, shift)) {
+            if (TestCondition(nzcv, shift)) {
                 const auto left = registers.Read(op.rn, width);
                 const auto right = op.mode ? op.rm : registers.Read(op.rm, width);
                 AddSub<false>(nzcv, left, right, width, operation != 0, true);
@@ -502,7 +530,7 @@ A64_INTEGER_INLINE StepResult IntegerKernel(const Registers& registers, const De
         }
     } else if constexpr (kind == Kind::ConditionalSelect) {
         uint64_t result;
-        if (ConditionHolds(nzcv, shift)) {
+        if (TestCondition(nzcv, shift)) {
             result = registers.Read(op.rn, width);
         } else {
             result = registers.Read(op.rm, width);
@@ -525,7 +553,7 @@ A64_INTEGER_INLINE StepResult IntegerKernel(const Registers& registers, const De
         if (operation) registers.Write(30, 64, pc + 4);
         return Branch(target);
     } else if constexpr (kind == Kind::BranchCondition) {
-        if (ConditionHolds(nzcv, shift)) return Branch(RelativeTarget<bound_pc>(pc, op.immediate, bound_target));
+        if (TestCondition(nzcv, shift)) return Branch(RelativeTarget<bound_pc>(pc, op.immediate, bound_target));
     } else if constexpr (kind == Kind::CompareBranch) {
         const bool nonzero = registers.Read(op.rd, width) != 0;
         if (nonzero == bool(operation)) return Branch(RelativeTarget<bound_pc>(pc, op.immediate, bound_target));

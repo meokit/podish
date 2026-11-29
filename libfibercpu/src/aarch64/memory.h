@@ -116,18 +116,29 @@ A64_MEMORY_INLINE void StoreRegister(const State& state, uint8_t* data, unsigned
     }
 }
 
-template <bool write>
+template <bool write, bool full_tlb_tag = false>
 A64_MEMORY_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_t address, unsigned size,
                                     const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS, uint8_t*& data) {
 #ifdef ENABLE_TLB_STATS
     auto* stats = state.active_run ? state.active_run->memory.stats : nullptr;
     if (stats) ++(write ? stats->total_writes : stats->total_reads);
 #endif
-    if (address < mem::ArmTaskSize && (address & PageMask) <= PageBytes - size) [[likely]] {
+    if ((full_tlb_tag || address < mem::ArmTaskSize) && (address & PageMask) <= PageBytes - size) [[likely]] {
         const auto tag = mem::ArmPageTag(address);
+        const auto matches = [&](uint32_t stored) {
+            if constexpr (full_tlb_tag) {
+                static_assert(((mem::ArmTaskSize - 1) >> mem::PAGE_SHIFT) <= INT32_MAX);
+                static_assert(mem::PAGE_SHIFT > 0 && mem::kInvalidMicroTlbTag == UINT32_MAX);
+                // A valid cached VPN sign-extends with zeros. The empty tag
+                // sign-extends with ones, outside the range of any shifted address.
+                return uint64_t(int64_t(int32_t(stored))) == (address >> mem::PAGE_SHIFT);
+            } else {
+                return stored == tag;
+            }
+        };
 #if FIBERCPU_AARCH64_MICRO_TLB
         const auto cached = write ? uint32_t(utlb_tags >> 32) : uint32_t(utlb_tags);
-        if (cached == tag) [[likely]] {
+        if (matches(cached)) [[likely]] {
 #ifdef ENABLE_TLB_STATS
             if (stats) ++(write ? stats->l1_write_hits : stats->l1_read_hits);
 #endif
@@ -137,7 +148,7 @@ A64_MEMORY_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_
 #endif
         const auto index = tag & mem::TLB_INDEX_MASK;
         const auto entry = (write ? data_tlb->write_tlb : data_tlb->read_tlb)[index];
-        if ((write ? entry.WriteTag() : entry.ReadTag()) == tag) [[likely]] {
+        if (matches(write ? entry.WriteTag() : entry.ReadTag())) [[likely]] {
 #ifdef ENABLE_TLB_STATS
             if (stats) ++(write ? stats->l2_write_hits : stats->l2_read_hits);
 #endif
@@ -168,7 +179,7 @@ A64_MEMORY_INLINE void LoadRegister(State& state, const uint8_t* data, unsigned 
 }
 
 template <Kind kind, unsigned fixed_width, int fixed_operation, int fixed_mode, int fixed_shift, int fixed_vector,
-          bool probe_only, bool touches_pin = probe_only>
+          bool probe_only, bool touches_pin = probe_only, bool full_tlb_tag = false>
 A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstruction& op, uint64_t literal_address,
                                                const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS, const Memory* memory,
                                                const HotRegisters* pinned) {
@@ -211,8 +222,9 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstru
     std::array<uint8_t, pair ? 32 : 16> storage;
     auto* data = storage.data();
     if constexpr (probe_only) {
-        const bool hit = operation == Store ? ProbeDataTlb<true>(state, address, size, data_tlb A64_UTLB_ARGS, data)
-                                            : ProbeDataTlb<false>(state, address, size, data_tlb A64_UTLB_ARGS, data);
+        const bool hit = operation == Store
+                             ? ProbeDataTlb<true, full_tlb_tag>(state, address, size, data_tlb A64_UTLB_ARGS, data)
+                             : ProbeDataTlb<false, full_tlb_tag>(state, address, size, data_tlb A64_UTLB_ARGS, data);
         if (!hit) return {Stop::Replay};
     }
     if (operation == Store) {
@@ -255,16 +267,16 @@ A64_MEMORY_INLINE StepResult LoadStore(State& state, const Memory& memory, const
 
 // Only a TLB hit can change guest state. A miss replays the current member.
 template <Kind kind, unsigned width = 0, int operation = -1, int mode = -1, int shift = -1, int vector = -1,
-          bool TouchesPin = true>
+          bool TouchesPin = true, bool FullTlbTag = false>
 A64_MEMORY_INLINE bool ProbeLoadStore(State& state, const DecodedInstruction& op, uint64_t literal_address,
                                       const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS A64_HOT_PIN_REF) {
     if constexpr (TouchesPin) {
         const HotRegisters pins{state A64_HANDLER_PIN_ARGS};
-        return LoadStoreTransfer<kind, width, operation, mode, shift, vector, true>(
+        return LoadStoreTransfer<kind, width, operation, mode, shift, vector, true, true, FullTlbTag>(
                    state, op, literal_address, data_tlb A64_UTLB_ARGS, nullptr, &pins)
                    .reason == Stop::Continue;
     } else {
-        return LoadStoreTransfer<kind, width, operation, mode, shift, vector, true, false>(
+        return LoadStoreTransfer<kind, width, operation, mode, shift, vector, true, false, FullTlbTag>(
                    state, op, literal_address, data_tlb A64_UTLB_ARGS, nullptr, nullptr)
                    .reason == Stop::Continue;
     }

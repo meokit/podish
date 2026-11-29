@@ -2562,9 +2562,10 @@ private:
         PopStructured();
 
         // Chain miss -> tail-call slow resolver!
-        const uint32_t slow_resolver_idx = link_slot == 0
-                                               ? reinterpret_cast<uint32_t>(&ResolveBranchTargetSlowLink)
-                                               : reinterpret_cast<uint32_t>(&ResolveBranchTargetSlowDoubleSlot);
+        const auto resolver =
+            is_const_target ? (link_slot == 0 ? ResolveBranchTargetSlowLink : ResolveBranchTargetSlowDoubleSlot)
+                            : (link_slot == 0 ? ResolveIndirectBranchTarget : ResolveIndirectBranchTargetDoubleSlot);
+        const auto slow_resolver_idx = reinterpret_cast<uint32_t>(resolver);
         w_.LocalGet(kParamState);
         w_.I32ConstU(exit_op_addr);
         w_.LocalGet(kParamLimit);

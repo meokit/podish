@@ -29,7 +29,7 @@ extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitRetry(A64_HANDLER_PAR
 
 extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitRefetch(A64_HANDLER_PARAMS) {
     auto& frame = *state.active_run;
-    frame.exit_link = nullptr;
+    frame.SetExitLink(nullptr);
     if (state.last_block->IsValid()) {
         instr_limit -= state.last_block->inst_count() - current->GuestIndex();
         return ReturnFromBlock(state, current, instr_limit, flags_cache A64_HANDLER_PIN_ARGS, {Stop::Refetch});
@@ -47,7 +47,7 @@ extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitLeave(A64_HANDLER_PAR
     CommitDispatchState(state, state.pc, flags_cache A64_HANDLER_PIN_ARGS);
     auto& frame = *state.active_run;
     frame.exit = {Stop::Branch, Access::Execute, 0, state.pc};
-    frame.exit_link = nullptr;
+    frame.SetExitLink(nullptr);
     return instr_limit;
 }
 

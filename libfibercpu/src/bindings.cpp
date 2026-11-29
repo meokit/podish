@@ -603,6 +603,7 @@ void AArch64_SetExtendedFaultCallback(EmuState* state, AArch64_FaultHandler hand
 
 void AArch64_SetMemHook(EmuState* state, AArch64_MemHook hook, void* userdata) {
     if (state && (hook || state->arm_mmu)) state->mmu.set_arm_mem_hook(hook, userdata);
+    if (state && state->arm && hook) aarch64::detail::DisableIndirectBranchCache(*state->arm);
 }
 
 uint64_t AArch64_GetFaultAddress(EmuState* state) { return state ? state->arm_fault_address : 0; }
@@ -680,7 +681,11 @@ int X86_EngineAttachMmuForExec(EmuState* state, X86_MmuHandle* mmu) {
     const auto* previous = state->mmu.core_handle();
     // The current dispatch already holds the execution lock for this run.
     if (previous && previous->code_cache.run_options != mmu->core->code_cache.run_options) return 0;
-    return state->mmu.attach_core_for_exec(mmu->core, true) ? 1 : 0;
+    if (!state->mmu.attach_core_for_exec(mmu->core, true)) return 0;
+#if FIBERCPU_GUEST_AARCH64
+    if (previous != mmu->core && state->arm) aarch64::detail::DisableIndirectBranchCache(*state->arm);
+#endif
+    return 1;
 }
 
 void X86_MemUnmap(EmuState* state, uint32_t addr, uint32_t size) {
@@ -1361,6 +1366,7 @@ void X86_SetMemHook(EmuState* state, MemHook hook, void* userdata) {
     state->mem_userdata = userdata;
 #if FIBERCPU_GUEST_AARCH64
     state->mmu.flush_arm_tlb_for_hook();
+    if (state->arm && hook) aarch64::detail::DisableIndirectBranchCache(*state->arm);
 #endif
 
     if (hook) {

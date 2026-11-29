@@ -6,13 +6,21 @@
 #include <string>
 #include <utility>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Transforms/Scalar/InstSimplifyPass.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
 
 #include "aarch64/block_operands.h"
 #include "aarch64/decoder.h"
@@ -31,6 +39,293 @@ using namespace aarch64;
 using namespace aarch64::detail;
 
 #include "llvm_arm_bitcode.inc"
+
+constexpr llvm::StringLiteral WriteArithmeticFlags = "FiberArmWriteArithmeticFlags";
+constexpr llvm::StringLiteral WriteLogicalFlags = "FiberArmWriteLogicalFlags";
+constexpr llvm::StringLiteral TestFlags = "FiberArmTestCondition";
+
+// Keep each producer symbolic through SSA joins. A condition crossing a join
+// needs only one predicate from each path. An ABI or MRS read needs the word.
+class DeferredNZCV {
+public:
+    bool Lower(llvm::Function& entry, bool region);
+
+private:
+    enum class Flag { N, Z, C, V };
+    struct Producer {
+        llvm::Value* result;
+        llvm::Value* left = nullptr;
+        llvm::Value* right = nullptr;
+        // Track the call operand through replacements of earlier carry reads.
+        llvm::Use* carry = nullptr;
+        bool subtract = false;
+    };
+    struct Node {
+        Producer producer{};
+        std::array<llvm::Value*, 7> conditions{};
+        llvm::Value* packed = nullptr;
+    };
+    llvm::DenseMap<llvm::Value*, Node> nodes_;
+
+    static llvm::Value* Bit(llvm::Value* flags, Flag bit, llvm::IRBuilder<>& ir) {
+        return ir.CreateTrunc(ir.CreateLShr(flags, 31 - unsigned(bit)), ir.getInt1Ty());
+    }
+    static llvm::Value* Field(const Producer& p, Flag bit, llvm::IRBuilder<>& ir);
+    llvm::Value* Condition(llvm::Value* flags, unsigned cond, llvm::IRBuilder<>& ir);
+    llvm::Value* Pack(llvm::Value* flags, llvm::IRBuilder<>& ir);
+    void PackStandaloneProducers(llvm::ArrayRef<llvm::Value*> deferred, llvm::ArrayRef<llvm::CallInst*> tests);
+
+    template <typename Lower>
+    static llvm::Value* Merge(llvm::Value* flags, llvm::Value*& cached, llvm::Type* type, Lower lower) {
+        if (cached) return cached;
+        llvm::IRBuilder<> ir(llvm::cast<llvm::Instruction>(flags));
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(flags)) {
+            auto* result = ir.CreatePHI(type, phi->getNumIncomingValues(), "nzcv.join");
+            cached = result;  // A loop can use this value on its own incoming edge.
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                auto* pred = phi->getIncomingBlock(i);
+                const auto previous = result->getBasicBlockIndex(pred);
+                llvm::IRBuilder<> edge(pred->getTerminator());
+                auto* value =
+                    previous >= 0 ? result->getIncomingValue(previous) : lower(phi->getIncomingValue(i), edge);
+                result->addIncoming(value, pred);
+            }
+        } else {
+            auto* select = llvm::cast<llvm::SelectInst>(flags);
+            auto* yes = lower(select->getTrueValue(), ir);
+            auto* no = lower(select->getFalseValue(), ir);
+            cached = ir.CreateSelect(select->getCondition(), yes, no);
+        }
+        return cached;
+    }
+};
+
+llvm::Value* DeferredNZCV::Field(const Producer& p, Flag bit, llvm::IRBuilder<>& ir) {
+    auto* zero = llvm::ConstantInt::get(p.result->getType(), 0);
+    if (bit == Flag::N) return ir.CreateICmpSLT(p.result, zero);
+    if (bit == Flag::Z) return ir.CreateICmpEQ(p.result, zero);
+    if (!p.left) return ir.getFalse();
+    if (bit == Flag::C) {
+        auto* carry = p.carry->get();
+        if (p.subtract) {
+            if (carry == ir.getTrue()) return ir.CreateICmpUGE(p.left, p.right);
+            // SBC borrows iff lhs < rhs, or lhs == rhs and carry-in is clear.
+            auto* greater = ir.CreateICmpUGT(p.left, p.right);
+            return ir.CreateOr(greater, ir.CreateAnd(carry, ir.CreateICmpEQ(p.left, p.right)));
+        }
+        auto* wrapped = ir.CreateICmpULT(p.result, p.left);
+        return ir.CreateOr(wrapped, ir.CreateAnd(carry, ir.CreateICmpEQ(p.result, p.left)));
+    }
+    if (p.carry->get() == ir.getInt1(p.subtract)) {
+        const auto id = p.subtract ? llvm::Intrinsic::ssub_with_overflow : llvm::Intrinsic::sadd_with_overflow;
+        auto* sum = ir.CreateIntrinsic(id, {p.left->getType()}, {p.left, p.right});
+        return ir.CreateExtractValue(sum, 1);
+    }
+    // AddWithCarry subtracts by complementing rhs. In both forms, overflow
+    // occurs when the adjusted operands share a sign and the result differs.
+    auto* right = p.subtract ? ir.CreateNot(p.right) : p.right;
+    auto* signs = ir.CreateAnd(ir.CreateXor(p.left, p.result), ir.CreateXor(right, p.result));
+    return ir.CreateICmpSLT(signs, zero);
+}
+
+llvm::Value* DeferredNZCV::Condition(llvm::Value* flags, unsigned cond, llvm::IRBuilder<>& ir) {
+    if (cond >= 14) return ir.getTrue();
+    const auto found = nodes_.find(flags);
+    const bool symbolic = found != nodes_.end() && !found->second.packed;
+    if (symbolic) {
+        auto& node = found->second;
+        const auto& p = node.producer;
+        if (!p.result) {
+            auto* test =
+                Merge(flags, node.conditions[cond >> 1], ir.getInt1Ty(),
+                      [&](llvm::Value* value, llvm::IRBuilder<>& edge) { return Condition(value, cond & ~1u, edge); });
+            return cond & 1 ? ir.CreateNot(test) : test;
+        }
+        if (p.subtract && p.carry->get() == ir.getTrue()) {
+            using enum llvm::CmpInst::Predicate;
+            constexpr llvm::CmpInst::Predicate predicates[] = {
+                ICMP_EQ,
+                ICMP_NE,
+                ICMP_UGE,
+                ICMP_ULT,
+                BAD_ICMP_PREDICATE,
+                BAD_ICMP_PREDICATE,
+                BAD_ICMP_PREDICATE,
+                BAD_ICMP_PREDICATE,
+                ICMP_UGT,
+                ICMP_ULE,
+                ICMP_SGE,
+                ICMP_SLT,
+                ICMP_SGT,
+                ICMP_SLE,
+            };
+            if (const auto pred = predicates[cond]; pred != BAD_ICMP_PREDICATE)
+                return ir.CreateICmp(pred, p.left, p.right);
+        }
+    }
+
+    const auto bit = [&](Flag b) {
+        if (symbolic) return Field(found->second.producer, b, ir);
+        return Bit(found == nodes_.end() ? flags : found->second.packed, b, ir);
+    };
+    llvm::Value* test;
+    switch (cond >> 1) {
+        case 0:
+            test = bit(Flag::Z);
+            break;
+        case 1:
+            test = bit(Flag::C);
+            break;
+        case 2:
+            test = bit(Flag::N);
+            break;
+        case 3:
+            test = bit(Flag::V);
+            break;
+        case 4:
+            test = ir.CreateAnd(bit(Flag::C), ir.CreateNot(bit(Flag::Z)));
+            break;
+        case 5:
+            test = ir.CreateICmpEQ(bit(Flag::N), bit(Flag::V));
+            break;
+        default:
+            test = ir.CreateAnd(ir.CreateICmpEQ(bit(Flag::N), bit(Flag::V)), ir.CreateNot(bit(Flag::Z)));
+            break;
+    }
+    return cond & 1 ? ir.CreateNot(test) : test;
+}
+
+llvm::Value* DeferredNZCV::Pack(llvm::Value* flags, llvm::IRBuilder<>& ir) {
+    const auto found = nodes_.find(flags);
+    if (found == nodes_.end()) return flags;
+    auto& node = found->second;
+    if (node.packed) return node.packed;
+    if (!node.producer.result) {
+        return Merge(flags, node.packed, ir.getInt32Ty(),
+                     [&](llvm::Value* value, llvm::IRBuilder<>& edge) { return Pack(value, edge); });
+    }
+    // The AArch64 JIT ABI carries an architectural NZCV word across exits.
+    // Compute it with host flags while leaving predicate users in LLVM IR.
+    const auto& p = node.producer;
+    const bool narrow = p.result->getType()->isIntegerTy(32);
+    const auto* left = narrow ? "${1:w}" : "${1:x}";
+    const auto* right = narrow ? "${2:w}" : "${2:x}";
+    const auto* zero = narrow ? "wzr" : "xzr";
+    llvm::SmallVector<llvm::Value*, 3> operands;
+    std::string code;
+    const char* constraints;
+    if (!p.left) {
+        code = (llvm::Twine("tst ") + left + ", " + left).str();
+        operands = {p.result};
+        constraints = "=r,r,~{cc}";
+    } else if (p.carry->get() == ir.getInt1(p.subtract)) {
+        code = (llvm::Twine(p.subtract ? "cmp " : "cmn ") + left + ", " + right).str();
+        operands = {p.left, p.right};
+        constraints = "=r,r,rI,~{cc}";
+    } else {
+        code =
+            (llvm::Twine("cmp ${3:w}, #1\n\t") + (p.subtract ? "sbcs " : "adcs ") + zero + ", " + left + ", " + right)
+                .str();
+        operands = {p.left, p.right, ir.CreateZExt(p.carry->get(), ir.getInt32Ty())};
+        constraints = "=r,r,r,r,~{cc}";
+    }
+    code += "\n\tmrs ${0:x}, nzcv";
+    llvm::SmallVector<llvm::Type*, 3> types;
+    for (auto* operand : operands) types.push_back(operand->getType());
+    auto* type = llvm::FunctionType::get(ir.getInt32Ty(), types, false);
+    auto* packed = ir.CreateCall(llvm::InlineAsm::get(type, code, constraints, false), operands);
+    packed->setDoesNotAccessMemory();
+    packed->setDoesNotThrow();
+    return packed;
+}
+
+void DeferredNZCV::PackStandaloneProducers(llvm::ArrayRef<llvm::Value*> deferred,
+                                           llvm::ArrayRef<llvm::CallInst*> tests) {
+    llvm::SmallPtrSet<llvm::User*, 16> predicates(tests.begin(), tests.end());
+    llvm::SmallSetVector<llvm::Value*, 16> escaping;
+    for (auto* value : deferred) {
+        for (auto* user : value->users()) {
+            if (!nodes_.contains(user) && !predicates.contains(user)) {
+                escaping.insert(value);
+                break;
+            }
+        }
+    }
+    // Keep one packed value live when a standalone block may have to return
+    // it through multiple tail exits. The block can also use it for tests.
+    for (size_t i = 0; i < escaping.size(); ++i) {
+        auto* value = escaping[i];
+        auto& node = nodes_.find(value)->second;
+        if (node.producer.result) {
+            llvm::IRBuilder<> ir(llvm::cast<llvm::Instruction>(value));
+            node.packed = Pack(value, ir);
+        } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+            for (const auto& incoming : phi->incoming_values())
+                if (nodes_.contains(incoming.get())) escaping.insert(incoming.get());
+        } else {
+            auto* select = llvm::cast<llvm::SelectInst>(value);
+            for (auto* incoming : {select->getTrueValue(), select->getFalseValue()})
+                if (nodes_.contains(incoming)) escaping.insert(incoming);
+        }
+    }
+}
+
+bool DeferredNZCV::Lower(llvm::Function& entry, bool region) {
+    llvm::SmallVector<llvm::Value*, 16> deferred;
+    llvm::SmallVector<llvm::CallInst*, 16> tests;
+    for (auto& inst : llvm::instructions(entry)) {
+        auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        const auto* fn = call ? call->getCalledFunction() : nullptr;
+        if (!fn) continue;
+        const auto name = fn->getName();
+        if (name == TestFlags) {
+            if (!llvm::isa<llvm::ConstantInt>(call->getArgOperand(1))) return false;
+            tests.push_back(call);
+        } else if (name == WriteArithmeticFlags || name == WriteLogicalFlags) {
+            const bool arithmetic = name == WriteArithmeticFlags;
+            const auto* width = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(arithmetic ? 3 : 1));
+            if (!width || (width->getZExtValue() != 32 && width->getZExtValue() != 64)) return false;
+            llvm::IRBuilder<> ir(call);
+            auto* ty = ir.getIntNTy(width->getZExtValue());
+            auto& p = nodes_[call].producer;
+            p.result = ir.CreateTruncOrBitCast(call->getArgOperand(arithmetic ? 2 : 0), ty);
+            if (arithmetic) {
+                const auto* subtract = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(4));
+                if (!subtract) return false;
+                p.left = ir.CreateTruncOrBitCast(call->getArgOperand(0), ty);
+                p.right = ir.CreateTruncOrBitCast(call->getArgOperand(1), ty);
+                p.carry = &call->getArgOperandUse(5);
+                p.subtract = !subtract->isZero();
+            }
+            deferred.push_back(call);
+        }
+    }
+    for (size_t i = 0; i < deferred.size(); ++i) {
+        for (auto* user : deferred[i]->users()) {
+            if (llvm::isa<llvm::PHINode, llvm::SelectInst>(user) && user->getType()->isIntegerTy(32) &&
+                nodes_.try_emplace(user).second)
+                deferred.push_back(user);
+        }
+    }
+    if (!region) PackStandaloneProducers(deferred, tests);
+    for (auto* test : tests) {
+        llvm::IRBuilder<> ir(test);
+        const auto cond = llvm::cast<llvm::ConstantInt>(test->getArgOperand(1))->getZExtValue();
+        test->replaceAllUsesWith(Condition(test->getArgOperand(0), cond, ir));
+    }
+    for (auto* test : tests) test->eraseFromParent();
+    for (auto* value : deferred) {
+        for (auto& use : llvm::make_early_inc_range(value->uses())) {
+            auto* user = llvm::cast<llvm::Instruction>(use.getUser());
+            if (nodes_.contains(user)) continue;
+            llvm::IRBuilder<> ir(user);
+            use.set(Pack(value, ir));
+        }
+    }
+    for (auto* value : deferred) llvm::cast<llvm::Instruction>(value)->dropAllReferences();
+    for (auto* value : deferred) llvm::cast<llvm::Instruction>(value)->eraseFromParent();
+    return true;
+}
 
 struct Templates {
     llvm::LLVMContext context;
@@ -82,7 +377,7 @@ unsigned EmittedStepCount(std::span<const Member> members, size_t index) {
     return count;
 }
 
-void PromoteRegionGprs(llvm::Function& entry) {
+void PromoteRegionGprs(llvm::Function& entry, size_t member_count) {
     constexpr size_t kWordBytes = sizeof(uint64_t);
     constexpr size_t kGprCount = 32;
     static_assert(offsetof(State, x) == 0 && offsetof(State, sp) == (kGprCount - 1) * kWordBytes);
@@ -94,15 +389,18 @@ void PromoteRegionGprs(llvm::Function& entry) {
         }
         return result;
     }();
-    // The threaded ABI, TLB probes and exit state also need host registers.
-    constexpr size_t max_promoted_gprs = 8;
+    // Larger regions need more registers for dispatch, TLB probes and exits.
+    constexpr size_t small_region_members = 8;
+    const size_t max_promoted_gprs = member_count <= small_region_members ? 9 : 6;
     PromoteCyclicStateFields(entry, {
                                         .field_bits = 64,
                                         .offsets = kOffsets,
                                         .use_alias_analysis = false,
                                         .clear_aa_metadata = false,
-                                        .only_irreducible = true,
                                         .max_fields = max_promoted_gprs,
+                                        .prefer_short_cycles = true,
+                                        .split_zero_stores = true,
+                                        .per_scc = true,
                                     });
 }
 
@@ -519,7 +817,8 @@ public:
         branch_to(offset, next_slot, BlockExitLink::Fallthrough);
     }
 
-    bool Optimize(llvm::StringRef pipeline, bool fold_operand_loads, llvm::function_ref<bool()> should_cancel) {
+    bool Optimize(size_t member_count, llvm::StringRef pipeline, bool fold_operand_loads,
+                  llvm::function_ref<bool()> should_cancel) {
         if (should_cancel && should_cancel()) return false;
         // Native FP kernels use constrained arithmetic for guest FPCR.
         // Retain that contract when their bodies become part of this function.
@@ -535,6 +834,24 @@ public:
             if (!llvm::InlineFunction(*call, info).isSuccess()) return false;
         }
         if (should_cancel && should_cancel()) return false;
+        bool lowered = true;
+        const auto lower_flags = [&](llvm::Function& entry, llvm::FunctionAnalysisManager& analyses) {
+            if (!module_.getFunction(WriteArithmeticFlags) && !module_.getFunction(WriteLogicalFlags) &&
+                !module_.getFunction(TestFlags))
+                return;
+            llvm::FunctionPassManager prepare;
+            prepare.addPass(llvm::InstSimplifyPass());
+            prepare.run(entry, analyses);
+            // The kernels use a scalar reference for NZCV. Only that slot
+            // needs promotion before the rest of the optimization pipeline.
+            auto* slot = llvm::cast<llvm::AllocaInst>(nzcv_);
+            if (!llvm::isAllocaPromotable(slot)) {
+                lowered = false;
+                return;
+            }
+            llvm::PromoteMemToReg({slot}, analyses.getResult<llvm::DominatorTreeAnalysis>(entry));
+            lowered = DeferredNZCV().Lower(entry, region_ops_ != nullptr);
+        };
         if (llvm::verifyModule(module_, &llvm::errs()) ||
             !OptimizeLLVMFunction(entry_,
                                   {
@@ -542,10 +859,11 @@ public:
                                       .custom_pipeline = pipeline,
                                       .fold_operand_loads = fold_operand_loads,
                                       .should_cancel = should_cancel,
+                                      .pre_pipeline = lower_flags,
                                   }) ||
-            (should_cancel && should_cancel()))
+            !lowered || (should_cancel && should_cancel()))
             return false;
-        if (region_ops_ && pipeline.empty()) PromoteRegionGprs(entry_);
+        if (region_ops_ && pipeline.empty()) PromoteRegionGprs(entry_, member_count);
         return (!should_cancel || !should_cancel()) && !llvm::verifyModule(module_, &llvm::errs());
     }
 };
@@ -581,7 +899,7 @@ std::unique_ptr<llvm::Module> Prepare(std::span<const Member> members, llvm::Str
     for (auto& function : *module)
         if (!function.isDeclaration()) function.setLinkage(llvm::GlobalValue::InternalLinkage);
     Builder builder(*module, name, members);
-    if (!builder.Optimize(pipeline, fold_operand_loads, should_cancel)) return {};
+    if (!builder.Optimize(members.size(), pipeline, fold_operand_loads, should_cancel)) return {};
     return module;
 }
 

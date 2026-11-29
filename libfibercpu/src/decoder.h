@@ -53,8 +53,9 @@ enum class LogicFlow : uint8_t {
     RestartMemoryOp = 4,
     RetryMemoryOp = 5,
     ExitToBranch = 6,
-    ExitToBranchSingleSlot,
+    ExitToIndirectBranch,
     ReplayInInterpreter,
+    ExitToIndirectBranchWithDataSlot,
 };
 
 #define LogicFuncParams                                                                                         \
