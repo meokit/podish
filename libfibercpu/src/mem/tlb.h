@@ -41,6 +41,13 @@ struct DispatchStats {
 using MicroTlbAbiWord = uint64_t;
 inline constexpr uint32_t kInvalidMicroTlbTag = std::numeric_limits<uint32_t>::max();
 
+#if FIBERCPU_I386_SMP
+inline constexpr uint32_t I386SharedTlbBit = 1;
+inline constexpr uint32_t I386TlbPageTag(uint32_t tag) {
+    return tag == kInvalidMicroTlbTag ? tag : tag & ~I386SharedTlbBit;
+}
+#endif
+
 // The sign bit makes a shared tag fail the direct signed VPN comparison,
 // including when the guest address is outside the supported virtual range.
 inline constexpr uint32_t ArmSharedAccessBit = 1u << 31;
@@ -140,8 +147,13 @@ public:
         const size_t idx = (vaddr >> PAGE_SHIFT) & TLB_INDEX_MASK;
         const uint32_t tag = vaddr & ~PAGE_MASK;
 
+#if FIBERCPU_I386_SMP
+        if (I386TlbPageTag(read_tlb[idx].ReadTag()) == tag) read_tlb[idx].invalidate();
+        if (I386TlbPageTag(write_tlb[idx].WriteTag()) == tag) write_tlb[idx].invalidate();
+#else
         if (read_tlb[idx].ReadTag() == tag) read_tlb[idx].invalidate();
         if (write_tlb[idx].WriteTag() == tag) write_tlb[idx].invalidate();
+#endif
         auto& exec_entry = exec_tlb[ExecTlbIndex(vaddr)];
         if (exec_entry.tag == tag) {
             exec_entry.tag = std::numeric_limits<uint32_t>::max();
@@ -149,7 +161,11 @@ public:
     }
 
     // Fill TLB (called from Slow Path)
-    void fill(GuestAddr vaddr, HostAddr hptr, Property property) {
+    void fill(GuestAddr vaddr, HostAddr hptr, Property property
+#if FIBERCPU_I386_SMP
+              , bool parallel = false
+#endif
+              ) {
         const uint32_t tag = vaddr & ~PAGE_MASK;  // Low bits 0
         const size_t idx = (vaddr >> PAGE_SHIFT) & TLB_INDEX_MASK;
         const std::uintptr_t addend = reinterpret_cast<std::uintptr_t>(hptr) - static_cast<std::uintptr_t>(tag);
@@ -159,8 +175,12 @@ public:
         const bool writable = has_property(property, Property::Write) && has_property(property, Property::Dirty) &&
                               !has_property(property, Property::ForceWriteSlow);
         // L2 hits can forward this entry directly to the MicroTLB.
-        const MicroTLB entry{
-            PackMicroTlbTags(readable ? tag : kInvalidMicroTlbTag, writable ? tag : kInvalidMicroTlbTag), addend};
+        auto data_tag = tag;
+#if FIBERCPU_I386_SMP
+        if (parallel) data_tag |= I386SharedTlbBit;
+#endif
+        const MicroTLB entry{PackMicroTlbTags(readable ? data_tag : kInvalidMicroTlbTag,
+                                             writable ? data_tag : kInvalidMicroTlbTag), addend};
         if (readable) read_tlb[idx] = entry;
         if (writable) write_tlb[idx] = entry;
 

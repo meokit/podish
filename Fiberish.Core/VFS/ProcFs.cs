@@ -150,7 +150,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
         else if (name.SequenceEqual("cpuinfo"u8))
             created = CreateFile(root, childName, 0x124,
                 ctx => ProcFsManager.GenerateCpuInfo(ctx.Task?.CPU.IsAArch64 == true,
-                    ctx.Scheduler?.AArch64VirtualCpuCount ?? 1));
+                    ctx.Scheduler?.GetVirtualCpuCount(ctx.Task?.CPU.IsAArch64 == true) ?? 1));
         else if (name.SequenceEqual("meminfo"u8))
             created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateMemInfo(ctx.SyscallManager));
         else if (name.SequenceEqual("version"u8))

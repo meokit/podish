@@ -514,6 +514,9 @@ struct CodeCacheState {
     bool has_weighted_profile = false;
     bool has_jit_trace = false;
     std::shared_ptr<const CpuRunOptions> run_options;
+#if FIBERCPU_I386_SMP && FIBERCPU_LLVM_JIT
+    std::shared_ptr<LLVMAsyncState> i386_lane_llvm_async;
+#endif
 #if FIBERCPU_GUEST_I386
     std::unique_ptr<IndirectBranchCache> indirect_targets;
 #endif
@@ -936,6 +939,16 @@ struct MmuCore {
     // Execution is serialized by the host scheduler. Callback-time cache resets
     // may invalidate reachability, but must not release this core's block pool.
     bool execution_active = false;
+#if FIBERCPU_I386_SMP
+    std::atomic<unsigned> i386_executors{0};
+    static constexpr int kMaxI386VirtualCpus = 64;
+    struct I386LaneCodeCache {
+        std::unique_ptr<CodeCacheState> cache;
+        std::atomic_flag owned{};
+    };
+    std::array<I386LaneCodeCache, kMaxI386VirtualCpus> i386_lane_code_caches;
+    int i386_lane_count = 0;  // Configured only while the owner has joined all slices.
+#endif
 #if FIBERCPU_AARCH64_SMP
     std::atomic<unsigned> arm_executors{0};
     static constexpr int kMaxArmVirtualCpus = 64;
@@ -966,6 +979,9 @@ struct MmuCore {
     } arm_fault_pages;
 #endif
     bool IsExecutionActive() const {
+#if FIBERCPU_I386_SMP
+        if (i386_executors.load(std::memory_order_relaxed)) return true;
+#endif
 #if FIBERCPU_AARCH64_SMP
         if (arm_executors.load(std::memory_order_relaxed)) return true;
 #endif
@@ -973,7 +989,7 @@ struct MmuCore {
     }
     struct HostPageAliases {
         uint32_t exec_count = 0;
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP
         uint32_t write_count = 0;
 #endif
         GuestPageSet guest_pages;
@@ -985,6 +1001,18 @@ struct MmuCore {
         uint64_t write_seq = 0;
     };
     ankerl::unordered_dense::map<uintptr_t, HostPageAliases> host_page_aliases;
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+    // Owner-created sparse table. Zero denotes a permanently shared address.
+    // Retirements survive remapping and pool address reuse in this core.
+    static constexpr size_t kI386ClaimLimit = 16'384;
+    ankerl::unordered_dense::map<uintptr_t, uint64_t> i386_private_claims;
+    size_t i386_live_claims = 0;
+    size_t i386_unaligned_views = 0;
+    [[nodiscard]] bool HasI386Claim(uintptr_t backing) const {
+        const auto it = i386_private_claims.find(backing);
+        return it != i386_private_claims.end() && it->second != 0;
+    }
+#endif
     RuntimeTlbShootdownRing runtime_tlb_shootdown_ring;
     std::shared_ptr<LLVMAsyncState> llvm_async;
 #if FIBERCPU_GUEST_AARCH64
@@ -1060,6 +1088,32 @@ private:
     SmcHandler smc_handler = nullptr;
     void* smc_opaque = nullptr;
 
+#if FIBERCPU_I386_SMP
+    MmuCore::I386LaneCodeCache* i386_lane_cache_ = nullptr;
+    bool i386_tlb_is_parallel_ = false;
+    bool i386_direct_data_ = false;
+
+    [[nodiscard]] bool i386_raw_data_tag(GuestAddr address, bool write) const {
+        const size_t idx = (address >> PAGE_SHIFT) & TLB_INDEX_MASK;
+        const auto& entry = write ? tlb.write_tlb[idx] : tlb.read_tlb[idx];
+        return (write ? entry.WriteTag() : entry.ReadTag()) == (address & ~PAGE_MASK);
+    }
+
+    void invalidate_i386_parallel_code(const HostPageSet& backings) {
+        if (!core_ || !core_->i386_lane_count || backings.empty()) return;
+        assert(!i386_lane_cache_ && !core_->i386_executors.load(std::memory_order_relaxed));
+        for (int lane = 0; lane < core_->i386_lane_count; ++lane)
+            if (auto& cache = core_->i386_lane_code_caches[lane].cache) cache->InvalidateHostPages(backings);
+    }
+
+    void invalidate_i386_parallel_code(uintptr_t backing) {
+        if (!core_ || !core_->i386_lane_count) return;
+        HostPageSet backings;
+        backings.push_unique(backing);
+        invalidate_i386_parallel_code(backings);
+    }
+#endif
+
 #if FIBERCPU_AARCH64_SMP
     // Parallel slices use a cache owned by their host vCPU lane. Embedders
     // without a scheduler lane can still run with a private engine cache.
@@ -1111,7 +1165,11 @@ public:
         Mmu* mmu_ = nullptr;
     };
 
-    void remove_host_page_alias(GuestAddr guest_page, HostAddr page, Property perms) {
+    void remove_host_page_alias(GuestAddr guest_page, HostAddr page, Property perms
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+                                , bool keep_i386_claim = false
+#endif
+                                ) {
         if (!core_ || !page) return;
 
         auto it = core_->host_page_aliases.find(reinterpret_cast<uintptr_t>(page));
@@ -1120,8 +1178,13 @@ public:
         auto& guest_pages = it->second.guest_pages;
         guest_pages.erase(guest_page);
         if (has_property(perms, Property::Exec) && it->second.exec_count > 0) it->second.exec_count--;
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP
         if (has_property(perms, Property::Write) && it->second.write_count > 0) it->second.write_count--;
+#endif
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        if (core_->page_directory && (reinterpret_cast<uintptr_t>(page) & PAGE_MASK))
+            --core_->i386_unaligned_views;
+        if (guest_pages.empty() && !keep_i386_claim) retire_i386_claim(page);
 #endif
         if (guest_pages.empty()) core_->host_page_aliases.erase(it);
     }
@@ -1130,9 +1193,13 @@ public:
         if (!core_ || !page) return;
 
         auto& state = core_->host_page_aliases[reinterpret_cast<uintptr_t>(page)];
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        if (core_->page_directory && (reinterpret_cast<uintptr_t>(page) & PAGE_MASK))
+            ++core_->i386_unaligned_views;
+#endif
         state.guest_pages.push_unique(guest_page);
         if (has_property(perms, Property::Exec)) state.exec_count++;
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP
         if (has_property(perms, Property::Write)) state.write_count++;
 #endif
     }
@@ -1163,7 +1230,12 @@ public:
         auto it = core_->host_page_aliases.find(reinterpret_cast<uintptr_t>(page));
         if (it == core_->host_page_aliases.end()) return;
 
-        const bool arm_write_slow = it->second.exec_count != 0 && host_page_has_live_blocks(page);
+        const bool arm_write_slow = it->second.exec_count != 0 &&
+#if FIBERCPU_I386_SMP
+                                    (core_->i386_lane_count || host_page_has_live_blocks(page));
+#else
+                                    host_page_has_live_blocks(page);
+#endif
         // Keep the page-table bit as the single source of truth for write-fast-path
         // eligibility so read-path refill never needs to consult alias metadata.
         for (uint32_t guest_page : it->second.guest_pages) {
@@ -1205,6 +1277,14 @@ public:
 
     void invalidate_code_before_permission_change([[maybe_unused]] HostAddr page, [[maybe_unused]] Property old_perms,
                                                   [[maybe_unused]] Property new_perms) {
+#if FIBERCPU_I386_SMP
+        if (page && core_->i386_lane_count && has_property(old_perms, Property::Exec) &&
+            (old_perms & (Property::Exec | Property::Write)) != (new_perms & (Property::Exec | Property::Write))) {
+            const auto backing = reinterpret_cast<uintptr_t>(page);
+            invalidate_code_cache_host_pages(&backing, 1);
+            return;
+        }
+#endif
 #if FIBERCPU_GUEST_AARCH64 || FIBERCPU_BLOCK_COMPILATION
         if (!page || !has_property(old_perms, Property::Exec)) return;
         const auto backing = reinterpret_cast<uintptr_t>(page);
@@ -1236,8 +1316,23 @@ public:
 
     void update_host_page_alias(GuestAddr guest_page, HostAddr old_page, Property old_perms, HostAddr new_page,
                                 Property new_perms) {
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        remove_host_page_alias(guest_page, old_page, old_perms, old_page == new_page);
+#else
         remove_host_page_alias(guest_page, old_page, old_perms);
+#endif
         add_host_page_alias(guest_page, new_page, new_perms);
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        if (new_page && core_->i386_live_claims && core_->HasI386Claim(reinterpret_cast<uintptr_t>(new_page))) {
+            if (has_property(new_perms, Property::Exec)) {
+                retire_i386_claim(new_page);
+            } else {
+                auto* dir = current_page_directory();
+                dir->l1_directory[guest_page >> 22]->permissions[(guest_page >> 12) & 0x3ff] =
+                    new_perms | Property::I386PrivateClaim;
+            }
+        }
+#endif
         refresh_smc_armed_for_host_page(old_page);
         refresh_smc_armed_for_host_page(new_page);
     }
@@ -1257,7 +1352,13 @@ private:
     }
 
     void sync_code_cache_generation() const {
-        const uint64_t current_generation = core_ ? core_->code_cache.generation : 0;
+        const uint64_t current_generation = core_
+#if FIBERCPU_I386_SMP
+                                                ? (i386_lane_cache_ ? code_cache().generation : core_->code_cache.generation)
+#else
+                                                ? core_->code_cache.generation
+#endif
+                                                : 0;
         if (seen_code_cache_generation_ == current_generation) return;
         clear_block_lookup_cache();
         seen_code_cache_generation_ = current_generation;
@@ -1338,11 +1439,18 @@ private:
                 if (!page) continue;
 
                 chunk->permissions[l2_idx] = perms & ~Property::ForceWriteSlow;
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+                chunk->permissions[l2_idx] = chunk->permissions[l2_idx] & ~Property::I386PrivateClaim;
+                if (reinterpret_cast<uintptr_t>(page) & PAGE_MASK) ++core.i386_unaligned_views;
+#endif
 
                 const uint32_t guest_page = (l1_idx << 22) | (l2_idx << 12);
                 auto& state = core.host_page_aliases[reinterpret_cast<uintptr_t>(page)];
                 state.guest_pages.push_unique(guest_page);
                 if (has_property(perms, Property::Exec)) state.exec_count++;
+#if FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP
+                if (has_property(perms, Property::Write)) state.write_count++;
+#endif
             }
         }
     }
@@ -1518,6 +1626,9 @@ public:
     }
 
     [[nodiscard]] RuntimeTlbPublishBatchScope scoped_runtime_tlb_publish_batch() {
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_) return RuntimeTlbPublishBatchScope(nullptr);
+#endif
         return RuntimeTlbPublishBatchScope(this);
     }
 
@@ -1537,6 +1648,10 @@ public:
         // 2. Check Permissions
         Property current_perm = chunk->permissions[l2_idx];
         if (!has_property(current_perm, access)) return nullptr;
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_ && has_property(access, Property::Exec) &&
+            !has_property(current_perm, Property::StableBacking)) return nullptr;
+#endif
 
         // 3. Return existing page only (no lazy allocation for safe resolution)
         if (!chunk->pages[l2_idx]) {
@@ -1681,6 +1796,9 @@ public:
     [[nodiscard]] MmuCore* core_handle() const { return core_; }
 
     [[nodiscard]] CodeCacheState& code_cache() {
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_) return *i386_lane_cache_->cache;
+#endif
 #if FIBERCPU_AARCH64_SMP
         if (has_arm_address_space()) return arm_code_cache();
 #endif
@@ -1688,11 +1806,53 @@ public:
     }
 
     [[nodiscard]] const CodeCacheState& code_cache() const {
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_) return *i386_lane_cache_->cache;
+#endif
 #if FIBERCPU_AARCH64_SMP
         if (has_arm_address_space()) return const_cast<Mmu*>(this)->arm_code_cache();
 #endif
         return core_->code_cache;
     }
+
+#if FIBERCPU_I386_SMP
+    [[nodiscard]] bool can_run_i386_parallel() const {
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        return core_ && core_->page_directory && !mem_hook &&
+               (!core_->i386_unaligned_views || !core_->i386_live_claims);
+#else
+        return core_ && core_->page_directory && !mem_hook;
+#endif
+    }
+    [[nodiscard]] bool can_enter_i386_parallel(GuestAddr eip) const {
+        if (!can_run_i386_parallel()) return false;
+        const auto permissions = get_property(eip);
+        if (!has_property(permissions, Property::Exec)) return true;  // The owner can resolve a missing fetch.
+        const auto backing = try_get_host_page_base(eip);
+        return has_property(permissions, Property::StableBacking) && backing && (*backing & 15) == 0;
+    }
+    [[nodiscard]] bool i386_parallel_selected() const { return i386_lane_cache_ != nullptr; }
+    [[nodiscard]] bool prepare_i386_parallel_code_cache(int lane_count);
+    [[nodiscard]] bool select_i386_parallel_cache(int lane, int lane_count, bool direct_data);
+    void deselect_i386_parallel_cache();
+    [[nodiscard]] HostAddr resolve_i386_atomic_ptr(GuestAddr address);
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+    [[nodiscard]] bool reconcile_i386_claim(GuestAddr addr, uintptr_t backing, bool revoke, bool eligible);
+    void retire_i386_claim(HostAddr page);
+    void publish_i386_claim(HostAddr page, bool active);
+    [[nodiscard]] bool owns_i386_claim(GuestAddr addr, HostAddr page);
+    void request_i386_unsupported_transfer(GuestAddr addr, HostAddr pointer, size_t size);
+#endif
+#endif
+
+#if FIBERCPU_LLVM_JIT && FIBERCPU_GUEST_I386
+    [[nodiscard]] std::shared_ptr<LLVMAsyncState>& i386_llvm_async_state() {
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_) return code_cache().i386_lane_llvm_async;
+#endif
+        return core_->llvm_async;
+    }
+#endif
 
     [[nodiscard]] PageDirectory* page_directory() { return current_page_directory(); }
 
@@ -1790,6 +1950,12 @@ public:
     }
 
     void begin_execution() {
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_) {
+            core_->i386_executors.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+#endif
 #if FIBERCPU_AARCH64_SMP
         if (has_arm_address_space()) {
             active_arm_core_ = core_;
@@ -1800,6 +1966,12 @@ public:
         core_->execution_active = true;
     }
     void end_execution() {
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_) {
+            core_->i386_executors.fetch_sub(1, std::memory_order_relaxed);
+            return;
+        }
+#endif
 #if FIBERCPU_AARCH64_SMP
         if (active_arm_core_) {
             active_arm_core_->arm_executors.fetch_sub(1, std::memory_order_relaxed);
@@ -1916,11 +2088,21 @@ public:
             code_cache().EnsureBlockHostPagesRegistered(*cache_key, block_pages, &affected_host_pages);
         }
         remember_block_lookup_cache(cache_key->host_page_base, cache_key->guest_eip, block);
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_) return block;
+#endif
         refresh_smc_armed_for_host_pages(affected_host_pages);
         return block;
     }
 
     void reset_code_cache() {
+#if FIBERCPU_I386_SMP
+        if (core_->i386_lane_count) {
+            assert(!i386_lane_cache_ && !core_->i386_executors.load(std::memory_order_relaxed));
+            for (int lane = 0; lane < core_->i386_lane_count; ++lane)
+                core_->i386_lane_code_caches[lane].cache.reset();
+        }
+#endif
 #if FIBERCPU_AARCH64_SMP
         if (has_arm_address_space()) {
             sync_arm_code_shootdowns();
@@ -1949,6 +2131,9 @@ public:
         [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto cache_key = make_block_cache_key(guest_eip);
         if (cache_key) {
+#if FIBERCPU_I386_SMP
+            invalidate_i386_parallel_code(cache_key->host_page_base);
+#endif
             invalidate_block_lookup_cache_entry(cache_key->host_page_base, cache_key->guest_eip);
             HostPageSet affected_host_pages;
             code_cache().EraseBlock(*cache_key, &affected_host_pages);
@@ -1960,6 +2145,9 @@ public:
         [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto host_page_base = try_get_host_page_base(guest_addr);
         if (host_page_base) {
+#if FIBERCPU_I386_SMP
+            invalidate_i386_parallel_code(*host_page_base);
+#endif
             HostPageSet requested_host_pages;
             requested_host_pages.push_unique(*host_page_base);
             invalidate_block_lookup_cache_page(*host_page_base);
@@ -1972,6 +2160,9 @@ public:
     void invalidate_code_cache_range(uint32_t addr, uint32_t size) {
         [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto host_page_bases = collect_host_page_bases_for_guest_range(addr, size);
+#if FIBERCPU_I386_SMP
+        invalidate_i386_parallel_code(host_page_bases);
+#endif
         for (uintptr_t host_page_base : host_page_bases) {
             invalidate_block_lookup_cache_page(host_page_base);
         }
@@ -1987,6 +2178,9 @@ public:
             return;
         }
 #endif
+#if FIBERCPU_I386_SMP
+        invalidate_i386_parallel_code(host_page_bases);
+#endif
         [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         for (uintptr_t host_page_base : host_page_bases) {
             invalidate_block_lookup_cache_page(host_page_base);
@@ -1997,20 +2191,20 @@ public:
     }
 
     void invalidate_code_cache_host_pages(const uintptr_t* host_page_bases, size_t count) {
-#if !FIBERCPU_AARCH64_SMP
+#if !FIBERCPU_AARCH64_SMP && !FIBERCPU_I386_SMP
         [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
 #endif
         if (!host_page_bases || count == 0) return;
         HostPageSet requested_host_pages;
         for (size_t i = 0; i < count; ++i) {
             if (host_page_bases[i] == 0) continue;
-#if !FIBERCPU_AARCH64_SMP
+#if !FIBERCPU_AARCH64_SMP && !FIBERCPU_I386_SMP
             invalidate_block_lookup_cache_page(host_page_bases[i]);
 #endif
             requested_host_pages.push_unique(host_page_bases[i]);
         }
         if (requested_host_pages.empty()) return;
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP
         invalidate_code_cache_host_pages(requested_host_pages);
 #else
         HostPageSet affected_host_pages;
@@ -2052,6 +2246,11 @@ public:
         [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto* dir = current_page_directory();
         const auto perms = static_cast<Property>(perms_raw) & Property::RWX;
+#if FIBERCPU_I386_SMP
+        constexpr auto preserve = Property::Dirty | Property::StableBacking | Property::I386AnonymousBacking;
+#else
+        constexpr auto preserve = Property::Dirty | Property::StableBacking;
+#endif
         const uint32_t start = addr & ~PAGE_MASK;
         const uint64_t limit = std::min(uint64_t{addr} + size, uint64_t{1} << 32);
         const uint64_t end = (limit + PAGE_MASK) & ~uint64_t{PAGE_MASK};
@@ -2065,7 +2264,7 @@ public:
             auto* page = chunk->pages[slot];
             auto& entry_perms = chunk->permissions[slot];
             const auto old_perms = entry_perms;
-            const auto new_perms = perms | (old_perms & (Property::Dirty | Property::StableBacking));
+            const auto new_perms = perms | (old_perms & preserve);
             invalidate_code_before_permission_change(page, old_perms, new_perms);
             entry_perms = new_perms;
             update_host_page_alias(guest_page, page, old_perms, page, entry_perms);
@@ -2078,7 +2277,12 @@ public:
         if ((addr & PAGE_MASK) || !host_page) return false;
         [[maybe_unused]] auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
         auto* dir = current_page_directory();
-        auto perms = static_cast<Property>(perms_raw) & (Property::RWX | Property::StableBacking);
+#if FIBERCPU_I386_SMP
+        constexpr auto allowed = Property::RWX | Property::StableBacking | Property::I386AnonymousBacking;
+#else
+        constexpr auto allowed = Property::RWX | Property::StableBacking;
+#endif
+        auto perms = static_cast<Property>(perms_raw) & allowed;
         auto& chunk = dir->l1_directory[addr >> 22];
         const uint32_t slot = (addr >> 12) & 0x3FF;
         if (!chunk) chunk = std::make_unique<PageTableChunk>();
@@ -2089,6 +2293,9 @@ public:
             perms = perms | (old_perms & Property::Dirty);
             invalidate_code_before_permission_change(old_page, old_perms, perms);
         } else if (old_page && has_property(old_perms, Property::Exec)) {
+#if FIBERCPU_I386_SMP
+            invalidate_i386_parallel_code(reinterpret_cast<uintptr_t>(old_page));
+#endif
             HostPageSet affected_host_pages;
             code_cache().InvalidateHostPage(reinterpret_cast<uintptr_t>(old_page), &affected_host_pages);
             refresh_smc_armed_for_host_pages(affected_host_pages);
@@ -2118,7 +2325,9 @@ public:
 
             auto* old_page = chunk->pages[slot];
             const auto old_perms = chunk->permissions[slot];
-#if FIBERCPU_GUEST_AARCH64
+#if FIBERCPU_I386_SMP
+            invalidate_code_before_permission_change(old_page, old_perms, Property::None);
+#elif FIBERCPU_GUEST_AARCH64
             if (code_cache().arm_blocks) invalidate_code_before_permission_change(old_page, old_perms, Property::None);
 #endif
             chunk->pages[slot] = nullptr;
@@ -2162,6 +2371,11 @@ public:
             core_->code_cache.HardResetReleaseAll(1, 0);
         on_code_cache_hard_reset();
         core_->host_page_aliases.clear();
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        core_->i386_private_claims.clear();
+        core_->i386_live_claims = 0;
+        core_->i386_unaligned_views = 0;
+#endif
         tlb.flush();
         publish_runtime_tlb_flush_all();
         return true;
@@ -2216,6 +2430,9 @@ public:
     // The caller must ensure its entire span stays inside this page.
     template <bool Write>
     [[nodiscard]] HostAddr try_bulk_page(GuestAddr address) {
+#if FIBERCPU_I386_SMP
+        if (i386_lane_cache_) return nullptr;
+#endif
         if (mem_hook) return nullptr;
         const auto index = (address >> PAGE_SHIFT) & TLB_INDEX_MASK;
         const auto& entry = Write ? tlb.write_tlb[index] : tlb.read_tlb[index];

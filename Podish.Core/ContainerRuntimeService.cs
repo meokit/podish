@@ -535,6 +535,11 @@ public sealed class ContainerRuntimeService
                         resolvedCredentials.Gid,
                         resolvedCredentials.SupplementaryGroups),
                 workingDirectory);
+            if (request.AArch64VirtualCpuCount > 1 && scheduler.GetVirtualCpuCount(mainTask.CPU.IsAArch64) == 1)
+            {
+                var feature = mainTask.CPU.IsAArch64 ? "FiberAArch64Smp" : "FiberI386Smp";
+                throw new NotSupportedException($"This guest architecture requires -p:{feature}=true for more than one vCPU.");
+            }
             if (request.EnablePulseServer || request.EnableWaylandServer)
                 request.ConfigureVirtualDaemons?.Invoke(runtime, scheduler, uts, mainTask.Process.TGID);
             initProcessStarted = true;

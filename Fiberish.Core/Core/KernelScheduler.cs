@@ -75,19 +75,34 @@ public partial class KernelScheduler : IDisposable
     public KernelScheduler(int aarch64VirtualCpuCount) : this()
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(aarch64VirtualCpuCount, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(aarch64VirtualCpuCount, MaxAArch64VirtualCpuCount);
-#if FIBER_AARCH64_SMP
-        AArch64VirtualCpuCount = aarch64VirtualCpuCount;
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(aarch64VirtualCpuCount, MaxVirtualCpuCount);
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        _configuredVirtualCpuCount = aarch64VirtualCpuCount;
 #endif
     }
 
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+    public const int MaxVirtualCpuCount = 64;
+    private readonly int _configuredVirtualCpuCount = 1;
+#else
+    public const int MaxVirtualCpuCount = 1;
+#endif
 #if FIBER_AARCH64_SMP
     public const int MaxAArch64VirtualCpuCount = 64;
-    public int AArch64VirtualCpuCount { get; } = 1;
+    public int AArch64VirtualCpuCount => _configuredVirtualCpuCount;
 #else
     public const int MaxAArch64VirtualCpuCount = 1;
     public int AArch64VirtualCpuCount => 1;
 #endif
+#if FIBER_I386_SMP
+    public const int MaxI386VirtualCpuCount = 64;
+    public int I386VirtualCpuCount => _configuredVirtualCpuCount;
+#else
+    public const int MaxI386VirtualCpuCount = 1;
+    public int I386VirtualCpuCount => 1;
+#endif
+
+    public int GetVirtualCpuCount(bool isAArch64) => isAArch64 ? AArch64VirtualCpuCount : I386VirtualCpuCount;
 
     /// <summary>
     ///     Releases the wake event and the native high-resolution timer. Call this after
@@ -97,8 +112,8 @@ public partial class KernelScheduler : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-#if FIBER_AARCH64_SMP
-        ReleaseArmRoundStop();
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        ReleaseGuestRoundStop();
 #endif
         _preciseWait.Dispose();
         _wakeSignal.Dispose();
@@ -781,8 +796,8 @@ public partial class KernelScheduler : IDisposable
     {
         if (urgent)
         {
-#if FIBER_AARCH64_SMP
-            if (!EnqueueUrgentArmIngress(item)) return;
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+            if (!EnqueueUrgentGuestIngress(item)) return;
 #else
             _urgentEvents.Writer.TryWrite(item);
 #endif
@@ -983,8 +998,8 @@ public partial class KernelScheduler : IDisposable
             }
         }
 
-#if FIBER_AARCH64_SMP
-        AArch64VirtualCpus? virtualCpus = null;
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        GuestVirtualCpus? virtualCpus = null;
 #endif
         try
         {
@@ -1062,16 +1077,24 @@ public partial class KernelScheduler : IDisposable
 #if FIBER_AARCH64_SMP
                     if (AArch64VirtualCpuCount > 1 && task.CPU.IsAArch64 && HasQueuedAArch64Task())
                     {
-                        virtualCpus ??= new AArch64VirtualCpus(this, AArch64VirtualCpuCount);
+                        virtualCpus ??= new GuestVirtualCpus(this, AArch64VirtualCpuCount);
                         RunAArch64GuestRound(virtualCpus, task, foregroundDispatch);
                         continue;
                     }
 #endif
                     var interactiveDispatch = foregroundDispatch || ShouldUseForegroundQueue(task);
-#if FIBER_AARCH64_SMP && FIBER_GUEST_I386
+#if FIBER_I386_SMP
+                    if (I386VirtualCpuCount > 1 && (_foregroundRunQueue.Count != 0 || _runQueue.Count != 0) &&
+                        CanSelectI386CohortTask(task))
+                    {
+                        virtualCpus ??= new GuestVirtualCpus(this, I386VirtualCpuCount);
+                        if (TryRunI386Cohort(virtualCpus, task, foregroundDispatch)) continue;
+                    }
+#endif
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386 && !FIBER_I386_SMP
                     if (AArch64VirtualCpuCount > 1 && !task.CPU.IsAArch64 && HasMixedArmCandidate())
                     {
-                        virtualCpus ??= new AArch64VirtualCpus(this, AArch64VirtualCpuCount);
+                        virtualCpus ??= new GuestVirtualCpus(this, AArch64VirtualCpuCount);
                         if (TryRunMixedGuestRound(virtualCpus, task, interactiveDispatch)) continue;
                     }
 #endif
@@ -1124,9 +1147,9 @@ public partial class KernelScheduler : IDisposable
         }
         finally
         {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
             virtualCpus?.Dispose();
-            ReleaseArmRoundStop();
+            ReleaseGuestRoundStop();
 #endif
             if (winTimerActive)
             {
@@ -1196,7 +1219,7 @@ public partial class KernelScheduler : IDisposable
 
     private bool DrainEventsWithBudget(int maxItems)
     {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
         var drained = DrainEventChannelWithBudget(_urgentEvents, RunQueueDrainEventBudget);
         // A burst of urgent ingress can itself make tasks runnable before we
         // drain ordinary work. Give those tasks a slice even if producers refill.
@@ -1674,7 +1697,7 @@ public partial class KernelScheduler : IDisposable
 
     private static bool IsUrgentHostSignal(int signal)
     {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
         return signal is >= 1 and <= 64;
 #else
         return false;

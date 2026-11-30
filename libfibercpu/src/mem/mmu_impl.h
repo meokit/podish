@@ -4,6 +4,9 @@
 #include "../logger.h"
 #include "../state.h"  // Ensure EmuState is defined
 #include "arm_shared_memory.h"
+#if FIBERCPU_I386_SMP
+#include "i386_shared_memory.h"
+#endif
 #include "mmu.h"
 
 namespace fiberish::mem {
@@ -22,12 +25,163 @@ inline EmuState* Mmu::get_state() {
 
 inline bool Mmu::owning_engine_is_executing() { return get_state()->native_execution_active; }
 
+#if FIBERCPU_I386_SMP
+inline bool Mmu::prepare_i386_parallel_code_cache(int lane_count) {
+    if (!can_run_i386_parallel() || lane_count < 2 || lane_count > MmuCore::kMaxI386VirtualCpus ||
+        core_->IsExecutionActive())
+        return false;
+    if (core_->i386_lane_count == lane_count) return true;
+
+    const bool first_parallel_use = core_->i386_lane_count == 0;
+    for (auto& lane : core_->i386_lane_code_caches) lane.cache.reset();
+    core_->i386_lane_count = lane_count;
+    if (first_parallel_use) {
+        const auto batch = scoped_runtime_tlb_publish_batch();
+        // Writes to any executable backing must be replayed by the owner,
+        // including code never decoded by the serial cache.
+        for (const auto& [backing, aliases] : core_->host_page_aliases)
+            if (aliases.exec_count) refresh_smc_armed_for_host_page(reinterpret_cast<HostAddr>(backing));
+    }
+    return true;
+}
+
+inline bool Mmu::select_i386_parallel_cache(int lane, int lane_count, bool direct_data) {
+    if (!can_run_i386_parallel() || lane < 0 || lane >= lane_count || lane_count != core_->i386_lane_count ||
+        i386_lane_cache_)
+        return false;
+    auto& slot = core_->i386_lane_code_caches[lane];
+    if (slot.owned.test_and_set(std::memory_order_acquire)) return false;
+    if (!slot.cache) {
+        slot.cache = std::make_unique<CodeCacheState>();
+        slot.cache->block_budget_bytes = std::max(size_t{1}, core_->code_cache.block_budget_bytes / size_t(lane_count));
+        slot.cache->run_options = core_->code_cache.run_options;
+#if FIBERCPU_LLVM_JIT
+        slot.cache->llvm_cache_epoch = LLVMJitCacheEpoch();
+#endif
+    }
+    i386_lane_cache_ = &slot;
+    if (!i386_tlb_is_parallel_ || i386_direct_data_ != direct_data) tlb.flush();
+    i386_tlb_is_parallel_ = true;
+    i386_direct_data_ = direct_data;
+    clear_block_lookup_cache();
+    seen_code_cache_generation_ = slot.cache->generation;
+    return true;
+}
+
+inline void Mmu::deselect_i386_parallel_cache() {
+    auto* slot = std::exchange(i386_lane_cache_, nullptr);
+    if (!slot) return;
+    clear_block_lookup_cache();
+    seen_code_cache_generation_ = core_->code_cache.generation;
+    auto* state = get_state();
+    state->last_block = &core_->code_cache.dummy_invalid_block;
+#if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
+    state->llvm_hot_block = nullptr;
+#endif
+    slot->owned.clear(std::memory_order_release);
+}
+
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+inline void Mmu::publish_i386_claim(HostAddr page, bool active) {
+    const auto backing = reinterpret_cast<uintptr_t>(page);
+    const auto entry = core_->host_page_aliases.find(backing);
+    if (entry == core_->host_page_aliases.end() || !core_->page_directory) return;
+    auto batch = scoped_runtime_tlb_publish_batch();
+    const auto* dir = current_page_directory();
+    // The owner joins the lanes before this change. Each engine consumes the
+    // shootdown before either ordinary or compiled execution reuses its TLB.
+    for (auto address : entry->second.guest_pages) {
+        auto& perm = dir->l1_directory[address >> 22]->permissions[(address >> 12) & 0x3ff];
+        perm = active ? perm | Property::I386PrivateClaim : perm & ~Property::I386PrivateClaim;
+        tlb.flush_page(address);
+        publish_runtime_tlb_flush_deduped(address);
+    }
+}
+
+inline void Mmu::retire_i386_claim(HostAddr page) {
+    if (!core_->i386_live_claims) return;
+    const auto it = core_->i386_private_claims.find(reinterpret_cast<uintptr_t>(page));
+    if (it == core_->i386_private_claims.end() || !it->second) return;
+    it->second = 0;
+    --core_->i386_live_claims;
+    publish_i386_claim(page, false);
+}
+
+inline bool Mmu::reconcile_i386_claim(GuestAddr addr, uintptr_t backing, bool revoke, bool eligible) {
+    if (!core_ || !core_->page_directory || core_->IsExecutionActive() ||
+        try_get_host_page_base(addr) != backing) return false;
+    if (revoke) {
+        if (!core_->HasI386Claim(backing)) return false;
+        retire_i386_claim(reinterpret_cast<HostAddr>(backing));
+        return true;
+    }
+    constexpr auto required = Property::RW | Property::Dirty | Property::StableBacking | Property::I386AnonymousBacking;
+    if (!eligible || core_->i386_unaligned_views || (backing & PAGE_MASK) ||
+        !has_property(get_property(addr), required) || core_->i386_private_claims.size() >= MmuCore::kI386ClaimLimit)
+        return false;
+    const auto found = core_->host_page_aliases.find(backing);
+    if (found == core_->host_page_aliases.end() || found->second.exec_count) return false;
+    auto* state = get_state();
+    if (!state->i386_claim_identity) state->i386_claim_identity = next_identity();
+    if (!core_->i386_private_claims.try_emplace(backing, state->i386_claim_identity).second) return false;
+    ++core_->i386_live_claims;
+    publish_i386_claim(reinterpret_cast<HostAddr>(backing), true);
+    return true;
+}
+
+inline bool Mmu::owns_i386_claim(GuestAddr addr, HostAddr page) {
+    auto* state = get_state();
+    const auto backing = reinterpret_cast<uintptr_t>(page);
+    const auto it = core_->i386_private_claims.find(backing);
+    if (it != core_->i386_private_claims.end() && it->second && it->second == state->i386_claim_identity)
+        return true;
+    state->i386_claim_request = {core_->identity, backing, addr, true};
+    state->RequestI386OwnerRetry();
+    return false;
+}
+
+inline void Mmu::request_i386_unsupported_transfer(GuestAddr addr, HostAddr pointer, size_t width) {
+    auto* state = get_state();
+    state->RequestI386OrdinaryMemoryRetry(pointer, width);
+    // Only an ordinary in-page transfer lacking a host atomic granule can
+    // initiate a claim. Guest faults and locked replays take their old path.
+    if (!state->i386_cross16_owner_replay || width > 8 || (addr & 63) + width > 64 ||
+        core_->i386_unaligned_views || core_->i386_private_claims.size() >= MmuCore::kI386ClaimLimit ||
+        !has_property(get_property(addr), Property::I386AnonymousBacking)) return;
+    const auto backing = reinterpret_cast<uintptr_t>(pointer) & ~uintptr_t(PAGE_MASK);
+    if (!core_->i386_private_claims.contains(backing))
+        state->i386_claim_request = {core_->identity, backing, addr, false};
+}
+#endif
+
+inline HostAddr Mmu::resolve_i386_atomic_ptr(GuestAddr address) {
+    constexpr auto required = Property::Read | Property::Write | Property::Dirty | Property::StableBacking;
+    if (!i386_lane_cache_ || !has_property(get_property(address), required) ||
+        has_property(get_property(address), Property::ForceWriteSlow))
+        return nullptr;
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+    if (has_property(get_property(address), Property::I386PrivateClaim)) {
+        const auto backing = try_get_host_page_base(address);
+        if (backing) (void)owns_i386_claim(address, reinterpret_cast<HostAddr>(*backing));
+        return nullptr;  // A claimed backing still takes precise owner LOCK replay.
+    }
+#endif
+    return resolve_safe_for_read(address, required);
+}
+#endif
+
 inline void Mmu::on_code_cache_hard_reset() {
 #if FIBERCPU_LLVM_JIT && FIBERCPU_GUEST_I386
-    if (core_->llvm_async) CancelPendingLLVMBlockCompilations(*core_->llvm_async);
+    if (auto& async = i386_llvm_async_state()) CancelPendingLLVMBlockCompilations(*async);
 #endif
     clear_block_lookup_cache();
-    seen_code_cache_generation_ = core_ ? core_->code_cache.generation : 0;
+    seen_code_cache_generation_ = core_
+#if FIBERCPU_I386_SMP
+                                      ? (i386_lane_cache_ ? code_cache().generation : core_->code_cache.generation)
+#else
+                                      ? core_->code_cache.generation
+#endif
+                                      : 0;
     if (auto* state = get_state()) {
         state->last_block = invalid_code_block();
 #if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
@@ -121,12 +275,41 @@ FORCE_INLINE void Mmu::sync_dirty(GuestAddr vaddr) {
     }
 
     auto current_perm = chunk->permissions[l2_idx];
+    auto* page_base = chunk->pages[l2_idx];
+#if FIBERCPU_I386_SMP
+    if (i386_lane_cache_) {
+        const bool stable = has_property(current_perm, Property::StableBacking) &&
+                            (reinterpret_cast<uintptr_t>(page_base) & 15) == 0;
+        const bool write_ready = has_property(current_perm, Property::Dirty) &&
+                                 !has_property(current_perm, Property::ForceWriteSlow) && stable;
+        if ((!stable && (has_property(req_perm, Property::Read) || has_property(req_perm, Property::Exec))) ||
+            (!write_ready && has_property(req_perm, Property::Write))) {
+            get_state()->RequestI386OwnerRetry();
+            return std::unexpected(FaultCode::PageFault);
+        }
+        if (!write_ready) current_perm = current_perm & ~Property::Write;
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        if (has_property(current_perm, Property::I386PrivateClaim)) {
+            if (!owns_i386_claim(addr, page_base)) return std::unexpected(FaultCode::PageFault);
+            tlb.fill(addr, page_base, current_perm & ~Property::Exec, false);
+            return page_base + offset;
+        }
+#endif
+        const bool shared_data = !i386_direct_data_ ||
+                                 !has_property(current_perm, Property::I386AnonymousBacking);
+        tlb.fill(addr, page_base, current_perm, shared_data);
+        return page_base + offset;
+    }
+    if (i386_tlb_is_parallel_) {
+        tlb.flush();
+        i386_tlb_is_parallel_ = false;
+    }
+#endif
     if (has_property(req_perm, Property::Write) && !has_property(current_perm, Property::Dirty)) {
         current_perm = current_perm | Property::Dirty;
         chunk->permissions[l2_idx] = current_perm;
     }
 
-    auto* page_base = chunk->pages[l2_idx];
     if (!mem_hook) tlb.fill(addr, page_base, current_perm);
 
     return page_base + offset;
@@ -141,9 +324,14 @@ FORCE_INLINE void Mmu::sync_dirty(GuestAddr vaddr) {
     const auto& tlb_array = read ? tlb.read_tlb : tlb.write_tlb;
     const auto entry = tlb_array[idx];
 
-    if ((read ? entry.ReadTag() : entry.WriteTag()) == tag) [[likely]] {
+    const auto entry_tag = read ? entry.ReadTag() : entry.WriteTag();
+    if (entry_tag == tag) [[likely]] {
         return reinterpret_cast<HostAddr>(entry.addend + addr);
     }
+#if FIBERCPU_I386_SMP
+    if (i386_lane_cache_ && entry_tag == (tag | I386SharedTlbBit))
+        return reinterpret_cast<HostAddr>(entry.addend + addr);
+#endif
 
     return resolve_slow(addr, req_perm);
 }
@@ -270,10 +458,19 @@ struct MicroTlbAccessGuard {
         // Compare all bits so the unaligned invalid tag cannot match.
         return cached_tag == tag;
     }
+
+#if FIBERCPU_I386_SMP
+    FORCE_INLINE bool matches_shared(GuestAddr cached_tag) const {
+        return cached_tag == (tag | I386SharedTlbBit);
+    }
+#endif
 };
 
 #ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
 extern "C" [[gnu::const]] HostAddr FiberLLVMGuestAddress(uintptr_t address);
+#if FIBERCPU_I386_SMP
+extern "C" [[gnu::const]] bool FiberLLVMSharedI386Memory();
+#endif
 #endif
 
 static FORCE_INLINE HostAddr GuestTlbHostAddress(uintptr_t address) {
@@ -283,6 +480,17 @@ static FORCE_INLINE HostAddr GuestTlbHostAddress(uintptr_t address) {
     return reinterpret_cast<HostAddr>(address);
 #endif
 }
+
+#if FIBERCPU_I386_SMP
+// Keep native scalar handlers in tail-dispatch form on ordinary TLB hits.
+// Unaligned shared scalar accesses use the existing blocking transfer on the
+// same worker. The LLVM block template already has its own call frame.
+#if defined(FIBERCPU_LLVM_BLOCK_TEMPLATE)
+static constexpr bool InlineI386UnalignedTlb = true;
+#else
+static constexpr bool InlineI386UnalignedTlb = false;
+#endif
+#endif
 
 template <typename T>
 MemResult<T> Mmu::read_tlb_only(GuestAddr addr, MicroTLB* utlb) {
@@ -297,6 +505,21 @@ MemResult<T> Mmu::read_tlb_only(GuestAddr addr, MicroTLB* utlb) {
             std::memcpy(&val, GuestTlbHostAddress(utlb->addend + addr), sizeof(T));
             return val;
         }
+#if FIBERCPU_I386_SMP && defined(FIBERCPU_LLVM_BLOCK_TEMPLATE)
+        if (guard.matches_shared(utlb->ReadTag())
+#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
+            && FiberLLVMSharedI386Memory()
+#endif
+            && i386_lane_cache_) {
+            T value;
+            // Read and write tags from the same entry share one backing.
+            // The write tag excludes clean and write-intercepted pages.
+            const bool can_host_rmw = I386HasHostMisalignedRmw && guard.matches_shared(utlb->WriteTag());
+            if (TryI386SharedTransfer<false, InlineI386UnalignedTlb>(addr, GuestTlbHostAddress(utlb->addend + addr),
+                                                                   value, can_host_rmw))
+                return value;
+        }
+#endif
 
         const size_t idx = (addr >> PAGE_SHIFT) & TLB_INDEX_MASK;
         const auto entry = tlb.read_tlb[idx];
@@ -312,6 +535,34 @@ MemResult<T> Mmu::read_tlb_only(GuestAddr addr, MicroTLB* utlb) {
             *utlb = entry;
             return val;
         }
+#if FIBERCPU_I386_SMP && defined(FIBERCPU_LLVM_BLOCK_TEMPLATE)
+        if (guard.matches_shared(entry.ReadTag())
+#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
+            && FiberLLVMSharedI386Memory()
+#endif
+            && i386_lane_cache_) {
+            T value;
+            const bool can_host_rmw = I386HasHostMisalignedRmw && guard.matches_shared(entry.WriteTag());
+            if (TryI386SharedTransfer<false, InlineI386UnalignedTlb>(addr, GuestTlbHostAddress(entry.addend + addr),
+                                                                   value, can_host_rmw)) {
+                *utlb = entry;
+                return value;
+            }
+        }
+#endif
+#if FIBERCPU_I386_SMP && !defined(FIBERCPU_LLVM_BLOCK_TEMPLATE)
+        if (i386_lane_cache_) {
+            const bool shared_l1 = guard.matches_shared(utlb->ReadTag());
+            if (shared_l1 || guard.matches_shared(entry.ReadTag())) {
+                const auto addend = shared_l1 ? utlb->addend : entry.addend;
+                T value;
+                if (TryI386SharedTransfer<false, false>(addr, GuestTlbHostAddress(addend + addr), value)) {
+                    if (!shared_l1) *utlb = entry;
+                    return value;
+                }
+            }
+        }
+#endif
     }
 
     InvalidateMicroTLB(utlb);
@@ -353,6 +604,17 @@ MemResult<std::conditional_t<Store, void, HostAddr>> Mmu::write_tlb_impl(GuestAd
                 return host;
             }
         }
+#if FIBERCPU_I386_SMP && defined(FIBERCPU_LLVM_BLOCK_TEMPLATE)
+        if constexpr (Store) {
+            if (guard.matches_shared(utlb->WriteTag())
+#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
+                && FiberLLVMSharedI386Memory()
+#endif
+                && i386_lane_cache_ && TryI386SharedTransfer<true, InlineI386UnalignedTlb>(
+                                          addr, GuestTlbHostAddress(utlb->addend + addr), val))
+                return {};
+        }
+#endif
 
         const size_t idx = (addr >> PAGE_SHIFT) & TLB_INDEX_MASK;
         const auto entry = tlb.write_tlb[idx];
@@ -373,6 +635,33 @@ MemResult<std::conditional_t<Store, void, HostAddr>> Mmu::write_tlb_impl(GuestAd
             else
                 return host;
         }
+#if FIBERCPU_I386_SMP && defined(FIBERCPU_LLVM_BLOCK_TEMPLATE)
+        if constexpr (Store) {
+            if (guard.matches_shared(entry.WriteTag())
+#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
+                && FiberLLVMSharedI386Memory()
+#endif
+                && i386_lane_cache_ && TryI386SharedTransfer<true, InlineI386UnalignedTlb>(
+                                          addr, GuestTlbHostAddress(entry.addend + addr), val)) {
+                *utlb = entry;
+                return {};
+            }
+        }
+#endif
+#if FIBERCPU_I386_SMP && !defined(FIBERCPU_LLVM_BLOCK_TEMPLATE)
+        if constexpr (Store) {
+            if (i386_lane_cache_) {
+                const bool shared_l1 = guard.matches_shared(utlb->WriteTag());
+                if (shared_l1 || guard.matches_shared(entry.WriteTag())) {
+                    const auto addend = shared_l1 ? utlb->addend : entry.addend;
+                    if (TryI386SharedTransfer<true, false>(addr, GuestTlbHostAddress(addend + addr), val)) {
+                        if (!shared_l1) *utlb = entry;
+                        return {};
+                    }
+                }
+            }
+        }
+#endif
     }
 
     // A write miss can be followed by a slow-path COW remap on this page.
@@ -438,6 +727,22 @@ template <typename T>
     } else {
         auto res = resolve_slow(addr, Property::Read);
         if (!res) return std::unexpected(res.error());
+#if FIBERCPU_I386_SMP
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        if (i386_lane_cache_ && !i386_raw_data_tag(addr, false)) {
+#else
+        if (i386_lane_cache_ && (!i386_direct_data_ || !i386_raw_data_tag(addr, false))) {
+#endif
+            const bool can_host_rmw = I386HasHostMisalignedRmw && resolve_i386_atomic_ptr(addr) == *res;
+            if (TryI386SharedTransfer<false>(addr, *res, val, can_host_rmw)) return val;
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+            request_i386_unsupported_transfer(addr, *res, sizeof(T));
+#else
+            get_state()->RequestI386OrdinaryMemoryRetry(*res, sizeof(T));
+#endif
+            return std::unexpected(FaultCode::PageFault);
+        }
+#endif
         // Safe copy for unaligned slow-path access
         std::memcpy(&val, *res, sizeof(T));
     }
@@ -462,6 +767,28 @@ template <typename T>
 // Write Slow
 template <typename T>
 [[nodiscard]] MemResult<void> Mmu::write_slow(GuestAddr addr, T val) {
+#if FIBERCPU_I386_SMP
+    if (i386_lane_cache_) {
+        if (((addr & PAGE_MASK) + sizeof(T)) > PAGE_SIZE) return write_cross_page<T>(addr, val);
+        auto resolved = resolve_slow(addr, Property::Write);
+        if (!resolved) return std::unexpected(resolved.error());
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        if (i386_raw_data_tag(addr, true)) {
+#else
+        if (i386_direct_data_ && i386_raw_data_tag(addr, true)) {
+#endif
+            std::memcpy(*resolved, &val, sizeof(T));
+            return {};
+        }
+        if (TryI386SharedTransfer<true>(addr, *resolved, val)) return {};
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        request_i386_unsupported_transfer(addr, *resolved, sizeof(T));
+#else
+        get_state()->RequestI386OrdinaryMemoryRetry(*resolved, sizeof(T));
+#endif
+        return std::unexpected(FaultCode::PageFault);
+    }
+#endif
     if (smc_handler) {
         Property p = get_property(addr);
         if (has_property(p, Property::ForceWriteSlow)) {
@@ -522,6 +849,13 @@ template <typename T>
 
     T val;
     std::byte* dest = reinterpret_cast<std::byte*>(&val);
+#if FIBERCPU_I386_SMP
+    if (i386_lane_cache_) {
+        I386SharedTransferParts<false>(*res1, dest, len1);
+        I386SharedTransferParts<false>(*res2, dest + len1, len2);
+        return val;
+    }
+#endif
     std::memcpy(dest, *res1, len1);
     std::memcpy(dest + len1, *res2, len2);
 
@@ -539,6 +873,18 @@ template <typename T>
 
     GuestAddr addr2 = addr + len1;
 
+#if FIBERCPU_I386_SMP
+    if (i386_lane_cache_) {
+        auto first = resolve_ptr(addr, Property::Write);
+        if (!first) return std::unexpected(first.error());
+        auto second = resolve_ptr(addr2, Property::Write);
+        if (!second) return std::unexpected(second.error());
+        auto* source = reinterpret_cast<std::byte*>(&val);
+        I386SharedTransferParts<true>(*first, source, len1);
+        I386SharedTransferParts<true>(*second, source + len1, len2);
+        return {};
+    }
+#endif
     if (smc_handler) {
         Property prop1 = get_property(addr);
         Property prop2 = get_property(addr2);

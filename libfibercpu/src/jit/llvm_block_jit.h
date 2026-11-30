@@ -14,7 +14,7 @@ enum class LLVMBlockExit : uint8_t { Dispatch, Fallthrough, Branch };
 
 class ScopedLLVMJitExecution {
 public:
-#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
+#if (FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP) && FIBERCPU_GUEST_I386
     explicit ScopedLLVMJitExecution(const EmuState& state, bool can_wait = true);
     [[nodiscard]] bool CanExecute() const { return can_execute_; }
 #else
@@ -24,7 +24,7 @@ public:
 
 private:
     std::shared_lock<std::shared_mutex> lock_;
-#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
+#if (FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP) && FIBERCPU_GUEST_I386
     bool can_wait_;
     bool can_execute_ = true;
 #endif
@@ -37,6 +37,9 @@ void CompileHotLLVMBlock(EmuState* state, BasicBlock* block);
 void PollLLVMBlockCompilations(EmuState* state);
 bool LLVMPageRegionsEnabled(const EmuState& state);
 bool LLVMJitTraceEnabled();
+#if FIBERCPU_I386_SMP
+void TraceLLVMParallelI386Execution();
+#endif
 void TraceLLVMJitRetirement(const BasicBlock& block);
 uint64_t LLVMJitBlockCount();
 uint64_t LLVMJitLiveBlockCount();

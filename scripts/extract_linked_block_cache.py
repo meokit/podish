@@ -26,9 +26,9 @@ def read_record(data, pos):
 def read_key(record, operation_count):
     if len(record) < 3:
         raise ValueError("truncated linked cache key")
-    header, exact, count = record[:3]
+    header, flags, count = record[:3]
     exit_kind, suffix = header & 3, header >> 2
-    if (exit_kind > 2 or suffix > 31 or (suffix and exit_kind) or exact != 1
+    if (exit_kind > 2 or suffix > 31 or (suffix and exit_kind) or flags not in (1, 3)
             or not count or count + suffix > 64 or len(record) != 3 + 28 * count):
         raise ValueError("invalid linked cache key header")
     steps = tuple(struct.iter_unpack("<HBB6I", record[3:]))
@@ -39,7 +39,7 @@ def read_key(record, operation_count):
     eips = tuple(step[7:] for step in steps)
     if any(width > 3 for _, width in eips):
         raise ValueError("linked cache has an invalid relative branch width")
-    return exit_kind, suffix, exact, operations, operands, eips
+    return exit_kind, suffix, flags, operations, operands, eips
 
 
 def read_region(record, operation_count):
@@ -119,16 +119,18 @@ def write_build_inputs(output, cpu, entries, regions, objects):
     eips = ["constexpr block_recipe::StepEip linked_cache_eips[] = {"]
     recipes = ["constexpr block_recipe::BlockKeyView linked_cache_keys[] = {"]
     offset = 0
-    for exit_kind, suffix, _, ops, shapes, steps in keys:
+    for exit_kind, suffix, flags, ops, shapes, steps in keys:
+        parallel_memory = 'true' if flags & 2 else 'false'
         operations.append("    " + ", ".join(f"{{block_recipe::OpId{{{op}}}, {{{modrm}, {slots}}}}}" for op, modrm, slots in ops) + ",")
         for shape in shapes:
             operands.append("    {" + ", ".join(f"0x{field:08x}u" for field in shape) + "},")
         for next_offset, width in steps:
             eips.append(f"    {{0x{next_offset:08x}u, {width}}},")
         count = len(ops)
-        recipes.append(f"    {{LLVMBlockExit{{{exit_kind}}}, {{linked_cache_operations + {offset}, {count}}}, "
+        recipes.append(f"    block_recipe::BlockKeyView{{LLVMBlockExit{{{exit_kind}}}, "
+                       f"{{linked_cache_operations + {offset}, {count}}}, "
                        f"{{linked_cache_operands + {offset}, {count}}}, "
-                       f"{{linked_cache_eips + {offset}, {count}}}, {suffix}}},")
+                       f"{{linked_cache_eips + {offset}, {count}}}, {suffix}}}.WithParallelMemory({parallel_memory}),")
         offset += count
     for block in (operations, operands, eips, recipes):
         table.extend([*block, "};", ""])

@@ -52,7 +52,7 @@ public partial class VMAManager
 
     internal long CurrentCodeCacheSequence => Interlocked.Read(ref _codeCacheSequence);
     public long CurrentMapSequence => CurrentCodeCacheSequence;
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
     internal ulong TbWriteProtectSequence { get; private set; }
 #endif
 
@@ -135,7 +135,7 @@ public partial class VMAManager
 
     internal void MarkTbWp(ulong pageStart)
     {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
         if (_tbWpPages.Add(pageStart & LinuxConstants.PageMask64)) ++TbWriteProtectSequence;
 #else
         _tbWpPages.Add(pageStart & LinuxConstants.PageMask64);
@@ -144,7 +144,7 @@ public partial class VMAManager
 
     internal void UnmarkTbWp(ulong pageStart)
     {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
         if (_tbWpPages.Remove(pageStart & LinuxConstants.PageMask64)) ++TbWriteProtectSequence;
 #else
         _tbWpPages.Remove(pageStart & LinuxConstants.PageMask64);
@@ -163,7 +163,7 @@ public partial class VMAManager
         var (start, endExclusive) = ComputePageAlignedRange(addr, len);
         if (endExclusive <= start) return;
 
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
         if (_tbWpPages.RemoveWhere(page => page >= start && page < endExclusive) != 0)
             ++TbWriteProtectSequence;
 #else
@@ -2977,6 +2977,9 @@ public partial class VMAManager
         long vmaRelativeOffset,
         long absoluteFileOffset,
         bool preferWritableMappedPage,
+#if FIBER_I386_SMP
+        Engine engine,
+#endif
         out IntPtr pagePtr)
     {
         pagePtr = IntPtr.Zero;
@@ -2998,10 +3001,35 @@ public partial class VMAManager
             return FaultResult.Segv;
 
         var readLen = (int)Math.Min(LinuxConstants.PageSize, vma.GetFileBackingLength() - vmaRelativeOffset);
-        pagePtr = inode.AcquireMappingPage(vma.File, pageIndex, absoluteFileOffset,
-            preferWritableMappedPage ? PageCacheAccessMode.Write : PageCacheAccessMode.Read, readLen);
+        var accessMode = preferWritableMappedPage ? PageCacheAccessMode.Write : PageCacheAccessMode.Read;
+#if FIBER_I386_SMP
+        if (!preferWritableMappedPage && inode is HostInode hostInode && IsPrivateVma(vma) &&
+            (vma.Perms & Protection.Write) == 0 &&
+            absoluteFileOffset == (long)pageIndex * LinuxConstants.PageSize &&
+            !engine.IsAArch64 && engine.Owner is FiberTask { CommonKernel.I386VirtualCpuCount: > 1 } &&
+            ((vma.Perms & Protection.Exec) != 0 || HasExecutableVmaForBacking(hostInode)))
+        {
+            // Use the inode's canonical page cache so file writes, shrink, and
+            // reopen still update or invalidate every alias. An existing host
+            // view stays in place. Fall back to the usual backend if needed.
+            pagePtr = inode.AcquireMappingPage(vma.File, pageIndex, absoluteFileOffset, accessMode, readLen,
+                allowHostMapped: false);
+            if (pagePtr != IntPtr.Zero) return FaultResult.Handled;
+        }
+#endif
+        pagePtr = inode.AcquireMappingPage(vma.File, pageIndex, absoluteFileOffset, accessMode, readLen);
         return pagePtr != IntPtr.Zero ? FaultResult.Handled : FaultResult.Segv;
     }
+
+#if FIBER_I386_SMP
+    private bool HasExecutableVmaForBacking(HostInode inode)
+    {
+        foreach (var vma in _vmas)
+            if ((vma.Perms & Protection.Exec) != 0 && ReferenceEquals(vma.BackingInode, inode))
+                return true;
+        return false;
+    }
+#endif
 
     private FaultResult ResolveSharedBackingPage(
         VmArea vma,
@@ -3027,7 +3055,11 @@ public partial class VMAManager
 
         if (vma.IsFileBacked)
             return ResolveFileBackedSharedPage(vma, pageIndex, vmaRelativeOffset, absoluteFileOffset,
-                preferWritableMappedPage, out pagePtr);
+                preferWritableMappedPage,
+#if FIBER_I386_SMP
+                engine,
+#endif
+                out pagePtr);
 
         return ResolveAnonymousSharedAddressSpacePage(vma, pageIndex, vmaRelativeOffset, engine, out pagePtr);
     }
@@ -3084,6 +3116,20 @@ public partial class VMAManager
             perms, engine);
     }
 
+#if FIBER_I386_SMP
+    internal bool CanClaimI386PrivateBacking(uint address)
+    {
+        var page = (ulong)address & LinuxConstants.PageMask64;
+        var area = FindVmArea(page);
+        return area != null && area.Perms == (Protection.Read | Protection.Write) &&
+               IsPrivateVma(area) && IsAnonymousPrivateZeroSource(area) &&
+               PageMapping.TryGetBinding(page, out var binding) &&
+               binding is { OwnerKind: MappedPageOwnerKind.AnonVma, Page: { } record } &&
+               ReferenceEquals(binding.Value.AnonVma, area.VmAnonVma) &&
+               record.HostPage.HasStableBacking && record.HostPage.OwnerResidentCount == 1;
+    }
+#endif
+
     private FaultResult EnsureNativeMapping(ulong pageStart, MappedPageBinding binding, byte perms, Engine engine)
     {
         var pagePtr = binding.Ptr;
@@ -3095,8 +3141,19 @@ public partial class VMAManager
         }
 
         // Replace the native translation while the old managed binding still retains its backing.
+#if FIBER_I386_SMP
+        var stableBacking = binding.Page?.HostPage.HasStableBacking == true;
+#else
         var stableBacking = engine.IsAArch64 && binding.Page?.HostPage.HasStableBacking == true;
+#endif
+#if FIBER_I386_SMP
+        var anonymousBacking = !engine.IsAArch64 && stableBacking &&
+                               binding.OwnerKind == MappedPageOwnerKind.AnonVma &&
+                               binding.Page?.HostPage.Kind == HostPageKind.Anon;
+        if (!engine.MemMapHostPage(pageStart, pagePtr, perms, stableBacking, anonymousBacking)) return FaultResult.Segv;
+#else
         if (!engine.MemMapHostPage(pageStart, pagePtr, perms, stableBacking)) return FaultResult.Segv;
+#endif
         if (hasCurrent) PageMapping.Release(pageStart);
         if (PageMapping.AddBinding(pageStart, binding, out _)) return FaultResult.Handled;
 

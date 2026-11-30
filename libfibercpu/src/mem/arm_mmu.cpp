@@ -185,7 +185,14 @@ void Mmu::enable_arm_address_space() {
         }
     }
 
-    if (core_->code_cache.requested_block_bytes) reset_code_cache();
+    if (core_->code_cache.requested_block_bytes
+#if FIBERCPU_I386_SMP
+        || core_->i386_lane_count
+#endif
+        ) reset_code_cache();
+#if FIBERCPU_I386_SMP
+    core_->i386_lane_count = 0;
+#endif
     // While i386 runs, the ARM table retains only mappings outside its range.
     if (core_->arm_pages) {
         core_->arm_pages->ReplaceCompatMappings(*pages);
@@ -195,6 +202,11 @@ void Mmu::enable_arm_address_space() {
     core_->page_directory.reset();
     page_dir = nullptr;
     core_->host_page_aliases.clear();
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+    core_->i386_private_claims.clear();
+    core_->i386_live_claims = 0;
+    core_->i386_unaligned_views = 0;
+#endif
     core_->arm_pages->VisitMapped(0, ArmTaskSize, [&](uint64_t address, const ArmPageTable::Entry& entry) {
         add_host_page_alias(ArmPageTag(address), entry.page, entry.permissions);
         return true;
@@ -233,6 +245,11 @@ void Mmu::enable_i386_address_space() {
     core_->page_directory = std::move(directory);
     page_dir = core_->page_directory.get();
     core_->host_page_aliases.clear();
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+    core_->i386_private_claims.clear();
+    core_->i386_live_claims = 0;
+    core_->i386_unaligned_views = 0;
+#endif
     IndexI386HostPages(*core_);
     tlb.flush();
     // Each ISA uses a different tag representation for its shootdowns.

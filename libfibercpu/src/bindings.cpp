@@ -72,6 +72,37 @@ struct X86_MmuHandle {
     mem::MmuCore* core = nullptr;
 };
 
+#if FIBERCPU_I386_SMP || FIBERCPU_AARCH64_SMP
+struct AArch64_RoundStop {
+    std::atomic<unsigned> requested{0};
+    std::atomic<unsigned> initial_lanes{0};
+    std::atomic<uint64_t> continuation_limit{0};
+};
+#endif
+#if FIBERCPU_I386_SMP
+static constexpr unsigned kGuestRoundServiceStop = 1;
+static constexpr unsigned kGuestRoundUrgentIngress = 2;
+
+GuestSmp_RoundStop* GuestSmp_CreateRoundStop() { return new (std::nothrow) GuestSmp_RoundStop; }
+
+void GuestSmp_DestroyRoundStop(GuestSmp_RoundStop* stop) { delete stop; }
+
+void GuestSmp_BeginRound(GuestSmp_RoundStop* stop, unsigned continuing_lanes, uint64_t continuation_limit) {
+    if (!stop) return;
+    stop->continuation_limit.store(continuation_limit, std::memory_order_relaxed);
+    stop->initial_lanes.store(continuing_lanes, std::memory_order_relaxed);
+    stop->requested.store(0, std::memory_order_relaxed);
+}
+
+void GuestSmp_RequestUrgentStop(GuestSmp_RoundStop* stop) {
+    if (stop) stop->requested.fetch_or(kGuestRoundUrgentIngress, std::memory_order_relaxed);
+}
+
+void GuestSmp_RequestServiceStop(GuestSmp_RoundStop* stop) {
+    if (stop) stop->requested.fetch_or(kGuestRoundServiceStop, std::memory_order_relaxed);
+}
+#endif
+
 // SoftFloat's state is already TLS, but it must not retain a previous engine's
 // rounding/precision/flags on a reused worker thread. Stack-scoped restoration
 // also preserves an outer engine when a callback executes another engine.
@@ -869,14 +900,57 @@ static bool ExecuteSingleInstructionOnStack(EmuState* state) {
     return true;
 }
 
+#if FIBERCPU_I386_SMP
+extern "C++" {
+template <bool Cooperative, bool OwnerWindow = false>
+static int RunI386(EmuState* state, uint32_t end_eip, uint64_t max_insts,
+                   [[maybe_unused]] int lane, [[maybe_unused]] int lane_count,
+                   [[maybe_unused]] GuestSmp_RoundStop* stop, bool exclusive_data = false) {
+#else
 int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
+#endif
     if (!state || g_native_execution_active || state->native_execution_active) return 0;
+#if FIBERCPU_I386_SMP
+    struct ParallelCacheScope {
+        EmuState* state = nullptr;
+        ~ParallelCacheScope() {
+            if (!state) return;
+            state->i386_parallel_guest = false;
+            state->mmu.deselect_i386_parallel_cache();
+        }
+    } parallel_cache;
+    if constexpr (Cooperative) {
+        if (!state->mmu.select_i386_parallel_cache(lane, lane_count, exclusive_data)) return 0;
+        parallel_cache.state = state;
+        state->i386_parallel_guest = true;
+        state->i386_owner_retry = false;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        state->i386_cross16_owner_replay = false;
+#endif
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        state->i386_claim_request = {};
+#endif
+        state->i386_virtual_cpu_index = static_cast<unsigned>(lane);
+        state->i386_virtual_cpu_count = static_cast<unsigned>(lane_count);
+    }
+#endif
 #if FIBERCPU_GUEST_AARCH64
     if (state->mmu.has_arm_address_space()) [[unlikely]]
         state->mmu.enable_i386_address_space();
 #endif
 #if FIBERCPU_LLVM_JIT
+#if FIBERCPU_I386_SMP
+    ScopedLLVMJitExecution jit_execution(*state, !Cooperative);
+    if constexpr (Cooperative) {
+        if (!jit_execution.CanExecute()) {
+            state->status = EmuStatus::CachePressure;
+            GuestSmp_RequestServiceStop(stop);
+            return 1;
+        }
+    }
+#else
     ScopedLLVMJitExecution jit_execution(*state);
+#endif
 #endif
     state->mmu.flush_pending_code_cache_before_run();
     ScopedNativeExecution execution(state);
@@ -899,6 +973,9 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
     uint32_t total_rep_iterations = 0;
     state->rep_iterations = 0;
     constexpr uint32_t rep_slice_limit = 65536;
+#if FIBERCPU_I386_SMP
+    constexpr uint32_t cooperative_checkpoint = 1024;
+#endif
 
     // Reset chaining state for this run
     state->last_block = state->mmu.invalid_code_block();
@@ -937,6 +1014,20 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
             break;
         }
         if (!smc_single_step && max_insts != 0) {
+#if FIBERCPU_I386_SMP
+            if constexpr (OwnerWindow) {
+                if (stop->requested.load(std::memory_order_relaxed) & kGuestRoundUrgentIngress) {
+                    state->status = EmuStatus::Stopped;
+                    break;
+                }
+            }
+            if constexpr (Cooperative) {
+                if (total_run_insts && stop->requested.load(std::memory_order_relaxed)) {
+                    state->status = EmuStatus::Stopped;
+                    break;
+                }
+            }
+#endif
             if (total_rep_iterations >= rep_slice_limit) {
                 state->status = EmuStatus::Yield;
                 break;
@@ -960,6 +1051,9 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
                                    : static_cast<uint32_t>(std::min<uint64_t>(
                                          rep_slice_limit - std::min(rep_slice_limit - 1, total_rep_iterations),
                                          std::max<uint64_t>(1, max_insts - std::min(max_insts, total_run_insts))));
+#if FIBERCPU_I386_SMP
+        if constexpr (Cooperative || OwnerWindow) state->rep_allowance = std::min(state->rep_allowance, cooperative_checkpoint);
+#endif
         const auto charge_rep = [&] {
             if (max_insts != 0) total_rep_iterations += state->rep_iterations;
             return state->rep_iterations == 0 ? 0u : state->rep_iterations - 1;
@@ -993,6 +1087,9 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
                 state->clear_pending_mem_op();
                 state->intercept_exec_write_for_smc = true;
                 int64_t batch_limit = state->mmu.code_cache_flush_pending() ? block_ptr->inst_count() : 100000;
+#if FIBERCPU_I386_SMP
+                if constexpr (Cooperative || OwnerWindow) batch_limit = std::min<int64_t>(batch_limit, cooperative_checkpoint);
+#endif
                 if (max_insts != 0) {
                     uint64_t remaining_budget = max_insts - total_run_insts;
                     if (remaining_budget < (uint64_t)batch_limit) {
@@ -1006,6 +1103,10 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
                 uint64_t utlb_tags = mem::InvalidMicroTlbAbiTags();
                 uint64_t utlb_addend = 0;
                 uint64_t flags_cache = GetStateFlagsCache(state);
+#if FIBERCPU_I386_SMP && FIBERCPU_LLVM_JIT
+                if constexpr (Cooperative)
+                    if (block_ptr->entry != head->handler && LLVMJitTraceEnabled()) TraceLLVMParallelI386Execution();
+#endif
                 int64_t remaining =
                     block_ptr->entry(state, head, batch_limit, utlb_tags, utlb_addend,
                                      std::numeric_limits<uint32_t>::max(), flags_cache FIBERCPU_PIN_INIT);
@@ -1024,6 +1125,12 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
         };
 
         if (smc_single_step) {
+#if FIBERCPU_I386_SMP
+            if constexpr (Cooperative) {
+                state->RequestI386OwnerRetry();
+                break;
+            }
+#endif
             // The previous attempt yielded before the guest instruction committed.
             // Refund that speculative instruction budget before re-executing it.
             if (total_run_insts > 0 && previous_rep_iterations == 0) {
@@ -1057,6 +1164,12 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
         }
         if (!block_ptr) {
             if (use_single_step && state->status == EmuStatus::Running) {
+#if FIBERCPU_I386_SMP
+                if constexpr (Cooperative) {
+                    state->RequestI386OwnerRetry();
+                    break;
+                }
+#endif
                 state->last_block = state->mmu.invalid_code_block();
                 state->allow_write_exec_page = true;
                 state->intercept_exec_write_for_smc = true;
@@ -1094,19 +1207,141 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
     return 1;
 }
 
+#if FIBERCPU_I386_SMP
+}  // extern "C++"
+int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
+    return RunI386<false>(state, end_eip, max_insts, -1, 0, nullptr);
+}
+
+int X86_RunI386OwnerWindow([[maybe_unused]] EmuState* state, [[maybe_unused]] uint64_t budget,
+                          [[maybe_unused]] GuestSmp_RoundStop* stop) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (!stop || !budget) return 0;
+    return RunI386<false, true>(state, 0, budget, -1, 0, stop);
+#else
+    return 0;
+#endif
+}
+
+int X86_CanRunCooperativeSlice(EmuState* state) {
+    return state && state->mmu.can_enter_i386_parallel(state->ctx.eip);
+}
+
+int X86_PrepareParallelCodeCache(EmuState* state, int lane_count) {
+    return state && state->mmu.prepare_i386_parallel_code_cache(lane_count);
+}
+
+int X86_CanRunCooperativePair(EmuState* first, EmuState* second, X86_ParallelMemoryStamp* stamp) {
+    if (!stamp || !first || !second || !first->mmu.can_run_i386_parallel() ||
+        !second->mmu.can_run_i386_parallel()) return 0;
+    const auto* first_core = first->mmu.core_handle();
+    const auto* second_core = second->mmu.core_handle();
+    const auto first_seq = first_core->runtime_tlb_shootdown_ring.write_seq;
+    const auto second_seq = second_core->runtime_tlb_shootdown_ring.write_seq;
+    if (first_core == second_core) {
+        *stamp = {first_core->identity, first_seq, second_core->identity, second_seq, 1, 0};
+        return 1;
+    }
+    if (stamp->first_identity == first_core->identity && stamp->first_mapping_sequence == first_seq &&
+        stamp->second_identity == second_core->identity && stamp->second_mapping_sequence == second_seq)
+        return stamp->compatible;
+
+    *stamp = {first_core->identity, first_seq, second_core->identity, second_seq, 1, 1};
+    const auto* smaller = &first_core->host_page_aliases;
+    const auto* larger = &second_core->host_page_aliases;
+    if (smaller->size() > larger->size()) std::swap(smaller, larger);
+    for (const auto* aliases : {smaller, larger}) {
+        if (std::ranges::any_of(*aliases, [](const auto& entry) { return entry.first & mem::PAGE_MASK; })) {
+            stamp->compatible = 0;
+            stamp->exclusive_data = 0;
+            return 0;
+        }
+    }
+    for (const auto& [page, aliases] : *smaller) {
+        const auto match = larger->find(page);
+        if (match == larger->end()) continue;
+        const auto& other = match->second;
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+        if (first_core->HasI386Claim(page) || second_core->HasI386Claim(page)) {
+            stamp->compatible = 0;
+            stamp->exclusive_data = 0;
+            break;
+        }
+#endif
+        if (aliases.write_count || other.write_count) stamp->exclusive_data = 0;
+        if ((aliases.write_count && other.exec_count) || (aliases.exec_count && other.write_count)) {
+            stamp->compatible = 0;
+            break;
+        }
+    }
+    return stamp->compatible;
+}
+
+static int RunScheduledI386Slice(EmuState* state, uint64_t budget, int lane, int lane_count,
+                                 GuestSmp_RoundStop* stop, bool exclusive_data) {
+    if (!stop || !budget || lane_count < 2 || lane_count > 64 || lane < 0 || lane >= lane_count ||
+        !X86_CanRunCooperativeSlice(state)) return 0;
+    const auto result = RunI386<true>(state, 0, budget, lane, lane_count, stop, exclusive_data);
+    if (result && state->status != EmuStatus::Running && state->status != EmuStatus::Stopped)
+        stop->requested.fetch_or(kGuestRoundServiceStop, std::memory_order_relaxed);
+    return result;
+}
+
+int X86_RunCooperativeSlice(EmuState* state, uint64_t budget, int lane, int lane_count, GuestSmp_RoundStop* stop) {
+    return RunScheduledI386Slice(state, budget, lane, lane_count, stop, false);
+}
+
+int X86_RunCooperativeSliceExclusive(EmuState* state, uint64_t budget, int lane, int lane_count,
+                                     GuestSmp_RoundStop* stop) {
+    return RunScheduledI386Slice(state, budget, lane, lane_count, stop, true);
+}
+
+int X86_ParallelCross16OwnerReplay([[maybe_unused]] EmuState* state) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return state && state->i386_owner_retry && state->i386_cross16_owner_replay;
+#else
+    return 0;
+#endif
+}
+
+uint64_t X86_ParallelPrivateClaimRequest([[maybe_unused]] EmuState* state) {
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+    if (state && state->i386_owner_retry && state->i386_claim_request.backing) {
+        const auto& request = state->i386_claim_request;
+        return request.address | (uint64_t(request.revoke) << 32);
+    }
+#endif
+    return UINT64_MAX;
+}
+
+int X86_ReconcilePrivateClaim([[maybe_unused]] EmuState* state, [[maybe_unused]] int eligible) {
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+    if (!state || g_native_execution_active || state->native_execution_active) return 0;
+    const auto request = state->i386_claim_request;
+    const auto* core = state->mmu.core_handle();
+    if (!request.backing || !core || core->identity != request.mm || core->IsExecutionActive()) return 0;
+    state->i386_claim_request = {};
+    return state->mmu.reconcile_i386_claim(request.address, request.backing, request.revoke, eligible != 0);
+#else
+    return 0;
+#endif
+}
+
+int X86_ParallelOwnerRetryRequested(EmuState* state) { return state && state->i386_owner_retry; }
+
+void X86_SetVirtualCpuTopology(EmuState* state, unsigned index, unsigned count) {
+    if (!state || count < 1 || count > 64 || index >= count) return;
+    state->i386_virtual_cpu_index = index;
+    state->i386_virtual_cpu_count = count;
+}
+#endif
+
 #else
 int X86_Run(EmuState*, uint32_t, uint64_t) { return 0; }
 #endif
 
 #if FIBERCPU_GUEST_AARCH64
 struct AArch64_RoundStop;
-#if FIBERCPU_AARCH64_SMP
-struct AArch64_RoundStop {
-    std::atomic<unsigned> requested{0};
-    std::atomic<unsigned> initial_lanes{0};
-    std::atomic<uint64_t> continuation_limit{0};
-};
-#endif
 
 extern "C++" {
 template <bool Cooperative = false>
@@ -1284,7 +1519,11 @@ int AArch64_CanShareI386Slice(EmuState* arm, EmuState* i386, AArch64_MixedMemory
     }
     for (const auto& [page, aliases] : *smaller) {
         const auto match = larger->find(page);
-        if (match != larger->end() && (aliases.write_count || match->second.write_count)) {
+        if (match != larger->end() && (aliases.write_count || match->second.write_count
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+                                      || i386_core->HasI386Claim(page)
+#endif
+                                      )) {
             stamp->compatible = 0;
             break;
         }
@@ -1473,8 +1712,12 @@ void X86_EmuYield(EmuState* state) {
 }
 
 #if FIBERCPU_GUEST_I386
+#if FIBERCPU_I386_SMP
+static int StepI386(EmuState* state, uint32_t rep_allowance) {
+#else
 int X86_Step(EmuState* state) {
-#if FIBERCPU_LLVM_JIT || FIBERCPU_GUEST_AARCH64
+#endif
+#if FIBERCPU_LLVM_JIT || FIBERCPU_GUEST_AARCH64 || FIBERCPU_I386_SMP
     if (!state || g_native_execution_active || state->native_execution_active) return -1;
 #endif
 #if FIBERCPU_GUEST_AARCH64
@@ -1507,7 +1750,11 @@ int X86_Step(EmuState* state) {
     state->mmu.sync_runtime_tlb_shootdowns();
     [[maybe_unused]] auto runtime_tlb_batch = state->mmu.scoped_runtime_tlb_publish_batch();
 
+#if FIBERCPU_I386_SMP
+    state->rep_allowance = rep_allowance;
+#else
     state->rep_allowance = std::numeric_limits<uint32_t>::max();
+#endif
     state->rep_iterations = 0;
     (void)ExecuteSingleInstructionOnStack(state);
     state->allow_write_exec_page = prev_allow_write_exec_page;
@@ -1515,6 +1762,12 @@ int X86_Step(EmuState* state) {
 
     return (int)state->status;
 }
+
+#if FIBERCPU_I386_SMP
+int X86_Step(EmuState* state) { return StepI386(state, std::numeric_limits<uint32_t>::max()); }
+
+int X86_RetryCooperativeInstruction(EmuState* state) { return StepI386(state, 65536); }
+#endif
 
 #else
 int X86_Step(EmuState*) { return -1; }

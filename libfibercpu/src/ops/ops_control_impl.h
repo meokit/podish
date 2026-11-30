@@ -4,6 +4,7 @@
 
 #include <simde/x86/sse.h>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include "../dispatch.h"
 #include "../exec_utils.h"
@@ -271,6 +272,11 @@ FORCE_INLINE LogicFlow OpCli(LogicFuncParams) {
 
 FORCE_INLINE LogicFlow OpCpuid(LogicFuncParams) {
     // 0F A2: CPUID
+#if FIBERCPU_I386_SMP
+    // Code publication uses the MMU's invalidation protocol. The guest
+    // serializing instruction also orders its data accesses across the fence.
+    if (state->i386_parallel_guest) std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
     uint32_t leaf = gpr.GetReg(state, EAX);
     uint32_t ecx_in = gpr.GetReg(state, ECX);
 
@@ -301,6 +307,13 @@ FORCE_INLINE LogicFlow OpCpuid(LogicFuncParams) {
             edx |= (1u << 24);  // FXSR (FXSAVE/FXRSTOR)
             edx |= (1u << 25);  // SSE
             edx |= (1u << 26);  // SSE2
+#if FIBERCPU_I386_SMP
+            if (state->i386_virtual_cpu_count > 1) {
+                ebx |= (state->i386_virtual_cpu_count & 0xffu) << 16;
+                ebx |= (state->i386_virtual_cpu_index & 0xffu) << 24;
+                edx |= (1u << 28);  // HTT, logical processor count is present
+            }
+#endif
             break;
         case 0x00000007:
             // Structured extended features.
@@ -393,6 +406,7 @@ FORCE_INLINE LogicFlow OpFxState(LogicFuncParams, bool restore) {
         return LogicFlow::ExitOnCurrentEIP;
     }
 
+    if (!restore && DeferI386MultipleStores(state)) return LogicFlow::ExitOnCurrentEIP;
     FxStateImage image;
     if (restore) {
         // Blocking, bounded reads avoid partial architectural updates and the

@@ -686,6 +686,7 @@ FORCE_INLINE LogicFlow OpPop_Ev(LogicFuncParams) {
 
 template <typename T>
 FORCE_INLINE LogicFlow PushaWithWidth(LogicFuncParams) {
+    if (DeferI386MultipleStores(state)) return LogicFlow::ExitOnCurrentEIP;
     const uint32_t sp = gpr.GetReg(state, ESP);
     const uint32_t ss = state->ctx.seg_base[3];
     const uint32_t values[] = {
@@ -767,6 +768,7 @@ template <typename T>
 FORCE_INLINE LogicFlow EnterWithWidth(LogicFuncParams) {
     const uint16_t size = static_cast<uint16_t>(imm);
     const uint8_t level = (imm >> 16) & 31;
+    if (level && DeferI386MultipleStores(state)) return LogicFlow::ExitOnCurrentEIP;
     const uint32_t ss = state->ctx.seg_base[3];
     const uint32_t sp = gpr.GetReg(state, ESP);
     const uint32_t bp = gpr.GetReg(state, EBP);

@@ -111,6 +111,7 @@ inline void RestoreFpuEnvironment(EmuState* state, const FpuEnvironment& env) {
 
 inline bool WriteFpuEnvironment(EmuState* state, GprCache& gpr, uint32_t addr, bool operand16, mem::MicroTLB* utlb,
                                 DecodedOp* op) {
+    if (DeferI386MultipleStores(state)) return false;
     SyncFpuStatusFromSoft(state);
     UpdateFSW(state);
     uint16_t words[14];
@@ -836,6 +837,7 @@ FORCE_INLINE LogicFlow Fpu_DB_Impl(LogicFuncParams) {
             }
             case 7:  // FSTP m80fp
             {
+                if (DeferI386MultipleStores(state)) return LogicFlow::ExitOnCurrentEIP;
                 float80 f = FpuTop(state, 0);
                 if (!WriteMem<uint64_t, OpOnTLBMiss::BlockingRestartable>(state, gpr, addr, f.signif, utlb, op))
                     return LogicFlow::ExitOnCurrentEIP;

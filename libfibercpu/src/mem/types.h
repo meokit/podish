@@ -4,6 +4,12 @@
 #include <cstdint>
 #include <expected>
 
+#if FIBERCPU_I386_SMP && (defined(__aarch64__) || defined(_M_ARM64))
+#define FIBERCPU_I386_PRIVATE_CLAIMS 1
+#else
+#define FIBERCPU_I386_PRIVATE_CLAIMS 0
+#endif
+
 namespace fiberish::mem {
 
 #ifdef PAGE_SIZE
@@ -45,6 +51,10 @@ enum class Property : uint32_t {
     Write = 1 << 1,
     Exec = 1 << 2,
     Dirty = 1 << 3,
+#if FIBERCPU_I386_SMP
+    // Pooled anonymous RAM, with no live file or external host view.
+    I386AnonymousBacking = 1 << 4,
+#endif
     ForceWriteSlow = 1 << 5,
     // Private runtime allocation with a unique host virtual address. Raw
     // host mappings and file views have no such aliasing guarantee.
@@ -54,6 +64,9 @@ enum class Property : uint32_t {
     ArmCodeMutable = 1 << 7,
     // Executable TLB entry admits only temporary lane-local decoded blocks.
     ArmCodeStaged = 1 << 8,
+#endif
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+    I386PrivateClaim = 1 << 9,
 #endif
     Valid = 1 << 11,
     // Combinations

@@ -722,6 +722,19 @@ std::unique_ptr<llvm::Module> CloneBlockModule(const LLVMOperandTemplates& templ
     if (need_full_step) roots.insert(step_full);
     if (need_continue_step) roots.insert(step_continue);
     auto module = KernelModule().Clone(source, roots.getArrayRef());
+#if FIBERCPU_I386_SMP
+    if (auto* marker = module->getFunction("FiberLLVMSharedI386Memory")) {
+        // Every block in a live region comes from one cache and lane mode.
+        // Preserve the shared path if an offline region mixes recipe modes.
+        const bool shared = std::ranges::any_of(keys, &BlockKeyView::parallel_memory);
+        for (auto* user : llvm::make_early_inc_range(marker->users())) {
+            auto* call = llvm::cast<llvm::CallInst>(user);
+            call->replaceAllUsesWith(llvm::ConstantInt::getBool(module->getContext(), shared));
+            call->eraseFromParent();
+        }
+        marker->eraseFromParent();
+    }
+#endif
     // The catalog normally stays in the source module. Let DCE remove it
     // if LLVM had to clone the entire module for module-level constructs.
     if (auto* table = module->getNamedGlobal("FiberLLVMOperationTable"))
@@ -918,6 +931,9 @@ bool CanInlinePageMember(const llvm::Function& entry) {
         const auto* callee = call->getCalledFunction();
         if (!callee) return false;
         const auto name = callee->getName();
+#if FIBERCPU_I386_SMP
+        if (name == "FiberI386SharedUnalignedLoad" || name == "FiberI386SharedUnalignedStore") continue;
+#endif
         // These calls cannot run a guest observer or invalidate the page.
         // GetNextEip receives the block itself, which is bound before inlining.
         if (!callee->isIntrinsic() && !IsFlagWriter(name) && name != kReadFlag && name != "FiberLLVMRegionEdge" &&

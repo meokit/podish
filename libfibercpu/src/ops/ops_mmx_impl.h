@@ -878,6 +878,7 @@ FORCE_INLINE LogicFlow OpMovntq_Mmx(LogicFuncParams) {
 
 // MASKMOVQ - Masked Store Byte
 FORCE_INLINE LogicFlow OpMaskmovq_Mmx(LogicFuncParams) {
+    if (DeferI386MultipleStores(state)) return LogicFlow::ExitOnCurrentEIP;
     simde__m64 val = GetMmxReg(state, (operand_modrm >> 3) & 7);
     simde__m64 mask = GetMmxReg(state, operand_modrm & 7);
     uint32_t addr = gpr.GetReg(state, fiberish::EDI);

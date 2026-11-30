@@ -200,8 +200,10 @@ public static class ProcFsManager
             return info.ToString();
         }
 
-        return
-            "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t: 1\nmodel name\t: x86emu\nstepping\t: 1\nmicrocode\t: 0x1\ncpu MHz\t\t: 1000.000\ncache size\t: 16384 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\napicid\t\t: 0\ninitial apicid\t: 0\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 1\nwp\t\t: yes\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2\n\n";
+        var x86 = new StringBuilder();
+        for (var cpu = 0; cpu < virtualCpuCount; ++cpu)
+            x86.Append($"processor\t: {cpu}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t: 1\nmodel name\t: x86emu\nstepping\t: 1\nmicrocode\t: 0x1\ncpu MHz\t\t: 1000.000\ncache size\t: 16384 KB\nphysical id\t: 0\nsiblings\t: {virtualCpuCount}\ncore id\t\t: {cpu}\ncpu cores\t: {virtualCpuCount}\napicid\t\t: {cpu}\ninitial apicid\t: {cpu}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 1\nwp\t\t: yes\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2\n\n");
+        return x86.ToString();
     }
 
     public static string GenerateMemInfo(SyscallManager? sm)
@@ -334,7 +336,7 @@ public static class ProcFsManager
         var total = processes.Count;
         var uptimeSeconds = (scheduler?.CurrentTick ?? 0) / 1000;
         var btime = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - uptimeSeconds;
-        var count = isAArch64 ? scheduler?.AArch64VirtualCpuCount ?? 1 : 1;
+        var count = scheduler?.GetVirtualCpuCount(isAArch64) ?? 1;
 
         // Keep it minimal but compatible with common parsers.
         var stat = new StringBuilder("cpu  0 0 0 0 0 0 0 0 0 0\n");

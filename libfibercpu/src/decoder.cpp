@@ -267,6 +267,10 @@ InstructionDecodeResult DecodeInstructionBounded(const uint8_t* code, size_t ava
         if (op->prefixes.flags.lock && !IsValidLockModRM(*handler_index, modrm)) {
             return InstructionDecodeResult::Invalid;
         }
+#if FIBERCPU_I386_SMP
+        if (*handler_index == 0x1c7 && ((modrm >> 3) & 7) == 1 && (modrm >> 6) == 3)
+            return InstructionDecodeResult::Invalid;
+#endif
 
         uint8_t mod = (modrm >> 6) & 3;
         uint8_t rm = modrm & 7;
@@ -418,6 +422,14 @@ InstructionDecodeResult DecodeInstructionBounded(const uint8_t* code, size_t ava
     // false positive)
     op->meta.flags.is_control_flow = is_rep | (is_map_match & (map <= 1));
 
+#if FIBERCPU_I386_SMP
+    if (op->prefixes.flags.lock ||
+        (HasMem(op) && (*handler_index == 0x86 || *handler_index == 0x87))) {
+        op->handler = GetI386AtomicHandler(*handler_index, compact_imm::NeedsSeparateSlot(*op));
+        return InstructionDecodeResult::Success;
+    }
+#endif
+
     HandlerFunc h = g_Handlers[*handler_index];
     if (h) {
         op->handler = h;
@@ -545,6 +557,9 @@ static ScalarBindingIndex FinalizeDecodedInstructionAt(uint32_t eip, uint16_t ha
                                                        DecodeHandlerMode mode) {
     op->next_eip = eip + op->GetLength();
     auto binding = ScalarBindingIndex::Unknown;
+#if FIBERCPU_I386_SMP
+    if (IsI386AtomicInstruction(*op)) return binding;
+#endif
     if (mode == DecodeHandlerMode::Native) {
         if (handler_index < kOpcodeBindings.size()) {
             const auto& opcode = kOpcodeBindings[handler_index];

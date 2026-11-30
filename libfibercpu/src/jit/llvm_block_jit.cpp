@@ -176,7 +176,12 @@ void TrackWeightedBlock(EmuState& state, BasicBlock& block, BlockKeyView key) {
 
 void CollectPendingPageProfile(EmuState& state) {
     auto* core = state.mmu.core_handle();
-    auto& pending = core->code_cache.pending_page_profile;
+#if FIBERCPU_I386_SMP
+    auto& cache = state.mmu.code_cache();
+#else
+    auto& cache = core->code_cache;
+#endif
+    auto& pending = cache.pending_page_profile;
     if (pending.empty()) return;
     auto snapshot = std::exchange(pending, {});
     auto& profile = *RunOptions(state)->profile;
@@ -188,7 +193,7 @@ void CollectPendingPageProfile(EmuState& state) {
             if (profile.blocks.contains(block)) continue;
         }
         const bool planned = block_recipe::PlanBlock(state, *block, true, plan);
-        if (state.mmu.core_handle() != core || core->code_cache.pending_flush) return;
+        if (state.mmu.core_handle() != core || cache.pending_flush) return;
         if (planned && block->is_valid() && block->invalidation_revision == revision)
             TrackWeightedBlock(state, *block, plan.Key(true));
     }
@@ -209,14 +214,24 @@ struct BlockKey {
     explicit BlockKey(BlockKeyView key)
         : exit(key.exit),
           uncompiled_ops(key.uncompiled_ops),
+#if FIBERCPU_I386_SMP
+          parallel_memory(key.parallel_memory),
+#endif
           operations(key.operations.begin(), key.operations.end()),
           operands(key.operands.begin(), key.operands.end()),
           eips(key.eips.begin(), key.eips.end()) {}
 
-    operator BlockKeyView() const { return {exit, operations, operands, eips, uncompiled_ops}; }
+    operator BlockKeyView() const {
+        return BlockKeyView{exit, operations, operands, eips, uncompiled_ops}.WithParallelMemory(parallel_memory);
+    }
 
     LLVMBlockExit exit;
     uint8_t uncompiled_ops;
+#if FIBERCPU_I386_SMP
+    bool parallel_memory;
+#else
+    static constexpr bool parallel_memory = false;
+#endif
     std::vector<block_recipe::BoundOperation> operations;
     std::vector<DecodedOperandShape> operands;
     std::vector<block_recipe::StepEip> eips;
@@ -236,6 +251,7 @@ struct BlockKeyHash {
             return llvm::xxh3_64bits({reinterpret_cast<const uint8_t*>(span.data()), span.size_bytes()});
         };
         return std::rotl(hash(key.operations), static_cast<int>(key.exit)) ^ key.uncompiled_ops ^
+               (key.parallel_memory ? size_t{256} : 0) ^
                (key.IsExact() ? std::rotl(hash(key.operands), 23) ^ std::rotl(hash(key.eips), 37) : 0);
     }
 };
@@ -598,6 +614,10 @@ public:
         bind("_Znam", static_cast<void* (*)(size_t)>(::operator new[]));
         bind("FiberReadRealtimeTsc", &FiberReadRealtimeTsc);
         bind("FiberX86ProfiledChain", &FiberX86ProfiledChain);
+#if FIBERCPU_I386_SMP
+        bind("FiberI386SharedUnalignedLoad", &mem::FiberI386SharedUnalignedLoad);
+        bind("FiberI386SharedUnalignedStore", &mem::FiberI386SharedUnalignedStore);
+#endif
 #endif
 
 #if FIBERCPU_GUEST_AARCH64
@@ -1017,8 +1037,14 @@ struct BlockInput {
     size_t sentinel;
     uint32_t eip;
     LLVMBlockExit exit;
+#if FIBERCPU_I386_SMP
+    bool parallel_memory;
+#endif
 
     bool Plan(bool exact, block_recipe::Plan& plan) const {
+#if FIBERCPU_I386_SMP
+        plan.parallel_memory = parallel_memory;
+#endif
         auto input = std::span<const uint8_t>(bytes);
         const auto redecode = [&](const DecodedInstruction& op, DecodedInstruction& generic) {
             const auto instruction = input.first(op.len);
@@ -1030,7 +1056,17 @@ struct BlockInput {
 };
 
 std::optional<BlockInput> CaptureBlock(EmuState& state, const BasicBlock& block) {
-    BlockInput input{{}, {}, block.inst_count(), block.start_eip(), block_recipe::FullBlockExit(block)};
+    BlockInput input{
+        .ops = {},
+        .bytes = {},
+        .sentinel = block.inst_count(),
+        .eip = block.start_eip(),
+        .exit = block_recipe::FullBlockExit(block),
+#if FIBERCPU_I386_SMP
+        // The worker uses this captured context after the executing slice ends.
+        .parallel_memory = state.mmu.i386_parallel_selected(),
+#endif
+    };
     const auto count = std::min(input.sentinel, kMaxOps);
     input.ops.reserve(count);
     input.bytes.reserve(count * 15);
@@ -1332,7 +1368,7 @@ CompilationPool& Workers() {
 
 void FinishPendingFlush([[maybe_unused]] bool can_wait = true) {
     if (!flush_requested.load(std::memory_order_acquire)) return;
-#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
+#if (FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP) && FIBERCPU_GUEST_I386
     std::unique_lock lock(execution_gate, std::defer_lock);
     if (can_wait) lock.lock();
     else if (!lock.try_lock()) return;
@@ -1453,7 +1489,7 @@ void ScheduleCandidates(EmuState* state, LLVMAsyncState& async, JitClock::time_p
 }
 
 void ObserveHotBlock(EmuState* state, BasicBlock* block, bool exact) {
-    auto& async = state->mmu.core_handle()->llvm_async;
+    auto& async = state->mmu.i386_llvm_async_state();
     if (!async) async = std::make_shared<LLVMAsyncState>();
     const HotBlock target{block, block->start_eip(), block->invalidation_revision};
     const auto now = JitClock::now();
@@ -1505,7 +1541,7 @@ bool Queue(std::weak_ptr<AsyncSignals> signals, std::function<void()> work) {
 }  // namespace arm_jit
 #endif
 
-#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
+#if (FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP) && FIBERCPU_GUEST_I386
 ScopedLLVMJitExecution::ScopedLLVMJitExecution(const EmuState& state, bool can_wait) : can_wait_(can_wait) {
 #else
 ScopedLLVMJitExecution::ScopedLLVMJitExecution(const EmuState& state) {
@@ -1514,9 +1550,9 @@ ScopedLLVMJitExecution::ScopedLLVMJitExecution(const EmuState& state) {
     if (mode != JitMode::Exact && mode != JitMode::Generic && mode != JitMode::Region && mode != JitMode::Profile)
         return;
 
-#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
-    // A synchronously serviced i386 callback can wait for an ARM worker
-    // while its own generated code still holds the execution gate.
+#if (FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP) && FIBERCPU_GUEST_I386
+    // A cooperative worker cannot wait for an epoch change while an owner
+    // callback waits for that worker and still holds the execution gate.
     if (!can_wait_) {
         FinishPendingFlush(false);
         lock_ = std::shared_lock(execution_gate, std::try_to_lock);
@@ -1535,7 +1571,7 @@ ScopedLLVMJitExecution::ScopedLLVMJitExecution(const EmuState& state) {
 ScopedLLVMJitExecution::~ScopedLLVMJitExecution() {
     if (lock_.owns_lock()) {
         lock_.unlock();
-#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
+#if (FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP) && FIBERCPU_GUEST_I386
         FinishPendingFlush(can_wait_);
 #else
         FinishPendingFlush();
@@ -1621,6 +1657,14 @@ bool LLVMPageRegionsEnabled(const EmuState& state) { return RuntimeMode(state) =
 
 #if FIBERCPU_GUEST_I386
 bool LLVMJitTraceEnabled() { return JitSchedulerTrace() != nullptr; }
+
+#if FIBERCPU_I386_SMP
+void TraceLLVMParallelI386Execution() {
+    static std::atomic_flag reported;
+    if (!reported.test_and_set(std::memory_order_relaxed))
+        std::fputs("i386_parallel_execute\n", JitSchedulerTrace());
+}
+#endif
 
 bool LLVMWeightedProfileEnabled(const EmuState& state) {
     const auto* options = RunOptions(state);
@@ -1782,7 +1826,7 @@ void CompileHotLLVMBlock(EmuState* state, BasicBlock* block) {
 
 void PollLLVMBlockCompilations(EmuState* state) {
     CollectPendingPageProfile(*state);
-    const auto& async = state->mmu.core_handle()->llvm_async;
+    const auto& async = state->mmu.i386_llvm_async_state();
     if (!async) return;
     async->Poll(
         63, [](const PendingBlock& candidate) { return candidate.result->done.load(std::memory_order_acquire); },

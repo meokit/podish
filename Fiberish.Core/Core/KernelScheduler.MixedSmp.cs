@@ -14,7 +14,7 @@ public partial class KernelScheduler
         return false;
     }
 
-    private bool TryRunMixedGuestRound(AArch64VirtualCpus cpus, FiberTask owner, bool interactive)
+    private bool TryRunMixedGuestRound(GuestVirtualCpus cpus, FiberTask owner, bool interactive)
     {
         var limit = 1;
         try
@@ -112,7 +112,7 @@ public partial class KernelScheduler
         }
     }
 
-    private void CollectMixedWorkers(AArch64VirtualCpus cpus, FiberTask owner, Queue<FiberTask> queue,
+    private void CollectMixedWorkers(GuestVirtualCpus cpus, FiberTask owner, Queue<FiberTask> queue,
         bool foreground, ref int limit)
     {
         // Keep every skipped task in the same relative position and retain
@@ -138,28 +138,5 @@ public partial class KernelScheduler
         Running && task.Status == FiberTaskStatus.Running && !task.IsRetiring &&
         task.CPU.IsAArch64 == arm && task.TryEnterGuestRun();
 
-    private static bool HasUnprovenFileViewIsolation(VMAManager first, VMAManager second)
-    {
-        var firstMappings = FileViewAccess(first);
-        var secondMappings = FileViewAccess(second);
-        // Independent host mappings of the same file can have different
-        // pointers. Until physical identity is established, a writable
-        // shared file view may alias any file view in the other MMU.
-        return firstMappings.SharedWrite && secondMappings.AnyFile ||
-               secondMappings.SharedWrite && firstMappings.AnyFile;
-    }
-
-    private static (bool AnyFile, bool SharedWrite) FileViewAccess(VMAManager mm)
-    {
-        var anyFile = false;
-        foreach (var vma in mm.VMAs)
-        {
-            if (!vma.IsFileBacked || vma.Perms == Protection.None) continue;
-            anyFile = true;
-            if ((vma.Flags & MapFlags.Shared) != 0 && (vma.Perms & Protection.Write) != 0)
-                return (true, true);
-        }
-        return (anyFile, false);
-    }
 }
 #endif

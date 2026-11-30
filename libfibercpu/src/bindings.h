@@ -62,6 +62,38 @@ EmuState* X86_CreateWithOptions(uint32_t options);
 EmuState* X86_Clone(EmuState* parent, int share_mem);
 int X86_Destroy(EmuState* state);
 
+#if FIBERCPU_I386_SMP
+typedef struct AArch64_RoundStop GuestSmp_RoundStop;
+GuestSmp_RoundStop* GuestSmp_CreateRoundStop(void);
+void GuestSmp_DestroyRoundStop(GuestSmp_RoundStop* stop);
+void GuestSmp_BeginRound(GuestSmp_RoundStop* stop, unsigned continuing_lanes, uint64_t continuation_limit);
+void GuestSmp_RequestUrgentStop(GuestSmp_RoundStop* stop);
+void GuestSmp_RequestServiceStop(GuestSmp_RoundStop* stop);
+typedef struct {
+    uint64_t first_identity;
+    uint64_t first_mapping_sequence;
+    uint64_t second_identity;
+    uint64_t second_mapping_sequence;
+    int compatible;
+    int exclusive_data;
+} X86_ParallelMemoryStamp;
+int X86_RunI386OwnerWindow(EmuState* state, uint64_t budget, GuestSmp_RoundStop* stop);
+int X86_CanRunCooperativeSlice(EmuState* state);
+int X86_CanRunCooperativePair(EmuState* first, EmuState* second, X86_ParallelMemoryStamp* stamp);
+int X86_PrepareParallelCodeCache(EmuState* state, int lane_count);
+int X86_RunCooperativeSlice(EmuState* state, uint64_t budget, int lane, int lane_count, GuestSmp_RoundStop* stop);
+// Call only when no other execution or I/O can access a writable alias of
+// this address space or write one of its readable aliases. The direct path
+// additionally requires pages mapped as stable anonymous backing.
+int X86_RunCooperativeSliceExclusive(EmuState*, uint64_t, int, int, GuestSmp_RoundStop*);
+int X86_ParallelCross16OwnerReplay(EmuState* state);
+uint64_t X86_ParallelPrivateClaimRequest(EmuState* state);
+int X86_ReconcilePrivateClaim(EmuState* state, int eligible);
+int X86_ParallelOwnerRetryRequested(EmuState* state);
+int X86_RetryCooperativeInstruction(EmuState* state);
+void X86_SetVirtualCpuTopology(EmuState* state, unsigned index, unsigned count);
+#endif
+
 // A64 shares the engine lifetime, status, memory and callback interfaces above.
 void AArch64_Reset(EmuState* state);
 uint32_t AArch64_ReadSyscall(EmuState* state, uint64_t* arguments);

@@ -1,4 +1,4 @@
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using Fiberish.Cpu.Native;
@@ -9,65 +9,68 @@ namespace Fiberish.Core;
 public partial class KernelScheduler
 {
     private const int ParallelInstructionLimit = 250_000;
+#if FIBER_AARCH64_SMP
     private const ulong SharedAddressSpaceContinuationLimit = 1_000_000;
-    private readonly object _armIngressGate = new();
-    private nint _armRoundStop;
-    private bool _armExecutionActive;
     private Engine? _soloAArch64Engine;
+#endif
+    private readonly object _guestIngressGate = new();
+    private nint _guestRoundStop;
+    private bool _guestExecutionActive;
 
-    private bool EnqueueUrgentArmIngress(SchedulerWorkItem item)
+    private bool EnqueueUrgentGuestIngress(SchedulerWorkItem item)
     {
-        lock (_armIngressGate)
+        lock (_guestIngressGate)
         {
             if (_disposed || !_urgentEvents.Writer.TryWrite(item)) return false;
-            if (_armExecutionActive) AArch64Native.RequestUrgentRoundStop(_armRoundStop);
+            if (_guestExecutionActive) GuestSmpNative.RequestUrgentStop(_guestRoundStop);
             return true;
         }
     }
 
-    private ArmExecution BeginArmExecution(uint participatingLanes = 0, ulong continuationLimit = 0)
+    private GuestExecution BeginGuestExecution(uint participatingLanes = 0, ulong continuationLimit = 0)
     {
-        lock (_armIngressGate)
+        lock (_guestIngressGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_armExecutionActive)
-                throw new InvalidOperationException("AArch64 scheduler execution cannot be re-entered.");
-            if (_armRoundStop == 0)
+            if (_guestExecutionActive)
+                throw new InvalidOperationException("Guest scheduler execution cannot be re-entered.");
+            if (_guestRoundStop == 0)
             {
-                _armRoundStop = AArch64Native.CreateRoundStop();
-                if (_armRoundStop == 0) throw new OutOfMemoryException("Could not allocate the vCPU stop flag.");
+                _guestRoundStop = GuestSmpNative.CreateRoundStop();
+                if (_guestRoundStop == 0) throw new OutOfMemoryException("Could not allocate the vCPU stop flag.");
             }
-            AArch64Native.BeginBudgetRoundWithLimit(_armRoundStop, participatingLanes, continuationLimit);
+            GuestSmpNative.BeginRound(_guestRoundStop, participatingLanes, continuationLimit);
             // The producer either observes the active round after publishing
             // work, or we see its item here after resetting the native flags.
-            if (_urgentEvents.Reader.TryPeek(out _)) AArch64Native.RequestUrgentRoundStop(_armRoundStop);
-            _armExecutionActive = true;
-            return new ArmExecution(this, _armRoundStop);
+            if (_urgentEvents.Reader.TryPeek(out _)) GuestSmpNative.RequestUrgentStop(_guestRoundStop);
+            _guestExecutionActive = true;
+            return new GuestExecution(this, _guestRoundStop);
         }
     }
 
-    private void ReleaseArmRoundStop()
+    private void ReleaseGuestRoundStop()
     {
-        lock (_armIngressGate)
+        lock (_guestIngressGate)
         {
-            if (_armExecutionActive || _armRoundStop == 0) return;
-            AArch64Native.DestroyRoundStop(_armRoundStop);
-            _armRoundStop = 0;
+            if (_guestExecutionActive || _guestRoundStop == 0) return;
+            GuestSmpNative.DestroyRoundStop(_guestRoundStop);
+            _guestRoundStop = 0;
         }
     }
 
-    private readonly struct ArmExecution(KernelScheduler scheduler, nint stop) : IDisposable
+    private readonly struct GuestExecution(KernelScheduler scheduler, nint stop) : IDisposable
     {
         public nint Stop => stop;
 
         public void Dispose()
         {
-            lock (scheduler._armIngressGate)
-                scheduler._armExecutionActive = false;
-            if (scheduler._disposed) scheduler.ReleaseArmRoundStop();
+            lock (scheduler._guestIngressGate)
+                scheduler._guestExecutionActive = false;
+            if (scheduler._disposed) scheduler.ReleaseGuestRoundStop();
         }
     }
 
+#if FIBER_AARCH64_SMP
     internal void RunSoloAArch64Slice(FiberTask task, ulong instructionLimit, bool stepping)
     {
         task.LastVirtualCpu = 0;
@@ -83,7 +86,7 @@ public partial class KernelScheduler
                 task.CPU.RunAArch64GuestSlice(instructionLimit, stepping, sharedMemory: false);
                 return;
             }
-            using var execution = BeginArmExecution();
+            using var execution = BeginGuestExecution();
             task.CPU.RunInterruptibleSoloAArch64Slice(instructionLimit, execution.Stop);
         }
         finally
@@ -92,7 +95,7 @@ public partial class KernelScheduler
         }
     }
 
-    private void RunAArch64GuestRound(AArch64VirtualCpus cpus, FiberTask firstTask, bool foregroundDispatch)
+    private void RunAArch64GuestRound(GuestVirtualCpus cpus, FiberTask firstTask, bool foregroundDispatch)
     {
         var count = 0;
         var remainingAttempts = cpus.Slices.Length;
@@ -199,8 +202,34 @@ public partial class KernelScheduler
     {
         return (_foregroundRunQueue.TryPeek(out var next) || _runQueue.TryPeek(out next)) && next.CPU.IsAArch64;
     }
+#endif
 
     private GuestTaskContext EnterGuestTaskContext(FiberTask task) => new(this, task);
+
+#if FIBER_I386_SMP || (FIBER_AARCH64_SMP && FIBER_GUEST_I386)
+    private static bool HasUnprovenFileViewIsolation(VMAManager first, VMAManager second)
+    {
+        var firstMappings = FileViewAccess(first);
+        var secondMappings = FileViewAccess(second);
+        // Independent host mappings of the same file can have different
+        // pointers. A writable shared view may alias the other MMU's file view.
+        return firstMappings.SharedWrite && secondMappings.AnyFile ||
+               secondMappings.SharedWrite && firstMappings.AnyFile;
+    }
+
+    private static (bool AnyFile, bool SharedWrite) FileViewAccess(VMAManager mm)
+    {
+        var anyFile = false;
+        foreach (var vma in mm.VMAs)
+        {
+            if (!vma.IsFileBacked || vma.Perms == Protection.None) continue;
+            anyFile = true;
+            if ((vma.Flags & MapFlags.Shared) != 0 && (vma.Perms & Protection.Write) != 0)
+                return (true, true);
+        }
+        return (anyFile, false);
+    }
+#endif
 
     private readonly struct GuestTaskContext : IDisposable
     {
@@ -229,18 +258,18 @@ public partial class KernelScheduler
         }
     }
 
-    private sealed class AArch64VirtualCpus : IDisposable
+    private sealed class GuestVirtualCpus : IDisposable
     {
         private readonly KernelScheduler _scheduler;
         private readonly VirtualCpu[] _workers;
-#if FIBER_GUEST_I386
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386
         private int _mixedWorkerLimit;
 #endif
         public nint RoundStop { get; private set; }
         public GuestSlice[] Slices { get; }
         public bool FitsHostCpuCount { get; }
 
-        public AArch64VirtualCpus(KernelScheduler scheduler, int count)
+        public GuestVirtualCpus(KernelScheduler scheduler, int count)
         {
             _scheduler = scheduler;
             FitsHostCpuCount = count <= Environment.ProcessorCount;
@@ -261,6 +290,7 @@ public partial class KernelScheduler
             }
         }
 
+#if FIBER_AARCH64_SMP
         public void Run(int count, bool allowContinuation)
         {
             var oneSharedAddressSpace = AssignParallelFaultModes(count, null);
@@ -277,17 +307,54 @@ public partial class KernelScheduler
                 }
             }
             var continuationLimit = allowContinuation && oneSharedAddressSpace ? SharedAddressSpaceContinuationLimit : 0;
-            using var execution = _scheduler.BeginArmExecution(allowContinuation ? (uint)count : 0, continuationLimit);
+            using var execution = _scheduler.BeginGuestExecution(allowContinuation ? (uint)count : 0, continuationLimit);
             RoundStop = execution.Stop;
+            RunWorkers(count);
+        }
+#endif
+
+#if FIBER_I386_SMP
+        public bool RunI386Cohort(int count)
+        {
+            var hasI386 = false;
+            for (var index = 0; index < count; ++index)
+            {
+                if (Slices[index].Task is not { } task || task.CPU.IsAArch64) continue;
+                hasI386 = true;
+                if (GuestSmpNative.PrepareI386ParallelCodeCache(task.CPU.State, Slices.Length) == 0) return false;
+            }
+#if FIBER_AARCH64_SMP
+            AssignParallelFaultModes(count, null);
+            PrepareParallelCodeCaches(count, mixedOwner: false);
+            // Cross-ISA owner work keeps the established first ARM service
+            // checkpoint even when the i386 interrupt was deferred by a worker.
+            if (hasI386)
+                for (var index = 0; index < count; ++index)
+                    if (Slices[index].Task?.CPU.IsAArch64 == true) Slices[index].MixedOwner = true;
+#else
+            if (!hasI386) return false;
+#endif
+            using var execution = _scheduler.BeginGuestExecution();
+            RoundStop = execution.Stop;
+            RunWorkers(count);
+            return true;
+        }
+#endif
+
+        private void RunWorkers(int count)
+        {
             for (var index = 1; index < count; ++index)
                 if (Slices[index].Task != null) _workers[index - 1].StartSlice();
             if (count != 0) Slices[0].Execute();
             for (var index = 1; index < count; ++index)
                 if (Slices[index].Task != null) _workers[index - 1].WaitForSlice();
+#if FIBER_AARCH64_SMP
             for (var index = 0; index < count; ++index)
-                Slices[index].Task?.CPU.CommitStagedFaultPages();
+                if (Slices[index].Task is { } task && task.CPU.IsAArch64) task.CPU.CommitStagedFaultPages();
+#endif
         }
 
+#if FIBER_AARCH64_SMP
         private void PrepareParallelCodeCaches(int limit, bool mixedOwner)
         {
             // Restore divided budgets even for a task ineligible for live faults.
@@ -295,7 +362,7 @@ public partial class KernelScheduler
             for (var index = 0; index < limit; ++index)
             {
                 var slice = Slices[index];
-                if (slice.Task is not { } task) continue;
+                if (slice.Task is not { } task || !task.CPU.IsAArch64) continue;
                 var exclusive = !mixedOwner && slice.FaultMode == Engine.ParallelFaultMode.Exclusive;
                 slice.CanonicalCacheLane = AArch64Native.PrepareParallelCodeCache(task.CPU.State,
                     Slices.Length, exclusive ? 1 : 0) != 0;
@@ -309,7 +376,7 @@ public partial class KernelScheduler
             for (var index = 0; index < limit; ++index)
             {
                 var slice = Slices[index];
-                if (slice.Stepping || slice.Task is not { } task) continue;
+                if (slice.Stepping || slice.Task is not { } task || !task.CPU.IsAArch64) continue;
 
                 var identity = task.CPU.CurrentMmuIdentityInternal;
                 var memory = task.Process.Mem;
@@ -348,13 +415,14 @@ public partial class KernelScheduler
             }
             return sharedAddressSpaces == 1 && sharedLanes == limit;
         }
+#endif
 
-#if FIBER_GUEST_I386
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386
         public void RunMixed(FiberTask owner, bool stepping, int instructionLimit, int workerLimit)
         {
             AssignParallelFaultModes(workerLimit, owner);
             PrepareParallelCodeCaches(workerLimit, mixedOwner: true);
-            using var execution = _scheduler.BeginArmExecution();
+            using var execution = _scheduler.BeginGuestExecution();
             RoundStop = execution.Stop;
             var engine = owner.CPU;
             engine.SetMixedGuestQuiescence(() =>
@@ -407,12 +475,12 @@ public partial class KernelScheduler
         }
     }
 
-    private sealed class GuestSlice(AArch64VirtualCpus cpus, int lane)
+    private sealed class GuestSlice(GuestVirtualCpus cpus, int lane)
     {
         private VMAManager? _addressSpace;
         private long _codeCacheSequence;
         private ulong _writeProtectSequence;
-#if FIBER_GUEST_I386
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386
         private AArch64Native.MixedMemoryStamp _mixedMemoryStamp;
         public bool MixedOwner { get; set; }
         public bool ForegroundSelection { get; set; }
@@ -428,8 +496,24 @@ public partial class KernelScheduler
 
         public FiberTask? Task { get; private set; }
         public bool Stepping { get; private set; }
+#if FIBER_AARCH64_SMP
         public Engine.ParallelFaultMode FaultMode { get; set; }
         public bool CanonicalCacheLane { get; set; }
+#endif
+#if FIBER_I386_SMP
+        public bool ForegroundI386Selection { get; set; }
+        public bool ExclusiveI386Data { get; set; }
+        public bool HasExclusiveI386Pair(int peerLane) => _i386MemoryStamps is { } stamps &&
+                                                        stamps[peerLane].ExclusiveData != 0;
+        private GuestSmpNative.I386MemoryStamp[]? _i386MemoryStamps;
+
+        public bool CanRunI386Pair(FiberTask first, FiberTask second, int peerLane)
+        {
+            _i386MemoryStamps ??= new GuestSmpNative.I386MemoryStamp[cpus.Slices.Length];
+            return GuestSmpNative.CanRunI386CooperativePair(first.CPU.State, second.CPU.State,
+                ref _i386MemoryStamps[peerLane]) != 0;
+        }
+#endif
         public int HostThreadId { get; private set; }
         public long ElapsedTicks { get; private set; }
         public ExceptionDispatchInfo? Failure { get; private set; }
@@ -463,6 +547,14 @@ public partial class KernelScheduler
             var start = Stopwatch.GetTimestamp();
             try
             {
+#if FIBER_I386_SMP
+                if (!task.CPU.IsAArch64)
+                {
+                    task.CPU.RunParallelI386Round(ParallelInstructionLimit, lane, cpus.Slices.Length, cpus.RoundStop, ExclusiveI386Data);
+                    return;
+                }
+#endif
+#if FIBER_AARCH64_SMP
 #if FIBER_GUEST_I386
                 var mixed = MixedOwner;
 #else
@@ -471,11 +563,12 @@ public partial class KernelScheduler
                 var cacheLane = CanonicalCacheLane ? 0 : lane;
                 task.CPU.RunParallelGuestRound(ParallelInstructionLimit, Stepping, cacheLane, cpus.Slices.Length,
                     mixed, cpus.RoundStop, FaultMode);
+#endif
             }
             catch (Exception error)
             {
                 Failure = ExceptionDispatchInfo.Capture(error);
-                AArch64Native.SetRoundStop(cpus.RoundStop, 1);
+                GuestSmpNative.RequestServiceStop(cpus.RoundStop);
             }
             finally
             {
@@ -485,14 +578,21 @@ public partial class KernelScheduler
 
         public void Clear()
         {
+#if FIBER_AARCH64_SMP
             Task?.CPU.DiscardPreparedDemandZeroPage();
+#endif
             _addressSpace = null;
             Task = null;
             Failure = null;
+#if FIBER_AARCH64_SMP
             FaultMode = Engine.ParallelFaultMode.None;
             CanonicalCacheLane = false;
-#if FIBER_GUEST_I386
+#endif
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386
             MixedOwner = false;
+#endif
+#if FIBER_I386_SMP
+            ForegroundI386Selection = false;
 #endif
         }
     }

@@ -107,7 +107,7 @@ internal class Program
             new[] { "--memory", "-m" },
             "Set container memory limit (e.g. 64M, 1G; minimum 32M)");
         var virtualCpusOption = new Option<int>("--vcpus", () => 1,
-            "Number of virtual CPUs available to AArch64 guests (requires an SMP build for more than one)");
+            "Number of guest virtual CPUs (requires SMP support for the guest architecture for more than one)");
         var cpuOptions = new Option<string[]>(CpuOption,
             "Pass Name=Value to libfibercpu. Repeat as needed, or use -XX:Name=Value.")
         {
@@ -1737,10 +1737,10 @@ internal class Program
 
     private static bool ValidateVirtualCpuCount(int count)
     {
-        if (count >= 1 && count <= KernelScheduler.MaxAArch64VirtualCpuCount) return true;
-        Console.Error.WriteLine(KernelScheduler.MaxAArch64VirtualCpuCount == 1
-            ? "[Podish.Cli] --vcpus must be 1 in this build. Build with -p:FiberAArch64Smp=true for SMP."
-            : $"[Podish.Cli] --vcpus must be between 1 and {KernelScheduler.MaxAArch64VirtualCpuCount}.");
+        if (count >= 1 && count <= KernelScheduler.MaxVirtualCpuCount) return true;
+        Console.Error.WriteLine(KernelScheduler.MaxVirtualCpuCount == 1
+            ? "[Podish.Cli] --vcpus must be 1 in this build. Enable FiberI386Smp or FiberAArch64Smp for your guest."
+            : $"[Podish.Cli] --vcpus must be between 1 and {KernelScheduler.MaxVirtualCpuCount}.");
         return false;
     }
 

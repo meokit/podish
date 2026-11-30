@@ -470,6 +470,7 @@ FORCE_INLINE LogicFlow OpMovnti(LogicFuncParams) {
 FORCE_INLINE LogicFlow OpMaskmovdqu(LogicFuncParams) {
     // 66 0F F7: MASKMOVDQU xmm1, xmm2
     // Complex Block: fail_on_tlb_miss = false
+    if (DeferI386MultipleStores(state)) return LogicFlow::ExitOnCurrentEIP;
     simde__m128i val = simde_mm_castps_si128(state->ctx.xmm[(operand_modrm >> 3) & 7]);
     simde__m128i mask = simde_mm_castps_si128(state->ctx.xmm[operand_modrm & 7]);
 

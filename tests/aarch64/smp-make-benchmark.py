@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare clean arm64 GCC builds with one and four Make jobs."""
+"""Compare clean guest GCC builds with one and four Make jobs."""
 
 import argparse
 import hashlib
@@ -22,16 +22,23 @@ make() {
     time command make "$@"
 }
 """
-ZLIB = """
+ZLIB_SETUP = """
 set -eu
 work=$(mktemp -d)
 cd "$work"
 tar -xzf /benchmark/zlib-1.3.1.tar.gz
 cd zlib-1.3.1
 CC="$2" CFLAGS="$3" ./configure --static
+"""
+ZLIB = ZLIB_SETUP + """
 make -j"$1" libz.a
 sha256sum libz.a
 command make -j1 test
+"""
+ZLIB_DEFLATE = ZLIB_SETUP + """
+test ! -e deflate.o
+make -j1 deflate.o
+sha256sum deflate.o
 """
 
 
@@ -68,11 +75,23 @@ else:
 def run(cli, args, script, mounts, vcpus, jobs, artifact):
     env = os.environ.copy()
     env.pop("FIBERCPU_LLVM_JIT_SCHEDULER_TRACE", None)
+    if args.rootfs:
+        source_arguments = ["--rootfs", str(args.rootfs)]
+        image = []
+        script = """
+tmp_base=$(mktemp -d)
+trap 'rm -rf -- "$tmp_base"' EXIT
+export TMPDIR="$tmp_base"
+""" + script
+    else:
+        source_arguments = ["--fs-backend", "overlay-tmpfs"]
+        if args.platform != "auto":
+            source_arguments += ["--platform", args.platform]
+        image = [args.gcc_image]
     command = cli + [
-        "run", "--rm", "--log-driver", "none", "--fs-backend", "overlay-tmpfs",
-        "--platform", "linux/arm64", "--vcpus", str(vcpus),
+        "run", "--rm", "--log-driver", "none", *source_arguments, "--vcpus", str(vcpus),
         f"-XX:JitMode={args.jit_mode}", *mounts,
-        args.gcc_image, "--", "/bin/bash", "-ec", TIMING + script,
+        *image, "--", "/bin/bash", "-ec", TIMING + script,
         "make-benchmark", str(jobs), args.gcc, args.cflags,
     ]
     before = host_cpu_start()
@@ -135,18 +154,50 @@ def benchmark(cli, args, name, script, mounts, artifact):
               f"range={min(ratios):.3f}x to {max(ratios):.3f}x", flush=True)
 
 
+def serial_compare(cli, baseline, args, script, mounts, artifact):
+    packages = [("baseline", baseline), ("candidate", cli)]
+    samples = {name: [] for name, _ in packages}
+    expected = None
+    for trial in range(-args.warmups, args.repetitions):
+        for name, app in (packages if trial % 2 == 0 else reversed(packages)):
+            make, wall, host_cpu, user, system, digest = run(app, args, script, mounts, 1, 1, artifact)
+            expected = expected or digest
+            if digest != expected:
+                raise RuntimeError(f"{artifact} checksum changed for {name}: {digest} != {expected}")
+            if trial >= 0:
+                samples[name].append((make, wall))
+            print(f"{args.workload} {name} {'warmup' if trial < 0 else trial + 1} 1vcpu-j1 "
+                  f"make={make:.3f}s cli={wall:.3f}s host-cpu={host_cpu:.3f}s "
+                  f"guest-user={user:.3f}s guest-system={system:.3f}s", flush=True)
+    print(f"{args.workload} {artifact} SHA-256 {expected}")
+    for index, metric in enumerate(("make", "cli")):
+        changes = [(after[index] / before[index] - 1) * 100
+                   for before, after in zip(samples["baseline"], samples["candidate"])]
+        print(f"{args.workload} {metric} paired elapsed change median={median(changes):+.2f}% "
+              f"range={min(changes):+.2f}% to {max(changes):+.2f}%", flush=True)
+
+
+def resolve_cli(path):
+    cli = path.resolve(strict=True)
+    return ["dotnet", str(cli)] if cli.suffix == ".dll" else [str(cli)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True, type=Path, help="Podish executable or Podish.Cli.dll")
+    parser.add_argument("--baseline", type=Path, help="Compare both CLIs at one vCPU and -j1 for a zlib workload")
     parser.add_argument("--store", default=Path.cwd(), type=Path, help="Directory containing .fiberpod")
     parser.add_argument("--zlib", type=Path, help="Official zlib-1.3.1.tar.gz release")
-    parser.add_argument("--workload", choices=("all", "small", "zlib"), default="all")
+    parser.add_argument("--workload", choices=("all", "small", "zlib", "zlib-deflate"), default="all")
     parser.add_argument("--repetitions", default=5, type=int)
     parser.add_argument("--warmups", default=1, type=int, help="Discard this many initial runs per setting")
     parser.add_argument("--control-repetitions", default=3, type=int, help="One-vCPU zlib samples (0 disables)")
     parser.add_argument("--timeout", default=180, type=int)
+    parser.add_argument("--rootfs", type=Path, help="Run against an existing guest root filesystem")
+    parser.add_argument("--platform", choices=("linux/arm64", "linux/386", "auto"), default="linux/arm64",
+                        help="OCI image architecture when no explicit root filesystem is supplied")
     parser.add_argument("--gcc-image", default="docker.io/library/gcc:13-bookworm")
-    parser.add_argument("--gcc", default="/usr/local/bin/aarch64-linux-gnu-gcc")
+    parser.add_argument("--gcc", help="Guest GCC path")
     parser.add_argument("--cflags", default="-O3", help="zlib CFLAGS (defaults to -O3)")
     parser.add_argument("--jit-mode", choices=("off", "exact", "region"), default="off")
     args = parser.parse_args()
@@ -156,22 +207,35 @@ def main():
         parser.error("--timeout must be positive")
     if args.workload != "small" and not args.zlib:
         parser.error("--zlib is required for the zlib workload")
+    if args.workload == "zlib-deflate" and not args.baseline:
+        parser.error("--workload zlib-deflate requires --baseline")
+    if args.baseline and args.workload not in ("zlib", "zlib-deflate"):
+        parser.error("--baseline requires --workload zlib or zlib-deflate")
 
     try:
-        cli_path = args.cli.resolve(strict=True)
-        cli = ["dotnet", str(cli_path)] if cli_path.suffix == ".dll" else [str(cli_path)]
+        cli = resolve_cli(args.cli)
+        if args.rootfs:
+            args.rootfs = args.rootfs.resolve(strict=True)
+        if not args.gcc:
+            args.gcc = ("/usr/bin/gcc" if args.rootfs or args.platform != "linux/arm64"
+                        else "/usr/local/bin/aarch64-linux-gnu-gcc")
         if args.workload != "small":
             actual = hashlib.sha256(args.zlib.read_bytes()).hexdigest()
             if actual != ZLIB_SHA256:
                 raise RuntimeError(f"zlib archive SHA-256 {actual} does not match the official release")
-        if args.workload != "zlib":
+        if args.workload in ("all", "small"):
             small = runpy.run_path(str(Path(__file__).with_name("smp-acceptance.py")))["MAKE"]
             benchmark(cli, args, "small", small + "\nsha256sum ./check\n", [], "./check")
         if args.workload != "small":
             with tempfile.TemporaryDirectory(prefix="smp-make-", dir=args.store) as workspace:
                 directory = Path(workspace)
                 shutil.copyfile(args.zlib, directory / "zlib-1.3.1.tar.gz")
-                benchmark(cli, args, "zlib", ZLIB, ["-v", f"./{directory.name}:/benchmark:ro"], "libz.a")
+                mounts = ["-v", f"./{directory.name}:/benchmark:ro"]
+                if args.baseline:
+                    script, artifact = (ZLIB_DEFLATE, "deflate.o") if args.workload == "zlib-deflate" else (ZLIB, "libz.a")
+                    serial_compare(cli, resolve_cli(args.baseline), args, script, mounts, artifact)
+                else:
+                    benchmark(cli, args, "zlib", ZLIB, mounts, "libz.a")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"{error}\n")
 

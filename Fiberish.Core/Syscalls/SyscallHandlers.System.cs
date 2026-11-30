@@ -304,23 +304,33 @@ public partial class SyscallManager
         var cpusetsize = a2;
         var maskPtr = a3;
 
-        if (cpusetsize < affinityMaskBytes || (engine.IsAArch64 && cpusetsize % affinityMaskBytes != 0))
-            return -(int)Errno.EINVAL;
-
-        var mask = new byte[engine.IsAArch64 ? affinityMaskBytes : cpusetsize];
-#if FIBER_AARCH64_SMP
-        if (engine.IsAArch64 && engine.Owner is FiberTask task)
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        var supportsTopology = engine.IsAArch64
+            ? KernelScheduler.MaxAArch64VirtualCpuCount > 1
+            : KernelScheduler.MaxI386VirtualCpuCount > 1;
+        if (supportsTopology && engine.Owner is FiberTask task)
         {
             var pid = (int)a1;
             var target = pid == 0 ? task : task.CommonKernel.GetTask(pid);
             if (target == null) return -(int)Errno.ESRCH;
-            var cpuCount = target.CPU.IsAArch64 && target.ExecutionMode != TaskExecutionMode.HostService
-                ? task.CommonKernel.AArch64VirtualCpuCount
-                : 1;
-            BinaryPrimitives.WriteUInt64LittleEndian(mask, ulong.MaxValue >> (64 - cpuCount));
+            var cpuCount = target.ExecutionMode == TaskExecutionMode.HostService
+                ? 1
+                : task.CommonKernel.GetVirtualCpuCount(target.CPU.IsAArch64);
+            var maskBytes = engine.IsAArch64 || cpuCount > 32 ? sizeof(ulong) : sizeof(uint);
+            if (cpusetsize < maskBytes || cpusetsize % affinityMaskBytes != 0)
+                return -(int)Errno.EINVAL;
+            var word = ulong.MaxValue >> (64 - cpuCount);
+            var cpuMask = new byte[maskBytes];
+            if (maskBytes == sizeof(ulong)) BinaryPrimitives.WriteUInt64LittleEndian(cpuMask, word);
+            else BinaryPrimitives.WriteUInt32LittleEndian(cpuMask, (uint)word);
+            return engine.CopyToUser(maskPtr, cpuMask) ? maskBytes : -(int)Errno.EFAULT;
         }
-        else
 #endif
+
+        if (cpusetsize < affinityMaskBytes || (engine.IsAArch64 && cpusetsize % affinityMaskBytes != 0))
+            return -(int)Errno.EINVAL;
+
+        var mask = new byte[engine.IsAArch64 ? affinityMaskBytes : cpusetsize];
         mask[0] = 0x01; // Report CPU0 as available.
         if (!engine.CopyToUser(maskPtr, mask))
             return -(int)Errno.EFAULT;
@@ -870,8 +880,8 @@ public partial class SyscallManager
         var nodePtr = a2;
 
         var cpu = 0u;
-#if FIBER_AARCH64_SMP
-        if (engine.IsAArch64 && engine.Owner is FiberTask task)
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
+        if (engine.Owner is FiberTask task && task.CommonKernel.GetVirtualCpuCount(engine.IsAArch64) > 1)
             cpu = (uint)task.LastVirtualCpu;
 #endif
         if (cpuPtr != 0)

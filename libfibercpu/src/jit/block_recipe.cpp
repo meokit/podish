@@ -74,6 +74,9 @@ LLVMBlockExit FullBlockExit(const BasicBlock& block) {
 }
 
 bool PlanBlock(EmuState& state, const BasicBlock& block, bool exact, Plan& plan) {
+#if FIBERCPU_I386_SMP
+    plan.parallel_memory = state.mmu.i386_parallel_selected();
+#endif
     const auto count = std::min<size_t>(block.inst_count(), kMaxOps);
     const auto ops =
         std::views::iota(size_t{0}, count) | std::views::transform([&](size_t slot) { return block.ReadOp(slot); });

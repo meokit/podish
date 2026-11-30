@@ -730,6 +730,11 @@ static_assert(offsetof(BasicBlock, slots) == 32, "BasicBlock: slots must start a
 // Decoder Logic
 enum class InstructionDecodeResult : uint8_t { Success, NeedMoreBytes, Invalid, FetchFault };
 enum class DecodeHandlerMode : uint8_t { Native, Generic };
+
+#if FIBERCPU_I386_SMP
+HandlerFunc GetI386AtomicHandler(uint16_t opcode, bool extra_slot);
+bool IsI386AtomicInstruction(const DecodedInstruction& op);
+#endif
 // Never reads beyond available bytes or the architectural 15-byte limit.
 InstructionDecodeResult DecodeInstructionBounded(const uint8_t* code, size_t available, DecodedInstTmp* inst,
                                                  uint16_t* handler_index, uint16_t* raw_opcode = nullptr,

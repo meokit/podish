@@ -14,6 +14,9 @@ namespace fiberish::block_recipe {
 inline constexpr size_t kMaxOps = 64;
 static_assert(BlockMax <= kMaxOps);
 
+inline constexpr uint8_t kExactRecipe = 1;
+inline constexpr uint8_t kParallelMemoryRecipe = 2;
+
 enum LLVMRequirement : uint8_t {
     kRegisterOperand = 1,
     kMemoryOperand = 2,
@@ -36,6 +39,9 @@ struct Operation {
 };
 
 inline bool CanPlanOp(const DecodedInstruction& op) {
+#if FIBERCPU_I386_SMP
+    if (IsI386AtomicInstruction(op)) return false;
+#endif
     return op.len && !op.prefixes.flags.lock && (!HasMem(&op) || GetExtKind(&op) == ExtKind::Data);
 }
 
@@ -59,11 +65,28 @@ struct BlockKeyView {
     std::span<const DecodedOperandShape> operands;
     std::span<const StepEip> eips = {};
     uint8_t uncompiled_ops = 0;
+#if FIBERCPU_I386_SMP
+    bool parallel_memory = false;
+#else
+    static constexpr bool parallel_memory = false;
+#endif
 
-    bool IsExact() const { return !operands.empty(); }
+    constexpr bool IsExact() const { return !operands.empty(); }
+    constexpr uint8_t Flags() const {
+        return (IsExact() ? kExactRecipe : 0) | (parallel_memory ? kParallelMemoryRecipe : 0);
+    }
+
+    constexpr BlockKeyView WithParallelMemory([[maybe_unused]] bool enabled) const {
+        auto key = *this;
+#if FIBERCPU_I386_SMP
+        key.parallel_memory = enabled;
+#endif
+        return key;
+    }
 
     bool operator==(const BlockKeyView& other) const {
         return exit == other.exit && uncompiled_ops == other.uncompiled_ops &&
+               parallel_memory == other.parallel_memory &&
                std::ranges::equal(operations, other.operations) && std::ranges::equal(operands, other.operands) &&
                std::ranges::equal(eips, other.eips);
     }
@@ -72,7 +95,7 @@ struct BlockKeyView {
     auto operator<=>(const BlockKeyView& other) const {
         if (auto order = exit <=> other.exit; order != 0) return order;
         if (auto order = uncompiled_ops <=> other.uncompiled_ops; order != 0) return order;
-        if (auto order = IsExact() <=> other.IsExact(); order != 0) return order;
+        if (auto order = Flags() <=> other.Flags(); order != 0) return order;
         if (auto order = std::lexicographical_compare_three_way(operations.begin(), operations.end(),
                                                                 other.operations.begin(), other.operations.end());
             order != 0)
@@ -93,13 +116,18 @@ struct Plan {
     size_t covered = 0;
     LLVMBlockExit exit = LLVMBlockExit::Dispatch;
     uint8_t uncompiled_ops = 0;
+#if FIBERCPU_I386_SMP
+    bool parallel_memory = false;
+#else
+    static constexpr bool parallel_memory = false;
+#endif
 
     BlockKeyView Key(bool exact) const {
-        return {exit,
-                {operations.data(), covered},
-                {operands.data(), exact ? covered : 0},
-                {eips.data(), exact ? covered : 0},
-                uncompiled_ops};
+        return BlockKeyView{exit,
+                            {operations.data(), covered},
+                            {operands.data(), exact ? covered : 0},
+                            {eips.data(), exact ? covered : 0},
+                            uncompiled_ops}.WithParallelMemory(parallel_memory);
     }
     std::span<const HandlerFunc> ReplayHandlers() const { return {replay_handlers.data(), covered}; }
 };

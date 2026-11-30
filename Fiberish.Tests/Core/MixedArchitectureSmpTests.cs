@@ -136,10 +136,12 @@ public class MixedArchitectureSmpTests
         Assert.Equal(new[] { 42, 13, 23 }, new[] { x86.ExitStatus, anotherX86.ExitStatus, arm.ExitStatus });
         Assert.Equal(new uint[] { 2 }, faults);
         Assert.Equal(new byte[] { 7, 19, 0, 0 }, result);
+#if !FIBER_I386_SMP
         Assert.Equal(0, x86.LastVirtualCpu);
         Assert.Equal(0, anotherX86.LastVirtualCpu);
         Assert.Equal(ownerThread, x86.LastGuestHostThreadId);
         Assert.Equal(ownerThread, anotherX86.LastGuestHostThreadId);
+#endif
         Assert.NotEqual(ownerThread, Assert.Single(armWorkers));
         Assert.InRange(arm.LastVirtualCpu, 1, 2);
     }
@@ -156,6 +158,13 @@ public class MixedArchitectureSmpTests
         var independent = CreateArmTask(memory, scheduler, 112);
         var armWorkers = ObserveArmClock(arm);
         var independentWorkers = ObserveArmClock(independent);
+        var exit = x86.CPU.InterruptHandler!;
+        x86.CPU.InterruptHandler = (engine, vector) =>
+        {
+            Assert.Empty(armWorkers);
+            Assert.Equal(0, arm.LastGuestHostThreadId);
+            return exit(engine, vector);
+        };
         var backing = NativeMemory.AlignedAlloc(PageSize, PageSize);
         try
         {
@@ -168,8 +177,6 @@ public class MixedArchitectureSmpTests
             Assert.Equal(42, x86.ExitStatus);
             Assert.Equal(23, arm.ExitStatus);
             Assert.Equal(23, independent.ExitStatus);
-            Assert.Empty(armWorkers);
-            Assert.Equal(0, arm.LastVirtualCpu);
             Assert.NotEqual(Environment.CurrentManagedThreadId, Assert.Single(independentWorkers));
         }
         finally

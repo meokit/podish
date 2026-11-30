@@ -122,6 +122,18 @@ FORCE_INLINE auto AccessGuestMemSlow(EmuState* state, GprCache& gpr, const Decod
     }
 }
 
+// A worker can retry after a fault only if it has not yet written any part of
+// a multi-store instruction. Dispatch these instructions to the owner first.
+FORCE_INLINE bool DeferI386MultipleStores([[maybe_unused]] EmuState* state) {
+#if FIBERCPU_I386_SMP
+    if (state->i386_parallel_guest) {
+        state->RequestI386OwnerRetry();
+        return true;
+    }
+#endif
+    return false;
+}
+
 template <typename T, bool FailOnMiss, bool CanSuspend = false>
 FORCE_INLINE MemResult<T> ReadGuestMem(EmuState* state, GprCache& gpr, uint32_t addr, mem::MicroTLB* utlb,
                                        const DecodedOp* op) {

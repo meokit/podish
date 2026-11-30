@@ -1798,7 +1798,7 @@ public partial class FiberTask
         CommonKernel.CurrentTask = this;
         try
         {
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
             PrepareGuestSlice(out var ready, out var stepping);
             if (ready) RunPreparedGuestSlice(instructionLimit, stepping);
         }
@@ -1935,7 +1935,7 @@ public partial class FiberTask
                 return;
             }
 
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
         stepping = Ptrace?.SingleStep == true;
         PtraceInSyscall = false;
         ready = true;
@@ -1948,21 +1948,32 @@ public partial class FiberTask
             if (Process.Syscalls?.Strace == true)
                 Logger.LogTrace("[RunSlice] Enter Run, PC=0x{Pc:X} result=0x{Result:X}", CPU.InstructionPointer, CPU.ReturnValue);
 
-#if !FIBER_AARCH64_SMP
+#if !FIBER_AARCH64_SMP && !FIBER_I386_SMP
             var stepping = Ptrace?.SingleStep == true;
             PtraceInSyscall = false;
 #endif
             BeginGuestCpuAccounting();
             try
             {
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
 #if FIBER_AARCH64_SMP
                 if (CPU.IsAArch64) CommonKernel.RunSoloAArch64Slice(this, (ulong)instructionLimit, stepping);
                 else
+#endif
                 {
                     LastVirtualCpu = 0;
                     LastGuestHostThreadId = Environment.CurrentManagedThreadId;
+#if FIBER_I386_SMP
+                    CPU.SetI386VirtualCpuTopology(0, (uint)CommonKernel.I386VirtualCpuCount);
+                    if (Ptrace != null) CPU.ClearI386OwnerWindow();
+#endif
                     if (stepping) CPU.Step();
-                    else CPU.RunSlice((ulong)instructionLimit);
+#if FIBER_I386_SMP
+                    else if (!CommonKernel.TryRunI386OwnerWindow(this, (ulong)instructionLimit))
+#else
+                    else
+#endif
+                        CPU.RunSlice((ulong)instructionLimit);
                 }
 #else
                 if (stepping) CPU.Step();
@@ -1978,13 +1989,47 @@ public partial class FiberTask
 #endif
             }
 
-#if FIBER_AARCH64_SMP
+#if FIBER_AARCH64_SMP || FIBER_I386_SMP
         CompleteGuestSlice(stepping);
     }
 
     internal int LastVirtualCpu { get; set; }
     internal int LastGuestHostThreadId { get; set; }
 
+#if FIBER_I386_SMP
+    internal void CompleteParallelI386Slice()
+    {
+        if (CPU.CompleteDeferredI386Service())
+        {
+            if (Status != FiberTaskStatus.Running || PtraceParked())
+            {
+                CPU.ClearI386OwnerWindow();
+                return;
+            }
+            if (!TryEnterGuestRun())
+            {
+                CPU.ClearI386OwnerWindow();
+                CommonKernel.Schedule(this);
+                return;
+            }
+
+            ProcessAddressSpaceSync.SyncEngineBeforeRun(Process.Mem, CPU, Process);
+            BeginGuestCpuAccounting();
+            try
+            {
+                CPU.RetryI386InstructionOnOwner(Process.Mem);
+            }
+            finally
+            {
+                EndGuestCpuAccounting();
+            }
+        }
+        _failedFilePage = null;
+        CompleteGuestSlice(false);
+    }
+#endif
+
+#if FIBER_AARCH64_SMP
     internal void CompleteParallelGuestSlice(bool stepping)
     {
         try
@@ -2014,6 +2059,7 @@ public partial class FiberTask
             CPU.DiscardPreparedDemandZeroPage();
         }
     }
+#endif
 
     private void CompleteGuestSlice(bool stepping)
     {
@@ -2096,7 +2142,7 @@ public partial class FiberTask
                     CommonKernel.Schedule(this);
                     break;
             }
-#if !FIBER_AARCH64_SMP
+#if !FIBER_AARCH64_SMP && !FIBER_I386_SMP
         }
         finally
         {

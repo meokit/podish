@@ -6,6 +6,10 @@
     <FiberAArch64SmpEnabled Condition="'$(FiberAArch64Smp)' == 'true' And '$(FiberGuestAArch64)' == 'true' And '$(RuntimeIdentifier)' != 'browser-wasm' And '$(FiberishForceBrowserWasm)' != 'true'">true</FiberAArch64SmpEnabled>
     <FiberAArch64SmpEnabled Condition="'$(FiberAArch64SmpEnabled)' == ''">false</FiberAArch64SmpEnabled>
     <DefineConstants Condition="'$(FiberAArch64SmpEnabled)' == 'true'">$(DefineConstants);FIBER_AARCH64_SMP</DefineConstants>
+    <FiberI386Smp Condition="'$(FiberI386Smp)' == ''">false</FiberI386Smp>
+    <FiberI386SmpEnabled Condition="'$(FiberI386Smp)' == 'true' And '$(FiberGuestI386)' == 'true' And '$(RuntimeIdentifier)' != 'browser-wasm' And '$(FiberishForceBrowserWasm)' != 'true'">true</FiberI386SmpEnabled>
+    <FiberI386SmpEnabled Condition="'$(FiberI386SmpEnabled)' == ''">false</FiberI386SmpEnabled>
+    <DefineConstants Condition="'$(FiberI386SmpEnabled)' == 'true'">$(DefineConstants);FIBER_I386_SMP</DefineConstants>
     <DefineConstants Condition="'$(FiberGuestI386)' == 'true'">$(DefineConstants);FIBER_GUEST_I386</DefineConstants>
     <DefineConstants Condition="'$(FiberGuestAArch64)' == 'true'">$(DefineConstants);FIBER_GUEST_AARCH64</DefineConstants>
     <FibercpuGuestSuffix Condition="'$(FiberGuestI386)' == 'true' And '$(FiberGuestAArch64)' != 'true'">/i386</FibercpuGuestSuffix>
@@ -45,6 +49,14 @@
     <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
     <BaseOutputPath>$(BaseOutputPath)aarch64-smp/</BaseOutputPath>
     <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)aarch64-smp/</BaseIntermediateOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(FiberI386SmpEnabled)' == 'true'">
+    <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">bin/</BaseOutputPath>
+    <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(BaseOutputPath)i386-smp/</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)i386-smp/</BaseIntermediateOutputPath>
     <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
   </PropertyGroup>
 

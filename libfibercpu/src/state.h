@@ -243,6 +243,38 @@ struct EmuState {
 
         return std::unexpected(mem::FaultCode::PageFault);
     }
+
+#if FIBERCPU_I386_SMP
+    bool i386_parallel_guest = false;
+    bool i386_owner_retry = false;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    bool i386_cross16_owner_replay = false;
+#endif
+#if FIBERCPU_I386_PRIVATE_CLAIMS
+    struct I386ClaimRequest {
+        uintptr_t mm = 0;
+        uintptr_t backing = 0;
+        uint32_t address = 0;
+        bool revoke = false;
+    } i386_claim_request;
+    uintptr_t i386_claim_identity = 0;
+#endif
+
+    void RequestI386OrdinaryMemoryRetry([[maybe_unused]] const void* host, [[maybe_unused]] size_t width) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const auto offset = reinterpret_cast<uintptr_t>(host) & 15;
+        i386_cross16_owner_replay = offset + width > 16;
+#endif
+        RequestI386OwnerRetry();
+    }
+    unsigned i386_virtual_cpu_count = 1;
+    unsigned i386_virtual_cpu_index = 0;
+
+    void RequestI386OwnerRetry() {
+        i386_owner_retry = true;
+        status = EmuStatus::Yield;
+    }
+#endif
 };
 
 // Used only at instruction boundaries where retrying can reproduce the same

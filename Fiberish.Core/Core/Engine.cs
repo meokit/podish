@@ -263,7 +263,11 @@ public partial class Engine : IGuestCpu, IDisposable
                 engine.QuiesceMixedGuestPeers();
 #endif
                 var msg = Marshal.PtrToStringUTF8(msgPtr);
-                if (msg != null) engine.LogHandler(engine, level, msg);
+                if (msg == null) return;
+#if FIBER_I386_SMP
+                if (engine.TryDeferI386Log(level, msg)) return;
+#endif
+                engine.LogHandler(engine, level, msg);
             }
         }
         catch (Exception ex)
@@ -308,6 +312,9 @@ public partial class Engine : IGuestCpu, IDisposable
             var handle = GCHandle.FromIntPtr(userdata);
             if (handle.Target is Engine engine)
             {
+#if FIBER_I386_SMP
+                if (engine.TryDeferI386Fault()) return 0;
+#endif
 #if FIBER_AARCH64_SMP
                 engine.QuiesceMixedGuestPeers();
 #endif
@@ -334,6 +341,9 @@ public partial class Engine : IGuestCpu, IDisposable
             var handle = GCHandle.FromIntPtr(userdata);
             if (handle.Target is Engine engine)
             {
+#if FIBER_I386_SMP
+                if (engine.TryDeferI386Interrupt(vector)) return 1;
+#endif
 #if FIBER_AARCH64_SMP
                 if (engine.TryCompleteParallelInterrupt(vector))
                     return 1;
@@ -500,11 +510,18 @@ public partial class Engine : IGuestCpu, IDisposable
     public bool MemMapHostPage(ulong addr, IntPtr hostPage, byte perms)
         => MemMapHostPage(addr, hostPage, perms, stableBacking: false);
 
-    internal unsafe bool MemMapHostPage(ulong addr, IntPtr hostPage, byte perms, bool stableBacking)
+    internal unsafe bool MemMapHostPage(ulong addr, IntPtr hostPage, byte perms, bool stableBacking, bool anonymousBacking = false)
     {
         const byte stableBackingFlag = 1 << 6;
         var mappingFlags = (byte)(perms & ~stableBackingFlag);
+#if FIBER_I386_SMP
+        if (stableBacking) mappingFlags |= stableBackingFlag;
+        const byte i386AnonymousFlag = 1 << 4;
+        mappingFlags = (byte)(mappingFlags & ~i386AnonymousFlag);
+        if (!IsAArch64 && stableBacking && anonymousBacking) mappingFlags |= i386AnonymousFlag;
+#else
         if (stableBacking && IsAArch64) mappingFlags |= stableBackingFlag;
+#endif
         return IsAArch64
             ? AArch64Native.MemMapHostPage(State, addr, (void*)hostPage, mappingFlags) != 0
             : addr <= uint.MaxValue && X86Native.MemMapHostPage(State, (uint)addr, (void*)hostPage, mappingFlags) != 0;
