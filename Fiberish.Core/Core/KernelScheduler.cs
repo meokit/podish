@@ -97,6 +97,9 @@ public partial class KernelScheduler : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+#if FIBER_AARCH64_SMP
+        ReleaseArmRoundStop();
+#endif
         _preciseWait.Dispose();
         _wakeSignal.Dispose();
         GC.SuppressFinalize(this);
@@ -777,7 +780,13 @@ public partial class KernelScheduler : IDisposable
     private void EnqueueWorkItem(SchedulerWorkItem item, bool urgent = false)
     {
         if (urgent)
+        {
+#if FIBER_AARCH64_SMP
+            if (!EnqueueUrgentArmIngress(item)) return;
+#else
             _urgentEvents.Writer.TryWrite(item);
+#endif
+        }
         else
             _events.Writer.TryWrite(item);
         EnqueueWake();
@@ -810,7 +819,7 @@ public partial class KernelScheduler : IDisposable
         EnqueueWorkItem(SchedulerWorkItem.IngressAction(continuation, context), urgent);
     }
 
-    internal void RunIngress(Action action, FiberTask? context = null)
+    internal void RunIngress(Action action, FiberTask? context = null, bool urgent = false)
     {
         if (IsSchedulerThread)
         {
@@ -819,7 +828,7 @@ public partial class KernelScheduler : IDisposable
             return;
         }
 
-        ScheduleFromAnyThread(action, context);
+        ScheduleFromAnyThread(action, context, urgent);
     }
 
     public void Schedule(Action continuation, FiberTask? context = null)
@@ -1053,7 +1062,7 @@ public partial class KernelScheduler : IDisposable
 #if FIBER_AARCH64_SMP
                     if (AArch64VirtualCpuCount > 1 && task.CPU.IsAArch64 && HasQueuedAArch64Task())
                     {
-                        virtualCpus ??= new AArch64VirtualCpus(AArch64VirtualCpuCount);
+                        virtualCpus ??= new AArch64VirtualCpus(this, AArch64VirtualCpuCount);
                         RunAArch64GuestRound(virtualCpus, task, foregroundDispatch);
                         continue;
                     }
@@ -1062,7 +1071,7 @@ public partial class KernelScheduler : IDisposable
 #if FIBER_AARCH64_SMP && FIBER_GUEST_I386
                     if (AArch64VirtualCpuCount > 1 && !task.CPU.IsAArch64 && HasMixedArmCandidate())
                     {
-                        virtualCpus ??= new AArch64VirtualCpus(AArch64VirtualCpuCount);
+                        virtualCpus ??= new AArch64VirtualCpus(this, AArch64VirtualCpuCount);
                         if (TryRunMixedGuestRound(virtualCpus, task, interactiveDispatch)) continue;
                     }
 #endif
@@ -1117,6 +1126,7 @@ public partial class KernelScheduler : IDisposable
         {
 #if FIBER_AARCH64_SMP
             virtualCpus?.Dispose();
+            ReleaseArmRoundStop();
 #endif
             if (winTimerActive)
             {
@@ -1186,10 +1196,16 @@ public partial class KernelScheduler : IDisposable
 
     private bool DrainEventsWithBudget(int maxItems)
     {
-        var drained = false;
-        drained |= DrainEventChannelWithBudget(_urgentEvents, int.MaxValue);
-        drained |= DrainEventChannelWithBudget(_events, maxItems);
-        return drained;
+#if FIBER_AARCH64_SMP
+        var drained = DrainEventChannelWithBudget(_urgentEvents, RunQueueDrainEventBudget);
+        // A burst of urgent ingress can itself make tasks runnable before we
+        // drain ordinary work. Give those tasks a slice even if producers refill.
+        if (maxItems > RunQueueDrainEventBudget && (_foregroundRunQueue.Count > 0 || _runQueue.Count > 0))
+            maxItems = RunQueueDrainEventBudget;
+#else
+        var drained = DrainEventChannelWithBudget(_urgentEvents, int.MaxValue);
+#endif
+        return DrainEventChannelWithBudget(_events, maxItems) | drained;
     }
 
     private bool DrainEventChannelWithBudget(Channel<SchedulerWorkItem> channel, int maxItems)
@@ -1208,7 +1224,8 @@ public partial class KernelScheduler : IDisposable
 
     private bool DrainEvents()
     {
-        return DrainEventsWithBudget(int.MaxValue);
+        return DrainEventChannelWithBudget(_urgentEvents, int.MaxValue) |
+               DrainEventChannelWithBudget(_events, int.MaxValue);
     }
 
     private bool TryFindReadyTask(out FiberTask? readyTask)
@@ -1465,7 +1482,19 @@ public partial class KernelScheduler : IDisposable
 
     public void SignalProcessGroupFromAnyThread(int pgid, int signal)
     {
-        RunIngress(() => { _ = SignalProcessGroupWithCount(pgid, signal); });
+        RunSignalIngress(() => { _ = SignalProcessGroupWithCount(pgid, signal); }, signal);
+    }
+
+    // Host controllers may post before the scheduler thread is bound. Keep
+    // signal application on the owner even during the startup window.
+    public void QueueProcessSignal(int pid, int signal)
+    {
+        EnqueueContinuation(() => { _ = SignalProcess(pid, signal); }, null, IsUrgentHostSignal(signal));
+    }
+
+    public void QueueTaskSignal(FiberTask task, int signal)
+    {
+        EnqueueContinuation(() => task.PostSignal(signal), task, IsUrgentHostSignal(signal));
     }
 
     public int SignalProcessGroupWithCount(int pgid, int signal)
@@ -1621,21 +1650,35 @@ public partial class KernelScheduler : IDisposable
 
     public void SignalTaskFromAnyThread(int tid, int signal)
     {
-        RunIngress(() =>
+        RunSignalIngress(() =>
         {
             var task = GetTask(tid);
             task?.PostSignal(signal);
-        });
+        }, signal);
     }
 
     public void SignalTaskFromAnyThread(FiberTask task, int signal)
     {
-        RunIngress(() => task.PostSignal(signal), task);
+        RunSignalIngress(() => task.PostSignal(signal), signal, task);
     }
 
     internal void PostSignalInfoFromAnyThread(FiberTask task, SigInfo info)
     {
-        RunIngress(() => task.PostSignalInfoCore(info), task);
+        RunSignalIngress(() => task.PostSignalInfoCore(info), info.Signo, task);
+    }
+
+    private void RunSignalIngress(Action action, int signal, FiberTask? context = null)
+    {
+        RunIngress(action, context, IsUrgentHostSignal(signal));
+    }
+
+    private static bool IsUrgentHostSignal(int signal)
+    {
+#if FIBER_AARCH64_SMP
+        return signal is >= 1 and <= 64;
+#else
+        return false;
+#endif
     }
 
     public bool ProcessGroupExists(int pgid)

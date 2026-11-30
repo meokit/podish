@@ -560,13 +560,10 @@ public sealed class ContainerRuntimeService
             var exposedInitPid = engineInitProc?.TGID ?? mainTask.Process.TGID;
             request.ProcessController?.BindInitProcess(exposedInitPid, sig =>
             {
-                scheduler.ScheduleFromAnyThread(() =>
-                {
-                    if (request.UseEngineInit)
-                        _ = scheduler.SignalProcess(exposedInitPid, sig);
-                    else
-                        mainTask.PostSignal(sig);
-                });
+                if (request.UseEngineInit)
+                    scheduler.QueueProcessSignal(exposedInitPid, sig);
+                else
+                    scheduler.QueueTaskSignal(mainTask, sig);
             });
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-start", request.ContainerId,
                 request.Image));

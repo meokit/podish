@@ -38,8 +38,17 @@ internal static unsafe partial class AArch64Native
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_SetRoundStop")]
     internal static partial void SetRoundStop(nint stop, int requested);
 
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RequestUrgentRoundStop")]
+    internal static partial void RequestUrgentRoundStop(nint stop);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunInterruptibleSoloSlice")]
+    internal static partial int RunInterruptibleSoloSlice(nint state, ulong budget, nint stop);
+
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_BeginBudgetRound")]
     internal static partial void BeginBudgetRound(nint stop, uint participatingLanes);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_BeginBudgetRoundWithLimit")]
+    internal static partial void BeginBudgetRoundWithLimit(nint stop, uint participatingLanes, ulong extraLimit);
 
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_PrepareParallelCodeCache")]
     internal static partial int PrepareParallelCodeCache(nint state, int laneCount, int exclusive);

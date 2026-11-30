@@ -81,8 +81,15 @@ typedef struct AArch64_RoundStop AArch64_RoundStop;
 AArch64_RoundStop* AArch64_CreateRoundStop(void);
 void AArch64_DestroyRoundStop(AArch64_RoundStop* stop);
 void AArch64_SetRoundStop(AArch64_RoundStop* stop, int requested);
+// Request a return at the next short checkpoint, including the first one.
+// Producers can request a stop concurrently with running lanes, but not with reset or destruction.
+void AArch64_RequestUrgentRoundStop(AArch64_RoundStop* stop);
+// A solo owner retains direct-memory mode and its ordinary synchronous handlers.
+int AArch64_RunInterruptibleSoloSlice(EmuState* state, uint64_t budget, AArch64_RoundStop* stop);
 // Count every selected non-stepping lane before starting the round. Zero disables budget continuation.
 void AArch64_BeginBudgetRound(AArch64_RoundStop* stop, unsigned participating_lanes);
+// Use extra_limit as the nominal continuation ceiling. Zero uses each lane's initial budget.
+void AArch64_BeginBudgetRoundWithLimit(AArch64_RoundStop* stop, unsigned participating_lanes, uint64_t extra_limit);
 // Prepare the address-space budgets before launching any lane. Only the one active
 // engine of an exclusive address space may use lane zero after a nonzero return.
 int AArch64_PrepareParallelCodeCache(EmuState* state, int lane_count, int exclusive);

@@ -327,6 +327,33 @@ void TestCooperativeRoundCheckpoints() {
     reset_loop();
     assert(AArch64_RunCooperativeSlice(engine, Budget, 1, 1, 2, 0, stop) >= 0);
     assert(AArch64_RegRead(engine, 32) == Code + 4 && AArch64_RegRead(engine, 0) == 1);
+
+    // An urgent producer can publish before a lane enters, alongside an owner
+    // service stop. Neither request can replace the other.
+    for (const auto mixed : {0, 1}) {
+        AArch64_BeginBudgetRound(stop, 0);
+        AArch64_RequestUrgentRoundStop(stop);
+        AArch64_SetRoundStop(stop, 1);
+        AArch64_RequestUrgentRoundStop(stop);
+        reset_loop();
+        assert(AArch64_RunCooperativeSlice(engine, Budget, 0, 1, 2, mixed, stop));
+        assert(AArch64_RegRead(engine, 32) == Code);
+        assert(AArch64_RegRead(engine, 0) == fiberish::kArmRoundPollInterval / 2);
+    }
+
+    reset_loop();
+    assert(AArch64_RunInterruptibleSoloSlice(engine, 3 * fiberish::kArmSoloUrgentPollInterval, stop));
+    assert(AArch64_RegRead(engine, 32) == Code);
+    assert(AArch64_RegRead(engine, 0) == fiberish::kArmSoloUrgentPollInterval / 2);
+
+    AArch64_BeginBudgetRound(stop, 0);
+    reset_loop();
+    assert(AArch64_RunInterruptibleSoloSlice(engine, Budget, stop));
+    const auto solo_pc = AArch64_RegRead(engine, 32);
+    const auto solo_counter = AArch64_RegRead(engine, 0);
+    reset_loop();
+    assert(AArch64_RunSliceWithMemoryMode(engine, Budget, 0, 0));
+    assert(AArch64_RegRead(engine, 32) == solo_pc && AArch64_RegRead(engine, 0) == solo_counter);
     X86_Destroy(engine);
     AArch64_DestroyRoundStop(stop);
 }
@@ -400,7 +427,7 @@ void TestExclusiveParallelCacheBudget(const X86_RunContext* jit_run = nullptr) {
     X86_Destroy(engine);
 }
 
-void TestBudgetContinuation() {
+void TestBudgetContinuation(uint64_t extra_limit = 0) {
     constexpr uint64_t Budget = 2 * fiberish::kArmRoundCheckpoint;
     constexpr uint64_t Result = 0x123456789abcdef0;
     alignas(PageSize) std::array<uint32_t, PageSize / 4> fast_loop{0x91000529, 0x17ffffff};
@@ -469,7 +496,10 @@ void TestBudgetContinuation() {
             return AArch64_MemMapHostPage(state, Data, gates.data, 1);
         }, &gates);
 
-        AArch64_BeginBudgetRound(stop, 2);
+        if (extra_limit)
+            AArch64_BeginBudgetRoundWithLimit(stop, 2, extra_limit);
+        else
+            AArch64_BeginBudgetRound(stop, 2);
         std::thread worker([&] {
             assert(AArch64_RunCooperativeSlice(peer, Budget, 0, 1, 2, 0, stop));
             gates.finished.release();
@@ -481,7 +511,7 @@ void TestBudgetContinuation() {
         assert(X86_GetStatus(first) == int(fiberish::EmuStatus::Stopped));
         assert(X86_GetStatus(peer) == int(fiberish::EmuStatus::Stopped));
         if (exit == Exit::Cap) {
-            assert(AArch64_RegRead(first, 9) == Budget);
+            assert(AArch64_RegRead(first, 9) == (Budget + (extra_limit ? extra_limit : Budget)) / 2);
             assert(AArch64_RegRead(peer, 9) == Budget / 2);
         } else if (exit == Exit::LoadFault) {
             assert(gates.load_calls == 1 && AArch64_RegRead(first, 0) == Result);
@@ -525,10 +555,12 @@ void TestPauseAfterCommittedSvc() {
         AArch64_RoundStop* stop;
         unsigned calls = 0;
         bool request = true;
+        bool urgent = false;
     } service{stop};
     X86_SetInterruptHook(engine, 0x80, [](EmuState* state, uint32_t, void* userdata) {
         auto& svc = *static_cast<Service*>(userdata);
         ++svc.calls;
+        if (svc.urgent) AArch64_RequestUrgentRoundStop(svc.stop);
         if (svc.request) AArch64_SetRoundStop(svc.stop, 1);
         AArch64_RegWrite(state, 0, ReturnValue);
         return 1;
@@ -576,6 +608,26 @@ void TestPauseAfterCommittedSvc() {
     assert(AArch64_RunCooperativeSlice(engine, 2 * fiberish::kArmRoundCheckpoint, 0, 1, 2, 1, stop));
     assert(service.calls == 1 && AArch64_RegRead(engine, 0) == ReturnValue);
     assert(AArch64_RegRead(engine, 32) == Code + 24 && AArch64_RegRead(engine, 9) == 0);
+
+    for (const auto solo : {false, true}) {
+        AArch64_BeginBudgetRound(stop, 0);
+        service.urgent = true;
+        service.calls = 0;
+        AArch64_RegWrite(engine, 32, Code);
+        AArch64_RegWrite(engine, 12, PauseInterval / 4);
+        AArch64_RegWrite(engine, 9, 0);
+        const auto budget = 2 * fiberish::kArmRoundCheckpoint;
+        if (solo)
+            assert(AArch64_RunInterruptibleSoloSlice(engine, budget, stop));
+        else
+            assert(AArch64_RunCooperativeSlice(engine, budget, 0, 1, 2, 1, stop));
+        assert(X86_GetStatus(engine) == int(fiberish::EmuStatus::Stopped));
+        assert(service.calls == 1 && AArch64_RegRead(engine, 0) == ReturnValue);
+        assert(AArch64_RegRead(engine, 32) == Code + 24 && AArch64_RegRead(engine, 9) == 0);
+        assert(AArch64_RunCooperativeSlice(engine, 1, 1, 1, 2, 0, stop) >= 0);
+        assert(AArch64_RegRead(engine, 32) == Code + 28 && AArch64_RegRead(engine, 9) == 1);
+        assert(service.calls == 1 && AArch64_RegRead(engine, 0) == ReturnValue);
+    }
     AArch64_DestroyRoundStop(stop);
     X86_Destroy(engine);
 }
@@ -719,15 +771,23 @@ void TestSharedHalfwordLoad(const X86_RunContext* jit_run) {
         0xaa0703e5, 0x780024af, 0x17fffffe}; // mov x5, x7; strh w15, [x5], #2; b start
     constexpr uint64_t StorePc = Code + 12;
     constexpr uint64_t Invalid = Data + 2 * PageSize;
+    constexpr uint64_t TaskEnd = uint64_t{1} << 39;
+    constexpr uint64_t LastPage = TaskEnd - PageSize;
     alignas(PageSize) std::array<uint8_t, PageSize> aligned{0x34, 0x12, 0xa7};
+    aligned[PageSize - 2] = 0x61;
     aligned.back() = 0x6b;
+    alignas(PageSize) std::array<uint8_t, PageSize> last{};
+    last[PageSize - 2] = 0x98;
+    last.back() = 0x76;
     alignas(PageSize) std::array<uint8_t, PageSize + 1> unaligned{0, 0xd4, 0xc3};
-    auto* engine = X86_CreateForRun(jit_run);
+    auto* engine = jit_run ? X86_CreateForRun(jit_run)
+                           : X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
     assert(engine);
     AArch64_Reset(engine);
     assert(AArch64_MemMapHostPage(engine, Code, code.data(), 5));
     assert(AArch64_MemMapHostPage(engine, Data, aligned.data(), 3));
     assert(AArch64_MemMapHostPage(engine, Data + PageSize, unaligned.data() + 1, 3));
+    assert(AArch64_MemMapHostPage(engine, LastPage, last.data(), 3));
 
     const auto load = [&](uint64_t address, uint16_t expected) {
         AArch64_RegWrite(engine, 32, Code);
@@ -750,9 +810,13 @@ void TestSharedHalfwordLoad(const X86_RunContext* jit_run) {
         load(Data, 0x1234);
         store(Data + 4, 0x8bac);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } while (X86_GetLLVMJitBlockCount() < before + 2 && std::chrono::steady_clock::now() < deadline);
-    assert(X86_GetLLVMJitBlockCount() >= before + 2);
+    } while (jit_run && X86_GetLLVMJitBlockCount() < before + 2 && std::chrono::steady_clock::now() < deadline);
+    if (jit_run) assert(X86_GetLLVMJitBlockCount() >= before + 2);
     load(Data, 0x1234);
+    load(Data + PageSize - 2, 0x6b61);
+    load(TaskEnd - 2, 0x7698);
+    store(TaskEnd - 2, 0x10ab);
+    load(TaskEnd - 2, 0x10ab);
     load(Data + 1, 0xa712);  // odd guest address on native backing
     load(Data + PageSize, 0xc3d4);  // even guest address on a misaligned host page
     load(Data + PageSize - 1, 0xd46b);  // crosses both pages
@@ -764,18 +828,22 @@ void TestSharedHalfwordLoad(const X86_RunContext* jit_run) {
     store(Data + PageSize - 1, 0x5432);
     assert(aligned.back() == 0x32 && unaligned[1] == 0x54 && unaligned[2] == 0x98);
 
-    AArch64_RegWrite(engine, 32, Code);
-    AArch64_RegWrite(engine, 6, Invalid);
-    AArch64_RegWrite(engine, 14, 0xfeed);
-    AArch64_RunSliceWithMemoryMode(engine, 126, 0, 1);
-    assert(X86_GetFaultVector(engine) == 14 && AArch64_RegRead(engine, 32) == Code + 4);
-    assert(AArch64_RegRead(engine, 14) == 0xfeed && AArch64_RegRead(engine, 4) == Invalid);
-    AArch64_RegWrite(engine, 32, StorePc);
-    AArch64_RegWrite(engine, 7, Invalid);
-    AArch64_RegWrite(engine, 15, 0xbadc);
-    AArch64_RunSliceWithMemoryMode(engine, 126, 0, 1);
-    assert(X86_GetFaultVector(engine) == 14 && AArch64_RegRead(engine, 32) == StorePc + 4);
-    assert(AArch64_RegRead(engine, 5) == Invalid);
+    for (auto address : {Invalid, TaskEnd - 1, TaskEnd, TaskEnd + Data}) {
+        AArch64_RegWrite(engine, 32, Code);
+        AArch64_RegWrite(engine, 6, address);
+        AArch64_RegWrite(engine, 14, 0xfeed);
+        AArch64_RunSliceWithMemoryMode(engine, 126, 0, 1);
+        assert(X86_GetFaultVector(engine) == 14 && AArch64_RegRead(engine, 32) == Code + 4);
+        assert(AArch64_RegRead(engine, 14) == 0xfeed && AArch64_RegRead(engine, 4) == address);
+        AArch64_RegWrite(engine, 32, StorePc);
+        AArch64_RegWrite(engine, 7, address);
+        AArch64_RegWrite(engine, 15, 0xbadc);
+        AArch64_RunSliceWithMemoryMode(engine, 126, 0, 1);
+        assert(X86_GetFaultVector(engine) == 14 && AArch64_RegRead(engine, 32) == StorePc + 4);
+        assert(AArch64_RegRead(engine, 5) == address);
+    }
+    assert(aligned[0] == 0x34 && aligned[1] == 0xcd);
+    assert(last[PageSize - 2] == 0xab && last.back() == 0x10);
     assert(aligned.back() == 0x32 && unaligned[1] == 0x54 && unaligned[2] == 0x98);
     X86_Destroy(engine);
 }
@@ -975,8 +1043,10 @@ int main(int argc, char** argv) {
     TestCooperativeRoundCheckpoints();
     TestResidentFileFaultInstall();
     TestSharedResidentFileFaultInstall();
+    TestSharedHalfwordLoad(nullptr);
     TestPauseAfterCommittedSvc();
     TestBudgetContinuation();
+    TestBudgetContinuation(1'000'000);
     TestExclusiveParallelCacheBudget();
     TestShortPausePreservesExclusiveReservation();
     TestUrgentCachePressureDoesNotRetireExtraInstruction();

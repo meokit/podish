@@ -172,6 +172,13 @@ public partial class Engine
             throw new InvalidOperationException("Native guest execution cannot be re-entered from a callback.");
     }
 
+    internal void RunInterruptibleSoloAArch64Slice(ulong instructions, nint stop)
+    {
+        AssertNotDisposed();
+        if (AArch64Native.RunInterruptibleSoloSlice(State, instructions, stop) == 0)
+            throw new InvalidOperationException("Native guest execution cannot be re-entered from a callback.");
+    }
+
     private bool TryDeferGuestService(GuestService service, uint vector = 0)
     {
         if (!_deferGuestServices) return false;

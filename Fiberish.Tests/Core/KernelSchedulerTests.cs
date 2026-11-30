@@ -1,6 +1,9 @@
 using System.Text;
 using Fiberish.Core;
 using Fiberish.Core.VFS.TTY;
+using Fiberish.Memory;
+using Fiberish.Native;
+using Fiberish.Syscalls;
 using Microsoft.Extensions.Logging.Abstractions;
 using Fiberish.X86.Native;
 using Xunit;
@@ -111,6 +114,41 @@ public class KernelSchedulerTests
             "TASK should run before the scheduler drains every ingress event.");
     }
 
+#if FIBER_AARCH64_SMP
+    [Fact]
+    public void Run_WhenUrgentIngressRefillsItself_ReadyTaskAndOrdinaryWorkStillRun()
+    {
+        using var kernel = new KernelScheduler();
+        using var cpu = new MockEngine();
+        var task = new FiberTask(201, CreateMockProcess(200), cpu, kernel);
+        const int burstSize = 256;
+        var handled = 0;
+        var atOrdinaryWork = 0;
+        var atTask = 0;
+
+        void RefillUrgentQueue()
+        {
+            if (++handled < burstSize)
+                kernel.ScheduleFromAnyThread(RefillUrgentQueue, null, urgent: true);
+        }
+
+        task.Continuation = () =>
+        {
+            atTask = handled;
+            task.Exited = true;
+            task.Status = FiberTaskStatus.Terminated;
+        };
+        kernel.ScheduleFromAnyThread(() => atOrdinaryWork = handled);
+        kernel.ScheduleFromAnyThread(RefillUrgentQueue, null, urgent: true);
+
+        kernel.Run();
+
+        Assert.InRange(atOrdinaryWork, 1, burstSize - 1);
+        Assert.InRange(atTask, atOrdinaryWork, burstSize - 1);
+        Assert.Equal(burstSize, handled);
+    }
+#endif
+
     [Fact]
     public void ScheduleContinuation_ForegroundWake_RunsBeforeNormalIngress()
     {
@@ -173,28 +211,82 @@ public class KernelSchedulerTests
         Assert.StartsWith("FG;", sb.ToString());
     }
 
-    [Fact]
-    public void Run_WhenForegroundGraceActive_BackgroundSliceIsCapped()
+    [Theory]
+#if FIBER_GUEST_AARCH64
+    [InlineData(GuestArchitecture.AArch64)]
+#endif
+#if FIBER_GUEST_I386
+    [InlineData(GuestArchitecture.I386)]
+#endif
+    public void Run_WhenForegroundGraceActive_BackgroundSliceIsCapped(GuestArchitecture architecture)
     {
-        const ulong latencySensitiveInstructionLimit = 1_000_000;
+        const ulong codeAddress = 0x100000;
+        const uint pageSize = LinuxConstants.PageSize;
+        // One million retired instructions complete 500,000 two-instruction iterations.
+        const ulong expectedIterations = 500_000;
 
-        var kernel = new KernelScheduler();
-        var backgroundEngine = new RecordingEngine();
-        var background = new FiberTask(501, CreateMockProcess(500), backgroundEngine, kernel);
+        using var memory = new MemoryRuntimeContext();
+        using var engine = new Engine(memory);
+        using var kernel = new KernelScheduler();
+        engine.SelectArchitecture(architecture);
+        var mm = new VMAManager(memory);
+        var process = new Process(501, mm, new SyscallManager(engine, mm, 0));
+        kernel.RegisterProcess(process);
+        var background = new FiberTask(501, process, engine, kernel);
+        ReadOnlySpan<byte> code = engine.IsAArch64
+            ? [
+                0x4a, 0x05, 0x00, 0x91, // add x10,x10,#1
+                0xeb, 0xff, 0xff, 0xb4, // cbz x11, loop
+                0x00, 0x00, 0x80, 0xd2, // mov x0,#0
+                0xa8, 0x0b, 0x80, 0xd2, // mov x8,#93
+                0x01, 0x00, 0x00, 0xd4  // svc #0
+            ]
+            : [
+                0x40, 0xe3, 0xfd,       // inc eax; jecxz loop
+                0xbb, 0, 0, 0, 0,       // mov ebx,0
+                0xb8, 1, 0, 0, 0,       // mov eax,1
+                0xcd, 0x80              // int 0x80
+            ];
+        Assert.Equal(codeAddress, mm.Mmap(codeAddress, pageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[foreground-grace]", engine));
+        Assert.True(engine.CopyToUser(codeAddress, code));
+        Assert.Equal(0, ProcessAddressSpaceSync.Mprotect(mm, engine, codeAddress, pageSize,
+            Protection.Read | Protection.Exec, process));
+        engine.InstructionPointer = codeAddress;
+
         var foreground = CreateForegroundTask(kernel, 510, 511);
-
-        Assert.NotNull(TryDequeueTask(kernel));
-        Assert.NotNull(TryDequeueTask(kernel));
-
+        Assert.Same(background, TryDequeueTask(kernel));
+        Assert.Same(foreground, TryDequeueTask(kernel));
         background.Status = FiberTaskStatus.Waiting;
         foreground.Status = FiberTaskStatus.Terminated;
         foreground.Exited = true;
 
-        kernel.NoteInteractiveWake(foreground);
+        kernel.ScheduleFromAnyThread(() => kernel.NoteInteractiveWake(foreground));
         kernel.Schedule(background);
-        kernel.Run(100);
+        using var observerEngine = new MockEngine();
+        var observer = new FiberTask(521, CreateMockProcess(520), observerEngine, kernel);
+        ulong iterations = 0;
+        observer.Continuation = () =>
+        {
+            if (engine.IsAArch64)
+            {
+                iterations = engine.ReadArmRegister(10);
+                engine.WriteArmRegister(11, 1);
+            }
+            else
+            {
+                iterations = engine.RegRead(Reg.EAX);
+                engine.RegWrite(Reg.ECX, 1);
+            }
+            observer.Exited = true;
+            observer.Status = FiberTaskStatus.Terminated;
+        };
 
-        Assert.Equal(latencySensitiveInstructionLimit, backgroundEngine.LastMaxInsts);
+        kernel.Run(5_000);
+
+        Assert.Equal(expectedIterations, iterations);
+        Assert.True(background.Exited);
+        Assert.Equal(0, background.ExitStatus);
     }
 
     private static FiberTask CreateForegroundTask(KernelScheduler kernel, int pid, int tid)
@@ -290,18 +382,6 @@ public class KernelSchedulerTests
 
         public override void RegWrite(Reg reg, uint val)
         {
-        }
-    }
-
-    private sealed class RecordingEngine : MockEngine
-    {
-        public ulong LastMaxInsts { get; private set; }
-
-        public override void Run(uint endEip = 0, ulong maxInsts = 0)
-        {
-            LastMaxInsts = maxInsts;
-            if (Owner is FiberTask task)
-                task.Exited = true;
         }
     }
 }

@@ -1102,8 +1102,9 @@ int X86_Run(EmuState*, uint32_t, uint64_t) { return 0; }
 struct AArch64_RoundStop;
 #if FIBERCPU_AARCH64_SMP
 struct AArch64_RoundStop {
-    std::atomic<bool> requested{false};
+    std::atomic<unsigned> requested{0};
     std::atomic<unsigned> initial_lanes{0};
+    std::atomic<uint64_t> continuation_limit{0};
 };
 #endif
 
@@ -1123,7 +1124,8 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
     ScopedLLVMJitExecution jit_execution(*state, !mixed_owner);
     if (!jit_execution.CanExecute()) {
         state->status = EmuStatus::CachePressure;
-        if constexpr (Cooperative) round_stop->requested.store(true, std::memory_order_relaxed);
+        if constexpr (Cooperative)
+            round_stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
         return 1;
     }
 #else
@@ -1137,11 +1139,12 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
     if constexpr (Cooperative) {
         auto& initial_lanes = round_stop->initial_lanes;
         auto* continuation = !mixed_owner && initial_lanes.load(std::memory_order_relaxed) ? &initial_lanes : nullptr;
+        const auto extra_limit = continuation ? round_stop->continuation_limit.load(std::memory_order_relaxed) : 0;
         const auto result = step ? RunArmEngine(*state, 0, 1, true, false, true)
-                                 : RunCooperativeArmRound(*state, budget, round_stop->requested, mixed_owner,
-                                                          continuation);
+                                 : RunCooperativeArmRound(*state, budget, shared_memory, round_stop->requested, mixed_owner,
+                                                          continuation, extra_limit);
         if (state->status != EmuStatus::Running && state->status != EmuStatus::Stopped)
-            round_stop->requested.store(true, std::memory_order_relaxed);
+            round_stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
         return result;
     }
 #endif
@@ -1172,15 +1175,29 @@ AArch64_RoundStop* AArch64_CreateRoundStop() { return new (std::nothrow) AArch64
 
 void AArch64_DestroyRoundStop(AArch64_RoundStop* stop) { delete stop; }
 
-void AArch64_BeginBudgetRound(AArch64_RoundStop* stop, unsigned participating_lanes) {
+void AArch64_BeginBudgetRoundWithLimit(AArch64_RoundStop* stop, unsigned participating_lanes, uint64_t extra_limit) {
     if (!stop) return;
+    stop->continuation_limit.store(extra_limit, std::memory_order_relaxed);
     stop->initial_lanes.store(participating_lanes, std::memory_order_relaxed);
-    stop->requested.store(false, std::memory_order_relaxed);
+    stop->requested.store(0, std::memory_order_relaxed);
+}
+
+void AArch64_BeginBudgetRound(AArch64_RoundStop* stop, unsigned participating_lanes) {
+    AArch64_BeginBudgetRoundWithLimit(stop, participating_lanes, 0);
 }
 
 void AArch64_SetRoundStop(AArch64_RoundStop* stop, int requested) {
     if (!requested) AArch64_BeginBudgetRound(stop, 0);
-    else if (stop) stop->requested.store(true, std::memory_order_relaxed);
+    else if (stop) stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
+}
+
+void AArch64_RequestUrgentRoundStop(AArch64_RoundStop* stop) {
+    if (stop) stop->requested.fetch_or(kArmRoundUrgentIngress, std::memory_order_relaxed);
+}
+
+int AArch64_RunInterruptibleSoloSlice(EmuState* state, uint64_t budget, AArch64_RoundStop* stop) {
+    if (!stop || !budget) return 0;
+    return RunArm<true>(state, 0, budget, false, true, false, -1, 0, false, stop);
 }
 
 int AArch64_PrepareParallelCodeCache(EmuState* state, int lane_count, int exclusive) {

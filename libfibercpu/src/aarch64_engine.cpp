@@ -247,8 +247,8 @@ public:
 #if FIBERCPU_AARCH64_SMP
 struct ArmRoundPoll {
     EmuState& engine;
-    const std::atomic<bool>* stop;
-    bool finish_first_checkpoint;
+    const std::atomic<unsigned>* stop;
+    unsigned stop_mask;
     const std::atomic<unsigned>* continuing = nullptr;
 
     [[nodiscard]] bool InitialPeersFinished() const {
@@ -256,7 +256,7 @@ struct ArmRoundPoll {
     }
 
     [[nodiscard]] bool StopRequested() const {
-        return !finish_first_checkpoint && stop->load(std::memory_order_relaxed);
+        return (stop->load(std::memory_order_relaxed) & stop_mask) != 0;
     }
 
     static aarch64::Stop Check(void* context) {
@@ -288,9 +288,10 @@ aarch64::detail::HandlerFunc FindBakedArmSequence(const uint32_t* words, unsigne
 
 template <bool Cooperative>
 static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, bool block_budget,
-                            bool shared_memory, [[maybe_unused]] const std::atomic<bool>* stop,
+                            bool shared_memory, [[maybe_unused]] const std::atomic<unsigned>* stop,
                             [[maybe_unused]] bool mixed_owner = false,
-                            [[maybe_unused]] std::atomic<unsigned>* initial_lanes = nullptr) {
+                            [[maybe_unused]] std::atomic<unsigned>* initial_lanes = nullptr,
+                            [[maybe_unused]] uint64_t extra_limit = 0) {
     if (!engine.arm) AArch64_Reset(&engine);
     auto& cpu = *engine.arm;
     engine.status = EmuStatus::Running;
@@ -351,9 +352,17 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     uint64_t remaining = budget ? budget : UINT64_MAX;
 #if FIBERCPU_AARCH64_SMP
     uint64_t remaining_round = remaining;
-    if constexpr (Cooperative) remaining = std::min(remaining_round, kArmRoundCheckpoint);
-    ArmRoundPoll round_poll{engine, stop, Cooperative && (mixed_owner || stop->load(std::memory_order_relaxed))};
-    const aarch64::CooperativePoll stop_poll{kArmRoundPollInterval, &round_poll, ArmRoundPoll::Check};
+    unsigned stop_mask = kArmRoundUrgentIngress;
+    if constexpr (Cooperative) {
+        // Keep the solo memory mode and dispatcher budget. Only a shared round
+        // has periodic outer checkpoints for code publication and peers.
+        if (shared_memory) remaining = std::min(remaining_round, kArmRoundCheckpoint);
+        if (!mixed_owner && (stop->load(std::memory_order_relaxed) & kArmRoundServiceStop) == 0)
+            stop_mask |= kArmRoundServiceStop;
+    }
+    ArmRoundPoll round_poll{engine, stop, stop_mask};
+    const auto poll_interval = shared_memory ? kArmRoundPollInterval : kArmSoloUrgentPollInterval;
+    const aarch64::CooperativePoll stop_poll{poll_interval, &round_poll, ArmRoundPoll::Check};
 #endif
     while (engine.status == EmuStatus::Running && remaining && (!end_pc || cpu.pc != end_pc)) {
         if (engine.mmu.code_cache_flush_pending()) {
@@ -425,7 +434,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
             // return value. Complete owner-only or fault exits as usual.
             if (engine.status == EmuStatus::Running && result.reason == aarch64::Stop::Syscall &&
                 (round_poll.StopRequested() || round_poll.InitialPeersFinished())) break;
-            if (!remaining && engine.status == EmuStatus::Running) {
+            if (shared_memory && !remaining && engine.status == EmuStatus::Running) {
                 // Preserve the earlier per-chunk budget and block overshoot.
                 remaining_round -= std::min(remaining_round, kArmRoundCheckpoint);
                 if (stop->load(std::memory_order_relaxed) || round_poll.InitialPeersFinished()) break;
@@ -435,11 +444,11 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                     // still owes its original budget. The last such peer ends these continuations.
                     // The scheduler still joins every lane before mutating mappings.
                     if (initial_lanes->fetch_sub(1, std::memory_order_relaxed) == 1) break;
-                    remaining_round = budget;
+                    remaining_round = extra_limit ? extra_limit : budget;
                     if (!remaining_round || initial_lanes->load(std::memory_order_relaxed) == 0) break;
                     round_poll.continuing = initial_lanes;
                 }
-                round_poll.finish_first_checkpoint = false;
+                round_poll.stop_mask |= kArmRoundServiceStop;
                 if (capture) capture->FlushBlock();
                 remaining = std::min(remaining_round, kArmRoundCheckpoint);
             }
@@ -457,12 +466,14 @@ int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, 
 }
 
 #if FIBERCPU_AARCH64_SMP
-int RunCooperativeArmRound(EmuState& state, uint64_t budget, const std::atomic<bool>& stop, bool mixed_owner,
-                           std::atomic<unsigned>* initial_lanes) {
-    // A preset stop request still admits the first full outer checkpoint.
-    // In a mixed round the i386 owner can request a synchronous join while
-    // ARM lanes are entering, so preserve their first checkpoint in either order.
-    return RunArmEngineImpl<true>(state, 0, budget, false, true, true, &stop, mixed_owner, initial_lanes);
+int RunCooperativeArmRound(EmuState& state, uint64_t budget, bool shared_memory, const std::atomic<unsigned>& stop,
+                           bool mixed_owner,
+                           std::atomic<unsigned>* initial_lanes, uint64_t extra_limit) {
+    // An owner service stop can arrive while mixed ARM lanes are entering.
+    // Keep their first outer checkpoint for that stop. Urgent host ingress
+    // uses the first short poll regardless of when the request arrived.
+    return RunArmEngineImpl<true>(state, 0, budget, false, true, shared_memory, &stop, mixed_owner, initial_lanes,
+                                 extra_limit);
 }
 #endif
 }  // namespace fiberish

@@ -2,7 +2,9 @@
 
 The follow-up [vCPU quiescence measurements](aarch64-smp-quiescence.md) time the native stop transition through peer acknowledgement and owner replay.
 
-The cooperative round keeps one native execution scope per selected AArch64 lane. The decoder still gets the same 4,096-instruction checkpoints and the same block overshoot rules. Every selected lane may execute its first checkpoint even if a peer already requested a stop. Before further execution, the lane checks the stop flag, code-cache pressure, the global LLVM flush request and epoch, and pending LLVM publications. Exact steps use the existing single-instruction path. Mixed rounds keep i386 on vCPU 0 and use the nonblocking LLVM guard when an AArch64 worker could be joined by an i386 callback. Single-task slices and the SMP-disabled build use the ordinary entry point.
+The initial cooperative-round experiment kept one native execution scope per selected AArch64 lane. It retained the 4,096-instruction outer checkpoint and block overshoot rules. Mixed rounds kept i386 on vCPU 0 and used the nonblocking LLVM guard for AArch64 workers that an i386 callback could join. At that stage, single-task slices and the SMP-disabled build used the ordinary entry point.
+
+The current SMP scheduler uses a 1,024-instruction shared stop checkpoint and a 16,384-instruction solo urgent checkpoint. Mixed ARM workers and peers entering with a service stop already pending retain their first outer checkpoint for that stop. Urgent host ingress can stop at the next short checkpoint. Exact steps and SMP-disabled execution retain the ordinary entry path. [External signal and foreground wake measurements](#macos-external-signal-and-foreground-wake-latency)
 
 ## Test setup
 
@@ -167,6 +169,122 @@ sh qualify-probe-pointer-final.sh off
 sh qualify-probe-pointer-final.sh sole
 sh qualify-probe-pointer-final.sh acceptance
 ```
+
+## Extended continuation for a shared address space
+
+This follow-up starts from `f1d5658b7c9835dd1af2e143d6af02ce91bd1ce0` and reuses the 64 MiB four-worker fixture, finite start gate, pinned Node image, and LLVM exact settings above. The existing initial budget remains 250,000 guest instructions. A full eligible AArch64 round in which all selected tasks share the same managed and native address space can now continue for a nominal maximum of 1,000,000 extra instructions. Split address spaces retain the original cap. The existing stop checkpoints and other admission conditions still apply. Shared-native single-register transfers also fold natural alignment and range into one check. Pair transfers retain the page-end check.
+
+On the same scratch binary, replacing the 250,000 extra cap with 1,000,000 gave four-vCPU work speedups of 1.102× and 1.130×, and CLI speedups of 1.071× and 1.078× across two opposite-order pairs. Two independent 500,000/1,000,000 pairs gave work speedups of 1.064× and 1.069×. The direct four-vCPU diagnostic saw full no-request early acknowledgement capacity of 1.986, 1.345, and 0.704 vCPU-seconds at the three caps. Explicit stop p99 was 56.3, 50.4, and 55.3 microseconds in the single diagnostics. A separate two-worker timing control straddled parity. Its 250,000/1,000,000 probes measured 0.366→0.108 vCPU-seconds of early acknowledgement capacity and 31.8→35.9 microseconds at stop p99. [Cap timings and direct traces](../artifacts/aarch64-node-shared-mm/next-f1d5658b/README.md)
+
+The isolated scalar change passed the precise fault and alignment tests. Its Mac four-vCPU work ratios were 1.002× and 1.021×, with host CPU reduced in both pairs. The shortened Windows interpreter case used 32 rounds per worker and four vCPUs. Its two work pairs were 1.868→1.345 seconds and 2.131→1.354 seconds. [Scalar checks and both hosts](../artifacts/aarch64-node-shared-mm/scalar-guard/README.md)
+
+A scratch ORC address observer resolved the busiest recipe to the pinned guest ELF's `longest_match+0x78`, pinned PC `0x14e2d28`. The four-vCPU one-second work samples contained both hot memory accesses and branch-link operations in that function. An exact self-edge change measured work ratios of 1.005× and 0.994×. Adding the cyclic GPR promotion pass produced a verified direct host backedge, but the two CLI ratios were 0.9999× and 1.0014×. The emitted host function grew from 736 to 1,196 bytes. Both self-edge experiments remain outside the production changes. [ELF match](../artifacts/aarch64-node-shared-mm/next-f1d5658b/hot-guest-elf-match.json) · [Emitted code and negative experiments](../artifacts/aarch64-node-shared-mm/next-f1d5658b/README.md)
+
+The combined cap and scalar release was built from the frozen runtime and test delta with SHA-256 `f7010c74f003a3ccac9fe088a0cc9bc482d63861b2f1e80e43d43c23a2bd4a08`. Three rotated old/new pairs per vCPU count used that release and the clean `f1d5658b` package. All 16 runs, including warmups, passed the same guest checksums and byte counts. [Matched run data](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-timed-node/summary.json)
+
+| Metric | f1d5658b, 1 vCPU | Combined, 1 vCPU | f1d5658b, 4 vCPUs | Combined, 4 vCPUs | Four-vCPU paired speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Work wall | 6.913 s | 6.953 s | 2.827 s | 2.481 s | 1.137× [1.133, 1.159] |
+| CLI wall | 8.969 s | 9.009 s | 4.221 s | 3.865 s | 1.092× [1.090, 1.110] |
+| Host CPU | 18.087 s | 18.104 s | 16.185 s | 15.763 s | 1.029× [1.025, 1.035] |
+
+The same-package one-to-four vCPU paired work speedup rose from 2.451× [2.413, 2.481] to 2.803× [2.768, 2.821]. CLI speedup rose from 2.125× [2.079, 2.138] to 2.331× [2.292, 2.349]. The one-vCPU work and CLI pair ranges both crossed parity. [Matched run data](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-timed-node/summary.json)
+
+The combined package was also compared in three rotated two-worker Node pairs at two vCPUs and 32 MiB. Work median fell from 2.320 to 2.125 seconds, speedup 1.092× [1.062, 1.102]. CLI time fell from 3.604 to 3.386 seconds, 1.069× [1.052, 1.073]. The static pthread control stayed within 0.7% of baseline work time across the one- and four-vCPU pairs. Mac native tests passed 10/10 with SMP and 7/7 with SMP compiled out. Mac managed tests passed 54/54 and 31/31. Make/GCC and asynchronous Node passed the interpreter, exact, and region modes, with confirmed generated code execution in parallel slices for both LLVM modes. [Two-worker Node](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-timed-two-worker/summary.json) · [Static pthread control](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-timed-pthread/summary.json) · [Archived test logs](../artifacts/aarch64-node-shared-mm/next-f1d5658b/README.md)
+
+The full pinned Zstd regression used LLVM exact, four configured vCPUs, and the same final package for both job counts. The `make -j4` spot took 95.451 seconds in Make and 96.667 seconds end to end. The later `make -j1` spot took 220.362 and 221.525 seconds. The ratios of these two single observations are 2.309× for Make and 2.292× end to end. The previous `f1d5658b` package's separate `-j4` spot was 96.892 seconds in Make. The archive digest, all 33 C translation units and round-trip result matched. [Final parallel spot](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-zstd/summary.json) · [Final serial spot](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-zstd-j1/summary.json) · [Prior runs and fixture](aarch64-zstd-build-benchmark.md)
+
+Single-runnable CoreMark at 200,000 iterations compared the old SMP-disabled, combined SMP-disabled and combined four-configured-vCPU builds in three rotations. Medians were 16,354.57, 16,396.13 and 16,298.59 iterations per second. The new four-configured-vCPU/disabled throughput ratio was 0.9941× [0.9885, 1.0058], and all CRCs passed. [CoreMark pairs](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-coremark/summary.json)
+
+Separate low-instrumentation runs built from the combined source measured 18.846 billion guest instructions in 6.875 native CPU-seconds at one vCPU and 18.862 billion in 8.000 CPU-seconds at four. Native CPU per retired instruction was 0.365 and 0.424 nanoseconds, a 16.3% difference. The preceding `f1d5658b` diagnosis measured 15.7%. The combined four-vCPU profile had 10,228 fully selected no-request rounds and 0.631 vCPU-seconds of early acknowledgement capacity, or 8.23% of that category, compared with 1.945 vCPU-seconds and 20.78% in the baseline profile. [Native CPU scopes](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-profile-v4/native-engine-summary.json) · [Round data](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-profile-v4/round-work-summary.json)
+
+The combined profile saw 4,175 explicit stops. Time to the last peer acknowledgement summed to 27.966 ms, 1.17% of the 2.394-second work window. Stop p50/p95/p99/p99.9 were 3.250/21.792/54.625/117.167 microseconds. The baseline's separate sample had 19.061 ms of summed drain and a 44.417-microsecond p99. These single observations track a larger stop tail alongside substantially less idle capacity after completed budgets. [Baseline rounds](../artifacts/aarch64-node-shared-mm/timer-fix/release-profile-v4/round-work-summary.json) · [Combined rounds](../artifacts/aarch64-node-shared-mm/next-f1d5658b/release-profile-v4/round-work-summary.json)
+
+## Windows foreground TTY wake
+
+The guest ran with four configured AArch64 vCPUs in interpreter mode. Its
+foreground process blocked in a canonical terminal read while a separate
+process group ran four busy pthreads. Each request checked the exact input and
+one acknowledgment. The busy runs confirmed background progress for all 480
+measured requests across both builds. The first candidate polled every 1,024
+instructions in both shared and solo ARM slices.
+
+| Rotated pair, 80 requests per build | Old median | Urgent checkpoint median | Old p95 | Urgent checkpoint p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 343.60 µs | 200.90 µs | 797.3 µs | 731.9 µs |
+| 2 | 296.80 µs | 190.95 µs | 819.4 µs | 521.9 µs |
+| 3 | 357.75 µs | 156.95 µs | 671.1 µs | 556.2 µs |
+
+Busy-reader medians dropped 35.7–56.1%. The measured interval includes both host
+pipes, guest wake, and guest output. The run maxima remained between 4.49 and
+6.34 ms. The background progress counters cover the entire request window,
+including the pause before host input. [Busy samples](../artifacts/aarch64-node-shared-mm/urgent-ingress/windows-tty-busy/summary.json) · [Fixture and reproduction](../tests/aarch64/README.md#foreground-terminal-wake-latency)
+
+The final release polls every 1,024 instructions in a shared round and every
+16,384 instructions in a solo ARM slice. Two fresh, oppositely ordered busy
+pairs against the same old release had medians of 354.50→283.75 µs (−20.0%)
+and 907.75→480.10 µs (−47.1%). P95 moved 570.0→788.6 µs and
+1,455.3→805.0 µs. The median improvement held with substantial host run-to-run
+variation. [Final busy samples](../artifacts/aarch64-node-shared-mm/urgent-ingress/windows-tty-final-busy/summary.json)
+
+Removing the workers kept the vCPU setting, two host pipes, and guest terminal
+stack unchanged. Two initial 28-request pairs had medians of 536→608 µs and
+457→657 µs. In five larger 96-request pairs, the median paired difference was
++18.5 µs (+5.0%) and the per-pair range was −9.0 to +110.9 µs (−2.4% to
++31.8%). P95 moved in both directions. In two 64-request pairs that used the
+same old package on both sides, median differences were −34.7 and +19.1 µs,
+with p95 differences of +57.5% and +33.2%. The idle results suggest a possible
+latency increase, with substantial host and fixture variability and no
+isolated scheduler measurement. The two final-release idle pairs had medians
+of 440.65→427.20 µs and 409.65→422.85 µs (−3.1% and +3.2%), with p95
+changing in opposite directions. The initial idle increase did not reproduce
+consistently. [Idle samples](../artifacts/aarch64-node-shared-mm/urgent-ingress/windows-tty-idle/summary.json) · [Larger idle repeat](../artifacts/aarch64-node-shared-mm/urgent-ingress/windows-tty-idle-repeat/summary.json) · [Same-package control](../artifacts/aarch64-node-shared-mm/urgent-ingress/windows-tty-idle-aa/summary.json) · [Final idle samples](../artifacts/aarch64-node-shared-mm/urgent-ingress/windows-tty-final-idle/summary.json)
+
+The managed dual-guest focused suite passed 80/80. A deterministic test
+published urgent work from an external thread during a worker's synchronous
+AArch64 `clock_gettime`. The owner handled the work after the SVC completed.
+The guest checked a sentinel that an SVC replay would have overwritten. Both
+AArch64-only and mixed i386-owner rounds passed. An external default
+`SIGSTOP`→`SIGCONT` test observed the stopped guest before posting a
+task-directed or process-directed continue, then verified guest exit.
+[Focused test results](../artifacts/aarch64-node-shared-mm/urgent-ingress/urgent-final-sigcont.trx) · [Managed fixture](../Fiberish.Tests/Core/KernelSchedulerUrgentIngressTests.cs)
+
+The stop-and-continue fixture covers default dispositions. The existing
+`FiberTask` job-control path resumes the process when it consumes the default
+`SIGCONT` action. Its mask checks, ignored dispositions and custom handlers
+can bypass that step. [Job-control delivery](../Fiberish.Core/Core/FiberTask.cs)
+
+## macOS external signal and foreground wake latency
+
+The external signal probe uses the AArch64 interpreter on Apple M5 Max, with four configured vCPUs. One case has only the target task runnable. The other adds three peer threads in the same guest process. A dedicated host producer waits for a guest progress marker from each task, timestamps before `SignalTaskFromAnyThread`, and observes the delivered signal number with an acquire read. The signal handler publishes that number in its first instruction, `stlr w0, [x20]`, before any guest syscall or pipe exchange. The endpoint includes the host call and marker visibility. The progress markers establish that the peers ran in the sample's phase, before the host call. The signal mask control verifies pending state while blocked, continued guest progress, and delivery after `rt_sigprocmask` unblocks the signal. [Signal fixture and reproduction](../tests/aarch64/urgent-signal/README.md)
+
+The initial solo implementation reused the 1,024-instruction shared dispatch checkpoint. In the valid 200,000-iteration LLVM exact CoreMark spot, solo throughput fell from 16,200 iterations per second with SMP compiled out to 14,394 with four configured vCPUs and one runnable task. Increasing the solo checkpoint to 16,384 restored throughput in the subsequent checks. This is a nominal guest instruction interval at safe dispatch boundaries. A syscall that completes can observe urgent work sooner. The shared path retains its 1,024-instruction stop checkpoint and 4,096-instruction outer checkpoint. [Cadence experiment](../artifacts/aarch64-node-shared-mm/urgent-ingress/solo-cadence.log)
+
+Three order-rotated interpreter pairs retained 555 samples per build and runnable count after excluding 15 warmups per process. The baseline is the preceding `f7010c74` runtime snapshot. The final native dylib SHA-256 begins `af0b905f3e6b`, and the cumulative runtime and test delta from `4847b014` begins `9dd15f037cc5`. Values are microseconds from the host call to its observation of the handler marker. [Raw run summary](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-signals-summary.json)
+
+| Runnable guest tasks | Baseline p50 / p95 / p99 | Final p50 / p95 / p99 | Per-run p99 range, baseline → final |
+| --- | ---: | ---: | ---: |
+| 1 | 3,876.79 / 4,003.83 / 4,064.42 | 6.96 / 10.17 / 11.58 | 4,064–4,148 → 10.50–12.96 |
+| 4 | 114.29 / 131.17 / 139.67 | 6.92 / 7.83 / 8.67 | 135.25–205.04 → 8.67–9.38 |
+
+One separate LLVM exact pair used two JIT workers and hot threshold 32. Its 185 retained samples per build and runnable count gave p50/p95/p99 of 2,735.58/3,549.21/3,847.33 → 6.67/9.46/10.04 microseconds with one runnable task. Four runnable tasks gave 126.13/159.63/367.29 → 20.21/41.67/53.96 microseconds. All signal-mask controls and guest exit statuses passed. [Exact samples](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-exact-signals-summary.json)
+
+The final 200,000-iteration exact CoreMark control ran a sole guest task in every process. Three rotated measured sets after warmup gave medians of 16,287.97 iterations per second for the preceding four-configured-vCPU build, 16,441.96 with SMP compiled out, 16,105.65 with SMP on and one configured vCPU, and 16,303.90 with SMP on and four. Paired final throughput relative to SMP compiled out was 0.980× [0.976, 1.004] with one configured vCPU and 0.997× [0.984, 1.001] with four. All CRCs and CoreMark duration checks passed. [CoreMark pairs](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-coremark/summary.json)
+
+The same final package ran the four-worker, 64 MiB Node fixture in LLVM exact with the finite start gate and no benchmark-generated urgent ingress. Three rotated baseline/final pairs at each vCPU count passed all checksums. The four-vCPU work window was slower in all three pairs, while the four-vCPU CLI results ranged from parity to 1.9% slower. The final package's paired one-to-four-vCPU speedup was 2.825× [2.748, 2.835] for the work window and 2.333× [2.323, 2.368] for the CLI. [Node pairs](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-node/summary.json)
+
+| Node metric | Baseline / final, 1 vCPU | Paired baseline/final | Baseline / final, 4 vCPUs | Paired baseline/final |
+| --- | ---: | ---: | ---: | ---: |
+| Work wall | 6.926 / 7.026 s | 0.995× [0.974, 0.998] | 2.425 / 2.478 s | 0.962× [0.948, 0.985] |
+| CLI wall | 9.010 / 9.025 s | 0.999× [0.976, 1.008] | 3.812 / 3.867 s | 0.986× [0.982, 1.000] |
+
+The mode checks built and ran the Make/GCC fixture in the interpreter, LLVM exact, and LLVM region modes, each with `make-check=171`. The same runs confirmed both V8 TurboFan worker completions and `node-check=2755658240,2063620608`. The exact and region logs also show that Podish executed native generated code inside a parallel vCPU slice. [Interpreter](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-acceptance-off.log) · [Exact](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-acceptance-exact.log) · [Region](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-acceptance-region.log)
+
+One additional exact-mode pair used the full zlib 1.3.1 fixture with GCC 13.5.0, `-O3`, a fresh guest build tree per job count, and the same final four-vCPU executable. `make -j1` took 23.094 seconds and `make -j4` took 9.340 seconds, or 2.473× in Make. CLI elapsed was 29.519 and 15.994 seconds, or 1.846×. Both self-tests passed and both `libz.a` artifacts matched SHA-256 `5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d`. The spot ran `smp-make-benchmark.py` with `--workload zlib --jit-mode exact --warmups 0 --repetitions 1 --control-repetitions 0`. [zlib pair](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-zlib.log)
+
+The final macOS exact foreground TTY check had four busy background workers and a foreground reader made runnable by host input. Three rotated sets contributed 240 requests per build. Pooled p50/p95/p99 changed from 110.58/291.54/2,633.54 to 78.58/246.04/3,081.17 microseconds. Individual pairs reduced p50 by 20–36% and all reduced p95. The pooled p99 rose. This endpoint includes host input transport, the guest read and acknowledgement, and host stdout observation. All input, foreground-group and worker-progress checks passed. [Mac TTY samples](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-tty/summary.json) · [Fixture and reproduction](../tests/aarch64/README.md#foreground-terminal-wake-latency)
+
+On macOS the native CTests passed 10/10 in AArch64-only SMP, 10/10 in dual-architecture SMP, and 7/7 with SMP compiled out. The targeted managed checks passed 73/73, 76/76, and 46/46 respectively, covering scheduler wake and signal ordering, mixed i386/AArch64 execution, resident pages, and timers. [Native dual logs](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-build-dual.log) · [Managed dual logs](../artifacts/aarch64-node-shared-mm/urgent-ingress/production-managed-dual.log)
 
 ## Reproduction
 

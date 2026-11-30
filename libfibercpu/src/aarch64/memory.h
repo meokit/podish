@@ -134,7 +134,7 @@ A64_MEMORY_INLINE void StoreRegister(const State& state, uint8_t* data, unsigned
     }
 }
 
-enum class TlbAccess { Any, Direct, SharedNative };
+enum class TlbAccess { Any, Direct, SharedNative, SharedNativeScalar };
 
 template <bool write, bool full_tlb_tag = false, TlbAccess access = TlbAccess::Any>
 A64_MEMORY_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_t address, unsigned size,
@@ -144,11 +144,21 @@ A64_MEMORY_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_
     auto* stats = state.active_run ? state.active_run->memory.stats : nullptr;
     if (stats) ++(write ? stats->total_writes : stats->total_reads);
 #endif
-    constexpr bool full_address_tag = full_tlb_tag && access != TlbAccess::SharedNative;
-    if ((full_address_tag || address < mem::ArmTaskSize) && (address & PageMask) <= PageBytes - size) [[likely]] {
+    constexpr bool shared_native = access == TlbAccess::SharedNative || access == TlbAccess::SharedNativeScalar;
+    constexpr bool full_address_tag = full_tlb_tag && !shared_native;
+    const bool valid_address = [&] {
+        if constexpr (access == TlbAccess::SharedNativeScalar) {
+            // A single-register transfer (integer or SIMD) is at most 16
+            // bytes. With its power-of-two width, alignment prevents a page crossing.
+            return (address & (~(mem::ArmTaskSize - 1) | (size - 1))) == 0;
+        } else {
+            return (full_address_tag || address < mem::ArmTaskSize) && (address & PageMask) <= PageBytes - size;
+        }
+    }();
+    if (valid_address) [[likely]] {
         const auto tag = mem::ArmPageTag(address);
         const auto matches = [&](uint32_t encoded) {
-            if constexpr (access == TlbAccess::SharedNative)
+            if constexpr (shared_native)
                 return encoded == (tag | mem::ArmSharedAccessBit);
             const auto stored = access == TlbAccess::Direct ? encoded : mem::ArmTlbPageTag(encoded);
             if constexpr (full_tlb_tag) {
@@ -303,13 +313,14 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstru
     // before it simplifies away the unreachable uses of that input.
     auto* data = probe_only && atomic ? nullptr : storage.data();
     if constexpr (probe_only) {
-        constexpr auto tlb_access = atomic ? TlbAccess::SharedNative : TlbAccess::Direct;
+        constexpr auto tlb_access = atomic ? (pair ? TlbAccess::SharedNative : TlbAccess::SharedNativeScalar)
+                                           : TlbAccess::Direct;
         const bool hit = operation == Store
                              ? ProbeDataTlb<true, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data)
                              : ProbeDataTlb<false, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data);
         if (!hit) [[unlikely]] return {Stop::Replay};
 #if FIBERCPU_AARCH64_SMP
-        if constexpr (atomic) {
+        if constexpr (atomic && pair) {
             if (address & (bytes - 1)) [[unlikely]] return {Stop::Replay};
         }
 #endif

@@ -484,6 +484,87 @@ public class Elf64LoaderTests
     }
 
     [Fact]
+    public async Task FullSameAddressSpaceContinuationLetsAPostedFifthTaskRun()
+    {
+        if (Environment.ProcessorCount < 4) return;
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(4);
+        using var slowEntered = new ManualResetEventSlim();
+        using var releaseSlow = new ManualResetEventSlim();
+        using var fastPastOldCap = new ManualResetEventSlim();
+        using var fifthRan = new ManualResetEventSlim();
+        var limit = TimeSpan.FromSeconds(5);
+        WriteProgram(runtime,
+        [
+            0xd2801588, 0xd4000001, 0x14000000, // getpid and remain runnable, slow owner
+            0xf100054a, 0x54ffffe1,            // consume more than two original budgets
+            0xd2801588, 0xd4000001, 0x14000000, // getpid landmark, then remain runnable
+            0xd2801588, 0xd4000001,            // fifth task getpid, then exit_group(42)
+            0xd2800540, 0xd2800bc8, 0xd4000001,
+        ]);
+        var slow = Start(runtime, scheduler);
+        var start = slow.CPU.InstructionPointer;
+        const int flags = (int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_SIGHAND);
+        for (var i = 0; i < 3; ++i)
+        {
+            var fast = await slow.Clone(flags, 0, 0, 0, 0);
+            fast.CPU.WriteArmRegister(32, start + 3 * sizeof(uint));
+            fast.CPU.WriteArmRegister(10, 300_001);
+        }
+        var fifth = await slow.Clone(flags, 0, 0, 0, 0);
+        fifth.CPU.WriteArmRegister(32, start + 8 * sizeof(uint));
+        var queue = (Queue<FiberTask>)typeof(KernelScheduler).GetField("_runQueue",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(scheduler)!;
+        var tokens = queue.Count;
+        for (var i = 0; i < tokens; ++i)
+        {
+            var task = queue.Dequeue();
+            if (!ReferenceEquals(task, fifth)) queue.Enqueue(task);
+        }
+        Assert.Equal(4, queue.Count);
+        fifth.Status = FiberTaskStatus.Waiting;
+        fifth.IsReadyQueued = false;
+        var fastThreads = new ConcurrentDictionary<int, int>();
+        slow.Process.Syscalls.ParallelSyscallDispatching = (engine, syscall) =>
+        {
+            if (syscall != X86SyscallNumbers.getpid || engine.Owner is not FiberTask task) return;
+            if (ReferenceEquals(task, slow))
+            {
+                slowEntered.Set();
+                Assert.True(releaseSlow.Wait(limit));
+            }
+            else if (ReferenceEquals(task, fifth))
+            {
+                fifthRan.Set();
+            }
+            else if (fastThreads.TryAdd(task.TID, Environment.CurrentManagedThreadId))
+                fastPastOldCap.Set();
+        };
+
+        var externalWake = Task.Factory.StartNew(() =>
+        {
+            try
+            {
+                Assert.True(slowEntered.Wait(limit));
+                Assert.True(fastPastOldCap.Wait(limit));
+                Assert.True(fastThreads.Values.All(thread => thread != scheduler.OwnerThreadId));
+                scheduler.ScheduleFromAnyThread(fifth);
+                Assert.False(fifthRan.IsSet);
+            }
+            finally
+            {
+                releaseSlow.Set();
+            }
+            Assert.True(fifthRan.Wait(limit));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        scheduler.Run(10_000);
+        await externalWake;
+        Assert.True(fifth.Exited, $"fifth TID {fifth.TID} did not exit");
+        Assert.Equal(42, fifth.ExitStatus);
+    }
+
+    [Fact]
     public async Task ParallelClockAndTaskSyscallsOverlapAndPreserveAArch64Abi()
     {
         using var runtime = CreateRuntime();
