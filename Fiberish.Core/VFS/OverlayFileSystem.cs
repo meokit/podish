@@ -90,6 +90,10 @@ public class OverlaySuperBlock : SuperBlock
         LowerSBs = lowers;
         LowerSB = lowers[0];
         UpperSB = upper;
+#if FIBER_AARCH64_SMP
+        SupportsCachedPathReads = upper.GetType() == typeof(TmpfsSuperBlock) && lowers.All(static lower =>
+            lower.GetType() == typeof(LayerSuperBlock) || lower.GetType() == typeof(TmpfsSuperBlock));
+#endif
         WhiteoutCodec = new HybridWhiteoutCodec();
         TrackBacking(upper);
         foreach (var lower in lowers)
@@ -100,6 +104,9 @@ public class OverlaySuperBlock : SuperBlock
     public SuperBlock LowerSB { get; }
     public SuperBlock UpperSB { get; }
     public IOverlayWhiteoutCodec WhiteoutCodec { get; }
+#if FIBER_AARCH64_SMP
+    internal bool SupportsCachedPathReads { get; }
+#endif
 
     internal OverlayFifoState? GetFifoState(OverlayNodeState state, bool create)
     {

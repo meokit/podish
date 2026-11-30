@@ -55,6 +55,7 @@ public sealed class ContainerRunRequest
     public IReadOnlyList<PublishedPortSpec> PublishedPorts { get; init; } = Array.Empty<PublishedPortSpec>();
     public bool UseEngineInit { get; init; }
     public long? MemoryQuotaBytes { get; init; }
+    public int AArch64VirtualCpuCount { get; init; } = 1;
     public string[] CpuOptions { get; init; } = [];
     public string? GuestStatsExportDir { get; init; }
     public bool EnablePulseServer { get; init; }
@@ -109,7 +110,7 @@ public sealed class ContainerRuntimeService
         await Task.CompletedTask;
         using var memoryContext = new MemoryRuntimeContext();
 
-        var scheduler = new KernelScheduler();
+        var scheduler = new KernelScheduler(request.AArch64VirtualCpuCount);
         scheduler.LoggerFactory = _loggerFactory;
 
         TtyDiscipline? ttyDiag = null;
@@ -1342,6 +1343,21 @@ public sealed class ContainerRuntimeService
                 GuestStatsBlockStats.FromSnapshot(blockStats),
                 handlerProfile,
                 new GuestStatsFiles("blocks.bin"));
+#if FIBER_AARCH64_SMP
+            var preparations = runtime.MemoryContext.BackingPagePool.GetDemandZeroPreparationStats();
+            var fileFaults = runtime.MemoryContext.GetParallelFileFaultStats();
+            summary = summary with
+            {
+                DemandZeroPreparations = new GuestStatsDemandZero(preparations.Prepared, preparations.Committed,
+                    preparations.Discarded),
+                ParallelDemandZeroFaults = runtime.MemoryContext.BackingPagePool.GetParallelDemandZeroFaults(),
+                SharedParallelDemandZeroFaults = runtime.MemoryContext.BackingPagePool.GetSharedParallelDemandZeroFaults(),
+                ParallelFileReadFaults = fileFaults.Reads,
+                ParallelFileExecuteFaults = fileFaults.Fetches,
+                SharedParallelFileReadFaults = fileFaults.SharedReads,
+                SharedParallelFileExecuteFaults = fileFaults.SharedFetches
+            };
+#endif
 
             var summaryPath = Path.Combine(exportDir, "summary.json");
             using (var stream = File.Create(summaryPath))

@@ -70,6 +70,56 @@ void AArch64_RegWrite(EmuState* state, int index, uint64_t value);
 int AArch64_Run(EmuState* state, uint64_t end_pc, uint64_t budget, int single_step);
 // The scheduling slice may finish its final block past the budget.
 int AArch64_RunSlice(EmuState* state, uint64_t budget);
+// Zero shared_memory permits direct access to uniquely owned pooled backing.
+// The caller holds all other CPUs sharing that backing quiescent for the slice.
+int AArch64_RunSliceWithMemoryMode(EmuState* state, uint64_t budget, int step, int shared_memory);
+#if FIBERCPU_AARCH64_SMP
+// One host thread owns each lane. The scheduler joins all lanes before changing mappings.
+int AArch64_RunSliceOnVirtualCpu(EmuState* state, uint64_t budget, int step, int lane, int lane_count, int mixed_owner);
+// A scheduler owns one stop flag and joins every lane before resetting or destroying it.
+typedef struct AArch64_RoundStop AArch64_RoundStop;
+AArch64_RoundStop* AArch64_CreateRoundStop(void);
+void AArch64_DestroyRoundStop(AArch64_RoundStop* stop);
+void AArch64_SetRoundStop(AArch64_RoundStop* stop, int requested);
+// Count every selected non-stepping lane before starting the round. Zero disables budget continuation.
+void AArch64_BeginBudgetRound(AArch64_RoundStop* stop, unsigned participating_lanes);
+// Prepare the address-space budgets before launching any lane. Only the one active
+// engine of an exclusive address space may use lane zero after a nonzero return.
+int AArch64_PrepareParallelCodeCache(EmuState* state, int lane_count, int exclusive);
+int AArch64_RunCooperativeSlice(EmuState* state, uint64_t budget, int step, int cache_lane, int lane_count,
+                                int mixed_owner, AArch64_RoundStop* stop);
+// Only the faulting callback may install. The caller owns a fresh pooled
+// backing and sets shared whenever another scheduled engine uses the MMU.
+int AArch64_CanInstallFaultPage(EmuState* state, uint64_t address, int shared);
+int AArch64_ReuseFaultPage(EmuState* state, uint64_t address, int write);
+int AArch64_ReuseFaultPageForCallback(EmuState* state, uint64_t address);
+int AArch64_TryInstallFaultPage(EmuState* state, uint64_t address, void* host_page, uint8_t permissions, int shared);
+// The caller holds the immutable pooled backing and rules out writable
+// aliases in other MMUs. Shared MMU publications are staged until join.
+int AArch64_TryInstallResidentFileFaultPage(EmuState* state, uint64_t address, void* host_page, uint8_t permissions,
+                                          int shared);
+// Reserve shared-round alias headroom and later promote already-live pages.
+// Both calls require every lane using the MMU to have exited.
+void AArch64_PrepareStagedFaultPages(EmuState* state);
+void AArch64_CommitStagedFaultPages(EmuState* state);
+// All pages must be resident. The caller keeps mappings stable and checks
+// executable aliases outside the native address space before writing.
+int AArch64_CanCopyGuestMemoryNoFault(EmuState* state, uint64_t address, size_t size, int write);
+int AArch64_TryReadGuestMemoryNoFault(EmuState* state, uint64_t address, uint8_t* data, size_t size);
+int AArch64_TryWriteGuestMemoryNoFault(EmuState* state, uint64_t address, const uint8_t* data, size_t size);
+#if FIBERCPU_GUEST_I386
+typedef struct {
+    uint64_t arm_identity;
+    uint64_t arm_mapping_sequence;
+    uint64_t i386_identity;
+    uint64_t i386_mapping_sequence;
+    int compatible;
+} AArch64_MixedMemoryStamp;
+// Call with both engines stopped and reuse the stamp only for this check.
+// Managed file views need a separate physical-alias check.
+int AArch64_CanShareI386Slice(EmuState* arm, EmuState* i386, AArch64_MixedMemoryStamp* stamp);
+#endif
+#endif
 int AArch64_MemMapHostPage(EmuState* state, uint64_t address, void* host_page, uint8_t perms);
 void AArch64_MemUnmap(EmuState* state, uint64_t address, uint64_t size);
 void AArch64_MemProtect(EmuState* state, uint64_t address, uint64_t size, uint8_t perms);

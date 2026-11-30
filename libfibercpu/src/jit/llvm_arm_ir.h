@@ -39,6 +39,8 @@ struct Member {
     }
 };
 
+enum class MemoryMode : uint8_t { Solo, Shared };
+
 bool CanLower(uint32_t word);
 bool Enabled(const EmuState& state);
 unsigned WorkerLimit();
@@ -46,8 +48,10 @@ bool CanQueue();
 void TraceRegion(uint64_t page, size_t members);
 bool Queue(std::weak_ptr<AsyncSignals> signals, std::function<void()> work);
 std::vector<aarch64::detail::HandlerFunc> Compile(std::span<const Member> members, uint64_t epoch,
+                                                  MemoryMode memory,
                                                   const AsyncSignals* signals = nullptr);
 std::unique_ptr<llvm::Module> Prepare(std::span<const Member> members, llvm::StringRef name, llvm::StringRef pipeline,
-                                      bool fold_operand_loads, llvm::function_ref<bool()> should_cancel = {});
+                                      bool fold_operand_loads, bool trace_execution, MemoryMode memory,
+                                      llvm::function_ref<bool()> should_cancel = {});
 
 }  // namespace fiberish::arm_jit

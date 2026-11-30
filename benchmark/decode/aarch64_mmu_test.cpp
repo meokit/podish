@@ -13,6 +13,10 @@
 #include <map>
 #include <string>
 #include <vector>
+#if FIBERCPU_AARCH64_SMP
+#include <barrier>
+#include <thread>
+#endif
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -239,11 +243,58 @@ void self_modifying_condition_loop() {
     X86_DestroyRun(context);
 }
 
+#if FIBERCPU_AARCH64_SMP
+void concurrent_sibling_code_cache() {
+    auto* first = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    assert(first);
+    AArch64_Reset(first);
+    alignas(PageSize) std::array<uint8_t, PageSize> code{};
+    put(code.data(), 0x91000400u);     // add x0, x0, #1
+    put(code.data() + 4, 0x17ffffffu); // b HighPc
+    assert(AArch64_MemMapHostPage(first, HighPc, code.data(), 5));
+    auto* second = X86_Clone(first, 1);
+    assert(second);
+
+    std::barrier start(2);
+    std::thread worker([&] {
+        start.arrive_and_wait();
+        run(second, HighPc, 4096);
+    });
+    start.arrive_and_wait();
+    run(first, HighPc, 4096);
+    worker.join();
+    assert(AArch64_RegRead(first, 0) == 2048 && AArch64_RegRead(second, 0) == 2048);
+
+    // The executable backing gains a writable alias after both CPUs cached it.
+    assert(AArch64_MemMapHostPage(first, Alias, code.data(), 3));
+    const uint32_t add_two = 0x91000800;
+    AArch64_MemWrite(first, Alias, reinterpret_cast<const uint8_t*>(&add_two), sizeof(add_two));
+    run(second, HighPc, 2);
+    assert(AArch64_RegRead(second, 0) == 2050);
+
+    // A host write and its invalidation also reach the sibling after it has
+    // started caching the executable backing again.
+    AArch64_MemUnmap(first, Alias, PageSize);
+    run(second, HighPc, 2);
+    assert(AArch64_RegRead(second, 0) == 2052);
+    put(code.data(), 0x91000c00u); // add x0, x0, #3
+    AArch64_ResetCodeCacheByRange(first, HighPc, 4);
+    run(second, HighPc, 2);
+    assert(AArch64_RegRead(second, 0) == 2055);
+
+    X86_Destroy(second);
+    X86_Destroy(first);
+}
+#endif
+
 } // namespace
 
 int main() {
     self_modifying_condition_loop();
     profile_block_boundaries();
+#if FIBERCPU_AARCH64_SMP
+    concurrent_sibling_code_cache();
+#endif
 #if defined(__unix__) || defined(__APPLE__)
     fault_unmaps_executable_backing();
 #endif
@@ -311,7 +362,9 @@ int main() {
 
     // Guest writes via a high alias invalidate both executable PCs.
     assert(AArch64_MemMapHostPage(state, Alias, code.data(), 3));
+#if !FIBERCPU_AARCH64_SMP
     assert(AArch64_MemHasSlowWrite(state, Alias));
+#endif
     uint32_t mov7 = 0xd28000e0; // mov x0, #7
     AArch64_RegWrite(state, 2, Alias);
     AArch64_RegWrite(state, 1, mov7 | (uint64_t{0xf9400041} << 32));

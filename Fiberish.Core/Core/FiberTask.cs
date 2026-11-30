@@ -112,8 +112,13 @@ public partial class FiberTask
 
         CPU.PageFaultResolver = HandlePageFault;
 
+#if FIBER_AARCH64_SMP
+        CPU.InstallTaskInterruptHandler(HandleInterrupt);
+        CPU.InstallTaskFaultHandler(HandleNativeFault);
+#else
         CPU.InterruptHandler = HandleInterrupt;
         CPU.ExtendedFaultHandler = HandleNativeFault;
+#endif
     }
 
     public int TID { get; }
@@ -1793,6 +1798,23 @@ public partial class FiberTask
         CommonKernel.CurrentTask = this;
         try
         {
+#if FIBER_AARCH64_SMP
+            PrepareGuestSlice(out var ready, out var stepping);
+            if (ready) RunPreparedGuestSlice(instructionLimit, stepping);
+        }
+        finally
+        {
+            CommonKernel.CurrentTask = null;
+        }
+    }
+
+    // The SMP scheduler prepares and completes tasks on the owner thread around a parallel run.
+    // An SMP-disabled build compiles these phases into RunSlice.
+    internal void PrepareGuestSlice(out bool ready, out bool stepping)
+    {
+        ready = false;
+        stepping = false;
+#endif
             if (PtraceParked()) return;
             ProcessAddressSpaceSync.SyncEngineBeforeRun(Process.Mem, CPU, Process);
 
@@ -1800,7 +1822,7 @@ public partial class FiberTask
             // for an async syscall to finish its C# awaiter (or its continuation).
             // If we deliver the signal now, it will save the PRE-SYSCALL completion EAX (SyscallNr)
             // and then HandleAsyncSyscall will deliver it AGAIN with the POST-SYSCALL EAX (-EINTR)
-            // creating a nested sigreturn that restores SyscallNr and causes userspace to read the 
+            // creating a nested sigreturn that restores SyscallNr and causes userspace to read the
             // wrong return value (like returning 240 instead of -4).
             if (PendingSyscall == null && Continuation == null && !HasPendingAsyncSyscallCompletion())
             {
@@ -1913,24 +1935,89 @@ public partial class FiberTask
                 return;
             }
 
+#if FIBER_AARCH64_SMP
+        stepping = Ptrace?.SingleStep == true;
+        PtraceInSyscall = false;
+        ready = true;
+    }
+
+    internal void RunPreparedGuestSlice(int instructionLimit, bool stepping, Action? afterNativeRun = null)
+    {
+#endif
             // ── Phase 4: Execute guest instructions ───────────────────────────────────
             if (Process.Syscalls?.Strace == true)
                 Logger.LogTrace("[RunSlice] Enter Run, PC=0x{Pc:X} result=0x{Result:X}", CPU.InstructionPointer, CPU.ReturnValue);
 
+#if !FIBER_AARCH64_SMP
             var stepping = Ptrace?.SingleStep == true;
             PtraceInSyscall = false;
+#endif
             BeginGuestCpuAccounting();
             try
             {
+#if FIBER_AARCH64_SMP
+                if (CPU.IsAArch64) CommonKernel.RunSoloAArch64Slice(this, (ulong)instructionLimit, stepping);
+                else
+                {
+                    LastVirtualCpu = 0;
+                    LastGuestHostThreadId = Environment.CurrentManagedThreadId;
+                    if (stepping) CPU.Step();
+                    else CPU.RunSlice((ulong)instructionLimit);
+                }
+#else
                 if (stepping) CPU.Step();
                 else CPU.RunSlice((ulong)instructionLimit);
+#endif
             }
             finally
             {
                 EndGuestCpuAccounting();
                 _failedFilePage = null;
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386
+                afterNativeRun?.Invoke();
+#endif
             }
 
+#if FIBER_AARCH64_SMP
+        CompleteGuestSlice(stepping);
+    }
+
+    internal int LastVirtualCpu { get; set; }
+    internal int LastGuestHostThreadId { get; set; }
+
+    internal void CompleteParallelGuestSlice(bool stepping)
+    {
+        try
+        {
+            if (CPU.CompleteDeferredGuestService())
+            {
+                if (Status != FiberTaskStatus.Running || PtraceParked()) return;
+                if (!TryEnterGuestRun())
+                {
+                    CommonKernel.Schedule(this);
+                    return;
+                }
+
+                // Write protection for another address space's executable mapping
+                // is rearmed between slices. Resolve the fault and retry the transfer
+                // in one owner-thread slice so it can retire before rearming.
+                ProcessAddressSpaceSync.SyncEngineBeforeRun(Process.Mem, CPU, Process);
+                RunPreparedGuestSlice(1, stepping);
+                return;
+            }
+
+            _failedFilePage = null;
+            CompleteGuestSlice(stepping);
+        }
+        finally
+        {
+            CPU.DiscardPreparedDemandZeroPage();
+        }
+    }
+
+    private void CompleteGuestSlice(bool stepping)
+    {
+#endif
             if (Process.Syscalls?.Strace == true)
                 Logger.LogTrace("[RunSlice] Exit Run, PC=0x{Pc:X} result=0x{Result:X}", CPU.InstructionPointer, CPU.ReturnValue);
 
@@ -2009,11 +2096,13 @@ public partial class FiberTask
                     CommonKernel.Schedule(this);
                     break;
             }
+#if !FIBER_AARCH64_SMP
         }
         finally
         {
             CommonKernel.CurrentTask = null;
         }
+#endif
     }
 
     // Handles an unrecoverable CPU fault (e.g. unmapped page, illegal memory access).

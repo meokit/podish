@@ -9,6 +9,7 @@
     <ItemGroup>
         <PackageReference Include="SQLitePCLRaw.core" Version="2.1.6"/>
         <PackageReference Include="SQLitePCLRaw.provider.sqlite3" Version="2.1.6"/>
+        <PackageReference Include="SQLitePCLRaw.provider.winsqlite3" Version="2.1.6"/>
     </ItemGroup>
 
 </Project>

@@ -4941,8 +4941,26 @@ public class LinuxFile : IDisposable
     internal bool SuppressCloseNotification { get; set; }
     public int DebugId { get; }
     public string DebugOrigin { get; }
+#if FIBER_AARCH64_SMP
+    private Lock? _positionGate;
+    private long _position;
+    private int _flags;
+
+    internal Lock PositionGate => LazyInitializer.EnsureInitialized(ref _positionGate);
+    public long Position
+    {
+        get => Volatile.Read(ref _position);
+        set => Volatile.Write(ref _position, value);
+    }
+    public FileFlags Flags
+    {
+        get => (FileFlags)Volatile.Read(ref _flags);
+        set => Volatile.Write(ref _flags, (int)value);
+    }
+#else
     public long Position { get; set; }
     public FileFlags Flags { get; set; }
+#endif
     public bool IsPathOnly => (Flags & FileFlags.O_PATH) != 0;
     public Mount? Mount { get; protected set; }
     public object? PrivateData { get; set; }
@@ -5074,6 +5092,20 @@ public class LinuxFile : IDisposable
     {
         Interlocked.Increment(ref _refCount);
     }
+
+#if FIBER_AARCH64_SMP
+    internal bool TryGet()
+    {
+        var observed = Volatile.Read(ref _refCount);
+        while (observed is > 0 and < int.MaxValue)
+        {
+            var previous = Interlocked.CompareExchange(ref _refCount, observed + 1, observed);
+            if (previous == observed) return true;
+            observed = previous;
+        }
+        return false;
+    }
+#endif
 
     public virtual void Close()
     {

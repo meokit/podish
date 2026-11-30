@@ -188,10 +188,17 @@ public static class ProcFsManager
 
     public static string GenerateCpuInfo() => GenerateCpuInfo(false);
 
-    internal static string GenerateCpuInfo(bool isAArch64)
+    internal static string GenerateCpuInfo(bool isAArch64, int virtualCpuCount = 1)
     {
         if (isAArch64)
-            return "processor\t: 0\nmodel name\t: AArch64\nCPU architecture: 8\n\n";
+        {
+            if (virtualCpuCount == 1)
+                return "processor\t: 0\nmodel name\t: AArch64\nCPU architecture: 8\n\n";
+            var info = new StringBuilder();
+            for (var cpu = 0; cpu < virtualCpuCount; ++cpu)
+                info.Append($"processor\t: {cpu}\nmodel name\t: AArch64\nCPU architecture: 8\n\n");
+            return info.ToString();
+        }
 
         return
             "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t: 1\nmodel name\t: x86emu\nstepping\t: 1\nmicrocode\t: 0x1\ncpu MHz\t\t: 1000.000\ncache size\t: 16384 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\napicid\t\t: 0\ninitial apicid\t: 0\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: 1\nwp\t\t: yes\nflags\t\t: fpu tsc cx8 cmov mmx fxsr sse sse2\n\n";
@@ -318,24 +325,28 @@ public static class ProcFsManager
         return sb.ToString();
     }
 
-    public static string GenerateSystemStat(KernelScheduler? scheduler)
+    public static string GenerateSystemStat(KernelScheduler? scheduler) => GenerateSystemStat(scheduler, false);
+
+    internal static string GenerateSystemStat(KernelScheduler? scheduler, bool isAArch64)
     {
         var processes = scheduler?.GetProcessesSnapshot() ?? [];
         var running = processes.Count(p => p.State == ProcessState.Running);
         var total = processes.Count;
         var uptimeSeconds = (scheduler?.CurrentTick ?? 0) / 1000;
         var btime = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - uptimeSeconds;
+        var count = isAArch64 ? scheduler?.AArch64VirtualCpuCount ?? 1 : 1;
 
         // Keep it minimal but compatible with common parsers.
-        return
-            $"cpu  0 0 0 0 0 0 0 0 0 0\n" +
-            $"cpu0 0 0 0 0 0 0 0 0 0 0\n" +
+        var stat = new StringBuilder("cpu  0 0 0 0 0 0 0 0 0 0\n");
+        for (var cpu = 0; cpu < count; ++cpu)
+            stat.Append($"cpu{cpu} 0 0 0 0 0 0 0 0 0 0\n");
+        return stat.Append(
             $"intr 0\n" +
             $"ctxt 0\n" +
             $"btime {btime}\n" +
             $"processes {total}\n" +
             $"procs_running {running}\n" +
-            $"procs_blocked 0\n";
+            $"procs_blocked 0\n").ToString();
     }
 
     public static string GenerateUptime(KernelScheduler? scheduler)

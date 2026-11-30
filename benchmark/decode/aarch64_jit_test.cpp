@@ -514,7 +514,11 @@ void CheckIndirectTargets(EmuState* state, bool jit, bool region) {
     Put(targets.data() + stride * collision, std::array{add_x1 | (7u << 10), loop});
     assert(AArch64_MemMapHostPage(state, Pc, source.data(), 5));
     assert(AArch64_MemMapHostPage(state, dest, targets.data(), 5));
+#if FIBERCPU_AARCH64_SMP
+    assert(AArch64_MemMapHostPage(state, Alias, targets.data(), 1));
+#else
     assert(AArch64_MemMapHostPage(state, Alias, targets.data(), 3));
+#endif
 
     const auto branch = [&](uint64_t site, unsigned i, unsigned value, bool fault = false) {
         const auto pc = dest + stride * i;
@@ -575,8 +579,14 @@ void CheckIndirectTargets(EmuState* state, bool jit, bool region) {
     // An aliased write invalidates the destination while the source stays live.
     const uint32_t changed = add_x1 | (5u << 10);
     const auto* stale = target(1);
+#if FIBERCPU_AARCH64_SMP
+    AArch64_MemProtect(state, Alias, PageBytes, 3);
+#endif
     AArch64_MemWrite(state, Alias + stride, reinterpret_cast<const uint8_t*>(&changed), sizeof(changed));
     assert(!stale->IsValid());
+#if FIBERCPU_AARCH64_SMP
+    AArch64_MemProtect(state, Alias, PageBytes, 1);
+#endif
     branch(blr, 1, 5);
     branch(blr, 2, 2);
     blr_link = BlockLink(&ArmBlock::Invalid);
@@ -701,6 +711,9 @@ void CheckMemoryAddressBounds(EmuState* state) {
         check_fault(sentinel_address);
         check_fault(0xffff'ffff'ffff'f000);
         check_fault(wrapped_address);
+        // SMP metadata bits in a populated TLB tag are never address bits.
+        check_fault(uint64_t{1} << 42);
+        check_fault(uint64_t{1} << 43);
         // The low 32 tag bits match the populated entry for guest page zero.
         check_fault(uint64_t{1} << 44);
         check_fault(top);
@@ -1076,6 +1089,143 @@ void CheckStandaloneReuse(EmuState* state) {
     assert(AArch64_RegRead(state, 32) == Pc + 12);
     AArch64_MemUnmap(state, Pc, PageBytes);
 }
+
+#if FIBERCPU_AARCH64_SMP
+void CheckMemoryModeTransition(EmuState* solo) {
+    constexpr uint64_t entry = Pc + 8 * PageBytes;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    alignas(PageBytes) std::array<uint64_t, PageBytes / 8> data{};
+    Put(code.data(), std::array{0xf9400041u, 0x91000421u, 0xf9000041u, 0x17fffffdu});
+    assert(AArch64_MemMapHostPage(solo, entry, code.data(), 5));
+    constexpr auto data_permissions =
+        static_cast<uint8_t>(fiberish::mem::Property::RW | fiberish::mem::Property::StableBacking);
+    assert(AArch64_MemMapHostPage(solo, Data, data.data(), data_permissions));
+    auto* shared = X86_Clone(solo, 1);
+    assert(shared);
+    const auto run_in_mode = [&](EmuState* state, bool sharing, int lane = -1) {
+        const auto expected = data[0] + 1;
+        AArch64_RegWrite(state, 2, Data);
+        AArch64_RegWrite(state, 32, entry);
+        const auto ran = lane < 0 ? AArch64_RunSliceWithMemoryMode(state, 4, 0, sharing)
+                                 : AArch64_RunSliceOnVirtualCpu(state, 4, 0, lane, 2, 0);
+        assert(ran);
+        assert(X86_GetFaultVector(state) == -1 && data[0] == expected);
+    };
+    const auto wait_in_mode = [&](EmuState* state, bool sharing) -> HandlerFunc {
+        const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        do {
+            run_in_mode(state, sharing);
+            const auto* block = Lookup(state, entry, code.data());
+            if (block && block->header.entry != block->FirstOp()->handler) return block->header.entry;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } while (std::chrono::steady_clock::now() < timeout);
+        return nullptr;
+    };
+    const auto solo_entry = wait_in_mode(solo, false);
+    const auto* serial_block = Lookup(solo, entry, code.data());
+    run_in_mode(shared, false);
+    assert(Lookup(shared, entry, code.data()) == serial_block);
+
+    const auto shared_entry = wait_in_mode(shared, true);
+    assert(solo_entry && shared_entry && solo_entry != shared_entry);
+    const auto* parallel_block = Lookup(shared, entry, code.data());
+    assert(parallel_block != serial_block);
+
+    // Each cache keeps its installed code when the engine changes modes.
+    run_in_mode(shared, false);
+    assert(Lookup(shared, entry, code.data()) == serial_block);
+    assert(serial_block->header.entry != serial_block->FirstOp()->handler);
+    run_in_mode(shared, true);
+    assert(Lookup(shared, entry, code.data()) == parallel_block);
+    assert(parallel_block->header.entry != parallel_block->FirstOp()->handler);
+
+    run_in_mode(solo, true, 0);
+    const auto* first_lane = Lookup(solo, entry, code.data());
+    assert(first_lane && first_lane != serial_block && first_lane != parallel_block);
+    run_in_mode(shared, true, 0);
+    assert(Lookup(shared, entry, code.data()) == first_lane);
+    assert(shared->mmu.code_cache().block_budget_bytes == solo->mmu.core_handle()->code_cache.block_budget_bytes / 2);
+    run_in_mode(shared, true, 1);
+    const auto* second_lane = Lookup(shared, entry, code.data());
+    assert(second_lane && second_lane != first_lane);
+    auto* fork = X86_Clone(solo, 0);
+    assert(fork);
+    run_in_mode(fork, true, 0);
+    assert(Lookup(fork, entry, code.data()) != first_lane);
+    X86_Destroy(fork);
+
+    // A shootdown reaches all serial and parallel caches on their next slice.
+    AArch64_ResetCodeCacheByRange(shared, entry, PageBytes);
+    run_in_mode(solo, true, 0);
+    run_in_mode(solo, false);
+    run_in_mode(shared, true);
+    assert(!serial_block->IsValid() && !parallel_block->IsValid() && !first_lane->IsValid() && !second_lane->IsValid());
+
+    X86_Destroy(shared);
+    run_in_mode(solo, true, 1);
+    AArch64_MemUnmap(solo, entry, PageBytes);
+    AArch64_MemUnmap(solo, Data, PageBytes);
+}
+
+#if FIBERCPU_GUEST_I386
+void CheckMixedOwnerLLVMExecution(X86_RunContext* run) {
+    constexpr uint32_t I386Pc = 0x400000;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> i386_code{0xcd, 0x80}; // int 0x80
+    alignas(PageBytes) std::array<uint8_t, PageBytes> arm_code{};
+    alignas(PageBytes) std::array<uint64_t, PageBytes / 8> data{};
+    Put(arm_code.data(), std::array{0xf9400041u, 0x91000421u, 0xf9000041u, 0x17fffffdu});
+    auto* owner = X86_CreateForRun(run);
+    auto* worker = X86_CreateForRun(run);
+    auto* stop = AArch64_CreateRoundStop();
+    assert(owner && worker && stop);
+    AArch64_Reset(worker);
+    assert(X86_MemMapHostPage(owner, I386Pc, i386_code.data(), 5));
+    assert(AArch64_MemMapHostPage(worker, Pc, arm_code.data(), 5));
+    assert(AArch64_MemMapHostPage(worker, Data, data.data(), 3 | 64));
+    X86_SetEIP(owner, I386Pc);
+    AArch64_RegWrite(worker, 2, Data);
+
+    struct WorkerState {
+        EmuState* state;
+        const uint8_t* code;
+        uint64_t* count;
+        AArch64_RoundStop* stop;
+    } worker_state{worker, arm_code.data(), data.data(), stop};
+    X86_SetInterruptHook(owner, 0x80, [](EmuState* owner_state, uint32_t, void* userdata) {
+        const auto& work = *static_cast<const WorkerState*>(userdata);
+        // The owner is still inside x86 native execution and holds the shared
+        // JIT execution gate. The ARM lane must be able to run and retire.
+        std::thread arm_thread([&] {
+            const auto execute = [&] {
+                const auto expected = *work.count + 1;
+                AArch64_RegWrite(work.state, 32, Pc);
+                assert(AArch64_RunCooperativeSlice(work.state, 4, 0, 1, 2, 1, work.stop));
+                assert(X86_GetFaultVector(work.state) == -1 && *work.count == expected);
+            };
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            do {
+                execute();
+                const auto* block = Lookup(work.state, Pc, work.code);
+                if (block && block->header.entry != block->FirstOp()->handler) {
+                    execute();
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            } while (std::chrono::steady_clock::now() < deadline);
+            assert(false && "LLVM did not install a mixed worker entry");
+        });
+        arm_thread.join();
+        X86_EmuYield(owner_state);
+        return 1;
+    }, &worker_state);
+    assert(X86_Run(owner, 0, 1) && data[0] >= 2);
+    X86_Destroy(worker);
+    X86_Destroy(owner);
+    AArch64_DestroyRoundStop(stop);
+}
+#endif
+#endif
+
 void CheckDetachedPeerTeardown(X86_RunContext* run) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
     const std::array loop{0x91002821u,  // add x1, x1, #10
@@ -1141,6 +1291,12 @@ int main(int argc, char** argv) {
     } else {
         CheckStandaloneReuse(state);
     }
+#if FIBERCPU_AARCH64_SMP
+    CheckMemoryModeTransition(state);
+#if FIBERCPU_GUEST_I386
+    CheckMixedOwnerLLVMExecution(run);
+#endif
+#endif
     CheckDetachedPeerTeardown(run);
     assert(X86_GetLLVMJitBlockCount() > before && X86_GetLLVMJitLiveBlockCount() > 0);
     X86_Destroy(state);

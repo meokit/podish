@@ -73,7 +73,7 @@ A64_FORCE_INLINE decltype(auto) BakedOperands(const DecodedOp& slot) {
     }
 }
 
-template <uint32_t dead, uint32_t dynamic_mask, uint32_t Word, uint32_t... Rest>
+template <bool shared, uint32_t dead, uint32_t dynamic_mask, uint32_t Word, uint32_t... Rest>
 A64_FORCE_INLINE StepResult ExecuteBakedOps(State& state, const DecodedOp*& member A64_UTLB_REF_PARAMS,
                                             uint32_t& flags_cache A64_HOT_PIN_REF) {
     constexpr auto op = DecodeFields(Word);
@@ -89,7 +89,8 @@ A64_FORCE_INLINE StepResult ExecuteBakedOps(State& state, const DecodedOp*& memb
     const auto& operands = BakedOperands<Word, (dynamic_mask & 1) != 0>(*member);
     const auto target = GetBoundTarget<op.kind>(*member);
     if constexpr (IsBakedTransfer(op.kind)) {
-        if (!ProbeLoadStore<op.kind, op.width, op.operation, op.mode, op.shift, Field(Word, 26, 1)>(
+        constexpr auto transfer = shared ? TransferMode::SharedFast : TransferMode::Direct;
+        if (!ProbeLoadStore<op.kind, op.width, op.operation, op.mode, op.shift, Field(Word, 26, 1), true, false, transfer>(
                 state, operands, target, state.data_tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)) [[unlikely]]
             return {Stop::Replay};
     } else {
@@ -109,15 +110,15 @@ A64_FORCE_INLINE StepResult ExecuteBakedOps(State& state, const DecodedOp*& memb
             member = member->NextOp();
         else
             member = member->NextOp<HasExtraOperandSlot(op)>();
-        return ExecuteBakedOps<(dead >> 1), (dynamic_mask >> 1), Rest...>(state, member A64_UTLB_ARGS,
+        return ExecuteBakedOps<shared, (dead >> 1), (dynamic_mask >> 1), Rest...>(state, member A64_UTLB_ARGS,
                                                                           flags_cache A64_HANDLER_PIN_ARGS);
     }
 }
 
-template <uint32_t dead, uint32_t dynamic_mask, uint32_t... Words>
+template <bool shared, uint32_t dead, uint32_t dynamic_mask, uint32_t... Words>
 A64_FORCE_INLINE StepResult BakedLogic(State& state, const DecodedOp*& current A64_UTLB_REF_PARAMS,
                                        uint32_t& flags_cache A64_HOT_PIN_REF) {
-    return ExecuteBakedOps<dead, dynamic_mask, Words...>(state, current A64_UTLB_ARGS,
+    return ExecuteBakedOps<shared, dead, dynamic_mask, Words...>(state, current A64_UTLB_ARGS,
                                                          flags_cache A64_HANDLER_PIN_ARGS);
 }
 
@@ -136,24 +137,26 @@ constexpr DispatchPolicy BakedPolicy() {
 
 }  // namespace detail
 
-template <uint32_t Word, bool dynamic_immediate = false>
+template <uint32_t Word, bool dynamic_immediate = false, bool shared = false>
 constexpr detail::HandlerFunc GetBakedHandler() {
-    if constexpr (CanBake(Word))
-        return &detail::DispatchWrapper<detail::BakedLogic<0, dynamic_immediate, Word>,
+    if constexpr (CanBake(Word)) {
+        constexpr bool shared_transfer = shared && IsBakedTransfer(detail::DecodeFields(Word).kind);
+        return &detail::DispatchWrapper<detail::BakedLogic<shared_transfer, 0, dynamic_immediate, Word>,
                                         detail::BakedPolicy<dynamic_immediate, Word>()>;
+    }
     return nullptr;
 }
 
-template <uint32_t Word, bool dynamic_immediate = false>
+template <uint32_t Word, bool dynamic_immediate = false, bool shared = false>
 constexpr detail::HandlerFunc BakedBinding(bool omit_nzcv) {
     constexpr auto op = detail::DecodeFields(Word);
     if (omit_nzcv) {
         if constexpr (detail::WritesIntegerNZCV(op))
-            return &detail::DispatchWrapper<detail::BakedLogic<1, dynamic_immediate, Word>,
+            return &detail::DispatchWrapper<detail::BakedLogic<false, 1, dynamic_immediate, Word>,
                                             detail::BakedPolicy<dynamic_immediate, Word>()>;
         return nullptr;
     }
-    return GetBakedHandler<Word, dynamic_immediate>();
+    return GetBakedHandler<Word, dynamic_immediate, shared>();
 }
 
 template <uint32_t... Words>
@@ -180,7 +183,7 @@ struct BakedFusionBinding {
     }
 };
 
-template <uint32_t dynamic_mask, uint32_t... Words>
+template <bool shared, uint32_t dynamic_mask, uint32_t... Words>
 constexpr BakedFusionBinding GetBakedFusion() {
     constexpr unsigned length = sizeof...(Words);
     static_assert(length >= 2 && length <= detail::MaxBakedFusionLength);
@@ -192,26 +195,35 @@ constexpr BakedFusionBinding GetBakedFusion() {
         constexpr auto live_out = DeadSequenceFlags<Words...>(detail::FlagMask);
         constexpr auto dead_out = DeadSequenceFlags<Words...>(0);
         constexpr auto policy = detail::BakedPolicy<dynamic_mask, Words...>();
-        binding.normal = &detail::DispatchWrapper<detail::BakedLogic<0, dynamic_mask, Words...>, policy>;
+        constexpr bool shared_transfer = shared && (IsBakedTransfer(detail::DecodeFields(Words).kind) || ...);
+        binding.normal = &detail::DispatchWrapper<detail::BakedLogic<shared_transfer, 0, dynamic_mask, Words...>, policy>;
         if constexpr (live_out != 0) {
             binding.live_out = live_out;
             binding.omit_live_out =
-                &detail::DispatchWrapper<detail::BakedLogic<live_out, dynamic_mask, Words...>, policy>;
+                &detail::DispatchWrapper<detail::BakedLogic<shared_transfer, live_out, dynamic_mask, Words...>, policy>;
         }
         if constexpr (dead_out != 0 && dead_out != live_out) {
             binding.dead_out = dead_out;
             binding.omit_dead_out =
-                &detail::DispatchWrapper<detail::BakedLogic<dead_out, dynamic_mask, Words...>, policy>;
+                &detail::DispatchWrapper<detail::BakedLogic<shared_transfer, dead_out, dynamic_mask, Words...>, policy>;
         }
     }
     return binding;
 }
 
 template <uint32_t... Words>
-inline constexpr auto BakedFusion = GetBakedFusion<0, Words...>();
+inline constexpr auto BakedFusion = GetBakedFusion<false, 0, Words...>();
 
 template <uint32_t dynamic_mask, uint32_t... Words>
-inline constexpr auto PartialBakedFusion = GetBakedFusion<dynamic_mask, Words...>();
+inline constexpr auto PartialBakedFusion = GetBakedFusion<false, dynamic_mask, Words...>();
+
+#if FIBERCPU_AARCH64_SMP
+template <uint32_t... Words>
+inline constexpr auto SharedBakedFusion = GetBakedFusion<true, 0, Words...>();
+
+template <uint32_t dynamic_mask, uint32_t... Words>
+inline constexpr auto SharedPartialBakedFusion = GetBakedFusion<true, dynamic_mask, Words...>();
+#endif
 
 template <uint32_t... Words>
 detail::HandlerFunc BindBakedFusion(uint32_t block_dead) {

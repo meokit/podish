@@ -16,6 +16,9 @@
 #include "aarch64/system_handlers.h"
 #include "jit/llvm_arm_ir.h"
 #include "jit/llvm_arm_jit.h"
+#if FIBERCPU_AARCH64_SMP
+#include "mem/arm_shared_memory.h"
+#endif
 #endif
 
 #include <ankerl/unordered_dense.h>
@@ -89,6 +92,11 @@ struct WeightedProfile {
 #endif
 
 namespace {
+
+FILE* JitSchedulerTrace();
+#if FIBERCPU_GUEST_AARCH64
+extern "C" void FiberArmJitTraceExecution(const aarch64::State* state);
+#endif
 
 #if FIBERCPU_GUEST_I386
 #include "llvm_block_bitcode.inc"
@@ -598,6 +606,15 @@ public:
         bind("FiberArmResolveBranchTargetSlow", &aarch64::detail::ResolveBranchTargetSlow);
         bind("FiberArmJitRefetch", &aarch64::detail::FiberArmJitRefetch);
         bind("FiberArmReadCounter", &FiberArmReadCounter);
+        bind("FiberArmJitTraceExecution", &FiberArmJitTraceExecution);
+#if FIBERCPU_AARCH64_SMP
+        bind("FiberArmSharedLoadSlow", &mem::FiberArmSharedLoadSlow);
+        bind("FiberArmSharedStoreSlow", &mem::FiberArmSharedStoreSlow);
+        bind("FiberArmAtomicCompareExchange", &mem::FiberArmAtomicCompareExchange);
+#if defined(__x86_64__) || defined(_M_X64)
+        bind("FiberArmNativePairs", &mem::FiberArmNativePairs);
+#endif
+#endif
 #if FIBERCPU_AARCH64_SOFTFLOAT
         bind("FiberArmSoftFloatArithmetic", &aarch64::detail::FiberArmSoftFloatArithmetic);
         bind("FiberArmSoftFloatConvert", &aarch64::detail::FiberArmSoftFloatConvert);
@@ -710,9 +727,13 @@ public:
 
 #if FIBERCPU_GUEST_AARCH64
     std::vector<aarch64::detail::HandlerFunc> FindOrCompileArm(std::span<const arm_jit::Member> members, uint64_t epoch,
+                                                               arm_jit::MemoryMode memory,
                                                                const AsyncSignals* signals = nullptr) {
         if (!jit_ || !JobActive(epoch, signals)) return {};
         std::string key;
+#if FIBERCPU_AARCH64_SMP
+        key.push_back(static_cast<char>(memory));
+#endif
         for (const auto& member : members) {
             const uint16_t offset = members.size() == 1 ? 0 : member.offset;
             const uint16_t count = uint16_t(member.steps.size());
@@ -735,7 +756,8 @@ public:
         const auto& options = Options();
         const auto cancelled = [&] { return !JobActive(epoch, signals); };
         std::unique_ptr<llvm::MemoryBuffer> object;
-        if (auto module = arm_jit::Prepare(members, name, options.pipeline, options.fold_operand_loads, cancelled);
+        if (auto module = arm_jit::Prepare(members, name, options.pipeline, options.fold_operand_loads,
+                                          JitSchedulerTrace() != nullptr, memory, cancelled);
             module && !cancelled()) {
             auto emitted = jit_->getIRCompileLayer().getCompiler()(*module);
             if (emitted)
@@ -912,6 +934,20 @@ void ReportJitSchedulerTotals() {
     std::fprintf(JitSchedulerTrace(), "worker_cpu_ns,%llu\n",
                  (unsigned long long)traced_worker_cpu_ns.load(std::memory_order_relaxed));
 }
+
+#if FIBERCPU_GUEST_AARCH64
+extern "C" void FiberArmJitTraceExecution([[maybe_unused]] const aarch64::State* state) {
+    static std::atomic_flag reported;
+    if (!reported.test_and_set(std::memory_order_relaxed))
+        std::fputs("arm_execute\n", JitSchedulerTrace());
+#if FIBERCPU_AARCH64_SMP
+    static std::atomic_flag reported_parallel;
+    const auto* engine = static_cast<const EmuState*>(state->active_run->memory.context);
+    if (engine->arm_mmu->shared_memory && !reported_parallel.test_and_set(std::memory_order_relaxed))
+        std::fputs("arm_parallel_execute\n", JitSchedulerTrace());
+#endif
+}
+#endif
 
 #if FIBERCPU_GUEST_I386
 struct RegionResult {
@@ -1294,9 +1330,15 @@ CompilationPool& Workers() {
     return pool;
 }
 
-void FinishPendingFlush() {
+void FinishPendingFlush([[maybe_unused]] bool can_wait = true) {
     if (!flush_requested.load(std::memory_order_acquire)) return;
+#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
+    std::unique_lock lock(execution_gate, std::defer_lock);
+    if (can_wait) lock.lock();
+    else if (!lock.try_lock()) return;
+#else
     std::unique_lock lock(execution_gate);
+#endif
     if (flush_requested.load(std::memory_order_acquire)) Compiler().ResetGeneration();
 }
 
@@ -1435,8 +1477,9 @@ bool Enabled(const EmuState& state) {
 }
 
 std::vector<aarch64::detail::HandlerFunc> Compile(std::span<const Member> members, uint64_t epoch,
+                                                  MemoryMode memory,
                                                   const AsyncSignals* signals) {
-    return Compiler().FindOrCompileArm(members, epoch, signals);
+    return Compiler().FindOrCompileArm(members, epoch, memory, signals);
 }
 
 unsigned WorkerLimit() { return WorkerCount(); }
@@ -1462,11 +1505,25 @@ bool Queue(std::weak_ptr<AsyncSignals> signals, std::function<void()> work) {
 }  // namespace arm_jit
 #endif
 
+#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
+ScopedLLVMJitExecution::ScopedLLVMJitExecution(const EmuState& state, bool can_wait) : can_wait_(can_wait) {
+#else
 ScopedLLVMJitExecution::ScopedLLVMJitExecution(const EmuState& state) {
+#endif
     const auto mode = RuntimeMode(state);
     if (mode != JitMode::Exact && mode != JitMode::Generic && mode != JitMode::Region && mode != JitMode::Profile)
         return;
 
+#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
+    // A synchronously serviced i386 callback can wait for an ARM worker
+    // while its own generated code still holds the execution gate.
+    if (!can_wait_) {
+        FinishPendingFlush(false);
+        lock_ = std::shared_lock(execution_gate, std::try_to_lock);
+        can_execute_ = lock_.owns_lock() && !LLVMJitCacheFlushPending();
+        return;
+    }
+#endif
     for (;;) {
         FinishPendingFlush();
         lock_ = std::shared_lock(execution_gate);
@@ -1478,7 +1535,11 @@ ScopedLLVMJitExecution::ScopedLLVMJitExecution(const EmuState& state) {
 ScopedLLVMJitExecution::~ScopedLLVMJitExecution() {
     if (lock_.owns_lock()) {
         lock_.unlock();
+#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
+        FinishPendingFlush(can_wait_);
+#else
         FinishPendingFlush();
+#endif
     }
 }
 

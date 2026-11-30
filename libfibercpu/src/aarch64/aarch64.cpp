@@ -27,6 +27,40 @@ void DisableIndirectBranchCache(State& state) {
 
 namespace {
 
+#if FIBERCPU_AARCH64_SMP
+template <Kind kind>
+A64_FORCE_INLINE bool TrySharedMemoryTransfer(State& state, const DecodedInstruction& op, uint64_t pc,
+                                              const HotRegisters& registers A64_UTLB_REF_PARAMS) {
+    const auto literal_address = kind == Kind::LoadLiteral ? pc + op.immediate : 0;
+    return LoadStoreTransfer<kind, 0, -1, -1, -1, -1, true, true, false, TransferMode::SharedReplay>(
+               state, op, literal_address, state.data_tlb A64_UTLB_ARGS, nullptr, &registers)
+               .reason == Stop::Continue;
+}
+
+A64_FORCE_INLINE bool TrySharedMemoryTransfer(State& state, uint32_t word, uint64_t pc,
+                                              const HotRegisters& registers A64_UTLB_REF_PARAMS) {
+    const auto op = DecodeFields(word);
+    switch (op.kind) {
+        case Kind::LoadStoreImmediate:
+            return TrySharedMemoryTransfer<Kind::LoadStoreImmediate>(state, op, pc, registers A64_UTLB_ARGS);
+        case Kind::LoadStoreRegister:
+            return TrySharedMemoryTransfer<Kind::LoadStoreRegister>(state, op, pc, registers A64_UTLB_ARGS);
+        case Kind::LoadStorePair:
+            return TrySharedMemoryTransfer<Kind::LoadStorePair>(state, op, pc, registers A64_UTLB_ARGS);
+        case Kind::LoadLiteral:
+            return TrySharedMemoryTransfer<Kind::LoadLiteral>(state, op, pc, registers A64_UTLB_ARGS);
+        case Kind::Vector:
+            return VectorStructure<true, true>(state, nullptr, op, registers, state.data_tlb A64_UTLB_ARGS).reason ==
+                   Stop::Continue;
+        case Kind::System:
+            return DecodeSystemOp(word) == SystemOp::ZeroCacheLine &&
+                   ProbeZeroCacheLine<true>(state, op.rd, registers, state.data_tlb A64_UTLB_ARGS);
+        default:
+            return false;
+    }
+}
+#endif
+
 #if defined(_MSC_VER)
 __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
@@ -71,14 +105,29 @@ __declspec(noinline)
 [[gnu::cold, gnu::noinline]]
 #endif
 FIBERCPU_AARCH64_HANDLER_ABI int64_t MemoryOpGeneric(A64_HANDLER_PARAMS) {
-    CommitDispatchState(state, current->GetStartPc(state), flags_cache A64_HANDLER_PIN_ARGS);
+    const auto pc = current->GetStartPc(state);
+    // A slow access can unmap the executable page before reporting a fault.
+    const auto word = state.last_block->Word(current->GuestIndex());
+#if FIBERCPU_AARCH64_SMP
+    // A direct-access tag miss can still hit a shared translation. Retry it
+    // here so the plain handler can tail-dispatch without building a frame.
+    if (current->Has(RetainsPage) &&
+        TrySharedMemoryTransfer(state, word, pc, HotRegisters{state A64_HANDLER_PIN_ARGS} A64_UTLB_ARGS)) {
+        A64_DISPATCH_NEXT(current->NextOp());
+    }
+#endif
+    CommitDispatchState(state, pc, flags_cache A64_HANDLER_PIN_ARGS);
     const auto& memory = state.active_run->memory;
 #ifdef ENABLE_TLB_STATS
     if (auto* stats = memory.dispatch_stats) ++stats->memory_replays;
 #endif
-    // A slow access can unmap the executable page before reporting a fault.
-    const auto word = state.last_block->Word(current->GuestIndex());
     auto step = CompleteStep(state, current, ExecuteMemorySlow(state, memory, word));
+#if FIBERCPU_AARCH64_SMP
+    // A fault callback can replace the executable backing while resolving
+    // the data access. Retire the access and refetch its successor.
+    if (step.reason == Stop::Continue && !state.last_block->IsValid() && !state.last_block->HasInlineWords())
+        step.reason = Stop::Refetch;
+#endif
     A64_UTLB_INVALIDATE();
     flags_cache = state.nzcv;
     ReloadDispatchPins(state A64_HANDLER_PIN_ARGS);
@@ -240,6 +289,9 @@ struct DecodedOpBinding {
 struct CacheEntry {
     DecodedOpBinding slot;
     Resolver resolver = nullptr;
+#if FIBERCPU_AARCH64_SMP
+    bool shared_memory = false;
+#endif
 };
 
 // The cache key is the word read from executable memory, so writes, remaps,
@@ -253,11 +305,27 @@ DecodedOpBinding BindDecodedOp(uint32_t word, const Profile& profile) {
     DecodedOpBinding slot;
     slot.op = DecodeFields(word);
     const auto kind = slot.op.kind;
-    const auto custom = profile.resolve ? profile.resolve(slot.op, false) : nullptr;
+    const bool data_transfer = kind >= Kind::LoadStoreImmediate && kind <= Kind::LoadLiteral;
+    [[maybe_unused]] const bool shared_transfer =
+#if FIBERCPU_AARCH64_SMP
+        profile.shared_memory && data_transfer;
+#else
+        false;
+#endif
+#if FIBERCPU_AARCH64_SMP
+    const bool allow_baked = !shared_transfer || profile.baked_shared_memory;
+#else
+    constexpr bool allow_baked = true;
+#endif
+    const auto custom = allow_baked && profile.resolve ? profile.resolve(slot.op, false) : nullptr;
     slot.nop = !custom && word == NopWord;
     HandlerBinding binding{};
     if (custom) {
         binding.handler = custom;
+#if FIBERCPU_AARCH64_SMP
+    } else if (shared_transfer) {
+        binding = SelectPinHandler(LowerMemory<TransferMode::SharedFast>(slot.op), slot.op);
+#endif
     } else {
         binding = SelectPinHandler(Lower(slot.op), slot.op);
     }
@@ -265,7 +333,6 @@ DecodedOpBinding BindDecodedOp(uint32_t word, const Profile& profile) {
     assert(slot.handler && "Instructions must provide a threaded handler");
 
     const bool branch = kind >= Kind::BranchImmediate && kind <= Kind::TestBranch;
-    const bool data_transfer = kind >= Kind::LoadStoreImmediate && kind <= Kind::LoadLiteral;
     const bool arithmetic = kind == Kind::ScalarFloat || (kind == Kind::Vector && (word & 0xbe000000) != 0x0c000000);
     slot.can_follow = !branch && (IsInteger(kind) || data_transfer || arithmetic || slot.nop || binding.can_follow);
     if (slot.can_follow || branch) slot.flags |= RetainsPage;
@@ -277,9 +344,18 @@ DecodedOpBinding BindDecodedOp(uint32_t word, const Profile& profile) {
 const DecodedOpBinding& DecodeOpBinding(uint32_t word, const Profile& profile) {
     const auto index = (word * 0x9e3779b1u) >> (32 - CacheBits);
     auto& entry = DecodeCache[index];
-    if (!entry.slot.handler || entry.slot.op.word != word || entry.resolver != profile.resolve) {
+    const bool same_mode =
+#if FIBERCPU_AARCH64_SMP
+        entry.shared_memory == profile.shared_memory;
+#else
+        true;
+#endif
+    if (!same_mode || !entry.slot.handler || entry.slot.op.word != word || entry.resolver != profile.resolve) {
         entry.slot = BindDecodedOp(word, profile);
         entry.resolver = profile.resolve;
+#if FIBERCPU_AARCH64_SMP
+        entry.shared_memory = profile.shared_memory;
+#endif
     }
     return entry.slot;
 }
@@ -401,6 +477,9 @@ std::byte* WriteIntraBlockSlots(std::byte* bytes, const DecodedOpBinding* decode
 }
 #endif
 
+// Give each dispatcher its own decoder instantiation so the ordinary entry
+// keeps the original single-caller inlining opportunity.
+template <bool Cooperative>
 const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Profile& profile, const Memory& memory
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
                               ,
@@ -488,6 +567,15 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
     unsigned units = 0;
     for (unsigned i = slot_count; i-- > 0;) {
         auto& slot = decoded[i];
+        const bool shared_transfer =
+#if FIBERCPU_AARCH64_SMP
+            profile.shared_memory && !profile.baked_shared_memory &&
+            slot.op.kind >= Kind::LoadStoreImmediate && slot.op.kind <= Kind::LoadLiteral;
+#else
+            false;
+#endif
+        // Only the shared-safe table can fuse with a shared data transfer.
+        if (shared_transfer) following = 0;
         if (i + 1 < slot_count && decoded[i + 1].ordinal != slot.ordinal + 1) following = 0;
         const uint32_t dead_from_here = dead >> i;
         if (slot.can_follow && following > 1 && profile.resolve_sequence) {
@@ -521,7 +609,7 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
                 if (const auto pair = LowerCompareBranch(slot.op, decoded[i + 1].op)) slot.handler = pair;
             }
         }
-        following = slot.can_follow ? following + 1 : 1;
+        following = shared_transfer ? 0 : slot.can_follow ? following + 1 : 1;
         units += 1 + slot.Has(HasDataSlot);
     }
 
@@ -582,10 +670,10 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
 #endif
     ) {
         if (const auto selected = SelectIntraBlockConditions(bcond_mask, decoded.data(), slot_count, pc, count))
-            return store.operator()<true>(selected);
+            return store.template operator()<true>(selected);
     }
 #endif
-    return store.operator()<false>();
+    return store.template operator()<false>();
 }
 
 struct SingleStepResult {
@@ -634,7 +722,13 @@ SingleStepResult ExecuteSingleInstructionOnStack(State& state, RunFrame& frame, 
 
 DecodedInstruction Decode(uint32_t instruction) { return detail::DecodeFields(instruction); }
 
-RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile& profile, BudgetMode budget_mode) {
+template <bool Cooperative = false>
+static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget, const Profile& profile,
+                             BudgetMode budget_mode
+#if FIBERCPU_AARCH64_SMP
+                             , [[maybe_unused]] const CooperativePoll* poll = nullptr
+#endif
+) {
     constexpr int64_t MaxBatch = std::numeric_limits<int64_t>::max() - BlockMax;
     // Reserve room for the signed dispatch arithmetic and the returned
     // lifetime instruction count. Single steps always use exact accounting.
@@ -642,12 +736,31 @@ RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile
     detail::RunFrame frame{memory, exact ? BlockMax - 1 : 0};
     const RunScope scope(state, frame);
     uint64_t executed = 0;
+    uint64_t dispatch_budget = budget;
+#if FIBERCPU_AARCH64_SMP
+    if constexpr (Cooperative) dispatch_budget = std::min(budget, poll->interval);
+#endif
     uint64_t mapped_page = 0;
     const BasicBlock* previous = nullptr;
     uint64_t* previous_link = nullptr;
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
     std::optional<LocalBlockCache> local;
     if (!memory.lookup_cached_block && memory.executable_page) local.emplace();
+#endif
+#if FIBERCPU_LLVM_JIT
+    const auto observe_hot_block = [&] {
+        if (const auto* hot = std::exchange(frame.llvm_hot_block, nullptr))
+            memory.observe_hot_block(memory.context, *const_cast<BasicBlock*>(hot));
+    };
+    // A short fence can defer an observation across iterations. A fault,
+    // pressure or pause may leave the frame before observing that block.
+    struct RetryUnobservedBlock {
+        const RunFrame* frame;
+        ~RetryUnobservedBlock() {
+            if (frame && frame->llvm_hot_block && frame->llvm_hot_block->IsValid())
+                frame->llvm_hot_block->header.chain.llvm_hot_count = 1;
+        }
+    } retry_unobserved{Cooperative ? &frame : nullptr};
 #endif
     while (executed < budget) {
         const auto pc = state.pc;
@@ -668,9 +781,9 @@ RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile
             }
             if (frame.executable) {
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
-                block = DecodeBlock(pc, frame.executable, profile, memory, local ? &*local : nullptr);
+                block = DecodeBlock<Cooperative>(pc, frame.executable, profile, memory, local ? &*local : nullptr);
 #else
-                block = DecodeBlock(pc, frame.executable, profile, memory);
+                block = DecodeBlock<Cooperative>(pc, frame.executable, profile, memory);
 #endif
                 if (!block) return {Stop::CachePressure, executed, pc, 0, 0, Access::Execute};
                 if (previous && previous->IsValid()
@@ -693,7 +806,7 @@ RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile
 #if FIBERCPU_LLVM_JIT
             CountLLVMBlockEntry(state, *block, block->header.chain);
 #endif
-            const auto batch = int64_t(std::min<uint64_t>(budget - executed, MaxBatch));
+            const auto batch = int64_t(std::min<uint64_t>(dispatch_budget - executed, MaxBatch));
             const auto available = batch - frame.budget_reserve - 1;
             const auto remaining =
                 block->header.entry(state, slots, available - count A64_UTLB_INIT, state.nzcv A64_HANDLER_PIN_INIT);
@@ -709,8 +822,14 @@ RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile
                 }
             }
 #if FIBERCPU_LLVM_JIT
-            if (const auto* hot = std::exchange(frame.llvm_hot_block, nullptr))
-                memory.observe_hot_block(memory.context, *const_cast<BasicBlock*>(hot));
+            if constexpr (Cooperative) {
+                // Keep the pending observation in the frame at an artificial
+                // budget exit. Real dispatcher exits keep their normal work.
+                if (executed < dispatch_budget || (step.reason != Stop::Continue && step.reason != Stop::Branch))
+                    observe_hot_block();
+            } else {
+                observe_hot_block();
+            }
 #endif
             switch (step.reason) {
                 case Stop::Continue:
@@ -775,8 +894,33 @@ RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile
                     return {res.step.reason, executed, res.step.address, word, res.step.immediate, res.step.access};
             }
         }
+#if FIBERCPU_AARCH64_SMP
+        if constexpr (Cooperative) {
+            if (executed >= dispatch_budget) {
+                const auto action = poll->check(poll->context);
+                if (action != Stop::Continue)
+                    return {action, executed, state.pc, 0, 0, Access::Execute};
+                dispatch_budget += std::min(poll->interval, budget - dispatch_budget);
+            }
+        }
+#endif
     }
+#if FIBERCPU_LLVM_JIT
+    if constexpr (Cooperative) observe_hot_block();
+#endif
     return {Stop::Budget, executed, state.pc, 0, 0, Access::Execute};
 }
+
+RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile& profile, BudgetMode budget_mode) {
+    return RunDispatch(state, memory, budget, profile, budget_mode);
+}
+
+#if FIBERCPU_AARCH64_SMP
+RunResult RunCooperative(State& state, const Memory& memory, uint64_t budget, const Profile& profile,
+                         const CooperativePoll& poll) {
+    assert(poll.interval >= BlockMax);
+    return RunDispatch<true>(state, memory, budget, profile, BudgetMode::Block, &poll);
+}
+#endif
 
 }  // namespace fiberish::aarch64

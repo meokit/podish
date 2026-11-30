@@ -221,6 +221,7 @@ public static class ContainerLaunchSpecResolver
             FbdevWidth = spec.FbdevWidth,
             FbdevHeight = spec.FbdevHeight,
             MemoryQuotaBytes = spec.MemoryQuotaBytes,
+            AArch64VirtualCpuCount = spec.AArch64VirtualCpuCount,
             CpuOptions = spec.CpuOptions,
             LogDriver = spec.LogDriver,
             TerminalRows = spec.TerminalRows,

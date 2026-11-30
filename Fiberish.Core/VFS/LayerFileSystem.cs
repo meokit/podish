@@ -460,6 +460,38 @@ public class LayerInode : MappingBackedInode
         return ReadWithPageCache(linuxFile, buffer, offset);
     }
 
+#if FIBER_AARCH64_SMP
+    internal bool TryReadResident(long offset, Span<byte> destination, out int count)
+    {
+        count = 0;
+        if (offset < 0) return false;
+        var remaining = (long)_entry.Size - offset;
+        if (remaining <= 0) return true;
+        var wanted = (int)Math.Min(destination.Length, remaining);
+
+        var sb = (LayerSuperBlock)SuperBlock;
+        if (sb.ContentProvider is InMemoryLayerContentProvider inline)
+            return inline.TryRead(_entry, offset, destination[..wanted], out count);
+
+        // Cache misses defer the entire call before committing the guest copy or
+        // file position. An OCI content provider may perform blocking host I/O.
+        var pages = Mapping?.Pages;
+        if (pages == null) return false;
+        for (var copied = 0; copied < wanted;)
+        {
+            var position = offset + copied;
+            var index = (ulong)position / LinuxConstants.PageSize;
+            if (index > uint.MaxValue) return false;
+            var inPage = (int)(position & LinuxConstants.PageOffsetMask);
+            var chunk = Math.Min(LinuxConstants.PageSize - inPage, wanted - copied);
+            if (!pages.TryCopyImmutableResidentPage((uint)index, inPage, destination.Slice(copied, chunk))) return false;
+            copied += chunk;
+        }
+        count = wanted;
+        return true;
+    }
+#endif
+
     public override bool SupportsAsyncRead => ((LayerSuperBlock)SuperBlock).ContentProvider is IAsyncLayerContentProvider;
 
     public override ValueTask<int> ReadToHostAsync(FiberTask? task, LinuxFile? file, Memory<byte> buffer, long offset,
@@ -500,6 +532,35 @@ public class LayerInode : MappingBackedInode
         _ = task;
         return -(int)Errno.EROFS;
     }
+
+#if FIBER_AARCH64_SMP
+    protected override bool TryPopulateMappingPage(LinuxFile? linuxFile, uint pageIndex, long fileOffset,
+        int prefillLength, Span<byte> pageBuffer, out int error)
+    {
+        if (GetType() != typeof(LayerInode) || _entry.Type != InodeType.File ||
+            _entry.DataOffset < 0 || string.IsNullOrWhiteSpace(_entry.BlobDigest) ||
+            ((LayerSuperBlock)SuperBlock).MinimumReadAheadBytes > LinuxConstants.PageSize ||
+            fileOffset != (long)pageIndex * LinuxConstants.PageSize ||
+            prefillLength <= 0 || prefillLength > pageBuffer.Length ||
+            prefillLength != Math.Min(LinuxConstants.PageSize, (long)_entry.Size - fileOffset))
+            return base.TryPopulateMappingPage(linuxFile, pageIndex, fileOffset, prefillLength, pageBuffer, out error);
+
+        // This page is already reserved for the address space. Read into it
+        // directly and let the caller publish its completed backing once.
+        pageBuffer.Clear();
+        if (TryReadBackingContent(fileOffset, pageBuffer[..prefillLength], requireFullRead: true, out _))
+        {
+            error = 0;
+            return true;
+        }
+
+        // The ordinary page-fill path retries a failed initial read once.
+        pageBuffer.Clear();
+        var read = TryReadBackingContent(fileOffset, pageBuffer[..prefillLength], requireFullRead: true, out _);
+        error = read ? 0 : -(int)Errno.EIO;
+        return read;
+    }
+#endif
 
     protected override int AopsReadPage(LinuxFile? linuxFile, PageIoRequest request, Span<byte> pageBuffer)
     {

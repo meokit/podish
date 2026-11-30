@@ -47,23 +47,26 @@ A64_FORCE_INLINE StepResult NopLogic(State&, const DecodedOp*& A64_UTLB_REF_PARA
     return {};
 }
 
-template <Kind kind, unsigned width, int operation, int mode, int shift, int vector, bool TouchesPin>
+template <Kind kind, unsigned width, int operation, int mode, int shift, int vector, bool TouchesPin,
+          TransferMode transfer = TransferMode::Direct>
 A64_FORCE_INLINE StepResult LoadStoreLogic(State& state, const DecodedOp*& current A64_UTLB_REF_PARAMS,
                                            uint32_t& A64_HOT_PIN_REF) {
     const auto op = GetOpOperands<kind>(*current);
-    if (!ProbeLoadStore<kind, width, operation, mode, shift, vector, TouchesPin>(
+    if (!ProbeLoadStore<kind, width, operation, mode, shift, vector, TouchesPin, false, transfer>(
             state, op, BlockTarget<kind>(op), state.data_tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)) [[unlikely]]
         return {Stop::Replay};
     return {};
 }
 
-template <Kind kind, unsigned width = 0, int operation = -1, int mode = -1, int shift = -1, int vector = -1>
+template <Kind kind, unsigned width = 0, int operation = -1, int mode = -1, int shift = -1, int vector = -1,
+          TransferMode transfer = TransferMode::Direct>
 constexpr GenericHandlerBinding BindMemoryHandler() {
     constexpr DispatchPolicy policy{.wide = HasExtraOperandSlot(kind), .may_replay = true};
     constexpr HandlerBinding binding{
-        &DispatchWrapper<LoadStoreLogic<kind, width, operation, mode, shift, vector, true>, policy>};
+        &DispatchWrapper<LoadStoreLogic<kind, width, operation, mode, shift, vector, true, transfer>, policy>};
     if constexpr (SplitPinTouches)
-        return {binding, &DispatchWrapper<LoadStoreLogic<kind, width, operation, mode, shift, vector, false>, policy>};
+        return {binding, &DispatchWrapper<LoadStoreLogic<kind, width, operation, mode, shift, vector, false,
+                                                        transfer>, policy>};
     else
         return binding;
 }
@@ -158,38 +161,78 @@ GenericHandlerBinding BindExtended(const DecodedInstruction& op) {
     return BindInteger<Kind::AddSubExtended, 4, -1, write_nzcv>(op);
 }
 
-template <int mode, unsigned operations, size_t... index>
+template <int mode, unsigned operations, TransferMode transfer, size_t... index>
 constexpr auto ImmediateMemoryVariants(std::index_sequence<index...>) {
     return std::array<GenericHandlerBinding, sizeof...(index)>{
-        BindMemoryHandler<Kind::LoadStoreImmediate, 8u << (index / operations), index % operations, mode, -1, 0>()...};
+        BindMemoryHandler<Kind::LoadStoreImmediate, 8u << (index / operations), index % operations, mode, -1, 0,
+                          transfer>()...};
 }
 
-template <int mode, unsigned operations>
+template <int mode, unsigned operations, TransferMode transfer>
 GenericHandlerBinding BindImmediateMemory(const DecodedInstruction& op) {
-    constexpr auto variants = ImmediateMemoryVariants<mode, operations>(std::make_index_sequence<4 * operations>{});
+    constexpr auto variants =
+        ImmediateMemoryVariants<mode, operations, transfer>(std::make_index_sequence<4 * operations>{});
     return variants[operations * Field(op.word, 30, 2) + op.operation];
 }
 
-template <int extension, unsigned operations, size_t... index>
+template <int extension, unsigned operations, TransferMode transfer, size_t... index>
 constexpr auto RegisterMemoryVariants(std::index_sequence<index...>) {
     constexpr auto stride = 2 * operations;
     return std::array<GenericHandlerBinding, sizeof...(index)>{
         BindMemoryHandler<Kind::LoadStoreRegister, 8u << (index / stride), index % operations, extension,
-                          (index / operations) % 2 ? index / stride : 0, 0>()...};
+                          (index / operations) % 2 ? index / stride : 0, 0, transfer>()...};
 }
 
-template <int extension, unsigned operations>
+template <int extension, unsigned operations, TransferMode transfer>
 GenericHandlerBinding BindRegisterMemory(const DecodedInstruction& op) {
-    constexpr auto variants = RegisterMemoryVariants<extension, operations>(std::make_index_sequence<8 * operations>{});
+    constexpr auto variants =
+        RegisterMemoryVariants<extension, operations, transfer>(std::make_index_sequence<8 * operations>{});
     return variants[operations * (2 * Field(op.word, 30, 2) + Field(op.word, 12, 1)) + op.operation];
 }
 
-template <size_t... index>
+template <TransferMode transfer, size_t... index>
 constexpr auto PairMemoryVariants(std::index_sequence<index...>) {
     // The non-temporal and signed-offset encodings both use the offset address path.
     constexpr std::array modes{Offset, PostIndex, Offset, PreIndex};
     return std::array<GenericHandlerBinding, sizeof...(index)>{
-        BindMemoryHandler<Kind::LoadStorePair, 64, index / modes.size(), modes[index % modes.size()], -1, 0>()...};
+        BindMemoryHandler<Kind::LoadStorePair, 64, index / modes.size(), modes[index % modes.size()], -1, 0,
+                          transfer>()...};
+}
+
+template <TransferMode transfer>
+GenericHandlerBinding LowerMemory(const DecodedInstruction& op) {
+    const bool vector = Field(op.word, 26, 1) != 0;
+    switch (op.kind) {
+        case Kind::LoadStoreImmediate:
+            if (!vector) {
+                if (op.mode == Offset && op.operation < Prefetch)
+                    return BindImmediateMemory<Offset, 4, transfer>(op);
+                if (op.operation == Load || op.operation == Store) {
+                    if (op.mode == PostIndex) return BindImmediateMemory<PostIndex, 2, transfer>(op);
+                    if (op.mode == PreIndex) return BindImmediateMemory<PreIndex, 2, transfer>(op);
+                }
+            }
+            return BindMemoryHandler<Kind::LoadStoreImmediate, 0, -1, -1, -1, -1, transfer>();
+        case Kind::LoadStorePair:
+            if (op.width == 64 && !vector) {
+                constexpr auto variants = PairMemoryVariants<transfer>(std::make_index_sequence<8>{});
+                return variants[4 * op.operation + op.mode];
+            }
+            // A fixed constituent width keeps a pair in registers on a TLB hit.
+            if (op.width == 64) return BindMemoryHandler<Kind::LoadStorePair, 64, -1, -1, -1, -1, transfer>();
+            if (op.width == 128) return BindMemoryHandler<Kind::LoadStorePair, 128, -1, -1, -1, -1, transfer>();
+            return BindMemoryHandler<Kind::LoadStorePair, 32, -1, -1, -1, -1, transfer>();
+        case Kind::LoadStoreRegister:
+            if (!vector && op.operation < Prefetch) {
+                if (op.mode == 2) return BindRegisterMemory<2, 4, transfer>(op);  // UXTW
+                if (op.mode == 3) return BindRegisterMemory<3, 4, transfer>(op);  // LSL
+                if (op.mode == 6 && (op.operation == Load || op.operation == Store))
+                    return BindRegisterMemory<6, 2, transfer>(op);  // SXTW
+            }
+            return BindMemoryHandler<Kind::LoadStoreRegister, 0, -1, -1, -1, -1, transfer>();
+        default:
+            return BindMemoryHandler<Kind::LoadLiteral, 0, -1, -1, -1, -1, transfer>();
+    }
 }
 
 inline GenericHandlerBinding Lower(const DecodedInstruction& op) {
@@ -198,6 +241,10 @@ inline GenericHandlerBinding Lower(const DecodedInstruction& op) {
         return HandlerBinding{&DispatchWrapper<NopLogic, nop_policy>};
     }
     switch (op.kind) {
+#if FIBERCPU_AARCH64_SMP
+        case Kind::LoadStoreExclusive: return LowerAtomic<Kind::LoadStoreExclusive>(op);
+        case Kind::LoadStoreAtomic: return LowerAtomic<Kind::LoadStoreAtomic>(op);
+#endif
         case Kind::System:
             if (auto binding = LowerSystem(op.word); binding.handler) return binding;
             break;
@@ -240,30 +287,10 @@ inline GenericHandlerBinding Lower(const DecodedInstruction& op) {
         case Kind::CompareBranch:
             return BindInteger<Kind::CompareBranch, 2>(op);
         case Kind::LoadStoreImmediate:
-            if (Field(op.word, 26, 1)) break;
-            if (op.mode == Offset && op.operation < Prefetch) return BindImmediateMemory<Offset, 4>(op);
-            if (op.operation == Load || op.operation == Store) {
-                if (op.mode == PostIndex) return BindImmediateMemory<PostIndex, 2>(op);
-                if (op.mode == PreIndex) return BindImmediateMemory<PreIndex, 2>(op);
-            }
-            break;
         case Kind::LoadStorePair:
-            if (op.width == 64 && !Field(op.word, 26, 1)) {
-                constexpr auto variants = PairMemoryVariants(std::make_index_sequence<8>{});
-                return variants[4 * op.operation + op.mode];
-            }
-            // Both constituents have the same decoded width. A fixed transfer
-            // size lets the compiler keep the pair in registers on a TLB hit.
-            if (op.width == 64) return BindMemoryHandler<Kind::LoadStorePair, 64>();
-            if (op.width == 128) return BindMemoryHandler<Kind::LoadStorePair, 128>();
-            break;
         case Kind::LoadStoreRegister:
-            if (Field(op.word, 26, 1) || op.operation >= Prefetch) break;
-            if (op.mode == 2) return BindRegisterMemory<2, 4>(op);  // UXTW
-            if (op.mode == 3) return BindRegisterMemory<3, 4>(op);  // LSL
-            if (op.mode == 6 && (op.operation == Load || op.operation == Store))
-                return BindRegisterMemory<6, 2>(op);  // SXTW
-            break;
+        case Kind::LoadLiteral:
+            return LowerMemory<TransferMode::Direct>(op);
         default:
             break;
     }

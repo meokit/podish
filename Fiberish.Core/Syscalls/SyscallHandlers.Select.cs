@@ -7,6 +7,11 @@ using Fiberish.Native;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Timer = Fiberish.Core.Timer;
+#if FIBER_AARCH64_SMP
+using DescriptorView = System.Collections.Generic.IReadOnlyDictionary<int, Fiberish.VFS.LinuxFile>;
+#else
+using DescriptorView = System.Collections.Generic.Dictionary<int, Fiberish.VFS.LinuxFile>;
+#endif
 
 namespace Fiberish.Syscalls;
 
@@ -326,7 +331,7 @@ public partial class SyscallManager
         return ScanSelect(engine, sm.FDs, n, inp, outp, exp, task, out resIn, out resOut, out resEx);
     }
 
-    private static int ScanSelect(Engine engine, Dictionary<int, LinuxFile> fds, int n, ulong inp, ulong outp, ulong exp,
+    private static int ScanSelect(Engine engine, DescriptorView fds, int n, ulong inp, ulong outp, ulong exp,
         FiberTask? task, out uint[] resIn, out uint[] resOut, out uint[] resEx)
     {
         var ready = 0;
@@ -405,7 +410,7 @@ public partial class SyscallManager
         return ScanPoll(engine, sm.FDs, fdsAddr, nfds, task);
     }
 
-    private static int ScanPoll(Engine engine, Dictionary<int, LinuxFile> fds, ulong fdsAddr, uint nfds,
+    private static int ScanPoll(Engine engine, DescriptorView fds, ulong fdsAddr, uint nfds,
         FiberTask? task)
     {
         var readyCount = 0;
@@ -513,7 +518,7 @@ public partial class SyscallManager
     {
         private readonly SelectAwaitState _state;
 
-        public SelectAwaitable(FiberTask task, Dictionary<int, LinuxFile> fds, int n, ulong inp, ulong outp, ulong exp,
+        public SelectAwaitable(FiberTask task, DescriptorView fds, int n, ulong inp, ulong outp, ulong exp,
             long timeoutMs)
         {
             _state = new SelectAwaitState(task, fds, n, inp, outp, exp, timeoutMs);
@@ -550,7 +555,7 @@ public partial class SyscallManager
     internal sealed class SelectAwaitState
     {
         private readonly ulong _exp;
-        private readonly Dictionary<int, LinuxFile> _fds;
+        private readonly DescriptorView _fds;
         private readonly ulong _inp;
         private readonly int _n;
         private readonly ulong _outp;
@@ -566,7 +571,7 @@ public partial class SyscallManager
         private Timer? _timer;
         private FiberTask.WaitToken? _token;
 
-        public SelectAwaitState(FiberTask task, Dictionary<int, LinuxFile> fds, int n, ulong inp, ulong outp, ulong exp,
+        public SelectAwaitState(FiberTask task, DescriptorView fds, int n, ulong inp, ulong outp, ulong exp,
             long timeoutMs)
         {
             _task = task;
@@ -735,7 +740,7 @@ public partial class SyscallManager
     {
         private readonly PollAwaitState _state;
 
-        public PollAwaitable(FiberTask task, Dictionary<int, LinuxFile> fds, ulong fdsAddr, uint nfds, int timeoutMs)
+        public PollAwaitable(FiberTask task, DescriptorView fds, ulong fdsAddr, uint nfds, int timeoutMs)
         {
             _state = new PollAwaitState(task, fds, fdsAddr, nfds, timeoutMs);
         }
@@ -770,7 +775,7 @@ public partial class SyscallManager
 
     internal sealed class PollAwaitState
     {
-        private readonly Dictionary<int, LinuxFile> _fds;
+        private readonly DescriptorView _fds;
         private readonly ulong _fdsAddr;
         private readonly uint _nfds;
         private readonly FiberTask _task;
@@ -785,7 +790,7 @@ public partial class SyscallManager
         private Timer? _timer;
         private FiberTask.WaitToken? _token;
 
-        public PollAwaitState(FiberTask task, Dictionary<int, LinuxFile> fds, ulong fdsAddr, uint nfds, int timeoutMs)
+        public PollAwaitState(FiberTask task, DescriptorView fds, ulong fdsAddr, uint nfds, int timeoutMs)
         {
             _task = task;
             _fds = fds;

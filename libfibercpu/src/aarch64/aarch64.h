@@ -113,6 +113,11 @@ struct Memory {
     mem::DispatchStats* dispatch_stats = nullptr;
 #endif
     detail::IndirectBranchCache* indirect_targets = nullptr;
+#if FIBERCPU_AARCH64_SMP
+    // Resolves an aligned atomic operand as one host span, including faults and COW.
+    void* (*resolve_atomic)(void*, uint64_t, bool read, bool write) = nullptr;
+    void (*trace_atomic)(void*, uint64_t, const void*, size_t, bool write) = nullptr;
+#endif
 };
 
 enum class Stop : uint8_t {
@@ -126,7 +131,11 @@ enum class Stop : uint8_t {
     Branch,
     Refetch,
     Replay,
-    CachePressure
+    CachePressure,
+#if FIBERCPU_AARCH64_SMP
+    CooperativePause,
+    CooperativeCachePressure,
+#endif
 };
 
 struct StepResult {
@@ -256,6 +265,10 @@ struct Profile {
                                                 uint32_t dead) = nullptr;
     detail::HandlerFunc (*resolve_sequence)(const uint32_t* words, unsigned count, unsigned* matched,
                                             uint32_t dead) = nullptr;
+#if FIBERCPU_AARCH64_SMP
+    bool shared_memory = false;
+    bool baked_shared_memory = false;
+#endif
 };
 
 struct RunResult {
@@ -272,5 +285,16 @@ enum class BudgetMode { Exact, Block };
 
 RunResult Run(State& state, const Memory& memory, uint64_t budget, const Profile& profile = {},
               BudgetMode budget_mode = BudgetMode::Exact);
+
+#if FIBERCPU_AARCH64_SMP
+struct CooperativePoll {
+    uint64_t interval;
+    void* context;
+    Stop (*check)(void*);
+};
+
+RunResult RunCooperative(State& state, const Memory& memory, uint64_t budget, const Profile& profile,
+                         const CooperativePoll& poll);
+#endif
 
 }  // namespace fiberish::aarch64

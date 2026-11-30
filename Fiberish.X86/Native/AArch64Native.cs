@@ -25,6 +25,77 @@ internal static unsafe partial class AArch64Native
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunSlice")]
     internal static partial int RunSlice(nint state, ulong budget);
 
+#if FIBER_AARCH64_SMP
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunSliceWithMemoryMode")]
+    internal static partial int RunSliceWithMemoryMode(nint state, ulong budget, int singleStep, int sharedMemory);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CreateRoundStop")]
+    internal static partial nint CreateRoundStop();
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_DestroyRoundStop")]
+    internal static partial void DestroyRoundStop(nint stop);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_SetRoundStop")]
+    internal static partial void SetRoundStop(nint stop, int requested);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_BeginBudgetRound")]
+    internal static partial void BeginBudgetRound(nint stop, uint participatingLanes);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_PrepareParallelCodeCache")]
+    internal static partial int PrepareParallelCodeCache(nint state, int laneCount, int exclusive);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_RunCooperativeSlice")]
+    internal static partial int RunCooperativeSlice(nint state, ulong budget, int singleStep, int cacheLane, int laneCount,
+        int mixedOwner, nint stop);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CanInstallFaultPage")]
+    internal static partial int CanInstallFaultPage(nint state, ulong address, int shared);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_ReuseFaultPage")]
+    internal static partial int ReuseFaultPage(nint state, ulong address, int write);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_ReuseFaultPageForCallback")]
+    internal static partial int ReuseFaultPageForCallback(nint state, ulong address);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_TryInstallFaultPage")]
+    internal static partial int TryInstallFaultPage(nint state, ulong address, void* hostPage, byte permissions,
+        int shared);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_TryInstallResidentFileFaultPage")]
+    internal static partial int TryInstallResidentFileFaultPage(nint state, ulong address, void* hostPage,
+        byte permissions, int shared);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_PrepareStagedFaultPages")]
+    internal static partial void PrepareStagedFaultPages(nint state);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CommitStagedFaultPages")]
+    internal static partial void CommitStagedFaultPages(nint state);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CanCopyGuestMemoryNoFault")]
+    internal static partial int CanCopyGuestMemoryNoFault(nint state, ulong address, nuint size, int write);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_TryReadGuestMemoryNoFault")]
+    internal static partial int TryReadGuestMemoryNoFault(nint state, ulong address, byte* data, nuint size);
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_TryWriteGuestMemoryNoFault")]
+    internal static partial int TryWriteGuestMemoryNoFault(nint state, ulong address, byte* data, nuint size);
+
+#if FIBER_GUEST_I386
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MixedMemoryStamp
+    {
+        internal ulong ArmIdentity;
+        internal ulong ArmMappingSequence;
+        internal ulong I386Identity;
+        internal ulong I386MappingSequence;
+        internal int Compatible;
+    }
+
+    [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_CanShareI386Slice")]
+    internal static partial int CanShareI386Slice(nint arm, nint i386, ref MixedMemoryStamp stamp);
+#endif
+#endif
+
     [LibraryImport(X86Native.LibName, EntryPoint = "AArch64_MemMapHostPage")]
     internal static partial int MemMapHostPage(nint state, ulong address, void* hostPage, byte perms);
 

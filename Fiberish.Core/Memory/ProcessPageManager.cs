@@ -58,6 +58,14 @@ public sealed class ProcessPageManager
 
     public int Count => _pages.Count;
 
+#if FIBER_AARCH64_SMP
+    internal void EnsureCapacityForFreshBinding() => _pages.EnsureCapacity(checked(_pages.Count + 1));
+
+    // On success the binding owns the caller's existing mapping reference.
+    internal bool TryAddBindingWithMappingReference(ulong pageAddr, MappedPageBinding binding) =>
+        _pages.TryAdd(pageAddr, binding);
+#endif
+
     public bool TryGet(ulong pageAddr, out IntPtr ptr)
     {
         if (_pages.TryGetValue(pageAddr, out var page))
@@ -89,8 +97,22 @@ public sealed class ProcessPageManager
         if (_pages.TryGetValue(pageAddr, out var existing)) return existing.Ptr == binding.Ptr;
 
         var boundHostPage = binding.Page?.HostPage ?? _memoryContext.HostPages.GetRequired(binding.Ptr);
+#if FIBER_AARCH64_SMP
+        // A non-null record is retained by its owner or an existing mapping.
+        if (!boundHostPage.TryAddMappingReference(backingRetained: binding.Page != null)) return false;
+        try
+        {
+            _pages[pageAddr] = binding;
+        }
+        catch
+        {
+            boundHostPage.ReleaseMappingReference();
+            throw;
+        }
+#else
         boundHostPage.MapCount++;
         _pages[pageAddr] = binding;
+#endif
         addedRef = true;
         return true;
     }
@@ -100,8 +122,11 @@ public sealed class ProcessPageManager
         if (!_pages.Remove(pageAddr, out var binding)) return;
         var hostPage = binding.Page?.HostPage ?? _memoryContext.HostPages.GetRequired(binding.Ptr);
 
-        if (hostPage.MapCount > 0)
-            hostPage.MapCount--;
+#if FIBER_AARCH64_SMP
+        hostPage.ReleaseMappingReference();
+#else
+        if (hostPage.MapCount > 0) hostPage.MapCount--;
+#endif
 
         if (!preserveOwnerBinding &&
             binding.OwnerKind == MappedPageOwnerKind.AnonVma &&

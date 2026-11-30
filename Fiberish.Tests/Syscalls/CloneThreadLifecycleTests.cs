@@ -36,6 +36,7 @@ public class CloneThreadLifecycleTests
                 null)!
             .CreateDelegate(typeof(ResolveFutexKeyInvoker));
 
+#if FIBER_GUEST_I386
     [Fact]
     public async Task SysClone_UsesX86RawOrder_TlsFromA4_CtidFromA5()
     {
@@ -70,6 +71,7 @@ public class CloneThreadLifecycleTests
         Assert.True(env.Engine.CopyFromUser(ctidPtr, tidBuf));
         Assert.Equal(childTid, BinaryPrimitives.ReadInt32LittleEndian(tidBuf));
     }
+#endif
 
     [Fact]
     public async Task SysClone_ThreadWithoutVm_ReturnsEinval()
@@ -90,6 +92,7 @@ public class CloneThreadLifecycleTests
         Assert.Equal(-(int)Errno.EINVAL, rc);
     }
 
+#if FIBER_GUEST_I386
     [Fact]
     public async Task SysClone_SetTlsReadFailure_RollsBackThreadChild()
     {
@@ -105,6 +108,7 @@ public class CloneThreadLifecycleTests
         Assert.Single(env.Process.Threads);
         Assert.Same(env.Task, env.Process.Threads[0]);
     }
+#endif
 
     [Fact]
     public async Task SysClone_ParentSetTidWriteFailure_RollsBackProcessChild()
@@ -235,25 +239,22 @@ public class CloneThreadLifecycleTests
         using var env = new TestEnv(250, 251);
         const uint headAddr = 0x00610000;
         const uint nodeAddr = 0x00611000;
-        const int futexOffset = 4;
+        var futexOffset = (uint)GuestAbiFixture.WordSize(env.Engine);
         var futexAddr = nodeAddr + futexOffset;
 
         env.MapUserPage(headAddr);
         env.MapSharedAnonymousPage(nodeAddr);
 
-        var headBuf = new byte[12];
-        BinaryPrimitives.WriteUInt32LittleEndian(headBuf.AsSpan(0, 4), nodeAddr);
-        BinaryPrimitives.WriteInt32LittleEndian(headBuf.AsSpan(4, 4), futexOffset);
-        BinaryPrimitives.WriteUInt32LittleEndian(headBuf.AsSpan(8, 4), 0);
+        var headBuf = GuestAbiFixture.EncodeWords(env.Engine, nodeAddr, futexOffset, 0);
         Assert.True(env.Engine.CopyToUser(headAddr, headBuf));
 
-        Assert.True(env.Engine.CopyToUser(nodeAddr, BitConverter.GetBytes(headAddr)));
+        Assert.True(env.Engine.CopyToUser(nodeAddr, GuestAbiFixture.EncodeWords(env.Engine, headAddr)));
 
         var ownerWithWaiters = (uint)env.Task.TID | LinuxConstants.FUTEX_WAITERS;
         Assert.True(env.Engine.CopyToUser(futexAddr, BitConverter.GetBytes(ownerWithWaiters)));
 
         env.Task.RobustListHead = headAddr;
-        env.Task.RobustListSize = 12;
+        env.Task.RobustListSize = (uint)headBuf.Length;
 
         var waiter = env.SyscallManager.Futex.PrepareWait(ResolveSharedKey(env.Vma, futexAddr));
 

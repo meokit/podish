@@ -1,5 +1,6 @@
 #include "aarch64_engine.h"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include "aarch64/aarch64.h"
@@ -72,7 +73,7 @@ bool Read(void* opaque, uint64_t address, void* dest, size_t size, Access access
     if (!mem::ArmAddressRangeValid(address, size) || size != 4 || (address & 3)) return false;
     auto source = engine.mmu.translate_arm_exec(&engine, address);
     if (!source) return false;
-    std::memcpy(dest, source, 4);
+    mem::ArmSharedLoad(dest, source, 4, address);
     return true;
 }
 
@@ -110,18 +111,30 @@ bool IsFastSpan(uint64_t address, size_t size) {
 bool ReadFast(void* opaque, uint64_t address, void* dest, size_t size) {
     if (!IsFastSpan(address, size)) return false;
     auto& engine = *static_cast<EmuState*>(opaque);
-    const auto* source = engine.mmu.try_arm_cached_data_page<false>(address);
+    bool needs_atomic = false;
+    const auto* source = engine.mmu.try_arm_cached_data_page<false>(address, &needs_atomic);
     if (!source) return false;
-    CopyFast(dest, source, size);
+#if FIBERCPU_AARCH64_SMP
+    if (needs_atomic)
+        mem::ArmSharedLoad(dest, source, size, address);
+    else
+#endif
+        CopyFast(dest, source, size);
     return true;
 }
 
 bool WriteFast(void* opaque, uint64_t address, const void* source, size_t size) {
     if (!IsFastSpan(address, size)) return false;
     auto& engine = *static_cast<EmuState*>(opaque);
-    auto* dest = engine.mmu.try_arm_cached_data_page<true>(address);
+    bool needs_atomic = false;
+    auto* dest = engine.mmu.try_arm_cached_data_page<true>(address, &needs_atomic);
     if (!dest) return false;
-    CopyFast(dest, source, size);
+#if FIBERCPU_AARCH64_SMP
+    if (needs_atomic)
+        mem::ArmSharedStore(dest, source, size, address);
+    else
+#endif
+        CopyFast(dest, source, size);
     return true;
 }
 
@@ -154,6 +167,19 @@ void CacheBlock(void* opaque, aarch64::detail::BasicBlock* block) {
 bool Write(void* opaque, uint64_t address, const void* source, size_t size) {
     return TransferBytes<true>(*static_cast<EmuState*>(opaque), address, const_cast<void*>(source), size);
 }
+
+#if FIBERCPU_AARCH64_SMP
+void* ResolveAtomic(void* opaque, uint64_t address, bool read, bool write) {
+    auto& engine = *static_cast<EmuState*>(opaque);
+    const auto permission = (read ? mem::Property::Read : mem::Property::None) |
+                            (write ? mem::Property::Write : mem::Property::None);
+    return engine.mmu.resolve_arm_ptr(address, permission).value_or(nullptr);
+}
+
+void TraceAtomic(void* opaque, uint64_t address, const void* data, size_t size, bool write) {
+    static_cast<EmuState*>(opaque)->mmu.trace_arm_atomic(address, data, size, write);
+}
+#endif
 
 uint64_t* ArmSlot(aarch64::State& cpu, int index) {
     if (index >= 0 && index < 31) return &cpu.x[index];
@@ -217,6 +243,30 @@ public:
             capture.FlushBlock();
     }
 };
+
+#if FIBERCPU_AARCH64_SMP
+struct ArmRoundPoll {
+    EmuState& engine;
+    const std::atomic<bool>* stop;
+    bool finish_first_checkpoint;
+    const std::atomic<unsigned>* continuing = nullptr;
+
+    [[nodiscard]] bool InitialPeersFinished() const {
+        return continuing && continuing->load(std::memory_order_relaxed) == 0;
+    }
+
+    [[nodiscard]] bool StopRequested() const {
+        return !finish_first_checkpoint && stop->load(std::memory_order_relaxed);
+    }
+
+    static aarch64::Stop Check(void* context) {
+        const auto& poll = *static_cast<ArmRoundPoll*>(context);
+        if (poll.engine.mmu.code_cache_flush_pending()) return aarch64::Stop::CooperativeCachePressure;
+        if (poll.StopRequested() || poll.InitialPeersFinished()) return aarch64::Stop::CooperativePause;
+        return aarch64::Stop::Continue;
+    }
+};
+#endif
 }  // namespace
 
 #if FIBERCPU_AARCH64_BAKED
@@ -225,24 +275,45 @@ aarch64::detail::HandlerFunc FindBakedArmPair(uint32_t first, uint32_t second, u
 decltype(aarch64::Profile::resolve_partial_pair) GetBakedArmPartialPairResolver();
 aarch64::detail::HandlerFunc FindBakedArmSequence(const uint32_t* words, unsigned count, unsigned* matched,
                                                   uint32_t dead);
+#if FIBERCPU_AARCH64_SMP
+namespace baked_arm_shared {
+aarch64::detail::HandlerFunc FindBakedArmHandler(const aarch64::DecodedInstruction&, bool omit_nzcv);
+aarch64::detail::HandlerFunc FindBakedArmPair(uint32_t first, uint32_t second, uint32_t dead);
+decltype(aarch64::Profile::resolve_partial_pair) GetBakedArmPartialPairResolver();
+aarch64::detail::HandlerFunc FindBakedArmSequence(const uint32_t* words, unsigned count, unsigned* matched,
+                                                  uint32_t dead);
+}  // namespace baked_arm_shared
+#endif
 #endif
 
-int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, bool block_budget) {
+template <bool Cooperative>
+static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, bool block_budget,
+                            bool shared_memory, [[maybe_unused]] const std::atomic<bool>* stop,
+                            [[maybe_unused]] bool mixed_owner = false,
+                            [[maybe_unused]] std::atomic<unsigned>* initial_lanes = nullptr) {
     if (!engine.arm) AArch64_Reset(&engine);
     auto& cpu = *engine.arm;
     engine.status = EmuStatus::Running;
     engine.fault_vector = 0xff;
     engine.arm_fault_address = 0;
     RestartableMemoryFaultScope restartable(&engine);
+#if !FIBERCPU_AARCH64_SMP
     if (!step) cpu.ClearExclusive();
-    aarch64::Memory memory{
-        &engine,           Read,          Write,     ExecutablePage, ReadFast, WriteFast, engine.mmu.arm_data_tlb(),
-        LookupCachedBlock, AllocateBlock, CacheBlock};
+#endif
+    aarch64::Memory memory{&engine, Read, Write, ExecutablePage, ReadFast, WriteFast,
+                           engine.mmu.arm_data_tlb(shared_memory), LookupCachedBlock, AllocateBlock, CacheBlock};
+#if FIBERCPU_AARCH64_SMP
+    memory.resolve_atomic = ResolveAtomic;
+    memory.trace_atomic = TraceAtomic;
+#endif
 #ifdef ENABLE_TLB_STATS
     memory.stats = &engine.mmu.stats;
     memory.dispatch_stats = &engine.mmu.dispatch_stats;
 #endif
     aarch64::Profile profile{};
+#if FIBERCPU_AARCH64_SMP
+    profile.shared_memory = shared_memory;
+#endif
 #if FIBERCPU_AARCH64_BAKED
     profile.resolve = FindBakedArmHandler;
     profile.resolve_pair = FindBakedArmPair;
@@ -262,7 +333,28 @@ int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, 
         ObserveLLVMArmHotBlock(*static_cast<EmuState*>(opaque), block);
     };
 #endif
+#if FIBERCPU_AARCH64_SMP && FIBERCPU_AARCH64_BAKED
+    if constexpr (Cooperative) {
+#if FIBERCPU_LLVM_JIT
+        if (shared_memory && !memory.track_llvm_entries) {
+#else
+        if (shared_memory) {
+#endif
+            profile.baked_shared_memory = true;
+            profile.resolve = baked_arm_shared::FindBakedArmHandler;
+            profile.resolve_pair = baked_arm_shared::FindBakedArmPair;
+            profile.resolve_partial_pair = baked_arm_shared::GetBakedArmPartialPairResolver();
+            profile.resolve_sequence = baked_arm_shared::FindBakedArmSequence;
+        }
+    }
+#endif
     uint64_t remaining = budget ? budget : UINT64_MAX;
+#if FIBERCPU_AARCH64_SMP
+    uint64_t remaining_round = remaining;
+    if constexpr (Cooperative) remaining = std::min(remaining_round, kArmRoundCheckpoint);
+    ArmRoundPoll round_poll{engine, stop, Cooperative && (mixed_owner || stop->load(std::memory_order_relaxed))};
+    const aarch64::CooperativePoll stop_poll{kArmRoundPollInterval, &round_poll, ArmRoundPoll::Check};
+#endif
     while (engine.status == EmuStatus::Running && remaining && (!end_pc || cpu.pc != end_pc)) {
         if (engine.mmu.code_cache_flush_pending()) {
             engine.status = EmuStatus::CachePressure;
@@ -280,8 +372,24 @@ int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, 
             memory.indirect_targets = targets.get();
         }
 #endif
-        auto result = aarch64::Run(cpu, memory, end_pc ? 1 : remaining, profile, mode);
+        auto result = [&] {
+#if FIBERCPU_AARCH64_SMP
+            if constexpr (Cooperative) return aarch64::RunCooperative(cpu, memory, remaining, profile, stop_poll);
+#endif
+            return aarch64::Run(cpu, memory, end_pc ? 1 : remaining, profile, mode);
+        }();
         remaining -= std::min(remaining, result.executed);
+#if FIBERCPU_AARCH64_SMP
+        if constexpr (Cooperative) {
+            if (result.reason == aarch64::Stop::CooperativeCachePressure) {
+                // An urgent flush is different from running out of space
+                // while decoding. Do not retire a fallback instruction.
+                engine.status = EmuStatus::CachePressure;
+                break;
+            }
+            if (result.reason == aarch64::Stop::CooperativePause) break;
+        }
+#endif
         const bool cache_pressure = result.reason == aarch64::Stop::CachePressure;
         if (cache_pressure && remaining) {
             // As with x86's stack decoder, retire one instruction even when a single
@@ -311,11 +419,52 @@ int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, 
         }
         if (cache_pressure && engine.status == EmuStatus::Running && (!end_pc || cpu.pc != end_pc))
             engine.status = EmuStatus::CachePressure;
+#if FIBERCPU_AARCH64_SMP
+        if constexpr (Cooperative) {
+            // The SVC has advanced PC and its handler has committed the
+            // return value. Complete owner-only or fault exits as usual.
+            if (engine.status == EmuStatus::Running && result.reason == aarch64::Stop::Syscall &&
+                (round_poll.StopRequested() || round_poll.InitialPeersFinished())) break;
+            if (!remaining && engine.status == EmuStatus::Running) {
+                // Preserve the earlier per-chunk budget and block overshoot.
+                remaining_round -= std::min(remaining_round, kArmRoundCheckpoint);
+                if (stop->load(std::memory_order_relaxed) || round_poll.InitialPeersFinished()) break;
+                if (!remaining_round) {
+                    if (!initial_lanes || round_poll.continuing) break;
+                    // A finished lane can use otherwise idle time while a peer
+                    // still owes its original budget. The last such peer ends these continuations.
+                    // The scheduler still joins every lane before mutating mappings.
+                    if (initial_lanes->fetch_sub(1, std::memory_order_relaxed) == 1) break;
+                    remaining_round = budget;
+                    if (!remaining_round || initial_lanes->load(std::memory_order_relaxed) == 0) break;
+                    round_poll.continuing = initial_lanes;
+                }
+                round_poll.finish_first_checkpoint = false;
+                if (capture) capture->FlushBlock();
+                remaining = std::min(remaining_round, kArmRoundCheckpoint);
+            }
+        }
+#endif
     }
     if (capture) capture->FlushBlock();
     if (!step && engine.status == EmuStatus::Running) engine.status = EmuStatus::Stopped;
     return step ? static_cast<int>(engine.status) : 1;
 }
+
+int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, bool block_budget,
+                 bool shared_memory) {
+    return RunArmEngineImpl<false>(engine, end_pc, budget, step, block_budget, shared_memory, nullptr);
+}
+
+#if FIBERCPU_AARCH64_SMP
+int RunCooperativeArmRound(EmuState& state, uint64_t budget, const std::atomic<bool>& stop, bool mixed_owner,
+                           std::atomic<unsigned>* initial_lanes) {
+    // A preset stop request still admits the first full outer checkpoint.
+    // In a mixed round the i386 owner can request a synchronous join while
+    // ARM lanes are entering, so preserve their first checkpoint in either order.
+    return RunArmEngineImpl<true>(state, 0, budget, false, true, true, &stop, mixed_owner, initial_lanes);
+}
+#endif
 }  // namespace fiberish
 
 void AArch64_Reset(EmuState* state) {

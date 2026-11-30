@@ -118,6 +118,35 @@ public class PathWalker
         return nd;
     }
 
+#if FIBER_AARCH64_SMP
+    internal NameData WalkCachedReadlink(byte[] pathBytes, int pathLength, PathLocation startAt)
+    {
+        var nd = new NameData(startAt, LookupFlags.None) { CachedOnly = true };
+        if (PathInit(nd, pathBytes, pathLength)) LinkPathWalk(nd);
+        return nd;
+    }
+
+    internal static bool IsStableCachedPathInode(Inode? inode)
+    {
+        if (IsLocalCachedBacking(inode)) return true;
+        if (inode is not OverlayInode overlay || overlay.GetType() != typeof(OverlayInode) ||
+            overlay.SuperBlock is not OverlaySuperBlock { SupportsCachedPathReads: true })
+            return false;
+
+        // These filesystems inherit the inert cached-child revalidator. For an
+        // overlay, check its live node also in case supplied roots differ.
+        var upper = overlay.UpperInode;
+        if (upper != null && !IsLocalCachedBacking(upper)) return false;
+        var lowers = overlay.LowerDentries;
+        for (var index = 0; index < lowers.Count; ++index)
+            if (!IsLocalCachedBacking(lowers[index].Inode)) return false;
+        return upper != null || lowers.Count != 0;
+    }
+
+    private static bool IsLocalCachedBacking(Inode? inode) =>
+        inode?.GetType() is { } type && (type == typeof(LayerInode) || type == typeof(TmpfsInode));
+#endif
+
     /// <summary>
     ///     Lookup for create operations using a raw byte path.
     /// </summary>
@@ -228,6 +257,9 @@ public class PathWalker
             }
         }
 
+#if FIBER_AARCH64_SMP
+        if (nd.CachedOnly && !IsStableCachedPathInode(nd.Dentry?.Inode)) return nd.DeferToOwner();
+#endif
         if ((nd.PathLength > 0 && nd.PathBytes[nd.PathLength - 1] == SlashByte) ||
             (nd.Flags & LookupFlags.Directory) != 0)
             if (nd.Dentry?.Inode?.Type != InodeType.Directory)
@@ -249,6 +281,9 @@ public class PathWalker
             return nd.SetError(-(int)Errno.ENOENT);
         if (current.Inode == null)
             return nd.SetError(-(int)Errno.ENOENT);
+#if FIBER_AARCH64_SMP
+        if (nd.CachedOnly && !IsStableCachedPathInode(current.Inode)) return nd.DeferToOwner();
+#endif
         if (current.Inode.Type != InodeType.Directory)
             return nd.SetError(-(int)Errno.ENOTDIR);
 
@@ -270,36 +305,45 @@ public class PathWalker
         }
 
         Dentry? next = null;
-        if (current.TryGetCachedChild(name, out var cached))
+#if FIBER_AARCH64_SMP
+        if (nd.CachedOnly)
         {
-            var valid = currentTask != null && current.Inode is IContextualDirectoryInode contextualDirectoryInode
-                ? contextualDirectoryInode.RevalidateCachedChild(currentTask, current, name, cached)
-                : current.Inode.RevalidateCachedChild(current, name, cached);
-            if (!valid)
-                _ = current.TryUncacheChild(name, "PathWalker.WalkComponent.revalidate-fail", out _);
-            else
-                next = cached;
+            if (!current.TryGetCachedChild(name, out next)) return nd.DeferToOwner();
         }
-
-        if (next == null)
+        else
+#endif
         {
-            next = currentTask != null && current.Inode is IContextualDirectoryInode contextualDirectoryLookup
-                ? contextualDirectoryLookup.Lookup(currentTask, name)
-                : current.Inode.Lookup(name);
-            if (next == null)
+            if (current.TryGetCachedChild(name, out var cached))
             {
-                var lookupError = current.Inode.ConsumeLookupFailureError();
-                if (isLast && (nd.Flags & LookupFlags.Create) != 0 && lookupError == -(int)Errno.ENOENT)
-                {
-                    nd.LastName = FsName.FromBytes(name);
-                    nd.LastType = LastType.Normal;
-                    return true;
-                }
-
-                return nd.SetError(lookupError);
+                var valid = currentTask != null && current.Inode is IContextualDirectoryInode contextualDirectoryInode
+                    ? contextualDirectoryInode.RevalidateCachedChild(currentTask, current, name, cached)
+                    : current.Inode.RevalidateCachedChild(current, name, cached);
+                if (!valid)
+                    _ = current.TryUncacheChild(name, "PathWalker.WalkComponent.revalidate-fail", out _);
+                else
+                    next = cached;
             }
 
-            current.CacheChild(next, "PathWalker.WalkComponent.lookup-cache");
+            if (next == null)
+            {
+                next = currentTask != null && current.Inode is IContextualDirectoryInode contextualDirectoryLookup
+                    ? contextualDirectoryLookup.Lookup(currentTask, name)
+                    : current.Inode.Lookup(name);
+                if (next == null)
+                {
+                    var lookupError = current.Inode.ConsumeLookupFailureError();
+                    if (isLast && (nd.Flags & LookupFlags.Create) != 0 && lookupError == -(int)Errno.ENOENT)
+                    {
+                        nd.LastName = FsName.FromBytes(name);
+                        nd.LastType = LastType.Normal;
+                        return true;
+                    }
+
+                    return nd.SetError(lookupError);
+                }
+
+                current.CacheChild(next, "PathWalker.WalkComponent.lookup-cache");
+            }
         }
 
         if (next.IsMounted)
@@ -315,6 +359,9 @@ public class PathWalker
             }
         }
 
+#if FIBER_AARCH64_SMP
+        if (nd.CachedOnly && !IsStableCachedPathInode(next.Inode)) return nd.DeferToOwner();
+#endif
         if (next.Inode?.Type == InodeType.Symlink)
         {
             var shouldFollow = (nd.Flags & LookupFlags.FollowSymlink) != 0 &&
@@ -364,6 +411,9 @@ public class PathWalker
 
             if (isLast)
             {
+#if FIBER_AARCH64_SMP
+                if (!nd.CachedOnly)
+#endif
                 nd.LastName = FsName.FromBytes(name);
                 nd.LastType = LastType.Normal;
             }
@@ -371,6 +421,9 @@ public class PathWalker
 
         if (isLast)
         {
+#if FIBER_AARCH64_SMP
+            if (!nd.CachedOnly)
+#endif
             nd.LastName = FsName.FromBytes(name);
             nd.LastType = LastType.Normal;
         }
@@ -389,6 +442,10 @@ public class PathWalker
 
         if (current == null || mount == null)
             return nd.SetError(-(int)Errno.ENOENT);
+
+#if FIBER_AARCH64_SMP
+        if (nd.CachedOnly && !IsStableCachedPathInode(current.Inode)) return nd.DeferToOwner();
+#endif
 
         if (current == _sm.ProcessRoot.Dentry && mount == _sm.ProcessRoot.Mount)
         {

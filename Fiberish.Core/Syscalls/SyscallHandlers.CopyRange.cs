@@ -321,6 +321,13 @@ public partial class SyscallManager
         if (first > last) return -(int)Errno.EINVAL;
         if ((flags & ~(CloseRangeUnshare | CloseRangeCloexec)) != 0) return -(int)Errno.EINVAL;
 
+#if FIBER_AARCH64_SMP
+        var task = engine.Owner as FiberTask;
+        if ((flags & CloseRangeUnshare) != 0) UnshareFdTable(task);
+        var table = task != null ? GetTaskFdTable(task) : CurrentFdTable;
+        var retired = table.ChangeRange(first, last, (flags & CloseRangeCloexec) != 0);
+        CloseOwnedFiles(retired, task?.Process ?? CurrentProcess);
+#else
         var targets = new List<int>();
         foreach (var fd in FDs.Keys)
         {
@@ -340,6 +347,7 @@ public partial class SyscallManager
             else
                 FreeFD(fd);
         }
+#endif
 
         return 0;
     }

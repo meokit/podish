@@ -3,6 +3,7 @@
 #include <limits>
 #include "../logger.h"
 #include "../state.h"  // Ensure EmuState is defined
+#include "arm_shared_memory.h"
 #include "mmu.h"
 
 namespace fiberish::mem {
@@ -619,21 +620,30 @@ template <typename T>
 
 #if FIBERCPU_GUEST_AARCH64
 template <bool Write>
-HostAddr Mmu::try_arm_cached_data_page(uint64_t address) {
+HostAddr Mmu::try_arm_cached_data_page(uint64_t address, [[maybe_unused]] bool* needs_atomic) {
     if (!has_arm_address_space() || !ArmAddressRangeValid(address, 1) || has_arm_mem_hook()) return nullptr;
     auto& runtime = arm_runtime();
     sync_arm_tlb_shootdowns(runtime);
     const auto tag = ArmPageTag(address);
     const auto& entry = (Write ? runtime.tlb.write_tlb : runtime.tlb.read_tlb)[tag & TLB_INDEX_MASK];
-    if ((Write ? entry.WriteTag() : entry.ReadTag()) == tag)
+    const auto cached_tag = Write ? entry.WriteTag() : entry.ReadTag();
+    if (ArmTlbPageTag(cached_tag) == tag) {
+#if FIBERCPU_AARCH64_SMP
+        if (needs_atomic) *needs_atomic = ArmSharedAccess(cached_tag);
+#endif
         return reinterpret_cast<HostAddr>(entry.addend + static_cast<uintptr_t>(address));
+    }
 
-    const auto* mapping = core_->arm_pages->Find(address);
+    const auto* mapping = find_arm_page(address);
     const auto required = Write ? Property::Write | Property::Dirty : Property::Read;
-    if (!mapping || !mapping->page || !has_property(mapping->permissions, required) ||
-        (Write && has_property(mapping->permissions, Property::ForceWriteSlow)))
+    if (!mapping || !mapping->page) return nullptr;
+    const auto permissions = mapping->GetPermissions();
+    if (!has_property(permissions, required) || (Write && has_property(permissions, Property::ForceWriteSlow)))
         return nullptr;
-    runtime.tlb.fill_arm(address, mapping->page, mapping->permissions);
+    runtime.tlb.fill_arm(address, mapping->page, mapping->GetTlbPermissions(permissions), runtime.shared_memory);
+#if FIBERCPU_AARCH64_SMP
+    if (needs_atomic) *needs_atomic = runtime.shared_memory || !has_property(permissions, Property::StableBacking);
+#endif
     return mapping->page + (address & PAGE_MASK);
 }
 
@@ -646,11 +656,12 @@ MemResult<T> Mmu::read_arm_no_utlb(uint64_t address) {
     if (!first) return std::unexpected(first.error());
     T value;
     const auto first_count = std::min(sizeof(T), PAGE_SIZE - static_cast<size_t>(address & PAGE_MASK));
-    std::memcpy(&value, *first, first_count);
+    ArmSharedLoad(&value, *first, first_count, address);
     if (first_count < sizeof(T)) {
         auto second = resolve_arm_ptr(address + first_count, Property::Read);
         if (!second) return std::unexpected(second.error());
-        std::memcpy(reinterpret_cast<std::byte*>(&value) + first_count, *second, sizeof(T) - first_count);
+        ArmSharedLoad(reinterpret_cast<std::byte*>(&value) + first_count, *second, sizeof(T) - first_count,
+                      address + first_count);
     }
     if (has_arm_mem_hook()) call_arm_mem_hook(address, &value, sizeof(T), false);
     return value;
@@ -672,9 +683,10 @@ MemResult<void> Mmu::write_arm_no_utlb(uint64_t address, T value) {
         auto* first_page = resolve_arm_safe_for_write(address);
         if (!first_page) return std::unexpected(FaultCode::PageFault);
         first = first_page;
-        std::memcpy(*second, reinterpret_cast<const std::byte*>(&value) + first_count, sizeof(T) - first_count);
+        ArmSharedStore(*second, reinterpret_cast<const std::byte*>(&value) + first_count, sizeof(T) - first_count,
+                       address + first_count);
     }
-    std::memcpy(*first, &value, first_count);
+    ArmSharedStore(*first, &value, first_count, address);
     return {};
 }
 #endif

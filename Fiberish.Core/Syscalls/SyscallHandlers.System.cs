@@ -308,6 +308,19 @@ public partial class SyscallManager
             return -(int)Errno.EINVAL;
 
         var mask = new byte[engine.IsAArch64 ? affinityMaskBytes : cpusetsize];
+#if FIBER_AARCH64_SMP
+        if (engine.IsAArch64 && engine.Owner is FiberTask task)
+        {
+            var pid = (int)a1;
+            var target = pid == 0 ? task : task.CommonKernel.GetTask(pid);
+            if (target == null) return -(int)Errno.ESRCH;
+            var cpuCount = target.CPU.IsAArch64 && target.ExecutionMode != TaskExecutionMode.HostService
+                ? task.CommonKernel.AArch64VirtualCpuCount
+                : 1;
+            BinaryPrimitives.WriteUInt64LittleEndian(mask, ulong.MaxValue >> (64 - cpuCount));
+        }
+        else
+#endif
         mask[0] = 0x01; // Report CPU0 as available.
         if (!engine.CopyToUser(maskPtr, mask))
             return -(int)Errno.EFAULT;
@@ -856,8 +869,13 @@ public partial class SyscallManager
         var cpuPtr = a1;
         var nodePtr = a2;
 
+        var cpu = 0u;
+#if FIBER_AARCH64_SMP
+        if (engine.IsAArch64 && engine.Owner is FiberTask task)
+            cpu = (uint)task.LastVirtualCpu;
+#endif
         if (cpuPtr != 0)
-            if (!engine.CopyToUser(cpuPtr, BitConverter.GetBytes(0u)))
+            if (!engine.CopyToUser(cpuPtr, BitConverter.GetBytes(cpu)))
                 return -(int)Errno.EFAULT;
 
         if (nodePtr != 0)

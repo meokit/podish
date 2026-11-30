@@ -136,7 +136,8 @@ public class TtyIoContextRegressionTests
             var stdinInode = new ConsoleInode(SyscallManager.MemfdSuperBlock, true, Tty);
             var stdinDentry = new Dentry(FsName.FromString("stdin"), stdinInode, null, SyscallManager.MemfdSuperBlock);
             var stdinFile = new LinuxFile(stdinDentry, FileFlags.O_RDONLY, SyscallManager.AnonMount);
-            SyscallManager.FDs[0] = stdinFile;
+            SyscallManager.FreeFD(0);
+            Assert.Equal(0, SyscallManager.AllocFD(stdinFile));
 
             var pipe = new PipeInode(Scheduler)
             {
@@ -146,7 +147,8 @@ public class TtyIoContextRegressionTests
             var pipeWriteDentry = new Dentry(FsName.FromString("pipe:[write]"), pipe, null, SyscallManager.MemfdSuperBlock);
             PipeReadFile = new LinuxFile(pipeReadDentry, FileFlags.O_RDONLY, SyscallManager.AnonMount);
             var pipeWriteFile = new LinuxFile(pipeWriteDentry, FileFlags.O_WRONLY, SyscallManager.AnonMount);
-            SyscallManager.FDs[1] = pipeWriteFile;
+            SyscallManager.FreeFD(1);
+            Assert.Equal(1, SyscallManager.AllocFD(pipeWriteFile, minFd: 1));
         }
 
         public Engine Engine { get; }

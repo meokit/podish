@@ -199,7 +199,23 @@ public partial class SyscallManager
 
     // Ambient engine for the currently executing synchronous syscall only.
     // Do not capture or depend on this across await/callback boundaries.
+#if FIBER_AARCH64_SMP
+    private Engine _currentSyscallEngine = null!;
+
+    public Engine CurrentSyscallEngine
+    {
+        get
+        {
+            var worker = KernelScheduler.ParallelSyscallEngine;
+            return worker != null && ReferenceEquals(worker.CurrentSyscallManager, this)
+                ? worker
+                : _currentSyscallEngine;
+        }
+        set => _currentSyscallEngine = value;
+    }
+#else
     public Engine CurrentSyscallEngine { get; set; } = null!;
+#endif
     internal FiberTask? CurrentTask => CurrentSyscallEngine?.Owner as FiberTask;
     internal Process? CurrentProcess => CurrentTask?.Process;
     internal MemoryRuntimeContext MemoryContext { get; }
@@ -237,7 +253,11 @@ public partial class SyscallManager
     public SysVSemManager SysVSem { get; }
 
     // File Descriptors (Shared if CLONE_FILES)
+#if FIBER_AARCH64_SMP
+    public IReadOnlyDictionary<int, LinuxFile> FDs => CurrentFdTable.Fds;
+#else
     public Dictionary<int, LinuxFile> FDs => CurrentFdTable.Fds;
+#endif
 
     public FutexManager Futex { get; }
 
@@ -277,7 +297,9 @@ public partial class SyscallManager
         RtSigReturnAddr = rtSigReturnAddr;
     }
 
+#if !FIBER_AARCH64_SMP
     private HashSet<int> FdCloseOnExecSet => CurrentFdTable.CloseOnExec;
+#endif
 
     public LoopbackNetNamespace GetOrCreatePrivateNetNamespace()
     {
@@ -1267,15 +1289,15 @@ public partial class SyscallManager
         // Use AnonMount for console devices (they are not backed by a real filesystem)
         var stdinInode = new ConsoleInode(devSb, true, tty);
         var stdinDentry = new Dentry(FsName.FromString("stdin"), stdinInode, devSb.Root, devSb);
-        FDs[0] = new LinuxFile(stdinDentry, FileFlags.O_RDONLY, AnonMount);
+        InstallInitialFD(0, new LinuxFile(stdinDentry, FileFlags.O_RDONLY, AnonMount));
 
         var stdoutInode = new ConsoleInode(devSb, false, tty);
         var stdoutDentry = new Dentry(FsName.FromString("stdout"), stdoutInode, devSb.Root, devSb);
-        FDs[1] = new LinuxFile(stdoutDentry, FileFlags.O_WRONLY, AnonMount);
+        InstallInitialFD(1, new LinuxFile(stdoutDentry, FileFlags.O_WRONLY, AnonMount));
 
         var stderrInode = new ConsoleInode(devSb, false, tty);
         var stderrDentry = new Dentry(FsName.FromString("stderr"), stderrInode, devSb.Root, devSb);
-        FDs[2] = new LinuxFile(stderrDentry, FileFlags.O_WRONLY, AnonMount);
+        InstallInitialFD(2, new LinuxFile(stderrDentry, FileFlags.O_WRONLY, AnonMount));
 
         // Resolve the mounted /dev dentry (goes through OverlayFS -> mount -> devtmpfs root)
         var devRoot = devSb.Root;
@@ -1335,7 +1357,15 @@ public partial class SyscallManager
     public void RegisterEngine(Engine engine)
     {
         if (engine.Owner is FiberTask task)
+        {
             RegisterTaskFileDescriptors(task);
+#if FIBER_AARCH64_SMP
+            // A newly cloned process can finish worker syscalls or be reaped
+            // before its first owner-thread service establishes this reference.
+            if (task.CommonKernel.AArch64VirtualCpuCount > 1)
+                _currentSyscallEngine ??= engine;
+#endif
+        }
         engine.PageFaultResolver ??= (addr, isWrite) => Mem.HandleFault(addr, isWrite, engine);
         try
         {
@@ -1425,7 +1455,7 @@ public partial class SyscallManager
         engine.CurrentSyscallManager = this;
         try
         {
-            // Update current engine context (GIL ensures safety)
+            // Update the owner-thread context used for serial syscalls.
             CurrentSyscallEngine = engine;
             MemoryContext.AddressSpacePolicy.MaybeRunMaintenance(Mem, engine);
 
@@ -1655,13 +1685,13 @@ public partial class SyscallManager
     private static void ReleaseFdTable(SharedFdTable table, Process? owner)
     {
         if (!table.ReleaseRef()) return;
-        foreach (var file in table.Fds.Values)
-        {
-            if (owner != null) file.OpenedInode?.ReleasePosixLocks(owner);
-            file.Close();
-        }
+#if FIBER_AARCH64_SMP
+        CloseOwnedFiles(table.Drain(), owner);
+#else
+        foreach (var file in table.Fds.Values) CloseOwnedFile(file, owner);
         table.Fds.Clear();
         table.CloseOnExec.Clear();
+#endif
     }
 
     /// <summary>Detach only the calling task's descriptor table (not its siblings').</summary>
@@ -1754,6 +1784,7 @@ public partial class SyscallManager
         public Dentry? Root { get; init; }
     }
 
+#if !FIBER_AARCH64_SMP
     private sealed class SharedFdTable
     {
         private int _refCount = 1;
@@ -1794,6 +1825,7 @@ public partial class SyscallManager
             return copy;
         }
     }
+#endif
 
     private sealed class SharedUnixSocketNamespace
     {

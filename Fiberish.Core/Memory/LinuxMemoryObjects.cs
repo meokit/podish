@@ -448,6 +448,15 @@ public sealed class AnonVma
         return Pages.PeekVmPage(pageIndex);
     }
 
+#if FIBER_AARCH64_SMP
+    internal bool HasExclusiveFaultAttachment(VMAManager mm, VmArea vma)
+    {
+        lock (_rmapLock)
+            return _rmapAttachments.Count == 1 && ReferenceEquals(_rmapAttachments[0].Mm, mm) &&
+                   ReferenceEquals(_rmapAttachments[0].Vma, vma);
+    }
+#endif
+
     public void SetPage(uint pageIndex, IntPtr ptr)
     {
         Pages.ReplacePage(pageIndex, ptr, HostPageKind.Anon);

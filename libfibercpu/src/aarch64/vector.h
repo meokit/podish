@@ -403,6 +403,20 @@ A64_VECTOR_INLINE bool VectorMisc(State& state, const DecodedInstruction& op, bo
         state.v[op.rd] = result;
         return true;
     }
+    if (operation == 2 || operation == 6) {
+        if (size == 3 || scalar) return false;
+        const unsigned wide = width * 2;
+        const unsigned lanes = (q ? 128 : 64) / wide;
+        const auto accum = state.v[op.rd];
+        for (unsigned i = 0; i < lanes; ++i) {
+            const auto a = Element(source, width, i * 2);
+            const auto b = Element(source, width, i * 2 + 1);
+            const auto sum = u ? a + b : uint64_t(Signed(a, width) + Signed(b, width));
+            SetElement(result, wide, i, sum + (operation == 6 ? Element(accum, wide, i) : 0));
+        }
+        state.v[op.rd] = result;
+        return true;
+    }
     if (operation == 18 || operation == 20) {
         if (size == 3 || (scalar && operation == 18 && !u)) return false;
 #if FIBERCPU_AARCH64_SIMDE
@@ -786,7 +800,7 @@ A64_VECTOR_INLINE void VectorTable(State& state, const DecodedInstruction& op, b
     state.v[op.rd] = result;
 }
 
-template <bool hot, class Registers>
+template <bool hot, bool shared_only = false, class Registers>
 inline StepResult VectorStructure(State& state, const Memory* memory, const DecodedInstruction& op,
                                   const Registers& registers, const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS) {
     const bool q = Field(op.word, 30, 1);
@@ -864,10 +878,31 @@ inline StepResult VectorStructure(State& state, const Memory* memory, const Deco
     const unsigned total = count * elements * bytes;
     std::array<uint8_t, 64> storage;
     auto* data = storage.data();
+#if FIBERCPU_AARCH64_SMP
+    uint8_t* host = nullptr;
+#endif
     if constexpr (hot) {
-        const bool hit = load ? ProbeDataTlb<false>(state, address, total, data_tlb A64_UTLB_ARGS, data)
-                              : ProbeDataTlb<true>(state, address, total, data_tlb A64_UTLB_ARGS, data);
+        [[maybe_unused]] bool shared_memory = shared_only;
+#if FIBERCPU_AARCH64_SMP && defined(FIBERCPU_LLVM_ARM_TEMPLATE)
+        constexpr auto access = TlbAccess::Any;
+        auto* shared_flag = &shared_memory;
+#else
+        constexpr auto access = shared_only ? TlbAccess::Any : TlbAccess::Direct;
+        constexpr bool* shared_flag = nullptr;
+#endif
+        const bool hit = load
+                             ? ProbeDataTlb<false, false, access>(state, address, total, data_tlb A64_UTLB_ARGS, data,
+                                                                 shared_flag)
+                             : ProbeDataTlb<true, false, access>(state, address, total, data_tlb A64_UTLB_ARGS, data,
+                                                                shared_flag);
         if (!hit) return {Stop::Replay};
+#if FIBERCPU_AARCH64_SMP
+        if (shared_memory) [[unlikely]] {
+            host = data;
+            data = storage.data();
+            if (load) mem::ArmSharedLoad(data, host, total, address);
+        }
+#endif
     } else if (load && !ReadMemory(*memory, address, data, total)) {
         return Fault(address, access);
     }
@@ -894,10 +929,14 @@ inline StepResult VectorStructure(State& state, const Memory* memory, const Deco
         }
     }
     if (!load) {
-        if constexpr (hot)
+        if constexpr (hot) {
+#if FIBERCPU_AARCH64_SMP
+            if (host) [[unlikely]] mem::ArmSharedStore(host, data, total, address);
+#endif
             ClearOverlappingExclusive(state, address, total);
-        else if (!WriteMemory(state, *memory, address, data, total))
+        } else if (!WriteMemory(state, *memory, address, data, total)) {
             return Fault(address, access);
+        }
     }
     if (postindex) {
         const auto offset = op.rm == 31 ? total : registers.Read(op.rm, 64);

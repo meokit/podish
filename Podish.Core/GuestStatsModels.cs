@@ -21,7 +21,32 @@ public sealed record GuestStatsSummary(
     [property: JsonPropertyName("handler_profile")]
     GuestStatsHandlerProfileEntry[] HandlerProfile,
     [property: JsonPropertyName("files")]
-    GuestStatsFiles Files);
+    GuestStatsFiles Files)
+{
+#if FIBER_AARCH64_SMP
+    [JsonPropertyName("demand_zero_preparations")]
+    public GuestStatsDemandZero? DemandZeroPreparations { get; init; }
+    [JsonPropertyName("parallel_demand_zero_faults")]
+    public long ParallelDemandZeroFaults { get; init; }
+    [JsonPropertyName("shared_parallel_demand_zero_faults")]
+    public long SharedParallelDemandZeroFaults { get; init; }
+    [JsonPropertyName("parallel_file_read_faults")]
+    public long ParallelFileReadFaults { get; init; }
+    [JsonPropertyName("parallel_file_execute_faults")]
+    public long ParallelFileExecuteFaults { get; init; }
+    [JsonPropertyName("shared_parallel_file_read_faults")]
+    public long SharedParallelFileReadFaults { get; init; }
+    [JsonPropertyName("shared_parallel_file_execute_faults")]
+    public long SharedParallelFileExecuteFaults { get; init; }
+#endif
+}
+
+#if FIBER_AARCH64_SMP
+public sealed record GuestStatsDemandZero(
+    [property: JsonPropertyName("prepared")] long Prepared,
+    [property: JsonPropertyName("committed")] long Committed,
+    [property: JsonPropertyName("discarded")] long Discarded);
+#endif
 
 public sealed record GuestStatsBlockStats(
     [property: JsonPropertyName("block_count")]

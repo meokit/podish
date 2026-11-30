@@ -183,15 +183,11 @@ public partial class FsFdReviewRegressionTests
     [Fact]
     public async Task ExecveReadsColdPathAndArgumentVectorsBeforeExecutableLookup()
     {
-        var argv = new byte[24];
-        BinaryPrimitives.WriteUInt32LittleEndian(argv, SecondColdAddress + 8);
-        "cold argument\0"u8.CopyTo(argv.AsSpan(8));
-        var envp = new byte[24];
-        const uint environmentAddress = SecondColdAddress + GuestPageSize;
-        BinaryPrimitives.WriteUInt32LittleEndian(envp, environmentAddress + 8);
-        "COLD=1\0"u8.CopyTo(envp.AsSpan(8));
-        var layer = new LayerContent(("/path", "/missing-program\0"u8.ToArray()), ("/argv", argv), ("/envp", envp));
         using var env = new TestEnv();
+        const uint environmentAddress = SecondColdAddress + GuestPageSize;
+        var argv = StringVector(SecondColdAddress, "cold argument\0"u8);
+        var envp = StringVector(environmentAddress, "COLD=1\0"u8);
+        var layer = new LayerContent(("/path", "/missing-program\0"u8.ToArray()), ("/argv", argv), ("/envp", envp));
         MapLayerFile(env, layer, "/path", ColdAddress, GuestPageSize, Protection.Read);
         MapLayerFile(env, layer, "/argv", SecondColdAddress, GuestPageSize, Protection.Read);
         MapLayerFile(env, layer, "/envp", environmentAddress, GuestPageSize, Protection.Read);
@@ -200,6 +196,16 @@ public partial class FsFdReviewRegressionTests
         Assert.Equal(-(int)Errno.ENOENT, await env.Call("SysExecve", ColdAddress, SecondColdAddress, environmentAddress));
         Assert.Equal(new[] { ("/path", 0L), ("/argv", 0L), ("/envp", 0L) }, layer.Reads.Distinct());
         Assert.Equal(0ul, env.Task.PendingSignals);
+
+        byte[] StringVector(ulong address, ReadOnlySpan<byte> value)
+        {
+            var wordSize = GuestAbiFixture.WordSize(env.Engine);
+            var pointers = GuestAbiFixture.EncodeWords(env.Engine, address + (uint)(2 * wordSize), 0);
+            var bytes = new byte[pointers.Length + value.Length];
+            pointers.CopyTo(bytes, 0);
+            value.CopyTo(bytes.AsSpan(pointers.Length));
+            return bytes;
+        }
     }
 
     [Fact]

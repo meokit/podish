@@ -84,6 +84,17 @@ public class NameData
     /// </summary>
     public bool HasError => ErrorCode != 0;
 
+#if FIBER_AARCH64_SMP
+    internal bool CachedOnly { get; init; }
+    internal bool NeedsOwner { get; private set; }
+
+    internal bool DeferToOwner()
+    {
+        NeedsOwner = true;
+        return false;
+    }
+#endif
+
     /// <summary>
     ///     Current dentry in path resolution.
     /// </summary>
@@ -150,5 +161,8 @@ public class NameData
         PathLength = 0;
         PathPosition = 0;
         ErrorCode = 0;
+#if FIBER_AARCH64_SMP
+        NeedsOwner = false;
+#endif
     }
 }

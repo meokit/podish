@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
@@ -20,7 +19,8 @@ public partial class FsFdReviewRegressionTests
     {
         using var env = new TestEnv();
         var provider = new DeferredLayerContent();
-        MapDeferredSyscallPage(env, provider, ColdAddress, 8, Protection.Read);
+        var iovec = GuestAbiFixture.EncodeIovecs(env.Engine, (DataPtr, 2));
+        MapDeferredSyscallPage(env, provider, ColdAddress, iovec.Length, Protection.Read);
         var fd = env.AddFile("old-file", "old!");
         var original = env.Sm.GetFD(fd)!;
         var retained = await env.Call("SysDup", (uint)fd);
@@ -32,9 +32,6 @@ public partial class FsFdReviewRegressionTests
         Assert.Equal(0, await env.Call("SysClose", (uint)fd));
         Assert.Equal(fd, env.AddFile("new-file", "new!"));
 
-        var iovec = new byte[8];
-        BinaryPrimitives.WriteUInt32LittleEndian(iovec, DataPtr);
-        BinaryPrimitives.WriteUInt32LittleEndian(iovec.AsSpan(4), 2);
         provider.Complete(iovec);
         Assert.Equal(2, await pending);
         Assert.Equal("new!", env.FileContents(fd));
@@ -59,7 +56,8 @@ public partial class FsFdReviewRegressionTests
     {
         using var env = new TestEnv();
         var provider = new DeferredLayerContent();
-        MapDeferredSyscallPage(env, provider, ColdAddress, 8, Protection.Read);
+        var iovec = GuestAbiFixture.EncodeIovecs(env.Engine, (DataPtr, 2));
+        MapDeferredSyscallPage(env, provider, ColdAddress, iovec.Length, Protection.Read);
         var fd = env.AddFile("old-file", "old!");
         var original = env.Sm.GetFD(fd)!;
         original.Position = 1;
@@ -72,9 +70,6 @@ public partial class FsFdReviewRegressionTests
         Assert.Equal(0, await env.Call("SysClose", (uint)fd));
         Assert.Equal(fd, env.AddFile("new-file", "new!"));
 
-        var iovec = new byte[8];
-        BinaryPrimitives.WriteUInt32LittleEndian(iovec, DataPtr);
-        BinaryPrimitives.WriteUInt32LittleEndian(iovec.AsSpan(4), 2);
         provider.Complete(iovec);
         Assert.Equal(2, await pending);
         Assert.Equal("new!", env.FileContents(fd));

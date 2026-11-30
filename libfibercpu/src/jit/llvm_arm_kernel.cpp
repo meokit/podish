@@ -75,19 +75,35 @@ OperationFlow RunInteger(State& state, const DecodedInstruction& op, uint64_t pc
     return OperationFlow::Continue;
 }
 
+#if FIBERCPU_AARCH64_SMP
+extern "C" bool FiberArmJitUseSharedTransfers() noexcept;
+#endif
+
+template <Kind kind>
+[[gnu::always_inline]] inline OperationFlow RunMemory(State& state, const DecodedInstruction& op, uint64_t pc,
+                                                      const mem::SoftTlb* tlb A64_UTLB_REF_PARAMS A64_HOT_PIN_REF) {
+    const auto address = JitTarget<kind>(op, pc);
+#if FIBERCPU_AARCH64_SMP
+    if (FiberArmJitUseSharedTransfers())
+        return ProbeLoadStore<kind, 0, -1, -1, -1, -1, true, true, TransferMode::SharedFast>(
+                   state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)
+                   ? OperationFlow::Continue
+                   : OperationFlow::Replay;
+#endif
+    return ProbeLoadStore<kind, 0, -1, -1, -1, -1, true, true>(state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)
+               ? OperationFlow::Continue
+               : OperationFlow::Replay;
+}
+
 #define ARM_INTEGER(Name)                                                                      \
     ARM_OPERATION_KERNEL(Name) {                                                               \
         [[clang::always_inline]]                                                               \
         return RunInteger<Kind::Name>(state, op, pc, nzcv, dead, target A64_HANDLER_PIN_ARGS); \
     }
 #define ARM_BRANCH(Name, Form) ARM_INTEGER(Name)
-#define ARM_MEMORY(Name, FallbackWidth)                                                                 \
-    ARM_OPERATION_KERNEL(Name) {                                                                        \
-        const auto address = JitTarget<Kind::Name>(op, pc);                                             \
-        return ProbeLoadStore<Kind::Name, 0, -1, -1, -1, -1, /*TouchesPin=*/true, /*FullTlbTag=*/true>( \
-                   state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)                          \
-                   ? OperationFlow::Continue                                                            \
-                   : OperationFlow::Replay;                                                             \
+#define ARM_MEMORY(Name, FallbackWidth)                                                             \
+    ARM_OPERATION_KERNEL(Name) {                                                                   \
+        return RunMemory<Kind::Name>(state, op, pc, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS);         \
     }
 #define ARM_EXTRA(Name)
 #include "aarch64/operation_catalog.def"

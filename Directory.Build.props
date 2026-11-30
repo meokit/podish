@@ -2,6 +2,10 @@
   <PropertyGroup>
     <FiberGuestI386 Condition="'$(FiberGuestI386)' == ''">true</FiberGuestI386>
     <FiberGuestAArch64 Condition="'$(FiberGuestAArch64)' == ''">true</FiberGuestAArch64>
+    <FiberAArch64Smp Condition="'$(FiberAArch64Smp)' == ''">false</FiberAArch64Smp>
+    <FiberAArch64SmpEnabled Condition="'$(FiberAArch64Smp)' == 'true' And '$(FiberGuestAArch64)' == 'true' And '$(RuntimeIdentifier)' != 'browser-wasm' And '$(FiberishForceBrowserWasm)' != 'true'">true</FiberAArch64SmpEnabled>
+    <FiberAArch64SmpEnabled Condition="'$(FiberAArch64SmpEnabled)' == ''">false</FiberAArch64SmpEnabled>
+    <DefineConstants Condition="'$(FiberAArch64SmpEnabled)' == 'true'">$(DefineConstants);FIBER_AARCH64_SMP</DefineConstants>
     <DefineConstants Condition="'$(FiberGuestI386)' == 'true'">$(DefineConstants);FIBER_GUEST_I386</DefineConstants>
     <DefineConstants Condition="'$(FiberGuestAArch64)' == 'true'">$(DefineConstants);FIBER_GUEST_AARCH64</DefineConstants>
     <FibercpuGuestSuffix Condition="'$(FiberGuestI386)' == 'true' And '$(FiberGuestAArch64)' != 'true'">/i386</FibercpuGuestSuffix>
@@ -33,6 +37,14 @@
     <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
     <BaseOutputPath>$(BaseOutputPath)$(FibercpuResolvedBakingPreset)/</BaseOutputPath>
     <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)$(FibercpuResolvedBakingPreset)/</BaseIntermediateOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(FiberAArch64SmpEnabled)' == 'true'">
+    <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">bin/</BaseOutputPath>
+    <BaseIntermediateOutputPath Condition="'$(BaseIntermediateOutputPath)' == ''">obj/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(BaseOutputPath)aarch64-smp/</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(BaseIntermediateOutputPath)aarch64-smp/</BaseIntermediateOutputPath>
     <DefaultItemExcludes>$(DefaultItemExcludes);**/bin/**;**/obj/**</DefaultItemExcludes>
   </PropertyGroup>
 

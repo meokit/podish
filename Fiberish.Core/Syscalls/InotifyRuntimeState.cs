@@ -17,6 +17,15 @@ public sealed class InotifyRuntimeState
     private readonly Lock _registryGate = new();
     private readonly Dictionary<(SuperBlock Sb, ulong Ino), Dictionary<InotifyInode, int>> _registry = [];
     private int _activeTargetCount;
+
+#if FIBER_AARCH64_SMP
+    internal bool HasWatchesFor(Inode inode)
+    {
+        if (inode.Ino == 0 || Volatile.Read(ref _activeTargetCount) == 0) return false;
+        lock (_registryGate)
+            return _registry.ContainsKey((inode.SuperBlock, inode.Ino));
+    }
+#endif
     private readonly Lock _finalizationGate = new();
     private readonly Dictionary<Inode, FinalizationState> _deferredFinalizations = new(ReferenceEqualityComparer.Instance);
 

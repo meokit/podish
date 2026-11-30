@@ -133,6 +133,17 @@ public class FutexManager
 
     private readonly Dictionary<FutexKey, FutexQueue> _queues = [];
 
+#if FIBER_AARCH64_SMP
+    internal bool CanCompleteEmptyPrivateWake(FutexKey key, int count, uint bitsetMask)
+    {
+        // The scheduler performs every queue mutation after guest lanes join.
+        if (count <= 0 || !_queues.TryGetValue(key, out var queue)) return true;
+        for (var waiter = queue.Head; waiter != null; waiter = waiter.Next)
+            if ((waiter.BitsetMask & bitsetMask) != 0) return false;
+        return true;
+    }
+#endif
+
     internal Waiter PrepareWait(FutexKey key, uint bitsetMask = LinuxConstants.FUTEX_BITSET_MATCH_ANY)
     {
         var queue = GetOrCreateQueue(key);

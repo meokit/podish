@@ -1,15 +1,917 @@
 #if FIBER_GUEST_AARCH64
 using System.Buffers.Binary;
+#if FIBER_AARCH64_SMP
+using System.Collections.Concurrent;
+#endif
 using Fiberish.Core;
+using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
+#if FIBER_AARCH64_SMP
+using Fiberish.X86.Native;
+#endif
 using Xunit;
 
 namespace Fiberish.Tests.Loader;
 
 public class Elf64LoaderTests
 {
+#if FIBER_AARCH64_SMP
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task AbsentPagesInstallAndRetryFaultsOnTheExecutingCpus(bool sharedMm, bool samePage, bool remapped)
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        using var bothFaulting = new Barrier(2);
+        using var bothRetried = new Barrier(2);
+        var competing = sharedMm && samePage;
+        WriteProgram(runtime,
+        [
+            0xb9000149, // str w9, [x10] into a missing private page
+            0x5282000f, // mov w15, #4096 (run beyond the first cooperative checkpoint)
+            0x710005ef, // subs w15, w15, #1
+            0x54ffffe1, // b.ne back to subs
+            0xd2801588, // mov x8, #172 (getpid)
+            0xd4000001, // svc #0
+            0x88dffd6c, // ldar w12, [x11] (peer's word when sharing memory)
+            ..(competing ? new uint[]
+            {
+                0xb82901cd, // ldadd w9, w13, [x14] (one shared word)
+                0xd4000001  // svc #0 (getpid remains selected)
+            } : []),
+            ..(!sharedMm ? new uint[]
+            {
+                0xb4000170, // cbz x16, exit (the forked child need not wait)
+                0xaa1003e0, // mov x0, x16 (child PID)
+                0xd2800001, // mov x1, #0 (status)
+                0xd2800002, // mov x2, #0 (options)
+                0xd2800003, // mov x3, #0 (rusage)
+                0xd2802088, // mov x8, #260 (wait4)
+                0xd4000001, // svc #0
+                0xeb10001f, // cmp x0, x16
+                0x54000060, // b.eq exit
+                0xd2800020, // mov x0, #1 (wait4 failed)
+                0x14000002  // b exit syscall
+            } : []),
+            0xd2800540, // mov x0, #42
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // svc #0 (exit)
+        ]);
+        var first = Start(runtime, scheduler);
+        const uint fixedAddress = 0x2000000;
+        const int length = 2 * LinuxConstants.PageSize;
+        var initialMemory = first.Process.Mem;
+        var address = initialMemory.Mmap(fixedAddress, length, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[live-demand-zero]", first.CPU);
+        Assert.Equal((ulong)fixedAddress, address);
+        var flags = sharedMm ? LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_SIGHAND :
+            (uint)Signal.SIGCHLD;
+        var second = await first.Clone((int)flags, 0, 0, 0, 0);
+        Assert.Equal(sharedMm, first.Process.Mem.AddressSpaceIdentity == second.Process.Mem.AddressSpaceIdentity);
+        if (remapped)
+        {
+            Assert.True(first.CPU.CopyToUser(address + 8, new byte[] { 0x5a, 0x5a, 0x5a, 0x5a }));
+            Assert.Equal(0x5a5a5a5au, NativeLoad(first.CPU, fixedAddress + 8));
+            Assert.Equal(0x5a5a5a5au, NativeLoad(second.CPU, fixedAddress + 8));
+            Assert.Equal(0, ProcessAddressSpaceSync.Munmap(initialMemory, first.CPU, address, length, first.Process));
+            Assert.Equal(address, initialMemory.Mmap(address, length, Protection.Read | Protection.Write,
+                MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[new-live-page]", first.CPU));
+        }
+        var secondAddress = !sharedMm ? address : address + (ulong)(samePage ? sizeof(uint) : LinuxConstants.PageSize);
+        var started = new ConcurrentDictionary<Engine, int>();
+        var installed = new ConcurrentDictionary<(VMAManager, ulong), IntPtr>();
+        var stored = new ConcurrentDictionary<Engine, uint>();
+        var priorValues = new ConcurrentBag<uint>();
+        var finalValues = new ConcurrentBag<uint>();
+        var loaded = new Dictionary<int, uint>();
+        var replays = 0;
+        var tasks = new[] { first, second };
+        Configure(first, address, secondAddress, 0x1234, sharedMm ? 0 : second.PID);
+        Configure(second, secondAddress, address, 0x1235, 0);
+        foreach (var group in tasks.GroupBy(task => task.Process.Mem))
+        {
+            var mm = group.Key;
+            mm.ParallelDemandZeroFault = (engine, page, completed) =>
+            {
+                if (completed)
+                {
+                    lock (mm.ParallelFaultGate)
+                    {
+                        Assert.True(mm.PageMapping.TryGet(page, out var pointer));
+                        Assert.True(installed.TryAdd((mm, page), pointer));
+                    }
+                    return;
+                }
+
+                Assert.False(mm.PageMapping.TryGet(page, out _));
+                Assert.True(started.TryAdd(engine, Environment.CurrentManagedThreadId));
+                Assert.True(bothFaulting.SignalAndWait(TimeSpan.FromSeconds(5)));
+            };
+        }
+        foreach (var group in tasks.GroupBy(task => task.Process.Syscalls))
+        {
+            group.Key.ParallelSyscallDispatching = (engine, operation) =>
+            {
+                if (operation != X86SyscallNumbers.getpid) return;
+                Assert.Equal(started[engine], Environment.CurrentManagedThreadId);
+                if (sharedMm) Assert.True(engine.CanReuseParallelFaultPage(engine.ReadArmRegister(10), write: true));
+                Span<byte> bytes = stackalloc byte[sizeof(uint)];
+                if (stored.ContainsKey(engine))
+                {
+                    Assert.True(competing);
+                    priorValues.Add((uint)engine.ReadArmRegister(13));
+                    Assert.True(bothRetried.SignalAndWait(TimeSpan.FromSeconds(5)));
+                    Assert.True(engine.TryCopyFromParallelGuest(address + 8, bytes));
+                    finalValues.Add(BinaryPrimitives.ReadUInt32LittleEndian(bytes));
+                    return;
+                }
+                Assert.True(engine.TryCopyFromParallelGuest(engine.ReadArmRegister(10), bytes));
+                Assert.True(stored.TryAdd(engine, BinaryPrimitives.ReadUInt32LittleEndian(bytes)));
+                Assert.True(bothRetried.SignalAndWait(TimeSpan.FromSeconds(5)));
+            };
+        }
+
+        scheduler.Run(10_000);
+
+        foreach (var task in tasks)
+        {
+            Assert.True(task.Exited, $"Task {task.TID} did not exit.");
+            Assert.True(task.ExitStatus == 42, $"Task {task.TID} exited with status {task.ExitStatus}.");
+            Assert.True(loaded.ContainsKey(task.TID), $"Task {task.TID} did not reach its exit syscall.");
+        }
+        Assert.Equal(0, replays);
+        Assert.Equal(2, started.Values.Distinct().Count());
+        var pages = sharedMm && samePage ? 1 : 2;
+        Assert.Equal(pages, installed.Values.Distinct().Count());
+        Assert.Equal(new uint[] { 0x1234, 0x1235 }, stored.Values.Order().ToArray());
+        Assert.Equal(sharedMm ? 0x1235u : 0x1234u, loaded[first.TID]);
+        Assert.Equal(sharedMm ? 0x1234u : 0x1235u, loaded[second.TID]);
+        if (competing)
+        {
+            Assert.Equal(2, priorValues.Count);
+            Assert.Contains(0u, priorValues);
+            Assert.Contains(priorValues, value => value is 0x1234 or 0x1235);
+            Assert.Equal(new uint[] { 0x2469, 0x2469 }, finalValues.ToArray());
+        }
+        Assert.Equal((long)pages, runtime.MemoryContext.BackingPagePool.GetParallelDemandZeroFaults());
+        Assert.Equal(sharedMm ? (long)pages : 0, runtime.MemoryContext.BackingPagePool.GetSharedParallelDemandZeroFaults());
+        Assert.Equal(default, runtime.MemoryContext.BackingPagePool.GetDemandZeroPreparationStats());
+
+        void Configure(FiberTask task, ulong ownAddress, ulong peerAddress, uint value, int waitFor)
+        {
+            var engine = task.CPU;
+            var mm = task.Process.Mem;
+            Assert.True(mm.PrefaultRange(engine.InstructionPointer & LinuxConstants.PageMask64,
+                LinuxConstants.PageSize, engine, false));
+            engine.WriteArmRegister(9, value);
+            engine.WriteArmRegister(10, ownAddress);
+            engine.WriteArmRegister(11, peerAddress);
+            engine.WriteArmRegister(14, address + 8);
+            if (!sharedMm) engine.WriteArmRegister(16, (ulong)waitFor);
+            var normalFault = engine.ExtendedFaultHandler!;
+            engine.InstallTaskFaultHandler((cpu, faultAddress, access) =>
+            {
+                if (faultAddress == ownAddress || faultAddress == peerAddress) Interlocked.Increment(ref replays);
+                return normalFault(cpu, faultAddress, access);
+            });
+            var normalInterrupt = engine.InterruptHandler!;
+            engine.InstallTaskInterruptHandler((cpu, vector) =>
+            {
+                if (cpu.ReadArmRegister(8) == 93)
+                {
+                    Span<byte> bytes = stackalloc byte[sizeof(uint)];
+                    Assert.True(cpu.CopyFromUser(ownAddress, bytes)); // owner sees promoted bindings
+                    Assert.Equal(value, BinaryPrimitives.ReadUInt32LittleEndian(bytes));
+                    loaded[task.TID] = (uint)cpu.ReadArmRegister(12);
+                }
+                return normalInterrupt(cpu, vector);
+            });
+        }
+
+        static unsafe uint NativeLoad(Engine engine, uint address)
+        {
+            uint value = 0;
+            X86Native.MemRead(engine.State, address, (byte*)&value, sizeof(uint));
+            return value;
+        }
+    }
+
+    [Fact]
+    public async Task CustomFaultCallbacksRunOnTheOwnerForAbsentPages()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        WriteProgram(runtime,
+        [
+            0xb9000149, // str w9, [x10]
+            0xd2800540, // mov x0, #42
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // svc #0 (exit)
+        ]);
+        var task = Start(runtime, scheduler);
+        var mm = task.Process.Mem;
+        var page = mm.Mmap(0, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous, null, 0, "[custom-fault-handler]", task.CPU);
+        var worker = await task.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                            LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        var owner = Environment.CurrentManagedThreadId;
+        var callbacks = 0;
+        foreach (var thread in new[] { task, worker })
+        {
+            var cpu = thread.CPU;
+            Assert.True(mm.PrefaultRange(cpu.InstructionPointer & LinuxConstants.PageMask64,
+                LinuxConstants.PageSize, cpu, false));
+            cpu.WriteArmRegister(9, 23);
+            cpu.WriteArmRegister(10, page);
+            var normalFault = cpu.ExtendedFaultHandler!;
+            cpu.ExtendedFaultHandler = (engine, address, access) =>
+            {
+                if (address == page)
+                {
+                    Assert.Equal(owner, Environment.CurrentManagedThreadId);
+                    ++callbacks;
+                }
+                return normalFault(engine, address, access);
+            };
+        }
+
+        scheduler.Run(10_000);
+
+        Assert.True(task.Exited);
+        Assert.True(worker.Exited);
+        Assert.Equal(42, task.ExitStatus);
+        Assert.Equal(42, worker.ExitStatus);
+        Assert.Equal(1, callbacks);
+        Assert.Equal(0L, runtime.MemoryContext.BackingPagePool.GetParallelDemandZeroFaults());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExistingZeroAndCowMappingsStillFaultOnTheOwner(bool cow)
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        WriteProgram(runtime,
+        [
+            0xb9000149, // str w9, [x10]
+            0xd2800540, // mov x0, #42
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // svc #0 (exit)
+        ]);
+        var parent = Start(runtime, scheduler);
+        var mm = parent.Process.Mem;
+        var address = mm.Mmap(0, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous, null, 0, "[existing-page-fault]", parent.CPU);
+        if (cow) Assert.True(parent.CPU.CopyToUser(address, new byte[] { 7 }));
+        else Assert.True(mm.PrefaultRange(address, LinuxConstants.PageSize, parent.CPU, false));
+        var child = await parent.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        Assert.True(mm.PageMapping.TryGet(address, out _));
+        Assert.True(child.Process.Mem.PageMapping.TryGet(address, out _));
+        var replays = 0;
+        var ownerThread = Environment.CurrentManagedThreadId;
+        Configure(parent, 23);
+        Configure(child, 31);
+
+        scheduler.Run(10_000);
+
+        Assert.True(parent.Exited);
+        Assert.True(child.Exited);
+        Assert.Equal(42, parent.ExitStatus);
+        Assert.Equal(42, child.ExitStatus);
+        Assert.True(replays >= 1);
+        Assert.Equal(0L, runtime.MemoryContext.BackingPagePool.GetParallelDemandZeroFaults());
+
+        void Configure(FiberTask task, uint value)
+        {
+            var cpu = task.CPU;
+            Assert.True(task.Process.Mem.PrefaultRange(cpu.InstructionPointer & LinuxConstants.PageMask64,
+                LinuxConstants.PageSize, cpu, false));
+            cpu.WriteArmRegister(9, value);
+            cpu.WriteArmRegister(10, address);
+            var fault = cpu.ExtendedFaultHandler!;
+            cpu.InstallTaskFaultHandler((engine, faultAddress, access) =>
+            {
+                if (faultAddress == address)
+                {
+                    Assert.Equal(ownerThread, Environment.CurrentManagedThreadId);
+                    ++replays;
+                }
+                return fault(engine, faultAddress, access);
+            });
+            var interrupt = cpu.InterruptHandler!;
+            cpu.InterruptHandler = (engine, vector) =>
+            {
+                Span<byte> bytes = stackalloc byte[sizeof(uint)];
+                Assert.True(engine.CopyFromUser(address, bytes));
+                Assert.Equal(value, BinaryPrimitives.ReadUInt32LittleEndian(bytes));
+                return interrupt(engine, vector);
+            };
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkersReserveAndInstallOnlyOneDemandZeroPagePerAddress(bool sameAddress)
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        using var bothReserved = new Barrier(2);
+        WriteProgram(runtime,
+        [
+            0xb9000149, // str w9, [x10]
+            0xd2800540, // mov x0, #42
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // svc #0 (exit)
+        ]);
+        var parent = Start(runtime, scheduler);
+        var child = await parent.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                            LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        var mm = parent.Process.Mem;
+        Assert.True(mm.PrefaultRange(
+            parent.CPU.InstructionPointer & LinuxConstants.PageMask64, LinuxConstants.PageSize, parent.CPU, false));
+        var first = mm.Mmap(0, 2 * LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous, null, 0, "[parallel-fault-test]", parent.CPU);
+        Assert.True(mm.PrefaultRange(first, 2 * LinuxConstants.PageSize, parent.CPU, false));
+        var second = sameAddress ? first : first + LinuxConstants.PageSize;
+        var reservations = new ConcurrentDictionary<ulong, (IntPtr Pointer, int Thread)>();
+        var installed = new Dictionary<ulong, IntPtr>();
+        mm.DemandZeroPageReserved = (page, pointer) =>
+        {
+            Assert.True(reservations.TryAdd(page, (pointer, Environment.CurrentManagedThreadId)));
+            Assert.Equal(HostPageKind.Zero, mm.PageMapping.TryGetBinding(page, out var binding)
+                ? binding?.Page?.HostPage.Kind : null);
+            if (!sameAddress) Assert.True(bothReserved.SignalAndWait(TimeSpan.FromSeconds(5)));
+        };
+        Configure(parent, first);
+        Configure(child, second);
+
+        scheduler.Run(10_000);
+
+        Assert.Equal(42, parent.ExitStatus);
+        Assert.Equal(42, child.ExitStatus);
+        Assert.True(parent.Exited);
+        Assert.True(child.Exited);
+        Assert.Equal(sameAddress ? 1 : 2, reservations.Count);
+        Assert.Equal(reservations.Count, installed.Count);
+        foreach (var (page, entry) in reservations) Assert.Equal(entry.Pointer, installed[page]);
+        if (!sameAddress) Assert.NotEqual(reservations[first].Thread, reservations[second].Thread);
+        Assert.Equal(new DemandZeroPreparationStats(reservations.Count, reservations.Count, 0),
+            runtime.MemoryContext.BackingPagePool.GetDemandZeroPreparationStats());
+
+        void Configure(FiberTask task, ulong address)
+        {
+            task.CPU.WriteArmRegister(9, 0x1234);
+            task.CPU.WriteArmRegister(10, address);
+            var interrupt = task.CPU.InterruptHandler!;
+            task.CPU.InterruptHandler = (engine, vector) =>
+            {
+                Assert.True(mm.PageMapping.TryGet(address, out var pointer));
+                installed[address] = pointer;
+                Span<byte> content = stackalloc byte[16];
+                Assert.True(engine.CopyFromUser(address, content));
+                Assert.Equal(0x1234u, BinaryPrimitives.ReadUInt32LittleEndian(content));
+                Assert.All(content[4..].ToArray(), value => Assert.Equal(0, value));
+                return interrupt(engine, vector);
+            };
+        }
+    }
+
+    [Fact]
+    public async Task OwnerRemapDiscardsOldReservationBeforeRetryingWithTheNewVma()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        WriteProgram(runtime,
+        [
+            0xd4000001, // svc #0 (first task asks the owner to remap)
+            0xb9000149, // str w9, [x10] (second task starts here)
+            0xd2800540, // mov x0, #42
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // svc #0 (exit)
+        ]);
+        var parent = Start(runtime, scheduler);
+        var child = await parent.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                            LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        var mm = parent.Process.Mem;
+        Assert.True(mm.PrefaultRange(parent.CPU.InstructionPointer & LinuxConstants.PageMask64,
+            LinuxConstants.PageSize, parent.CPU, false));
+        var address = mm.Mmap(0, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous, null, 0, "[old-zero-page]", parent.CPU);
+        Assert.True(mm.PrefaultRange(address, LinuxConstants.PageSize, parent.CPU, false));
+        var firstVma = mm.FindVmArea(address);
+        var pool = runtime.MemoryContext.BackingPagePool;
+        pool.MemoryQuotaBytes = runtime.MemoryContext.GetTotalTrackedBytes() + LinuxConstants.PageSize;
+        child.CPU.InstructionPointer += 4;
+        child.CPU.WriteArmRegister(9, 0x1234);
+        child.CPU.WriteArmRegister(10, address);
+        parent.CPU.WriteArmRegister(8, 172); // getpid
+        var interrupt = parent.CPU.InterruptHandler!;
+        var remapped = false;
+        parent.CPU.InterruptHandler = (engine, vector) =>
+        {
+            if (engine.ReadArmRegister(8) == 172)
+            {
+                Assert.Equal(1, pool.GetDemandZeroPreparationStats().Prepared);
+                Assert.Equal(0, ProcessAddressSpaceSync.Munmap(mm, engine, address, LinuxConstants.PageSize,
+                    parent.Process));
+                Assert.Equal(address, mm.Mmap(address, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+                    MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[new-zero-page]", engine));
+                Assert.NotSame(firstVma, mm.FindVmArea(address));
+                engine.InstructionPointer += 4;
+                remapped = true;
+            }
+            return interrupt(engine, vector);
+        };
+
+        scheduler.Run(10_000);
+
+        Assert.True(remapped);
+        Assert.True(parent.Exited);
+        Assert.True(child.Exited);
+        Assert.Equal(42, child.ExitStatus);
+        Assert.Equal(new DemandZeroPreparationStats(1, 0, 1), pool.GetDemandZeroPreparationStats());
+    }
+
+    [Fact]
+    public async Task WorkerDemandZeroReservationsRespectQuotaAndYieldToOwnerAllocation()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        using var start = new Barrier(2);
+        WriteProgram(runtime, [0xd2800540, 0xd2800ba8, 0xd4000001]);
+        var task = Start(runtime, scheduler);
+        var mm = task.Process.Mem;
+        var page = mm.Mmap(0, 2 * LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous, null, 0, "[parallel-quota-test]", task.CPU);
+        var pool = runtime.MemoryContext.BackingPagePool;
+        var before = runtime.MemoryContext.GetTotalTrackedBytes();
+        pool.MemoryQuotaBytes = before + LinuxConstants.PageSize;
+
+        var reservations = await Task.WhenAll(Reserve(page), Reserve(page + LinuxConstants.PageSize));
+        var reservation = Assert.Single(reservations.OfType<VMAManager.PreparedDemandZeroPage>());
+        try
+        {
+            Assert.Equal(before + LinuxConstants.PageSize, runtime.MemoryContext.GetTotalTrackedBytes());
+            Assert.True(pool.TryAllocAnonPageMayFail(out var owned, AllocationClass.Anonymous));
+            try
+            {
+                Assert.False(reservation.TryTake(out _));
+                Assert.Equal(before + LinuxConstants.PageSize, runtime.MemoryContext.GetTotalTrackedBytes());
+            }
+            finally
+            {
+                BackingPageHandle.Release(ref owned);
+            }
+        }
+        finally
+        {
+            reservation.Discard();
+        }
+        Assert.Equal(before, runtime.MemoryContext.GetTotalTrackedBytes());
+
+        Task<VMAManager.PreparedDemandZeroPage?> Reserve(ulong address) => Task.Factory.StartNew(() =>
+        {
+            Assert.True(start.SignalAndWait(TimeSpan.FromSeconds(5)));
+            return mm.TryPrepareDemandZeroPage(address);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    [Fact]
+    public async Task ParallelClockAndTaskSyscallsOverlapAndPreserveAArch64Abi()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        using var bothClocksEntered = new Barrier(2);
+        WriteProgram(runtime,
+        [
+            0xd2800e28, // mov x8, #113 (clock_gettime)
+            0xd4000001, // svc #0
+            0xaa0003e9, // mov x9, x0
+            0xf940028a, // ldr x10, [x20]
+            0xd2800f08, // mov x8, #120 (sched_getscheduler)
+            0xaa0e03e0, // mov x0, x14
+            0xd4000001, // svc #0
+            0xeb0f001f, // cmp x0, x15
+            0x540000a1, // b.ne failure
+            0xb5000089, // cbnz x9, failure
+            0xb400006a, // cbz x10, failure
+            0xd2800540, // mov x0, #42
+            0x14000002, // b exit
+            0xd2800020, // failure: mov x0, #1
+            0xd2800ba8, // exit: mov x8, #93
+            0xd4000001  // svc #0
+        ]);
+        var parent = Start(runtime, scheduler);
+        var child = await parent.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                            LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        const ulong highAddress = 1UL << 36;
+        var page = parent.Process.Mem.Mmap(highAddress, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous | MapFlags.FixedNoReplace, null, 0, "[clock-test]", parent.CPU);
+        Assert.Equal(highAddress, page);
+        Assert.True(parent.CPU.CopyToUser(page, new byte[32]));
+
+        Configure(parent, page, child.TID, LinuxConstants.SCHED_OTHER);
+        Configure(child, page + 16, -1, -(int)Errno.ESRCH);
+
+        var clockThreads = new ConcurrentDictionary<int, int>();
+        var taskLookups = new ConcurrentDictionary<int, int>();
+        var syscalls = parent.Process.Syscalls;
+        syscalls.ParallelSyscallDispatching = (engine, operation) =>
+        {
+            var task = (FiberTask)engine.Owner!;
+            Assert.Same(engine, syscalls.CurrentSyscallEngine);
+            Assert.Same(task, scheduler.CurrentTask);
+            Assert.Same(task.Process, scheduler.GetProcess(task.PID));
+            if (operation == X86SyscallNumbers.clock_gettime64)
+            {
+                clockThreads[task.TID] = Environment.CurrentManagedThreadId;
+                Assert.True(bothClocksEntered.SignalAndWait(TimeSpan.FromSeconds(5)));
+            }
+            else if (operation == X86SyscallNumbers.sched_getscheduler)
+                taskLookups[task.TID] = Environment.CurrentManagedThreadId;
+        };
+
+        scheduler.Run(10_000);
+
+        Assert.True(parent.Exited);
+        Assert.True(child.Exited);
+        Assert.Equal(42, parent.ExitStatus);
+        Assert.Equal(42, child.ExitStatus);
+        Assert.Equal(2, clockThreads.Count);
+        Assert.NotEqual(clockThreads[parent.TID], clockThreads[child.TID]);
+        Assert.Equal(clockThreads.OrderBy(pair => pair.Key), taskLookups.OrderBy(pair => pair.Key));
+
+        static void Configure(FiberTask task, ulong address, int pid, int expected)
+        {
+            task.CPU.WriteArmRegister(0, LinuxConstants.CLOCK_REALTIME);
+            task.CPU.WriteArmRegister(1, address);
+            task.CPU.WriteArmRegister(14, unchecked((ulong)(long)pid));
+            task.CPU.WriteArmRegister(15, unchecked((ulong)(long)expected));
+            task.CPU.WriteArmRegister(20, address);
+        }
+    }
+
+    [Fact]
+    public async Task ParallelPrivateFutexSkipsUnmatchedWakesAndOwnerClaimsOneGuestWaiter()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        using var bothWakesEntered = new Barrier(2);
+        var timeout = scheduler.ScheduleTimer(8_000, () => scheduler.Running = false);
+        WriteProgram(runtime,
+        [
+            0xd2800c48, // mov x8, #98 (futex)
+            0xd4000001, // svc #0
+            0xb50000a0, // cbnz x0, exit
+            0xb400008f, // cbz x15, exit (the waiter only calls futex once)
+            0xaa1403e0, // mov x0, x20 (address of the parked waiter)
+            0xd2800025, // mov x5, #1 (matching bitset)
+            0xd4000001, // svc #0
+            0xd2800ba8, // mov x8, #93 (exit with futex result)
+            0xd4000001  // svc #0
+        ]);
+        var waiter = Start(runtime, scheduler);
+        const int thread = (int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD | LinuxConstants.CLONE_SIGHAND);
+        var first = await waiter.Clone(thread, 0, 0, 0, 0);
+        var second = await waiter.Clone(thread, 0, 0, 0, 0);
+        var mem = waiter.Process.Mem;
+        var address = mem.Mmap(0, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Anonymous, null, 0, "[futex-test]", waiter.CPU);
+        Assert.True(mem.PrefaultRange(waiter.CPU.InstructionPointer & LinuxConstants.PageMask64,
+            LinuxConstants.PageSize, waiter.CPU, false));
+        Assert.True(waiter.CPU.CopyToUser(address, new byte[8]));
+        var key = FutexKey.Private(mem, address, 0);
+        var syscalls = waiter.Process.Syscalls;
+        SetFutex(waiter, address, LinuxConstants.FUTEX_WAIT_BITSET, value: 0);
+        SetFutex(first, address, LinuxConstants.FUTEX_WAKE_BITSET, value: 1);
+        SetFutex(second, address + 4, LinuxConstants.FUTEX_WAKE_BITSET, value: 1);
+        first.Status = FiberTaskStatus.Waiting;
+        second.Status = FiberTaskStatus.Waiting;
+
+        var interrupt = waiter.CPU.InterruptHandler!;
+        waiter.CPU.InterruptHandler = (engine, vector) =>
+        {
+            var number = engine.ReadArmRegister(8);
+            var result = interrupt(engine, vector);
+            if (number == 98)
+            {
+                Assert.Equal(1, syscalls.Futex.GetWaiterCount(key));
+                scheduler.ScheduleLocal(first);
+                scheduler.ScheduleLocal(second);
+            }
+            return result;
+        };
+        var wakeThreads = new ConcurrentDictionary<int, int>();
+        syscalls.ParallelSyscallDispatching = (engine, operation) =>
+        {
+            if (operation != X86SyscallNumbers.futex_time64 || engine.ReadArmRegister(5) != 2) return;
+            var task = Assert.IsType<FiberTask>(engine.Owner);
+            Assert.True(wakeThreads.TryAdd(task.TID, Environment.CurrentManagedThreadId));
+            Assert.True(bothWakesEntered.SignalAndWait(TimeSpan.FromSeconds(5)));
+        };
+
+        scheduler.Run(10_000);
+        timeout.Cancel();
+
+        Assert.True(waiter.Exited);
+        Assert.Equal(0, waiter.ExitStatus);
+        Assert.True(first.Exited);
+        Assert.True(second.Exited);
+        Assert.Equal(new[] { 0, 1 }, new[] { first.ExitStatus, second.ExitStatus }.Order());
+        Assert.Equal(2, wakeThreads.Count);
+        Assert.NotEqual(wakeThreads[first.TID], wakeThreads[second.TID]);
+        Assert.Equal(0, syscalls.Futex.GetWaiterCount(key));
+
+        void SetFutex(FiberTask task, ulong word, int operation, ulong value)
+        {
+            task.CPU.WriteArmRegister(0, word);
+            task.CPU.WriteArmRegister(1, (uint)(operation | LinuxConstants.FUTEX_PRIVATE_FLAG));
+            task.CPU.WriteArmRegister(2, value);
+            task.CPU.WriteArmRegister(3, 0);
+            task.CPU.WriteArmRegister(4, 0);
+            task.CPU.WriteArmRegister(5, value == 0 ? 1UL : 2UL);
+            task.CPU.WriteArmRegister(15, value);
+            task.CPU.WriteArmRegister(20, address);
+        }
+    }
+
+    [Fact]
+    public async Task ParallelRegistryReadersSeeTaskAndProcessRetirementAtTheNextRound()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        WriteProgram(runtime,
+        [
+            0xd2800f08, // mov x8, #120 (sched_getscheduler)
+            0xaa0e03e0, // mov x0, x14
+            0xd4000001, // svc #0
+            0xaa0003e9, // mov x9, x0
+            0xb400000d, // cbz x13, . (wait for the owner to retire the target)
+            0xd2800f08, // mov x8, #120
+            0xaa0e03e0, // mov x0, x14
+            0xd4000001, // svc #0
+            0xb400000c, // cbz x12, . (keep both readers runnable until both have looked up the target)
+            0xeb0f001f, // cmp x0, x15
+            0x54000081, // b.ne failure
+            0xb5000069, // cbnz x9, failure
+            0xd2800540, // mov x0, #42
+            0x14000002, // b exit
+            0xd2800020, // failure: mov x0, #1
+            0xd2800ba8, // exit: mov x8, #93
+            0xd4000001  // svc #0
+        ]);
+        var parent = Start(runtime, scheduler);
+        var child = await parent.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                            LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        var target = await parent.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        target.Status = FiberTaskStatus.Waiting;
+        target.ExecutionMode = TaskExecutionMode.Stopped;
+        Assert.Same(target.CPU, target.Process.Syscalls.CurrentSyscallEngine);
+        Assert.True(parent.Process.Mem.PrefaultRange(parent.CPU.InstructionPointer & LinuxConstants.PageMask64,
+            LinuxConstants.PageSize, parent.CPU, false));
+        foreach (var task in new[] { parent, child })
+        {
+            task.CPU.WriteArmRegister(12, 0);
+            task.CPU.WriteArmRegister(13, 0);
+            task.CPU.WriteArmRegister(14, (ulong)target.TID);
+            task.CPU.WriteArmRegister(15, unchecked((ulong)-(long)Errno.ESRCH));
+        }
+
+        var lookups = new ConcurrentDictionary<int, int>();
+        var beforeRetirement = 0;
+        var afterRetirement = 0;
+        var retired = false;
+        parent.Process.Syscalls.ParallelSyscallDispatching = (engine, operation) =>
+        {
+            if (operation != X86SyscallNumbers.sched_getscheduler) return;
+            var task = (FiberTask)engine.Owner!;
+            var visit = lookups.AddOrUpdate(task.TID, 1, static (_, count) => count + 1);
+            if (visit == 1)
+            {
+                Assert.Same(target, scheduler.GetTask(target.TID));
+                Assert.Same(target.Process, scheduler.GetProcess(target.PID));
+                if (Interlocked.Increment(ref beforeRetirement) == 2)
+                    scheduler.ScheduleFromAnyThread(() =>
+                    {
+                        Assert.True(scheduler.UnregisterProcess(target.PID));
+                        scheduler.CleanupDeadProcess(target.Process);
+                        retired = target.IsRetiring;
+                        parent.CPU.WriteArmRegister(13, 1);
+                        child.CPU.WriteArmRegister(13, 1);
+                    }, null, urgent: true);
+            }
+            else
+            {
+                Assert.Equal(2, visit);
+                Assert.Null(scheduler.GetTask(target.TID));
+                Assert.Null(scheduler.GetProcess(target.PID));
+                if (Interlocked.Increment(ref afterRetirement) == 2)
+                    scheduler.ScheduleFromAnyThread(() =>
+                    {
+                        parent.CPU.WriteArmRegister(12, 1);
+                        child.CPU.WriteArmRegister(12, 1);
+                    }, null, urgent: true);
+            }
+        };
+
+        scheduler.Run(10_000);
+
+        Assert.True(retired);
+        Assert.True(parent.Exited);
+        Assert.True(child.Exited);
+        Assert.Equal(42, parent.ExitStatus);
+        Assert.Equal(42, child.ExitStatus);
+        Assert.Equal(2, lookups[parent.TID]);
+        Assert.Equal(2, lookups[child.TID]);
+    }
+
+    [Fact]
+    public async Task AddressSpaceChangedDuringPreparationIsSynchronizedBeforeDispatch()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        WriteImage(runtime, "program", Elf64Image.Create());
+        var parent = Start(runtime, scheduler);
+        var child = await parent.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                            LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        var memory = parent.Process.Mem;
+        long changedSequence = 0;
+        long observedSequence = 0;
+
+        child.Continuation = () =>
+        {
+            // The parent's first preparation already synchronized this address space.
+            changedSequence = memory.BumpCodeCacheSequence();
+            memory.RecordCodeCacheResetRange(changedSequence, Elf64Image.VirtualAddress, LinuxConstants.PageSize);
+            child.ExecutionMode = TaskExecutionMode.RunningGuest;
+            scheduler.Schedule(child);
+        };
+        var interrupt = parent.CPU.InterruptHandler!;
+        parent.CPU.InterruptHandler = (engine, vector) =>
+        {
+            observedSequence = engine.AddressSpaceCodeCacheSequenceSeen;
+            return interrupt(engine, vector);
+        };
+
+        scheduler.Run(5_000);
+
+        Assert.True(parent.Exited);
+        Assert.True(child.Exited);
+        Assert.NotEqual(0, changedSequence);
+        Assert.Equal(changedSequence, observedSequence);
+    }
+
+    [Fact]
+    public async Task SharedAddressSpaceUsesDistinctHostThreadsAndOwnerThreadServices()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        var image = Elf64Image.Create();
+        uint[] instructions =
+        [
+            0xd2801508, // mov x8, #168
+            0xd4000001, // svc #0 (getcpu)
+            0x889ffd49, // stlr w9, [x10]
+            0x88dffd6c, // ldar w12, [x11]
+            0x34ffffec, // cbz w12, back to ldar
+            0xd2800540, // mov x0, #42
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // svc #0 (exit)
+        ];
+        for (var index = 0; index < instructions.Length; ++index)
+            BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan((int)Elf64Image.EntryOffset + index * 4),
+                instructions[index]);
+        WriteImage(runtime, "program", image);
+        var parent = Start(runtime, scheduler);
+        var child = await parent.Clone((int)(LinuxConstants.CLONE_VM | LinuxConstants.CLONE_THREAD |
+                                            LinuxConstants.CLONE_SIGHAND), 0, 0, 0, 0);
+        Assert.Same(parent.Process.Mem, child.Process.Mem);
+
+        var flags = parent.Process.Mem.Mmap(0, 2 * LinuxConstants.PageSize,
+            Protection.Read | Protection.Write, MapFlags.Private | MapFlags.Anonymous,
+            null, 0, "[smp-test]", parent.CPU);
+        var results = flags + LinuxConstants.PageSize;
+        var svcThreads = new List<int>();
+        var faultThreads = new List<int>();
+        var observations = new List<(uint Cpu, int HostThread)>();
+        Configure(parent, flags, flags + 4, results);
+        Configure(child, flags + 4, flags, results + 4);
+
+        var serviceThread = Environment.CurrentManagedThreadId;
+        scheduler.Run(5_000);
+
+        Assert.True(parent.Exited);
+        Assert.True(child.Exited);
+        Assert.Equal(42, parent.ExitStatus);
+        Assert.Equal(42, child.ExitStatus);
+        Assert.Equal(4, svcThreads.Count);
+        Assert.All(svcThreads, thread => Assert.Equal(serviceThread, thread));
+        Assert.NotEmpty(faultThreads);
+        Assert.All(faultThreads, thread => Assert.Equal(serviceThread, thread));
+        Assert.Equal(new uint[] { 0, 1 }, observations.Select(observation => observation.Cpu));
+        Assert.Equal(serviceThread, observations[0].HostThread);
+        Assert.NotEqual(serviceThread, observations[1].HostThread);
+
+        void Configure(FiberTask task, ulong ownFlag, ulong otherFlag, ulong resultAddress)
+        {
+            task.CPU.WriteArmRegister(0, resultAddress);
+            task.CPU.WriteArmRegister(1, 0);
+            task.CPU.WriteArmRegister(9, 1);
+            task.CPU.WriteArmRegister(10, ownFlag);
+            task.CPU.WriteArmRegister(11, otherFlag);
+            var interrupt = task.CPU.InterruptHandler!;
+            task.CPU.InterruptHandler = (engine, vector) =>
+            {
+                svcThreads.Add(Environment.CurrentManagedThreadId);
+                var number = engine.ReadArmRegister(8);
+                var handled = interrupt(engine, vector);
+                if (number == 168)
+                {
+                    Span<byte> cpu = stackalloc byte[sizeof(uint)];
+                    Assert.True(engine.CopyFromUser(resultAddress, cpu));
+                    observations.Add((BinaryPrimitives.ReadUInt32LittleEndian(cpu), task.LastGuestHostThreadId));
+                }
+                return handled;
+            };
+            var fault = task.CPU.ExtendedFaultHandler!;
+            task.CPU.ExtendedFaultHandler = (engine, address, access) =>
+            {
+                if (address < results)
+                    faultThreads.Add(Environment.CurrentManagedThreadId);
+                return fault(engine, address, access);
+            };
+        }
+    }
+
+    [Fact]
+    public async Task ParallelWriteFaultCanPatchExecutableCodeInAnotherAddressSpace()
+    {
+        using var runtime = CreateRuntime();
+        using var scheduler = new KernelScheduler(2);
+        var image = Elf64Image.Create();
+        uint[] instructions =
+        [
+            0xb9000149, // str w9, [x10]
+            0xd2800540, // mov x0, #42
+            0xd2800ba8, // mov x8, #93
+            0xd4000001, // svc #0 (exit)
+            0xd63f0140, // blr x10
+            0x34ffffe0, // cbz w0, back to blr
+            0xd2800ba8, // mov x8, #93
+            0xd4000001  // svc #0 (exit)
+        ];
+        for (var index = 0; index < instructions.Length; ++index)
+            BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan((int)Elf64Image.EntryOffset + index * 4),
+                instructions[index]);
+        WriteImage(runtime, "program", image);
+
+        var writer = Start(runtime, scheduler);
+        var shared = writer.Process.Mem.Mmap(0, LinuxConstants.PageSize, Protection.Read | Protection.Write,
+            MapFlags.Shared | MapFlags.Anonymous, null, 0, "[shared-code]", writer.CPU);
+        var function = new byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(function, 0x52800000); // mov w0, #0
+        BinaryPrimitives.WriteUInt32LittleEndian(function.AsSpan(4), 0xd65f03c0); // ret
+        Assert.True(writer.CPU.CopyToUser(shared, function));
+
+        var reader = await writer.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        Assert.NotSame(writer.Process.Mem, reader.Process.Mem);
+        Assert.Equal(0, ProcessAddressSpaceSync.Mprotect(reader.Process.Mem, reader.CPU,
+            shared, LinuxConstants.PageSize, Protection.Read | Protection.Exec, reader.Process));
+        Assert.Contains(shared, writer.Process.Mem.SnapshotTbWpPages());
+
+        writer.CPU.WriteArmRegister(9, 0x52800540); // mov w0, #42
+        writer.CPU.WriteArmRegister(10, shared);
+        reader.CPU.WriteArmRegister(10, shared);
+        reader.CPU.InstructionPointer = writer.CPU.InstructionPointer + 16;
+
+        scheduler.Run(2_000);
+
+        Assert.True(writer.Exited);
+        Assert.True(reader.Exited);
+        Assert.Equal(42, writer.ExitStatus);
+        Assert.Equal(42, reader.ExitStatus);
+    }
+
+    private static void WriteProgram(KernelRuntime runtime, uint[] instructions)
+    {
+        var image = Elf64Image.Create();
+        var codeEnd = Elf64Image.EntryOffset + (uint)instructions.Length * sizeof(uint);
+        BinaryPrimitives.WriteUInt64LittleEndian(image.AsSpan(Elf64Image.ProgramHeaderOffset + 32),
+            Math.Max((ulong)Elf64Image.FileSize, codeEnd));
+        for (var index = 0; index < instructions.Length; ++index)
+            BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan((int)Elf64Image.EntryOffset + index * 4),
+                instructions[index]);
+        WriteImage(runtime, "program", image);
+    }
+#endif
+
     [Fact]
     public void ProcessEntry_Uses64BitVectorsAndRunsTheInterpreter()
     {

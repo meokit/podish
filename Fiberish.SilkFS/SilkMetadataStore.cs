@@ -43,7 +43,8 @@ public sealed class SilkMetadataStore
     public static ReadOnlySpan<byte> OpaqueMarkerNameBytes => ".wh..wh..opq"u8;
 
     private static readonly byte[] SchemaVersionUtf8 = "3"u8.ToArray();
-    private static int _sqliteInit;
+    private static readonly Lock SqliteInitLock = new();
+    private static bool _sqliteInitialized;
     private readonly string _dbPath;
 
     public SilkMetadataStore(string dbPath)
@@ -120,28 +121,24 @@ public sealed class SilkMetadataStore
 
     private static void EnsureSqliteProviderInitialized()
     {
-        if (Volatile.Read(ref _sqliteInit) == 2)
+        if (Volatile.Read(ref _sqliteInitialized))
             return;
 
-        if (Interlocked.CompareExchange(ref _sqliteInit, 1, 0) == 0)
+        lock (SqliteInitLock)
         {
+            if (_sqliteInitialized)
+                return;
+
             try
             {
                 raw.SetProvider(new SQLite3Provider_sqlite3());
-                Volatile.Write(ref _sqliteInit, 2);
             }
-            catch
+            catch (DllNotFoundException) when (OperatingSystem.IsWindows())
             {
-                Volatile.Write(ref _sqliteInit, 0);
-                throw;
+                raw.SetProvider(new SQLite3Provider_winsqlite3());
             }
-
-            return;
+            Volatile.Write(ref _sqliteInitialized, true);
         }
-
-        var spinner = new SpinWait();
-        while (Volatile.Read(ref _sqliteInit) != 2)
-            spinner.SpinOnce();
     }
 
     internal static long GetUnixTimeNanoseconds()

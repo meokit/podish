@@ -4,6 +4,9 @@
 #include <bit>
 #include <cstring>
 #include <functional>
+#if FIBERCPU_AARCH64_SMP
+#include "arm_shared_memory.h"
+#endif
 #include "types.h"
 
 namespace fiberish::mem {
@@ -37,6 +40,24 @@ struct DispatchStats {
 
 using MicroTlbAbiWord = uint64_t;
 inline constexpr uint32_t kInvalidMicroTlbTag = std::numeric_limits<uint32_t>::max();
+
+// The sign bit makes a shared tag fail the direct signed VPN comparison,
+// including when the guest address is outside the supported virtual range.
+inline constexpr uint32_t ArmSharedAccessBit = 1u << 31;
+#if FIBERCPU_AARCH64_SMP
+inline constexpr uint32_t ArmSharedSlowBit = 1u << 30;
+static_assert(ArmPageTag(ArmTaskSize - 1) < ArmSharedSlowBit);
+
+inline constexpr bool ArmSharedAccess(uint32_t encoded) {
+    return (encoded & ArmSharedAccessBit) != 0;
+}
+
+inline constexpr uint32_t ArmTlbPageTag(uint32_t encoded) {
+    return encoded == kInvalidMicroTlbTag ? encoded : encoded & ~(ArmSharedAccessBit | ArmSharedSlowBit);
+}
+#else
+inline constexpr uint32_t ArmTlbPageTag(uint32_t tag) { return tag; }
+#endif
 
 inline constexpr MicroTlbAbiWord PackMicroTlbTags(uint32_t tag_r, uint32_t tag_w) {
     return static_cast<MicroTlbAbiWord>(tag_r) | (static_cast<MicroTlbAbiWord>(tag_w) << 32);
@@ -151,13 +172,14 @@ public:
     // AArch64 packs the 27-bit VPN in each existing tag word.
     void flush_arm_page(uint32_t tag) {
         const size_t index = tag & TLB_INDEX_MASK;
-        if (read_tlb[index].ReadTag() == tag) read_tlb[index].invalidate();
-        if (write_tlb[index].WriteTag() == tag) write_tlb[index].invalidate();
+        if (ArmTlbPageTag(read_tlb[index].ReadTag()) == tag) read_tlb[index].invalidate();
+        if (ArmTlbPageTag(write_tlb[index].WriteTag()) == tag) write_tlb[index].invalidate();
         auto& exec_entry = exec_tlb[tag & (EXEC_TLB_ENTRIES - 1)];
         if (exec_entry.tag == tag) exec_entry.tag = kInvalidMicroTlbTag;
     }
 
-    void fill_arm(uint64_t address, HostAddr host_page, Property property) {
+    void fill_arm(uint64_t address, HostAddr host_page, Property property,
+                  [[maybe_unused]] bool shared_memory = true) {
         const uint32_t tag = ArmPageTag(address);
         const size_t index = tag & TLB_INDEX_MASK;
         const auto addend =
@@ -165,8 +187,18 @@ public:
         const bool readable = has_property(property, Property::Read);
         const bool writable = has_property(property, Property::Write | Property::Dirty) &&
                               !has_property(property, Property::ForceWriteSlow);
+        auto data_tag = tag;
+#if FIBERCPU_AARCH64_SMP
+        if (shared_memory || !has_property(property, Property::StableBacking)) {
+            data_tag |= ArmSharedAccessBit;
+            // An AArch64 guest page starts at a multiple of 16. Record the
+            // host eligibility once so the native handler only tests guest operand alignment.
+            if (!ArmNativeMemory(host_page, 0)) data_tag |= ArmSharedSlowBit;
+        }
+#endif
         const MicroTLB entry{
-            PackMicroTlbTags(readable ? tag : kInvalidMicroTlbTag, writable ? tag : kInvalidMicroTlbTag), addend};
+            PackMicroTlbTags(readable ? data_tag : kInvalidMicroTlbTag, writable ? data_tag : kInvalidMicroTlbTag),
+            addend};
         if (readable) read_tlb[index] = entry;
         if (writable) write_tlb[index] = entry;
         if (has_property(property, Property::Exec)) {

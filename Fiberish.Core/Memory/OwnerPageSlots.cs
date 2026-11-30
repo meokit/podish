@@ -1,5 +1,8 @@
 using Fiberish.Native;
 using Fiberish.VFS;
+#if FIBER_AARCH64_SMP
+using System.Collections.Concurrent;
+#endif
 
 namespace Fiberish.Memory;
 
@@ -42,6 +45,10 @@ internal sealed class OwnerPageSlots
     private readonly Action<int>? _pageCountChanged;
     private readonly Dictionary<uint, ResidentPageRecord> _pages;
     private int _pageCount;
+#if FIBER_AARCH64_SMP
+    private ConcurrentDictionary<uint, ImmutableResidentPage>? _immutableReadPages;
+    internal Action<uint>? ImmutableResidentPagePinned { get; set; }
+#endif
 
     internal OwnerPageSlots(MemoryRuntimeContext memoryContext, Func<uint, HostPageOwnerBinding> ownerBindingFactory,
         Action<uint, IntPtr, IntPtr>? pageBindingChanged = null,
@@ -56,6 +63,13 @@ internal sealed class OwnerPageSlots
     }
 
     public int PageCount => Volatile.Read(ref _pageCount);
+
+#if FIBER_AARCH64_SMP
+    internal void EnsureCapacityForFreshPage()
+    {
+        lock (_lock) _pages.EnsureCapacity(checked(_pages.Count + 1));
+    }
+#endif
 
     private static InstallBatchScratch GetInstallBatchScratch(int count)
     {
@@ -113,6 +127,166 @@ internal sealed class OwnerPageSlots
         }
     }
 
+#if FIBER_AARCH64_SMP
+    // The slot lock excludes eviction and replacement until the mapping
+    // reference holds the backing. The caller transfers that reference to the
+    // process mapping on success and releases it on failure.
+    internal bool TryRetainImmutableFilePageForMapping(uint pageIndex, out ResidentPageRecord page)
+    {
+        lock (_lock)
+        {
+            if (_pages.TryGetValue(pageIndex, out page) && page.HostPage.Kind == HostPageKind.PageCache &&
+                page.HostPage.IsPooledWithoutWriterAliasesWhileResident() &&
+                page.HostPage.TryAddMappingReference(backingRetained: true))
+                return true;
+
+            page = default;
+            return false;
+        }
+    }
+
+    // Only immutable file-layer content may use this reader. Page-table and
+    // reverse-map writers are still quiescent while layer reads use the lease.
+    internal unsafe bool TryCopyImmutableResidentPage(uint pageIndex, int offset, Span<byte> destination)
+    {
+        if ((uint)offset > LinuxConstants.PageSize || destination.Length > LinuxConstants.PageSize - offset)
+            return false;
+        var published = Volatile.Read(ref _immutableReadPages) ?? PublishImmutableReadPages();
+        if (!published.TryGetValue(pageIndex, out var entry) || !entry.TryBorrow()) return false;
+        try
+        {
+            ImmutableResidentPagePinned?.Invoke(pageIndex);
+            new ReadOnlySpan<byte>((byte*)entry.Ptr + offset, destination.Length).CopyTo(destination);
+            return true;
+        }
+        finally
+        {
+            entry.Return();
+        }
+    }
+
+    private ConcurrentDictionary<uint, ImmutableResidentPage> PublishImmutableReadPages()
+    {
+        lock (_lock)
+        {
+            if (_immutableReadPages is { } published) return published;
+            published = new ConcurrentDictionary<uint, ImmutableResidentPage>();
+            foreach (var (index, page) in _pages)
+                published[index] = new ImmutableResidentPage(page);
+            Volatile.Write(ref _immutableReadPages, published);
+            return published;
+        }
+    }
+
+    private void PublishImmutablePageLocked(uint index, ResidentPageRecord page)
+    {
+        if (_immutableReadPages is not { } published) return;
+        RetireImmutablePageLocked(index);
+        published[index] = new ImmutableResidentPage(page);
+    }
+
+    private void RetireImmutablePageLocked(uint index)
+    {
+        if (_immutableReadPages is not { } published || !published.TryGetValue(index, out var entry)) return;
+        entry.Retire();
+        published.TryRemove(index, out _);
+    }
+
+    private void DrainImmutablePageLocked(uint index)
+    {
+        if (_immutableReadPages?.TryGetValue(index, out var entry) == true)
+            entry.RetireAndDrain();
+    }
+
+    private sealed class ImmutableResidentPage(ResidentPageRecord record)
+    {
+        private readonly object _gate = new();
+        private int _readers;
+        private bool _retired;
+        private bool _hasRetirementPin;
+
+        internal IntPtr Ptr => record.Ptr;
+
+        internal bool TryBorrow()
+        {
+            lock (_gate)
+            {
+                if (_retired || !record.HostPage.IsPooledWithoutWriterAliasesWhileResident()) return false;
+                ++_readers;
+                return true;
+            }
+        }
+
+        internal void Return()
+        {
+            var unpin = false;
+            lock (_gate)
+            {
+                if (--_readers == 0 && _retired)
+                {
+                    unpin = _hasRetirementPin;
+                    _hasRetirementPin = false;
+                    Monitor.PulseAll(_gate);
+                }
+            }
+            if (unpin) record.HostPage.Unpin();
+        }
+
+        internal bool TryRetireForEviction()
+        {
+            lock (_gate)
+            {
+                if (_readers != 0) return false;
+                _retired = true;
+                return true;
+            }
+        }
+
+        internal void Retire()
+        {
+            lock (_gate)
+            {
+                if (_retired) return;
+                // The directory writer still owns the resident page here.
+                // Transfer one backing pin to the final borrower, if needed.
+                if (_readers > 0)
+                {
+                    if (!record.HostPage.TryPin())
+                        throw new InvalidOperationException("Borrowed resident page lost its backing.");
+                    _hasRetirementPin = true;
+                }
+                _retired = true;
+            }
+        }
+
+        internal void RetireAndDrain()
+        {
+            lock (_gate)
+            {
+                _retired = true;
+                while (_readers != 0) Monitor.Wait(_gate);
+            }
+        }
+    }
+#endif
+
+    private void SetPageLocked(uint index, ResidentPageRecord page)
+    {
+        _pages[index] = page;
+#if FIBER_AARCH64_SMP
+        PublishImmutablePageLocked(index, page);
+#endif
+    }
+
+    private bool RemovePageLocked(uint index, out ResidentPageRecord page)
+    {
+        if (!_pages.Remove(index, out page)) return false;
+#if FIBER_AARCH64_SMP
+        RetireImmutablePageLocked(index);
+#endif
+        return true;
+    }
+
     internal void CloneInto(OwnerPageSlots target, HostPageKind hostPageKind)
     {
         ArgumentNullException.ThrowIfNull(target);
@@ -132,7 +306,11 @@ internal sealed class OwnerPageSlots
                 {
                     var hostPage = target._memoryContext.HostPages.GetOrCreate(page.Ptr, hostPageKind);
                     hostPage.BindOwnerRoot(target._ownerBindingFactory(pageIndex));
-                    target._pages.Add(pageIndex, CreateVmPage(hostPage, null, null));
+                    var clonedPage = CreateVmPage(hostPage, null, null);
+                    target._pages.Add(pageIndex, clonedPage);
+#if FIBER_AARCH64_SMP
+                    target.PublishImmutablePageLocked(pageIndex, clonedPage);
+#endif
                     Touch(target._pages[pageIndex]);
                     clonedCount++;
                 }
@@ -162,7 +340,7 @@ internal sealed class OwnerPageSlots
 
             var ownerBinding = _ownerBindingFactory(pageIndex);
             hostPage.BindOwnerRoot(ownerBinding);
-            _pages[pageIndex] = CreateVmPage(hostPage, null, null);
+            SetPageLocked(pageIndex, CreateVmPage(hostPage, null, null));
             Touch(_pages[pageIndex]);
             if (oldPage == null)
                 pageCountDelta = 1;
@@ -207,7 +385,7 @@ internal sealed class OwnerPageSlots
             hostPage = EnsureHostPageRegistered(ptr, hostPageKind, ref backingHandle);
             var ownerBinding = _ownerBindingFactory(pageIndex);
             hostPage.BindOwnerRoot(ownerBinding);
-            _pages[pageIndex] = CreateVmPage(hostPage, null, null);
+            SetPageLocked(pageIndex, CreateVmPage(hostPage, null, null));
             Touch(_pages[pageIndex]);
             if (oldPage == null)
                 pageCountDelta = 1;
@@ -291,7 +469,7 @@ internal sealed class OwnerPageSlots
                     var record = pendingRecords[i]!;
                     record.Handle = handles[i];
                     var hostPage = hostPages[i];
-                    _pages[record.PageIndex] = CreateVmPage(hostPage, releaseOwner, record);
+                    SetPageLocked(record.PageIndex, CreateVmPage(hostPage, releaseOwner, record));
                     finalPointers[pendingInputIndices[i]] = hostPage.Ptr;
                     inserted[pendingInputIndices[i]] = true;
                 }
@@ -337,7 +515,7 @@ internal sealed class OwnerPageSlots
             hostPage = EnsureHostPageRegistered(ptr, hostPageKind, ref backingHandle);
             var ownerBinding = _ownerBindingFactory(pageIndex);
             hostPage.BindOwnerRoot(ownerBinding);
-            _pages[pageIndex] = CreateVmPage(hostPage, releaseOwner, releaseRecord);
+            SetPageLocked(pageIndex, CreateVmPage(hostPage, releaseOwner, releaseRecord));
             Touch(_pages[pageIndex]);
             inserted = true;
             pageCountDelta = 1;
@@ -428,7 +606,7 @@ internal sealed class OwnerPageSlots
             hostPage = EnsureHostPageRegistered(ptr, hostPageKind, ref backingPageHandle);
             var ownerBinding = _ownerBindingFactory(pageIndex);
             hostPage.BindOwnerRoot(ownerBinding);
-            _pages[pageIndex] = CreateVmPage(hostPage, null, null);
+            SetPageLocked(pageIndex, CreateVmPage(hostPage, null, null));
             Touch(_pages[pageIndex]);
             isNew = true;
             pageCountDelta = 1;
@@ -561,11 +739,19 @@ internal sealed class OwnerPageSlots
             var tailBytes = (int)(size % LinuxConstants.PageSize);
 
             if (tailBytes > 0 && _pages.TryGetValue(keepPageIndex, out var tailPage))
+            {
+#if FIBER_AARCH64_SMP
+                DrainImmutablePageLocked(keepPageIndex);
+#endif
                 unsafe
                 {
                     var span = new Span<byte>((void*)tailPage.Ptr, LinuxConstants.PageSize);
                     span[tailBytes..].Clear();
                 }
+#if FIBER_AARCH64_SMP
+                PublishImmutablePageLocked(keepPageIndex, tailPage);
+#endif
+            }
 
             var removeFrom = tailBytes == 0 ? keepPageIndex : keepPageIndex + 1;
             if (_pages.Count == 0) return;
@@ -581,7 +767,7 @@ internal sealed class OwnerPageSlots
 
             if (toRelease == null) return;
             foreach (var (pageIndex, _) in toRelease)
-                _pages.Remove(pageIndex);
+                RemovePageLocked(pageIndex, out _);
             pageCountDelta = -toRelease.Count;
         }
 
@@ -726,9 +912,14 @@ internal sealed class OwnerPageSlots
             if (entry.Dirty) return false;
             if (entry.MapCount > 0 || entry.PinCount > 0) return false;
             if (entry.HostPage.OwnerResidentCount > 1) return false;
+#if FIBER_AARCH64_SMP
+            if (_immutableReadPages?.TryGetValue(pageIndex, out var published) == true &&
+                !published.TryRetireForEviction())
+                return false;
+#endif
 
             page = entry;
-            _pages.Remove(pageIndex);
+            RemovePageLocked(pageIndex, out _);
             pageCountDelta = -1;
         }
 
@@ -742,7 +933,11 @@ internal sealed class OwnerPageSlots
         ResidentPageRecord pageRecord;
         lock (_lock)
         {
-            if (!_pages.Remove(sourcePageIndex, out pageRecord))
+#if FIBER_AARCH64_SMP
+            // Moving may make the same backing writable under a new owner.
+            DrainImmutablePageLocked(sourcePageIndex);
+#endif
+            if (!RemovePageLocked(sourcePageIndex, out pageRecord))
                 return false;
             ApplyPageCountDelta(-1);
             _pageBindingChanged?.Invoke(sourcePageIndex, pageRecord.Ptr, IntPtr.Zero);
@@ -764,7 +959,7 @@ internal sealed class OwnerPageSlots
             {
                 lock (_lock)
                 {
-                    _pages[sourcePageIndex] = pageRecord;
+                    SetPageLocked(sourcePageIndex, pageRecord);
                     ApplyPageCountDelta(1);
                     _pageBindingChanged?.Invoke(sourcePageIndex, IntPtr.Zero, pageRecord.Ptr);
                 }
@@ -789,7 +984,8 @@ internal sealed class OwnerPageSlots
 
         lock (targetSlots._lock)
         {
-            targetSlots._pages[targetPageIndex] = CreateVmPage(hostPage, pageRecord.MappingReleaseOwner, pageRecord.MappingReleaseRecord);
+            targetSlots.SetPageLocked(targetPageIndex,
+                CreateVmPage(hostPage, pageRecord.MappingReleaseOwner, pageRecord.MappingReleaseRecord));
             Touch(targetSlots._pages[targetPageIndex]);
             targetSlots.ApplyPageCountDelta(1);
             targetSlots._pageBindingChanged?.Invoke(targetPageIndex, IntPtr.Zero, pageRecord.Ptr);
@@ -819,7 +1015,7 @@ internal sealed class OwnerPageSlots
 
             if (toRelease == null) return 0;
             foreach (var (pageIndex, _) in toRelease)
-                _pages.Remove(pageIndex);
+                RemovePageLocked(pageIndex, out _);
             pageCountDelta = -toRelease.Count;
         }
 
@@ -836,7 +1032,7 @@ internal sealed class OwnerPageSlots
         {
             if (!_pages.TryGetValue(pageIndex, out var existing)) return false;
             if (existing.Ptr != pageRecord.Ptr) return false;
-            _pages.Remove(pageIndex);
+            RemovePageLocked(pageIndex, out _);
             pageCountDelta = -1;
         }
 
@@ -856,6 +1052,13 @@ internal sealed class OwnerPageSlots
             foreach (var (pageIndex, page) in _pages)
                 toRelease.Add((pageIndex, page));
             _pages.Clear();
+#if FIBER_AARCH64_SMP
+            if (_immutableReadPages is { } published)
+            {
+                foreach (var entry in published.Values) entry.Retire();
+                published.Clear();
+            }
+#endif
             pageCountDelta = -toRelease.Count;
         }
 

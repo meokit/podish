@@ -1,6 +1,9 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Fiberish.Native;
+#if FIBER_AARCH64_SMP
+using System.Collections.Concurrent;
+#endif
 
 namespace Fiberish.Memory;
 
@@ -32,6 +35,10 @@ public readonly record struct AllocationSourceStat(
     long AllocatedPages,
     long FreedPages,
     long LivePages);
+
+#if FIBER_AARCH64_SMP
+public readonly record struct DemandZeroPreparationStats(long Prepared, long Committed, long Discarded);
+#endif
 
 public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwner
 {
@@ -76,6 +83,14 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     private long _strictAllocReclaimSuccess;
     private long _strictAllocSuccess;
     private long _totalAllocatedPages;
+#if FIBER_AARCH64_SMP
+    private ConcurrentDictionary<VMAManager.PreparedDemandZeroPage, byte>? _readyDemandZeroReservations;
+    private long _demandZeroPrepared;
+    private long _demandZeroCommitted;
+    private long _demandZeroDiscarded;
+    private long _parallelDemandZeroFaults;
+    private long _sharedParallelDemandZeroFaults;
+#endif
 
     public BackingPagePool(MemoryRuntimeContext memoryContext)
     {
@@ -204,6 +219,68 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         ValidateAnonAllocationClass(allocationClass);
         return TryAllocatePooledPageStrictCore(out handle, allocationClass, allocationSource, true, true);
     }
+
+#if FIBER_AARCH64_SMP
+    internal void TrackReadyDemandZeroPage(VMAManager.PreparedDemandZeroPage reservation)
+    {
+        if (LazyInitializer.EnsureInitialized(ref _readyDemandZeroReservations).TryAdd(reservation, 0))
+            Interlocked.Increment(ref _demandZeroPrepared);
+    }
+
+    internal void UntrackReadyDemandZeroPage(VMAManager.PreparedDemandZeroPage reservation) =>
+        _readyDemandZeroReservations?.TryRemove(reservation, out _);
+
+    internal void RecordDemandZeroCommit(bool committed)
+    {
+        if (committed)
+        {
+            Interlocked.Increment(ref _demandZeroCommitted);
+            Interlocked.Increment(ref _strictAllocSuccess);
+        }
+        else
+            Interlocked.Increment(ref _demandZeroDiscarded);
+    }
+
+    public DemandZeroPreparationStats GetDemandZeroPreparationStats() => new(
+        Interlocked.Read(ref _demandZeroPrepared), Interlocked.Read(ref _demandZeroCommitted),
+        Interlocked.Read(ref _demandZeroDiscarded));
+
+    internal void RecordParallelDemandZeroFault(bool shared)
+    {
+        if (shared) Interlocked.Increment(ref _sharedParallelDemandZeroFaults);
+        else Interlocked.Increment(ref _parallelDemandZeroFaults);
+        Interlocked.Increment(ref _strictAllocSuccess);
+    }
+
+    public long GetParallelDemandZeroFaults() =>
+        Interlocked.Read(ref _parallelDemandZeroFaults) + GetSharedParallelDemandZeroFaults();
+
+    public long GetSharedParallelDemandZeroFaults() => Interlocked.Read(ref _sharedParallelDemandZeroFaults);
+
+    private void ReleaseReadyDemandZeroPagesForQuota()
+    {
+        var ready = Volatile.Read(ref _readyDemandZeroReservations);
+        if (ready == null) return;
+        foreach (var reservation in ready)
+        {
+            reservation.Key.Discard();
+            if (HasQuotaCapacity()) break;
+        }
+    }
+
+    internal bool TryReserveDemandZeroPage(out BackingPageHandle handle)
+    {
+        lock (_globalLock)
+        {
+            handle = default;
+            // Worker faults must not invoke reclaim. Keep the quota check and
+            // charge in the same critical section for concurrent reservations.
+            if (!HasQuotaCapacity()) return false;
+            return TryAllocatePooledPageLocked(AllocationClass.Cow, AllocationSource.CowFirstPrivate, true,
+                out handle);
+        }
+    }
+#endif
 
     internal BackingPageHandle AllocatePoolBackedPage(
         AllocationClass allocationClass = AllocationClass.PageCache,
@@ -337,7 +414,17 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
     {
         handle = default;
         var reclaimed = false;
-        if (!HasQuotaCapacity())
+        var hasCapacity = HasQuotaCapacity();
+#if FIBER_AARCH64_SMP
+        // Unpublished first-write reservations can be dropped before reclaim.
+        // Workers still preparing their bytes have not published a reclaimable handle.
+        if (!hasCapacity)
+        {
+            ReleaseReadyDemandZeroPagesForQuota();
+            hasCapacity = HasQuotaCapacity();
+        }
+#endif
+        if (!hasCapacity)
         {
             reclaimed = _memoryContext.MemoryPressure.TryReclaimForAllocation(
                 LinuxConstants.PageSize,
@@ -379,23 +466,28 @@ public sealed class BackingPagePool : IDisposable, IBackingPageHandleReleaseOwne
         AllocationSource allocationSource, bool countsTowardAnonymousAllocationTotals, out BackingPageHandle handle)
     {
         lock (_globalLock)
+            return TryAllocatePooledPageLocked(allocationClass, allocationSource, countsTowardAnonymousAllocationTotals,
+                out handle);
+    }
+
+    private bool TryAllocatePooledPageLocked(AllocationClass allocationClass,
+        AllocationSource allocationSource, bool countsTowardAnonymousAllocationTotals, out BackingPageHandle handle)
+    {
+        while (_nonFullPooledSegments.Count > 0)
         {
-            while (_nonFullPooledSegments.Count > 0)
-            {
-                var segment = _nonFullPooledSegments[^1];
-                if (TryAllocateFromPoolSegmentLocked(segment, allocationClass, allocationSource,
-                        countsTowardAnonymousAllocationTotals, out handle))
-                    return true;
-
-                RemoveNonFullSegmentLocked(segment);
-            }
-
-            var created = CreatePooledSegmentLocked();
-            if (created != null &&
-                TryAllocateFromPoolSegmentLocked(created, allocationClass, allocationSource,
+            var segment = _nonFullPooledSegments[^1];
+            if (TryAllocateFromPoolSegmentLocked(segment, allocationClass, allocationSource,
                     countsTowardAnonymousAllocationTotals, out handle))
                 return true;
+
+            RemoveNonFullSegmentLocked(segment);
         }
+
+        var created = CreatePooledSegmentLocked();
+        if (created != null &&
+            TryAllocateFromPoolSegmentLocked(created, allocationClass, allocationSource,
+                countsTowardAnonymousAllocationTotals, out handle))
+            return true;
 
         handle = default;
         return false;

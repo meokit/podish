@@ -619,12 +619,27 @@ internal sealed class HostPageTableState
     public readonly Lock Gate = new();
     public readonly Dictionary<IntPtr, int> SlotByPtr = [];
     public readonly Stack<int> FreeSlots = [];
+#if FIBER_AARCH64_SMP
+    // Pool registration can grow the table while another lane is using a
+    // retained page. Grow by publishing segments without moving live slots.
+    private const int FirstSegmentBits = 4;
+    private readonly HostPageSlot[][] _segments = new HostPageSlot[31 - FirstSegmentBits][];
+    private int _capacity;
+#else
     public HostPageSlot[] Slots = new HostPageSlot[16];
+#endif
     public int SlotCount;
 
     public ref HostPageSlot GetSlotRef(int slot)
     {
+#if FIBER_AARCH64_SMP
+        var bits = System.Numerics.BitOperations.Log2((uint)slot | (1u << FirstSegmentBits));
+        var segment = bits - FirstSegmentBits;
+        var start = segment == 0 ? 0 : 1 << bits;
+        return ref _segments[segment][slot - start];
+#else
         return ref Slots[slot];
+#endif
     }
 
     public int RentSlot()
@@ -632,10 +647,17 @@ internal sealed class HostPageTableState
         if (FreeSlots.TryPop(out var slot))
             return slot;
 
+#if FIBER_AARCH64_SMP
+        EnsureSlotCapacity(checked(SlotCount + 1));
+        slot = SlotCount;
+        Volatile.Write(ref SlotCount, slot + 1);
+        return slot;
+#else
         if (SlotCount == Slots.Length)
             Array.Resize(ref Slots, Slots.Length * 2);
 
         return SlotCount++;
+#endif
     }
 
     public void EnsureAdditionalFreshSlotCapacity(int additionalFreshSlots)
@@ -649,6 +671,9 @@ internal sealed class HostPageTableState
             return;
 
         var requiredSlotCount = checked(SlotCount + requiredFreshSlots);
+#if FIBER_AARCH64_SMP
+        EnsureSlotCapacity(requiredSlotCount);
+#else
         if (requiredSlotCount <= Slots.Length)
             return;
 
@@ -657,7 +682,22 @@ internal sealed class HostPageTableState
             newLength *= 2;
 
         Array.Resize(ref Slots, newLength);
+#endif
     }
+
+#if FIBER_AARCH64_SMP
+    private void EnsureSlotCapacity(int required)
+    {
+        while (required > _capacity)
+        {
+            var size = _capacity == 0 ? 2 << FirstSegmentBits : _capacity;
+            var capacity = checked(_capacity + size);
+            var segment = _capacity == 0 ? 0 : System.Numerics.BitOperations.Log2((uint)_capacity) - FirstSegmentBits;
+            _segments[segment] = new HostPageSlot[size];
+            _capacity = capacity;
+        }
+    }
+#endif
 }
 
 internal struct HostPageRef
@@ -709,6 +749,58 @@ internal struct HostPageRef
 
     internal bool HasStableBacking => TryGetLiveSlot(out var owner, out var slot) &&
                                       owner.GetSlotRef(slot).Page.BackingHandle.IsPooled;
+
+#if FIBER_AARCH64_SMP
+    // The caller retains its mapped binding. A distinct live fault can only
+    // add a fresh non-executable backing and leaves this entry unchanged.
+    internal bool IsPooledWithoutExecAliasesWhileMapped()
+    {
+        if (Owner is not { } owner || (uint)Slot >= (uint)Volatile.Read(ref owner.SlotCount)) return false;
+        ref var slot = ref owner.GetSlotRef(Slot);
+        if (Volatile.Read(ref slot.Generation) != Generation || !Volatile.Read(ref slot.InUse)) return false;
+
+        return slot.Page.BackingHandle.IsPooled && Volatile.Read(ref slot.Page.TbCohSummary.ExecIdentityCount) == 0 &&
+               Volatile.Read(ref slot.Generation) == Generation;
+    }
+
+    // The page-cache slot retains the backing. Quiesced VMA updates keep
+    // the writable reverse-map count stable throughout the resident copy.
+    internal bool IsPooledWithoutWriterAliasesWhileResident()
+    {
+        if (Owner is not { } owner || (uint)Slot >= (uint)Volatile.Read(ref owner.SlotCount)) return false;
+        ref var slot = ref owner.GetSlotRef(Slot);
+        if (Volatile.Read(ref slot.Generation) != Generation || !Volatile.Read(ref slot.InUse)) return false;
+
+        return slot.Page.BackingHandle.IsPooled && Volatile.Read(ref slot.Page.TbCohSummary.WriterRefCount) == 0 &&
+               Volatile.Read(ref slot.Generation) == Generation;
+    }
+
+    internal bool TryAddMappingReference(bool backingRetained)
+    {
+        if (!TryGetLiveSlot(out var owner, out var slot)) return false;
+        if (backingRetained)
+        {
+            // The caller still owns the resident slot or an existing mapping.
+            Interlocked.Increment(ref owner.GetSlotRef(slot).Page.MapCount);
+            return true;
+        }
+        lock (owner.Gate)
+        {
+            ref var entry = ref owner.GetSlotRef(slot);
+            if (!entry.InUse || entry.Generation != Generation) return false;
+            Interlocked.Increment(ref entry.Page.MapCount);
+            return true;
+        }
+    }
+
+    internal void ReleaseMappingReference()
+    {
+        if (!TryGetLiveSlot(out var owner, out var slot)) return;
+        // The mapping reference being released keeps the slot alive up to the
+        // decrement. A following TryRemoveIfUnused must recheck the generation.
+        Interlocked.Decrement(ref owner.GetSlotRef(slot).Page.MapCount);
+    }
+#endif
 
     public bool Dirty
     {
@@ -771,7 +863,11 @@ internal struct HostPageRef
             if (!TryGetLiveSlot(out var owner, out var slot))
                 return 0;
 
+#if FIBER_AARCH64_SMP
+            return Volatile.Read(ref owner.GetSlotRef(slot).Page.MapCount);
+#else
             return owner.GetSlotRef(slot).Page.MapCount;
+#endif
         }
         set
         {
@@ -1324,7 +1420,11 @@ internal struct HostPageRef
     {
         owner = Owner!;
         slot = Slot;
+#if FIBER_AARCH64_SMP
+        if (owner == null || (uint)slot >= (uint)Volatile.Read(ref owner.SlotCount))
+#else
         if ((uint)slot >= (uint)owner.SlotCount)
+#endif
             return false;
 
         ref var slotRef = ref owner.GetSlotRef(slot);
@@ -1669,6 +1769,10 @@ internal sealed class HostPageManager : IDisposable
             return hostPage;
         }
 
+#if FIBER_AARCH64_SMP
+        // Reserve the index before consuming an exclusively owned page handle.
+        state.SlotByPtr.EnsureCapacity(checked(state.SlotByPtr.Count + 1));
+#endif
         slot = state.RentSlot();
         ref var slotRef = ref state.GetSlotRef(slot);
         unchecked

@@ -33,6 +33,19 @@ public class EngineMmuTransferTests : IDisposable
         return backing.Pointer;
     }
 
+#if FIBER_GUEST_AARCH64
+    [Fact]
+    public void DisposedAArch64EngineCanBeFormatted()
+    {
+        using var memory = new MemoryRuntimeContext();
+        using var engine = new Engine(memory);
+        engine.SelectArchitecture(GuestArchitecture.AArch64);
+        engine.Dispose();
+
+        Assert.Equal("AArch64 engine (disposed)", engine.ToString());
+    }
+#endif
+
     [Fact]
     public void DetachThenAttach_RestoresMappings_AndConsumesHandle()
     {

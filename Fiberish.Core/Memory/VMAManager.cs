@@ -16,7 +16,7 @@ public enum FaultResult
     Oom = 3
 }
 
-public class VMAManager
+public partial class VMAManager
 {
     private const int MaxInvalidationEntries = 4096;
     private static readonly ILogger Logger = Logging.CreateLogger<VMAManager>();
@@ -52,6 +52,9 @@ public class VMAManager
 
     internal long CurrentCodeCacheSequence => Interlocked.Read(ref _codeCacheSequence);
     public long CurrentMapSequence => CurrentCodeCacheSequence;
+#if FIBER_AARCH64_SMP
+    internal ulong TbWriteProtectSequence { get; private set; }
+#endif
 
     public IReadOnlyList<VmArea> VMAs => _vmas;
 
@@ -132,12 +135,20 @@ public class VMAManager
 
     internal void MarkTbWp(ulong pageStart)
     {
+#if FIBER_AARCH64_SMP
+        if (_tbWpPages.Add(pageStart & LinuxConstants.PageMask64)) ++TbWriteProtectSequence;
+#else
         _tbWpPages.Add(pageStart & LinuxConstants.PageMask64);
+#endif
     }
 
     internal void UnmarkTbWp(ulong pageStart)
     {
+#if FIBER_AARCH64_SMP
+        if (_tbWpPages.Remove(pageStart & LinuxConstants.PageMask64)) ++TbWriteProtectSequence;
+#else
         _tbWpPages.Remove(pageStart & LinuxConstants.PageMask64);
+#endif
     }
 
     internal IReadOnlyList<ulong> SnapshotTbWpPages()
@@ -152,7 +163,12 @@ public class VMAManager
         var (start, endExclusive) = ComputePageAlignedRange(addr, len);
         if (endExclusive <= start) return;
 
+#if FIBER_AARCH64_SMP
+        if (_tbWpPages.RemoveWhere(page => page >= start && page < endExclusive) != 0)
+            ++TbWriteProtectSequence;
+#else
         _tbWpPages.RemoveWhere(page => page >= start && page < endExclusive);
+#endif
     }
 
     private void CompactCodeCacheResetRanges(long sequence)
@@ -616,17 +632,20 @@ public class VMAManager
         if (cached != null && addr >= cached.Start && addr < cached.End)
             return cached;
 
+        var found = FindVmAreaWithoutCaching(addr);
+        if (found != null) _lastFaultVma = found;
+        return found;
+    }
+
+    private VmArea? FindVmAreaWithoutCaching(ulong addr)
+    {
         var left = 0;
         var right = _vmas.Count - 1;
         while (left <= right)
         {
             var mid = left + (right - left) / 2;
             var vma = _vmas[mid];
-            if (addr >= vma.Start && addr < vma.End)
-            {
-                _lastFaultVma = vma;
-                return vma;
-            }
+            if (addr >= vma.Start && addr < vma.End) return vma;
 
             if (addr < vma.Start)
                 right = mid - 1;
@@ -3218,6 +3237,11 @@ public class VMAManager
         if (existingPrivate != IntPtr.Zero)
             return EnsureWritableExistingPrivatePage(privateObject!, pageStart, pageIndex,
                 (byte)vma.Perms, engine);
+
+#if FIBER_AARCH64_SMP
+        if (!force && engine.IsAArch64 && TryTakePreparedDemandZeroPage(vma, pageStart, pageIndex, out var prepared))
+            return InstallDemandZeroPage(vma, pageStart, pageIndex, ref prepared, engine);
+#endif
 
         var sharedSourceResult = ResolveSharedBackingPage(vma, pageIndex, vmaRelativeOffset, absoluteFileOffset,
             false, engine, out var sourcePage);

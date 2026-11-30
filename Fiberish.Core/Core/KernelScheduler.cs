@@ -14,7 +14,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Fiberish.Core;
 
-public class KernelScheduler : IDisposable
+public partial class KernelScheduler : IDisposable
 {
     private const int DefaultInstructionLimit = 10_000_000;
     private const int InteractiveBurstBudget = 3;
@@ -70,6 +70,23 @@ public class KernelScheduler : IDisposable
     {
         _synchronizationContext = new KernelSyncContext(this);
     }
+
+    public KernelScheduler(int aarch64VirtualCpuCount) : this()
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(aarch64VirtualCpuCount, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(aarch64VirtualCpuCount, MaxAArch64VirtualCpuCount);
+#if FIBER_AARCH64_SMP
+        AArch64VirtualCpuCount = aarch64VirtualCpuCount;
+#endif
+    }
+
+#if FIBER_AARCH64_SMP
+    public const int MaxAArch64VirtualCpuCount = 64;
+    public int AArch64VirtualCpuCount { get; } = 1;
+#else
+    public const int MaxAArch64VirtualCpuCount = 1;
+    public int AArch64VirtualCpuCount => 1;
+#endif
 
     /// <summary>
     ///     Releases the wake event and the native high-resolution timer. Call this after
@@ -160,7 +177,9 @@ public class KernelScheduler : IDisposable
 
     public ILoggerFactory LoggerFactory { get; set; } = new NullLoggerFactory();
 
+#if !FIBER_AARCH64_SMP
     public FiberTask? CurrentTask { get; internal set; }
+#endif
     public int InitPid => Volatile.Read(ref _initPid);
     public bool EngineInitReaperEnabled => Volatile.Read(ref _engineInitReaperEnabled) != 0;
     public int ProcessCount
@@ -212,18 +231,27 @@ public class KernelScheduler : IDisposable
         AssertSchedulerThread();
         p.BindScheduler(this);
         _processes[p.TGID] = p;
+#if FIBER_AARCH64_SMP
+        PublishProcess(p.TGID, p);
+#endif
     }
 
     public void RegisterTask(FiberTask t)
     {
         AssertSchedulerThread();
         _tasks[t.TID] = t;
+#if FIBER_AARCH64_SMP
+        PublishTask(t.TID, t);
+#endif
 
         ScheduleLocal(t);
     }
 
     public Process? GetProcess(int pid)
     {
+#if FIBER_AARCH64_SMP
+        if (ParallelSyscallTask != null) return Volatile.Read(ref _parallelRegistry).Processes.GetValueOrDefault(pid);
+#endif
         AssertSchedulerThread();
         return _processes.TryGetValue(pid, out var p) ? p : null;
     }
@@ -246,7 +274,11 @@ public class KernelScheduler : IDisposable
     public bool UnregisterProcess(int pid)
     {
         AssertSchedulerThread();
-        return _processes.Remove(pid);
+        if (!_processes.Remove(pid)) return false;
+#if FIBER_AARCH64_SMP
+        PublishProcess(pid, null);
+#endif
+        return true;
     }
 
     public void CleanupDeadProcess(Process process)
@@ -291,7 +323,7 @@ public class KernelScheduler : IDisposable
     {
         AssertSchedulerThread();
         var tasksToRemove = _tasks.Values.Where(t => t.PID == pid).ToList();
-        foreach (var task in tasksToRemove) _tasks.Remove(task.TID);
+        foreach (var task in tasksToRemove) RemoveRegisteredTask(task.TID);
 
         foreach (var task in tasksToRemove) ReleaseDetachedTask(task);
     }
@@ -329,7 +361,7 @@ public class KernelScheduler : IDisposable
     public int DetachTask(FiberTask task)
     {
         AssertSchedulerThread();
-        _tasks.Remove(task.TID);
+        RemoveRegisteredTask(task.TID);
 
         ReleaseDetachedTask(task);
         return task.Process.Threads.Count;
@@ -356,8 +388,20 @@ public class KernelScheduler : IDisposable
 
     public FiberTask? GetTask(int tid)
     {
+#if FIBER_AARCH64_SMP
+        if (ParallelSyscallTask != null) return Volatile.Read(ref _parallelRegistry).Tasks.GetValueOrDefault(tid);
+#endif
         AssertSchedulerThread();
         return _tasks.TryGetValue(tid, out var t) ? t : null;
+    }
+
+    private void RemoveRegisteredTask(int tid)
+    {
+#if FIBER_AARCH64_SMP
+        if (_tasks.Remove(tid)) PublishTask(tid, null);
+#else
+        _tasks.Remove(tid);
+#endif
     }
 
     public int AllocateTaskId()
@@ -538,7 +582,7 @@ public class KernelScheduler : IDisposable
         Process? initProc;
         if (!_processes.TryGetValue(process.TGID, out var live) || !ReferenceEquals(live, process)) return false;
         if (!_processes.TryGetValue(InitPid, out initProc)) return false;
-        _processes.Remove(process.TGID);
+        UnregisterProcess(process.TGID);
 
         initProc!.AccumulateChildrenCpuTime(process.GetReapedCpuTimeSnapshot());
         initProc!.Children.Remove(process.TGID);
@@ -583,6 +627,10 @@ public class KernelScheduler : IDisposable
         if (task.IsRetiring)
             return;
 
+#if FIBER_AARCH64_SMP
+        if (_soloAArch64Engine is { } engine && !ReferenceEquals(engine, task.CPU) && task.CPU.IsAArch64)
+            engine.Yield();
+#endif
         if (task.IsReadyQueued)
         {
             // We allow stale queue entries: a task can already have a run-queue slot reserved
@@ -917,6 +965,9 @@ public class KernelScheduler : IDisposable
             }
         }
 
+#if FIBER_AARCH64_SMP
+        AArch64VirtualCpus? virtualCpus = null;
+#endif
         try
         {
             while (Running)
@@ -998,7 +1049,22 @@ public class KernelScheduler : IDisposable
                     if (task.Status != FiberTaskStatus.Ready)
                         continue;
 
+#if FIBER_AARCH64_SMP
+                    if (AArch64VirtualCpuCount > 1 && task.CPU.IsAArch64 && HasQueuedAArch64Task())
+                    {
+                        virtualCpus ??= new AArch64VirtualCpus(AArch64VirtualCpuCount);
+                        RunAArch64GuestRound(virtualCpus, task, foregroundDispatch);
+                        continue;
+                    }
+#endif
                     var interactiveDispatch = foregroundDispatch || ShouldUseForegroundQueue(task);
+#if FIBER_AARCH64_SMP && FIBER_GUEST_I386
+                    if (AArch64VirtualCpuCount > 1 && !task.CPU.IsAArch64 && HasMixedArmCandidate())
+                    {
+                        virtualCpus ??= new AArch64VirtualCpus(AArch64VirtualCpuCount);
+                        if (TryRunMixedGuestRound(virtualCpus, task, interactiveDispatch)) continue;
+                    }
+#endif
                     if (interactiveDispatch)
                         task.ConsumeInteractiveBurstDispatch();
 
@@ -1048,6 +1114,9 @@ public class KernelScheduler : IDisposable
         }
         finally
         {
+#if FIBER_AARCH64_SMP
+            virtualCpus?.Dispose();
+#endif
             if (winTimerActive)
             {
                 try

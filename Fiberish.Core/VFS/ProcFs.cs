@@ -149,13 +149,15 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
             created = new Dentry(childName, new ProcMountsFileInode(_sb, null, true), root, _sb);
         else if (name.SequenceEqual("cpuinfo"u8))
             created = CreateFile(root, childName, 0x124,
-                ctx => ProcFsManager.GenerateCpuInfo(ctx.Task?.CPU.IsAArch64 == true));
+                ctx => ProcFsManager.GenerateCpuInfo(ctx.Task?.CPU.IsAArch64 == true,
+                    ctx.Scheduler?.AArch64VirtualCpuCount ?? 1));
         else if (name.SequenceEqual("meminfo"u8))
             created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateMemInfo(ctx.SyscallManager));
         else if (name.SequenceEqual("version"u8))
             created = CreateFile(root, childName, 0x124, _ => ProcFsManager.GenerateVersion());
         else if (name.SequenceEqual("stat"u8))
-            created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateSystemStat(ctx.Scheduler));
+            created = CreateFile(root, childName, 0x124,
+                ctx => ProcFsManager.GenerateSystemStat(ctx.Scheduler, ctx.Task?.CPU.IsAArch64 == true));
         else if (name.SequenceEqual("uptime"u8))
             created = CreateFile(root, childName, 0x124, ctx => ProcFsManager.GenerateUptime(ctx.Scheduler));
         else if (name.SequenceEqual("loadavg"u8))

@@ -175,6 +175,13 @@ The following Rust crates are transitive dependencies of smoltcp:
 | Version | 2.1.6 |
 | License | Custom (see SQLitePCLRaw LICENSE) |
 
+### SQLitePCLRaw.provider.winsqlite3
+
+| Property | Value |
+|----------|-------|
+| Version | 2.1.6 |
+| License | Apache-2.0 |
+
 ### MessagePack
 
 | Property | Value |

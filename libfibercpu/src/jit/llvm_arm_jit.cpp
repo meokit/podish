@@ -91,6 +91,7 @@ struct ArmCompilation {
     uint64_t epoch;
     uint64_t generation;
     uintptr_t mmu_identity;
+    arm_jit::MemoryMode memory;
     uint64_t page;
     const uint8_t* backing;
     CapturedBlock root;
@@ -99,6 +100,13 @@ struct ArmCompilation {
     ArmHandler entry = nullptr;
     std::atomic<bool> done{false};
 };
+
+arm_jit::MemoryMode CurrentMemoryMode([[maybe_unused]] const EmuState& engine) {
+#if FIBERCPU_AARCH64_SMP
+    if (engine.arm_mmu->shared_memory) return arm_jit::MemoryMode::Shared;
+#endif
+    return arm_jit::MemoryMode::Solo;
+}
 
 struct RegionCandidate {
     ArmBlock* block;
@@ -219,6 +227,7 @@ void Capture(ArmCompilation& job, const EmuState& engine, ArmBlock& root) {
     job.epoch = LLVMJitCacheEpoch();
     job.generation = engine.mmu.code_cache().generation;
     job.mmu_identity = engine.mmu.core_handle()->identity;
+    job.memory = CurrentMemoryMode(engine);
     job.page = root.start_pc() & ~PageMask;
     job.backing = root.executable_page;
     job.root = CaptureBlock(root);
@@ -226,12 +235,13 @@ void Capture(ArmCompilation& job, const EmuState& engine, ArmBlock& root) {
     job.region = CapturePage(engine, root);
 }
 
-ArmHandler CompileBlock(const arm_jit::Member& member, uint64_t epoch, const AsyncSignals* signals) {
-    const auto entries = arm_jit::Compile(std::span(&member, 1), epoch, signals);
+ArmHandler CompileBlock(const arm_jit::Member& member, uint64_t epoch, arm_jit::MemoryMode memory,
+                        const AsyncSignals* signals) {
+    const auto entries = arm_jit::Compile(std::span(&member, 1), epoch, memory, signals);
     return entries.empty() ? nullptr : entries.front();
 }
 
-bool CompileRegion(CapturedRegion& region, uint64_t epoch, const AsyncSignals* signals) {
+bool CompileRegion(CapturedRegion& region, uint64_t epoch, arm_jit::MemoryMode memory, const AsyncSignals* signals) {
     size_t count = 0;
     for (size_t i = 0; i < region.members.size(); ++i) {
         if (!std::ranges::all_of(region.members[i].steps,
@@ -246,7 +256,7 @@ bool CompileRegion(CapturedRegion& region, uint64_t epoch, const AsyncSignals* s
     if (count < 2) return false;
     region.members.resize(count);
     region.entries.resize(count);
-    const auto entries = arm_jit::Compile(region.members, epoch, signals);
+    const auto entries = arm_jit::Compile(region.members, epoch, memory, signals);
     if (entries.size() != count) return false;
     for (size_t i = 0; i < count; ++i) region.entries[i].handler = entries[i];
     return true;
@@ -254,10 +264,10 @@ bool CompileRegion(CapturedRegion& region, uint64_t epoch, const AsyncSignals* s
 
 void Compile(ArmCompilation& job, const AsyncSignals* signals = nullptr) {
     if (signals && signals->IsClosed()) return;
-    if (job.region && !CompileRegion(*job.region, job.epoch, signals)) job.region.reset();
+    if (job.region && !CompileRegion(*job.region, job.epoch, job.memory, signals)) job.region.reset();
     if (job.region && job.region->Contains(job.root.pc)) return;
     if (signals && signals->IsClosed()) return;
-    job.entry = CompileBlock(job.input, job.epoch, signals);
+    job.entry = CompileBlock(job.input, job.epoch, job.memory, signals);
 }
 
 bool IsCurrent(const EmuState& engine, const CapturedBlock& member, const uint8_t* backing) {
@@ -271,6 +281,13 @@ void Publish(EmuState& engine, const ArmCompilation& job) {
     if (job.epoch != LLVMJitCacheEpoch() || job.generation != engine.mmu.code_cache().generation ||
         job.mmu_identity != engine.mmu.core_handle()->identity || engine.mmu.code_cache_flush_pending())
         return;
+#if FIBERCPU_AARCH64_SMP
+    if (job.memory != CurrentMemoryMode(engine)) {
+        if (IsCurrent(engine, job.root, job.backing) && CanPromote(*job.root.block))
+            job.root.block->header.chain.llvm_hot_count = 1;
+        return;
+    }
+#endif
     if (job.region && engine.mmu.publish_arm_page_region(job.region->stamp, job.region->entries)) {
         arm_jit::TraceRegion(job.page, job.region->entries.size());
     }
@@ -406,8 +423,13 @@ void ObserveLLVMArmHotBlock(EmuState& engine, ArmBlock& block) {
 }
 
 void InitializeLLVMArmBlock(EmuState& engine, ArmBlock& block) {
-    if (arm_jit::Enabled(engine) && arm_jit::CanLower(block.Word(0)))
-        block.header.chain.llvm_hot_count = LLVMJitHotThreshold(engine);
+    if (!arm_jit::Enabled(engine)) return;
+#if FIBERCPU_AARCH64_SMP
+    // An executable staged entry has no base radix mapping until the owner
+    // publishes it. Keep temporary decoded blocks out of the LLVM queues.
+    if (!engine.mmu.arm_block_can_compile(block.start_pc() & ~PageMask, block.executable_page)) return;
+#endif
+    if (arm_jit::CanLower(block.Word(0))) block.header.chain.llvm_hot_count = LLVMJitHotThreshold(engine);
 }
 
 }  // namespace fiberish

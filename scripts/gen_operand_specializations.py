@@ -211,10 +211,36 @@ def generate_aarch64(plan, budget, pair_budget, sequence_budget, partial_budget=
         words_in_row = tuple(map(canonicalize_baked_word, words_in_row))
         sequences[words_in_row] = sequences.get(words_in_row, 0) + count
     ranked_sequences = sorted(sequences, key=lambda seq: (-sequences[seq] * (len(seq) - 1), seq))[:sequence_budget]
-    return render_aarch64_tables(words, partials, ranked, ranked_sequences)
+    ordinary = render_aarch64_tables(words, partials, ranked, ranked_sequences)
+    # Trained transfers use the AArch64 load/store major opcode group.
+    def is_memory(word):
+        return (word & 0x0a000000) == 0x08000000
+
+    def select(items, contains_memory, memory_budget):
+        selected = []
+        for item in items:
+            if contains_memory(item):
+                if memory_budget == 0:
+                    continue
+                memory_budget -= 1
+            selected.append(item)
+        return selected
+
+    shared = render_aarch64_tables(
+        select(words, is_memory, 512),
+        select(partials, is_memory, 256),
+        select(ranked, lambda pair: any(map(is_memory, pair[1:])), 256),
+        select(ranked_sequences, lambda sequence: any(map(is_memory, sequence)), 128),
+        shared=True,
+    )
+    return ordinary + "\n#if FIBERCPU_AARCH64_SMP\n" + shared + "#endif\n"
 
 
-def render_aarch64_tables(words, partials, pairs, sequences):
+def render_aarch64_tables(words, partials, pairs, sequences, shared=False):
+    prefix = "Shared" if shared else ""
+    mode = ", true" if shared else ""
+    scope_open = "namespace baked_arm_shared {\n" if shared else ""
+    scope_close = "}\n" if shared else str()
     def scalar_rows(words, dynamic=False):
         for word in sorted(words):
             literal = f"0x{word:08x}u"
@@ -223,7 +249,7 @@ def render_aarch64_tables(words, partials, pairs, sequences):
 
     pair_rows = [[] for _ in range(4)]
     for mask, a, b in sorted(pairs):
-        fusion = "BakedFusion<" if not mask else f"PartialBakedFusion<{mask}, "
+        fusion = f"{prefix}BakedFusion<" if not mask else f"{prefix}PartialBakedFusion<{mask}, "
         pair_rows[mask].append(f"    {{0x{a:08x}{b:08x}ull, aarch64::{fusion}0x{a:08x}u, 0x{b:08x}u>}},")
     names = ("BakedPairs", "BakedFirstDynamic", "BakedSecondDynamic", "BakedBothDynamic")
     pair_tables = "\n".join(
@@ -239,7 +265,7 @@ def render_aarch64_tables(words, partials, pairs, sequences):
         tail = ", ".join(f"0x{word:08x}u" for word in seq[1:])
         word_pool.append(f"    {tail},")
         sequence_rows.append(
-            f"    {{0x{seq[0]:08x}u, {offset}, {len(seq)}, aarch64::BakedFusion<{literals}>}},")
+            f"    {{0x{seq[0]:08x}u, {offset}, {len(seq)}, aarch64::{prefix}BakedFusion<{literals}>}},")
         offset += len(seq) - 1
     newline = "\n"
     return f'''#include <algorithm>
@@ -247,7 +273,7 @@ def render_aarch64_tables(words, partials, pairs, sequences):
 #include "aarch64/baked.h"
 
 namespace fiberish {{
-namespace {{
+{scope_open}namespace {{
 
 using aarch64::detail::HandlerFunc;
 
@@ -257,7 +283,7 @@ struct ScalarVariants {{
 }};
 template <uint32_t Word, bool DynamicImmediate = false>
 constexpr ScalarVariants ScalarHandlers{{
-    aarch64::BakedBinding<Word, DynamicImmediate>(false), aarch64::BakedBinding<Word, DynamicImmediate>(true),
+    aarch64::BakedBinding<Word, DynamicImmediate{mode}>(false), aarch64::BakedBinding<Word, DynamicImmediate{mode}>(true),
 }};
 struct ScalarBinding {{
     uint32_t word;
@@ -352,7 +378,7 @@ aarch64::detail::HandlerFunc FindBakedArmSequence(const uint32_t* words, unsigne
     }}
     return nullptr;
 }}
-}}  // namespace fiberish
+{scope_close}}}  // namespace fiberish
 '''
 
 

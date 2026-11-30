@@ -430,6 +430,10 @@ bool VectorLaneBoundaries() {
         {0x2f082420, {0xff80017f00ff8055, 0}, {}, 0x0101000000010100, 0},
         // SRSHL rounds INT32_MAX without overflowing, and clears an overshifted lane.
         {0x0ea25420, {0x800000007fffffff, 0}, {0xffffffdfffffffff, 0}, 0x40000000, 0},
+        // Pairwise long signed and unsigned add and optional accumulation.
+        {0x0e202820, {0x02fe0003017f80ff, 0}, {}, 0x000000030080ff7f, 0}, // saddlp v0.4h, v1.8b
+        {0x2e202820, {0x02fe0003017f80ff, 0}, {}, 0x010000030080017f, 0}, // uaddlp v0.4h, v1.8b
+        {0x2e206820, {0x02fe0003017f80ff, 0}, {}, 0xa8a6a5a7a422a31f, 0}, // uadalp v0.4h, v1.8b
         // TBX wraps the table registers from v31 to v0, also the destination.
         {0x0e0233e0, {}, {0x1403ff201f100f00, 0}, 0xa413a5a4e7a01f10, 0},
     };
@@ -641,7 +645,7 @@ A64_FORCE_INLINE StepResult CountProfiledAddLogic(State& state, const detail::De
     constexpr uint32_t Add = 0x91000400; // add x0, x0, #1
     const detail::HotRegisters regs{state A64_HANDLER_PIN_ARGS};
     regs.Write(Counter, 64, regs.Read(Counter, 64) + 1);
-    return detail::BakedLogic<0, false, Add>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS);
+    return detail::BakedLogic<false, 0, false, Add>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS);
 }
 
 template <unsigned Counter>
@@ -1322,7 +1326,7 @@ template <uint32_t... Words>
 A64_FORCE_INLINE StepResult CountingBakedLogic(State& state, const detail::DecodedOp*& current A64_UTLB_REF_PARAMS,
                                                uint32_t& flags_cache A64_HOT_PIN_REF) {
     ++static_cast<Backing*>(state.active_run->memory.context)->sequences;
-    return detail::BakedLogic<0, false, Words...>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS);
+    return detail::BakedLogic<false, 0, false, Words...>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS);
 }
 
 bool FusedLoadRefetch() {
@@ -1373,6 +1377,7 @@ bool FusedLoadRefetch() {
            backing.sequences == 3;
 }
 
+template <bool shared = false>
 bool FusedLoadReplay() {
     constexpr auto Start = Base + Page - 12;
     constexpr auto Lead = Start - 8;
@@ -1393,11 +1398,18 @@ bool FusedLoadReplay() {
     backing.Put(Data, 42);
     auto memory = backing.Callbacks();
     Profile profile;
+#if FIBERCPU_AARCH64_SMP
+    profile.shared_memory = shared;
+    profile.baked_shared_memory = shared;
+#endif
     profile.resolve_sequence = [](const uint32_t* words, unsigned count, unsigned* matched,
                                   uint32_t dead) -> detail::HandlerFunc {
         if (count < 3 || words[0] != Prefix || words[1] != Load || words[2] != Observe)
             return nullptr;
         *matched = 3;
+#if FIBERCPU_AARCH64_SMP
+        if constexpr (shared) return SharedBakedFusion<Prefix, Load, Observe>.Select(dead, 3);
+#endif
         return BindBakedFusion<Prefix, Load, Observe>(dead);
     };
 
@@ -1425,10 +1437,14 @@ bool FusedLoadReplay() {
         backing.sequences != 1)
         return false;
 
-    std::array<uint8_t, Page + 4> data{42};
+    alignas(16) std::array<uint8_t, Page + 4> data{42};
     fiberish::mem::SoftTlb tlb;
+    auto tag = ArmPageTag(HotData);
+#if FIBERCPU_AARCH64_SMP
+    if constexpr (shared) tag |= fiberish::mem::ArmSharedAccessBit;
+#endif
     tlb.read_tlb[(HotData >> fiberish::mem::PAGE_SHIFT) & fiberish::mem::TLB_INDEX_MASK] = {
-        fiberish::mem::PackMicroTlbTags(ArmPageTag(HotData), fiberish::mem::kInvalidMicroTlbTag),
+        fiberish::mem::PackMicroTlbTags(tag, fiberish::mem::kInvalidMicroTlbTag),
         reinterpret_cast<uintptr_t>(data.data()) - HotData,
     };
     memory.data_tlb = &tlb;
@@ -1439,6 +1455,19 @@ bool FusedLoadReplay() {
     if (hit.reason != Stop::Budget || hit.executed != 4 || state.x[Target] != 42 ||
         state.x[AddressReg] != HotData + 4 || state.x[Observer] != HotData + 4 || backing.sequences != 1)
         return false;
+
+#if FIBERCPU_AARCH64_SMP
+    if constexpr (shared) {
+        state = {};
+        state.pc = Lead;
+        state.x[AddressReg] = HotData + 1;
+        const auto split = Run(state, memory, 4, profile);
+        if (split.reason != Stop::Budget || split.executed != 4 || state.x[Target] != 0 ||
+            state.x[Counter] != 1 || state.x[AddressReg] != HotData + 5 || state.x[Observer] != HotData + 5 ||
+            backing.sequences != 1)
+            return false;
+    }
+#endif
 
     // Exercise replay after starting from the preceding branch.
     for (const auto address : {0x1'0000'0000ull + HotData, HotData + Page - 2ull}) {
@@ -1461,6 +1490,48 @@ bool FusedLoadReplay() {
     return refetched.reason == Stop::Budget && refetched.executed == 3 && state.pc == Start + 12 &&
            state.x[1] == expected_x1 && state.x[Target] == 42 && (AddressReg == 1 || state.x[AddressReg] == Data + 4);
 }
+
+#if FIBERCPU_AARCH64_SMP
+template <uint32_t Word>
+A64_FORCE_INLINE StepResult CountSharedBakedLoad(State& state, const detail::DecodedOp*& current A64_UTLB_REF_PARAMS,
+                                                 uint32_t& flags_cache A64_HOT_PIN_REF) {
+    ++static_cast<Backing*>(state.active_run->memory.context)->sequences;
+    return detail::BakedLogic<true, 0, false, Word>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS);
+}
+
+bool SharedBakedResolverSwitch() {
+    constexpr auto Start = Base + Page - 4;
+    constexpr auto Data = Base + Page;
+    constexpr uint32_t Load = 0xb9400062;  // ldr w2, [x3]
+    alignas(16) std::array<uint32_t, Page / sizeof(uint32_t)> data{42};
+    fiberish::mem::SoftTlb tlb;
+    tlb.fill_arm(Data, reinterpret_cast<fiberish::mem::HostAddr>(data.data()), fiberish::mem::Property::Read, true);
+    Backing backing;
+    backing.Code(Start, {Load});
+    auto memory = backing.Callbacks();
+    memory.data_tlb = &tlb;
+    Profile generic;
+    generic.shared_memory = true;
+    generic.resolve = [](const DecodedInstruction&, bool) -> detail::HandlerFunc { return nullptr; };
+    auto baked = generic;
+    baked.baked_shared_memory = true;
+    baked.resolve = [](const DecodedInstruction& op, bool) -> detail::HandlerFunc {
+        if (op.word != Load) return nullptr;
+        return &detail::DispatchWrapper<CountSharedBakedLoad<Load>, detail::BakedPolicy<0, Load>()>;
+    };
+    for (const auto* profile : {&baked, &generic, &baked}) {
+        const auto expected = backing.sequences + (profile == &baked);
+        State state;
+        state.pc = Start;
+        state.x[3] = Data;
+        const auto result = Run(state, memory, 1, *profile);
+        if (result.reason != Stop::Budget || result.executed != 1 || state.x[2] != 42 ||
+            backing.sequences != expected)
+            return false;
+    }
+    return true;
+}
+#endif
 
 bool FusedStoreReplay() {
     constexpr auto Start = Base + Page - 12;
@@ -2493,6 +2564,10 @@ int main() {
         {"fused PC-relative address, link and conditional branch use each member PC", FusedPCRelativeMembers()},
         {"fused load fault and instruction refetch", FusedLoadRefetch()},
         {"fused load replay preserves the prefix and commits writeback once", FusedLoadReplay()},
+#if FIBERCPU_AARCH64_SMP
+        {"shared fused load checks tagged hits, alignment replay, and single writeback", FusedLoadReplay<true>()},
+        {"shared opcode cache selects the current run context's resolver", SharedBakedResolverSwitch()},
+#endif
         {"fused store replay exposes the prefix once and refetches", FusedStoreReplay()},
         {"store promotes a shared read/write micro-TLB entry", FusedStorePromotesReadWriteMicroTlb()},
         {"literal addresses bind to the member in hot and bounded dispatch", BoundLiteralAddress()},

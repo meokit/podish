@@ -48,6 +48,7 @@ public sealed class PodishRunSpec
     public int FbdevWidth { get; init; } = 640;
     public int FbdevHeight { get; init; } = 480;
     public long? MemoryQuotaBytes { get; init; }
+    public int AArch64VirtualCpuCount { get; init; } = 1;
     private readonly string[] _cpuOptions = [];
     private readonly string[] _legacyCpuOptions = [];
     public string[] CpuOptions
@@ -541,6 +542,7 @@ public sealed class PodishContext : IDisposable
             FbdevWidth = spec.FbdevWidth,
             FbdevHeight = spec.FbdevHeight,
             MemoryQuotaBytes = spec.MemoryQuotaBytes,
+            AArch64VirtualCpuCount = spec.AArch64VirtualCpuCount,
             CpuOptions = spec.CpuOptions,
             LogDriver = spec.LogDriver,
             PublishedPorts = spec.PublishedPorts
@@ -648,6 +650,7 @@ public sealed class PodishContext : IDisposable
             PublishedPorts = effectiveSpec.PublishedPorts,
             UseEngineInit = effectiveSpec.Init,
             MemoryQuotaBytes = effectiveSpec.MemoryQuotaBytes,
+            AArch64VirtualCpuCount = effectiveSpec.AArch64VirtualCpuCount,
             CpuOptions = effectiveSpec.CpuOptions,
             EnablePulseServer = effectiveSpec.PulseServer,
             EnableWaylandServer = effectiveSpec.WaylandServer,

@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Reflection;
 using System.Text;
 using Fiberish.Core;
@@ -137,8 +136,9 @@ public partial class FsFdReviewRegressionTests
         using var env = new TestEnv();
         const uint vectorAddress = 0x40000;
         var provider = new DeferredLayerContent();
+        var bytes = GuestAbiFixture.EncodeIovecs(env.Engine, (DataPtr, 4));
         var index = new LayerIndex();
-        index.AddEntry(new LayerIndexEntry("/vector", InodeType.File, 0x1A4, Size: 8));
+        index.AddEntry(new LayerIndexEntry("/vector", InodeType.File, 0x1A4, Size: (ulong)bytes.Length));
         var fs = new LayerFileSystem(memoryContext: env.Sm.MemoryContext);
         var superBlock = fs.ReadSuper(new FileSystemType { Name = "layerfs" }, 0, "review-vector",
             new LayerMountOptions { Index = index, ContentProvider = provider });
@@ -153,9 +153,6 @@ public partial class FsFdReviewRegressionTests
         if (unmapWhilePending)
             Assert.Equal(0, env.Mem.Munmap(vectorAddress, 4096, env.Engine));
 
-        var bytes = new byte[8];
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes, DataPtr);
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), 4);
         provider.Complete(bytes);
         var result = await pending;
         Assert.Equal(0ul, env.Task.PendingSignals);
@@ -391,7 +388,11 @@ public partial class FsFdReviewRegressionTests
         env.SwitchTo(env.Task);
         original.Get(); // One received SCM_RIGHTS reference; AllocFD owns it, even on failure.
         var writeCmsg = typeof(SyscallManager).GetMethod("WriteCmsg", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        object?[] arguments = { sibling.CPU, 0xDEAD0000u, 16, new List<LinuxFile> { original }, null, 0, false, true };
+        var wordSize = GuestAbiFixture.WordSize(sibling.CPU);
+        var messageLength = wordSize + 3 * sizeof(int); // cmsg_len, cmsg_level, cmsg_type, and one fd.
+        var controlSpace = (messageLength + wordSize - 1) & ~(wordSize - 1);
+        object?[] arguments =
+            { sibling.CPU, 0xDEAD0000UL, controlSpace, new List<LinuxFile> { original }, null, 0, false, true };
         Assert.Equal(-(int)Errno.EFAULT, writeCmsg.Invoke(env.Sm, arguments));
         Assert.Null(env.Sm.GetFD(fd, sibling));
         Assert.Same(original, env.Sm.GetFD(fd));
@@ -566,16 +567,8 @@ public partial class FsFdReviewRegressionTests
         public void Write(uint address, byte[] bytes) => Assert.True(Engine.CopyToUser(address, bytes));
         public void WriteString(uint address, string value) => Write(address, Encoding.UTF8.GetBytes(value + "\0"));
 
-        public void WriteIovecs(params (uint Address, uint Length)[] iovs)
-        {
-            var bytes = new byte[iovs.Length * 8];
-            for (var i = 0; i < iovs.Length; i++)
-            {
-                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 8), iovs[i].Address);
-                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 8 + 4), iovs[i].Length);
-            }
-            Write(IovPtr, bytes);
-        }
+        public void WriteIovecs(params (uint Address, uint Length)[] iovs) =>
+            Write(IovPtr, GuestAbiFixture.EncodeIovecs(Engine, iovs));
 
         public int AddFile(string name, string text, int mode = 0x1B6, FileFlags flags = FileFlags.O_RDWR)
         {

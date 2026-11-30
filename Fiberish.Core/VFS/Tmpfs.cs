@@ -204,13 +204,15 @@ public class TmpfsInode : IndexedMemoryInode
     }
 
     internal bool HasWriteSeal => (SealFlags & F_SEAL_WRITE) != 0;
+    internal bool HasGrowSeal => (SealFlags & F_SEAL_GROW) != 0;
+    internal bool HasSizeLimit => TmpfsSb.SizeLimitBytes > 0;
 
     protected override int PrepareHostMappedWrite(LinuxFile? linuxFile, long bufferLength, long offset)
     {
         // The vector/scalar mapped-I/O fast path bypasses WriteToPageCache.
         if (HasWriteSeal) return -(int)Errno.EPERM;
         if (bufferLength > 0 && offset > long.MaxValue - bufferLength) return -(int)Errno.EFBIG;
-        if ((SealFlags & F_SEAL_GROW) != 0 && offset + bufferLength > (long)Size)
+        if (HasGrowSeal && offset + bufferLength > (long)Size)
             return -(int)Errno.EPERM;
         return base.PrepareHostMappedWrite(linuxFile, bufferLength, offset);
     }

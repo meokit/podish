@@ -234,6 +234,14 @@ public partial class SyscallManager
         _ => (uint.MaxValue, 0)
     };
 
+    private static bool ValidateAArch64SyscallArguments(ReadOnlySpan<ulong> args, uint sizes)
+    {
+        for (var index = 0; sizes != 0; ++index, sizes >>= 1)
+            if ((sizes & 1) != 0 && args[index] > uint.MaxValue)
+                return false;
+        return true;
+    }
+
     private ValueTask<int> DispatchAArch64Syscall(uint number, uint operation, Engine engine,
         ReadOnlySpan<ulong> args, uint sizes, out bool handled, out long? wideResult,
         out ValueTask<long>? wideTask)
@@ -247,13 +255,8 @@ public partial class SyscallManager
         }
 
         handled = true;
-        for (var i = 0; i < args.Length; i++)
-        {
-            if (args[i] <= uint.MaxValue) continue;
-            var bit = 1u << i;
-            if ((sizes & bit) != 0)
-                return ValueTask.FromResult(-(int)Errno.EINVAL);
-        }
+        if (!ValidateAArch64SyscallArguments(args, sizes))
+            return ValueTask.FromResult(-(int)Errno.EINVAL);
 
         var a1 = (uint)args[0];
         var a2 = (uint)args[1];

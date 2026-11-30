@@ -574,7 +574,7 @@ public class NamedFifoTests
         var r = await env.Open(FileFlags.O_RDONLY | FileFlags.O_NONBLOCK);
         var w = await env.Open(FileFlags.O_WRONLY | FileFlags.O_NONBLOCK);
         env.Syscalls.GetFD(r)!.Flags &= ~FileFlags.O_NONBLOCK;
-        Assert.True(env.Engine.CopyToUser(0x61000100, new byte[] { 0x80, 0, 0, 0x61, 1, 0, 0, 0 }));
+        Assert.True(env.Engine.CopyToUser(0x61000100, GuestAbiFixture.EncodeIovecs(env.Engine, (0x61000080, 1))));
         var pending = env.Call("SysVmsplice", (uint)r, 0x61000100, 1).AsTask();
         Assert.False(pending.IsCompleted);
         env.Syscalls.FreeFD(r);

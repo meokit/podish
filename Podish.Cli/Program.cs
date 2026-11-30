@@ -106,6 +106,8 @@ internal class Program
         var memoryOption = new Option<string?>(
             new[] { "--memory", "-m" },
             "Set container memory limit (e.g. 64M, 1G; minimum 32M)");
+        var virtualCpusOption = new Option<int>("--vcpus", () => 1,
+            "Number of virtual CPUs available to AArch64 guests (requires an SMP build for more than one)");
         var cpuOptions = new Option<string[]>(CpuOption,
             "Pass Name=Value to libfibercpu. Repeat as needed, or use -XX:Name=Value.")
         {
@@ -194,6 +196,7 @@ internal class Program
         runCommand.AddOption(runPlatformOption);
         runCommand.AddOption(fsBackendOption);
         runCommand.AddOption(memoryOption);
+        runCommand.AddOption(virtualCpusOption);
         runCommand.AddOption(cpuOptions);
         runCommand.AddOption(envOption);
         runCommand.AddOption(userOption);
@@ -298,6 +301,13 @@ internal class Program
             }
 
             long? memoryQuotaBytes = null;
+            var virtualCpuCount = context.ParseResult.GetValueForOption(virtualCpusOption);
+            if (!ValidateVirtualCpuCount(virtualCpuCount))
+            {
+                context.ExitCode = 125;
+                return;
+            }
+
             if (!string.IsNullOrWhiteSpace(memoryRaw))
             {
                 if (!ContainerMemoryLimits.TryParseMemoryQuotaBytes(memoryRaw!, out var parsedMemory,
@@ -490,6 +500,7 @@ internal class Program
                 FbdevWidth = fbdevSize.Width,
                 FbdevHeight = fbdevSize.Height,
                 MemoryQuotaBytes = memoryQuotaBytes,
+                AArch64VirtualCpuCount = virtualCpuCount,
                 CpuOptions = context.ParseResult.GetValueForOption(cpuOptions) ?? [],
                 LogDriver = containerLogDriver.ToCliValue(),
                 PublishedPorts = publishedPorts
@@ -557,6 +568,7 @@ internal class Program
                 spec.PublishedPorts,
                 guestStatsExportDir,
                 spec.MemoryQuotaBytes,
+                spec.AArch64VirtualCpuCount,
                 spec.CpuOptions,
                 spec.PulseServer,
                 spec.WaylandServer,
@@ -744,6 +756,12 @@ internal class Program
                 return;
             }
 
+            if (!ValidateVirtualCpuCount(spec.AArch64VirtualCpuCount))
+            {
+                context.ExitCode = 125;
+                return;
+            }
+
             Logger.LogInformation("Starting existing container {ContainerId}", containerId);
             if (hasEntrypointOverride)
             {
@@ -780,6 +798,7 @@ internal class Program
                 spec.PublishedPorts,
                 guestStatsExportDir,
                 spec.MemoryQuotaBytes,
+                spec.AArch64VirtualCpuCount,
                 [.. spec.CpuOptions, .. (context.ParseResult.GetValueForOption(cpuOptions) ?? [])],
                 spec.PulseServer,
                 spec.WaylandServer,
@@ -1400,6 +1419,7 @@ internal class Program
             "--volume",
             "-m",
             "--memory",
+            "--vcpus",
             "--fs-backend",
             CpuOption,
             "-e",
@@ -1715,6 +1735,15 @@ internal class Program
         return containerId;
     }
 
+    private static bool ValidateVirtualCpuCount(int count)
+    {
+        if (count >= 1 && count <= KernelScheduler.MaxAArch64VirtualCpuCount) return true;
+        Console.Error.WriteLine(KernelScheduler.MaxAArch64VirtualCpuCount == 1
+            ? "[Podish.Cli] --vcpus must be 1 in this build. Build with -p:FiberAArch64Smp=true for SMP."
+            : $"[Podish.Cli] --vcpus must be between 1 and {KernelScheduler.MaxAArch64VirtualCpuCount}.");
+        return false;
+    }
+
     private static int RunContainer(string rootfsPath, string exe, string[] exeArgs, string? workingDir, string[] volumes,
         string[] guestEnvs, string? user, string[] dnsServers, bool rootfsMode, bool useTty, bool strace, bool useEngineInit,
         ContainerFileSystemBackend fsBackend,
@@ -1722,7 +1751,7 @@ internal class Program
         string containerId, string? containerName, string hostname, NetworkMode networkMode, string image,
         string containerDir, ContainerLogDriver logDriver,
         ContainerEventStore eventStore, IReadOnlyList<PublishedPortSpec> publishedPorts, string? guestStatsExportDir,
-        long? memoryQuotaBytes, string[] cpuOptions, bool enablePulseServer, bool enableWaylandServer,
+        long? memoryQuotaBytes, int virtualCpuCount, string[] cpuOptions, bool enablePulseServer, bool enableWaylandServer,
         WaylandDesktopOptions waylandDesktopOptions, DisplaySize? fbdevSize, bool enableGles,
         bool enableKmsDrm)
     {
@@ -1814,6 +1843,7 @@ internal class Program
                 CompositorTextures = waylandDisplayState?.GuestTextures,
                 ProcessController = processController,
                 MemoryQuotaBytes = memoryQuotaBytes,
+                AArch64VirtualCpuCount = virtualCpuCount,
                 CpuOptions = cpuOptions,
                 EnablePulseServer = enablePulseServer,
                 EnableWaylandServer = enableWaylandServer,

@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#if FIBERCPU_AARCH64_SMP
+#include <atomic>
+#include <new>
+#endif
 #include <memory>
 #include <utility>
 
@@ -16,6 +20,36 @@ public:
     struct Entry {
         HostAddr page = nullptr;
         Property permissions = Property::None;
+#if FIBERCPU_AARCH64_SMP
+        bool staged_fault_page = false;
+#endif
+
+        Property GetPermissions() const {
+#if FIBERCPU_AARCH64_SMP
+            return std::atomic_ref(const_cast<Property&>(permissions)).load(std::memory_order_relaxed);
+#else
+            return permissions;
+#endif
+        }
+
+        Property GetTlbPermissions(Property current) const {
+#if FIBERCPU_AARCH64_SMP
+            if (staged_fault_page && has_property(current, Property::Exec)) return current | Property::ArmCodeStaged;
+#endif
+            return current;
+        }
+
+        Property MarkDirty(Property current) {
+            const auto dirty = current | Property::Dirty;
+#if FIBERCPU_AARCH64_SMP
+            // Mapping changes occur with the guest execution workers quiesced.
+            // Concurrent vCPUs may only add Dirty to an existing permission word.
+            if (current != dirty) std::atomic_ref(permissions).store(dirty, std::memory_order_relaxed);
+#else
+            permissions = dirty;
+#endif
+            return dirty;
+        }
     };
 
 private:
@@ -72,6 +106,43 @@ public:
         if (!leaf) leaf = std::make_unique<Leaf>();
         return (*leaf)[Index(address, PAGE_SHIFT)];
     }
+
+#if FIBERCPU_AARCH64_SMP
+    Entry* TryEnsure(uint64_t address) noexcept {
+        auto& middle = root_[Index(address, RootShift)];
+        if (!middle) middle.reset(new (std::nothrow) Middle());
+        if (!middle) return nullptr;
+        auto& leaf = (*middle)[Index(address, MiddleShift)];
+        if (!leaf) leaf.reset(new (std::nothrow) Leaf());
+        return leaf ? &(*leaf)[Index(address, PAGE_SHIFT)] : nullptr;
+    }
+
+    // Allocate nodes privately while readers use the unchanged base tree.
+    bool PrepareMissingPath(ArmPageTable& prepared, uint64_t address) const {
+        const auto root_index = Index(address, RootShift);
+        const auto middle_index = Index(address, MiddleShift);
+        const auto& middle = root_[root_index];
+        if (middle && (*middle)[middle_index]) return true;
+
+        auto& spare_middle = prepared.root_[root_index];
+        if (!spare_middle) spare_middle.reset(new (std::nothrow) Middle());
+        if (!spare_middle) return false;
+        auto& spare_leaf = (*spare_middle)[middle_index];
+        if (!spare_leaf) spare_leaf.reset(new (std::nothrow) Leaf());
+        return static_cast<bool>(spare_leaf);
+    }
+
+    Entry& AttachPreparedPath(ArmPageTable& prepared, uint64_t address) noexcept {
+        const auto root_index = Index(address, RootShift);
+        const auto middle_index = Index(address, MiddleShift);
+        auto& middle = root_[root_index];
+        auto& spare_middle = prepared.root_[root_index];
+        if (!middle) middle = std::move(spare_middle);
+        auto& leaf = (*middle)[middle_index];
+        if (!leaf) leaf = std::move((*spare_middle)[middle_index]);
+        return (*leaf)[Index(address, PAGE_SHIFT)];
+    }
+#endif
 
     template <class Visitor>
     void VisitMapped(uint64_t addr, uint64_t size, Visitor visitor, bool prune = false) {

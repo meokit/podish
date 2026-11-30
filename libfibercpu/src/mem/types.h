@@ -49,6 +49,12 @@ enum class Property : uint32_t {
     // Private runtime allocation with a unique host virtual address. Raw
     // host mappings and file views have no such aliasing guarantee.
     StableBacking = 1 << 6,
+#if FIBERCPU_AARCH64_SMP
+    // Executable backing currently has a guest writable alias.
+    ArmCodeMutable = 1 << 7,
+    // Executable TLB entry admits only temporary lane-local decoded blocks.
+    ArmCodeStaged = 1 << 8,
+#endif
     Valid = 1 << 11,
     // Combinations
     RW = Read | Write,

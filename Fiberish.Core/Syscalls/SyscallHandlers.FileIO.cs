@@ -745,15 +745,14 @@ public partial class SyscallManager
 
     private async ValueTask<int> SysDup(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
-        var oldfd = (int)a1;
-        var f = GetFD(oldfd);
-        if (f == null) return -(int)Errno.EBADF;
-
-        return DupFD(f);
+        return DupFD((int)a1);
     }
 
     private async ValueTask<int> SysDup2(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
     {
+#if FIBER_AARCH64_SMP
+        return DuplicateTo(engine, (int)a1, (int)a2, closeOnExec: false);
+#else
         var oldfd = (int)a1;
         var newfd = (int)a2;
 
@@ -777,6 +776,7 @@ public partial class SyscallManager
         f.Get();
         SetFdCloseOnExec(newfd, false);
         return newfd;
+#endif
     }
 
     private async ValueTask<int> SysDup3(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
@@ -789,12 +789,29 @@ public partial class SyscallManager
         if ((flags & ~O_CLOEXEC) != 0) return -(int)Errno.EINVAL;
         if (oldfd == newfd) return -(int)Errno.EINVAL;
 
+#if FIBER_AARCH64_SMP
+        return DuplicateTo(engine, oldfd, newfd, (flags & O_CLOEXEC) != 0);
+#else
         var rc = await SysDup2(engine, a1, a2, 0, 0, 0, 0);
         if (rc < 0) return rc;
         SetFdCloseOnExec(newfd, (flags & O_CLOEXEC) != 0);
         return rc;
+#endif
     }
 
+#if FIBER_AARCH64_SMP
+    private int DuplicateTo(Engine engine, int oldfd, int newfd, bool closeOnExec)
+    {
+        var table = CurrentFdTable;
+        var process = (engine.Owner as FiberTask)?.Process;
+        if (oldfd != newfd && (newfd < 0 || (process != null &&
+            process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var limit) && (ulong)newfd >= limit.Soft)))
+            return -(int)Errno.EBADF;
+        var result = table.DuplicateTo(oldfd, newfd, closeOnExec, out var retired);
+        if (retired != null) CloseOwnedFile(retired, process ?? CurrentProcess);
+        return result;
+    }
+#endif
     private static ValueTask<int> DoReadV(SyscallManager sm, Engine engine, int fd, Iovec[] iovs, int iovCnt,
         long offset, int flags)
     {
@@ -1088,6 +1105,11 @@ public partial class SyscallManager
     {
         var file = GetIoFD(fd);
         if (file?.OpenedInode is not { } inode) return -(int)Errno.EBADF;
+        return SeekFile(file, inode, offset, whence);
+    }
+
+    private static long SeekFile(LinuxFile file, Inode inode, long offset, int whence)
+    {
         if (inode.Type is InodeType.Fifo or InodeType.Socket) return -(int)Errno.ESPIPE;
 
         long position;

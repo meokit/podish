@@ -596,7 +596,7 @@ class Builder {
     }
 
 public:
-    Builder(llvm::Module& module, llvm::StringRef name, std::span<const Member> members)
+    Builder(llvm::Module& module, llvm::StringRef name, std::span<const Member> members, bool trace_execution)
         : module_(module),
           ir_(module.getContext()),
           entry_(*llvm::Function::Create(
@@ -615,6 +615,11 @@ public:
         current_ = &*arg++;
         limit_ = &*arg++;
         ir_.SetInsertPoint(Block("entry"));
+        if (trace_execution) {
+            const auto trace =
+                module.getOrInsertFunction("FiberArmJitTraceExecution", ir_.getVoidTy(), ir_.getPtrTy());
+            ir_.CreateCall(trace, {state_});
+        }
         auto* tlb_field = ir_.CreateConstGEP1_64(ir_.getInt8Ty(), state_, offsetof(State, data_tlb));
         tlb_ = ir_.CreateLoad(ir_.getPtrTy(), tlb_field);
 #if FIBERCPU_AARCH64_MICRO_TLB
@@ -872,7 +877,8 @@ public:
 bool CanLower(uint32_t word) { return BindOperation(DecodeFields(word)).id != OperationId::Unsupported; }
 
 std::unique_ptr<llvm::Module> Prepare(std::span<const Member> members, llvm::StringRef name, llvm::StringRef pipeline,
-                                      bool fold_operand_loads, llvm::function_ref<bool()> should_cancel) {
+                                      bool fold_operand_loads, bool trace_execution, [[maybe_unused]] MemoryMode memory,
+                                      llvm::function_ref<bool()> should_cancel) {
     if ((should_cancel && should_cancel()) || members.empty() ||
         members.size() > mem::PageRegion<BasicBlock>::MaxMembers)
         return {};
@@ -896,9 +902,23 @@ std::unique_ptr<llvm::Module> Prepare(std::span<const Member> members, llvm::Str
     }
     if (should_cancel && should_cancel()) return {};
     auto module = KernelModule().Clone(source, kernels.getArrayRef());
+#if FIBERCPU_AARCH64_SMP
+    // Select the transfer kernel before inlining. The solo kernel checks the
+    // whole TLB tag and replays if a shared mapping appears later.
+    if (auto* selector = module->getFunction("FiberArmJitUseSharedTransfers")) {
+        auto* shared = llvm::ConstantInt::getBool(module->getContext(), memory == MemoryMode::Shared);
+        while (!selector->use_empty()) {
+            auto* call = llvm::dyn_cast<llvm::CallInst>(*selector->user_begin());
+            if (!call) return {};
+            call->replaceAllUsesWith(shared);
+            call->eraseFromParent();
+        }
+        selector->eraseFromParent();
+    }
+#endif
     for (auto& function : *module)
         if (!function.isDeclaration()) function.setLinkage(llvm::GlobalValue::InternalLinkage);
-    Builder builder(*module, name, members);
+    Builder builder(*module, name, members, trace_execution);
     if (!builder.Optimize(members.size(), pipeline, fold_operand_loads, should_cancel)) return {};
     return module;
 }

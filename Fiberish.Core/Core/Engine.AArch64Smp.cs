@@ -1,0 +1,207 @@
+#if FIBER_AARCH64_SMP
+using Fiberish.Cpu.Native;
+using Fiberish.Memory;
+using Fiberish.X86.Native;
+
+namespace Fiberish.Core;
+
+public partial class Engine
+{
+    private enum GuestService { None, Interrupt, Fault }
+    internal enum ParallelFaultMode { None, Exclusive, Shared }
+
+    private bool _deferGuestServices;
+    private bool _stepParallelGuest;
+    private ParallelFaultMode _parallelFaultMode;
+    private bool _publishedStagedFaultPages;
+    private bool _completedParallelSyscall;
+    private GuestService _deferredGuestService;
+    private uint _deferredInterruptVector;
+    private Func<Engine, uint, bool>? _taskInterruptHandler;
+    private Func<Engine, ulong, NativeFaultAccess, bool>? _taskFaultHandler;
+    private VMAManager.PreparedDemandZeroPage? _preparedDemandZeroPage;
+
+    internal void InstallTaskInterruptHandler(Func<Engine, uint, bool> handler)
+    {
+        _taskInterruptHandler = handler;
+        InterruptHandler = handler;
+    }
+
+    internal void InstallTaskFaultHandler(Func<Engine, ulong, NativeFaultAccess, bool> handler)
+    {
+        _taskFaultHandler = handler;
+        ExtendedFaultHandler = handler;
+    }
+
+    private bool TryHandleParallelArmFault(ulong address, NativeFaultAccess access)
+    {
+        const NativeFaultAccess demandZeroWrite = NativeFaultAccess.Write | NativeFaultAccess.Restartable;
+        const NativeFaultAccess instructionFetch = NativeFaultAccess.Execute | NativeFaultAccess.Restartable;
+        if (!_deferGuestServices || _parallelFaultMode == ParallelFaultMode.None ||
+            access is not (demandZeroWrite or NativeFaultAccess.Restartable or instructionFetch) ||
+            _taskFaultHandler == null || !ReferenceEquals(ExtendedFaultHandler, _taskFaultHandler) ||
+            Owner is not FiberTask { Ptrace: null, IsRetiring: false, Status: FiberTaskStatus.Running } task)
+            return false;
+
+        try
+        {
+            var shared = _parallelFaultMode == ParallelFaultMode.Shared;
+            if (shared && CanReuseParallelFaultPageForCallback(address)) return true;
+            if (access == demandZeroWrite)
+                return task.Process.Mem.TryInstallParallelDemandZeroPage(address, this, shared);
+            return task.Process.Mem.TryInstallParallelResidentFilePage(address, this, access == instructionFetch, shared);
+        }
+        catch (OutOfMemoryException)
+        {
+            // Defer to the ordinary fault path, which can retry with reclaim.
+            return false;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine($"[Engine] Exception handling parallel guest page fault: {error}");
+            return false;
+        }
+    }
+
+    internal bool CanInstallParallelFaultPage(ulong page, bool shared) =>
+        AArch64Native.CanInstallFaultPage(State, page, shared ? 1 : 0) != 0;
+
+    internal bool CanReuseParallelFaultPage(ulong page, bool write) =>
+        AArch64Native.ReuseFaultPage(State, page, write ? 1 : 0) != 0;
+
+    internal bool CanReuseParallelFaultPageForCallback(ulong address) =>
+        AArch64Native.ReuseFaultPageForCallback(State, address) != 0;
+
+    internal unsafe bool InstallParallelResidentFileFaultPage(ulong page, nint backing, Protection permissions,
+        bool shared)
+    {
+        if (AArch64Native.TryInstallResidentFileFaultPage(State, page, (void*)backing, (byte)permissions,
+                shared ? 1 : 0) == 0)
+            return false;
+        _publishedStagedFaultPages |= shared;
+        return true;
+    }
+
+    internal unsafe bool InstallParallelFaultPage(ulong page, nint backing, byte permissions, bool shared)
+    {
+        if (AArch64Native.TryInstallFaultPage(State, page, (void*)backing, permissions, shared ? 1 : 0) == 0)
+            return false;
+        _publishedStagedFaultPages |= shared;
+        return true;
+    }
+
+    internal void CommitStagedFaultPages()
+    {
+        if (!_publishedStagedFaultPages) return;
+        AArch64Native.CommitStagedFaultPages(State);
+        _publishedStagedFaultPages = false;
+    }
+
+    private bool TryDeferArmFault(ulong address, NativeFaultAccess access)
+    {
+        if (!TryDeferGuestService(GuestService.Fault)) return false;
+
+        const NativeFaultAccess demandZeroWrite = NativeFaultAccess.Write | NativeFaultAccess.Restartable;
+        if (_stepParallelGuest || access != demandZeroWrite || _preparedDemandZeroPage != null ||
+            _taskFaultHandler == null || !ReferenceEquals(ExtendedFaultHandler, _taskFaultHandler) ||
+            Owner is not FiberTask { Ptrace: null } task)
+            return true;
+
+        try
+        {
+            _preparedDemandZeroPage = task.Process.Mem.TryPrepareDemandZeroPage(address);
+        }
+        catch (OutOfMemoryException)
+        {
+            // The owner path may reclaim and retry after all workers finish.
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine($"[Engine] Exception preparing guest page fault: {error}");
+        }
+        return true;
+    }
+
+    internal void DiscardPreparedDemandZeroPage()
+    {
+        var prepared = _preparedDemandZeroPage;
+        _preparedDemandZeroPage = null;
+        prepared?.Discard();
+    }
+
+    internal void RunParallelGuestRound(ulong instructions, bool stepping, int cacheLane, int laneCount,
+        bool mixedOwner, nint stop, ParallelFaultMode faultMode)
+    {
+        _deferredGuestService = GuestService.None;
+        _deferGuestServices = true;
+        _stepParallelGuest = stepping;
+        _parallelFaultMode = stepping ? ParallelFaultMode.None : faultMode;
+        try
+        {
+            AssertNotDisposed();
+            var result = AArch64Native.RunCooperativeSlice(State, instructions, stepping ? 1 : 0, cacheLane, laneCount,
+                mixedOwner ? 1 : 0, stop);
+            if (stepping ? result < 0 : result == 0)
+                throw new InvalidOperationException("Native guest execution cannot be re-entered from a callback.");
+        }
+        finally
+        {
+            _parallelFaultMode = ParallelFaultMode.None;
+            _deferGuestServices = false;
+        }
+    }
+
+    private bool TryCompleteParallelInterrupt(uint vector)
+    {
+        if (!_deferGuestServices || _stepParallelGuest || vector != 0x80 ||
+            !ReferenceEquals(InterruptHandler, _taskInterruptHandler) || _taskInterruptHandler == null ||
+            Owner is not FiberTask task || !task.Process.Syscalls.TryHandleParallelSyscall(this, task))
+            return false;
+
+        _completedParallelSyscall = true;
+        return true;
+    }
+
+    internal void RunAArch64GuestSlice(ulong instructions, bool stepping, bool sharedMemory)
+    {
+        AssertNotDisposed();
+        var budget = stepping ? 1 : instructions;
+        var step = stepping ? 1 : 0;
+        var result = AArch64Native.RunSliceWithMemoryMode(State, budget, step, sharedMemory ? 1 : 0);
+        if (stepping ? result < 0 : result == 0)
+            throw new InvalidOperationException("Native guest execution cannot be re-entered from a callback.");
+    }
+
+    private bool TryDeferGuestService(GuestService service, uint vector = 0)
+    {
+        if (!_deferGuestServices) return false;
+
+        if (_deferredGuestService == GuestService.None)
+        {
+            _deferredGuestService = service;
+            _deferredInterruptVector = vector;
+        }
+        if (service == GuestService.Interrupt)
+            X86Native.EmuYield(State);
+        return true;
+    }
+
+    // SVC advanced PC before exiting. A deferred memory fault left PC at the
+    // faulting instruction, ready for a synchronous retry on the owner thread.
+    internal bool CompleteDeferredGuestService()
+    {
+        if (_completedParallelSyscall && Owner is FiberTask task)
+        {
+            _completedParallelSyscall = false;
+            var syscalls = task.Process.Syscalls;
+            syscalls.CurrentSyscallEngine = this;
+            syscalls.MemoryContext.AddressSpacePolicy.MaybeRunMaintenance(syscalls.Mem, this);
+        }
+        var service = _deferredGuestService;
+        _deferredGuestService = GuestService.None;
+        if (service == GuestService.Interrupt)
+            _ = InterruptHandler?.Invoke(this, _deferredInterruptVector);
+        return service == GuestService.Fault;
+    }
+}
+#endif

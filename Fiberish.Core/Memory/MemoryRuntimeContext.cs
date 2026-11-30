@@ -41,6 +41,29 @@ public sealed class MemoryRuntimeContext : IDisposable
     public AddressSpacePolicy AddressSpacePolicy { get; }
     public MemoryPressureCoordinator MemoryPressure { get; }
 
+#if FIBER_AARCH64_SMP
+    private long _exclusiveFileReadFaults;
+    private long _exclusiveFileExecuteFaults;
+    private long _sharedFileReadFaults;
+    private long _sharedFileExecuteFaults;
+
+    internal void RecordParallelFileFault(bool execute, bool shared)
+    {
+        if (execute)
+            Interlocked.Increment(ref (shared ? ref _sharedFileExecuteFaults : ref _exclusiveFileExecuteFaults));
+        else
+            Interlocked.Increment(ref (shared ? ref _sharedFileReadFaults : ref _exclusiveFileReadFaults));
+    }
+
+    public (long Reads, long Fetches, long SharedReads, long SharedFetches) GetParallelFileFaultStats()
+    {
+        var sharedReads = Interlocked.Read(ref _sharedFileReadFaults);
+        var sharedFetches = Interlocked.Read(ref _sharedFileExecuteFaults);
+        return (Interlocked.Read(ref _exclusiveFileReadFaults) + sharedReads,
+            Interlocked.Read(ref _exclusiveFileExecuteFaults) + sharedFetches, sharedReads, sharedFetches);
+    }
+#endif
+
     /// <summary>Inotify registry, per-user quotas and sysctl limits for this guest runtime.</summary>
     public InotifyRuntimeState Inotify { get; } = new();
 
@@ -342,6 +365,13 @@ public sealed class MemoryRuntimeContext : IDisposable
         }
     }
 
+#if FIBER_AARCH64_SMP
+    // The zero inode's mapping is immutable until runtime shutdown, which
+    // follows the guest workers. Worker admission only compares its identity.
+    internal bool IsPublishedZeroAddressSpace(AddressSpace? mapping) =>
+        mapping != null && ReferenceEquals(mapping, Volatile.Read(ref _zeroInode)?.Mapping);
+#endif
+
     internal IntPtr AcquireZeroMappingPage(uint pageIndex)
     {
         lock (_shmGate)
@@ -356,7 +386,11 @@ public sealed class MemoryRuntimeContext : IDisposable
         if (_zeroInode != null)
             return;
 
+#if FIBER_AARCH64_SMP
+        Volatile.Write(ref _zeroInode, new ZeroInode(this));
+#else
         _zeroInode = new ZeroInode(this);
+#endif
     }
 
     private LinuxFile CreateUnlinkedShmFile(string name, ulong length, int mode, int uid, int gid, FileFlags fileFlags,

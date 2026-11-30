@@ -259,6 +259,9 @@ public partial class Engine : IGuestCpu, IDisposable
             var handle = GCHandle.FromIntPtr(userdata);
             if (handle.Target is Engine engine && engine.LogHandler != null)
             {
+#if FIBER_AARCH64_SMP
+                engine.QuiesceMixedGuestPeers();
+#endif
                 var msg = Marshal.PtrToStringUTF8(msgPtr);
                 if (msg != null) engine.LogHandler(engine, level, msg);
             }
@@ -276,7 +279,17 @@ public partial class Engine : IGuestCpu, IDisposable
 #if FIBER_GUEST_AARCH64
     [UnmanagedCallersOnly]
     private static int OnNativeArmFault(IntPtr state, ulong addr, int accessFlags, IntPtr userdata)
-        => InvokeNativeFault(addr, accessFlags, userdata);
+    {
+#if FIBER_AARCH64_SMP
+        if (userdata != IntPtr.Zero && GCHandle.FromIntPtr(userdata).Target is Engine engine)
+        {
+            var access = (NativeFaultAccess)accessFlags;
+            if (engine.TryHandleParallelArmFault(addr, access)) return 1;
+            if (engine.TryDeferArmFault(addr, access)) return 0;
+        }
+#endif
+        return InvokeNativeFault(addr, accessFlags, userdata);
+    }
 #endif
 
     private unsafe void RegisterArmFaultCallback()
@@ -295,6 +308,9 @@ public partial class Engine : IGuestCpu, IDisposable
             var handle = GCHandle.FromIntPtr(userdata);
             if (handle.Target is Engine engine)
             {
+#if FIBER_AARCH64_SMP
+                engine.QuiesceMixedGuestPeers();
+#endif
                 var access = (NativeFaultAccess)accessFlags;
                 var handled = engine.ExtendedFaultHandler?.Invoke(engine, addr, access) ??
                               engine.FaultHandler?.Invoke(engine, addr, (access & NativeFaultAccess.Write) != 0);
@@ -318,6 +334,13 @@ public partial class Engine : IGuestCpu, IDisposable
             var handle = GCHandle.FromIntPtr(userdata);
             if (handle.Target is Engine engine)
             {
+#if FIBER_AARCH64_SMP
+                if (engine.TryCompleteParallelInterrupt(vector))
+                    return 1;
+                if (engine.TryDeferGuestService(GuestService.Interrupt, vector))
+                    return 1;
+                engine.QuiesceMixedGuestPeers();
+#endif
                 if (engine.InterruptHandler != null)
                 {
                     engine.InterruptHandler(engine, vector);
@@ -631,6 +654,10 @@ public partial class Engine : IGuestCpu, IDisposable
     public unsafe bool CopyToUser(ulong vaddr, ReadOnlySpan<byte> data)
     {
         if (!IsUserRange(vaddr, (uint)data.Length)) return false;
+#if FIBER_AARCH64_SMP
+        if (KernelScheduler.IsParallelSyscallEngine(this))
+            return TryCopyToParallelGuest(vaddr, data);
+#endif
         EnsureAddressSpaceSynchronized();
         var len = data.Length;
         var written = 0;
@@ -661,6 +688,10 @@ public partial class Engine : IGuestCpu, IDisposable
     public unsafe bool CopyFromUser(ulong vaddr, Span<byte> data)
     {
         if (!IsUserRange(vaddr, (uint)data.Length)) return false;
+#if FIBER_AARCH64_SMP
+        if (KernelScheduler.IsParallelSyscallEngine(this))
+            return TryCopyFromParallelGuest(vaddr, data);
+#endif
         EnsureAddressSpaceSynchronized();
         var len = data.Length;
         var read = 0;
@@ -1269,6 +1300,7 @@ public partial class Engine : IGuestCpu, IDisposable
 
     public override string ToString()
     {
+        if (State == IntPtr.Zero) return $"{Architecture} engine ({(_disposed ? "disposed" : "uninitialized")})";
         if (IsAArch64)
             return $"PC=0x{InstructionPointer:x16} SP=0x{StackPointer:x16} X0=0x{ReturnValue:x16} LR=0x{ReadArmRegister(30):x16} NZCV=0x{ReadArmRegister(34):x8}";
         return

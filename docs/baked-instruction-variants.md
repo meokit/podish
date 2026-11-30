@@ -234,6 +234,8 @@ bodies and retained the MMU replay and block-link exits.
 
 The AArch64 interpreter records executed integer, branch and memory words using `-XX:AArch64ProfilePath=/absolute/path/to/words.json` on a Podish run. Version 2 also records a histogram of ordered, retired blocks up to 24 instructions, including words with no baking candidate. Page edges, control transfers and runtime exits split the stream. Word, pair and sequence counts are retained. Item-level training requires version 2 captures. Recording disables cached execution for that run so instruction counts also include normally fused constituents.
 
+The cooperative interpreter can use a bounded set of baked memory handlers that perform the same tagged atomic transfers as generic shared handlers. The generator takes its most frequent matching words, partial words, pairs and sequences from the ordinary plan. LLVM-exact and region execution select the ordinary shared resolver while compilation is active. [Transfer measurements and budgets](aarch64-smp-memory-paths.md)
+
 `scripts/train_nested_presets.py` uses the shared workload configuration. It
 normalizes each workload's capture before ranking candidates and measures
 their throughput against the unbaked interpreter, with software families weighted
