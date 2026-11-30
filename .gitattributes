@@ -3,3 +3,6 @@
 /libfibercpu/presets/*/recipes.json text eol=lf
 /libfibercpu/presets/*/superopcodes.generated.cpp text eol=lf
 /libfibercpu/src/generated/superopcodes.generated.cpp text eol=lf
+
+# Keep the measured guest fixture byte-identical across checkouts.
+/tests/aarch64/smp-shared-node.js text eol=lf

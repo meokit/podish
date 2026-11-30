@@ -712,6 +712,74 @@ void TestResidentFileFaultInstall() {
     X86_Destroy(engine);
 }
 
+
+void TestSharedHalfwordLoad(const X86_RunContext* jit_run) {
+    alignas(PageSize) std::array<uint32_t, PageSize / 4> code{
+        0xaa0603e4, 0x7840248e, 0x17fffffe, // mov x4, x6; ldrh w14, [x4], #2; b start
+        0xaa0703e5, 0x780024af, 0x17fffffe}; // mov x5, x7; strh w15, [x5], #2; b start
+    constexpr uint64_t StorePc = Code + 12;
+    constexpr uint64_t Invalid = Data + 2 * PageSize;
+    alignas(PageSize) std::array<uint8_t, PageSize> aligned{0x34, 0x12, 0xa7};
+    aligned.back() = 0x6b;
+    alignas(PageSize) std::array<uint8_t, PageSize + 1> unaligned{0, 0xd4, 0xc3};
+    auto* engine = X86_CreateForRun(jit_run);
+    assert(engine);
+    AArch64_Reset(engine);
+    assert(AArch64_MemMapHostPage(engine, Code, code.data(), 5));
+    assert(AArch64_MemMapHostPage(engine, Data, aligned.data(), 3));
+    assert(AArch64_MemMapHostPage(engine, Data + PageSize, unaligned.data() + 1, 3));
+
+    const auto load = [&](uint64_t address, uint16_t expected) {
+        AArch64_RegWrite(engine, 32, Code);
+        AArch64_RegWrite(engine, 6, address);
+        AArch64_RegWrite(engine, 14, 0);
+        assert(AArch64_RunSliceWithMemoryMode(engine, 126, 0, 1));
+        assert(X86_GetFaultVector(engine) == -1 && AArch64_RegRead(engine, 14) == expected);
+        assert(AArch64_RegRead(engine, 4) == address + 2);
+    };
+    const auto store = [&](uint64_t address, uint16_t value) {
+        AArch64_RegWrite(engine, 32, StorePc);
+        AArch64_RegWrite(engine, 7, address);
+        AArch64_RegWrite(engine, 15, value);
+        assert(AArch64_RunSliceWithMemoryMode(engine, 126, 0, 1));
+        assert(X86_GetFaultVector(engine) == -1 && AArch64_RegRead(engine, 5) == address + 2);
+    };
+    const auto before = X86_GetLLVMJitBlockCount();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    do {
+        load(Data, 0x1234);
+        store(Data + 4, 0x8bac);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (X86_GetLLVMJitBlockCount() < before + 2 && std::chrono::steady_clock::now() < deadline);
+    assert(X86_GetLLVMJitBlockCount() >= before + 2);
+    load(Data, 0x1234);
+    load(Data + 1, 0xa712);  // odd guest address on native backing
+    load(Data + PageSize, 0xc3d4);  // even guest address on a misaligned host page
+    load(Data + PageSize - 1, 0xd46b);  // crosses both pages
+    assert(aligned[3] == 0 && aligned[4] == 0xac && aligned[5] == 0x8b && aligned[6] == 0);
+    store(Data + 1, 0xabcd);
+    assert(aligned[0] == 0x34 && aligned[1] == 0xcd && aligned[2] == 0xab && aligned[3] == 0);
+    store(Data + PageSize, 0x9876);
+    assert(unaligned[0] == 0 && unaligned[1] == 0x76 && unaligned[2] == 0x98 && unaligned[3] == 0);
+    store(Data + PageSize - 1, 0x5432);
+    assert(aligned.back() == 0x32 && unaligned[1] == 0x54 && unaligned[2] == 0x98);
+
+    AArch64_RegWrite(engine, 32, Code);
+    AArch64_RegWrite(engine, 6, Invalid);
+    AArch64_RegWrite(engine, 14, 0xfeed);
+    AArch64_RunSliceWithMemoryMode(engine, 126, 0, 1);
+    assert(X86_GetFaultVector(engine) == 14 && AArch64_RegRead(engine, 32) == Code + 4);
+    assert(AArch64_RegRead(engine, 14) == 0xfeed && AArch64_RegRead(engine, 4) == Invalid);
+    AArch64_RegWrite(engine, 32, StorePc);
+    AArch64_RegWrite(engine, 7, Invalid);
+    AArch64_RegWrite(engine, 15, 0xbadc);
+    AArch64_RunSliceWithMemoryMode(engine, 126, 0, 1);
+    assert(X86_GetFaultVector(engine) == 14 && AArch64_RegRead(engine, 32) == StorePc + 4);
+    assert(AArch64_RegRead(engine, 5) == Invalid);
+    assert(aligned.back() == 0x32 && unaligned[1] == 0x54 && unaligned[2] == 0x98);
+    X86_Destroy(engine);
+}
+
 void TestSharedResidentFileFaultInstall(std::string_view jit_mode = {}) {
     using namespace std::string_view_literals;
     constexpr uint64_t Next = Data + PageSize;
@@ -856,6 +924,7 @@ void TestSharedResidentFileFaultInstall(std::string_view jit_mode = {}) {
     X86_Destroy(second);
     X86_Destroy(first);
     if (jit_run) {
+        TestSharedHalfwordLoad(jit_run);
         TestExclusiveParallelCacheBudget(jit_run);
         X86_DestroyRun(jit_run);
     }

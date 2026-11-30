@@ -87,4 +87,156 @@ public class TimeWheelTests
         wheel.Advance(11);
         Assert.False(wheel.HasTimers);
     }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(120_000)]
+    public void NearDeadlineIgnoresCanceledTimersStillIndexed(long delay)
+    {
+        var wheel = new TimeWheel();
+        var fired = false;
+        wheel.Schedule(delay, () => fired = true).Cancel();
+
+        Assert.True(wheel.HasTimers);
+        Assert.False(wheel.HasLiveTimerDueWithinTwoTicks());
+
+        wheel.Advance(delay + 1);
+        Assert.False(fired);
+        Assert.False(wheel.HasTimers);
+    }
+
+    [Fact]
+    public void NearDeadlineIncludesOverdueCurrentAndSecondTick()
+    {
+        var wheel = new TimeWheel(startTick: 17);
+        var fired = new List<int>();
+        wheel.ScheduleAbsolute(21, () => fired.Add(21));
+        Assert.False(wheel.HasLiveTimerDueWithinTwoTicks());
+
+        wheel.ScheduleAbsolute(16, () => fired.Add(16));
+        Assert.True(wheel.HasLiveTimerDueWithinTwoTicks());
+        wheel.Advance(18);
+        Assert.Equal(new[] { 16 }, fired);
+        Assert.False(wheel.HasLiveTimerDueWithinTwoTicks());
+
+        wheel.ScheduleAbsolute(20, () => fired.Add(20));
+        Assert.True(wheel.HasLiveTimerDueWithinTwoTicks());
+        wheel.Advance(20);
+        Assert.Equal(new[] { 16 }, fired);
+        Assert.True(wheel.HasLiveTimerDueWithinTwoTicks());
+        wheel.Advance(22);
+        Assert.Equal(new[] { 16, 20, 21 }, fired);
+        Assert.False(wheel.HasLiveTimerDueWithinTwoTicks());
+    }
+
+    [Theory]
+    [InlineData(1L << 8)]
+    [InlineData(1L << 14)]
+    [InlineData(1L << 20)]
+    [InlineData(1L << 26)]
+    public void NearDeadlineIncludesEachCascadeBoundary(long boundary)
+    {
+        var wheel = new TimeWheel();
+        var fired = false;
+        wheel.ScheduleAbsolute(boundary, () => fired = true);
+
+        wheel.Advance(boundary - 3);
+        Assert.False(wheel.HasLiveTimerDueWithinTwoTicks());
+        wheel.Advance(boundary - 2);
+        Assert.True(wheel.HasLiveTimerDueWithinTwoTicks());
+        wheel.Advance(boundary);
+        Assert.False(fired);
+        Assert.True(wheel.HasLiveTimerDueWithinTwoTicks());
+        wheel.Advance(boundary + 1);
+        Assert.True(fired);
+        Assert.False(wheel.HasLiveTimerDueWithinTwoTicks());
+    }
+
+    [Fact]
+    public void NearDeadlineChecksExpiryInsideCascadeBucket()
+    {
+        var wheel = new TimeWheel();
+        wheel.ScheduleAbsolute(259, () => { });
+        wheel.ScheduleAbsolute(256, () => { }).Cancel();
+
+        wheel.Advance(256);
+        Assert.False(wheel.HasLiveTimerDueWithinTwoTicks());
+        wheel.Advance(257);
+        Assert.True(wheel.HasLiveTimerDueWithinTwoTicks());
+    }
+
+    [Fact]
+    public void NearDeadlineSaturatesAtTheLastTick()
+    {
+        var wheel = new TimeWheel(long.MaxValue - 1);
+        var timer = wheel.ScheduleAbsolute(long.MaxValue, () => { });
+
+        Assert.True(wheel.HasLiveTimerDueWithinTwoTicks());
+        wheel.Advance(long.MaxValue);
+        Assert.True(wheel.HasLiveTimerDueWithinTwoTicks());
+        timer.Cancel();
+        Assert.False(wheel.HasLiveTimerDueWithinTwoTicks());
+    }
+
+    [Fact]
+    public void EarliestExpirationIncludesCurrentCascadeBeforeLaterLowerSlot()
+    {
+        var wheel = new TimeWheel();
+        var fired = new List<int>();
+        wheel.ScheduleAbsolute(256, () => fired.Add(256));
+        wheel.Advance(256);
+        wheel.ScheduleAbsolute(257, () => fired.Add(257));
+
+        Assert.Equal(256, wheel.GetNextExpiration());
+        wheel.Advance(257);
+        Assert.Equal(new[] { 256 }, fired);
+        Assert.Equal(257, wheel.GetNextExpiration());
+        wheel.Advance(258);
+        Assert.Equal(new[] { 256, 257 }, fired);
+        Assert.Null(wheel.GetNextExpiration());
+    }
+
+    [Fact]
+    public void EarliestExpirationFindsFutureWrapInTheCurrentUpperSlot()
+    {
+        var wheel = new TimeWheel(startTick: 255);
+        wheel.ScheduleAbsolute(1 << 14, () => { });
+
+        Assert.Equal(1 << 14, wheel.GetNextExpiration());
+    }
+
+    [Fact]
+    public void EarliestExpirationChecksOtherTopSlotsWhenFirstHasFutureRotation()
+    {
+        var wheel = new TimeWheel();
+        wheel.ScheduleAbsolute((1L << 32) + (1 << 26), () => { });
+        var nearer = wheel.ScheduleAbsolute(2 << 26, () => { });
+
+        Assert.Equal(2 << 26, wheel.GetNextExpiration());
+        nearer.Cancel();
+        Assert.Equal((1L << 32) + (1 << 26), wheel.GetNextExpiration());
+    }
+
+    [Fact]
+    public void IdleExpirationUsesCanceledSweepOnlyWithoutALiveDeadline()
+    {
+        var wheel = new TimeWheel();
+        var fired = false;
+        wheel.ScheduleAbsolute(256, () => fired = true).Cancel();
+        wheel.Advance(256);
+        var later = wheel.ScheduleAbsolute(257, () => fired = true);
+
+        Assert.Equal(257, wheel.GetNextExpiration());
+        Assert.Equal(257, wheel.GetNextIdleExpiration());
+        later.Cancel();
+        Assert.Null(wheel.GetNextExpiration());
+        Assert.Equal(256, wheel.GetNextIdleExpiration());
+
+        wheel.Advance(257);
+        Assert.Equal(257, wheel.GetNextIdleExpiration());
+        wheel.Advance(258);
+        Assert.Null(wheel.GetNextIdleExpiration());
+        Assert.False(wheel.HasTimers);
+        Assert.False(fired);
+    }
 }

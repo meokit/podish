@@ -298,7 +298,10 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstru
 
     bool refetch = false;
     std::array<uint8_t, pair ? 32 : 16> storage;
-    auto* data = storage.data();
+    // A SharedFast probe supplies its host pointer on every hit and returns
+    // on a miss. A stack-buffer input makes LLVM weaken the atomic alignment
+    // before it simplifies away the unreachable uses of that input.
+    auto* data = probe_only && atomic ? nullptr : storage.data();
     if constexpr (probe_only) {
         constexpr auto tlb_access = atomic ? TlbAccess::SharedNative : TlbAccess::Direct;
         const bool hit = operation == Store

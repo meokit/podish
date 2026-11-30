@@ -64,6 +64,7 @@ public partial class KernelScheduler : IDisposable
     private long _foregroundLatencyGraceUntilTick;
     private int _wakePending;
     private long _wakeSetCount;
+    private int _running = 1;
     private volatile bool _disposed;
 
     public KernelScheduler()
@@ -173,7 +174,15 @@ public partial class KernelScheduler : IDisposable
                 _pipeUserPages[uid] = remaining;
         }
     }
-    public bool Running { get; set; } = true;
+    public bool Running
+    {
+        get => Volatile.Read(ref _running) != 0;
+        set
+        {
+            var previous = Interlocked.Exchange(ref _running, value ? 1 : 0);
+            if (!value && previous != 0) SignalIdleOwner();
+        }
+    }
 
     public ILoggerFactory LoggerFactory { get; set; } = new NullLoggerFactory();
 
@@ -1007,33 +1016,25 @@ public partial class KernelScheduler : IDisposable
                     }
 
                     // Calculate wait time
-                    var infiniteWait = false;
-                    var waitTimeMs = 0.0;
-                    if (_timerSystem.HasTimers)
+                    var nextTick = _timerSystem.GetNextIdleExpiration();
+                    var elapsedMs = _sw.Elapsed.TotalMilliseconds;
+                    var infiniteWait = !nextTick.HasValue && anyWaiting;
+                    var waitTimeMs = 0.5;
+                    if (nextTick.HasValue)
                     {
-                        var nextTick = _timerSystem.GetNextExpiration();
-                        if (nextTick.HasValue)
-                        {
-                            // Advance() fires a tick's timers while it moves the clock past that
-                            // tick, so the wakeup lands on the wall-clock instant at which the
-                            // next tick begins. Waiting for that exact instant avoids both the
-                            // system timer tick (15.6ms) and a whole missed millisecond.
-                            var elapsedMs = _sw.Elapsed.TotalMilliseconds;
-                            waitTimeMs = nextTick.Value - _runStartTick + 1 - elapsedMs;
-                            if (waitTimeMs <= 0)
-                                // Timer belongs to the tick that is already current: wait for
-                                // the next millisecond boundary so Advance() can move past it.
-                                waitTimeMs = Math.Max(0.05, Math.Floor(elapsedMs) + 1 - elapsedMs);
-                        }
+                        // Advance processes the timer while moving past its tick.
+                        waitTimeMs = nextTick.Value - (double)_runStartTick + 1 - elapsedMs;
+                        if (waitTimeMs <= 0)
+                            waitTimeMs = Math.Max(0.05, Math.Floor(elapsedMs) + 1 - elapsedMs);
                     }
-                    else
+                    if (maxTicks > 0)
                     {
-                        // If anyWaiting is true, we must wait indefinitely for external wakeups.
-                        if (anyWaiting) infiniteWait = true;
-                        else
-                            // Should not happen if anyAlive is true but runQueue empty (ValidateSchedulerState handles Ready tasks)
-                            // Maybe just yield?
-                            waitTimeMs = 0.5;
+                        var remainingLimitMs = Math.Max(0, maxTicks - (double)_runStartTick - elapsedMs);
+                        if (infiniteWait || remainingLimitMs < waitTimeMs)
+                        {
+                            infiniteWait = false;
+                            waitTimeMs = remainingLimitMs;
+                        }
                     }
 
                     _isInsideRunLoop = false;
@@ -1225,22 +1226,21 @@ public partial class KernelScheduler : IDisposable
 
     private void WaitForEvent(double timeoutMs, bool infinite)
     {
-        if (_disposed)
+        if (_disposed || !Running)
             return;
 
         if (OperatingSystem.IsBrowser() && BrowserSchedulerHostBridge.IsConfigured)
         {
-            BrowserSchedulerHostBridge.WaitForEvent(infinite ? -1 : (int)Math.Max(1, Math.Ceiling(timeoutMs)));
+            BrowserSchedulerHostBridge.WaitForEvent(infinite ? -1 : (int)Math.Clamp(Math.Ceiling(timeoutMs), 1, int.MaxValue));
             return;
         }
 
-        // Publish the waiter flag before re-checking the work queues. A waker
-        // publishes work before reading this flag, so either it sees the waiter
-        // and sets the event, or the recheck below sees the work and skips the wait.
-        Volatile.Write(ref _waitingForWake, 1);
+        // Pair waiter publication with external stops and work publication.
+        // A waker sees the waiter or the checks below see its request.
+        Interlocked.Exchange(ref _waitingForWake, 1);
         try
         {
-            if (HasPendingWakeWork())
+            if (!Running || HasPendingWakeWork())
                 return;
 
             _preciseWait.Wait(_wakeSignal, timeoutMs, infinite);
@@ -1320,17 +1320,22 @@ public partial class KernelScheduler : IDisposable
         if (_disposed)
             return;
 
-        if (OperatingSystem.IsBrowser() && BrowserSchedulerHostBridge.IsConfigured)
-            BrowserSchedulerHostBridge.SignalSchedulerWake();
-
         // Publish pending work before reading the waiter flag: a waiter that already peeked
         // past this item must observe the flag and be roused by the OS signal below.
         if (Interlocked.Exchange(ref _wakePending, 1) == 0)
             _events.Writer.TryWrite(SchedulerWorkItem.WakeScheduler());
 
+        SignalIdleOwner();
+    }
+
+    private void SignalIdleOwner()
+    {
+        if (_disposed) return;
+        if (OperatingSystem.IsBrowser() && BrowserSchedulerHostBridge.IsConfigured)
+            BrowserSchedulerHostBridge.SignalSchedulerWake();
+
         // Only enter the kernel when a waiter is actually blocked. The waiter rechecks
-        // the work queues after publishing _waitingForWake, so work published before
-        // this read cannot be lost even when no Set is issued.
+        // its stop state and work queues after publishing _waitingForWake.
         if (Volatile.Read(ref _waitingForWake) != 0)
         {
             Interlocked.Increment(ref _wakeSetCount);

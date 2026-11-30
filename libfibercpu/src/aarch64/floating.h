@@ -393,6 +393,20 @@ inline uint64_t FPConvert(State& state, unsigned source, unsigned dest, uint64_t
 
 inline uint64_t IntToFP(State& state, unsigned width, uint64_t bits, unsigned integer_width, bool is_unsigned,
                         unsigned scale) {
+#if defined(__aarch64__) && !defined(_MSC_VER) && !FIBERCPU_AARCH64_SOFTFLOAT
+    if (width == 64) {
+        // Every integer in [-2^53, 2^53] and its guest-scaled result is
+        // exactly representable in double under any host rounding mode.
+        constexpr uint64_t Limit = uint64_t{1} << 53;
+        const auto signed_value = Signed(bits, integer_width);
+        const bool exact = is_unsigned ? bits <= Limit : uint64_t(signed_value) + Limit <= 2 * Limit;
+        if (exact) {
+            const auto value = is_unsigned ? double(bits) : double(signed_value);
+            const auto encoded = std::bit_cast<uint64_t>(value);
+            return encoded ? encoded - (uint64_t(scale) << FPBits(64).fraction_bits) : 0;
+        }
+    }
+#endif
     const FPEnvironment environment(state, FPRounding(state));
     uint64_t result;
 #if FIBERCPU_AARCH64_SOFTFLOAT

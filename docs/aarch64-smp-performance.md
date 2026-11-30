@@ -114,6 +114,60 @@ The cached Mac build passed the final four-vCPU Make and Node acceptance in all 
 
 The final Mac single-task CoreMark check used LLVM exact and 200,000 fixed iterations. Three rotated pairs after warmup had medians of 16,302.58 iter/s with SMP compiled out and 16,236.40 iter/s with SMP enabled and four configured vCPUs, a 0.41% throughput decrease. Every run validated its CRCs.
 
+## Shared-address-space Node throughput
+
+The follow-up used the same Apple M5 Max, macOS 27.2.1, LLVM 21.1.8, and .NET 11 with AArch64 Release, SMP enabled, and the `3m` preset. The comparison starts at `4847b014cc9912a9405fb09688ed7ecfb4c54f80`. The final source patch has SHA-256 `c1541c65043686850629a2fe3cf848efc80cd5246e01adaf2a191129b0ca9c43`. LLVM exact used two compiler workers and threshold 32. Every run used a fresh Podish process and the pinned `linux/arm64` Node 16.20.2 image manifest `6667d537c180a07f5ac85d7418f35a89d80166ba383ff5f93b7d2539172f2971`. [Source and run provenance](../artifacts/aarch64-node-shared-mm/timer-fix/README.md)
+
+Both vCPU configurations ran the same four `worker_threads` in one guest address space. Each generated, compressed, and decompressed 256 fixed 64 KiB inputs. The four workloads verified 64 MiB per invocation. The fixture kept the original 120-second shared-memory start gate. Its SHA-256 is `5a304776a45cbcf9b1d871ff3d9e1ed7c074c43338495576849aaf7ff7977b59`, and the four verified hash/length pairs are `[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]`. Work wall begins when the host receives the marker that all four workers are ready and ends when it receives the last result marker. CLI wall includes startup and teardown. Host CPU sums process CPU across threads. [Guest fixture](../tests/aarch64/smp-shared-node.js)
+
+- Four canceled futex timeouts remained indexed in the wheel when work started. With no live timer, the old nullable lookup still blocked extra execution in every measured full budget-only round. The explicit two-tick live deadline check admitted 12,938 of 13,285 such rounds in one follow-up profile. Early-lane wait fell from 7.236 to 2.526 summed vCPU-seconds, while guest retirement and native slice CPU were nearly constant. The independent owner idle change parks until an eligible deadline or an external wake and preserves canceled-only cleanup. [Timer profiles](../artifacts/aarch64-node-shared-mm/timer-fix/README.md)
+- A separate probe counted about 66.6 million signed integer-to-double conversions. On native Arm64 without SoftFloat, conversions in the exactly representable range can retain host and guest floating-point state without a save/restore cycle. Two rotated runs after the timer change measured a four-vCPU work speedup of 1.209–1.311×. One-vCPU work also improved by 1.228–1.266×. [Isolated conversion measurements](../artifacts/aarch64-node-shared-mm/timer-fix/timed-fp-exact-double/summary.json)
+- The four-vCPU LLVM probe observed 789.5 million generic atomic calls, all aligned halfword relaxed loads. LLVM's SROA pass weakened alignment because the original memory probe carried an unused stack-buffer input on a returning miss path. The shared probe now starts with an empty pointer and gets the host pointer only on a successful hit. Matched guest blocks generated `align 2` and an inline `ldrh` in place of the host helper relocation. Two same-managed-binary comparisons measured 1.072–1.087× work and 1.057–1.059× CLI speedups at four vCPUs. The focused native test also exercised odd addresses, odd host backing, cross-page replay, writeback and precise faults. [Isolated aligned-load measurements](../artifacts/aarch64-node-shared-mm/timer-fix/timed-halfword-alignment/summary.json)
+
+The final comparison used three rotated old/new pairs per vCPU count after warmup, with all probes off. Values below are medians. Each speedup is the median of the three paired ratios, with their range in brackets. All 16 invocations, including warmups, produced the same checked outputs. [Final pair data](../artifacts/aarch64-node-shared-mm/timer-fix/release-timed-node/summary.json)
+
+| Metric | Baseline, 1 vCPU | Final, 1 vCPU | Paired speedup | Baseline, 4 vCPUs | Final, 4 vCPUs | Paired speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Work wall | 8.620 s | 6.969 s | 1.237× [1.234, 1.265] | 4.947 s | 2.760 s | 1.793× [1.749, 1.800] |
+| CLI wall | 10.654 s | 9.012 s | 1.182× [1.180, 1.195] | 6.369 s | 4.172 s | 1.513× [1.512, 1.528] |
+| Host CPU | 21.526 s | 18.176 s | 1.182× [1.177, 1.192] | 22.017 s | 16.089 s | 1.363× [1.358, 1.378] |
+
+Pairing one and four vCPUs within each round and the same package, the work speedup rose from 1.742× [1.726, 1.779] to 2.525× [2.447, 2.533]. CLI speedup rose from 1.672× [1.669, 1.706] to 2.160× [2.138, 2.161]. Four-vCPU startup medians were 1.290 and 1.282 seconds. [Final pair and marker data](../artifacts/aarch64-node-shared-mm/timer-fix/release-timed-node/)
+
+A different shared-address-space control ran two static AArch64 pthread workers with 50 million integer iterations each. All three pairs verified `2599871305,2960089664`. Guest work wall was 309.554→309.836 ms at one vCPU and 162.728→162.558 ms at four. The paired one-vCPU range was 0.992–1.003× and the four-vCPU range was 1.001–1.003×. [Pthread control data](../artifacts/aarch64-node-shared-mm/timer-fix/release-timed-pthread/summary.json)
+
+The final-package Zstd check used the pinned full upstream GCC target, LLVM exact and four configured vCPUs. One `make -j4` run compiled 33 C translation units and one assembly object in 96.892 seconds, with CLI wall 98.120 seconds, host CPU 408.942 seconds and guest Make CPU 302.931 seconds. A later `make -j1` run with the same package took 219.766 seconds for Make and 220.926 seconds for the CLI. The single observations give 2.268× Make and 2.252× CLI speedups. Both archives matched `78119fdb30e98f98f3b04ee7f4f4e83898b0f6887886fc0d382c076894450b41`, and both round trips matched `262144,60820,4f2b21f9e23c85d1`. The earlier study provides three rotated `-j1`/`-j4` pairs. [Parallel spot](../artifacts/aarch64-node-shared-mm/timer-fix/release-zstd/summary.json) · [Serial spot](../artifacts/aarch64-node-shared-mm/timer-fix/release-zstd-j1/summary.json) · [Pinned inputs and three pairs](aarch64-zstd-build-benchmark.md)
+
+One-runnable CoreMark used LLVM exact and 200,000 iterations. After warmup, final SMP-disabled throughput was 16,425.76 iterations per second and final SMP with four configured vCPUs was 16,389.41. The three paired enabled/disabled throughput ratios had median 0.9966× and range 0.9939–1.0005×. The disabled baseline was 16,413.62 iterations per second. All checked CRCs matched. Final native CTest passed 10/10 with SMP and 7/7 with SMP disabled. Real Make/GCC and Node passed in the interpreter and both LLVM modes, with generated ARM code executed in parallel slices in exact and region. [CoreMark pairs](../artifacts/aarch64-node-shared-mm/timer-fix/release-coremark/summary.json) · [Acceptance logs](../artifacts/aarch64-node-shared-mm/timer-fix/README.md)
+
+One separate run per vCPU count used the final source with native-slice CPU/retirement and round timestamps. It recorded 18.845 billion guest instructions in 7.003 native CPU-seconds at one vCPU and 18.862 billion in 8.112 CPU-seconds at four. Native slice CPU per instruction was 0.372 versus 0.430 nanoseconds, or 15.7% higher at four vCPUs. The earlier baseline profile measured about 34% with extra instrumentation. The low-perturbation follow-up omits per-operation probes and does not isolate each source of the remaining gap. [One-vCPU counters](../artifacts/aarch64-node-shared-mm/timer-fix/release-profile-v1/native-engine-summary.json) · [Four-vCPU counters](../artifacts/aarch64-node-shared-mm/timer-fix/release-profile-v4/native-engine-summary.json)
+
+In the four-vCPU profile, 12,915 full rounds without a stop request accumulated 1.945 vCPU-seconds after individual lanes acknowledged, or 20.8% of their available four-lane capacity. In the 3,827 rounds with an explicit request, time to the last peer acknowledgement summed to 19.061 ms, or 0.69% of the 2.775-second work window, with p50/p95/p99 of 2.583/17.292/44.417 microseconds. Early acknowledgement capacity sums across lanes, while request latency contributes at most once per round. [Round timestamps and denominators](../artifacts/aarch64-node-shared-mm/timer-fix/release-profile-v4/round-work-summary.json)
+
+To run the tracked fixture, set `PODISH_CLI` to an absolute CLI DLL path, and set `PODISH_STORE` to the existing store for the pinned arm64 Node image. Run these commands from the repository. The fixture takes one required positive round count per worker. Use `256` for the measurements above.
+
+```sh
+fixture_dir=$(cd tests/aarch64 && pwd)
+cd "$PODISH_STORE"
+for cpus in 1 4; do
+  dotnet "$PODISH_CLI" run --rm --log-driver none --vcpus "$cpus" \
+    --fs-backend overlay-tmpfs --platform linux/arm64 \
+    -XX:JitMode=exact -XX:JitWorkers=2 -XX:JitHotThreshold=32 \
+    -v "$fixture_dir:/profile:ro" docker.io/library/node:16-bullseye-slim \
+    -- /usr/local/bin/node --concurrent-recompilation /profile/smp-shared-node.js 256
+done
+```
+
+For the source-pinned paired comparison, copy the checked fixture under `store/podish-node-shared-mm` and put the archived scripts under `node-shared-mm/timer-fix` in the Mac measurement workspace. Run the commands below from that script directory. The runner excludes one warmup per package and vCPU count, reverses order, and checks the work summaries against an independent host reference. Separate acceptance runs check asynchronous TurboFan completion and execution of generated code in the exact and region modes. [Workspace layout and scripts](../artifacts/aarch64-node-shared-mm/timer-fix/README.md)
+
+```sh
+sh qualify-probe-pointer-final.sh timings
+sh qualify-probe-pointer-final.sh zstd
+sh qualify-probe-pointer-final.sh off
+sh qualify-probe-pointer-final.sh sole
+sh qualify-probe-pointer-final.sh acceptance
+```
+
 ## Reproduction
 
 Use `tests/aarch64/smp-make-benchmark.py` with the official `zlib-1.3.1.tar.gz` archive. Pull the pinned `linux/arm64` images into the chosen image store first. Use the same host, image store, guest arguments and vCPU count for both binaries. Keep profilers outside timed comparisons.

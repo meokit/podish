@@ -17,6 +17,9 @@ public class KernelSchedulerDisposeTests
     private static readonly FieldInfo WaitingForWakeField =
         typeof(KernelScheduler).GetField("_waitingForWake", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
+    private static readonly FieldInfo EventsField =
+        typeof(KernelScheduler).GetField("_events", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
     [Fact]
     public void IdleSchedulers_DoNotAllocatePreciseWaitHandles()
     {
@@ -33,11 +36,10 @@ public class KernelSchedulerDisposeTests
     public async Task WakeUp_PublishingWhileWaiterStarts_DoesNotLoseWake()
     {
         using var scheduler = new KernelScheduler();
-        var field = typeof(KernelScheduler).GetField("_events", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        var channel = (Channel<SchedulerWorkItem>)field.GetValue(scheduler)!;
+        var channel = (Channel<SchedulerWorkItem>)EventsField.GetValue(scheduler)!;
         using var publishing = new ManualResetEventSlim();
         using var continuePublishing = new ManualResetEventSlim();
-        field.SetValue(scheduler, new PausedChannel(channel, publishing, continuePublishing));
+        EventsField.SetValue(scheduler, new PausedChannel(channel, publishing, continuePublishing));
         var wait = typeof(KernelScheduler).GetMethod("WaitForEvent",
             BindingFlags.NonPublic | BindingFlags.Instance)!.CreateDelegate<Action<double, bool>>(scheduler);
         var waker = Task.Run(scheduler.WakeUp);
@@ -123,6 +125,7 @@ public class KernelSchedulerDisposeTests
         var enqueue = typeof(KernelScheduler).GetMethod("EnqueueWake",
             BindingFlags.NonPublic | BindingFlags.Instance)!.CreateDelegate<Action>(scheduler);
         enqueue(); // must not throw after disposal
+        scheduler.Running = false;
     }
 
     [Fact]
@@ -139,6 +142,85 @@ public class KernelSchedulerDisposeTests
         wait(2000, false);
         Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(1));
         Assert.False(preciseWait.HasTimer);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunWithOnlyCanceledTimerWakesForPostedWorkOrStop(bool stopDirectly)
+    {
+        var runtime = new TestRuntimeFactory();
+        using var memory = runtime.MemoryContext;
+        using var engine = runtime.CreateEngine();
+        using var scheduler = new KernelScheduler();
+        _ = new FiberTask(101, runtime.CreateOwnedProcess(100), engine, scheduler)
+        {
+            Status = FiberTaskStatus.Waiting
+        };
+        var timerFired = false;
+        scheduler.ScheduleTimer(120_000, () => timerFired = true).Cancel();
+        var resumedOn = 0;
+        var run = Task.Factory.StartNew(() => scheduler.Run(), TaskCreationOptions.LongRunning);
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => (int)WaitingForWakeField.GetValue(scheduler)! != 0,
+                TimeSpan.FromSeconds(5)));
+            if (stopDirectly)
+                scheduler.Running = false;
+            else
+                scheduler.ScheduleFromAnyThread(() =>
+                {
+                    resumedOn = Environment.CurrentManagedThreadId;
+                    scheduler.Running = false;
+                });
+
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.False(timerFired);
+            Assert.Equal(stopDirectly ? 0 : scheduler.OwnerThreadId, resumedOn);
+            Assert.True(scheduler.WakeSetCount > 0);
+            var events = (Channel<SchedulerWorkItem>)EventsField.GetValue(scheduler)!;
+            Assert.False(events.Reader.TryPeek(out _));
+        }
+        finally
+        {
+            scheduler.Running = false;
+            scheduler.WakeUp();
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunTickLimitBoundsIdleWaitWithOrWithoutALiveTimer(bool hasTimer)
+    {
+        const int startTick = 200;
+        const int tickLimit = startTick + 40;
+        var runtime = new TestRuntimeFactory();
+        using var memory = runtime.MemoryContext;
+        using var engine = runtime.CreateEngine();
+        using var scheduler = new KernelScheduler();
+        scheduler.TimerSystem.Advance(startTick);
+        _ = new FiberTask(101, runtime.CreateOwnedProcess(100), engine, scheduler)
+        {
+            Status = FiberTaskStatus.Waiting
+        };
+        var timerFired = false;
+        if (hasTimer) scheduler.ScheduleTimer(60_000, () => timerFired = true);
+        var run = Task.Factory.StartNew(() => scheduler.Run(tickLimit), TaskCreationOptions.LongRunning);
+        try
+        {
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(scheduler.CurrentTick >= tickLimit);
+            Assert.False(timerFired);
+        }
+        finally
+        {
+            scheduler.Running = false;
+            scheduler.WakeUp();
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     private sealed class PausedChannel : Channel<SchedulerWorkItem>

@@ -134,65 +134,104 @@ public class TimeWheel
         }
     }
 
-    public long? GetNextExpiration()
+    internal bool HasLiveTimerDueWithinTwoTicks()
     {
-        if (_count == 0) return null;
+        if (!HasTimers) return false;
 
-        // Check TV1
-        var currentIdx = (int)(CurrentTick & TVR_MASK);
-        for (var i = 0; i < TVR_SIZE; i++)
+        var firstTick = CurrentTick;
+        var lastTick = firstTick <= long.MaxValue - 2 ? firstTick + 2 : long.MaxValue;
+        for (var tick = firstTick; ; ++tick)
         {
-            var idx = (currentIdx + i) & TVR_MASK;
-            if (_tv1[idx] != null)
-            {
-                var min = GetMinExpiration(_tv1[idx]);
-                if (min.HasValue) return min;
-            }
+            var slot = (int)(tick & TVR_MASK);
+            if (HasLiveDeadline(_tv1[slot], lastTick)) return true;
+            // CurrentTick has yet to be processed. Its upper buckets still
+            // participate if this window reaches a cascade boundary.
+            if (slot == 0 && tick != 0 && HasLiveCascadeDeadline(tick, lastTick)) return true;
+            if (tick == lastTick) return false;
         }
-
-        // Check TV2 .. TV5
-        long? ret;
-        if ((ret = CheckCascade(_tv2, 0, TVR_BITS)) != null) return ret;
-        if ((ret = CheckCascade(_tv3, 1, TVR_BITS + TVN_BITS)) != null) return ret;
-        if ((ret = CheckCascade(_tv4, 2, TVR_BITS + 2 * TVN_BITS)) != null) return ret;
-        if ((ret = CheckCascade(_tv5, 3, TVR_BITS + 3 * TVN_BITS)) != null) return ret;
-
-        return null;
     }
 
-    private long? CheckCascade(Timer?[] vec, int levelIndex, int shift)
+    private bool HasLiveCascadeDeadline(long tick, long lastTick)
     {
-        var currentIdx = (int)((CurrentTick >> shift) & TVN_MASK);
-        for (var i = 1; i < TVN_SIZE; i++)
-        {
-            var idx = (currentIdx + i) & TVN_MASK;
-            if (vec[idx] != null)
-            {
-                var min = GetMinExpiration(vec[idx]);
-                if (min.HasValue) return min;
-            }
-        }
+        var index = (int)((tick >> TVR_BITS) & TVN_MASK);
+        if (HasLiveDeadline(_tv2[index], lastTick)) return true;
+        if (index != 0) return false;
 
-        return null;
+        index = (int)((tick >> (TVR_BITS + TVN_BITS)) & TVN_MASK);
+        if (HasLiveDeadline(_tv3[index], lastTick)) return true;
+        if (index != 0) return false;
+
+        index = (int)((tick >> (TVR_BITS + 2 * TVN_BITS)) & TVN_MASK);
+        if (HasLiveDeadline(_tv4[index], lastTick)) return true;
+        if (index != 0) return false;
+
+        index = (int)((tick >> (TVR_BITS + 3 * TVN_BITS)) & TVN_MASK);
+        return HasLiveDeadline(_tv5[index], lastTick);
     }
 
-    private long? GetMinExpiration(Timer? head)
+    private static bool HasLiveDeadline(Timer? timer, long lastTick)
     {
-        var min = long.MaxValue;
-        var t = head;
-        var found = false;
-        while (t != null)
+        for (; timer != null; timer = timer.Next)
+            if (!timer.Canceled && timer.ExpirationTick <= lastTick) return true;
+        return false;
+    }
+
+    public long? GetNextExpiration() => FindNextExpirations(includeCanceled: false).Live;
+
+    internal long? GetNextIdleExpiration()
+    {
+        var deadlines = FindNextExpirations(includeCanceled: true);
+        // A wheel containing only canceled entries still needs to advance
+        // past their expiration ticks so it can release their callbacks.
+        return deadlines.Live ?? deadlines.Canceled;
+    }
+
+    private struct PendingDeadlines
+    {
+        public long? Live;
+        public long? Canceled;
+    }
+
+    private PendingDeadlines FindNextExpirations(bool includeCanceled)
+    {
+        var deadlines = new PendingDeadlines();
+        if (!HasTimers) return deadlines;
+
+        FindEarlierExpirations(_tv1, 0, includeCanceled, ref deadlines);
+        FindEarlierExpirations(_tv2, TVR_BITS, includeCanceled, ref deadlines);
+        FindEarlierExpirations(_tv3, TVR_BITS + TVN_BITS, includeCanceled, ref deadlines);
+        FindEarlierExpirations(_tv4, TVR_BITS + 2 * TVN_BITS, includeCanceled, ref deadlines);
+        FindEarlierExpirations(_tv5, TVR_BITS + 3 * TVN_BITS, includeCanceled, ref deadlines);
+        return deadlines;
+    }
+
+    private void FindEarlierExpirations(Timer?[] level, int shift, bool includeCanceled, ref PendingDeadlines deadlines)
+    {
+        var bucket = CurrentTick >> shift;
+        var tickMask = (1L << shift) - 1;
+        // The current tick is still pending. An aligned upper slot can
+        // cascade now; otherwise its next eligible slot is one bucket ahead.
+        if (shift != 0 && (CurrentTick == 0 || (CurrentTick & tickMask) != 0)) ++bucket;
+
+        var lastBucket = long.MaxValue >> shift;
+        for (var scanned = 0; scanned < level.Length && bucket <= lastBucket; ++scanned)
         {
-            if (!t.Canceled)
+            // Remaining buckets cannot contain an earlier deadline.
+            if (deadlines.Live is { } deadline && (bucket << shift) >= deadline) break;
+            for (var timer = level[(int)(bucket & (level.Length - 1))]; timer != null; timer = timer.Next)
             {
-                if (t.ExpirationTick < min) min = t.ExpirationTick;
-                found = true;
+                var expires = timer.ExpirationTick;
+                if (!timer.Canceled)
+                {
+                    if (!deadlines.Live.HasValue || expires < deadlines.Live.Value) deadlines.Live = expires;
+                }
+                else if (includeCanceled && !deadlines.Live.HasValue &&
+                         (!deadlines.Canceled.HasValue || expires < deadlines.Canceled.Value))
+                    deadlines.Canceled = expires;
             }
-
-            t = t.Next;
+            if (bucket == lastBucket) break;
+            ++bucket;
         }
-
-        return found ? min : null;
     }
 
     private void Cascade(Timer?[] vec, int index)

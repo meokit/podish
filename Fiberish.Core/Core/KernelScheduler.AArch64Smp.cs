@@ -91,7 +91,7 @@ public partial class KernelScheduler
             // Extra work can only fill a wait for another lane's original budget.
             // Skip it if other tasks or scheduler events are already ready.
             var allowContinuation = cpus.FitsHostCpuCount && activeCount == cpus.Slices.Length && !HasPendingWakeWork() &&
-                                    (!_timerSystem.HasTimers || _timerSystem.GetNextExpiration() > CurrentTick + 2);
+                                    !_timerSystem.HasLiveTimerDueWithinTwoTicks();
             cpus.Run(count, allowContinuation);
 
             for (var index = 0; index < count; ++index)

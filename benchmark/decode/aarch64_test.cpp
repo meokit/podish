@@ -1,6 +1,7 @@
 #include "aarch64/aarch64.h"
 #include "aarch64/baked.h"
 #include "aarch64/compare_branch.h"
+#include "aarch64/floating.h"
 #include "aarch64/lowering.h"
 
 #include <algorithm>
@@ -509,6 +510,72 @@ bool Va39DataBounds() {
     return fetch.reason == Stop::Fault && fetch.access == Access::Execute && fetch.address == ArmTaskSize &&
            !fetch.executed;
 }
+
+#if defined(__aarch64__) && !defined(_MSC_VER) && !FIBERCPU_AARCH64_SOFTFLOAT
+bool ExactIntegerToDoubleEnvironment() {
+    using namespace fiberish::aarch64::detail;
+    const auto read_host_environment = [] {
+        std::array<uint64_t, 2> result{};
+        asm volatile("mrs %0, fpcr\n\tmrs %1, fpsr" : "=r"(result[0]), "=r"(result[1]) :: "memory");
+        return result;
+    };
+    const auto write_host_environment = [](uint64_t control, uint64_t flags) {
+        asm volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"(control), "r"(flags) : "memory");
+    };
+    const auto saved = read_host_environment();
+    const auto passed = [&] {
+        constexpr uint32_t GuestSticky = 0x0800009f;
+        constexpr uint64_t RoundAndFz = 7u << 22;
+        constexpr uint64_t Limit = uint64_t{1} << 53;
+        const volatile uint64_t minus_one = UINT64_MAX;
+        const volatile uint64_t minimum = uint64_t{1} << 63;
+        for (unsigned mode = 0; mode < 8; ++mode) {
+            // Keep the host inexact flag clear and use different host and guest controls.
+            write_host_environment((saved[0] & ~RoundAndFz) | (uint64_t(7 - mode) << 22), FPDivZero);
+            const auto host = read_host_environment();
+            State state;
+            state.fpcr = mode << 22;
+            state.fpsr = GuestSticky;
+            if (IntToFP(state, 64, 0, 32, true, 32) != 0 ||
+                IntToFP(state, 64, 0xffffffff, 32, true, 0) != 0x41efffffffe00000ULL ||
+                IntToFP(state, 64, 0xffffffff, 32, true, 32) != 0x3fefffffffe00000ULL ||
+                IntToFP(state, 64, 0x80000000, 32, false, 31) != 0xbff0000000000000ULL ||
+                IntToFP(state, 64, 0x7fffffff, 32, false, 0) != 0x41dfffffffc00000ULL ||
+                IntToFP(state, 64, Limit, 64, true, 0) != 0x4340000000000000ULL ||
+                IntToFP(state, 64, Limit, 64, false, 0) != 0x4340000000000000ULL ||
+                IntToFP(state, 64, uint64_t{0} - Limit, 64, false, 64) != 0xbf40000000000000ULL ||
+                IntToFP(state, 64, minus_one, 64, false, 0) != 0xbff0000000000000ULL ||
+                IntToFP(state, 64, minimum, 64, false, 0) != 0xc3e0000000000000ULL ||
+                state.fpsr != GuestSticky || read_host_environment() != host) return false;
+
+            state.fpsr = 0;
+            if (IntToFP(state, 64, Limit + 1, 64, false, 0) !=
+                    (0x4340000000000000ULL | unsigned((mode & 3) == PlusInf)) ||
+                state.fpsr != FPInexact || read_host_environment() != host) return false;
+            state.fpsr = 0;
+            if (IntToFP(state, 64, uint64_t{0} - Limit - 1, 64, false, 0) !=
+                    (0xc340000000000000ULL | unsigned((mode & 3) == MinusInf)) ||
+                state.fpsr != FPInexact || read_host_environment() != host) return false;
+            state.fpsr = 0;
+            const auto expected = (mode & 2) ? 0x43efffffffffffffULL : 0x43f0000000000000ULL;
+            if (IntToFP(state, 64, UINT64_MAX, 64, true, 0) != expected ||
+                state.fpsr != FPInexact || read_host_environment() != host) return false;
+
+            state.fpcr |= 1u << 25;
+            state.fpsr = 0;
+            if (FPConvert(state, 32, 64, 0x7f800001) != 0x7ff8000000000000ULL ||
+                state.fpsr != FPInvalid || read_host_environment() != host) return false;
+            state.fpsr = 0;
+            const bool flush = (mode & 4) != 0;
+            if (FPConvert(state, 32, 64, 1) != (flush ? 0 : 0x36a0000000000000ULL) ||
+                state.fpsr != (flush ? FPInputDenormal : 0) || read_host_environment() != host) return false;
+        }
+        return true;
+    }();
+    write_host_environment(saved[0], saved[1]);
+    return passed;
+}
+#endif
 
 bool FloatingAndVector() {
     Backing backing;
@@ -2535,6 +2602,9 @@ int main() {
         {"direct SIMD, FP and system handlers keep live flags and pinned GPRs", RegisterOpsKeepDispatchState()},
         {"direct vector/atomic/cache-zero transfers and exclusive store replay", DirectTlbTransfers()},
         {"VA39 high page, TLB alias and upper data/fetch limits", Va39DataBounds()},
+#if defined(__aarch64__) && !defined(_MSC_VER) && !FIBERCPU_AARCH64_SOFTFLOAT
+        {"exact integer to double preserves guest and host FP state", ExactIntegerToDoubleEnvironment()},
+#endif
         {"scalar FP and SIMD structure transfers", FloatingAndVector()},
         {"SIMD lane order, saturation, rounding and table index boundaries", VectorLaneBoundaries()},
         {"cached instructions after memory callbacks", CodeCoherence()},
