@@ -368,8 +368,9 @@ void RecordBlock(BlockKeyView key) {
 JitMode RuntimeMode(const EmuState& state) {
     if (const auto* options = RunOptions(state); options && options->jit_mode) return *options->jit_mode;
     static const auto mode = [] {
+        if (!LLVMBlockJitSupported()) return JitMode::Off;
         const char* value = std::getenv("FIBERCPU_LLVM_JIT");
-        if (!value || !pthread_jit_write_protect_supported_np()) return JitMode::Off;
+        if (!value) return JitMode::Region;
         if (std::strcmp(value, "1") == 0) return JitMode::Exact;
         if (std::strcmp(value, "generic") == 0) return JitMode::Generic;
         if (std::strcmp(value, "region") == 0) return JitMode::Region;

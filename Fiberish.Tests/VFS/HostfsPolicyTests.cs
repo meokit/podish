@@ -95,6 +95,95 @@ public class HostfsPolicyTests
         }
     }
 
+    [Fact]
+    public void Hostfs_ListingRechecksVisibilityForPreviouslyObservedFiles()
+    {
+        var tempRoot = Directory.CreateTempSubdirectory();
+        try
+        {
+            var original = Path.Combine(tempRoot.FullName, "original");
+            File.WriteAllText(original, "data");
+            File.WriteAllText(Path.Combine(tempRoot.FullName, "cold"), "data");
+            Directory.CreateDirectory(Path.Combine(tempRoot.FullName, ".fiberish_meta"));
+
+            var policy = new RegularFileVisibilityPolicy();
+            var sb = new HostSuperBlock(new FileSystemType { Name = "hostfs" }, tempRoot.FullName,
+                new HostfsMountOptions { SpecialNodePolicy = policy });
+            sb.Root = sb.GetDentry(tempRoot.FullName, FsName.Empty, null)!;
+            var root = Assert.IsType<HostInode>(sb.Root.Inode);
+            var inode = Assert.IsType<HostInode>(root.Lookup("original")?.Inode);
+            var alias = new Dentry(FsName.FromString("alias"), null, sb.Root, sb);
+            Assert.Equal(0, root.Link(alias, inode));
+
+            var entries = root.GetEntries();
+            Assert.Contains(entries, e => e.Name == "original" && e.Ino == inode.Ino && e.Type == InodeType.File);
+            Assert.Contains(entries, e => e.Name == "alias" && e.Ino == inode.Ino && e.Type == InodeType.File);
+            var coldEntry = Assert.Single(entries, e => e.Name == "cold");
+            Assert.Equal(InodeType.File, coldEntry.Type);
+            Assert.Equal(coldEntry.Ino, root.Lookup("cold")?.Inode?.Ino);
+            Assert.DoesNotContain(entries, e => e.Name == ".fiberish_meta");
+
+            File.Delete(original);
+            if (!OperatingSystem.IsWindows())
+                File.CreateSymbolicLink(original, "alias");
+            entries = root.GetEntries();
+            Assert.DoesNotContain(entries, e => e.Name == "original");
+            Assert.Contains(entries, e => e.Name == "alias" && e.Ino == inode.Ino);
+
+            policy.AllowRegularFiles = false;
+            Assert.DoesNotContain(root.GetEntries(), e => e.Name == "alias" || e.Name == "cold");
+        }
+        finally
+        {
+            tempRoot.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Hostfs_DarwinDirectoryMetadataMatchesStatAndFallsBackForSymlinkedPaths()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+
+        var tempRoot = Directory.CreateTempSubdirectory();
+        try
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(tempRoot.FullName, "directory"));
+            var file = Path.Combine(directory.FullName, "entry");
+            File.WriteAllText(file, "data");
+            Assert.True(HostInodeIdentityResolver.TryProbe(file, out var stat));
+            Assert.True(HostInodeIdentityResolver.TryReadDarwinDirectory(directory.FullName, out var entries));
+            var entry = Assert.Single(entries, e => e.Name == "entry");
+            Assert.Equal(stat.Identity, entry.File);
+
+            var sb = new HostSuperBlock(new FileSystemType { Name = "hostfs" }, tempRoot.FullName,
+                new HostfsMountOptions());
+            sb.Root = sb.GetDentry(tempRoot.FullName, FsName.Empty, null)!;
+            var root = Assert.IsType<HostInode>(sb.Root.Inode);
+            var cachedDirectory = Assert.IsType<HostInode>(root.Lookup("directory")?.Inode);
+            var destination = Path.Combine(tempRoot.FullName, "destination");
+            Directory.Move(directory.FullName, destination);
+            Directory.CreateSymbolicLink(directory.FullName, destination);
+
+            Assert.False(HostInodeIdentityResolver.TryReadDarwinDirectory(directory.FullName, out _));
+            Assert.Contains(cachedDirectory.GetEntries(), e => e.Name == "entry" && e.Type == InodeType.File);
+        }
+        finally
+        {
+            tempRoot.Delete(recursive: true);
+        }
+    }
+
+    private sealed class RegularFileVisibilityPolicy : ISpecialNodePolicy
+    {
+        public bool AllowRegularFiles { get; set; } = true;
+
+        public bool TryMapType(InodeType rawType, out InodeType type)
+        {
+            type = rawType;
+            return rawType == InodeType.Directory || (AllowRegularFiles && rawType == InodeType.File);
+        }
+    }
+
     private sealed class DirectoriesOnlySpecialNodePolicy : ISpecialNodePolicy
     {
         public bool TryMapType(InodeType rawType, out InodeType type)

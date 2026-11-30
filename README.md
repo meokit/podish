@@ -63,6 +63,12 @@ Use `--rootfs` to open a shell in a local IA-32 root filesystem.
 dotnet run --project Podish.Cli/Podish.Cli.csproj -- run --rm -i -t --rootfs /path/to/rootfs /bin/sh
 ```
 
+On macOS, hostfs mounts without sidecar metadata can read names and file
+identities in batches. Each reused file entry needs a matching host device and
+inode and must pass the mount and special-node policies. Directories, symlinks,
+cache misses, and batches without usable metadata use per-path checks. Windows
+and Linux use host directory enumeration with per-path checks.
+
 | Option | Behavior |
 | --- | --- |
 | `-i -t` | Keep standard input open and allocate a guest TTY. |
@@ -147,10 +153,11 @@ sequences in one handler. The MMU invalidates cached blocks when a guest
 write changes their code pages.
 [Superopcodes](docs/superopcode-design.md) · [MMU lifecycle](docs/mmu-lifecycle-model.md)
 
-The default build runs the interpreter without a host JIT. The optional LLVM
-block JIT requires native macOS arm64 with upstream Clang. Guest code
-generation, such as V8 writing IA-32 machine code, operates on guest memory
-and uses the MMU's code invalidation path.
+The default native build runs the interpreter without a host JIT. The optional
+LLVM block JIT requires native macOS arm64 with upstream Clang. LLVM-enabled
+builds run in region mode by default. Guest code generation, such as V8 writing
+IA-32 machine code, operates on guest memory and uses the MMU's code
+invalidation path.
 [Instruction specialization and LLVM JIT](docs/instruction-specialization.txt)
 
 Production builds on ARM64 enable guest GPR pinning when Clang passes the

@@ -64,6 +64,9 @@ using namespace aarch64::detail;
 using JitClock = jit_hotness::Clock;
 using jit_hotness::QueueResult;
 
+constexpr size_t kMaxArmRegionInstructions = 96;
+static_assert(kMaxArmRegionInstructions >= BlockMax);
+
 using ArmRegionStamp = mem::Mmu::ArmPageRegionStamp;
 using ArmRegionEntry = mem::CodeCacheState::ArmBlocks::RegionEntry;
 
@@ -211,7 +214,8 @@ std::optional<CapturedRegion> CapturePage(const EmuState& engine, ArmBlock& root
                           pc < start ? start - pc : pc - start, pc};
     };
     const auto selected = SelectPageRegion(std::span<const RegionCandidate>(available), root, has_edge,
-                                           add_instructions, [&](auto* a, auto* b) { return rank(a) < rank(b); });
+                                           add_instructions, [&](auto* a, auto* b) { return rank(a) < rank(b); },
+                                           kMaxArmRegionInstructions);
     if (selected.empty()) return std::nullopt;
 
     CapturedRegion region{*stamp, {}, {}};

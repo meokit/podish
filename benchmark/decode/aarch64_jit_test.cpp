@@ -217,6 +217,52 @@ void CheckMultiplePageRegions() {
     X86_DestroyRun(run);
 }
 
+void CheckRegionInstructionLimit() {
+    using namespace std::string_view_literals;
+    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0"sv;
+    char error[256]{};
+    auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
+    assert(run);
+    auto* state = X86_CreateForRun(run);
+    assert(state);
+    AArch64_Reset(state);
+
+    constexpr unsigned instructions = 32;
+    constexpr unsigned block_bytes = instructions * sizeof(uint32_t);
+    constexpr unsigned blocks = 4;
+    constexpr unsigned start_offset = PageBytes - blocks * block_bytes;
+    constexpr uint64_t start = Pc + start_offset;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    alignas(PageBytes) std::array<uint8_t, PageBytes> continuation{};
+
+    std::array<uint32_t, instructions> member;
+    member.fill(0x91000421u);       // add x1, x1, #1
+    member.back() = 0x14000001u;   // b .+4
+    for (unsigned i = 0; i < blocks; ++i)
+        Put(code.data() + start_offset + i * block_bytes, member);
+    constexpr uint32_t displacement = uint32_t(0) - (blocks * instructions + 1);
+    Put(continuation.data(), std::array{0x91000421u, 0x14000000u | (displacement & 0x03ffffffu)});
+
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, Pc + PageBytes, continuation.data(), 5));
+    for (unsigned i = 0; i < blocks; ++i)
+        Run(state, start + i * block_bytes, instructions);
+    WaitForJit(state, start, instructions, code.data(), 3);
+    const auto* first = Lookup(state, start, code.data());
+    const auto* region = static_cast<const fiberish::mem::PageRegion<ArmBlock>*>(first->RegionContext());
+    assert(region->count == 3);
+    for (unsigned i = 0; i < region->count; ++i)
+        assert(region->members[i] == Lookup(state, start + i * block_bytes, code.data()));
+    assert(!Lookup(state, start + 3 * block_bytes, code.data())->RegionContext());
+
+    AArch64_RegWrite(state, 1, 0);
+    Run(state, start, 2 * (blocks * instructions + 2));
+    assert(AArch64_RegRead(state, 1) == 2 * (blocks * (instructions - 1) + 1));
+    assert(AArch64_RegRead(state, 32) == start);
+    X86_Destroy(state);
+    X86_DestroyRun(run);
+}
+
 void CheckRegionRejectedRoot() {
     using namespace std::string_view_literals;
     constexpr auto options = "JitMode=region\0JitHotThreshold=8\0"sv;
@@ -542,6 +588,10 @@ void CheckIndirectTargets(EmuState* state, bool jit, bool region) {
             WaitForJit(state, site - 4, budget, source.data(), region ? 2 : 1);
         else
             Run(state, site - 4, budget);
+        const auto* block = Lookup(state, site - 4, source.data());
+        assert(block && block->HasRegionContext() == region);
+        if (!jit)
+            assert(block->header.entry == block->FirstOp()->handler);
     };
     warm_source(blr);
     warm_source(ret);
@@ -1246,11 +1296,16 @@ void CheckDetachedPeerTeardown(X86_RunContext* run) {
 
 int main(int argc, char** argv) {
     using namespace std::string_view_literals;
-    const bool region = argc > 1 && argv[1] == "region"sv;
-    const bool jit = argc == 1 || argv[1] != "off"sv;
-    const auto options = !jit     ? "JitMode=off\0"sv
-                         : region ? "JitMode=region\0JitHotThreshold=1\0"sv
-                                  : "JitMode=exact\0JitHotThreshold=1\0"sv;
+    const auto mode = argc > 1 ? std::string_view(argv[1]) : ""sv;
+    const bool region = mode.empty() || mode == "region"sv;
+    const bool jit = mode != "off"sv;
+    auto options = "JitHotThreshold=1\0"sv;
+    if (!jit)
+        options = "JitMode=off\0"sv;
+    else if (mode == "region"sv)
+        options = "JitMode=region\0JitHotThreshold=1\0"sv;
+    else if (!mode.empty())
+        options = "JitMode=exact\0JitHotThreshold=1\0"sv;
     char error[256]{};
     auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
     if (!run)
@@ -1281,6 +1336,7 @@ int main(int argc, char** argv) {
     if (region) {
         CheckRegionNZCVJoin(state);
         CheckMultiplePageRegions();
+        CheckRegionInstructionLimit();
         CheckRegionRejectedRoot();
         CheckRegionReplay(state);
         CheckRegionLoadTemporaries(state);

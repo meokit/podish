@@ -1269,8 +1269,12 @@ if(FIBERCPU_GUEST_AARCH64 AND FIBERCPU_TEST_AARCH64)
         target_include_directories(fibercpu_aarch64_jit_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
         target_link_libraries(fibercpu_aarch64_jit_test PRIVATE fibercpu unordered_dense::unordered_dense)
         add_test(NAME aarch64_indirect_interpreter COMMAND fibercpu_aarch64_jit_test off)
-        add_test(NAME aarch64_jit_exact COMMAND fibercpu_aarch64_jit_test)
-        set_tests_properties(aarch64_jit_exact PROPERTIES ENVIRONMENT "FIBERCPU_LLVM_JIT_WORKERS=0")
+        add_test(NAME aarch64_jit_exact COMMAND fibercpu_aarch64_jit_test exact)
+        set_tests_properties(aarch64_indirect_interpreter aarch64_jit_exact PROPERTIES ENVIRONMENT
+            "FIBERCPU_LLVM_JIT=region;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0")
+        add_test(NAME aarch64_jit_region_default COMMAND ${CMAKE_COMMAND} -E env --unset=FIBERCPU_LLVM_JIT
+            $<TARGET_FILE:fibercpu_aarch64_jit_test>)
+        set_tests_properties(aarch64_jit_region_default PROPERTIES ENVIRONMENT "FIBERCPU_LLVM_JIT_WORKERS=2")
         foreach(_arm_region_workers 0 2)
             add_test(NAME aarch64_jit_region_${_arm_region_workers} COMMAND fibercpu_aarch64_jit_test region)
             set_tests_properties(aarch64_jit_region_${_arm_region_workers} PROPERTIES
@@ -1384,6 +1388,10 @@ if(FIBERCPU_TEST_SPECIALIZATION_INDEX AND FIBERCPU_GUEST_I386)
             set_tests_properties(llvm_page_region_${_region_workers} PROPERTIES ENVIRONMENT
                 "FIBERCPU_LLVM_JIT=region;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=${_region_workers};FIBERCPU_LLVM_FOLD_OPERAND_LOADS=1;FIBERCPU_LINKED_BLOCK_CACHE=0")
         endforeach()
+        add_test(NAME llvm_page_region_default COMMAND ${CMAKE_COMMAND} -E env --unset=FIBERCPU_LLVM_JIT
+            $<TARGET_FILE:llvm_block_test> region)
+        set_tests_properties(llvm_page_region_default PROPERTIES ENVIRONMENT
+            "FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0;FIBERCPU_LLVM_FOLD_OPERAND_LOADS=1;FIBERCPU_LINKED_BLOCK_CACHE=0")
         set(_weighted_test_profile "${CMAKE_CURRENT_BINARY_DIR}/llvm-weighted-block-test.profile")
         add_test(NAME llvm_cpu_run_options COMMAND llvm_block_test options "${_weighted_test_profile}")
         set_tests_properties(llvm_cpu_run_options PROPERTIES FIXTURES_SETUP llvm_weighted_profile
