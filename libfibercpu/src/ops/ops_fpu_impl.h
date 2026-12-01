@@ -117,10 +117,10 @@ inline bool WriteFpuEnvironment(EmuState* state, GprCache& gpr, uint32_t addr, b
     uint16_t words[14];
     int count;
     if (operand16) {
-        uint16_t small[7] = {
+        uint16_t words16[7] = {
             state->ctx.fpu_cw, state->ctx.fpu_sw,           state->ctx.fpu_tw, (uint16_t)state->ctx.fpu_ip,
             state->ctx.fpu_cs, (uint16_t)state->ctx.fpu_dp, state->ctx.fpu_ds};
-        std::memcpy(words, small, sizeof(small));
+        std::memcpy(words, words16, sizeof(words16));
         count = 7;
     } else {
         uint16_t large[14] = {state->ctx.fpu_cw,           0xFFFF,

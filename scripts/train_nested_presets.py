@@ -54,8 +54,8 @@ def build(cfg, build_dir, logs, jobs, plans=None, fusion_count=0, profile=False)
     args = [
         cfg["cmake"], "-G", "Ninja", "-S", REPO / "libfibercpu", "-B", build_dir,
         *cfg["cmake_args"], "-DCMAKE_BUILD_TYPE=Release", "-DFIBERCPU_BAKING_PRESET=custom",
-        "-DFIBERCPU_ENABLE_LLVM_JIT=OFF", "-DFIBERCPU_LINKED_BLOCK_CACHE_FILE=",
-        "-DFIBERCPU_ENABLE_DYNAMIC_SPECIALIZATION=OFF", "-DFIBERCPU_GPR_PIN=WRITE_BACK",
+        "-DFIBERCPU_LINKED_BLOCK_CACHE_FILE=",
+        "-DFIBERCPU_GPR_PIN=WRITE_BACK",
         f"-DFIBERCPU_ENABLE_BLOCK_PROFILE={'ON' if profile else 'OFF'}",
         f"-DFIBERCPU_STATIC_SPECIALIZATION={'ON' if plans else 'OFF'}",
         f"-DFIBERCPU_MODRM_PLAN_FILE={plans / 'modrm.json' if plans else ''}",

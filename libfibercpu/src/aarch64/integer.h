@@ -5,6 +5,9 @@
 #include <type_traits>
 
 #include "decoder.h"
+#if FIBERCPU_AARCH64_BUILDER
+#include "builder_primitives.h"
+#endif
 
 #if defined(_MSC_VER)
 #define A64_INTEGER_INLINE __forceinline
@@ -21,14 +24,6 @@ constexpr uint32_t Zero = 1u << 30;
 constexpr uint32_t Carry = 1u << 29;
 constexpr uint32_t Overflow = 1u << 28;
 constexpr uint32_t FlagMask = Negative | Zero | Carry | Overflow;
-
-#ifdef FIBERCPU_LLVM_ARM_TEMPLATE
-// Lower these pure calls after inlining the kernels and promoting NZCV to SSA.
-extern "C" [[gnu::const]] uint32_t FiberArmWriteArithmeticFlags(uint64_t left, uint64_t right, uint64_t result,
-                                                                unsigned width, bool subtract, bool carry);
-extern "C" [[gnu::const]] uint32_t FiberArmWriteLogicalFlags(uint64_t result, unsigned width);
-extern "C" [[gnu::const]] bool FiberArmTestCondition(uint32_t flags, unsigned condition);
-#endif
 
 inline uint64_t ReadRegister(const State& state, unsigned reg, unsigned width, bool use_sp = false) {
     const auto value = reg < 31 ? state.x[reg] : use_sp ? state.sp : 0;
@@ -213,15 +208,6 @@ A64_INTEGER_INLINE Word NativeAndFlags(uint32_t& nzcv, Word left, Word right) {
 template <bool use_carry, bool write_nzcv = true>
 A64_INTEGER_INLINE uint64_t AddSub(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width, bool subtract,
                                    bool set_flags) {
-#ifdef FIBERCPU_LLVM_ARM_TEMPLATE
-    const bool carry = use_carry ? FiberArmTestCondition(nzcv, 2) : subtract;
-    const auto adjusted = subtract ? right ^ Ones(width) : right;
-    const auto result = AddWithCarry<false>(nzcv, left, adjusted, width, carry, set_flags);
-    if constexpr (write_nzcv) {
-        if (set_flags) nzcv = FiberArmWriteArithmeticFlags(left, right, result, width, subtract, carry);
-    }
-    return result;
-#else
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     if constexpr (write_nzcv) {
         if (set_flags)
@@ -232,15 +218,12 @@ A64_INTEGER_INLINE uint64_t AddSub(uint32_t& nzcv, uint64_t left, uint64_t right
     if (subtract) right ^= Ones(width);
     const bool carry = use_carry ? (nzcv & Carry) != 0 : subtract;
     return AddWithCarry<write_nzcv>(nzcv, left, right, width, carry, set_flags);
-#endif
 }
 
 template <bool write_nzcv>
 A64_INTEGER_INLINE uint64_t AndWithFlags(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width) {
     if constexpr (write_nzcv) {
-#if defined(FIBERCPU_LLVM_ARM_TEMPLATE)
-        nzcv = FiberArmWriteLogicalFlags(left & right, width);
-#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
         return width == 32 ? NativeAndFlags<uint32_t>(nzcv, left, right) : NativeAndFlags<uint64_t>(nzcv, left, right);
 #else
         nzcv = NZ(left & right, width);
@@ -283,13 +266,7 @@ constexpr bool ConditionHolds(uint32_t flags, unsigned condition) {
     return holds != bool(condition & 1);
 }
 
-A64_INTEGER_INLINE bool TestCondition(uint32_t flags, unsigned condition) {
-#ifdef FIBERCPU_LLVM_ARM_TEMPLATE
-    return FiberArmTestCondition(flags, condition);
-#else
-    return ConditionHolds(flags, condition);
-#endif
-}
+A64_INTEGER_INLINE bool TestCondition(uint32_t flags, unsigned condition) { return ConditionHolds(flags, condition); }
 
 inline uint64_t ReverseBits(uint64_t value, unsigned width) {
     value = ((value & 0x5555555555555555ULL) << 1) | ((value >> 1) & 0x5555555555555555ULL);
@@ -419,10 +396,24 @@ A64_INTEGER_INLINE U BitfieldByShifts(U source, U dest, unsigned shifts) {
     }
 }
 
+#if FIBERCPU_AARCH64_BUILDER && !defined(FIBERCPU_AARCH64_BUILDER_REFERENCE_TEST)
+#include "aarch64_builder_handlers.generated.h"
+#endif
+
 template <Kind kind, unsigned fixed_width = 0, int fixed_operation = -1, int fixed_shift = -1, bool write_nzcv = true,
           bool bound_pc = false, IntegerForm form = IntegerForm::Default, class Registers>
 A64_INTEGER_INLINE StepResult IntegerKernel(const Registers& registers, const DecodedInstruction& op, uint64_t pc,
                                             uint32_t& nzcv, uint64_t bound_target = 0) {
+#if FIBERCPU_AARCH64_BUILDER && !defined(FIBERCPU_AARCH64_BUILDER_REFERENCE_TEST)
+    if constexpr (form == IntegerForm::Default && HasGeneratedArmHandler(kind)) {
+        if constexpr (HasBlockTarget(kind) && !bound_pc) {
+            const auto base = kind == Kind::Address && op.operation ? pc & ~uint64_t{4095} : pc;
+            bound_target = base + op.immediate;
+        }
+        return GeneratedArmHandler<kind>::template Run<fixed_width, fixed_operation, fixed_shift, write_nzcv>(
+            registers, op, pc, nzcv, bound_target);
+    }
+#endif
     const unsigned width = fixed_width == 0 ? op.width : fixed_width;
     const unsigned operation = fixed_operation < 0 ? op.operation : fixed_operation;
     const unsigned shift = fixed_shift < 0 ? op.shift : fixed_shift;

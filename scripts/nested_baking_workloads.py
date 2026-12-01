@@ -140,9 +140,7 @@ def run_workloads(cfg, cli, cases, log, capture=None, *, native_defaults=False, 
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("FIBERCPU_", "PODISH_", "DYLD_", "DOTNET_STARTUP_HOOKS"))}
     if not native_defaults:
-        env.update(FIBERCPU_DYNAMIC_SPECIALIZATION="0", FIBERCPU_LINKED_BLOCK_CACHE="0")
-        if jit_mode in (None, "off"):
-            env["FIBERCPU_LLVM_JIT"] = "0"
+        env["FIBERCPU_LINKED_BLOCK_CACHE"] = "0"
     env["PODISH_SKIP_BLOCKS_EXPORT"] = "1" if capture is None else "0"
     marks = {}
     pending = b""

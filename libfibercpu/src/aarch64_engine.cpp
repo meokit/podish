@@ -10,9 +10,8 @@
 #include "mem/mmu_impl.h"
 #include "runtime_options.h"
 #include "state.h"
-#if FIBERCPU_LLVM_JIT
-#include "jit/llvm_arm_jit.h"
-#include "jit/llvm_block_jit.h"
+#if FIBERCPU_AARCH64_JIT
+#include "jit/arm_direct_jit.h"
 #endif
 
 namespace fiberish {
@@ -159,8 +158,8 @@ void* AllocateBlock(void* opaque, size_t size, uint64_t pc) {
 void CacheBlock(void* opaque, aarch64::detail::BasicBlock* block) {
     auto& engine = *static_cast<EmuState*>(opaque);
     engine.mmu.cache_arm_block(block);
-#if FIBERCPU_LLVM_JIT
-    InitializeLLVMArmBlock(engine, *block);
+#if FIBERCPU_AARCH64_JIT
+    InitializeArmDirectBlock(engine, *block);
 #endif
 }
 
@@ -171,8 +170,8 @@ bool Write(void* opaque, uint64_t address, const void* source, size_t size) {
 #if FIBERCPU_AARCH64_SMP
 void* ResolveAtomic(void* opaque, uint64_t address, bool read, bool write) {
     auto& engine = *static_cast<EmuState*>(opaque);
-    const auto permission = (read ? mem::Property::Read : mem::Property::None) |
-                            (write ? mem::Property::Write : mem::Property::None);
+    const auto permission =
+        (read ? mem::Property::Read : mem::Property::None) | (write ? mem::Property::Write : mem::Property::None);
     return engine.mmu.resolve_arm_ptr(address, permission).value_or(nullptr);
 }
 
@@ -255,9 +254,7 @@ struct ArmRoundPoll {
         return continuing && continuing->load(std::memory_order_relaxed) == 0;
     }
 
-    [[nodiscard]] bool StopRequested() const {
-        return (stop->load(std::memory_order_relaxed) & stop_mask) != 0;
-    }
+    [[nodiscard]] bool StopRequested() const { return (stop->load(std::memory_order_relaxed) & stop_mask) != 0; }
 
     static aarch64::Stop Check(void* context) {
         const auto& poll = *static_cast<ArmRoundPoll*>(context);
@@ -301,8 +298,28 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #if !FIBERCPU_AARCH64_SMP
     if (!step) cpu.ClearExclusive();
 #endif
-    aarch64::Memory memory{&engine, Read, Write, ExecutablePage, ReadFast, WriteFast,
-                           engine.mmu.arm_data_tlb(shared_memory), LookupCachedBlock, AllocateBlock, CacheBlock};
+#if FIBERCPU_AARCH64_JIT
+    const bool shared_flat = ArmDirectSharedEnabled();
+#if FIBERCPU_AARCH64_SMP
+    const bool can_jit_memory = !shared_memory || shared_flat;
+#else
+    constexpr bool can_jit_memory = true;
+#endif
+    const bool flat = can_jit_memory && ArmDirectJitEnabled(engine);
+#else
+    constexpr bool shared_flat = false;
+    constexpr bool flat = false;
+#endif
+    aarch64::Memory memory{&engine,
+                           Read,
+                           Write,
+                           ExecutablePage,
+                           ReadFast,
+                           WriteFast,
+                           engine.mmu.arm_data_tlb(shared_memory, flat, shared_flat),
+                           LookupCachedBlock,
+                           AllocateBlock,
+                           CacheBlock};
 #if FIBERCPU_AARCH64_SMP
     memory.resolve_atomic = ResolveAtomic;
     memory.trace_atomic = TraceAtomic;
@@ -327,22 +344,24 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
         profile.context = &capture.emplace(options->arm_profile);
         profile.record = ArmCapture::Record;
     }
-#if FIBERCPU_LLVM_JIT
-    memory.retain_region_context = LLVMPageRegionsEnabled(engine);
-    memory.track_llvm_entries = LLVMJitHotThreshold(engine) != 0;
-    memory.observe_hot_block = [](void* opaque, aarch64::detail::BasicBlock& block) {
-        ObserveLLVMArmHotBlock(*static_cast<EmuState*>(opaque), block);
-    };
+#if FIBERCPU_AARCH64_JIT
+#if !FIBERCPU_AARCH64_WASM_JIT
+    memory.retain_region_context = flat && ArmDirectRegionEnabled(engine);
+#endif
+    memory.track_jit_entries = flat;
+    if (memory.track_jit_entries) {
+        memory.observe_hot_block = [](void* opaque, aarch64::detail::BasicBlock& block) {
+            ObserveArmDirectHotBlock(*static_cast<EmuState*>(opaque), block);
+        };
+    }
 #endif
 #if FIBERCPU_AARCH64_SMP && FIBERCPU_AARCH64_BAKED
     if constexpr (Cooperative) {
-        bool use_shared_baking = shared_memory;
-#if FIBERCPU_LLVM_JIT
-        // Region capture uses the original words and slot widths. Shared-safe
-        // handlers remain available if an emitted member replays in the interpreter.
-        use_shared_baking &= !memory.track_llvm_entries || memory.retain_region_context;
+#if FIBERCPU_AARCH64_JIT
+        if (shared_memory && !memory.track_jit_entries) {
+#else
+        if (shared_memory) {
 #endif
-        if (use_shared_baking) {
             profile.baked_shared_memory = true;
             profile.resolve = baked_arm_shared::FindBakedArmHandler;
             profile.resolve_pair = baked_arm_shared::FindBakedArmPair;
@@ -371,9 +390,6 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
             engine.status = EmuStatus::CachePressure;
             break;
         }
-#if FIBERCPU_LLVM_JIT
-        PollLLVMArmCompilations(engine);
-#endif
         const auto mode = block_budget ? aarch64::BudgetMode::Block : aarch64::BudgetMode::Exact;
 #if FIBERCPU_AARCH64_TAIL_DISPATCH
         memory.indirect_targets = nullptr;
@@ -435,7 +451,8 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
             // The SVC has advanced PC and its handler has committed the
             // return value. Complete owner-only or fault exits as usual.
             if (engine.status == EmuStatus::Running && result.reason == aarch64::Stop::Syscall &&
-                (round_poll.StopRequested() || round_poll.InitialPeersFinished())) break;
+                (round_poll.StopRequested() || round_poll.InitialPeersFinished()))
+                break;
             if (shared_memory && !remaining && engine.status == EmuStatus::Running) {
                 // Preserve the earlier per-chunk budget and block overshoot.
                 remaining_round -= std::min(remaining_round, kArmRoundCheckpoint);
@@ -462,20 +479,18 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     return step ? static_cast<int>(engine.status) : 1;
 }
 
-int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, bool block_budget,
-                 bool shared_memory) {
+int RunArmEngine(EmuState& engine, uint64_t end_pc, uint64_t budget, bool step, bool block_budget, bool shared_memory) {
     return RunArmEngineImpl<false>(engine, end_pc, budget, step, block_budget, shared_memory, nullptr);
 }
 
 #if FIBERCPU_AARCH64_SMP
 int RunCooperativeArmRound(EmuState& state, uint64_t budget, bool shared_memory, const std::atomic<unsigned>& stop,
-                           bool mixed_owner,
-                           std::atomic<unsigned>* initial_lanes, uint64_t extra_limit) {
+                           bool mixed_owner, std::atomic<unsigned>* initial_lanes, uint64_t extra_limit) {
     // An owner service stop can arrive while mixed ARM lanes are entering.
     // Keep their first outer checkpoint for that stop. Urgent host ingress
     // uses the first short poll regardless of when the request arrived.
     return RunArmEngineImpl<true>(state, 0, budget, false, true, shared_memory, &stop, mixed_owner, initial_lanes,
-                                 extra_limit);
+                                  extra_limit);
 }
 #endif
 }  // namespace fiberish

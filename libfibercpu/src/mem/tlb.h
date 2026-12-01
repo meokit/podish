@@ -2,8 +2,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #if FIBERCPU_AARCH64_SMP
 #include "arm_shared_memory.h"
 #endif
@@ -55,9 +57,7 @@ inline constexpr uint32_t ArmSharedAccessBit = 1u << 31;
 inline constexpr uint32_t ArmSharedSlowBit = 1u << 30;
 static_assert(ArmPageTag(ArmTaskSize - 1) < ArmSharedSlowBit);
 
-inline constexpr bool ArmSharedAccess(uint32_t encoded) {
-    return (encoded & ArmSharedAccessBit) != 0;
-}
+inline constexpr bool ArmSharedAccess(uint32_t encoded) { return (encoded & ArmSharedAccessBit) != 0; }
 
 inline constexpr uint32_t ArmTlbPageTag(uint32_t encoded) {
     return encoded == kInvalidMicroTlbTag ? encoded : encoded & ~(ArmSharedAccessBit | ArmSharedSlowBit);
@@ -123,17 +123,71 @@ constexpr size_t EXEC_TLB_ENTRIES = 256;
 
 constexpr size_t ExecTlbIndex(GuestAddr address) { return (address >> PAGE_SHIFT) & (EXEC_TLB_ENTRIES - 1); }
 
+#if FIBERCPU_AARCH64_JIT
+// Sparse physical backing for a direct-index cache of low guest addresses.
+// Only the MMU installs translations and clears them on a shootdown.
+struct ArmFlatTlb {
+    static constexpr size_t PageCount = size_t{1} << (32 - PAGE_SHIFT);
+    static constexpr size_t EntriesPerChunk = 4096 / sizeof(uintptr_t);
+    uintptr_t* addends = nullptr;
+    std::array<uint64_t, PageCount / EntriesPerChunk / 64> filled_chunks{};
+    bool shared_native = false;
+
+    ArmFlatTlb() = default;
+    ArmFlatTlb(const ArmFlatTlb&) = delete;
+    ArmFlatTlb& operator=(const ArmFlatTlb&) = delete;
+    ~ArmFlatTlb() { std::free(addends); }
+
+    void Enable() {
+        if (!addends) addends = static_cast<uintptr_t*>(std::calloc(2 * PageCount, sizeof(uintptr_t)));
+    }
+
+    void Clear(uint32_t page) {
+        if (!addends || page >= PageCount) return;
+        addends[page] = 0;
+        addends[PageCount + page] = 0;
+    }
+
+    void Clear() {
+        for (size_t i = 0; i < filled_chunks.size(); ++i) {
+            for (auto bits = filled_chunks[i]; bits; bits &= bits - 1) {
+                const auto offset = (i * 64 + std::countr_zero(bits)) * EntriesPerChunk;
+                std::fill_n(addends + offset, EntriesPerChunk, uintptr_t{0});
+                std::fill_n(addends + PageCount + offset, EntriesPerChunk, uintptr_t{0});
+            }
+            filled_chunks[i] = 0;
+        }
+    }
+
+    void Fill(uint32_t page, uintptr_t addend, bool read, bool write) {
+        if (!addends || page >= PageCount) return;
+        if (addend && (read || write)) {
+            const auto chunk = page / EntriesPerChunk;
+            filled_chunks[chunk / 64] |= uint64_t{1} << (chunk % 64);
+        }
+        addends[page] = read ? addend : 0;
+        addends[PageCount + page] = write ? addend : 0;
+    }
+};
+#endif
+
 class SoftTlb {
 public:
     // Split 3-way TLB
     std::array<MicroTLB, TLB_ENTRIES> read_tlb;
     std::array<MicroTLB, TLB_ENTRIES> write_tlb;
     std::array<TlbEntry, EXEC_TLB_ENTRIES> exec_tlb;
+#if FIBERCPU_AARCH64_JIT
+    ArmFlatTlb* arm_flat = nullptr;
+#endif
 
     SoftTlb() { flush(); }
 
     // Clear TLB
     void flush() {
+#if FIBERCPU_AARCH64_JIT
+        if (arm_flat) arm_flat->Clear();
+#endif
         for (auto& entry : read_tlb) entry.invalidate();
         for (auto& entry : write_tlb) entry.invalidate();
         for (auto& entry : exec_tlb) {
@@ -163,9 +217,10 @@ public:
     // Fill TLB (called from Slow Path)
     void fill(GuestAddr vaddr, HostAddr hptr, Property property
 #if FIBERCPU_I386_SMP
-              , bool parallel = false
+              ,
+              bool parallel = false
 #endif
-              ) {
+    ) {
         const uint32_t tag = vaddr & ~PAGE_MASK;  // Low bits 0
         const size_t idx = (vaddr >> PAGE_SHIFT) & TLB_INDEX_MASK;
         const std::uintptr_t addend = reinterpret_cast<std::uintptr_t>(hptr) - static_cast<std::uintptr_t>(tag);
@@ -179,8 +234,9 @@ public:
 #if FIBERCPU_I386_SMP
         if (parallel) data_tag |= I386SharedTlbBit;
 #endif
-        const MicroTLB entry{PackMicroTlbTags(readable ? data_tag : kInvalidMicroTlbTag,
-                                             writable ? data_tag : kInvalidMicroTlbTag), addend};
+        const MicroTLB entry{
+            PackMicroTlbTags(readable ? data_tag : kInvalidMicroTlbTag, writable ? data_tag : kInvalidMicroTlbTag),
+            addend};
         if (readable) read_tlb[idx] = entry;
         if (writable) write_tlb[idx] = entry;
 
@@ -191,6 +247,9 @@ public:
 
     // AArch64 packs the 27-bit VPN in each existing tag word.
     void flush_arm_page(uint32_t tag) {
+#if FIBERCPU_AARCH64_JIT
+        if (arm_flat) arm_flat->Clear(tag);
+#endif
         const size_t index = tag & TLB_INDEX_MASK;
         if (ArmTlbPageTag(read_tlb[index].ReadTag()) == tag) read_tlb[index].invalidate();
         if (ArmTlbPageTag(write_tlb[index].WriteTag()) == tag) write_tlb[index].invalidate();
@@ -198,8 +257,7 @@ public:
         if (exec_entry.tag == tag) exec_entry.tag = kInvalidMicroTlbTag;
     }
 
-    void fill_arm(uint64_t address, HostAddr host_page, Property property,
-                  [[maybe_unused]] bool shared_memory = true) {
+    void fill_arm(uint64_t address, HostAddr host_page, Property property, [[maybe_unused]] bool shared_memory = true) {
         const uint32_t tag = ArmPageTag(address);
         const size_t index = tag & TLB_INDEX_MASK;
         const auto addend =
@@ -221,6 +279,12 @@ public:
             addend};
         if (readable) read_tlb[index] = entry;
         if (writable) write_tlb[index] = entry;
+#if FIBERCPU_AARCH64_JIT
+        if (arm_flat) {
+            const bool usable = data_tag == tag || (arm_flat->shared_native && data_tag == (tag | ArmSharedAccessBit));
+            arm_flat->Fill(tag, addend, readable && usable, writable && usable);
+        }
+#endif
         if (has_property(property, Property::Exec)) {
             exec_tlb[tag & (EXEC_TLB_ENTRIES - 1)] = {tag, property, addend};
         }

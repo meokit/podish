@@ -5,6 +5,7 @@
 #include "common.h"
 #include "decoder.h"
 #include "instruction_kernel_spec.h"
+#include "ops/builder_scalar_native.h"
 #include "state.h"
 
 namespace fiberish {
@@ -174,15 +175,6 @@ constexpr uint8_t FLAGS_CACHE_PF_KNOWN_FALSE = 1;
 
 constexpr uint32_t ARITHMETIC_FLAGS_MASK = CF_MASK | PF_MASK | AF_MASK | ZF_MASK | SF_MASK | OF_MASK;
 
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-// These calls express flag producers and reads in the bitcode templates.
-// Block assembly lowers them before the resulting code is emitted.
-extern "C" uint64_t FiberLLVMWriteArithmeticFlags(uint64_t, uint32_t, uint8_t) __attribute__((const));
-extern "C" uint64_t FiberLLVMWriteLogicalFlags(uint64_t, uint32_t, unsigned) __attribute__((const));
-extern "C" uint64_t FiberLLVMWriteIncDecFlags(uint64_t, uint32_t, unsigned, bool) __attribute__((const));
-extern "C" bool FiberLLVMReadFlag(uint64_t, unsigned) __attribute__((const));
-#endif
-
 FORCE_INLINE uint8_t EncodeKnownParityState(bool pf_set) {
     return pf_set ? FLAGS_CACHE_PF_KNOWN_TRUE : FLAGS_CACHE_PF_KNOWN_FALSE;
 }
@@ -256,11 +248,7 @@ FORCE_INLINE void ClearFlagBits(uint64_t& flags_cache, uint32_t mask) {
 FORCE_INLINE bool TestFlagBits(uint64_t flags_cache, uint32_t mask) { return (GetFlags32(flags_cache) & mask) != 0; }
 template <uint32_t Mask>
 FORCE_INLINE bool ReadArithmeticFlag(uint64_t flags_cache) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    return FiberLLVMReadFlag(flags_cache, Mask);
-#else
     return TestFlagBits(flags_cache, Mask);
-#endif
 }
 FORCE_INLINE bool ReadCF(uint64_t flags_cache) { return ReadArithmeticFlag<CF_MASK>(flags_cache); }
 FORCE_INLINE bool ReadZF(uint64_t flags_cache) { return ReadArithmeticFlag<ZF_MASK>(flags_cache); }
@@ -286,11 +274,7 @@ FORCE_INLINE uint32_t BuildArithmeticFlagsBase(uint64_t flags_cache) {
     return GetFlags32NoPF(flags_cache) & ~ARITHMETIC_FLAGS_MASK;
 }
 FORCE_INLINE void WriteArithmeticFlags(uint64_t& flags_cache, uint32_t flags, uint8_t parity_state) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    flags_cache = FiberLLVMWriteArithmeticFlags(flags_cache, flags, parity_state);
-#else
     SetFlags32AndParityState(flags_cache, BuildArithmeticFlagsBase(flags_cache) | flags, parity_state);
-#endif
 }
 FORCE_INLINE void ClearArithmeticFlags(uint64_t& flags_cache) {
     SetFlags32(flags_cache, GetFlags32NoPF(flags_cache) & ~(CF_MASK | PF_MASK | AF_MASK | ZF_MASK | SF_MASK | OF_MASK));
@@ -630,20 +614,12 @@ FORCE_INLINE MemResult<void> WriteMem(EmuState* state, GprCache& gpr, uint32_t a
     }
 }
 
-// Use only before the instruction has committed any effects. LLVM hands a
-// write miss to the scalar handler, which performs the blocking transaction
-// and computes flags from the original value. A miss must not queue a store
-// that could change the value before the scalar handler reads it.
 template <typename T>
 FORCE_INLINE LogicFlow WriteRestartableRmw(EmuState* state, GprCache& gpr, const DecodedOp* op, uint32_t address,
                                            T value, mem::MicroTLB* utlb) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    return state->mmu.write<T, true>(address, value, utlb, op) ? LogicFlow::Continue : LogicFlow::ReplayInInterpreter;
-#else
     return WriteMem<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, address, value, utlb, op)
                ? LogicFlow::Continue
                : LogicFlow::ExitOnCurrentEIP;
-#endif
 }
 
 // Resolve the destination once for one attempt at a read-modify-write.
@@ -792,12 +768,6 @@ FORCE_INLINE T AluAdd(EmuState* state, uint64_t& flags_cache, T dest, T src) {
     if constexpr (UpdateFlags) {
         uint32_t msb_idx = sizeof(T) * 8 - 1;
         T sign_mask = (T)1 << msb_idx;
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-        const uint32_t flags =
-            (res == 0 ? ZF_MASK : 0) | ((res >> msb_idx) ? SF_MASK : 0) | (res < dest ? CF_MASK : 0) |
-            (!((dest ^ src) & sign_mask) && ((dest ^ res) & sign_mask) ? OF_MASK : 0) | ((dest ^ src ^ res) & AF_MASK);
-        WriteArithmeticFlags(flags_cache, flags, static_cast<uint8_t>(res));
-#else
         ClearArithmeticFlags(flags_cache);
         AssignZF(flags_cache, res == 0);
         AssignSF(flags_cache, ((res >> msb_idx) & 1) != 0);
@@ -805,7 +775,6 @@ FORCE_INLINE T AluAdd(EmuState* state, uint64_t& flags_cache, T dest, T src) {
         AssignOF(flags_cache, !((dest ^ src) & sign_mask) && ((dest ^ res) & sign_mask));
         AssignAF(flags_cache, ((dest ^ src ^ res) & AF_MASK) != 0);
         SetParityState(flags_cache, static_cast<uint8_t>(res));
-#endif
     }
     return res;
 }
@@ -894,17 +863,11 @@ FORCE_INLINE T AluSub(EmuState* state, uint64_t& flags_cache, T dest, T src) {
 
 template <typename T, bool UpdateFlags = true>
 FORCE_INLINE T AluIncDec(EmuState* state, uint64_t& flags_cache, T dest, bool decrement) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    const T result = decrement ? dest - T{1} : dest + T{1};
-    if constexpr (UpdateFlags) flags_cache = FiberLLVMWriteIncDecFlags(flags_cache, result, sizeof(T) * 8, decrement);
-    return result;
-#else
     const bool carry = ReadCF(flags_cache);
     const T result = decrement ? AluSub<T, UpdateFlags>(state, flags_cache, dest, T{1})
                                : AluAdd<T, UpdateFlags>(state, flags_cache, dest, T{1});
     if constexpr (UpdateFlags) AssignCF(flags_cache, carry);
     return result;
-#endif
 }
 
 template <typename T, bool UpdateFlags = true>
@@ -972,12 +935,8 @@ struct LogicalResultFlags {
 
 template <typename T>
 FORCE_INLINE void SetLogicalResultFlags(uint64_t& flags_cache, T res) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    flags_cache = FiberLLVMWriteLogicalFlags(flags_cache, res, sizeof(T) * 8);
-#else
     const LogicalResultFlags<T> flags{res};
     flags.Pack(flags_cache, flags.IsZero());
-#endif
 }
 
 template <typename T, bool UpdateFlags = true>
@@ -1007,33 +966,28 @@ FORCE_INLINE T AluXor(EmuState* state, uint64_t& flags_cache, T dest, T src) {
 // Shift / Rotate
 // ------------------------------------------------------------------------------------------------
 
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluShl(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
-    if (count == 0) return dest;
-    count &= 0x1F;
-    if (count == 0) return dest;
+template <i386::builder::Shift operation, typename T, bool UpdateFlags>
+FORCE_INLINE T AluShift(uint64_t& flags_cache, T dest, uint8_t count) {
+    using namespace i386::builder;
+    constexpr NativeScalarBuilder b;
+    constexpr unsigned width = sizeof(T) * 8;
+    const auto amount = MaskShiftCount(b, count);
+    if (amount == 0) return dest;
 
-    // Widen before shifting: narrow unsigned operands otherwise promote to
-    // signed int, and counts above the operand width must not underflow the
-    // carry-bit index. CF is undefined for SHL counts >= the operand width.
-    uint32_t width = sizeof(T) * 8;
-    uint64_t bits = static_cast<std::make_unsigned_t<T>>(dest);
-    bool cf = count <= width && ((bits >> (width - count)) & 1);
-
-    T res = static_cast<T>(bits << count);
-
+    const auto value = static_cast<uint32_t>(static_cast<std::make_unsigned_t<T>>(dest));
+    const auto result = BuildShiftResult<operation>(b, width, value, amount);
     if constexpr (UpdateFlags) {
-        ClearArithmeticFlags(flags_cache);
-        AssignZF(flags_cache, res == 0);
-        AssignSF(flags_cache, ((res >> (width - 1)) & 1) != 0);
-        AssignCF(flags_cache, cf);
-        if (count == 1) {
-            bool msb_res = (res >> (width - 1)) & 1;
-            AssignOF(flags_cache, msb_res != cf);
+        if constexpr (!Rotate<operation>) {
+            ClearArithmeticFlags(flags_cache);
+            AssignZF(flags_cache, result == 0);
+            AssignSF(flags_cache, (result >> (width - 1)) != 0);
+            SetParityState(flags_cache, static_cast<uint8_t>(result));
         }
-        SetParityState(flags_cache, static_cast<uint8_t>(res));
+        const auto carry = BuildShiftCarry<operation>(b, width, value, amount, result);
+        AssignCF(flags_cache, carry != 0);
+        if (amount == 1) AssignOF(flags_cache, BuildShiftOverflow<operation>(b, width, value, result, carry) != 0);
     }
-    return res;
+    return static_cast<T>(result);
 }
 
 template <typename T>
@@ -1057,90 +1011,14 @@ struct RightShiftResultFlags {
 // The caller has already masked the count and ruled out zero.
 template <typename T>
 FORCE_INLINE RightShiftResultFlags<T> CalculateRightShift(T dest, uint8_t count) {
-    return {static_cast<T>(dest >> count), ((dest >> (count - 1)) & 1) != 0,
-            count == 1 && ((dest >> (sizeof(T) * 8 - 1)) & 1) != 0};
-}
-
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluShr(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
-    count &= 0x1F;
-    if (count == 0) return dest;
-    const auto flags = CalculateRightShift(dest, count);
-    if constexpr (UpdateFlags) flags.Pack(flags_cache, flags.IsZero());
-    return flags.result;
-}
-
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluSar(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
-    if (count == 0) return dest;
-    count &= 0x1F;
-    if (count == 0) return dest;
-
-    // Arithmetic Shift
-    using ST = std::make_signed_t<T>;
-    ST sdest = (ST)dest;
-    ST sres = sdest >> count;
-    T res = (T)sres;
-
-    // Once all original bits have left the operand, SAR keeps shifting out
-    // the replicated sign bit. Unlike SHL/SHR, CF is defined in this case.
-    uint32_t width = sizeof(T) * 8;
-    bool cf = count >= width ? sdest < 0 : ((dest >> (count - 1)) & 1) != 0;
-
-    if constexpr (UpdateFlags) {
-        ClearArithmeticFlags(flags_cache);
-        AssignZF(flags_cache, res == 0);
-        AssignSF(flags_cache, ((res >> (sizeof(T) * 8 - 1)) & 1) != 0);
-        AssignCF(flags_cache, cf);
-        SetParityState(flags_cache, static_cast<uint8_t>(res));
-    }
-    return res;
-}
-
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluRol(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
+    using namespace i386::builder;
+    constexpr NativeScalarBuilder b;
     constexpr unsigned width = sizeof(T) * 8;
-    uint8_t masked_count = count & 0x1F;
-    if (masked_count == 0) return dest;
-
-    // A full byte/word turn preserves the value but still updates CF.
-    T res = std::rotl(dest, masked_count);
-
-    if constexpr (UpdateFlags) {
-        // SF/ZF/PF/AF are untouched, including any deferred parity state.
-        bool cf = (res & 1) != 0;
-        AssignCF(flags_cache, cf);
-
-        // OF is defined only when the masked (not modulo-width) count is 1.
-        if (masked_count == 1) {
-            bool msb = (res >> (width - 1)) & 1;
-            AssignOF(flags_cache, msb != cf);
-        }
-    }
-    return res;
-}
-
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluRor(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
-    constexpr unsigned width = sizeof(T) * 8;
-    uint8_t masked_count = count & 0x1F;
-    if (masked_count == 0) return dest;
-
-    T res = std::rotr(dest, masked_count);
-
-    if constexpr (UpdateFlags) {
-        // CF: MSB of result
-        bool cf = (res >> (width - 1)) & 1;
-        AssignCF(flags_cache, cf);
-
-        // SF/ZF/PF/AF are preserved; OF is undefined for masked counts > 1.
-        if (masked_count == 1) {
-            bool msb = (res >> (width - 1)) & 1;
-            bool smsb = (res >> (width - 2)) & 1;
-            AssignOF(flags_cache, msb != smsb);
-        }
-    }
-    return res;
+    const auto value = static_cast<uint32_t>(dest);
+    const auto result = BuildShiftResult<Shift::Shr>(b, width, value, count);
+    const auto carry = BuildShiftCarry<Shift::Shr>(b, width, value, count, result);
+    return {static_cast<T>(result), carry != 0,
+            count == 1 && BuildShiftOverflow<Shift::Shr>(b, width, value, result, carry) != 0};
 }
 
 template <typename T, bool UpdateFlags = true>

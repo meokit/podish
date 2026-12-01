@@ -5,68 +5,40 @@
 #include "common.h"
 #include "decoder.h"
 #include "exec_utils.h"
-#include "ops/ops_carry_rmw_impl.h"
+#include "ops/builder_alu_native.h"
+#include "ops/builder_multiply_native.h"
 #include "state.h"
 
 namespace fiberish {
 
-// Template Helper for Group 1 (ALU operations with immediate)
-template <typename T, bool UpdateFlags, GroupOpSpec FixedSubOp>
-FORCE_INLINE LogicFlow Helper_Group1(EmuState* state, GprCache& gpr, DecodedOp* op, uint8_t operand_modrm,
-                                     uint64_t& flags_cache, T dest, T src, mem::MicroTLB* utlb, bool register_operand,
-                                     uint8_t rm, uint32_t address) {
-    const uint8_t subop = GroupOperation<FixedSubOp>(operand_modrm);
+template <class T, bool update_flags, AddrModeSpec form>
+struct NativeGroup3UnaryBuilder {
+    EmuState* state;
+    GprCache& gpr;
+    DecodedOp* op;
+    const ModRMRmwOperand<form>& operand;
+    uint64_t& flags;
+    mem::MicroTLB* utlb;
+    uint64_t pending_flags;
 
-    uint64_t updated_flags = flags_cache;
-    T res = 0;
-
-    switch (subop) {
-        case 0:
-            res = AluAdd<T, UpdateFlags>(state, updated_flags, dest, src);
-            break;
-        case 1:
-            res = AluOr<T, UpdateFlags>(state, updated_flags, dest, src);
-            break;
-        case 2:
-            if (!register_operand)
-                return ExecuteCarryMemRmw<CarryRmwKind::Adc, T, UpdateFlags>(state, gpr, op, address, dest, src, utlb,
-                                                                             flags_cache);
-            res = CalculateCarryRmw<CarryRmwKind::Adc, T, UpdateFlags>(state, updated_flags, dest, src);
-            break;
-        case 3:
-            if (!register_operand)
-                return ExecuteCarryMemRmw<CarryRmwKind::Sbb, T, UpdateFlags>(state, gpr, op, address, dest, src, utlb,
-                                                                             flags_cache);
-            res = CalculateCarryRmw<CarryRmwKind::Sbb, T, UpdateFlags>(state, updated_flags, dest, src);
-            break;
-        case 4:
-            res = AluAnd<T, UpdateFlags>(state, updated_flags, dest, src);
-            break;
-        case 5:
-            res = AluSub<T, UpdateFlags>(state, updated_flags, dest, src);
-            break;
-        case 6:
-            res = AluXor<T, UpdateFlags>(state, updated_flags, dest, src);
-            break;
-        case 7:
-            AluSub<T, UpdateFlags>(state, flags_cache, dest, src);
-            return LogicFlow::Continue;  // CMP (No writeback)
-        default:
-            state->fault_vector = 6;
-            if (!gpr.WithCanonical(state, [&] { return state->hooks.on_invalid_opcode(state); })) {
-                state->status = EmuStatus::Fault;
-            }
-            return LogicFlow::ExitOnCurrentEIP;
+    template <i386::builder::UnaryArithmetic operation>
+    FORCE_INLINE T UnaryResult(T value) {
+        if constexpr (operation == i386::builder::UnaryArithmetic::Complement)
+            return static_cast<T>(~value);
+        else
+            return AluSub<T, update_flags>(state, pending_flags, T{0}, value);
     }
 
-    if (register_operand) {
-        WriteRegGeneric<T>(state, gpr, rm, res);
-    } else if (const auto flow = WriteRestartableRmw(state, gpr, op, address, res, utlb); flow != LogicFlow::Continue) {
-        return flow;
+    FORCE_INLINE bool StoreUnaryResult(T value) {
+        return operand.template Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, value, utlb).has_value();
     }
-    flags_cache = updated_flags;
-    return LogicFlow::Continue;
-}
+
+    static bool UnaryStoreSucceeded(bool stored) { return stored; }
+    FORCE_INLINE void CommitNegateFlags(T value, T) {
+        if constexpr (update_flags) AssignCF(pending_flags, value != 0);
+        flags = pending_flags;
+    }
+};
 
 // Template Helper for Group 3 (MUL, DIV, TEST, NOT, NEG)
 template <typename T, bool UpdateFlags, GroupOpSpec FixedSubOp, AddrModeSpec Form>
@@ -79,112 +51,29 @@ FORCE_INLINE LogicFlow Helper_Group3(EmuState* state, GprCache& gpr, DecodedOp* 
         case 0:  // TEST imm
         case 1:  // TEST imm
         {
-            AluAnd<T, UpdateFlags>(state, flags_cache, val, (T)imm);
-            break;
+            using namespace i386::builder;
+            NativeAluBuilder<T, UpdateFlags, Form, false> builder{state,       op,  utlb,         gpr,
+                                                                  flags_cache, imm, operand_modrm};
+            return FinishAlu<AluOperation::Test, AluOperand::Rm>(builder, val, static_cast<T>(imm));
         }
-        case 2:  // NOT
-            if (!operand.template Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, static_cast<T>(~val),
-                                                                             utlb))
-                return LogicFlow::ExitOnCurrentEIP;
-            return LogicFlow::Continue;
-        case 3:  // NEG
-        {
-            uint64_t updated_flags = flags_cache;
-            T res = AluSub<T, UpdateFlags>(state, updated_flags, (T)0, val);
-            if constexpr (UpdateFlags) {
-                if (val != 0)
-                    SetFlagBits(updated_flags, CF_MASK);
-                else
-                    ClearFlagBits(updated_flags, CF_MASK);
-            }
-
-            if (!operand.template Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, res, utlb))
-                return LogicFlow::ExitOnCurrentEIP;
-            flags_cache = updated_flags;
-            return LogicFlow::Continue;
+        case 2:
+        case 3: {
+            using namespace i386::builder;
+            NativeGroup3UnaryBuilder<T, UpdateFlags, Form> builder{state,       gpr,  op,         operand,
+                                                                   flags_cache, utlb, flags_cache};
+            const bool stored = subop == 2 ? BuildUnaryArithmetic<UnaryArithmetic::Complement>(builder, val)
+                                           : BuildUnaryArithmetic<UnaryArithmetic::Negate>(builder, val);
+            return stored ? LogicFlow::Continue : LogicFlow::ExitOnCurrentEIP;
         }
-        case 4:  // MUL (Unsigned)
-        {
-            if constexpr (sizeof(T) == 1) {  // Byte: AX = AL * r/m8
-                uint8_t al = gpr.GetReg8(state, EAX);
-                uint16_t res = (uint16_t)al * (uint16_t)val;
-
-                gpr.SetReg(state, EAX, (gpr.GetReg(state, EAX) & 0xFFFF0000) | res);
-
-                if constexpr (UpdateFlags) {
-                    if ((res & 0xFF00) != 0)
-                        SetFlagBits(flags_cache, OF_MASK | CF_MASK);
-                    else
-                        ClearFlagBits(flags_cache, OF_MASK | CF_MASK);
-                }
-            } else if constexpr (sizeof(T) == 2) {  // Word: DX:AX = AX * r/m16
-                uint16_t ax = (uint16_t)(gpr.GetReg(state, EAX) & 0xFFFF);
-                uint32_t res = (uint32_t)ax * (uint32_t)val;
-
-                gpr.SetReg(state, EAX, (gpr.GetReg(state, EAX) & 0xFFFF0000) | (res & 0xFFFF));
-                gpr.SetReg(state, EDX, (gpr.GetReg(state, EDX) & 0xFFFF0000) | ((res >> 16) & 0xFFFF));
-
-                if constexpr (UpdateFlags) {
-                    if ((res >> 16) != 0)
-                        SetFlagBits(flags_cache, OF_MASK | CF_MASK);
-                    else
-                        ClearFlagBits(flags_cache, OF_MASK | CF_MASK);
-                }
-            } else {  // Dword: EDX:EAX = EAX * r/m32
-                uint32_t eax = gpr.GetReg(state, EAX);
-                uint64_t res = (uint64_t)eax * (uint64_t)val;
-                gpr.SetReg(state, EAX, (uint32_t)res);
-                gpr.SetReg(state, EDX, (uint32_t)(res >> 32));
-
-                if constexpr (UpdateFlags) {
-                    if ((res >> 32) != 0)
-                        SetFlagBits(flags_cache, OF_MASK | CF_MASK);
-                    else
-                        ClearFlagBits(flags_cache, OF_MASK | CF_MASK);
-                }
-            }
-            break;
-        }
-        case 5:  // IMUL (Signed)
-        {
-            if constexpr (sizeof(T) == 1) {  // AX = AL * r/m8
-                int8_t al = (int8_t)gpr.GetReg8(state, EAX);
-                int16_t res = (int16_t)al * (int16_t)(int8_t)val;
-
-                gpr.SetReg(state, EAX, (gpr.GetReg(state, EAX) & 0xFFFF0000) | (uint16_t)res);
-
-                if constexpr (UpdateFlags) {
-                    if (res != (int16_t)(int8_t)res)
-                        SetFlagBits(flags_cache, OF_MASK | CF_MASK);
-                    else
-                        ClearFlagBits(flags_cache, OF_MASK | CF_MASK);
-                }
-            } else if constexpr (sizeof(T) == 2) {  // Word: DX:AX = AX * r/m16
-                int16_t ax = (int16_t)(gpr.GetReg(state, EAX) & 0xFFFF);
-                int32_t res = (int32_t)ax * (int32_t)(int16_t)val;
-
-                gpr.SetReg(state, EAX, (gpr.GetReg(state, EAX) & 0xFFFF0000) | (res & 0xFFFF));
-                gpr.SetReg(state, EDX, (gpr.GetReg(state, EDX) & 0xFFFF0000) | ((res >> 16) & 0xFFFF));
-
-                if constexpr (UpdateFlags) {
-                    if (res != (int32_t)(int16_t)res)
-                        SetFlagBits(flags_cache, OF_MASK | CF_MASK);
-                    else
-                        ClearFlagBits(flags_cache, OF_MASK | CF_MASK);
-                }
-            } else {  // Dword: EDX:EAX = EAX * r/m32
-                int32_t eax = (int32_t)gpr.GetReg(state, EAX);
-                int64_t res = (int64_t)eax * (int64_t)(int32_t)val;
-                gpr.SetReg(state, EAX, (uint32_t)res);
-                gpr.SetReg(state, EDX, (uint32_t)(res >> 32));
-
-                if constexpr (UpdateFlags) {
-                    if (res != (int64_t)(int32_t)res)
-                        SetFlagBits(flags_cache, OF_MASK | CF_MASK);
-                    else
-                        ClearFlagBits(flags_cache, OF_MASK | CF_MASK);
-                }
-            }
+        case 4:
+        case 5: {
+            using namespace i386::builder;
+            auto left = ReadRegGeneric<T>(state, gpr, EAX);
+            NativeMultiplyBuilder<T> builder{state, gpr, flags_cache, EAX};
+            if (subop == 4)
+                BuildMultiply<false, ProductTarget::AccumulatorPair>(builder, left, val, sizeof(T) * 8, UpdateFlags);
+            else
+                BuildMultiply<true, ProductTarget::AccumulatorPair>(builder, left, val, sizeof(T) * 8, UpdateFlags);
             break;
         }
         case 6:  // DIV (Unsigned)
@@ -362,12 +251,12 @@ FORCE_INLINE LogicFlow Helper_Group4(EmuState* state, GprCache& gpr, DecodedOp* 
     switch (subop) {
         case 0:    // INC
         case 1: {  // DEC
-            uint64_t updated_flags = flags_cache;
-            const T result = AluIncDec<T, UpdateFlags>(state, updated_flags, val, subop == 1);
-            // A faulting destination write must leave the old flags visible.
-            if (!operand.Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, result, utlb))
-                return LogicFlow::ExitOnCurrentEIP;
-            if constexpr (UpdateFlags) flags_cache = updated_flags;
+            using namespace i386::builder;
+            NativeAluBuilder<T, UpdateFlags, AddrModeSpec::Dynamic, true, true> builder{state, op,          utlb,
+                                                                                        gpr,   flags_cache, operand};
+            const auto flow = subop == 1 ? FinishAlu<AluOperation::Decrement, AluOperand::Rm>(builder, val, T{1})
+                                         : FinishAlu<AluOperation::Increment, AluOperand::Rm>(builder, val, T{1});
+            if (flow != LogicFlow::Continue) return flow;
             break;
         }
         default:
@@ -380,35 +269,24 @@ FORCE_INLINE LogicFlow Helper_Group4(EmuState* state, GprCache& gpr, DecodedOp* 
     return LogicFlow::Continue;
 }
 
-// Template Helper for Group 5 (INC, DEC, CALL, JMP, PUSH)
+// Group 5 arithmetic (INC and DEC)
 template <typename T, bool UpdateFlags = true, GroupOpSpec FixedSubOp = GroupOpSpec::Dynamic>
 FORCE_INLINE LogicFlow Helper_Group5(EmuState* state, GprCache& gpr, DecodedOp* op, uint8_t operand_modrm,
                                      const ModRMRmwOperand<>& operand, uint64_t& flags_cache, T val,
-                                     mem::MicroTLB* utlb, uint32_t* branch) {
+                                     mem::MicroTLB* utlb) {
     const uint8_t subop = GroupOperation<FixedSubOp>(operand_modrm);
 
     switch (subop) {
         case 0:    // INC Ev
         case 1: {  // DEC Ev
-            uint64_t updated_flags = flags_cache;
-            const T result = AluIncDec<T, UpdateFlags>(state, updated_flags, val, subop == 1);
-            // A faulting destination write must leave the old flags visible.
-            if (!operand.Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, result, utlb))
-                return LogicFlow::ExitOnCurrentEIP;
-            if constexpr (UpdateFlags) flags_cache = updated_flags;
+            using namespace i386::builder;
+            NativeAluBuilder<T, UpdateFlags, AddrModeSpec::Dynamic, true, true> builder{state, op,          utlb,
+                                                                                        gpr,   flags_cache, operand};
+            const auto flow = subop == 1 ? FinishAlu<AluOperation::Decrement, AluOperand::Rm>(builder, val, T{1})
+                                         : FinishAlu<AluOperation::Increment, AluOperand::Rm>(builder, val, T{1});
+            if (flow != LogicFlow::Continue) return flow;
             break;
         }
-        case 2:  // CALL Ev (Near Indirect)
-            if (!Push<T>(state, gpr, static_cast<T>(GetCallReturnEip(state, op)), utlb, op))
-                return LogicFlow::ExitOnCurrentEIP;
-            *branch = val;
-            break;
-        case 4:  // JMP Ev (Near Indirect)
-            *branch = val;
-            break;
-        case 6:  // PUSH Ev
-            if (!Push<T>(state, gpr, val, utlb, op)) return LogicFlow::ExitOnCurrentEIP;
-            break;
         default:
             state->fault_vector = 6;
             if (!gpr.WithCanonical(state, [&] { return state->hooks.on_invalid_opcode(state); })) {

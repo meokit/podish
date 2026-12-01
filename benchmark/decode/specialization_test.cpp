@@ -14,9 +14,6 @@ bool ValidateScalarBindingIndices();
 #ifdef FIBERCPU_TEST_GENERATED_SUPEROPCODES
 bool ValidateGeneratedSequenceLookup();
 #endif
-#ifdef FIBERCPU_DYNAMIC_OPERANDS
-bool ValidateDynamicOperandSpecializations();
-#endif
 } // namespace fiberish
 
 static bool ValidateProfileOperands() {
@@ -112,31 +109,6 @@ int main() {
         std::fprintf(stderr, "Fused signed or unsigned comparison flags differ from scalar CMP/Jcc\n");
         return 1;
     }
-#ifdef FIBERCPU_DYNAMIC_OPERANDS
-    if (!fiberish::ValidateDynamicOperandSpecializations()) {
-        std::fprintf(stderr, "Dynamic operand handler lookup, publication or fallback mismatch\n");
-        return 1;
-    }
-    // CPUID uses relocated constant-pool loads in the macOS arm64 stencil.
-    auto* state = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
-    constexpr uint8_t cpuid[] = {0x0f, 0xa2};
-    constexpr uint32_t address = 0x10000;
-    uint8_t page[4096]{};
-    if (!X86_MemMapHostPage(state, address, page, 7)) {
-        X86_Destroy(state);
-        return 1;
-    }
-    X86_MemWrite(state, address, cpuid, sizeof(cpuid));
-    X86_SetEIP(state, address);
-    X86_Run(state, address + sizeof(cpuid), 8);
-    const bool vendor_matches = X86_RegRead(state, 0) == 7 && X86_RegRead(state, 1) == 0x6c65746e &&
-                                X86_RegRead(state, 2) == 0x49656e69 && X86_RegRead(state, 3) == 0x756e6547;
-    X86_Destroy(state);
-    if (!vendor_matches) {
-        std::fprintf(stderr, "CPUID constant pool relocation mismatch\n");
-        return 1;
-    }
-#endif
     if (!ValidateProfileOperands()) {
         std::fprintf(stderr, "Full operand specialization index mismatch\n");
         return 1;

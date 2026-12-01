@@ -19,7 +19,9 @@
 #endif
 #endif
 
-#ifdef FIBERCPU_AARCH64_STANDARD_THREAD_ABI
+#if FIBERCPU_AARCH64_JIT_X64 && defined(_WIN32)
+#define FIBERCPU_AARCH64_HANDLER_ABI __attribute__((sysv_abi))
+#elif defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) || FIBERCPU_AARCH64_JIT_X64
 #define FIBERCPU_AARCH64_HANDLER_ABI
 #else
 #define FIBERCPU_AARCH64_HANDLER_ABI ATTR_PRESERVE_NONE
@@ -69,7 +71,7 @@ struct State {
     uint64_t pc = 0;
     uint64_t tpidr_el0 = 0;
     uint64_t tpidrro_el0 = 0;
-    std::array<Vector128, 32> v{};
+    alignas(16) std::array<Vector128, 32> v{};
     uint32_t nzcv = 0;
     uint32_t fpcr = 0;
     uint32_t fpsr = 0;
@@ -80,6 +82,9 @@ struct State {
     const detail::BasicBlock* last_block = nullptr;
     // The active threaded run supplies this pointer and restores it on exit.
     const mem::SoftTlb* data_tlb = nullptr;
+#if FIBERCPU_AARCH64_JIT
+    const uintptr_t* arm_flat_tlb = nullptr;
+#endif
 
     void ClearExclusive() { exclusive_size = 0; }
 };
@@ -103,10 +108,10 @@ struct Memory {
     detail::BasicBlock* (*lookup_cached_block)(void*, uint64_t, const uint8_t*) = nullptr;
     void* (*allocate_block)(void*, size_t, uint64_t) = nullptr;
     void (*cache_block)(void*, detail::BasicBlock*) = nullptr;
-#if FIBERCPU_LLVM_JIT
+#if FIBERCPU_AARCH64_JIT
     void (*observe_hot_block)(void*, detail::BasicBlock&) = nullptr;
     bool retain_region_context = false;
-    bool track_llvm_entries = false;
+    bool track_jit_entries = false;
 #endif
 #ifdef ENABLE_TLB_STATS
     mem::TlbStats* stats = nullptr;

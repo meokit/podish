@@ -1,14 +1,26 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fiberish::wasm_jit {
 
-// Minimal zero-dependency WebAssembly binary emitter for single-block JIT modules.
-// Targets WebAssembly 2.0 + SIMD128 + tail-call (return_call / return_call_indirect).
+// The high byte holds the optional opcode prefix, and the remaining bits
+// hold the opcode or the LEB128 subopcode.
+inline constexpr unsigned kOpcodePrefixShift = 24;
+enum class Opcode : uint32_t {
+#define WABT_OPCODE(result, arg1, arg2, arg3, width, prefix, code, name, text, decomp) \
+    name = (uint32_t{prefix} << kOpcodePrefixShift) | uint32_t{code},
+#include "../../3rdparty/wabt/opcode.def"
+#undef WABT_OPCODE
+};
+
 enum class ValType : uint8_t {
     Void = 0x40,
     I32 = 0x7F,
@@ -18,6 +30,19 @@ enum class ValType : uint8_t {
     V128 = 0x7B,
     FuncRef = 0x70,
 };
+
+enum class SectionId : uint8_t { Custom = 0, Type = 1, Import = 2, Function = 3, Export = 7, Code = 10 };
+enum class ExternalKind : uint8_t { Function = 0, Table = 1, Memory = 2 };
+enum class TypeForm : uint8_t { Function = 0x60 };
+enum class LimitsFlags : uint8_t { MinOnly = 0 };
+enum class NameSubsection : uint8_t { Function = 1 };
+
+inline constexpr uint32_t kHandlerTypeIndex = 0;
+inline constexpr uint32_t kDispatchTableIndex = 0;
+inline constexpr uint32_t kIA32ReadSlowFunctionIndex = 0;
+inline constexpr uint32_t kIA32WriteSlowFunctionIndex = 1;
+inline constexpr uint32_t kIA32HandlerParamCount = 7;
+inline constexpr uint32_t kArmHandlerParamCount = 4;
 
 struct ByteBuf {
     std::vector<uint8_t> data;
@@ -29,6 +54,17 @@ struct ByteBuf {
     void Byte(uint8_t b) { data.push_back(b); }
 
     void Bytes(const uint8_t* ptr, size_t n) { data.insert(data.end(), ptr, ptr + n); }
+
+    void Op(Opcode opcode) {
+        const auto encoding = static_cast<uint32_t>(opcode);
+        const auto prefix = static_cast<uint8_t>(encoding >> kOpcodePrefixShift);
+        if (prefix) {
+            Byte(prefix);
+            U32(encoding & ((uint32_t{1} << kOpcodePrefixShift) - 1));
+        } else {
+            Byte(static_cast<uint8_t>(encoding));
+        }
+    }
 
     void U32(uint32_t v) {
         do {
@@ -66,8 +102,8 @@ struct ByteBuf {
         Bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
     }
 
-    void Section(uint8_t id, const ByteBuf& payload) {
-        Byte(id);
+    void Section(SectionId id, const ByteBuf& payload) {
+        Byte(static_cast<uint8_t>(id));
         U32(static_cast<uint32_t>(payload.Size()));
         Bytes(payload.data.data(), payload.Size());
     }
@@ -106,443 +142,428 @@ public:
     const std::vector<ValType>& LocalTypes() const { return local_types_; }
 
     // Control flow
-    void Unreachable() { code_.Byte(0x00); }
-    void Nop() { code_.Byte(0x01); }
+    void Unreachable() { code_.Op(Opcode::Unreachable); }
+    void Nop() { code_.Op(Opcode::Nop); }
     void Block(ValType bt = ValType::Void) {
-        code_.Byte(0x02);
+        code_.Op(Opcode::Block);
         code_.Byte(static_cast<uint8_t>(bt));
     }
     void Loop(ValType bt = ValType::Void) {
-        code_.Byte(0x03);
+        code_.Op(Opcode::Loop);
         code_.Byte(static_cast<uint8_t>(bt));
     }
     void If(ValType bt = ValType::Void) {
-        code_.Byte(0x04);
+        code_.Op(Opcode::If);
         code_.Byte(static_cast<uint8_t>(bt));
     }
-    void Else() { code_.Byte(0x05); }
-    void End() { code_.Byte(0x0B); }
+    void Else() { code_.Op(Opcode::Else); }
+    void End() { code_.Op(Opcode::End); }
     void Br(uint32_t depth) {
-        code_.Byte(0x0C);
+        code_.Op(Opcode::Br);
         code_.U32(depth);
     }
     void BrIf(uint32_t depth) {
-        code_.Byte(0x0D);
+        code_.Op(Opcode::BrIf);
         code_.U32(depth);
     }
-    void Return() { code_.Byte(0x0F); }
+    void Return() { code_.Op(Opcode::Return); }
     void Call(uint32_t func_idx) {
-        code_.Byte(0x10);
+        code_.Op(Opcode::Call);
         code_.U32(func_idx);
     }
-    void CallIndirect(uint32_t type_idx, uint32_t table_idx = 0) {
-        code_.Byte(0x11);
+    void CallIndirect(uint32_t type_idx, uint32_t table_idx = kDispatchTableIndex) {
+        code_.Op(Opcode::CallIndirect);
         code_.U32(type_idx);
         code_.U32(table_idx);
     }
     void ReturnCall(uint32_t func_idx) {
-        code_.Byte(0x12);
+        code_.Op(Opcode::ReturnCall);
         code_.U32(func_idx);
     }
-    void ReturnCallIndirect(uint32_t type_idx, uint32_t table_idx = 0) {
-        code_.Byte(0x13);
+    void ReturnCallIndirect(uint32_t type_idx, uint32_t table_idx = kDispatchTableIndex) {
+        code_.Op(Opcode::ReturnCallIndirect);
         code_.U32(type_idx);
         code_.U32(table_idx);
     }
 
     // Parametric
-    void Drop() { code_.Byte(0x1A); }
-    void Select() { code_.Byte(0x1B); }
+    void Drop() { code_.Op(Opcode::Drop); }
+    void Select() { code_.Op(Opcode::Select); }
 
     // Locals
     void LocalGet(uint32_t idx) {
-        code_.Byte(0x20);
+        code_.Op(Opcode::LocalGet);
         code_.U32(idx);
     }
     void LocalSet(uint32_t idx) {
-        code_.Byte(0x21);
+        code_.Op(Opcode::LocalSet);
         code_.U32(idx);
     }
     void LocalTee(uint32_t idx) {
-        code_.Byte(0x22);
+        code_.Op(Opcode::LocalTee);
         code_.U32(idx);
     }
 
     // Memory (align is log2(alignment): 0=1B, 1=2B, 2=4B, 3=8B, 4=16B)
-    void I32Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x28, align, offset); }
-    void I64Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x29, align, offset); }
-    void F32Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x2A, align, offset); }
-    void F64Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x2B, align, offset); }
-    void I32Load8S(uint32_t offset = 0) { MemOp(0x2C, 0, offset); }
-    void I32Load8U(uint32_t offset = 0) { MemOp(0x2D, 0, offset); }
-    void I32Load16S(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x2E, align, offset); }
-    void I32Load16U(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x2F, align, offset); }
-    void I32Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x36, align, offset); }
-    void I64Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x37, align, offset); }
-    void F32Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x38, align, offset); }
-    void F64Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x39, align, offset); }
-    void I32Store8(uint32_t offset = 0) { MemOp(0x3A, 0, offset); }
-    void I32Store16(uint32_t offset = 0, uint32_t align = 0) { MemOp(0x3B, align, offset); }
+    void I32Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::I32Load, align, offset); }
+    void I64Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::I64Load, align, offset); }
+    void F32Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::F32Load, align, offset); }
+    void F64Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::F64Load, align, offset); }
+    void I32Load8S(uint32_t offset = 0) { MemOp(Opcode::I32Load8S, 0, offset); }
+    void I32Load8U(uint32_t offset = 0) { MemOp(Opcode::I32Load8U, 0, offset); }
+    void I32Load16S(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::I32Load16S, align, offset); }
+    void I32Load16U(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::I32Load16U, align, offset); }
+    void I32Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::I32Store, align, offset); }
+    void I64Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::I64Store, align, offset); }
+    void F32Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::F32Store, align, offset); }
+    void F64Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::F64Store, align, offset); }
+    void I32Store8(uint32_t offset = 0) { MemOp(Opcode::I32Store8, 0, offset); }
+    void I32Store16(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::I32Store16, align, offset); }
 
     // Constants
     void I32Const(int32_t v) {
-        code_.Byte(0x41);
+        code_.Op(Opcode::I32Const);
         code_.S32(v);
     }
     void I32ConstU(uint32_t v) { I32Const(static_cast<int32_t>(v)); }
     void I64Const(int64_t v) {
-        code_.Byte(0x42);
+        code_.Op(Opcode::I64Const);
         code_.S64(v);
     }
     void I64ConstU(uint64_t v) { I64Const(static_cast<int64_t>(v)); }
     void F32Const(float v) {
-        code_.Byte(0x43);
+        code_.Op(Opcode::F32Const);
         uint8_t bytes[4];
         std::memcpy(bytes, &v, 4);
         code_.Bytes(bytes, 4);
     }
     void F64Const(double v) {
-        code_.Byte(0x44);
+        code_.Op(Opcode::F64Const);
         uint8_t bytes[8];
         std::memcpy(bytes, &v, 8);
         code_.Bytes(bytes, 8);
     }
 
     // i32 comparisons
-    void I32Eqz() { code_.Byte(0x45); }
-    void I32Eq() { code_.Byte(0x46); }
-    void I32Ne() { code_.Byte(0x47); }
-    void I32LtS() { code_.Byte(0x48); }
-    void I32LtU() { code_.Byte(0x49); }
-    void I32GtS() { code_.Byte(0x4A); }
-    void I32GtU() { code_.Byte(0x4B); }
-    void I32LeS() { code_.Byte(0x4C); }
-    void I32LeU() { code_.Byte(0x4D); }
-    void I32GeS() { code_.Byte(0x4E); }
-    void I32GeU() { code_.Byte(0x4F); }
+    void I32Eqz() { code_.Op(Opcode::I32Eqz); }
+    void I32Eq() { code_.Op(Opcode::I32Eq); }
+    void I32Ne() { code_.Op(Opcode::I32Ne); }
+    void I32LtS() { code_.Op(Opcode::I32LtS); }
+    void I32LtU() { code_.Op(Opcode::I32LtU); }
+    void I32GtS() { code_.Op(Opcode::I32GtS); }
+    void I32GtU() { code_.Op(Opcode::I32GtU); }
+    void I32LeS() { code_.Op(Opcode::I32LeS); }
+    void I32LeU() { code_.Op(Opcode::I32LeU); }
+    void I32GeS() { code_.Op(Opcode::I32GeS); }
+    void I32GeU() { code_.Op(Opcode::I32GeU); }
 
     // i64 comparisons
-    void I64Eqz() { code_.Byte(0x50); }
-    void I64Eq() { code_.Byte(0x51); }
-    void I64Ne() { code_.Byte(0x52); }
-    void I64LtS() { code_.Byte(0x53); }
-    void I64LtU() { code_.Byte(0x54); }
-    void I64GtS() { code_.Byte(0x55); }
-    void I64GtU() { code_.Byte(0x56); }
-    void I64LeS() { code_.Byte(0x57); }
-    void I64LeU() { code_.Byte(0x58); }
-    void I64GeS() { code_.Byte(0x59); }
-    void I64GeU() { code_.Byte(0x5A); }
+    void I64Eqz() { code_.Op(Opcode::I64Eqz); }
+    void I64Eq() { code_.Op(Opcode::I64Eq); }
+    void I64Ne() { code_.Op(Opcode::I64Ne); }
+    void I64LtS() { code_.Op(Opcode::I64LtS); }
+    void I64LtU() { code_.Op(Opcode::I64LtU); }
+    void I64GtS() { code_.Op(Opcode::I64GtS); }
+    void I64GtU() { code_.Op(Opcode::I64GtU); }
+    void I64LeS() { code_.Op(Opcode::I64LeS); }
+    void I64LeU() { code_.Op(Opcode::I64LeU); }
+    void I64GeS() { code_.Op(Opcode::I64GeS); }
+    void I64GeU() { code_.Op(Opcode::I64GeU); }
 
     // f32 comparisons
-    void F32Eq() { code_.Byte(0x5B); }
-    void F32Ne() { code_.Byte(0x5C); }
-    void F32Lt() { code_.Byte(0x5D); }
-    void F32Gt() { code_.Byte(0x5E); }
-    void F32Le() { code_.Byte(0x5F); }
-    void F32Ge() { code_.Byte(0x60); }
+    void F32Eq() { code_.Op(Opcode::F32Eq); }
+    void F32Ne() { code_.Op(Opcode::F32Ne); }
+    void F32Lt() { code_.Op(Opcode::F32Lt); }
+    void F32Gt() { code_.Op(Opcode::F32Gt); }
+    void F32Le() { code_.Op(Opcode::F32Le); }
+    void F32Ge() { code_.Op(Opcode::F32Ge); }
 
     // f64 comparisons
-    void F64Eq() { code_.Byte(0x61); }
-    void F64Ne() { code_.Byte(0x62); }
-    void F64Lt() { code_.Byte(0x63); }
-    void F64Gt() { code_.Byte(0x64); }
-    void F64Le() { code_.Byte(0x65); }
-    void F64Ge() { code_.Byte(0x66); }
+    void F64Eq() { code_.Op(Opcode::F64Eq); }
+    void F64Ne() { code_.Op(Opcode::F64Ne); }
+    void F64Lt() { code_.Op(Opcode::F64Lt); }
+    void F64Gt() { code_.Op(Opcode::F64Gt); }
+    void F64Le() { code_.Op(Opcode::F64Le); }
+    void F64Ge() { code_.Op(Opcode::F64Ge); }
 
     // i32 arithmetic & bitwise
-    void I32Clz() { code_.Byte(0x67); }
-    void I32Ctz() { code_.Byte(0x68); }
-    void I32Popcnt() { code_.Byte(0x69); }
-    void I32Add() { code_.Byte(0x6A); }
-    void I32Sub() { code_.Byte(0x6B); }
-    void I32Mul() { code_.Byte(0x6C); }
-    void I32And() { code_.Byte(0x71); }
-    void I32Or() { code_.Byte(0x72); }
-    void I32Xor() { code_.Byte(0x73); }
-    void I32Shl() { code_.Byte(0x74); }
-    void I32ShrS() { code_.Byte(0x75); }
-    void I32ShrU() { code_.Byte(0x76); }
-    void I32Rotl() { code_.Byte(0x77); }
-    void I32Rotr() { code_.Byte(0x78); }
+    void I32Clz() { code_.Op(Opcode::I32Clz); }
+    void I32Ctz() { code_.Op(Opcode::I32Ctz); }
+    void I32Popcnt() { code_.Op(Opcode::I32Popcnt); }
+    void I32Add() { code_.Op(Opcode::I32Add); }
+    void I32Sub() { code_.Op(Opcode::I32Sub); }
+    void I32Mul() { code_.Op(Opcode::I32Mul); }
+    void I32And() { code_.Op(Opcode::I32And); }
+    void I32Or() { code_.Op(Opcode::I32Or); }
+    void I32Xor() { code_.Op(Opcode::I32Xor); }
+    void I32Shl() { code_.Op(Opcode::I32Shl); }
+    void I32ShrS() { code_.Op(Opcode::I32ShrS); }
+    void I32ShrU() { code_.Op(Opcode::I32ShrU); }
+    void I32Rotl() { code_.Op(Opcode::I32Rotl); }
+    void I32Rotr() { code_.Op(Opcode::I32Rotr); }
 
     // i64 arithmetic & bitwise
-    void I64Add() { code_.Byte(0x7C); }
-    void I64Sub() { code_.Byte(0x7D); }
-    void I64Mul() { code_.Byte(0x7E); }
-    void I64And() { code_.Byte(0x83); }
-    void I64Or() { code_.Byte(0x84); }
-    void I64Xor() { code_.Byte(0x85); }
-    void I64Shl() { code_.Byte(0x86); }
-    void I64ShrS() { code_.Byte(0x87); }
-    void I64ShrU() { code_.Byte(0x88); }
+    void I64Clz() { code_.Op(Opcode::I64Clz); }
+    void I64Add() { code_.Op(Opcode::I64Add); }
+    void I64Sub() { code_.Op(Opcode::I64Sub); }
+    void I64Mul() { code_.Op(Opcode::I64Mul); }
+    void I64DivS() { code_.Op(Opcode::I64DivS); }
+    void I64DivU() { code_.Op(Opcode::I64DivU); }
+    void I64And() { code_.Op(Opcode::I64And); }
+    void I64Or() { code_.Op(Opcode::I64Or); }
+    void I64Xor() { code_.Op(Opcode::I64Xor); }
+    void I64Shl() { code_.Op(Opcode::I64Shl); }
+    void I64ShrS() { code_.Op(Opcode::I64ShrS); }
+    void I64ShrU() { code_.Op(Opcode::I64ShrU); }
+    void I64Rotr() { code_.Op(Opcode::I64Rotr); }
 
     // f32 arithmetic
-    void F32Abs() { code_.Byte(0x8B); }
-    void F32Neg() { code_.Byte(0x8C); }
-    void F32Nearest() { code_.Byte(0x90); }
-    void F32Sqrt() { code_.Byte(0x91); }
-    void F32Add() { code_.Byte(0x92); }
-    void F32Sub() { code_.Byte(0x93); }
-    void F32Mul() { code_.Byte(0x94); }
-    void F32Div() { code_.Byte(0x95); }
-    void F32Min() { code_.Byte(0x96); }
-    void F32Max() { code_.Byte(0x97); }
+    void F32Abs() { code_.Op(Opcode::F32Abs); }
+    void F32Neg() { code_.Op(Opcode::F32Neg); }
+    void F32Nearest() { code_.Op(Opcode::F32Nearest); }
+    void F32Sqrt() { code_.Op(Opcode::F32Sqrt); }
+    void F32Add() { code_.Op(Opcode::F32Add); }
+    void F32Sub() { code_.Op(Opcode::F32Sub); }
+    void F32Mul() { code_.Op(Opcode::F32Mul); }
+    void F32Div() { code_.Op(Opcode::F32Div); }
+    void F32Min() { code_.Op(Opcode::F32Min); }
+    void F32Max() { code_.Op(Opcode::F32Max); }
 
     // f64 arithmetic
-    void F64Abs() { code_.Byte(0x99); }
-    void F64Neg() { code_.Byte(0x9A); }
-    void F64Nearest() { code_.Byte(0x9E); }
-    void F64Sqrt() { code_.Byte(0x9F); }
-    void F64Add() { code_.Byte(0xA0); }
-    void F64Sub() { code_.Byte(0xA1); }
-    void F64Mul() { code_.Byte(0xA2); }
-    void F64Div() { code_.Byte(0xA3); }
-    void F64Min() { code_.Byte(0xA4); }
-    void F64Max() { code_.Byte(0xA5); }
+    void F64Abs() { code_.Op(Opcode::F64Abs); }
+    void F64Neg() { code_.Op(Opcode::F64Neg); }
+    void F64Nearest() { code_.Op(Opcode::F64Nearest); }
+    void F64Sqrt() { code_.Op(Opcode::F64Sqrt); }
+    void F64Add() { code_.Op(Opcode::F64Add); }
+    void F64Sub() { code_.Op(Opcode::F64Sub); }
+    void F64Mul() { code_.Op(Opcode::F64Mul); }
+    void F64Div() { code_.Op(Opcode::F64Div); }
+    void F64Min() { code_.Op(Opcode::F64Min); }
+    void F64Max() { code_.Op(Opcode::F64Max); }
 
     // Conversions, reinterprets & sign extension
-    void I32WrapI64() { code_.Byte(0xA7); }
-    void I64ExtendI32S() { code_.Byte(0xAC); }
-    void I64ExtendI32U() { code_.Byte(0xAD); }
-    void F32ConvertI32S() { code_.Byte(0xB2); }
-    void F32DemoteF64() { code_.Byte(0xB6); }
-    void F64ConvertI32S() { code_.Byte(0xB7); }
-    void F64PromoteF32() { code_.Byte(0xBB); }
-    void I32ReinterpretF32() { code_.Byte(0xBC); }
-    void I64ReinterpretF64() { code_.Byte(0xBD); }
-    void F32ReinterpretI32() { code_.Byte(0xBE); }
-    void F64ReinterpretI64() { code_.Byte(0xBF); }
-    void I32Extend8S() { code_.Byte(0xC0); }
-    void I32Extend16S() { code_.Byte(0xC1); }
+    void I32WrapI64() { code_.Op(Opcode::I32WrapI64); }
+    void I64ExtendI32S() { code_.Op(Opcode::I64ExtendI32S); }
+    void I64ExtendI32U() { code_.Op(Opcode::I64ExtendI32U); }
+    void F32ConvertI32S() { code_.Op(Opcode::F32ConvertI32S); }
+    void F32DemoteF64() { code_.Op(Opcode::F32DemoteF64); }
+    void F64ConvertI32S() { code_.Op(Opcode::F64ConvertI32S); }
+    void F64PromoteF32() { code_.Op(Opcode::F64PromoteF32); }
+    void I32ReinterpretF32() { code_.Op(Opcode::I32ReinterpretF32); }
+    void I64ReinterpretF64() { code_.Op(Opcode::I64ReinterpretF64); }
+    void F32ReinterpretI32() { code_.Op(Opcode::F32ReinterpretI32); }
+    void F64ReinterpretI64() { code_.Op(Opcode::F64ReinterpretI64); }
+    void I32Extend8S() { code_.Op(Opcode::I32Extend8S); }
+    void I32Extend16S() { code_.Op(Opcode::I32Extend16S); }
 
-    // Saturating float-to-int truncations (0xFC prefix)
-    void I32TruncSatF32S() {
-        code_.Byte(0xFC);
-        code_.U32(0x00);
-    }
-    void I32TruncSatF64S() {
-        code_.Byte(0xFC);
-        code_.U32(0x02);
-    }
+    // Saturating float-to-int truncations
+    void I32TruncSatF32S() { code_.Op(Opcode::I32TruncSatF32S); }
+    void I32TruncSatF64S() { code_.Op(Opcode::I32TruncSatF64S); }
 
-    // SIMD128 (0xFD prefix + LEB128 opcode)
-    void V128Load(uint32_t offset = 0, uint32_t align = 0) { SimdMemOp(0x00, align, offset); }
-    void V128Load64Splat(uint32_t offset = 0, uint32_t align = 0) { SimdMemOp(0x0A, align, offset); }
-    void V128Store(uint32_t offset = 0, uint32_t align = 0) { SimdMemOp(0x0B, align, offset); }
+    // SIMD128
+    void V128Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load, align, offset); }
+    void V128Load64Splat(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load64Splat, align, offset); }
+    void V128Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Store, align, offset); }
     void V128ConstZero() {
-        SimdOp(0x0C);
+        code_.Op(Opcode::V128Const);
         static constexpr uint8_t kZero[16] = {};
         code_.Bytes(kZero, 16);
     }
     void I8x16Shuffle(const uint8_t lanes[16]) {
-        SimdOp(0x0D);
+        code_.Op(Opcode::I8X16Shuffle);
         code_.Bytes(lanes, 16);
     }
-    void I32x4Splat() { SimdOp(0x11); }
-    void I64x2Splat() { SimdOp(0x12); }
-    void F32x4Splat() { SimdOp(0x13); }
-    void F64x2Splat() { SimdOp(0x14); }
+    void I32x4Splat() { code_.Op(Opcode::I32X4Splat); }
+    void I64x2Splat() { code_.Op(Opcode::I64X2Splat); }
+    void F32x4Splat() { code_.Op(Opcode::F32X4Splat); }
+    void F64x2Splat() { code_.Op(Opcode::F64X2Splat); }
 
-    void I32x4ExtractLane(uint8_t lane) { SimdLaneOp(0x1B, lane); }
-    void I32x4ReplaceLane(uint8_t lane) { SimdLaneOp(0x1C, lane); }
-    void I64x2ExtractLane(uint8_t lane) { SimdLaneOp(0x1D, lane); }
-    void I64x2ReplaceLane(uint8_t lane) { SimdLaneOp(0x1E, lane); }
-    void F32x4ExtractLane(uint8_t lane) { SimdLaneOp(0x1F, lane); }
-    void F32x4ReplaceLane(uint8_t lane) { SimdLaneOp(0x20, lane); }
-    void F64x2ExtractLane(uint8_t lane) { SimdLaneOp(0x21, lane); }
-    void F64x2ReplaceLane(uint8_t lane) { SimdLaneOp(0x22, lane); }
+    void I32x4ExtractLane(uint8_t lane) { LaneOp(Opcode::I32X4ExtractLane, lane); }
+    void I32x4ReplaceLane(uint8_t lane) { LaneOp(Opcode::I32X4ReplaceLane, lane); }
+    void I64x2ExtractLane(uint8_t lane) { LaneOp(Opcode::I64X2ExtractLane, lane); }
+    void I64x2ReplaceLane(uint8_t lane) { LaneOp(Opcode::I64X2ReplaceLane, lane); }
+    void F32x4ExtractLane(uint8_t lane) { LaneOp(Opcode::F32X4ExtractLane, lane); }
+    void F32x4ReplaceLane(uint8_t lane) { LaneOp(Opcode::F32X4ReplaceLane, lane); }
+    void F64x2ExtractLane(uint8_t lane) { LaneOp(Opcode::F64X2ExtractLane, lane); }
+    void F64x2ReplaceLane(uint8_t lane) { LaneOp(Opcode::F64X2ReplaceLane, lane); }
 
-    void I8x16Eq() { SimdOp(0x23); }
-    void I8x16GtS() { SimdOp(0x27); }
-    void I16x8Eq() { SimdOp(0x2D); }
-    void I16x8GtS() { SimdOp(0x31); }
-    void I32x4Eq() { SimdOp(0x37); }
-    void I32x4GtS() { SimdOp(0x3B); }
+    void I8x16Eq() { code_.Op(Opcode::I8X16Eq); }
+    void I8x16GtS() { code_.Op(Opcode::I8X16GtS); }
+    void I16x8Eq() { code_.Op(Opcode::I16X8Eq); }
+    void I16x8GtS() { code_.Op(Opcode::I16X8GtS); }
+    void I32x4Eq() { code_.Op(Opcode::I32X4Eq); }
+    void I32x4GtS() { code_.Op(Opcode::I32X4GtS); }
 
-    void V128Not() { SimdOp(0x4D); }
-    void V128And() { SimdOp(0x4E); }
-    void V128AndNot() { SimdOp(0x4F); }  // a & ~b
-    void V128Or() { SimdOp(0x50); }
-    void V128Xor() { SimdOp(0x51); }
-    void V128Bitselect() { SimdOp(0x52); }
+    void V128Not() { code_.Op(Opcode::V128Not); }
+    void V128And() { code_.Op(Opcode::V128And); }
+    void V128AndNot() { code_.Op(Opcode::V128Andnot); }  // a & ~b
+    void V128Or() { code_.Op(Opcode::V128Or); }
+    void V128Xor() { code_.Op(Opcode::V128Xor); }
+    void V128Bitselect() { code_.Op(Opcode::V128BitSelect); }
 
     void V128Load32Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
-        SimdMemOp(0x56, align, offset);
+        MemOp(Opcode::V128Load32Lane, align, offset);
         code_.Byte(lane);
     }
     void V128Load64Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
-        SimdMemOp(0x57, align, offset);
+        MemOp(Opcode::V128Load64Lane, align, offset);
         code_.Byte(lane);
     }
     void V128Store32Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
-        SimdMemOp(0x5A, align, offset);
+        MemOp(Opcode::V128Store32Lane, align, offset);
         code_.Byte(lane);
     }
     void V128Store64Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
-        SimdMemOp(0x5B, align, offset);
+        MemOp(Opcode::V128Store64Lane, align, offset);
         code_.Byte(lane);
     }
-    void V128Load32Zero(uint32_t offset = 0, uint32_t align = 0) { SimdMemOp(0x5C, align, offset); }
-    void V128Load64Zero(uint32_t offset = 0, uint32_t align = 0) { SimdMemOp(0x5D, align, offset); }
+    void V128Load32Zero(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load32Zero, align, offset); }
+    void V128Load64Zero(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load64Zero, align, offset); }
 
-    void F32x4DemoteF64x2Zero() { SimdOp(0x5E); }
-    void F64x2PromoteLowF32x4() { SimdOp(0x5F); }
+    void F32x4DemoteF64x2Zero() { code_.Op(Opcode::F32X4DemoteF64X2Zero); }
+    void F64x2PromoteLowF32x4() { code_.Op(Opcode::F64X2PromoteLowF32X4); }
 
-    void I8x16Bitmask() { SimdOp(0x64); }
-    void I8x16Add() { SimdOp(0x6E); }
-    void I8x16Sub() { SimdOp(0x71); }
-    void I8x16MinU() { SimdOp(0x77); }
-    void I8x16MaxU() { SimdOp(0x79); }
+    void I8x16Bitmask() { code_.Op(Opcode::I8X16Bitmask); }
+    void I8x16Add() { code_.Op(Opcode::I8X16Add); }
+    void I8x16Sub() { code_.Op(Opcode::I8X16Sub); }
+    void I8x16MinU() { code_.Op(Opcode::I8X16MinU); }
+    void I8x16MaxU() { code_.Op(Opcode::I8X16MaxU); }
 
-    void I16x8Add() { SimdOp(0x8E); }
-    void I16x8Sub() { SimdOp(0x91); }
+    void I16x8Add() { code_.Op(Opcode::I16X8Add); }
+    void I16x8Sub() { code_.Op(Opcode::I16X8Sub); }
 
-    void I32x4Bitmask() { SimdOp(0xA4); }
-    void I32x4Add() { SimdOp(0xAE); }
-    void I32x4Sub() { SimdOp(0xB1); }
+    void I32x4Bitmask() { code_.Op(Opcode::I32X4Bitmask); }
+    void I32x4Add() { code_.Op(Opcode::I32X4Add); }
+    void I32x4Sub() { code_.Op(Opcode::I32X4Sub); }
 
-    void I64x2Bitmask() { SimdOp(0xC4); }
-    void I64x2Add() { SimdOp(0xCE); }
-    void I64x2Sub() { SimdOp(0xD1); }
+    void I64x2Bitmask() { code_.Op(Opcode::I64X2Bitmask); }
+    void I64x2Add() { code_.Op(Opcode::I64X2Add); }
+    void I64x2Sub() { code_.Op(Opcode::I64X2Sub); }
 
-    void F32x4Abs() { SimdOp(0xE0); }
-    void F32x4Neg() { SimdOp(0xE1); }
-    void F32x4Sqrt() { SimdOp(0xE3); }
-    void F32x4Add() { SimdOp(0xE4); }
-    void F32x4Sub() { SimdOp(0xE5); }
-    void F32x4Mul() { SimdOp(0xE6); }
-    void F32x4Div() { SimdOp(0xE7); }
-    void F32x4Min() { SimdOp(0xE8); }
-    void F32x4Max() { SimdOp(0xE9); }
-    void F32x4Pmin() { SimdOp(0xEA); }  // (b < a) ? b : a
-    void F32x4Pmax() { SimdOp(0xEB); }  // (a < b) ? b : a
+    void F32x4Abs() { code_.Op(Opcode::F32X4Abs); }
+    void F32x4Neg() { code_.Op(Opcode::F32X4Neg); }
+    void F32x4Sqrt() { code_.Op(Opcode::F32X4Sqrt); }
+    void F32x4Add() { code_.Op(Opcode::F32X4Add); }
+    void F32x4Sub() { code_.Op(Opcode::F32X4Sub); }
+    void F32x4Mul() { code_.Op(Opcode::F32X4Mul); }
+    void F32x4Div() { code_.Op(Opcode::F32X4Div); }
+    void F32x4Min() { code_.Op(Opcode::F32X4Min); }
+    void F32x4Max() { code_.Op(Opcode::F32X4Max); }
+    void F32x4Pmin() { code_.Op(Opcode::F32X4PMin); }  // (b < a) ? b : a
+    void F32x4Pmax() { code_.Op(Opcode::F32X4PMax); }  // (a < b) ? b : a
 
-    void F64x2Abs() { SimdOp(0xEC); }
-    void F64x2Neg() { SimdOp(0xED); }
-    void F64x2Sqrt() { SimdOp(0xEF); }
-    void F64x2Add() { SimdOp(0xF0); }
-    void F64x2Sub() { SimdOp(0xF1); }
-    void F64x2Mul() { SimdOp(0xF2); }
-    void F64x2Div() { SimdOp(0xF3); }
-    void F64x2Min() { SimdOp(0xF4); }
-    void F64x2Max() { SimdOp(0xF5); }
-    void F64x2Pmin() { SimdOp(0xF6); }  // (b < a) ? b : a
-    void F64x2Pmax() { SimdOp(0xF7); }  // (a < b) ? b : a
+    void F64x2Abs() { code_.Op(Opcode::F64X2Abs); }
+    void F64x2Neg() { code_.Op(Opcode::F64X2Neg); }
+    void F64x2Sqrt() { code_.Op(Opcode::F64X2Sqrt); }
+    void F64x2Add() { code_.Op(Opcode::F64X2Add); }
+    void F64x2Sub() { code_.Op(Opcode::F64X2Sub); }
+    void F64x2Mul() { code_.Op(Opcode::F64X2Mul); }
+    void F64x2Div() { code_.Op(Opcode::F64X2Div); }
+    void F64x2Min() { code_.Op(Opcode::F64X2Min); }
+    void F64x2Max() { code_.Op(Opcode::F64X2Max); }
+    void F64x2Pmin() { code_.Op(Opcode::F64X2PMin); }  // (b < a) ? b : a
+    void F64x2Pmax() { code_.Op(Opcode::F64X2PMax); }  // (a < b) ? b : a
 
-    void F64x2ConvertLowI32x4S() { SimdOp(0xFE); }
+    void F64x2ConvertLowI32x4S() { code_.Op(Opcode::F64X2ConvertLowI32X4S); }
 
-    // Assemble a complete single-function WebAssembly module with standard Route B imports:
-    //   import "env" "memory" (memory 1)
-    //   import "env" "__indirect_function_table" (table 0 funcref)
-    //   import "env" "read_slow" (func 0 (param i32 i32 i32 i32) (result i64))
-    //   import "env" "write_slow" (func 1 (param i32 i32 i32 i32 i32) (result i32))
-    //   export "f" (func 2 : HandlerFunc)
     std::vector<uint8_t> BuildModule(std::string_view debug_func_name = {}) const {
+        using enum ValType;
+        static constexpr std::array<ValType, kIA32HandlerParamCount> handler{I32, I32, I64, I64, I64, I32, I64};
+        static constexpr std::array read_slow{I32, I32, I32, I32};
+        static constexpr std::array write_slow{I32, I32, I32, I32, I32};
+        static constexpr std::array imports{
+            FunctionImport{"read_slow", {read_slow, I64}},
+            FunctionImport{"write_slow", {write_slow, I32}},
+        };
+        return SerializeModule(handler, imports, debug_func_name);
+    }
+
+    std::vector<uint8_t> BuildArmModule(std::string_view debug_func_name = {}) const {
+        using enum ValType;
+        static constexpr std::array<ValType, kArmHandlerParamCount> handler{I32, I32, I64, I32};
+        return SerializeModule(handler, {}, debug_func_name);
+    }
+
+private:
+    struct FunctionType {
+        std::span<const ValType> params;
+        ValType result;
+    };
+
+    struct FunctionImport {
+        std::string_view field;
+        FunctionType type;
+    };
+
+    static void WriteFunctionType(ByteBuf& out, const FunctionType& type) {
+        out.Byte(static_cast<uint8_t>(TypeForm::Function));
+        out.U32(static_cast<uint32_t>(type.params.size()));
+        for (auto param : type.params) out.Byte(static_cast<uint8_t>(param));
+        out.U32(1);  // One result.
+        out.Byte(static_cast<uint8_t>(type.result));
+    }
+
+    static void WriteImport(ByteBuf& out, std::string_view field, ExternalKind kind) {
+        out.Str("env");
+        out.Str(field);
+        out.Byte(static_cast<uint8_t>(kind));
+    }
+
+    std::vector<uint8_t> SerializeModule(std::span<const ValType> params,
+                                         std::span<const FunctionImport> function_imports,
+                                         std::string_view debug_func_name) const {
         ByteBuf out;
         out.Reserve(code_.Size() + 160);
 
-        // Magic + version 1
-        static constexpr uint8_t kHeader[8] = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+        static constexpr uint8_t kHeader[] = {0, 'a', 's', 'm', 1, 0, 0, 0};
         out.Bytes(kHeader, sizeof(kHeader));
 
-        // 1. Type Section (id = 1)
+        // The handler type precedes the function import types.
+        const auto defined_func = static_cast<uint32_t>(function_imports.size());
         {
             ByteBuf sec;
-            sec.U32(3);  // 3 types
-            // Type 0: HandlerFunc (i32, i32, i64, i64, i64, i32, i64) -> (i64)
-            sec.Byte(0x60);
-            sec.U32(7);
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I64));
-            sec.Byte(static_cast<uint8_t>(ValType::I64));
-            sec.Byte(static_cast<uint8_t>(ValType::I64));
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I64));
-            sec.U32(1);
-            sec.Byte(static_cast<uint8_t>(ValType::I64));
-
-            // Type 1: read_slow (i32, i32, i32, i32) -> (i64)
-            sec.Byte(0x60);
-            sec.U32(4);
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.U32(1);
-            sec.Byte(static_cast<uint8_t>(ValType::I64));
-
-            // Type 2: write_slow (i32, i32, i32, i32, i32) -> (i32)
-            sec.Byte(0x60);
-            sec.U32(5);
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-            sec.U32(1);
-            sec.Byte(static_cast<uint8_t>(ValType::I32));
-
-            out.Section(1, sec);
+            sec.U32(1 + defined_func);
+            WriteFunctionType(sec, {params, ValType::I64});
+            for (const auto& import : function_imports) WriteFunctionType(sec, import.type);
+            out.Section(SectionId::Type, sec);
         }
 
-        // 2. Import Section (id = 2)
         {
             ByteBuf sec;
-            sec.U32(4);
-
-            // memory
-            sec.Str("env");
-            sec.Str("memory");
-            sec.Byte(0x02);  // mem
-            sec.Byte(0x00);  // min only
+            sec.U32(2 + defined_func);
+            WriteImport(sec, "memory", ExternalKind::Memory);
+            sec.Byte(static_cast<uint8_t>(LimitsFlags::MinOnly));
             sec.U32(1);
 
-            // __indirect_function_table
-            sec.Str("env");
-            sec.Str("__indirect_function_table");
-            sec.Byte(0x01);  // table
+            WriteImport(sec, "__indirect_function_table", ExternalKind::Table);
             sec.Byte(static_cast<uint8_t>(ValType::FuncRef));
-            sec.Byte(0x00);  // min only
+            sec.Byte(static_cast<uint8_t>(LimitsFlags::MinOnly));
             sec.U32(0);
 
-            // func 0: read_slow (type 1)
-            sec.Str("env");
-            sec.Str("read_slow");
-            sec.Byte(0x00);
-            sec.U32(1);
-
-            // func 1: write_slow (type 2)
-            sec.Str("env");
-            sec.Str("write_slow");
-            sec.Byte(0x00);
-            sec.U32(2);
-
-            out.Section(2, sec);
+            for (uint32_t i = 0; i < defined_func; ++i) {
+                WriteImport(sec, function_imports[i].field, ExternalKind::Function);
+                sec.U32(kHandlerTypeIndex + 1 + i);
+            }
+            out.Section(SectionId::Import, sec);
         }
 
-        // 3. Function Section (id = 3): 1 defined function (func 2 -> type 0)
         {
             ByteBuf sec;
             sec.U32(1);
-            sec.U32(0);
-            out.Section(3, sec);
+            sec.U32(kHandlerTypeIndex);
+            out.Section(SectionId::Function, sec);
         }
 
-        // 7. Export Section (id = 7): export "f" -> func 2
         {
             ByteBuf sec;
             sec.U32(1);
             sec.Str("f");
-            sec.Byte(0x00);  // func
-            sec.U32(2);
-            out.Section(7, sec);
+            sec.Byte(static_cast<uint8_t>(ExternalKind::Function));
+            sec.U32(defined_func);
+            out.Section(SectionId::Export, sec);
         }
 
-        // 10. Code Section (id = 10)
         {
-            // Run-length encode local_types_
             std::vector<std::pair<uint32_t, ValType>> runs;
             for (ValType t : local_types_) {
                 if (!runs.empty() && runs.back().second == t) {
@@ -560,54 +581,42 @@ public:
                 body.Byte(static_cast<uint8_t>(type));
             }
             body.Bytes(code_.data.data(), code_.Size());
-            body.Byte(0x0B);  // function end
+            body.Op(Opcode::End);
 
             ByteBuf sec;
             sec.Reserve(body.Size() + 8);
-            sec.U32(1);  // 1 function body
+            sec.U32(1);
             sec.U32(static_cast<uint32_t>(body.Size()));
             sec.Bytes(body.data.data(), body.Size());
-            out.Section(10, sec);
+            out.Section(SectionId::Code, sec);
         }
 
-        // Optional Custom "name" Section (id = 0) for --print-wasm-code diagnostics
         if (!debug_func_name.empty()) {
             ByteBuf func_names;
             func_names.U32(1);
-            func_names.U32(2);  // func 2
+            func_names.U32(defined_func);
             func_names.Str(debug_func_name);
 
             ByteBuf sec;
             sec.Str("name");
-            sec.Byte(1);  // subsection 1: function names
+            sec.Byte(static_cast<uint8_t>(NameSubsection::Function));
             sec.U32(static_cast<uint32_t>(func_names.Size()));
             sec.Bytes(func_names.data.data(), func_names.Size());
-            out.Section(0, sec);
+            out.Section(SectionId::Custom, sec);
         }
 
         return std::move(out.data);
     }
 
-private:
-    void MemOp(uint8_t opcode, uint32_t align, uint32_t offset) {
-        code_.Byte(opcode);
+    void MemOp(Opcode opcode, uint32_t align, uint32_t offset) {
+        code_.Op(opcode);
         code_.U32(align);
         code_.U32(offset);
     }
-    void SimdOp(uint32_t opcode) {
-        code_.Byte(0xFD);
-        code_.U32(opcode);
-    }
-    void SimdLaneOp(uint32_t opcode, uint8_t lane) {
-        code_.Byte(0xFD);
-        code_.U32(opcode);
+
+    void LaneOp(Opcode opcode, uint8_t lane) {
+        code_.Op(opcode);
         code_.Byte(lane);
-    }
-    void SimdMemOp(uint32_t opcode, uint32_t align, uint32_t offset) {
-        code_.Byte(0xFD);
-        code_.U32(opcode);
-        code_.U32(align);
-        code_.U32(offset);
     }
 
     ByteBuf code_;

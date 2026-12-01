@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 
-option(FIBERCPU_ENABLE_LLVM_JIT "Enable the experimental LLVM basic-block JIT" OFF)
-option(FIBERCPU_LLVM_SHARED_REGION_EXITS "Share cold exits within LLVM page regions" ON)
-set(FIBERCPU_LINKED_BLOCK_CACHE_FILE "" CACHE FILEPATH "Offline LLVM block cache to link into the interpreter")
+option(FIBERCPU_ENABLE_AARCH64_BUILDER "Generate AArch64 interpreter handlers from the experimental Builder" OFF)
+option(FIBERCPU_ENABLE_AARCH64_JIT "Enable the AArch64 direct JIT" OFF)
+option(FIBERCPU_ENABLE_I386_JIT "Enable the native IA-32 block JIT" OFF)
+set(FIBERCPU_LINKED_BLOCK_CACHE_FILE "" CACHE FILEPATH "Generated C++ source for the offline IA-32 block cache")
 # Keep native objects aligned with the NativeAOT macOS deployment target.
-if(APPLE AND NOT FIBERCPU_ENABLE_LLVM_JIT AND NOT FIBERCPU_LINKED_BLOCK_CACHE_FILE)
+if(APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS deployment version" FORCE)
 endif()
 
@@ -36,15 +37,11 @@ endif()
 set(FIBERCPU_AARCH64_PIN_REGISTERS "AUTO" CACHE STRING "AArch64 write-back GPRs: AUTO (X0,X1 on supported ARM64 Clang), OFF, or up to three of SP and X0..X30")
 string(TOUPPER "${FIBERCPU_AARCH64_PIN_REGISTERS}" _arm_pin_request)
 string(STRIP "${_arm_pin_request}" _arm_pin_request)
-set(_arm_pins "")
-if(_arm_pin_request STREQUAL "" OR _arm_pin_request STREQUAL "AUTO")
-    if(FIBERCPU_AARCH64_PIN_REG GREATER_EQUAL 0)
-        set(_arm_pins "X${FIBERCPU_AARCH64_PIN_REG}")
-    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT EMSCRIPTEN)
-        include(CheckCXXSourceCompiles)
-        check_cxx_source_compiles([=[
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT EMSCRIPTEN)
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles([=[
 #if !(defined(__aarch64__) || defined(_M_ARM64)) || !__has_attribute(preserve_none) || !__has_cpp_attribute(clang::musttail)
-#error Automatic AArch64 guest GPR pinning is only enabled on ARM64 Clang with preserve_none and musttail
+#error AArch64 guest GPR pinning requires ARM64 Clang with preserve_none and musttail
 #endif
 #pragma clang diagnostic error "-Wignored-attributes"
 using U64 = unsigned long long;
@@ -53,7 +50,13 @@ __attribute__((preserve_none)) U64 dispatch(void* state, const void* op, U64 lim
     [[clang::musttail]] return (*static_cast<const Handler*>(op))(state, op, limit, nzcv, x0, x1);
 }
 int main() { return 0; }
-]=] FIBERCPU_HAS_AARCH64_AUTO_PIN_ABI)
+    ]=] FIBERCPU_HAS_AARCH64_AUTO_PIN_ABI)
+endif()
+set(_arm_pins "")
+if(_arm_pin_request STREQUAL "" OR _arm_pin_request STREQUAL "AUTO")
+    if(FIBERCPU_AARCH64_PIN_REG GREATER_EQUAL 0)
+        set(_arm_pins "X${FIBERCPU_AARCH64_PIN_REG}")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT EMSCRIPTEN)
         if(FIBERCPU_HAS_AARCH64_AUTO_PIN_ABI)
             set(_arm_pins "X0;X1")
         endif()
@@ -100,6 +103,64 @@ add_compile_definitions(FIBERCPU_AARCH64_DFE=$<BOOL:${FIBERCPU_AARCH64_DFE}>
 option(FIBERCPU_GUEST_AARCH64 "Build the AArch64 guest interpreter" ON)
 option(FIBERCPU_AARCH64_SMP "Enable concurrent AArch64 virtual CPUs" OFF)
 option(FIBERCPU_I386_SMP "Enable concurrent i386 virtual CPUs" OFF)
+if(FIBERCPU_ENABLE_AARCH64_JIT OR FIBERCPU_ENABLE_I386_JIT)
+    if(EMSCRIPTEN OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR
+       NOT CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux|Windows)$")
+        message(FATAL_ERROR "Native JITs require Clang targeting macOS, Linux, or Windows")
+    endif()
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles([=[
+#if !defined(__x86_64__) && !defined(_M_X64)
+#error Expected an x86-64 target
+#endif
+#if defined(_WIN32) && !__has_attribute(sysv_abi)
+#error The Windows x86-64 backend requires Clang's System V calling convention
+#endif
+int main() { return 0; }
+]=] FIBERCPU_NATIVE_JIT_X64)
+    if(NOT FIBERCPU_NATIVE_JIT_X64)
+        check_cxx_source_compiles([=[
+#if !defined(__aarch64__) && !defined(_M_ARM64)
+#error Expected an ARM64 target
+#endif
+int main() { return 0; }
+]=] FIBERCPU_NATIVE_JIT_ARM64)
+        if(NOT FIBERCPU_NATIVE_JIT_ARM64)
+            message(FATAL_ERROR "Native JITs require an x86-64 or ARM64 target")
+        endif()
+    endif()
+endif()
+if(FIBERCPU_ENABLE_I386_JIT AND NOT FIBERCPU_GUEST_I386)
+    message(FATAL_ERROR "The native IA-32 JIT requires the IA-32 guest")
+endif()
+if(FIBERCPU_ENABLE_AARCH64_JIT)
+    if(NOT FIBERCPU_GUEST_AARCH64 OR FIBERCPU_AARCH64_MICRO_TLB)
+        message(FATAL_ERROR "The AArch64 direct JIT requires the AArch64 guest and the register micro-TLB disabled")
+    endif()
+    set(FIBERCPU_AARCH64_JIT_X64 ${FIBERCPU_NATIVE_JIT_X64})
+    if(FIBERCPU_AARCH64_JIT_X64)
+        if(_arm_pin_count)
+            message(FATAL_ERROR "The x64 AArch64 direct JIT requires unpinned guest registers")
+        endif()
+    elseif(NOT FIBERCPU_HAS_AARCH64_AUTO_PIN_ABI OR NOT _arm_pin_config MATCHES "^X0,X1(,SP)?$")
+        message(FATAL_ERROR "The ARM64 direct emitter requires Clang preserve_none and X0,X1[,SP] pins")
+    endif()
+endif()
+if(FIBERCPU_ENABLE_AARCH64_BUILDER AND (NOT FIBERCPU_GUEST_AARCH64 OR CMAKE_CROSSCOMPILING))
+    message(FATAL_ERROR "Experimental AArch64 Builder requires an AArch64 guest and a native build")
+endif()
+if(FIBERCPU_ENABLE_AARCH64_BUILDER)
+    add_compile_definitions(FIBERCPU_AARCH64_BUILDER=1)
+    add_executable(fibercpu_aarch64_handler_generator ../scripts/gen_aarch64_builder_handlers.cpp)
+    target_include_directories(fibercpu_aarch64_handler_generator PRIVATE src include
+        "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    set(_arm_builder_handlers "${CMAKE_CURRENT_BINARY_DIR}/generated/aarch64_builder_handlers.generated.h")
+    set(_arm_builder_memory "${CMAKE_CURRENT_BINARY_DIR}/generated/aarch64_builder_memory.generated.h")
+    add_custom_command(OUTPUT "${_arm_builder_handlers}" "${_arm_builder_memory}"
+        COMMAND fibercpu_aarch64_handler_generator "${_arm_builder_handlers}" "${_arm_builder_memory}"
+        DEPENDS fibercpu_aarch64_handler_generator VERBATIM)
+    add_custom_target(fibercpu_aarch64_builder_handlers DEPENDS "${_arm_builder_handlers}" "${_arm_builder_memory}")
+endif()
 if(NOT FIBERCPU_GUEST_I386 AND NOT FIBERCPU_GUEST_AARCH64)
     message(FATAL_ERROR "Enable at least one guest architecture")
 endif()
@@ -133,6 +194,21 @@ CPMAddPackage(
     VERSION 4.8.1
 )
 
+if(FIBERCPU_ENABLE_AARCH64_JIT OR FIBERCPU_ENABLE_I386_JIT)
+    if(FIBERCPU_NATIVE_JIT_X64)
+        set(_asmjit_arch_options "ASMJIT_NO_AARCH64 ON" "ASMJIT_NO_X86 OFF")
+    else()
+        set(_asmjit_arch_options "ASMJIT_NO_AARCH64 OFF" "ASMJIT_NO_X86 ON")
+    endif()
+    CPMAddPackage(
+        NAME asmjit
+        GITHUB_REPOSITORY asmjit/asmjit
+        GIT_TAG c5e044a02494a0f01c2399940b7cd50e59880d67
+        OPTIONS "ASMJIT_STATIC ON" "ASMJIT_NO_INSTALL ON" ${_asmjit_arch_options} "ASMJIT_NO_BUILDER ON"
+                "ASMJIT_NO_COMPILER ON" "ASMJIT_NO_UJIT ON"
+    )
+endif()
+
 option(USE_SOFTFLOAT "Use Berkeley SoftFloat 3 for x87 FPU emulation" ON)
 option(ENABLE_TLB_STATS "Track TLB probes, memory replay and block dispatch" OFF)
 set(FIBERCPU_DATA_TLB_ENTRIES "1024" CACHE STRING "Entries in each software data TLB table")
@@ -156,7 +232,18 @@ if(EMSCRIPTEN AND FIBERCPU_GUEST_I386)
 else()
     set(_default_wasm_jit OFF)
 endif()
-option(FIBERCPU_ENABLE_WASM_JIT "Enable the hand-written WebAssembly basic-block JIT for i386" ${_default_wasm_jit})
+option(FIBERCPU_ENABLE_WASM_JIT "Enable the WebAssembly basic-block JIT for IA-32" ${_default_wasm_jit})
+if(EMSCRIPTEN AND FIBERCPU_GUEST_AARCH64)
+    set(_default_arm_wasm_jit ON)
+else()
+    set(_default_arm_wasm_jit OFF)
+endif()
+option(FIBERCPU_ENABLE_AARCH64_WASM_JIT "Enable the WebAssembly basic-block JIT for AArch64" ${_default_arm_wasm_jit})
+if(FIBERCPU_ENABLE_AARCH64_WASM_JIT AND
+   (NOT EMSCRIPTEN OR NOT FIBERCPU_GUEST_AARCH64 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4 OR
+    _arm_pin_count OR FIBERCPU_AARCH64_MICRO_TLB))
+    message(FATAL_ERROR "The AArch64 Wasm JIT requires Emscripten wasm32, an AArch64 guest, unpinned guest registers, and the register micro-TLB disabled")
+endif()
 if(EMSCRIPTEN)
     set(_default_handler_reflection OFF)
 else()
@@ -179,9 +266,6 @@ elseif(_i386_static_request STREQUAL "OFF" OR _i386_static_request STREQUAL "FAL
 else()
     message(FATAL_ERROR "Invalid FIBERCPU_I386_STATIC_SPECIALIZATION '${FIBERCPU_I386_STATIC_SPECIALIZATION}'. Choose AUTO, ON or OFF.")
 endif()
-if(NOT FIBERCPU_GUEST_I386)
-    set(FIBERCPU_LINKED_BLOCK_CACHE_FILE "")
-endif()
 if(NOT _i386_static_specialization OR NOT FIBERCPU_GUEST_I386)
     set(FIBERCPU_ENABLE_SUPEROPCODES OFF)
 endif()
@@ -194,8 +278,6 @@ if(MSVC AND FIBERCPU_BUILD_STATIC)
 endif()
 
 # Independent compile-time choices; AUTO selects the production defaults for the target.
-set(FIBERCPU_DYNAMIC_OPERAND_PLAN_FILE "" CACHE FILEPATH "Decoded operand plan for runtime templates (macOS arm64)")
-option(FIBERCPU_ENABLE_DYNAMIC_SPECIALIZATION "Enable native runtime instruction specialization" ON)
 set(FIBERCPU_GPR_PIN "AUTO" CACHE STRING "Guest GPR pin (AUTO: supported ARM64 only; ON, OFF, ABI_ONLY, CONSERVATIVE, EAX_ESP, WRITE_BACK)")
 set_property(CACHE FIBERCPU_GPR_PIN PROPERTY STRINGS AUTO ON OFF ABI_ONLY CONSERVATIVE EAX_ESP WRITE_BACK)
 option(FIBERCPU_GPR_WRITE_BACK "Use delayed GPR write-back when GPR pin is AUTO or ON" ON)
@@ -211,7 +293,6 @@ if(FIBERCPU_ENABLE_SEQUENCE_PROFILE OR
 endif()
 
 if(NOT FIBERCPU_GUEST_I386)
-    set(FIBERCPU_ENABLE_DYNAMIC_SPECIALIZATION OFF)
     set(FIBERCPU_GPR_PIN OFF)
 endif()
 set(_can_pin_gprs OFF)
@@ -424,8 +505,8 @@ set(_catalog_products "${CMAKE_CURRENT_BINARY_DIR}/generated/instruction_familie
                       "${CMAKE_CURRENT_BINARY_DIR}/generated/block_link_opcodes.inc"
                       "${CMAKE_CURRENT_BINARY_DIR}/generated/extended_decode.inc"
                       "${CMAKE_CURRENT_BINARY_DIR}/generated/instruction_kernel_bindings.inc"
-                      "${CMAKE_CURRENT_BINARY_DIR}/generated/llvm_block_operations.inc"
-                      "${CMAKE_CURRENT_BINARY_DIR}/generated/llvm_op_ids.h"
+                      "${CMAKE_CURRENT_BINARY_DIR}/generated/block_cache_operations.inc"
+                      "${CMAKE_CURRENT_BINARY_DIR}/generated/block_cache_op_ids.h"
                       "${CMAKE_CURRENT_BINARY_DIR}/generated/scalar_partial_config.h"
                       "${CMAKE_CURRENT_BINARY_DIR}/generated/training_scalar_handlers.inc"
                       "${CMAKE_CURRENT_BINARY_DIR}/generated/training_fusion_handlers.inc")
@@ -502,7 +583,6 @@ if(FIBERCPU_HAVE_GENERATED_SUPEROPCODES)
     list(APPEND SOURCES "${_combined}" "${_operand_output}")
 endif()
 list(FILTER SOURCES EXCLUDE REGEX "handler_reflection_exports\\.cpp$")
-list(FILTER SOURCES EXCLUDE REGEX "dynamic_operand_specialization\\.cpp$")
 
 if(NOT MSVC AND NOT EMSCRIPTEN)
     add_compile_options(
@@ -561,21 +641,6 @@ if(_static_operand_hashes)
     list(JOIN _static_operand_hashes "+" _static_operand_hash)
     string(APPEND FIBERCPU_OPTIMIZATION_CONFIG ";scalar_operands=${_static_operand_hash}")
 endif()
-set(FIBERCPU_DYNAMIC_OPERANDS OFF)
-if(FIBERCPU_ENABLE_DYNAMIC_SPECIALIZATION AND FIBERCPU_DYNAMIC_OPERAND_PLAN_FILE)
-    if(APPLE AND NOT CMAKE_CROSSCOMPILING AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64" AND
-       (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64") AND
-       CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND PGO_MODE STREQUAL "OFF")
-        set(FIBERCPU_DYNAMIC_OPERANDS ON)
-    else()
-        message(STATUS "Dynamic instruction specialization unavailable for this toolchain")
-    endif()
-endif()
-if(FIBERCPU_DYNAMIC_OPERANDS)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FIBERCPU_DYNAMIC_OPERAND_PLAN_FILE}")
-    file(SHA256 "${FIBERCPU_DYNAMIC_OPERAND_PLAN_FILE}" _dynamic_plan_hash)
-    string(APPEND FIBERCPU_OPTIMIZATION_CONFIG ";dynamic_plan=${_dynamic_plan_hash}")
-endif()
 # Object library for core parts (contains the opcodes to scan)
 if(NOT FIBERCPU_GUEST_AARCH64)
     list(FILTER SOURCES EXCLUDE REGEX "^src/aarch64")
@@ -625,6 +690,9 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/optimization_config.h"
 
 add_library(fibercpu_core OBJECT ${SOURCES} ${_catalog_products})
 add_dependencies(fibercpu_core fibercpu_instruction_catalog)
+if(FIBERCPU_ENABLE_AARCH64_BUILDER)
+    add_dependencies(fibercpu_core fibercpu_aarch64_builder_handlers)
+endif()
 target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_STATIC_SPECIALIZATION=$<BOOL:${_i386_static_specialization}>)
 set_target_properties(fibercpu_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(fibercpu_core PRIVATE . "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -818,7 +886,7 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     )
     if(CLANG_RESOURCE_DIR)
         file(TO_CMAKE_PATH "${CLANG_RESOURCE_DIR}" CLANG_RESOURCE_DIR)
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" OR FIBERCPU_NATIVE_JIT_ARM64)
             set(CLANG_RT_ARCH "aarch64")
         elseif(CMAKE_SIZEOF_VOID_P EQUAL 4)
             set(CLANG_RT_ARCH "i386")
@@ -827,17 +895,17 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         endif()
         
         set(CLANG_RT_BUILTINS "${CLANG_RESOURCE_DIR}/lib/windows/clang_rt.builtins-${CLANG_RT_ARCH}.lib")
-        if(EXISTS "${CLANG_RT_BUILTINS}")
+        if(NOT EXISTS "${CLANG_RT_BUILTINS}")
+            # VS can install the cross-target compiler-rt archive beside the
+            # target MSVC libraries, outside the host compiler's resource dir.
+            file(TO_CMAKE_PATH "$ENV{LIB}" _msvc_library_dirs)
+            find_file(_clang_rt_target_builtins NAMES "clang_rt.builtins-${CLANG_RT_ARCH}.lib"
+                PATHS ${_msvc_library_dirs} NO_DEFAULT_PATH)
+            set(CLANG_RT_BUILTINS "${_clang_rt_target_builtins}")
+        endif()
+        if(CLANG_RT_BUILTINS AND EXISTS "${CLANG_RT_BUILTINS}")
             message(STATUS "Linking Clang runtime builtins: ${CLANG_RT_BUILTINS}")
             target_link_libraries(fibercpu PRIVATE "${CLANG_RT_BUILTINS}")
-        else()
-            # Fallback for older Clang versions or different layouts
-            file(GLOB CLANG_RT_LIBS "${CLANG_RESOURCE_DIR}/lib/windows/clang_rt.builtins-*.lib")
-            if(CLANG_RT_LIBS)
-                list(GET CLANG_RT_LIBS 0 CLANG_RT_BUILTIN_FALLBACK)
-                message(STATUS "Linking Clang runtime builtin (fallback): ${CLANG_RT_BUILTIN_FALLBACK}")
-                target_link_libraries(fibercpu PRIVATE "${CLANG_RT_BUILTIN_FALLBACK}")
-            endif()
         endif()
     endif()
 endif()
@@ -945,197 +1013,63 @@ if(FIBERCPU_ENABLE_LTO)
     endif()
 endif()
 
-if(FIBERCPU_DYNAMIC_OPERANDS OR FIBERCPU_ENABLE_LLVM_JIT)
+if(FIBERCPU_ENABLE_AARCH64_JIT OR FIBERCPU_ENABLE_I386_JIT)
     target_sources(fibercpu PRIVATE src/jit/executable_arena.cpp)
+    target_link_libraries(fibercpu PRIVATE asmjit::asmjit)
 endif()
 
-if(FIBERCPU_ENABLE_LLVM_JIT OR FIBERCPU_LINKED_BLOCK_CACHE_FILE)
-    if(NOT APPLE OR CMAKE_CROSSCOMPILING OR NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64" OR
-       (CMAKE_OSX_ARCHITECTURES AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64") OR
-       NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT PGO_MODE STREQUAL "OFF" OR
-       FIBERCPU_ENABLE_HANDLER_PROFILE OR FIBERCPU_ENABLE_SEQUENCE_PROFILE)
-        message(FATAL_ERROR "LLVM block JIT and linked block caches require native macOS arm64, upstream Clang, and no PGO or handler tracing")
+if(FIBERCPU_ENABLE_AARCH64_JIT)
+    target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_AARCH64_JIT=1)
+    target_compile_definitions(fibercpu PRIVATE FIBERCPU_AARCH64_JIT=1)
+    target_sources(fibercpu PRIVATE src/jit/arm_direct_jit.cpp)
+    if(FIBERCPU_AARCH64_JIT_X64)
+        target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_AARCH64_JIT_X64=1)
+        target_compile_definitions(fibercpu PRIVATE FIBERCPU_AARCH64_JIT_X64=1)
+        target_sources(fibercpu PRIVATE src/jit/arm_x64_builder.cpp)
     endif()
 endif()
 
-if(FIBERCPU_GUEST_I386 AND (FIBERCPU_ENABLE_LLVM_JIT OR FIBERCPU_LINKED_BLOCK_CACHE_FILE))
+option(FIBERCPU_ENABLE_BLOCK_CACHE_PROFILE "Collect offline IA-32 block cache profiles" ON)
+if(FIBERCPU_LINKED_BLOCK_CACHE_FILE AND (EMSCRIPTEN OR NOT FIBERCPU_GUEST_I386))
+    message(FATAL_ERROR "Linked block caches require a native IA-32 guest build")
+endif()
+if(FIBERCPU_GUEST_I386 AND NOT EMSCRIPTEN AND
+   (FIBERCPU_ENABLE_BLOCK_CACHE_PROFILE OR FIBERCPU_LINKED_BLOCK_CACHE_FILE OR FIBERCPU_ENABLE_I386_JIT))
     target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_BLOCK_COMPILATION=1)
     target_compile_definitions(fibercpu PRIVATE FIBERCPU_BLOCK_COMPILATION=1)
     target_sources(fibercpu PRIVATE src/jit/block_recipe.cpp)
-
-    # Linked machine code embeds VM structure offsets and uses the native threaded ABI.
-    # Hash the sources which define those contracts and the relevant compiler settings
-    # without depending on LLVM or a binary built for this machine.
-    set(_linked_abi "fibercpu-linked-block-cache-v1")
-    foreach(setting CMAKE_CXX_COMPILER_VERSION CMAKE_OSX_DEPLOYMENT_TARGET
-                    CMAKE_BUILD_TYPE CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG
-                    CMAKE_CXX_FLAGS_RELEASE CMAKE_CXX_FLAGS_MINSIZEREL CMAKE_CXX_FLAGS_RELWITHDEBINFO
-                    USE_SOFTFLOAT ENABLE_TLB_STATS FIBERCPU_DATA_TLB_ENTRIES FIBERCPU_ENABLE_BLOCK_PROFILE
-                    FIBERCPU_GPR_PIN_MODE _pin_registers FIBERCPU_PIN_SPECIALIZATION
-                    FIBERCPU_ENABLE_HANDLER_PROFILE FIBERCPU_ENABLE_SEQUENCE_PROFILE
-                    FIBERCPU_LLVM_SHARED_REGION_EXITS
-                    INSTRUCTION_CATALOG_SHA256)
-        string(APPEND _linked_abi "
-${setting}=${${setting}}")
-    endforeach()
-    # Native i386 SMP changes both state offsets and data access helpers.
-    if(FIBERCPU_I386_SMP)
-        string(APPEND _linked_abi "\nFIBERCPU_I386_SMP=ON")
-    endif()
-    file(GLOB_RECURSE _linked_abi_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
-        CONFIGURE_DEPENDS "src/*.h")
-    list(APPEND _linked_abi_sources CMakeLists.txt cmake/BakingPresets.cmake src/decoder.cpp src/jit/block_recipe.cpp src/jit/llvm_block_ir.cpp
-        src/jit/llvm_block_jit.cpp src/jit/llvm_ir_common.h src/jit/llvm_ir_common.cpp src/jit/llvm_operand_ir.cpp ../scripts/gen_instruction_catalog.py)
-    foreach(source IN LISTS _linked_abi_sources)
-        set(path "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
-        file(SHA256 "${path}" source_hash)
-        string(APPEND _linked_abi "
-${source}=${source_hash}")
-    endforeach()
-    string(SHA256 _linked_abi_sha256 "${_linked_abi}")
-    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/linked_block_cache_abi.h" CONTENT
-        [=[#pragma once
-#define FIBERCPU_LINKED_BLOCK_CACHE_ABI "@_linked_abi_sha256@"
-]=] @ONLY)
 endif()
-
+if(FIBERCPU_ENABLE_I386_JIT)
+    target_compile_definitions(fibercpu_core PUBLIC FIBERCPU_I386_NATIVE_JIT=1)
+    target_compile_definitions(fibercpu PUBLIC FIBERCPU_I386_NATIVE_JIT=1)
+    target_sources(fibercpu PRIVATE src/jit/i386_native_jit.cpp)
+endif()
+if(FIBERCPU_GUEST_I386 AND NOT EMSCRIPTEN AND FIBERCPU_ENABLE_BLOCK_CACHE_PROFILE)
+    target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_BLOCK_CACHE_PROFILE=1)
+    target_compile_definitions(fibercpu PRIVATE FIBERCPU_BLOCK_CACHE_PROFILE=1)
+    target_sources(fibercpu PRIVATE src/jit/block_cache_profile.cpp)
+endif()
+if(FIBERCPU_GUEST_I386 AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(fibercpu_block_cache src/jit/block_cache_main.cpp)
+    add_dependencies(fibercpu_block_cache fibercpu_instruction_catalog)
+    target_compile_definitions(fibercpu_block_cache PRIVATE FIBERCPU_I386_SMP=$<BOOL:${FIBERCPU_I386_SMP}>)
+    target_include_directories(fibercpu_block_cache PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_include_directories(fibercpu_block_cache SYSTEM PRIVATE ${simde_SOURCE_DIR})
+    target_link_libraries(fibercpu_block_cache PRIVATE unordered_dense::unordered_dense)
+endif()
 if(FIBERCPU_LINKED_BLOCK_CACHE_FILE)
     get_filename_component(_linked_cache "${FIBERCPU_LINKED_BLOCK_CACHE_FILE}" ABSOLUTE)
-    set(_linked_script "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/extract_linked_block_cache.py")
-    set(_linked_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/linked_cache")
-    set(_linked_table "${_linked_dir}/linked_block_cache.inc")
-    set(_linked_args "${_linked_script}" --input "${_linked_cache}" --abi "${_linked_abi_sha256}"
-        --catalog "${_instruction_catalog}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_linked_cache}" "${_linked_script}" ${_catalog_inputs})
-    execute_process(COMMAND "${Python3_EXECUTABLE}" ${_linked_args}
-        OUTPUT_VARIABLE _linked_count OUTPUT_STRIP_TRAILING_WHITESPACE
-        COMMAND_ERROR_IS_FATAL ANY)
-    math(EXPR _linked_last "${_linked_count} - 1")
-    set(_linked_objects "")
-    foreach(index RANGE 0 ${_linked_last})
-        list(APPEND _linked_objects "${_linked_dir}/block_${index}.o")
-    endforeach()
-    add_custom_command(OUTPUT "${_linked_table}" ${_linked_objects}
-        COMMAND "${Python3_EXECUTABLE}" ${_linked_args} --output "${_linked_dir}"
-        DEPENDS "${_linked_cache}" "${_linked_script}"
-                "${CMAKE_CURRENT_BINARY_DIR}/generated/linked_block_cache_abi.h"
-        VERBATIM)
-    set_source_files_properties(${_linked_objects} PROPERTIES EXTERNAL_OBJECT TRUE)
+    if(NOT EXISTS "${_linked_cache}")
+        message(FATAL_ERROR "Block cache source does not exist: ${_linked_cache}")
+    endif()
+    file(STRINGS "${_linked_cache}" _linked_cache_header LIMIT_INPUT 128 LIMIT_COUNT 1)
+    if(NOT _linked_cache_header MATCHES "^// Generated by fibercpu_block_cache")
+        message(FATAL_ERROR "Expected C++ source generated by fibercpu_block_cache: ${_linked_cache}")
+    endif()
+    configure_file("${_linked_cache}" "${CMAKE_CURRENT_BINARY_DIR}/generated/linked_block_cache.inc" COPYONLY)
     target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_LINKED_BLOCK_CACHE=1)
     target_compile_definitions(fibercpu PRIVATE FIBERCPU_LINKED_BLOCK_CACHE=1)
-    target_include_directories(fibercpu PRIVATE "${_linked_dir}")
-    target_sources(fibercpu PRIVATE src/jit/linked_block_cache.cpp "${_linked_table}" ${_linked_objects})
-    message(STATUS "Linking ${_linked_count} precompiled LLVM block objects")
-endif()
-
-if(FIBERCPU_DYNAMIC_OPERANDS OR FIBERCPU_ENABLE_LLVM_JIT)
-    find_package(LLVM REQUIRED CONFIG)
-    string(REGEX MATCH "^[0-9]+" _clang_major "${CMAKE_CXX_COMPILER_VERSION}")
-    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR LLVM_VERSION_MAJOR LESS 21 OR
-       NOT _clang_major STREQUAL "${LLVM_VERSION_MAJOR}")
-        message(FATAL_ERROR "LLVM templates require upstream Clang and LLVM with matching major versions (21 or newer)")
-    endif()
-    if(TARGET LLVM)
-        set(_llvm_components LLVM)
-    else()
-        llvm_map_components_to_libnames(_llvm_components native orcjit passes)
-    endif()
-
-    function(fibercpu_add_llvm_template_ir target source)
-        cmake_parse_arguments(ARG "" "" "DEPENDS;DEFINITIONS;INCLUDE_DIRS" ${ARGN})
-        add_library(${target} OBJECT "${source}")
-        if(ARG_DEPENDS)
-            add_dependencies(${target} ${ARG_DEPENDS})
-        endif()
-        set_target_properties(${target} PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF POSITION_INDEPENDENT_CODE ON)
-        target_compile_definitions(${target} PRIVATE $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS> ${ARG_DEFINITIONS})
-        target_compile_options(${target} PRIVATE $<TARGET_PROPERTY:fibercpu_core,COMPILE_OPTIONS>
-            -O1 -fno-lto -fno-stack-protector -emit-llvm)
-        target_include_directories(${target} PRIVATE ${ARG_INCLUDE_DIRS} $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
-        target_link_libraries(${target} PRIVATE unordered_dense::unordered_dense)
-    endfunction()
-
-    function(fibercpu_embed_llvm_template_bitcode target output)
-        set(_embed_script "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed_llvm_bitcode.py")
-        get_filename_component(_output_dir "${output}" DIRECTORY)
-        add_custom_command(OUTPUT "${output}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_output_dir}"
-            COMMAND "${Python3_EXECUTABLE}" "${_embed_script}" $<TARGET_OBJECTS:${target}> "${output}"
-            DEPENDS ${target} $<TARGET_OBJECTS:${target}> "${_embed_script}"
-            COMMAND_EXPAND_LISTS VERBATIM)
-        target_sources(fibercpu PRIVATE "${output}")
-    endfunction()
-
-    if(FIBERCPU_GUEST_I386)
-        set(_block_ir_defs "")
-        if(FIBERCPU_ENABLE_LLVM_JIT AND FIBERCPU_LLVM_SHARED_REGION_EXITS)
-            list(APPEND _block_ir_defs FIBERCPU_LLVM_SHARED_REGION_EXITS=1)
-        endif()
-        fibercpu_add_llvm_template_ir(fibercpu_block_ir src/jit/llvm_block_ir.cpp
-            DEPENDS fibercpu_instruction_catalog
-            DEFINITIONS ${_block_ir_defs})
-    endif()
-
-    add_library(fibercpu_llvm_codegen OBJECT src/jit/llvm_ir_common.cpp src/jit/llvm_operand_ir.cpp)
-    set_target_properties(fibercpu_llvm_codegen PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    add_dependencies(fibercpu_llvm_codegen fibercpu_instruction_catalog)
-    target_compile_definitions(fibercpu_llvm_codegen PRIVATE $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>)
-    target_include_directories(fibercpu_llvm_codegen PRIVATE src $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
-    target_include_directories(fibercpu_llvm_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-    target_link_libraries(fibercpu_llvm_codegen PRIVATE unordered_dense::unordered_dense)
-
-    if(FIBERCPU_ENABLE_LLVM_JIT AND FIBERCPU_GUEST_I386 AND FIBERCPU_LLVM_SHARED_REGION_EXITS)
-        target_compile_definitions(fibercpu_llvm_codegen PRIVATE FIBERCPU_LLVM_SHARED_REGION_EXITS=1)
-    endif()
-
-    set(_llvm_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    if(CMAKE_CONFIGURATION_TYPES)
-        string(APPEND _llvm_dir "/$<CONFIG>")
-    endif()
-endif()
-
-if(FIBERCPU_DYNAMIC_OPERANDS)
-    add_executable(fibercpu_operand_stencils src/jit/llvm_operand_stencil_main.cpp)
-    target_compile_definitions(fibercpu_operand_stencils PRIVATE $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>)
-    target_include_directories(fibercpu_operand_stencils PRIVATE src $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
-    target_include_directories(fibercpu_operand_stencils SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-    target_link_libraries(fibercpu_operand_stencils PRIVATE fibercpu_llvm_codegen unordered_dense::unordered_dense ${_llvm_components})
-
-    set(_dynamic_script "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/gen_dynamic_operand_specializations.py")
-    set(_dynamic_data "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/operand_specialization_data.py")
-    set(_dynamic_arm64 "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/operand_stencil_arm64.py")
-    set(_bundle_dir "${_llvm_dir}/dynamic_operands")
-    set(_requests "${_bundle_dir}/requests.txt")
-    set(_manifest "${_bundle_dir}/manifest.json")
-    set(_objects "${_bundle_dir}/objects.bin")
-    set(_bundle "${_bundle_dir}/dynamic_operand_bundle.inc")
-    set(_report "${_bundle_dir}/report.json")
-    set(_dynamic_fusion_args "")
-    if(_catalog_fusion_input)
-        set(_dynamic_fusion_args --fusions "${_catalog_fusion_input}")
-    endif()
-    add_custom_command(OUTPUT "${_requests}" "${_manifest}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_bundle_dir}"
-        COMMAND "${Python3_EXECUTABLE}" "${_dynamic_script}" plan
-            --src "${CMAKE_CURRENT_SOURCE_DIR}/src" --plan "${FIBERCPU_DYNAMIC_OPERAND_PLAN_FILE}"
-            --requests "${_requests}" --manifest "${_manifest}" ${_dynamic_fusion_args}
-        DEPENDS "${FIBERCPU_DYNAMIC_OPERAND_PLAN_FILE}" "${_dynamic_script}" "${_dynamic_data}"
-            "${_dynamic_arm64}" ${_catalog_fusion_input} ${_catalog_inputs} "${_catalog_generator}"
-        VERBATIM)
-    add_custom_command(OUTPUT "${_objects}"
-        COMMAND fibercpu_operand_stencils $<TARGET_OBJECTS:fibercpu_block_ir> "${_requests}" "${_objects}"
-        DEPENDS fibercpu_operand_stencils fibercpu_block_ir $<TARGET_OBJECTS:fibercpu_block_ir> "${_requests}"
-        VERBATIM)
-    add_custom_command(OUTPUT "${_bundle}" "${_report}"
-        COMMAND "${Python3_EXECUTABLE}" "${_dynamic_script}" bundle --src "${CMAKE_CURRENT_SOURCE_DIR}/src"
-            --manifest "${_manifest}" --output "${_bundle}" --report "${_report}" "${_objects}"
-        DEPENDS "${_objects}" "${_manifest}" "${_dynamic_script}" "${_dynamic_data}" "${_dynamic_arm64}"
-        VERBATIM)
-    target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_DYNAMIC_OPERANDS=1)
-    target_compile_definitions(fibercpu PRIVATE FIBERCPU_DYNAMIC_OPERANDS=1)
-    target_include_directories(fibercpu PRIVATE "${_bundle_dir}")
-    target_sources(fibercpu PRIVATE src/dynamic_operand_specialization.cpp "${_bundle}")
+    target_sources(fibercpu PRIVATE src/jit/linked_block_cache.cpp)
 endif()
 
 if(NOT FIBERCPU_GUEST_I386)
@@ -1149,31 +1083,13 @@ if(FIBERCPU_ENABLE_WASM_JIT)
     target_compile_definitions(fibercpu PRIVATE FIBERCPU_WASM_JIT=1)
     target_sources(fibercpu PRIVATE src/jit/wasm_block_jit.cpp)
 endif()
-
-if(FIBERCPU_ENABLE_LLVM_JIT)
-    if(FIBERCPU_GUEST_I386)
-        fibercpu_embed_llvm_template_bitcode(fibercpu_block_ir "${_llvm_dir}/llvm_block_bitcode.inc")
-    endif()
-    target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_LLVM_JIT=1)
-    target_compile_definitions(fibercpu PRIVATE FIBERCPU_LLVM_JIT=1)
-    target_include_directories(fibercpu PRIVATE "${_llvm_dir}")
-    target_include_directories(fibercpu SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-    target_sources(fibercpu PRIVATE src/jit/llvm_block_jit.cpp src/jit/llvm_block_memory.cpp)
-    if(FIBERCPU_GUEST_AARCH64)
-        fibercpu_add_llvm_template_ir(fibercpu_arm_block_ir src/jit/llvm_arm_kernel.cpp
-            INCLUDE_DIRS src DEFINITIONS FIBERCPU_LLVM_ARM_TEMPLATE=1)
-        fibercpu_embed_llvm_template_bitcode(fibercpu_arm_block_ir "${_llvm_dir}/llvm_arm_bitcode.inc")
-        target_sources(fibercpu PRIVATE src/jit/llvm_arm_ir.cpp src/jit/llvm_arm_jit.cpp)
-        set_property(SOURCE src/jit/llvm_arm_ir.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-            FIBERCPU_LLVM_SHARED_REGION_EXITS=$<BOOL:${FIBERCPU_LLVM_SHARED_REGION_EXITS}>)
-    endif()
-    target_link_libraries(fibercpu PRIVATE fibercpu_llvm_codegen ${_llvm_components})
-    if(FIBERCPU_GUEST_I386)
-        add_executable(fibercpu_llvm_cache src/jit/llvm_cache_main.cpp)
-        target_include_directories(fibercpu_llvm_cache PRIVATE src)
-        target_include_directories(fibercpu_llvm_cache SYSTEM PRIVATE ${simde_SOURCE_DIR})
-        target_link_libraries(fibercpu_llvm_cache PRIVATE fibercpu)
-    endif()
+if(FIBERCPU_ENABLE_AARCH64_WASM_JIT)
+    target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_AARCH64_JIT=1 FIBERCPU_AARCH64_WASM_JIT=1)
+    target_compile_definitions(fibercpu PRIVATE FIBERCPU_AARCH64_JIT=1 FIBERCPU_AARCH64_WASM_JIT=1)
+    target_sources(fibercpu PRIVATE src/jit/arm_direct_jit.cpp src/jit/arm_wasm_builder.cpp)
+endif()
+if(FIBERCPU_ENABLE_WASM_JIT OR FIBERCPU_ENABLE_AARCH64_WASM_JIT)
+    target_sources(fibercpu PRIVATE src/jit/wasm_runtime.cpp)
 endif()
 
 # macOS codesign support
@@ -1229,6 +1145,14 @@ option(FIBERCPU_TEST_AARCH64 "Build the native AArch64 instruction conformance t
 if(FIBERCPU_GUEST_AARCH64 AND FIBERCPU_TEST_AARCH64)
     enable_testing()
     add_executable(fibercpu_aarch64_test ../benchmark/decode/aarch64_test.cpp src/aarch64/aarch64.cpp)
+    if(FIBERCPU_ENABLE_AARCH64_BUILDER)
+        add_dependencies(fibercpu_aarch64_test fibercpu_aarch64_builder_handlers)
+        add_executable(fibercpu_aarch64_builder_test ../benchmark/decode/aarch64_builder_semantics_test.cpp)
+        add_dependencies(fibercpu_aarch64_builder_test fibercpu_aarch64_builder_handlers)
+        target_compile_definitions(fibercpu_aarch64_builder_test PRIVATE FIBERCPU_AARCH64_BUILDER_REFERENCE_TEST=1)
+        target_include_directories(fibercpu_aarch64_builder_test PRIVATE src include "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        add_test(NAME aarch64_builder_semantics COMMAND fibercpu_aarch64_builder_test)
+    endif()
     if(FIBERCPU_AARCH64_SMP)
         target_sources(fibercpu_aarch64_test PRIVATE src/aarch64/shared_memory.cpp)
     endif()
@@ -1237,7 +1161,7 @@ if(FIBERCPU_GUEST_AARCH64 AND FIBERCPU_TEST_AARCH64)
     target_include_directories(fibercpu_aarch64_test SYSTEM PRIVATE ${simde_SOURCE_DIR})
     if(EMSCRIPTEN)
         target_compile_options(fibercpu_aarch64_test PRIVATE -msimd128 -mtail-call -Wno-pass-failed)
-        target_link_options(fibercpu_aarch64_test PRIVATE -msimd128 -mtail-call)
+        target_link_options(fibercpu_aarch64_test PRIVATE -msimd128 -mtail-call -sSTACK_SIZE=1048576)
     endif()
     if(_aarch64_software_fp)
         target_link_libraries(fibercpu_aarch64_test PRIVATE softfloat)
@@ -1251,48 +1175,72 @@ if(FIBERCPU_GUEST_AARCH64 AND FIBERCPU_TEST_AARCH64)
         target_link_options(fibercpu_aarch64_mmu_test PRIVATE -msimd128 -mtail-call)
     endif()
     add_test(NAME aarch64_mmu COMMAND fibercpu_aarch64_mmu_test)
+    if(FIBERCPU_ENABLE_AARCH64_WASM_JIT)
+        add_executable(fibercpu_aarch64_wasm_jit_test ../benchmark/decode/aarch64_wasm_jit_test.cpp)
+        target_compile_definitions(fibercpu_aarch64_wasm_jit_test PRIVATE
+            $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>)
+        target_include_directories(fibercpu_aarch64_wasm_jit_test PRIVATE
+            $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
+        target_link_libraries(fibercpu_aarch64_wasm_jit_test PRIVATE fibercpu unordered_dense::unordered_dense)
+        target_compile_options(fibercpu_aarch64_wasm_jit_test PRIVATE -mtail-call -msimd128)
+        target_link_options(fibercpu_aarch64_wasm_jit_test PRIVATE
+            -mtail-call -msimd128 -sALLOW_TABLE_GROWTH=1 -sALLOW_MEMORY_GROWTH=1 -sWASM_BIGINT=1)
+        add_test(NAME aarch64_wasm_jit COMMAND fibercpu_aarch64_wasm_jit_test)
+    endif()
     if(FIBERCPU_AARCH64_SMP)
         find_package(Threads REQUIRED)
         add_executable(fibercpu_aarch64_smp_memory_test ../benchmark/decode/aarch64_smp_memory_test.cpp)
         target_include_directories(fibercpu_aarch64_smp_memory_test PRIVATE src)
         target_include_directories(fibercpu_aarch64_smp_memory_test SYSTEM PRIVATE ${simde_SOURCE_DIR})
         target_link_libraries(fibercpu_aarch64_smp_memory_test PRIVATE fibercpu Threads::Threads)
+        if(FIBERCPU_ENABLE_AARCH64_JIT)
+            target_compile_definitions(fibercpu_aarch64_smp_memory_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>)
+            target_include_directories(fibercpu_aarch64_smp_memory_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
+            target_link_libraries(fibercpu_aarch64_smp_memory_test PRIVATE unordered_dense::unordered_dense)
+        endif()
         add_test(NAME aarch64_smp_memory COMMAND fibercpu_aarch64_smp_memory_test)
-        if(FIBERCPU_ENABLE_LLVM_JIT)
+        if(FIBERCPU_ENABLE_AARCH64_JIT AND NOT FIBERCPU_AARCH64_JIT_X64)
             add_test(NAME aarch64_shared_file_fault_exact COMMAND fibercpu_aarch64_smp_memory_test exact)
             add_test(NAME aarch64_shared_file_fault_region COMMAND fibercpu_aarch64_smp_memory_test region)
+            set_tests_properties(aarch64_shared_file_fault_exact aarch64_shared_file_fault_region PROPERTIES
+                ENVIRONMENT "FIBERCPU_ARM_FAST_SHARED=1;FIBERCPU_ARM_FAST_SHORT=1;FIBERCPU_ARM_FAST_LINK=1")
         endif()
     endif()
-    if(FIBERCPU_ENABLE_LLVM_JIT)
+    if(FIBERCPU_ENABLE_AARCH64_JIT AND FIBERCPU_AARCH64_JIT_X64)
+        add_executable(fibercpu_aarch64_x64_jit_test ../benchmark/decode/aarch64_x64_jit_test.cpp)
+        target_compile_definitions(fibercpu_aarch64_x64_jit_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>)
+        target_include_directories(fibercpu_aarch64_x64_jit_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
+        target_link_libraries(fibercpu_aarch64_x64_jit_test PRIVATE fibercpu unordered_dense::unordered_dense)
+        add_test(NAME aarch64_x64_jit COMMAND fibercpu_aarch64_x64_jit_test)
+    endif()
+    if(FIBERCPU_ENABLE_AARCH64_JIT AND NOT FIBERCPU_AARCH64_JIT_X64)
         add_executable(fibercpu_aarch64_jit_test ../benchmark/decode/aarch64_jit_test.cpp)
         target_compile_definitions(fibercpu_aarch64_jit_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>)
         target_include_directories(fibercpu_aarch64_jit_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
         target_link_libraries(fibercpu_aarch64_jit_test PRIVATE fibercpu unordered_dense::unordered_dense)
         add_test(NAME aarch64_indirect_interpreter COMMAND fibercpu_aarch64_jit_test off)
-        add_test(NAME aarch64_jit_exact COMMAND fibercpu_aarch64_jit_test exact)
-        set_tests_properties(aarch64_indirect_interpreter aarch64_jit_exact PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=region;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0")
-        add_test(NAME aarch64_jit_region_default COMMAND ${CMAKE_COMMAND} -E env --unset=FIBERCPU_LLVM_JIT
-            $<TARGET_FILE:fibercpu_aarch64_jit_test>)
-        set_tests_properties(aarch64_jit_region_default PROPERTIES ENVIRONMENT "FIBERCPU_LLVM_JIT_WORKERS=2")
-        foreach(_arm_region_workers 0 2)
-            add_test(NAME aarch64_jit_region_${_arm_region_workers} COMMAND fibercpu_aarch64_jit_test region)
-            set_tests_properties(aarch64_jit_region_${_arm_region_workers} PROPERTIES
-                ENVIRONMENT "FIBERCPU_LLVM_JIT_WORKERS=${_arm_region_workers}")
-        endforeach()
+        add_test(NAME aarch64_jit_exact COMMAND fibercpu_aarch64_jit_test)
+        add_test(NAME aarch64_jit_region COMMAND fibercpu_aarch64_jit_test region)
+        set_tests_properties(aarch64_jit_exact aarch64_jit_region PROPERTIES
+            ENVIRONMENT "FIBERCPU_ARM_FAST_SHARED=1;FIBERCPU_ARM_FAST_DIRECT_EDGES=1;FIBERCPU_ARM_FAST_LINK=1;FIBERCPU_ARM_FAST_INDIRECT_CACHE=1;FIBERCPU_ARM_FAST_SHORT=1;FIBERCPU_ARM_FAST_VECTOR=1")
         if(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
             add_executable(fibercpu_aarch64_differential_test
                 ../tests/aarch64/native-differential.cpp src/aarch64/aarch64.cpp)
             target_compile_definitions(fibercpu_aarch64_differential_test PRIVATE
                 $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>
-                FIBERCPU_AARCH64_UNMANAGED_CACHE=1 FIBERCPU_TEST_ARM_LLVM=1)
+                FIBERCPU_AARCH64_UNMANAGED_CACHE=1 FIBERCPU_TEST_ARM_JIT=1)
             target_include_directories(fibercpu_aarch64_differential_test PRIVATE
                 $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
             target_link_libraries(fibercpu_aarch64_differential_test PRIVATE fibercpu unordered_dense::unordered_dense)
+            if(FIBERCPU_ENABLE_AARCH64_BUILDER)
+                add_dependencies(fibercpu_aarch64_differential_test fibercpu_aarch64_builder_handlers)
+            endif()
             if(_aarch64_software_fp)
                 target_link_libraries(fibercpu_aarch64_differential_test PRIVATE softfloat)
             endif()
             add_test(NAME aarch64_jit_hardware_differential COMMAND fibercpu_aarch64_differential_test)
+            set_tests_properties(aarch64_jit_hardware_differential PROPERTIES
+                ENVIRONMENT "FIBERCPU_ARM_FAST_SHARED=1;FIBERCPU_ARM_FAST_VECTOR=1")
         endif()
     endif()
 endif()
@@ -1312,10 +1260,6 @@ if(FIBERCPU_TEST_I386_SMP AND FIBERCPU_I386_SMP)
     target_include_directories(fibercpu_i386_smp_memory_test SYSTEM PRIVATE ${simde_SOURCE_DIR})
     target_link_libraries(fibercpu_i386_smp_memory_test PRIVATE fibercpu Threads::Threads unordered_dense::unordered_dense)
     add_test(NAME i386_smp_memory COMMAND fibercpu_i386_smp_memory_test)
-    if(FIBERCPU_ENABLE_LLVM_JIT)
-        add_test(NAME i386_smp_memory_exact COMMAND fibercpu_i386_smp_memory_test exact)
-        add_test(NAME i386_smp_memory_region COMMAND fibercpu_i386_smp_memory_test region)
-    endif()
 endif()
 
 option(FIBERCPU_TEST_SPECIALIZATION_INDEX "Build specialization lookup equivalence test" OFF)
@@ -1325,10 +1269,6 @@ if(FIBERCPU_TEST_SPECIALIZATION_INDEX AND FIBERCPU_GUEST_I386)
     add_executable(specialization_index_test ../benchmark/decode/specialization_test.cpp)
     target_include_directories(specialization_index_test PRIVATE src ${simde_SOURCE_DIR})
     target_link_libraries(specialization_index_test PRIVATE fibercpu unordered_dense::unordered_dense)
-    if(FIBERCPU_DYNAMIC_OPERANDS)
-        target_compile_definitions(fibercpu PRIVATE FIBERCPU_VALIDATE_SPECIALIZATION_INDEX=1)
-        target_compile_definitions(specialization_index_test PRIVATE FIBERCPU_DYNAMIC_OPERANDS=1)
-    endif()
     if(FIBERCPU_HAVE_GENERATED_SUPEROPCODES)
         target_compile_definitions(specialization_index_test PRIVATE FIBERCPU_TEST_GENERATED_SUPEROPCODES=1)
     endif()
@@ -1342,74 +1282,38 @@ if(FIBERCPU_TEST_SPECIALIZATION_INDEX AND FIBERCPU_GUEST_I386)
         endif()
     endforeach()
     add_test(NAME decode_storage COMMAND decode_storage_test)
-    if(FIBERCPU_ENABLE_LLVM_JIT OR FIBERCPU_LINKED_BLOCK_CACHE_FILE)
-        add_executable(llvm_block_test ../benchmark/decode/llvm_block_test.cpp)
-        target_include_directories(llvm_block_test PRIVATE src)
-        target_include_directories(llvm_block_test SYSTEM PRIVATE ${simde_SOURCE_DIR})
-        target_link_libraries(llvm_block_test PRIVATE fibercpu)
-        add_test(NAME llvm_block_disabled COMMAND llvm_block_test)
-        set_tests_properties(llvm_block_disabled PROPERTIES
-            ENVIRONMENT "FIBERCPU_LLVM_JIT=0;FIBERCPU_LINKED_BLOCK_CACHE=0")
+    # This checks the interpreter's intra-block branch optimization.
+    set_tests_properties(decode_storage PROPERTIES ENVIRONMENT "FIBERCPU_LINKED_BLOCK_CACHE=0")
+endif()
+
+option(FIBERCPU_TEST_BLOCK_CACHE "Build tests for offline IA-32 block caches" OFF)
+if(FIBERCPU_TEST_BLOCK_CACHE AND FIBERCPU_GUEST_I386 AND NOT EMSCRIPTEN)
+    enable_testing()
+    add_executable(fibercpu_block_cache_test ../benchmark/decode/block_cache_test.cpp)
+    target_compile_definitions(fibercpu_block_cache_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>)
+    target_include_directories(fibercpu_block_cache_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
+    target_link_libraries(fibercpu_block_cache_test PRIVATE fibercpu unordered_dense::unordered_dense)
+    add_test(NAME block_cache_scalar COMMAND fibercpu_block_cache_test)
+    set_tests_properties(block_cache_scalar PROPERTIES ENVIRONMENT "FIBERCPU_LINKED_BLOCK_CACHE=0")
+    if(FIBERCPU_ENABLE_BLOCK_CACHE_PROFILE AND TARGET fibercpu_block_cache)
+        set(_test_profile "${CMAKE_CURRENT_BINARY_DIR}/block-cache-test.profile")
+        add_test(NAME block_cache_profile COMMAND fibercpu_block_cache_test profile "${_test_profile}")
+        set_tests_properties(block_cache_profile PROPERTIES FIXTURES_SETUP block_cache_profile)
+        add_test(NAME block_cache_generate COMMAND fibercpu_block_cache "${_test_profile}" "${_test_profile}.inc")
+        set_tests_properties(block_cache_generate PROPERTIES FIXTURES_REQUIRED block_cache_profile)
     endif()
-    if(FIBERCPU_ENABLE_LLVM_JIT)
-        target_compile_definitions(llvm_block_test PRIVATE FIBERCPU_LLVM_JIT=1)
-        add_test(NAME llvm_block_generic COMMAND llvm_block_test enabled)
-        set_tests_properties(llvm_block_generic PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=generic;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0")
-        add_test(NAME llvm_block_specialized COMMAND llvm_block_test enabled)
-        set_tests_properties(llvm_block_specialized PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=1;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0;FIBERCPU_LLVM_FOLD_OPERAND_LOADS=0")
-        add_test(NAME llvm_block_folded COMMAND llvm_block_test enabled)
-        set_tests_properties(llvm_block_folded PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=1;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0;FIBERCPU_LLVM_FOLD_OPERAND_LOADS=1")
-        add_test(NAME llvm_block_hot COMMAND llvm_block_test hot)
-        set_tests_properties(llvm_block_hot PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=1;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=4;FIBERCPU_LLVM_JIT_WORKERS=0")
-        add_test(NAME llvm_block_reuse COMMAND llvm_block_test reuse)
-        set_tests_properties(llvm_block_reuse PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=1;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0")
-        add_test(NAME llvm_block_reuse_generic COMMAND llvm_block_test reuse)
-        set_tests_properties(llvm_block_reuse_generic PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=generic;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0")
-        add_test(NAME llvm_block_budget COMMAND llvm_block_test budget)
-        set_tests_properties(llvm_block_budget PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=1;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0")
-        add_test(NAME llvm_block_packed COMMAND llvm_block_test packed)
-        set_tests_properties(llvm_block_packed PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=1;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0")
-        add_test(NAME llvm_block_async COMMAND llvm_block_test async)
-        set_tests_properties(llvm_block_async PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=1;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=2")
-        add_test(NAME llvm_block_async_folded COMMAND llvm_block_test async)
-        set_tests_properties(llvm_block_async_folded PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT=1;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=2;FIBERCPU_LLVM_FOLD_OPERAND_LOADS=1")
-        foreach(_region_workers 0 2)
-            add_test(NAME llvm_page_region_${_region_workers} COMMAND llvm_block_test region)
-            set_tests_properties(llvm_page_region_${_region_workers} PROPERTIES ENVIRONMENT
-                "FIBERCPU_LLVM_JIT=region;FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=${_region_workers};FIBERCPU_LLVM_FOLD_OPERAND_LOADS=1;FIBERCPU_LINKED_BLOCK_CACHE=0")
-        endforeach()
-        add_test(NAME llvm_page_region_default COMMAND ${CMAKE_COMMAND} -E env --unset=FIBERCPU_LLVM_JIT
-            $<TARGET_FILE:llvm_block_test> region)
-        set_tests_properties(llvm_page_region_default PROPERTIES ENVIRONMENT
-            "FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1;FIBERCPU_LLVM_JIT_WORKERS=0;FIBERCPU_LLVM_FOLD_OPERAND_LOADS=1;FIBERCPU_LINKED_BLOCK_CACHE=0")
-        set(_weighted_test_profile "${CMAKE_CURRENT_BINARY_DIR}/llvm-weighted-block-test.profile")
-        add_test(NAME llvm_cpu_run_options COMMAND llvm_block_test options "${_weighted_test_profile}")
-        set_tests_properties(llvm_cpu_run_options PROPERTIES FIXTURES_SETUP llvm_weighted_profile
-            ENVIRONMENT "FIBERCPU_LLVM_JIT=0;FIBERCPU_LINKED_BLOCK_CACHE=0")
-        add_test(NAME llvm_block_weighted_bundle COMMAND fibercpu_llvm_cache --linked
-            "${_weighted_test_profile}" "${CMAKE_CURRENT_BINARY_DIR}/llvm-weighted-block-test.linked"
-            --top 1 --llvm-pass-pipeline "default<O1>")
-        set_tests_properties(llvm_block_weighted_bundle PROPERTIES FIXTURES_REQUIRED llvm_weighted_profile
-            PASS_REGULAR_EXPRESSION "Compiled 1 LLVM block objects")
-        set(_linked_test_profile "${CMAKE_CURRENT_BINARY_DIR}/llvm-block-test.profile")
-        set(_linked_test_bundle "${CMAKE_CURRENT_BINARY_DIR}/llvm-block-test.linked")
-        add_test(NAME llvm_block_profile COMMAND llvm_block_test)
-        set_tests_properties(llvm_block_profile PROPERTIES FIXTURES_SETUP llvm_block_profile
-            ENVIRONMENT "FIBERCPU_LLVM_JIT=profile;FIBERCPU_LLVM_JIT_PROFILE=${_linked_test_profile};FIBERCPU_LLVM_JIT_HOT_THRESHOLD=1")
-        add_test(NAME llvm_block_linked_bundle COMMAND fibercpu_llvm_cache --linked "${_linked_test_profile}" "${_linked_test_bundle}")
-        set_tests_properties(llvm_block_linked_bundle PROPERTIES FIXTURES_REQUIRED llvm_block_profile)
-        set_property(TEST llvm_block_generic llvm_block_specialized llvm_block_hot llvm_block_reuse llvm_block_reuse_generic llvm_block_budget
-            llvm_block_packed llvm_block_async
-            llvm_block_profile APPEND PROPERTY ENVIRONMENT "FIBERCPU_LINKED_BLOCK_CACHE=0")
+    if(FIBERCPU_LINKED_BLOCK_CACHE_FILE)
+        add_test(NAME block_cache_linked COMMAND fibercpu_block_cache_test linked)
     endif()
+endif()
+
+option(FIBERCPU_TEST_I386_JIT "Build native IA-32 JIT differential tests" OFF)
+if(FIBERCPU_TEST_I386_JIT AND FIBERCPU_ENABLE_I386_JIT)
+    enable_testing()
+    add_executable(fibercpu_i386_native_jit_test ../benchmark/decode/i386_native_jit_test.cpp)
+    target_compile_definitions(fibercpu_i386_native_jit_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>)
+    target_include_directories(fibercpu_i386_native_jit_test PRIVATE $<TARGET_PROPERTY:fibercpu_core,INCLUDE_DIRECTORIES>)
+    target_link_libraries(fibercpu_i386_native_jit_test PRIVATE fibercpu unordered_dense::unordered_dense)
+    add_test(NAME i386_native_jit COMMAND fibercpu_i386_native_jit_test)
+    set_tests_properties(i386_native_jit PROPERTIES ENVIRONMENT "FIBERCPU_LINKED_BLOCK_CACHE=0")
 endif()

@@ -9,6 +9,7 @@
 #include "../exec_utils.h"
 #include "../ops.h"
 #include "../state.h"
+#include "builder_data_native.h"
 
 namespace fiberish {
 
@@ -59,224 +60,63 @@ FORCE_INLINE uint32_t ComputeLinearAddressSpecialized(EmuState* state, GprCache&
 
 template <RmOperandSpec SrcSpec = RmOperandSpec::Dynamic, RmOperandSpec DstSpec = RmOperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMov_EvGv_Reg_Internal(LogicFuncParams) {
-    // RmOperandSpec: MOV r32, r32
-    // Dst = Src
-    uint32_t val;
-
-    // Read Source (ModRM.Reg)
-    if constexpr (SrcSpec >= RmOperandSpec::Reg0 && SrcSpec <= RmOperandSpec::Reg7) {
-        constexpr uint8_t FixedSrc = (uint8_t)SrcSpec - (uint8_t)RmOperandSpec::Reg0;
-        if constexpr (FixedSrc == 0)
-            val = gpr.GetReg(state, 0);
-        else if constexpr (FixedSrc == 1)
-            val = gpr.GetReg(state, 1);
-        else if constexpr (FixedSrc == 2)
-            val = gpr.GetReg(state, 2);
-        else if constexpr (FixedSrc == 3)
-            val = gpr.GetReg(state, 3);
-        else if constexpr (FixedSrc == 4)
-            val = gpr.GetReg(state, 4);
-        else if constexpr (FixedSrc == 5)
-            val = gpr.GetReg(state, 5);
-        else if constexpr (FixedSrc == 6)
-            val = gpr.GetReg(state, 6);
-        else if constexpr (FixedSrc == 7)
-            val = gpr.GetReg(state, 7);
-    } else {
-        uint8_t src = (operand_modrm >> 3) & 7;
-        val = gpr.GetReg(state, src);
-    }
-
-    // Write Destination (ModRM.RM)
-    if constexpr (DstSpec >= RmOperandSpec::Reg0 && DstSpec <= RmOperandSpec::Reg7) {
-        constexpr uint8_t FixedDst = (uint8_t)DstSpec - (uint8_t)RmOperandSpec::Reg0;
-        if constexpr (FixedDst == 0)
-            gpr.SetReg(state, 0, val);
-        else if constexpr (FixedDst == 1)
-            gpr.SetReg(state, 1, val);
-        else if constexpr (FixedDst == 2)
-            gpr.SetReg(state, 2, val);
-        else if constexpr (FixedDst == 3)
-            gpr.SetReg(state, 3, val);
-        else if constexpr (FixedDst == 4)
-            gpr.SetReg(state, 4, val);
-        else if constexpr (FixedDst == 5)
-            gpr.SetReg(state, 5, val);
-        else if constexpr (FixedDst == 6)
-            gpr.SetReg(state, 6, val);
-        else if constexpr (FixedDst == 7)
-            gpr.SetReg(state, 7, val);
-    } else {
-        uint8_t dst = operand_modrm & 7;
-        gpr.SetReg(state, dst, val);
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    return b::BuildMove<uint32_t>(builder, b::RegisterOperand{b::RegisterNumber<SrcSpec>((operand_modrm >> 3) & 7)},
+                                  b::RegisterOperand{b::RegisterNumber<DstSpec>(operand_modrm & 7)});
 }
 
 template <RmOperandSpec S = RmOperandSpec::Dynamic, AddrIndexSpec IndexSpec = AddrIndexSpec::Dynamic,
           AddrBaseRegSpec BaseRegSpec = AddrBaseRegSpec::Dynamic,
           AddrSegmentSpec SegmentSpec = AddrSegmentSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMov_EvGv_Mem_Internal(LogicFuncParams) {
-    // RmOperandSpec: MOV [mem], r32
-    // ModRM.Reg is the Source Register
-    uint32_t val;
-    if constexpr (S >= RmOperandSpec::Reg0 && S <= RmOperandSpec::Reg7) {
-        constexpr uint8_t FixedReg = (uint8_t)S - (uint8_t)RmOperandSpec::Reg0;
-        if constexpr (FixedReg == 0)
-            val = gpr.GetReg(state, 0);
-        else if constexpr (FixedReg == 1)
-            val = gpr.GetReg(state, 1);
-        else if constexpr (FixedReg == 2)
-            val = gpr.GetReg(state, 2);
-        else if constexpr (FixedReg == 3)
-            val = gpr.GetReg(state, 3);
-        else if constexpr (FixedReg == 4)
-            val = gpr.GetReg(state, 4);
-        else if constexpr (FixedReg == 5)
-            val = gpr.GetReg(state, 5);
-        else if constexpr (FixedReg == 6)
-            val = gpr.GetReg(state, 6);
-        else if constexpr (FixedReg == 7)
-            val = gpr.GetReg(state, 7);
-    } else {
-        uint8_t reg = (operand_modrm >> 3) & 7;
-        val = gpr.GetReg(state, reg);
-    }
-
-    uint32_t addr = ComputeLinearAddressSpecialized<IndexSpec, BaseRegSpec, SegmentSpec>(state, gpr, op);
-    // Restart on TLB Miss
-    if (!WriteMem<uint32_t, OpOnTLBMiss::RetryRestartable>(state, gpr, addr, val, utlb, op))
-        return LogicFlow::RetryMemoryOp;
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    const b::LinearMemoryOperand dst{
+        ComputeLinearAddressSpecialized<IndexSpec, BaseRegSpec, SegmentSpec>(state, gpr, op)};
+    return b::BuildMove<uint32_t>(builder, b::RegisterOperand{b::RegisterNumber<S>((operand_modrm >> 3) & 7)}, dst);
 }
 
 template <RmOperandSpec DstSpec = RmOperandSpec::Dynamic, RmOperandSpec SrcSpec = RmOperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMov_GvEv_Reg_Internal(LogicFuncParams) {
-    // RmOperandSpec: MOV r32, r32
-    // Dst = Src
-    uint32_t val;
-
-    // Read Source
-    if constexpr (SrcSpec >= RmOperandSpec::Reg0 && SrcSpec <= RmOperandSpec::Reg7) {
-        constexpr uint8_t FixedSrc = (uint8_t)SrcSpec - (uint8_t)RmOperandSpec::Reg0;
-        if constexpr (FixedSrc == 0)
-            val = gpr.GetReg(state, 0);
-        else if constexpr (FixedSrc == 1)
-            val = gpr.GetReg(state, 1);
-        else if constexpr (FixedSrc == 2)
-            val = gpr.GetReg(state, 2);
-        else if constexpr (FixedSrc == 3)
-            val = gpr.GetReg(state, 3);
-        else if constexpr (FixedSrc == 4)
-            val = gpr.GetReg(state, 4);
-        else if constexpr (FixedSrc == 5)
-            val = gpr.GetReg(state, 5);
-        else if constexpr (FixedSrc == 6)
-            val = gpr.GetReg(state, 6);
-        else if constexpr (FixedSrc == 7)
-            val = gpr.GetReg(state, 7);
-    } else {
-        uint8_t src = operand_modrm & 7;
-        val = gpr.GetReg(state, src);
-    }
-
-    // Write Destination
-    if constexpr (DstSpec >= RmOperandSpec::Reg0 && DstSpec <= RmOperandSpec::Reg7) {
-        constexpr uint8_t FixedDst = (uint8_t)DstSpec - (uint8_t)RmOperandSpec::Reg0;
-        if constexpr (FixedDst == 0)
-            gpr.SetReg(state, 0, val);
-        else if constexpr (FixedDst == 1)
-            gpr.SetReg(state, 1, val);
-        else if constexpr (FixedDst == 2)
-            gpr.SetReg(state, 2, val);
-        else if constexpr (FixedDst == 3)
-            gpr.SetReg(state, 3, val);
-        else if constexpr (FixedDst == 4)
-            gpr.SetReg(state, 4, val);
-        else if constexpr (FixedDst == 5)
-            gpr.SetReg(state, 5, val);
-        else if constexpr (FixedDst == 6)
-            gpr.SetReg(state, 6, val);
-        else if constexpr (FixedDst == 7)
-            gpr.SetReg(state, 7, val);
-    } else {
-        uint8_t dst = (operand_modrm >> 3) & 7;
-        gpr.SetReg(state, dst, val);
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    return b::BuildMove<uint32_t>(builder, b::RegisterOperand{b::RegisterNumber<SrcSpec>(operand_modrm & 7)},
+                                  b::RegisterOperand{b::RegisterNumber<DstSpec>((operand_modrm >> 3) & 7)});
 }
 
 template <RmOperandSpec S = RmOperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMov_OaMa_Internal(LogicFuncParams) {
-    // A3: MOV m32, EAX
-    uint32_t addr = ComputeLinearAddress(state, gpr, op);
-    uint32_t val = gpr.GetReg(state, EAX);
-    // Restart on TLB Miss
-    if (!WriteMem<uint32_t, OpOnTLBMiss::RetryRestartable>(state, gpr, addr, val, utlb, op))
-        return LogicFlow::RetryMemoryOp;
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    return b::BuildMove<uint32_t>(builder, b::RegisterOperand{EAX},
+                                  b::LinearMemoryOperand{ComputeLinearAddress(state, gpr, op)});
 }
 
 template <RmOperandSpec S = RmOperandSpec::Dynamic, AddrIndexSpec IndexSpec = AddrIndexSpec::Dynamic,
           AddrBaseRegSpec BaseRegSpec = AddrBaseRegSpec::Dynamic,
           AddrSegmentSpec SegmentSpec = AddrSegmentSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMov_GvEv_Mem_Internal(LogicFuncParams) {
-    // RmOperandSpec: MOV r32, [mem]
-    uint32_t addr = ComputeLinearAddressSpecialized<IndexSpec, BaseRegSpec, SegmentSpec>(state, gpr, op);
-    // Restart on TLB Miss
-    auto val_res = ReadMem<uint32_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-    if (!val_res) return LogicFlow::RestartMemoryOp;
-    uint32_t val = *val_res;
-
-    if constexpr (S >= RmOperandSpec::Reg0 && S <= RmOperandSpec::Reg7) {
-        constexpr uint8_t FixedReg = (uint8_t)S - (uint8_t)RmOperandSpec::Reg0;
-        if constexpr (FixedReg == 0)
-            gpr.SetReg(state, 0, val);
-        else if constexpr (FixedReg == 1)
-            gpr.SetReg(state, 1, val);
-        else if constexpr (FixedReg == 2)
-            gpr.SetReg(state, 2, val);
-        else if constexpr (FixedReg == 3)
-            gpr.SetReg(state, 3, val);
-        else if constexpr (FixedReg == 4)
-            gpr.SetReg(state, 4, val);
-        else if constexpr (FixedReg == 5)
-            gpr.SetReg(state, 5, val);
-        else if constexpr (FixedReg == 6)
-            gpr.SetReg(state, 6, val);
-        else if constexpr (FixedReg == 7)
-            gpr.SetReg(state, 7, val);
-    } else {
-        uint8_t reg = (operand_modrm >> 3) & 7;
-        gpr.SetReg(state, reg, val);
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    const b::LinearMemoryOperand src{
+        ComputeLinearAddressSpecialized<IndexSpec, BaseRegSpec, SegmentSpec>(state, gpr, op)};
+    return b::BuildMove<uint32_t>(builder, src, b::RegisterOperand{b::RegisterNumber<S>((operand_modrm >> 3) & 7)});
 }
 
 namespace op {
-
-template <RmOperandSpec Register>
-FORCE_INLINE unsigned MovRegister(unsigned encoded) {
-    if constexpr (Register == RmOperandSpec::Dynamic) return encoded;
-    return static_cast<unsigned>(Register) - static_cast<unsigned>(RmOperandSpec::Reg0);
-}
 
 enum class MovDirection { ToRm, FromRm };
 
 template <typename T, MovDirection Direction, AddrModeSpec Form = AddrModeSpec::Dynamic,
           RmOperandSpec Register = RmOperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMovModRM(LogicFuncParams) {
-    const unsigned reg = MovRegister<Register>((operand_modrm >> 3) & 7);
-    if constexpr (Direction == MovDirection::ToRm) {
-        const auto value = ReadRegGeneric<T>(state, gpr, reg);
-        if (!WriteModRM<T, OpOnTLBMiss::RetryRestartable, 1, Form>(state, gpr, op, operand_modrm, value, utlb))
-            return LogicFlow::RetryMemoryOp;
-    } else {
-        const auto value = ReadModRM<T, OpOnTLBMiss::Restart, 1, Form>(state, gpr, op, operand_modrm, utlb);
-        if (!value) return LogicFlow::RestartMemoryOp;
-        WriteRegGeneric<T>(state, gpr, reg, *value);
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder<Form> builder{state, gpr, op, utlb};
+    const b::RegisterOperand reg{b::RegisterNumber<Register>((operand_modrm >> 3) & 7)};
+    const b::ModRmOperand rm{operand_modrm};
+    if constexpr (Direction == MovDirection::ToRm) return b::BuildMove<T>(builder, reg, rm);
+    return b::BuildMove<T>(builder, rm, reg);
 }
 
 template <MovDirection Direction, class Operands>
@@ -342,21 +182,10 @@ FORCE_INLINE LogicFlow OpMov_GvEv_Mem(LogicFuncParams) { return OpMov_GvEv_Mem_I
 
 template <typename T, AddrModeSpec Form = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpXchgModRM(LogicFuncParams) {
-    // A blocking store ensures the register is updated only after the store succeeds.
-    constexpr auto read_policy = sizeof(T) == 1 ? OpOnTLBMiss::Restart : OpOnTLBMiss::BlockingRestartable;
-    const ModRMRmwOperand<Form> operand(state, gpr, op, operand_modrm);
-    const auto rm_value = operand.template Read<T, read_policy>(state, gpr, op, utlb);
-    if (!rm_value) {
-        if constexpr (read_policy == OpOnTLBMiss::Restart) return LogicFlow::RestartMemoryOp;
-        return LogicFlow::ExitOnCurrentEIP;
-    }
-
-    const unsigned reg = (operand_modrm >> 3) & 7;
-    const T reg_value = ReadRegGeneric<T>(state, gpr, reg);
-    if (!operand.template Write<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, reg_value, utlb))
-        return LogicFlow::ExitOnCurrentEIP;
-    WriteRegGeneric<T>(state, gpr, reg, *rm_value);
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeExchangeBuilder<Form> builder{{state, gpr, op, utlb},
+                                           ModRMRmwOperand<Form>{state, gpr, op, operand_modrm}};
+    return b::BuildExchange<T>(builder, b::ModRmOperand{operand_modrm}, {uint8_t((operand_modrm >> 3) & 7)});
 }
 
 FORCE_INLINE LogicFlow OpXchg_EbGb(LogicFuncParams) { return OpXchgModRM<uint8_t>(LogicPassParams); }
@@ -369,10 +198,9 @@ FORCE_INLINE LogicFlow OpMov_GbEb(LogicFuncParams) {
 
 template <typename T, AddrModeSpec Form = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMovImmediateModRM(LogicFuncParams) {
-    if (!WriteModRM<T, OpOnTLBMiss::RetryRestartable, 1, Form>(state, gpr, op, operand_modrm, static_cast<T>(imm),
-                                                               utlb))
-        return LogicFlow::RetryMemoryOp;
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder<Form> builder{state, gpr, op, utlb};
+    return b::BuildMove<T>(builder, b::ImmediateOperand{imm}, b::ModRmOperand{operand_modrm});
 }
 
 FORCE_INLINE LogicFlow OpMov_EbIb(LogicFuncParams) { return OpMovImmediateModRM<uint8_t>(LogicPassParams); }
@@ -380,15 +208,13 @@ FORCE_INLINE LogicFlow OpMov_EbIb(LogicFuncParams) { return OpMovImmediateModRM<
 template <AddrIndexSpec IndexSpec = AddrIndexSpec::Dynamic, AddrBaseRegSpec BaseRegSpec = AddrBaseRegSpec::Dynamic,
           AddrSegmentSpec SegmentSpec = AddrSegmentSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMov_EvIz_Mem_Internal(LogicFuncParams) {
-    const uint32_t addr = ComputeLinearAddressSpecialized<IndexSpec, BaseRegSpec, SegmentSpec>(state, gpr, op);
-    if (GetPrefixes(op).flags.opsize) {
-        if (!WriteMem<uint16_t, OpOnTLBMiss::RetryRestartable>(state, gpr, addr, (uint16_t)imm, utlb, op))
-            return LogicFlow::RetryMemoryOp;
-    } else {
-        if (!WriteMem<uint32_t, OpOnTLBMiss::RetryRestartable>(state, gpr, addr, (uint32_t)imm, utlb, op))
-            return LogicFlow::RetryMemoryOp;
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    const b::LinearMemoryOperand dst{
+        ComputeLinearAddressSpecialized<IndexSpec, BaseRegSpec, SegmentSpec>(state, gpr, op)};
+    const b::ImmediateOperand src{imm};
+    if (GetPrefixes(op).flags.opsize) return b::BuildMove<uint16_t>(builder, src, dst);
+    return b::BuildMove<uint32_t>(builder, src, dst);
 }
 
 template <OpsizeSpec Size>
@@ -415,9 +241,10 @@ FORCE_INLINE LogicFlow OpMov_EvIz(LogicFuncParams) {
 
 template <typename T, RmOperandSpec Register = RmOperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMovImmediateRegister(LogicFuncParams) {
-    const unsigned reg = MovRegister<Register>(operand_modrm & 7);
-    WriteRegGeneric<T>(state, gpr, reg, static_cast<T>(imm));
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    return b::BuildMove<T>(builder, b::ImmediateOperand{imm},
+                           b::RegisterOperand{b::RegisterNumber<Register>(operand_modrm & 7)});
 }
 
 template <class Operands>
@@ -434,17 +261,12 @@ FORCE_INLINE LogicFlow OpMov_RegImm8(LogicFuncParams) { return OpMovImmediateReg
 
 template <typename T, MovDirection Direction, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMovMoffs(LogicFuncParams, const Operands& operands = {}) {
-    const uint32_t linear = imm + GetSegmentBase(state, op, operands);
-    if constexpr (Direction == MovDirection::ToRm) {
-        const T value = ReadRegGeneric<T>(state, gpr, EAX);
-        if (!WriteMem<T, OpOnTLBMiss::RetryRestartable>(state, gpr, linear, value, utlb, op))
-            return LogicFlow::RetryMemoryOp;
-    } else {
-        const auto value = ReadMem<T, OpOnTLBMiss::Restart>(state, gpr, linear, utlb, op);
-        if (!value) return LogicFlow::RestartMemoryOp;
-        WriteRegGeneric<T>(state, gpr, EAX, *value);
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    const uint8_t segment = operands.ReadPrefixes(op).flags.segment;
+    const b::MoffsOperand mem{imm, uint8_t(segment ? segment : 4)};
+    if constexpr (Direction == MovDirection::ToRm) return b::BuildMove<T>(builder, b::RegisterOperand{EAX}, mem);
+    return b::BuildMove<T>(builder, mem, b::RegisterOperand{EAX});
 }
 
 template <MovDirection Direction, class Operands = OperandSpec::Dynamic>
@@ -497,12 +319,10 @@ FORCE_INLINE LogicFlow OpMov_Sreg_Rm(LogicFuncParams) { return OpMov_Sreg_Rm_Int
 template <typename Source, typename Destination, AddrModeSpec Form = AddrModeSpec::Dynamic,
           RmOperandSpec Register = RmOperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMovExtend(LogicFuncParams) {
-    using ReadType = std::make_unsigned_t<Source>;
-    const auto value = ReadModRM<ReadType, OpOnTLBMiss::Restart, 1, Form>(state, gpr, op, operand_modrm, utlb);
-    if (!value) return LogicFlow::RestartMemoryOp;
-    const unsigned reg = MovRegister<Register>((operand_modrm >> 3) & 7);
-    WriteRegGeneric<Destination>(state, gpr, reg, static_cast<Destination>(static_cast<Source>(*value)));
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder<Form> builder{state, gpr, op, utlb};
+    return b::BuildMoveExtend<Source, Destination>(builder, {operand_modrm},
+                                                   {b::RegisterNumber<Register>((operand_modrm >> 3) & 7)});
 }
 
 template <typename Source, RmOperandSpec Register, OpsizeSpec Size, class Operands = OperandSpec::Dynamic>
@@ -549,27 +369,11 @@ FORCE_INLINE LogicFlow OpMovsx_Word(LogicFuncParams) { return OpMovsx_Word_Impl<
 
 template <OpsizeSpec SizeSpec, RmOperandSpec RegSpec = RmOperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpLea_Impl(LogicFuncParams) {
-    uint32_t offset = ComputeEA(state, gpr, op);
-
-    if (OperandIs16<SizeSpec>(op)) {
-        if constexpr (RegSpec >= RmOperandSpec::Reg0 && RegSpec <= RmOperandSpec::Reg7) {
-            constexpr uint8_t FixedReg = (uint8_t)RegSpec - (uint8_t)RmOperandSpec::Reg0;
-            uint32_t current = gpr.GetReg(state, FixedReg);
-            gpr.SetReg(state, FixedReg, (current & 0xFFFF0000) | (offset & 0xFFFF));
-        } else {
-            uint8_t reg = (operand_modrm >> 3) & 7;
-            gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | (offset & 0xFFFF));
-        }
-    } else {
-        if constexpr (RegSpec >= RmOperandSpec::Reg0 && RegSpec <= RmOperandSpec::Reg7) {
-            constexpr uint8_t FixedReg = (uint8_t)RegSpec - (uint8_t)RmOperandSpec::Reg0;
-            gpr.SetReg(state, FixedReg, offset);
-        } else {
-            uint8_t reg = (operand_modrm >> 3) & 7;
-            gpr.SetReg(state, reg, offset);
-        }
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    const b::RegisterOperand dst{b::RegisterNumber<RegSpec>((operand_modrm >> 3) & 7)};
+    if (OperandIs16<SizeSpec>(op)) return b::BuildLea<uint16_t>(builder, dst);
+    return b::BuildLea<uint32_t>(builder, dst);
 }
 
 #define FIBERCPU_BIND_OPS_DATA_MOV_IMPL_3
@@ -591,30 +395,21 @@ FORCE_INLINE LogicFlow OpLea(LogicFuncParams) { return OpLeaWithOperands(LogicPa
 template <RmOperandSpec RegSpec = RmOperandSpec::Dynamic, OpsizeSpec SizeSpec = OpsizeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpPush_Reg_Internal(LogicFuncParams, const Operands& operands = {}) {
-    const auto reg = MovRegister<RegSpec>(operand_modrm & 7);
-    if (OperandIs16<SizeSpec>(op, operands)) {
-        if (!Push<uint16_t, true>(state, gpr, static_cast<uint16_t>(gpr.GetReg(state, reg)), utlb, op))
-            return LogicFlow::RestartMemoryOp;
-    } else {
-        if (!Push<uint32_t, true>(state, gpr, gpr.GetReg(state, reg), utlb, op)) return LogicFlow::RestartMemoryOp;
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    const b::RegisterOperand src{b::RegisterNumber<RegSpec>(operand_modrm & 7)};
+    if (OperandIs16<SizeSpec>(op, operands)) return b::BuildPush<uint16_t>(builder, src);
+    return b::BuildPush<uint32_t>(builder, src);
 }
 
 template <RmOperandSpec RegSpec = RmOperandSpec::Dynamic, OpsizeSpec SizeSpec = OpsizeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpPop_Reg_Internal(LogicFuncParams, const Operands& operands = {}) {
-    const auto reg = MovRegister<RegSpec>(operand_modrm & 7);
-    if (OperandIs16<SizeSpec>(op, operands)) {
-        auto val_res = Pop<uint16_t, true>(state, gpr, utlb, op);
-        if (!val_res) return LogicFlow::RestartMemoryOp;
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | *val_res);
-    } else {
-        auto val_res = Pop<uint32_t, true>(state, gpr, utlb, op);
-        if (!val_res) return LogicFlow::RestartMemoryOp;
-        gpr.SetReg(state, reg, *val_res);
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    const b::RegisterOperand dst{b::RegisterNumber<RegSpec>(operand_modrm & 7)};
+    if (OperandIs16<SizeSpec>(op, operands)) return b::BuildPop<uint16_t>(builder, dst);
+    return b::BuildPop<uint32_t>(builder, dst);
 }
 
 #define FIBERCPU_BIND_OPS_DATA_MOV_IMPL_MACRO_6
@@ -627,10 +422,9 @@ enum class PushImmediate { FullWidth, SignExtendedByte };
 
 template <typename T, PushImmediate Kind>
 FORCE_INLINE LogicFlow OpPushImmediate(LogicFuncParams) {
-    T value = static_cast<T>(imm);
-    if constexpr (Kind == PushImmediate::SignExtendedByte) value = static_cast<T>(static_cast<int8_t>(imm));
-    if (!Push<T, true>(state, gpr, value, utlb, op)) return LogicFlow::RestartMemoryOp;
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    return b::BuildPushImmediate<T, Kind == PushImmediate::SignExtendedByte>(builder, imm);
 }
 
 template <PushImmediate Kind, class Operands = OperandSpec::Dynamic>
@@ -652,10 +446,9 @@ FORCE_INLINE LogicFlow OpPop_Reg(LogicFuncParams) { return OpPop_Reg_Internal<>(
 template <typename T, AddrModeSpec Form = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpPopModRM(LogicFuncParams) {
     if (OperandIsReg<Form>(operand_modrm)) {
-        const auto value = Pop<T, true>(state, gpr, utlb, op);
-        if (!value) return LogicFlow::RestartMemoryOp;
-        WriteRegGeneric<T>(state, gpr, operand_modrm & 7, *value);
-        return LogicFlow::Continue;
+        namespace b = i386::builder;
+        b::NativeDataBuilder builder{state, gpr, op, utlb};
+        return b::BuildPop<T>(builder, {uint8_t(operand_modrm & 7)});
     }
 
     const uint32_t sp = gpr.GetReg(state, ESP);
@@ -807,13 +600,9 @@ FORCE_INLINE LogicFlow OpEnter(LogicFuncParams) { return OpEnterWithOperands(Log
 
 template <typename T>
 FORCE_INLINE LogicFlow OpLeaveWidth(LogicFuncParams) {
-    const uint32_t ebp = gpr.GetReg(state, EBP);
-    const uint32_t address = state->ctx.seg_base[3] + ebp;
-    const auto value = ReadMem<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, address, utlb, op);
-    if (!value) return LogicFlow::ExitOnCurrentEIP;
-    gpr.SetReg(state, ESP, ebp + sizeof(T));
-    WriteRegGeneric<T>(state, gpr, EBP, *value);
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    return b::BuildLeave<T>(builder);
 }
 
 template <class Operands>
@@ -853,13 +642,11 @@ FORCE_INLINE LogicFlow OpSahf(LogicFuncParams) {
 
 template <typename T, RmOperandSpec Register = RmOperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpXchgRegister(LogicFuncParams) {
-    const unsigned reg = MovRegister<Register>(operand_modrm & 7);
+    namespace b = i386::builder;
+    const auto reg = b::RegisterNumber<Register>(operand_modrm & 7);
     if (reg == EAX) return LogicFlow::Continue;
-    const T accum = ReadRegGeneric<T>(state, gpr, EAX);
-    const T value = ReadRegGeneric<T>(state, gpr, reg);
-    WriteRegGeneric<T>(state, gpr, EAX, value);
-    WriteRegGeneric<T>(state, gpr, reg, accum);
-    return LogicFlow::Continue;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    return b::BuildExchange<T>(builder, b::RegisterOperand{EAX}, {reg});
 }
 
 template <class Operands>

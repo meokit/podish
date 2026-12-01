@@ -74,14 +74,14 @@ def read_catalog(path=CATALOG):
     return catalog
 
 
-def llvm_operation_names(catalog):
-    names = sorted(set(catalog["llvm_block_operations"]))
+def block_cache_operation_names(catalog):
+    names = sorted(set(catalog["block_cache_operations"]))
     if len(names) >= 1 << 16:
-        raise ValueError("LLVM operation table exceeds 16-bit IDs")
+        raise ValueError("Block cache operation table exceeds 16-bit IDs")
     return names
 
 
-def llvm_operation_fingerprint(names):
+def block_cache_operation_fingerprint(names):
     return hashlib.sha256("\0".join(names).encode("ascii")).hexdigest()
 
 
@@ -96,15 +96,15 @@ def is_semantic_variant(row):
 def add_specializations(catalog, source):
     for section, rows in source.get("bindings", {}).items():
         catalog["bindings"].setdefault(section, []).extend(rows)
-    policies = catalog.setdefault("llvm_policies", {})
-    for entry in source.get("llvm", []):
+    policies = catalog.setdefault("block_cache_policies", {})
+    for entry in source.get("block_cache", []):
         if isinstance(entry, str):
-            catalog["llvm_block_operations"].append(entry)
+            catalog["block_cache_operations"].append(entry)
             continue
         name = entry["name"]
         if policies.setdefault(name, entry) != entry:
-            raise ValueError(f"inconsistent LLVM policy for {name}")
-        catalog["llvm_block_operations"].append(name)
+            raise ValueError(f"inconsistent block cache policy for {name}")
+        catalog["block_cache_operations"].append(name)
 
 
 def kernel_reference(name, arguments):
@@ -114,16 +114,16 @@ def kernel_reference(name, arguments):
     return f"{qualified}<{', '.join(arguments)}>"
 
 
-def llvm_flag_policy_call(live, dead, *, baked):
+def baked_flag_policy_call(live, dead, *, baked):
     if baked:
         return (f"(metadata & Meta::no_flags_mask ? {dead}(LogicPassParams, operands)"
                 f" : {live}(LogicPassParams, operands))")
     return f"RunFlagPolicy<{live}, {dead}>(metadata, LogicPassParams)"
 
 
-def llvm_flag_policy(kernel, *parameters, baked=False):
+def baked_flag_policy(kernel, *parameters, baked=False):
     live, dead = (kernel_reference(kernel, [*parameters, f"FlagsSpec::{flags}"]) for flags in ("Live", "Dead"))
-    return llvm_flag_policy_call(live, dead, baked=baked)
+    return baked_flag_policy_call(live, dead, baked=baked)
 
 
 def expand_shift_bit(catalog):
@@ -139,7 +139,7 @@ def expand_shift_bit(catalog):
         if name in exact:
             return
         bindings.append({"name": name, "kernel": kernel, "arguments": arguments})
-        exact[name] = (llvm_flag_policy(kernel, *arguments, *extra, *dynamic_shape, baked=True)
+        exact[name] = (baked_flag_policy(kernel, *arguments, *extra, *dynamic_shape, baked=True)
                        if use_flags else f"op::{name}(LogicPassParams)")
 
     for opcode, width, count_source in config["group2_forms"]:
@@ -161,14 +161,14 @@ def expand_shift_bit(catalog):
     bind(config["bswap_first_opcode"], "OpBswap_Internal", ["RmOperandSpec::Dynamic"], use_flags=False)
 
     catalog["bindings"]["FIBERCPU_BIND_SHIFT_BIT"] = bindings
-    catalog["llvm_block_operations"].extend(exact)
-    catalog["shift_bit_llvm_exact"] = exact
+    catalog["block_cache_operations"].extend(exact)
+    catalog["shift_bit_baked"] = exact
 
 
 def supports_exact_operands(catalog, name, operand):
-    if name not in catalog["llvm_block_operations"] or operand.prefixes & 1:
+    if name not in catalog["block_cache_operations"] or operand.prefixes & 1:
         return False
-    policy = catalog.get("llvm_policies", {}).get(name, {})
+    policy = catalog.get("block_cache_policies", {}).get(name, {})
     requirements = policy.get("requires", ())
     memory = operand.meta & 2
     if "register" in requirements and (not operand.meta & 1 or operand.modrm < 0xc0):
@@ -338,27 +338,27 @@ def generate(catalog, output, fusion_source=None, pin_mode=0, pin_mask=0, modrm_
         require_66 = str(encoding["require_66"]).lower()
         extended_decode.append(f"case 0x{escape:02x}{opcode:02x}: return {{{index}, {imm_type}, {require_66}}};")
 
-    llvm_ops = llvm_operation_names(catalog)
+    cache_ops = block_cache_operation_names(catalog)
     generic_handlers = {name for opcode, name in catalog["fallbacks"].items() if int(opcode) < 512}
     generic_handlers.update(row["logic"] for row in catalog["variants"] if is_semantic_variant(row))
-    if set(llvm_ops) - generic_handlers:
-        raise ValueError("LLVM templates require architectural fallback handlers: " +
-                         ", ".join(sorted(set(llvm_ops) - generic_handlers)))
-    llvm_operations = []
-    shift_exact = catalog.get("shift_bit_llvm_exact", {})
-    requirements = {"register": 1, "memory": 2, "exact_only": 4, "memory_with_66": 8}
-    for op_id, name in enumerate(llvm_ops):
+    if set(cache_ops) - generic_handlers:
+        raise ValueError("Block cache templates require architectural fallback handlers: " +
+                         ", ".join(sorted(set(cache_ops) - generic_handlers)))
+    cache_operations = []
+    shift_exact = catalog.get("shift_bit_baked", {})
+    requirements = {"register": 1, "memory": 2, "memory_with_66": 8}
+    for op_id, name in enumerate(cache_ops):
         exact = shift_exact.get(name, f"op::{identifier(name)}(LogicPassParams)")
         if name in group1_forms:
-            exact = llvm_flag_policy("OpGroup1_Internal", group1_forms[name], baked=True)
-        policy = catalog.get("llvm_policies", {}).get(name, {})
+            exact = baked_flag_policy("OpGroup1_Internal", group1_forms[name], baked=True)
+        policy = catalog.get("block_cache_policies", {}).get(name, {})
         baked = policy.get("baked")
         if "live" in policy or "dead" in policy:
             if baked is not None and baked is not True:
                 raise ValueError(f"invalid baked flag policy for {name}")
             live, dead = (kernel_reference(policy[kind]["kernel"], policy[kind].get("arguments", []))
                           for kind in ("live", "dead"))
-            exact = llvm_flag_policy_call(live, dead, baked=baked is True)
+            exact = baked_flag_policy_call(live, dead, baked=baked is True)
         elif baked is not None:
             if not isinstance(baked, dict):
                 raise ValueError(f"invalid baked operand policy for {name}")
@@ -367,23 +367,23 @@ def generate(catalog, output, fusion_source=None, pin_mode=0, pin_mask=0, modrm_
         modes = set(policy.get("requires", []))
         if {"register", "memory"} <= modes:
             raise ValueError(f"conflicting operand forms for {name}")
-        mask = sum(requirements[mode] for mode in modes)
+        mask = sum(requirements[mode] for mode in modes if mode != "exact_only")
         extensions = policy.get("extensions", list(range(8)))
         if not extensions or any(type(ext) is not int or not 0 <= ext < 8 for ext in extensions):
             raise ValueError(f"invalid group extensions for {name}")
         subops = sum(1 << ext for ext in set(extensions))
-        llvm_operations.append(f"FIBERCPU_LLVM_OP({op_id}, {identifier(name)}, ({exact}), {mask}, {subops})")
-    llvm_op_ids = [
+        cache_operations.append(f"FIBERCPU_BLOCK_CACHE_OP({op_id}, {identifier(name)}, ({exact}), {mask}, {subops})")
+    cache_op_ids = [
         "// Generated by gen_instruction_catalog.py",
         "#pragma once",
         "#include <cstdint>",
         "#include <string_view>",
-        f'#define FIBERCPU_LLVM_OP_ID_FINGERPRINT "{llvm_operation_fingerprint(llvm_ops)}"',
+        f'#define FIBERCPU_BLOCK_CACHE_OP_ID_FINGERPRINT "{block_cache_operation_fingerprint(cache_ops)}"',
         "namespace fiberish::block_recipe {",
         "enum class OpId : uint16_t {};",
-        f"inline constexpr unsigned kOpIdCount = {len(llvm_ops)};",
+        f"inline constexpr unsigned kOpIdCount = {len(cache_ops)};",
         "inline constexpr auto kInvalidOpId = OpId{UINT16_MAX};",
-        "inline constexpr std::string_view kOpIdFingerprint = FIBERCPU_LLVM_OP_ID_FINGERPRINT;",
+        "inline constexpr std::string_view kOpIdFingerprint = FIBERCPU_BLOCK_CACHE_OP_ID_FINGERPRINT;",
         "}  // namespace fiberish::block_recipe",
     ]
 
@@ -407,10 +407,10 @@ def generate(catalog, output, fusion_source=None, pin_mode=0, pin_mask=0, modrm_
     if len(set(branch_links + [ret])) != len(branch_links) + 1:
         raise ValueError("duplicate block link encoding")
     link_cases = [f"case 0x{opcode:03x}:" for opcode in sorted(branch_links + [ret])]
-    llvm_second_slots = ["true" if opcodes_for[name].issubset(branch_links) else "false" for name in llvm_ops]
-    llvm_op_ids[-1:-1] = [
+    cache_branch_slots = ["true" if opcodes_for[name].issubset(branch_links) else "false" for name in cache_ops]
+    cache_op_ids[-1:-1] = [
         "inline constexpr bool kHasBranchLinkSlot[] = {",
-        *("    " + ", ".join(llvm_second_slots[i:i + 12]) + "," for i in range(0, len(llvm_second_slots), 12)),
+        *("    " + ", ".join(cache_branch_slots[i:i + 12]) + "," for i in range(0, len(cache_branch_slots), 12)),
         "};",
     ]
     scalar_shards = [[] for _ in range(SHARDS)]
@@ -537,8 +537,8 @@ def generate(catalog, output, fusion_source=None, pin_mode=0, pin_mask=0, modrm_
 
     partial_config = ["#pragma once", f"#define FIBERCPU_HAVE_SCALAR_PARTIALS {int(bool(partial_shapes))}"]
     for name, lines in (("instruction_families.h", families), ("instruction_catalog.inc", catalog_lines),
-                        ("instruction_kernel_bindings.inc", bindings), ("llvm_block_operations.inc", llvm_operations),
-                        ("llvm_op_ids.h", llvm_op_ids),
+                        ("instruction_kernel_bindings.inc", bindings), ("block_cache_operations.inc", cache_operations),
+                        ("block_cache_op_ids.h", cache_op_ids),
                         ("block_link_opcodes.inc", link_cases), ("extended_decode.inc", extended_decode),
                         ("scalar_partial_config.h", partial_config),
                         ("training_scalar_handlers.inc", scalar_training_lines),

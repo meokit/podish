@@ -19,12 +19,6 @@ enum class OperationId : uint8_t {
 };
 
 enum class BranchForm : uint8_t { None, Direct, Conditional, Indirect };
-enum class BlockExitLink : uint8_t { Direct, Fallthrough, Indirect };
-
-// The execution kernel completes the whole operation or leaves its effects
-// untouched for replay. A branch writes the target through the kernel ABI.
-enum class OperationFlow : uint32_t { Continue, Branch, Replay, Refetch };
-
 struct BoundOperation {
     OperationId id = OperationId::Unsupported;
     BranchForm branch = BranchForm::None;
@@ -70,26 +64,6 @@ inline BoundOperation BindOperation(const DecodedInstruction& op) {
         default:
             return {};
     }
-}
-
-inline const char* KernelName(OperationId id) {
-    switch (id) {
-#define ARM_EXTRA(Name)     \
-    case OperationId::Name: \
-        return "FiberArmJit" #Name;
-#define ARM_INTEGER(Name) ARM_EXTRA(Name)
-#define ARM_BRANCH(Name, Form) ARM_EXTRA(Name)
-#define ARM_MEMORY(Name, FallbackWidth) ARM_EXTRA(Name)
-#include "operation_catalog.def"
-#undef ARM_MEMORY
-#undef ARM_BRANCH
-#undef ARM_INTEGER
-#undef ARM_EXTRA
-        case OperationId::Unsupported:
-        case OperationId::Nop:
-            return nullptr;
-    }
-    return nullptr;
 }
 
 }  // namespace fiberish::aarch64::detail

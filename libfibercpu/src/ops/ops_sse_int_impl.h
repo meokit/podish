@@ -10,17 +10,11 @@
 #include "../exec_utils.h"
 #include "../ops.h"
 #include "../state.h"
+#include "builder_vector_native.h"
 
 namespace fiberish {
 
 namespace op {
-
-FORCE_INLINE void DecodeShuffleControl(uint8_t imm8, uint8_t selectors[4]) {
-    selectors[0] = (imm8 >> 0) & 0x3;
-    selectors[1] = (imm8 >> 2) & 0x3;
-    selectors[2] = (imm8 >> 4) & 0x3;
-    selectors[3] = (imm8 >> 6) & 0x3;
-}
 
 FORCE_INLINE simde__m128i MakeShiftCount128(uint8_t imm8) { return simde_mm_cvtsi32_si128(static_cast<int32_t>(imm8)); }
 
@@ -188,124 +182,69 @@ FORCE_INLINE LogicFlow OpPsrlq_Sse_Internal(LogicFuncParams) {
 
 // Logical
 FORCE_INLINE LogicFlow OpPand_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_and_si128(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::And, i386::builder::VectorForm::Bits>(builder);
 }
 
 FORCE_INLINE LogicFlow OpPandn_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_andnot_si128(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::AndNot, i386::builder::VectorForm::Bits>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPor_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_or_si128(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Or, i386::builder::VectorForm::Bits>(builder);
 }
 
 FORCE_INLINE LogicFlow OpPxor_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_xor_si128(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Xor, i386::builder::VectorForm::Bits>(builder);
 }
 
 // Arithmetic
 FORCE_INLINE LogicFlow OpPaddb_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_add_epi8(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Add, i386::builder::VectorForm::I8>(builder);
 }
 
 FORCE_INLINE LogicFlow OpPaddw_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_add_epi16(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Add, i386::builder::VectorForm::I16>(builder);
 }
 
 FORCE_INLINE LogicFlow OpPaddd_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_add_epi32(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Add, i386::builder::VectorForm::I32>(builder);
 }
 
 FORCE_INLINE LogicFlow OpPaddq_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_add_epi64(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Add, i386::builder::VectorForm::I64>(builder);
 }
 
 FORCE_INLINE LogicFlow OpPsubb_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_sub_epi8(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Subtract, i386::builder::VectorForm::I8>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPsubw_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_sub_epi16(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Subtract, i386::builder::VectorForm::I16>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPsubd_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_sub_epi32(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Subtract, i386::builder::VectorForm::I32>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPsubq_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_sub_epi64(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Subtract, i386::builder::VectorForm::I64>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPmuludq_Sse(LogicFuncParams) {
@@ -474,84 +413,49 @@ FORCE_INLINE LogicFlow OpPsadbw_Sse(LogicFuncParams) {
 
 // Comparison
 FORCE_INLINE LogicFlow OpPcmpeqb_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_cmpeq_epi8(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Equal, i386::builder::VectorForm::I8>(builder);
 }
 
 FORCE_INLINE LogicFlow OpPcmpeqw_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_cmpeq_epi16(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Equal, i386::builder::VectorForm::I16>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPcmpeqd_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_cmpeq_epi32(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Equal, i386::builder::VectorForm::I32>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPcmpgtb_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_cmpgt_epi8(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::GreaterSigned, i386::builder::VectorForm::I8>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPcmpgtw_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_cmpgt_epi16(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::GreaterSigned, i386::builder::VectorForm::I16>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPcmpgtd_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_cmpgt_epi32(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::GreaterSigned, i386::builder::VectorForm::I32>(
+        builder);
 }
 
 // Max/Min
 FORCE_INLINE LogicFlow OpPmaxub_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_max_epu8(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Max, i386::builder::VectorForm::I8>(builder);
 }
 
 FORCE_INLINE LogicFlow OpPminub_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_min_epu8(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Min, i386::builder::VectorForm::I8>(builder);
 }
 
 FORCE_INLINE LogicFlow OpPmaxsw_Sse(LogicFuncParams) {
@@ -579,209 +483,77 @@ FORCE_INLINE LogicFlow OpPminsw_Sse(LogicFuncParams) {
 #undef FIBERCPU_BIND_OPS_SSE_INT_IMPL_0
 
 FORCE_INLINE LogicFlow OpPslldq_Sse(LogicFuncParams) {
-    // 0F 73 /7: PSLLDQ xmm, imm8
-    uint8_t reg = operand_modrm & 7;
-    simde__m128i dst_val = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    uint8_t imm8 = static_cast<uint8_t>(imm);
-
-    uint8_t bytes[16];
-    std::memcpy(bytes, &dst_val, 16);
-
-    if (imm8 >= 16) {
-        std::memset(bytes, 0, 16);
-    } else {
-        // Shift left (move to higher index)
-        for (int i = 15; i >= 0; --i) {
-            if (i >= imm8)
-                bytes[i] = bytes[i - imm8];
-            else
-                bytes[i] = 0;
-        }
-    }
-    std::memcpy(&state->ctx.xmm[reg], bytes, 16);
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorByteShift<true>(builder, uint8_t(imm));
 }
 
 FORCE_INLINE LogicFlow OpPsrldq_Sse(LogicFuncParams) {
-    // 0F 73 /3: PSRLDQ xmm, imm8
-    uint8_t reg = operand_modrm & 7;
-    simde__m128i dst_val = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    uint8_t imm8 = static_cast<uint8_t>(imm);
-
-    uint8_t bytes[16];
-    std::memcpy(bytes, &dst_val, 16);
-
-    if (imm8 >= 16) {
-        std::memset(bytes, 0, 16);
-    } else {
-        // Shift right (move to lower index)
-        for (int i = 0; i < 16; ++i) {
-            if (i + imm8 < 16)
-                bytes[i] = bytes[i + imm8];
-            else
-                bytes[i] = 0;
-        }
-    }
-
-    std::memcpy(&state->ctx.xmm[reg], bytes, 16);
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorByteShift<false>(builder, uint8_t(imm));
 }
 
 // Shuffle/Pack/Unpack
 FORCE_INLINE LogicFlow OpPshufd_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    uint8_t imm_u8 = (uint8_t)imm;
-    uint8_t selectors[4];
-    DecodeShuffleControl(imm_u8, selectors);
-
-    int32_t src_lanes[4];
-    std::memcpy(src_lanes, &src, sizeof(src_lanes));
-
-    int32_t res[4];
-    res[0] = src_lanes[selectors[0]];
-    res[1] = src_lanes[selectors[1]];
-    res[2] = src_lanes[selectors[2]];
-    res[3] = src_lanes[selectors[3]];
-
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_setr_epi32(res[0], res[1], res[2], res[3]));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorShuffle<i386::builder::VectorShuffle::Dwords>(builder, uint8_t(imm));
 }
 
 FORCE_INLINE LogicFlow OpPshufhw_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    uint8_t imm_u8 = (uint8_t)imm;
-    uint8_t selectors[4];
-    DecodeShuffleControl(imm_u8, selectors);
-
-    int16_t src_words[8];
-    std::memcpy(src_words, &src, sizeof(src_words));
-    int16_t res[8];
-    // Low words (0-3) copied
-    res[0] = src_words[0];
-    res[1] = src_words[1];
-    res[2] = src_words[2];
-    res[3] = src_words[3];
-    // High words (4-7) shuffled
-    res[4] = src_words[4 + selectors[0]];
-    res[5] = src_words[4 + selectors[1]];
-    res[6] = src_words[4 + selectors[2]];
-    res[7] = src_words[4 + selectors[3]];
-
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_loadu_si128((const simde__m128i*)res));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorShuffle<i386::builder::VectorShuffle::HighWords>(builder, uint8_t(imm));
 }
 
 FORCE_INLINE LogicFlow OpPshuflw_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    uint8_t imm_u8 = (uint8_t)imm;
-    uint8_t selectors[4];
-    DecodeShuffleControl(imm_u8, selectors);
-
-    int16_t src_words[8];
-    std::memcpy(src_words, &src, sizeof(src_words));
-    int16_t res[8];
-    // Low words (0-3) shuffled
-    res[0] = src_words[selectors[0]];
-    res[1] = src_words[selectors[1]];
-    res[2] = src_words[selectors[2]];
-    res[3] = src_words[selectors[3]];
-    // High words (4-7) copied
-    res[4] = src_words[4];
-    res[5] = src_words[5];
-    res[6] = src_words[6];
-    res[7] = src_words[7];
-
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_loadu_si128((const simde__m128i*)res));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorShuffle<i386::builder::VectorShuffle::LowWords>(builder, uint8_t(imm));
 }
 
 FORCE_INLINE LogicFlow OpPunpckhbw_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_unpackhi_epi8(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::UnpackHigh, i386::builder::VectorForm::I8>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPunpckhwd_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_unpackhi_epi16(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::UnpackHigh, i386::builder::VectorForm::I16>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPunpckhdq_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_unpackhi_epi32(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::UnpackHigh, i386::builder::VectorForm::I32>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPunpckhqdq_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_unpackhi_epi64(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::UnpackHigh, i386::builder::VectorForm::I64>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPunpcklbw_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_unpacklo_epi8(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::UnpackLow, i386::builder::VectorForm::I8>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPunpcklwd_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_unpacklo_epi16(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::UnpackLow, i386::builder::VectorForm::I16>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPunpckldq_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_unpacklo_epi32(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::UnpackLow, i386::builder::VectorForm::I32>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPunpcklqdq_Sse(LogicFuncParams) {
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128i dst = simde_mm_castps_si128(state->ctx.xmm[reg]);
-    simde__m128i src = simde_mm_castps_si128(*src_res);
-    state->ctx.xmm[reg] = simde_mm_castsi128_ps(simde_mm_unpacklo_epi64(dst, src));
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::UnpackLow, i386::builder::VectorForm::I64>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpPacksswb_Sse(LogicFuncParams) {
@@ -899,14 +671,8 @@ FORCE_INLINE LogicFlow OpPinsrw_Sse(LogicFuncParams) {
 }
 
 FORCE_INLINE LogicFlow OpPmovmskb_Sse(LogicFuncParams) {
-    // PMOVMSKB reg32, xmm (0F D7)
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t rm = operand_modrm & 7;
-    simde__m128i src = simde_mm_castps_si128(state->ctx.xmm[rm]);
-
-    int mask = simde_mm_movemask_epi8(src);
-    gpr.SetReg(state, reg, (uint32_t)mask);
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorSignMask<1>(builder);
 }
 
 template <class Operands>

@@ -47,15 +47,24 @@ A64_FORCE_INLINE StepResult NopLogic(State&, const DecodedOp*& A64_UTLB_REF_PARA
     return {};
 }
 
+#if FIBERCPU_AARCH64_BUILDER
+#include "aarch64_builder_memory.generated.h"
+#endif
+
 template <Kind kind, unsigned width, int operation, int mode, int shift, int vector, bool TouchesPin,
           TransferMode transfer = TransferMode::Direct>
 A64_FORCE_INLINE StepResult LoadStoreLogic(State& state, const DecodedOp*& current A64_UTLB_REF_PARAMS,
                                            uint32_t& A64_HOT_PIN_REF) {
     const auto op = GetOpOperands<kind>(*current);
+#if FIBERCPU_AARCH64_BUILDER
+    return GeneratedArmMemoryHandler<kind>::template Run<width, operation, mode, shift, vector, TouchesPin, transfer>(
+        state, op A64_UTLB_ARGS A64_HANDLER_PIN_ARGS);
+#else
     if (!ProbeLoadStore<kind, width, operation, mode, shift, vector, TouchesPin, false, transfer>(
             state, op, BlockTarget<kind>(op), state.data_tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)) [[unlikely]]
         return {Stop::Replay};
     return {};
+#endif
 }
 
 template <Kind kind, unsigned width = 0, int operation = -1, int mode = -1, int shift = -1, int vector = -1,
@@ -65,8 +74,8 @@ constexpr GenericHandlerBinding BindMemoryHandler() {
     constexpr HandlerBinding binding{
         &DispatchWrapper<LoadStoreLogic<kind, width, operation, mode, shift, vector, true, transfer>, policy>};
     if constexpr (SplitPinTouches)
-        return {binding, &DispatchWrapper<LoadStoreLogic<kind, width, operation, mode, shift, vector, false,
-                                                        transfer>, policy>};
+        return {binding,
+                &DispatchWrapper<LoadStoreLogic<kind, width, operation, mode, shift, vector, false, transfer>, policy>};
     else
         return binding;
 }
@@ -205,8 +214,7 @@ GenericHandlerBinding LowerMemory(const DecodedInstruction& op) {
     switch (op.kind) {
         case Kind::LoadStoreImmediate:
             if (!vector) {
-                if (op.mode == Offset && op.operation < Prefetch)
-                    return BindImmediateMemory<Offset, 4, transfer>(op);
+                if (op.mode == Offset && op.operation < Prefetch) return BindImmediateMemory<Offset, 4, transfer>(op);
                 if (op.operation == Load || op.operation == Store) {
                     if (op.mode == PostIndex) return BindImmediateMemory<PostIndex, 2, transfer>(op);
                     if (op.mode == PreIndex) return BindImmediateMemory<PreIndex, 2, transfer>(op);
@@ -242,8 +250,10 @@ inline GenericHandlerBinding Lower(const DecodedInstruction& op) {
     }
     switch (op.kind) {
 #if FIBERCPU_AARCH64_SMP
-        case Kind::LoadStoreExclusive: return LowerAtomic<Kind::LoadStoreExclusive>(op);
-        case Kind::LoadStoreAtomic: return LowerAtomic<Kind::LoadStoreAtomic>(op);
+        case Kind::LoadStoreExclusive:
+            return LowerAtomic<Kind::LoadStoreExclusive>(op);
+        case Kind::LoadStoreAtomic:
+            return LowerAtomic<Kind::LoadStoreAtomic>(op);
 #endif
         case Kind::System:
             if (auto binding = LowerSystem(op.word); binding.handler) return binding;

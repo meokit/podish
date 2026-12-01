@@ -14,12 +14,15 @@
 
 #include "compare_branch.h"
 #include "flag_liveness.h"
+#include "indirect_branch_cache.h"
 #include "lowering.h"
 
 namespace fiberish::aarch64 {
 const detail::BasicBlock detail::BasicBlock::Invalid{};
 
 namespace detail {
+
+void IndirectBranchCache::Clear() { targets_.fill(&BasicBlock::Invalid); }
 
 void DisableIndirectBranchCache(State& state) {
     if (state.active_run) state.active_run->indirect_targets = nullptr;
@@ -159,7 +162,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
         const auto* target = (target_pc & 3) || target_pc >= mem::ArmTaskSize
                                  ? nullptr
                                  : memory.lookup_cached_block(memory.context, target_pc, nullptr);
-        if (target && target->IsValid()) {
+        if (target && target->IsValid() && target->start_pc() == target_pc) {
             if (frame.ExitIsIndirect() && frame.indirect_targets) frame.indirect_targets->Insert(target_pc, target);
             *frame.ExitLink() = BlockLink(target);
             if (instr_limit >= 0 || instr_limit + frame.budget_reserve + 1 >= target->inst_count()) {
@@ -171,8 +174,8 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
 #endif
                 frame.SetExitLink(nullptr);
                 state.last_block = target;
-#if FIBERCPU_LLVM_JIT
-                CountLLVMBlockEntry(state, *target, target->header.chain);
+#if FIBERCPU_AARCH64_JIT
+                CountJitBlockEntry(state, *target, target->header.chain);
 #endif
                 ATTR_MUSTTAIL return target->header.entry(state, target->FirstOp(),
                                                           instr_limit - target->inst_count() A64_UTLB_ARGS,
@@ -373,6 +376,9 @@ struct RunScope {
     detail::RunFrame* saved;
     const BasicBlock* saved_block;
     const mem::SoftTlb* saved_data_tlb;
+#if FIBERCPU_AARCH64_JIT
+    const uintptr_t* saved_flat_tlb;
+#endif
     const bool outer = !std::exchange(active, true);
 
     RunScope(State& state, detail::RunFrame& frame)
@@ -381,12 +387,19 @@ struct RunScope {
           saved_block(std::exchange(state.last_block, nullptr)) {
         static const mem::SoftTlb empty_tlb;
         saved_data_tlb = std::exchange(state.data_tlb, frame.memory.data_tlb ? frame.memory.data_tlb : &empty_tlb);
+#if FIBERCPU_AARCH64_JIT
+        saved_flat_tlb =
+            std::exchange(state.arm_flat_tlb, state.data_tlb->arm_flat ? state.data_tlb->arm_flat->addends : nullptr);
+#endif
     }
 
     ~RunScope() {
         state.active_run = saved;
         state.last_block = saved_block;
         state.data_tlb = saved_data_tlb;
+#if FIBERCPU_AARCH64_JIT
+        state.arm_flat_tlb = saved_flat_tlb;
+#endif
         if (outer) active = false;
     }
 };
@@ -499,7 +512,7 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
     constexpr bool has_inline_words = false;
     const auto* cached = memory.lookup_cached_block(memory.context, pc, executable);
 #endif
-    const bool valid = cached && cached->IsValid() && cached->executable_page == executable;
+    const bool valid = cached && cached->IsValid() && cached->start_pc() == pc && cached->executable_page == executable;
     if (valid
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
         && (managed || MatchesWords(*cached, code))
@@ -569,8 +582,8 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
         auto& slot = decoded[i];
         const bool shared_transfer =
 #if FIBERCPU_AARCH64_SMP
-            profile.shared_memory && !profile.baked_shared_memory &&
-            slot.op.kind >= Kind::LoadStoreImmediate && slot.op.kind <= Kind::LoadLiteral;
+            profile.shared_memory && !profile.baked_shared_memory && slot.op.kind >= Kind::LoadStoreImmediate &&
+            slot.op.kind <= Kind::LoadLiteral;
 #else
             false;
 #endif
@@ -613,7 +626,7 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
         units += 1 + slot.Has(HasDataSlot);
     }
 
-#if FIBERCPU_LLVM_JIT
+#if FIBERCPU_AARCH64_JIT
     const bool retain_region_context = memory.retain_region_context;
 #else
     const bool retain_region_context = false;
@@ -663,10 +676,10 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
     };
 
 #if FIBERCPU_AARCH64_TAIL_DISPATCH
-    // LLVM capture uses the wide branch layout and observes entries via links.
+    // The emitter uses the wide branch layout and observes entries via links.
     if (bcond_mask
-#if FIBERCPU_LLVM_JIT
-        && !retain_region_context && !memory.track_llvm_entries
+#if FIBERCPU_AARCH64_JIT
+        && !retain_region_context && !memory.track_jit_entries
 #endif
     ) {
         if (const auto selected = SelectIntraBlockConditions(bcond_mask, decoded.data(), slot_count, pc, count))
@@ -726,7 +739,8 @@ template <bool Cooperative = false>
 static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget, const Profile& profile,
                              BudgetMode budget_mode
 #if FIBERCPU_AARCH64_SMP
-                             , [[maybe_unused]] const CooperativePoll* poll = nullptr
+                             ,
+                             [[maybe_unused]] const CooperativePoll* poll = nullptr
 #endif
 ) {
     constexpr int64_t MaxBatch = std::numeric_limits<int64_t>::max() - BlockMax;
@@ -747,9 +761,9 @@ static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget
     std::optional<LocalBlockCache> local;
     if (!memory.lookup_cached_block && memory.executable_page) local.emplace();
 #endif
-#if FIBERCPU_LLVM_JIT
+#if FIBERCPU_AARCH64_JIT
     const auto observe_hot_block = [&] {
-        if (const auto* hot = std::exchange(frame.llvm_hot_block, nullptr))
+        if (const auto* hot = std::exchange(frame.jit_hot_block, nullptr))
             memory.observe_hot_block(memory.context, *const_cast<BasicBlock*>(hot));
     };
     // A short fence can defer an observation across iterations. A fault,
@@ -757,8 +771,8 @@ static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget
     struct RetryUnobservedBlock {
         const RunFrame* frame;
         ~RetryUnobservedBlock() {
-            if (frame && frame->llvm_hot_block && frame->llvm_hot_block->IsValid())
-                frame->llvm_hot_block->header.chain.llvm_hot_count = 1;
+            if (frame && frame->jit_hot_block && frame->jit_hot_block->IsValid())
+                frame->jit_hot_block->header.chain.jit_hot_count = 1;
         }
     } retry_unobserved{Cooperative ? &frame : nullptr};
 #endif
@@ -803,8 +817,8 @@ static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget
             state.last_block = block;
             frame.SetExitLink(nullptr);
             const auto* slots = block->FirstOp();
-#if FIBERCPU_LLVM_JIT
-            CountLLVMBlockEntry(state, *block, block->header.chain);
+#if FIBERCPU_AARCH64_JIT
+            CountJitBlockEntry(state, *block, block->header.chain);
 #endif
             const auto batch = int64_t(std::min<uint64_t>(dispatch_budget - executed, MaxBatch));
             const auto available = batch - frame.budget_reserve - 1;
@@ -821,7 +835,7 @@ static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget
                     mapped_page = source->start_pc() & ~PageMask;
                 }
             }
-#if FIBERCPU_LLVM_JIT
+#if FIBERCPU_AARCH64_JIT
             if constexpr (Cooperative) {
                 // Keep the pending observation in the frame at an artificial
                 // budget exit. Real dispatcher exits keep their normal work.
@@ -898,14 +912,13 @@ static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget
         if constexpr (Cooperative) {
             if (executed >= dispatch_budget) {
                 const auto action = poll->check(poll->context);
-                if (action != Stop::Continue)
-                    return {action, executed, state.pc, 0, 0, Access::Execute};
+                if (action != Stop::Continue) return {action, executed, state.pc, 0, 0, Access::Execute};
                 dispatch_budget += std::min(poll->interval, budget - dispatch_budget);
             }
         }
 #endif
     }
-#if FIBERCPU_LLVM_JIT
+#if FIBERCPU_AARCH64_JIT
     if constexpr (Cooperative) observe_hot_block();
 #endif
     return {Stop::Budget, executed, state.pc, 0, 0, Access::Execute};

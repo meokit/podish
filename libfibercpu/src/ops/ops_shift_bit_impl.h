@@ -40,38 +40,19 @@ FORCE_INLINE LogicFlow OpGroup2_T_Internal(LogicFuncParams) {
     if (count == 0) return LogicFlow::Continue;
 
     constexpr bool update_flags = Flags != FlagsSpec::Dead;
-    uint64_t updated_flags = flags_cache;
-    T result;
-    switch (GroupOperation<SubOp>(operand_modrm)) {
-        case 0:
-            result = AluRol<T, update_flags>(state, updated_flags, *dest, count);
-            break;
-        case 1:
-            result = AluRor<T, update_flags>(state, updated_flags, *dest, count);
-            break;
-        case 2:
-            return ExecuteCarryRmw<CarryRmwKind::Rcl, T, update_flags>(state, gpr, op, operand, *dest, count, utlb,
-                                                                       flags_cache);
-        case 3:
-            return ExecuteCarryRmw<CarryRmwKind::Rcr, T, update_flags>(state, gpr, op, operand, *dest, count, utlb,
-                                                                       flags_cache);
-        case 4:
-        case 6:  // SAL alias
-            result = AluShl<T, update_flags>(state, updated_flags, *dest, count);
-            break;
-        case 5:
-            result = AluShr<T, update_flags>(state, updated_flags, *dest, count);
-            break;
-        case 7:
-            result = AluSar<T, update_flags>(state, updated_flags, *dest, count);
-            break;
-        default:
-            __builtin_unreachable();  // The three-bit group extension is exhaustive.
-    }
-
-    if (const auto flow = operand.WriteRmw(state, gpr, op, result, utlb); flow != LogicFlow::Continue) return flow;
-    flags_cache = updated_flags;
-    return LogicFlow::Continue;
+    using namespace i386::builder;
+    return SelectShift(GroupOperation<SubOp>(operand_modrm), [&]<Shift operation>() FIBERCPU_BUILDER_INLINE {
+        if constexpr (operation == Shift::Rcl || operation == Shift::Rcr) {
+            constexpr auto kind = operation == Shift::Rcl ? CarryRmwKind::Rcl : CarryRmwKind::Rcr;
+            return ExecuteCarryRmw<kind, T, update_flags>(state, gpr, op, operand, *dest, count, utlb, flags_cache);
+        } else {
+            uint64_t updated_flags = flags_cache;
+            const T result = AluShift<operation, T, update_flags>(updated_flags, *dest, count);
+            const auto flow = operand.WriteRmw(state, gpr, op, result, utlb);
+            if (flow == LogicFlow::Continue) flags_cache = updated_flags;
+            return flow;
+        }
+    });
 }
 
 template <ShiftWidth Width, ShiftCountSource CountSource, GroupOpSpec SubOp = GroupOpSpec::Dynamic,
@@ -213,7 +194,8 @@ FORCE_INLINE LogicFlow OpBswap_Internal(LogicFuncParams) {
     const auto reg = Reg == RmOperandSpec::Dynamic
                          ? operand_modrm & 7
                          : static_cast<uint8_t>(Reg) - static_cast<uint8_t>(RmOperandSpec::Reg0);
-    gpr.SetReg(state, reg, __builtin_bswap32(gpr.GetReg(state, reg)));
+    using namespace i386::builder;
+    gpr.SetReg(state, reg, BuildByteSwap(NativeScalarBuilder{}, gpr.GetReg(state, reg)));
     return LogicFlow::Continue;
 }
 

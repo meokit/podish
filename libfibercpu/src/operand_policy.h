@@ -15,7 +15,7 @@ struct BoundOperandShape {
 
     static constexpr BoundOperandShape From(uint8_t modrm, uint8_t prefixes, uint8_t metadata, uint32_t immediate) {
         // Link-only RET has no ModRM. Its low opcode bits leave room to bind
-        // the stack operand width in both the scalar and generic LLVM keys.
+        // the stack operand width in both the scalar handler and block cache keys.
         if (IsLinkOnlyReturn(metadata)) modrm |= prefixes & prefix::OPSIZE;
         return {modrm, uint8_t(1 + HasExtraOperandSlot(metadata, prefixes, immediate))};
     }
@@ -115,7 +115,7 @@ struct DecodedOperandShape {
 };
 
 namespace OperandSpec {
-// The exact LLVM kernel supplies these values from the block recipe. The
+// The generated kernel supplies these values from the block recipe. The
 // original Op still identifies the instruction when the MMU requests replay.
 struct Baked {
     Prefixes prefixes;

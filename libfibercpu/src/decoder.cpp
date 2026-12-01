@@ -17,6 +17,10 @@
 #include "superopcodes.h"
 #if FIBERCPU_BLOCK_COMPILATION
 #include "jit/block_recipe.h"
+#include "runtime_options.h"
+#endif
+#if FIBERCPU_I386_NATIVE_JIT
+#include "jit/i386_native_jit.h"
 #endif
 #if FIBERCPU_WASM_JIT
 #include "jit/wasm_block_jit.h"
@@ -423,8 +427,7 @@ InstructionDecodeResult DecodeInstructionBounded(const uint8_t* code, size_t ava
     op->meta.flags.is_control_flow = is_rep | (is_map_match & (map <= 1));
 
 #if FIBERCPU_I386_SMP
-    if (op->prefixes.flags.lock ||
-        (HasMem(op) && (*handler_index == 0x86 || *handler_index == 0x87))) {
+    if (op->prefixes.flags.lock || (HasMem(op) && (*handler_index == 0x86 || *handler_index == 0x87))) {
         op->handler = GetI386AtomicHandler(*handler_index, compact_imm::NeedsSeparateSlot(*op));
         return InstructionDecodeResult::Success;
     }
@@ -623,7 +626,7 @@ bool CopyDecodedInstructionBytes(EmuState* state, const DecodedInstruction& publ
 }
 
 bool RedecodeGenericInstruction(std::span<const uint8_t> bytes, const DecodedInstruction& published,
-                                DecodedInstruction& generic) {
+                                DecodedInstruction& generic, uint16_t* decoded_opcode) {
     if (bytes.empty() || bytes.size() != published.len) return false;
     constexpr auto mode = DecodeHandlerMode::Generic;
     const uint32_t eip = published.next_eip - published.len;
@@ -632,6 +635,7 @@ bool RedecodeGenericInstruction(std::span<const uint8_t> bytes, const DecodedIns
     if (DecodeInstructionBounded(bytes.data(), bytes.size(), &inst, &opcode, nullptr, mode) !=
         InstructionDecodeResult::Success)
         return false;
+    if (decoded_opcode) *decoded_opcode = opcode;
     FinalizeDecodedInstructionAt(eip, opcode, &inst.head, mode);
 
     // Use the final block's slot boundaries. In particular, DecodeBlock can
@@ -656,11 +660,12 @@ bool RedecodeGenericInstruction(std::span<const uint8_t> bytes, const DecodedIns
     return DecodedInstructionSemanticallyEquals(generic, expected);
 }
 
-bool RedecodeGenericInstruction(EmuState* state, const DecodedInstruction& published, DecodedInstruction& generic) {
+bool RedecodeGenericInstruction(EmuState* state, const DecodedInstruction& published, DecodedInstruction& generic,
+                                uint16_t* decoded_opcode) {
     uint8_t buffer[UINT8_MAX];
     const auto bytes = std::span(buffer).first(published.len);
     return CopyDecodedInstructionBytes(state, published, bytes) &&
-           RedecodeGenericInstruction(bytes, published, generic);
+           RedecodeGenericInstruction(bytes, published, generic, decoded_opcode);
 }
 
 static bool BasicBlockMatchesDecodedCandidate(const BasicBlock* candidate, uint32_t start_eip, uint32_t end_eip,
@@ -1049,24 +1054,27 @@ finalize:
     const std::span<const DecodedInstruction> final_ops(scalar_ops, slot_count);
     const auto layout = BlockSlotLayout::Inspect(final_ops);
     bool retain_region_context = false;
-#if FIBERCPU_LLVM_JIT
-    retain_region_context = hot_count && LLVMPageRegionsEnabled(*state);
-#endif
 #if FIBERCPU_LINKED_BLOCK_CACHE
     retain_region_context |= hot_count && LinkedPageRegionsEnabled();
 #endif
-    bool weighted_profile = false;
-#if FIBERCPU_LLVM_JIT
-    weighted_profile = hot_count && LLVMWeightedProfileEnabled(*state);
+#if FIBERCPU_BLOCK_CACHE_PROFILE
+    const auto* run = state->mmu.code_cache().run_options.get();
+    const bool weighted_profile = hot_count && run && run->profile;
+#else
+    constexpr bool weighted_profile = false;
 #endif
 #if defined(FIBERCPU_ENABLE_BLOCK_PROFILE) || defined(FIBERCPU_ENABLE_HANDLER_PROFILE)
     const bool retain_exec_count = true;
-#elif FIBERCPU_LLVM_JIT
-    const bool retain_exec_count = weighted_profile || (hot_count && LLVMJitTraceEnabled());
 #else
-    const bool retain_exec_count = false;
+    const bool retain_exec_count = weighted_profile;
 #endif
-    size_t alloc_size = BasicBlock::CalculateSize(layout, unfused, retain_region_context, retain_exec_count);
+#if FIBERCPU_I386_NATIVE_JIT
+    const bool retain_native_jit_context = hot_count && I386NativeJitHotThreshold(*state);
+#else
+    constexpr bool retain_native_jit_context = false;
+#endif
+    size_t alloc_size =
+        BasicBlock::CalculateSize(layout, unfused, retain_region_context, retain_exec_count, retain_native_jit_context);
     void* mem = state->mmu.try_allocate_block_bytes(alloc_size, start_eip);
     if (!mem) {
         if (use_single_step) *use_single_step = true;
@@ -1085,11 +1093,13 @@ finalize:
     block->unfused_storage = unfused;
     block->chain.has_region_context = retain_region_context;
     block->chain.has_exec_count = retain_exec_count;
+    block->chain.has_native_jit_context = retain_native_jit_context;
 
     block->WriteOps(layout, final_ops, state->mmu.invalid_code_block(), binding_indices);
     if (intra_branches) WriteIntraBlockBranchTargets(*block, branch_targets, intra_branches);
     if (retain_region_context) block->SetRegionContext(nullptr);
     if (retain_exec_count) block->ExecCountStorage() = 0;
+    if (retain_native_jit_context) block->SetNativeJitContext(nullptr);
 #if FIBERCPU_BLOCK_COMPILATION
     if (unfused == BlockHandlerStorage::Indexed)
         std::ranges::copy(binding_indices, block->UnfusedIndices());

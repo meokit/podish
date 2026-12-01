@@ -3,9 +3,7 @@
 #include <algorithm>
 #include <span>
 #include <type_traits>
-
-#include <llvm/ADT/SmallBitVector.h>
-#include <llvm/ADT/SmallVector.h>
+#include <vector>
 
 #include "mem/page_region.h"
 
@@ -17,16 +15,16 @@ inline constexpr size_t kMaxRegionInstructions = 192;
 template <typename Candidate, typename Block, typename HasEdge, typename AddInstructions,
           typename Priority = std::nullptr_t>
 auto SelectPageRegion(std::span<const Candidate> available, const Block& root, HasEdge has_edge,
-                      AddInstructions add_instructions, Priority priority = nullptr,
-                      size_t instruction_limit = kMaxRegionInstructions) {
+                      AddInstructions add_instructions, Priority priority = nullptr) {
     constexpr auto max_members = mem::PageRegion<Block>::MaxMembers;
-    llvm::SmallVector<const Candidate*, max_members> selected;
+    std::vector<const Candidate*> selected;
     const auto entry = std::ranges::find(available, &root, &Candidate::block);
     if (entry == available.end()) return selected;
 
-    llvm::SmallVector<const Candidate*, max_members> frontier{&*entry};
-    llvm::SmallBitVector discovered(available.size());
-    discovered.set(entry - available.begin());
+    selected.reserve(max_members);
+    std::vector<const Candidate*> frontier{&*entry};
+    std::vector<bool> discovered(available.size());
+    discovered[entry - available.begin()] = true;
     decltype(add_instructions(*entry, {})) instructions{};
     while (!frontier.empty() && selected.size() < max_members) {
         auto next = frontier.begin();
@@ -34,14 +32,14 @@ auto SelectPageRegion(std::span<const Candidate> available, const Block& root, H
         const auto* source = *next;
         frontier.erase(next);
         auto extended = add_instructions(*source, instructions);
-        if (extended.count() > instruction_limit) continue;
+        if (extended.count() > kMaxRegionInstructions) continue;
         selected.push_back(source);
         instructions = extended;
         if (selected.size() == max_members) break;
         for (size_t i = 0; i < available.size(); ++i) {
             const auto& candidate = available[i];
-            if (discovered.test(i) || (!has_edge(*source, candidate) && !has_edge(candidate, *source))) continue;
-            discovered.set(i);
+            if (discovered[i] || (!has_edge(*source, candidate) && !has_edge(candidate, *source))) continue;
+            discovered[i] = true;
             frontier.push_back(&candidate);
         }
     }

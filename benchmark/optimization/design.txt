@@ -1,5 +1,9 @@
 Bounded fusion / operand lowering / EAX-ESP pin
 
+Historical implementation notes. The native LLVM JIT and dynamic operand
+templates described below were retired. Current offline Block Cache usage
+is documented in docs/instruction-specialization.txt.
+
 Build switches (CMake cache; independent at compile time)
   FIBERCPU_STATIC_SPECIALIZATION=ON/OFF
   FIBERCPU_ENABLE_DYNAMIC_SPECIALIZATION=ON/OFF

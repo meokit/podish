@@ -91,8 +91,7 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
     if ((word & 0xfffffc00) == 0x5ef1b800) return VectorFamily::PairAdd;
     if ((word & 0xffbffc00) == 0x7e30d800) return VectorFamily::PairFloatAdd;
     // FMUL by element, vector single/double precision. Double precision requires Q=1 and L=0.
-    if ((word & 0xbf80f400) == 0x0f809000 &&
-        (!Field(word, 22, 1) || (Field(word, 30, 1) && !Field(word, 21, 1))))
+    if ((word & 0xbf80f400) == 0x0f809000 && (!Field(word, 22, 1) || (Field(word, 30, 1) && !Field(word, 21, 1))))
         return VectorFamily::MulByElement;
     if ((word & 0x9ff80400) == 0x0f000400) return VectorFamily::ModifiedImmediate;
     if ((word & 0x8f800400) == 0x0f000400) return VectorFamily::ShiftImmediate;

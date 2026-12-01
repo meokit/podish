@@ -7,7 +7,7 @@ binaries, Node dependency tree, inputs and expected outputs for every backend.
 | Backend | Where to run | Execution mode |
 | --- | --- | --- |
 | Podish interpreter | Linux Docker or native macOS arm64 | Baked instruction specialization and extended superopcodes, Host JIT off |
-| Podish LLVM JIT | Native macOS arm64 | Same specialization and fusion, online exact compilation with two workers |
+| Podish Block Cache | Native build | Profile-generated block handlers linked with libfibercpu |
 | QEMU Usermode | Linux Docker | Direct `qemu-i386 -cpu max` invocation, with `-L` pointing at the extracted guest |
 | QEMU system | Linux Docker or native macOS | `qemu-system-i386`, TCG, one vCPU, 1 GiB, `-cpu max`, Linux kernel from the guest bundle |
 | iSH CLI | Native macOS arm64 | Upstream iSH with Meson Release settings, imported into fakefs |
@@ -95,7 +95,7 @@ benchmark/emulator-comparison/deploy.sh run-linux \
 
 ## Run the macOS matrix
 
-Use native arm64 Clang and LLVM 21 or newer from the same release. Build both
+Use native Clang for Podish. Build both
 Podish modes once, then switch JIT at runtime. To build the pinned upstream
 iSH CLI, install Meson, Ninja, pkg-config and libarchive. Put the host
 libarchive pkg-config directory on `PKG_CONFIG_PATH` if Meson needs it.
@@ -103,13 +103,10 @@ libarchive pkg-config directory on `PKG_CONFIG_PATH` if Meson needs it.
 ```sh
 bench=benchmark/emulator-comparison
 out="$PWD/artifacts/readme-emulator-comparison"
-llvm="$(brew --prefix llvm@21)"
 "$bench/build-ish.sh" "$out/ish"
 
 dotnet publish Podish.Cli/Podish.Cli.csproj -c Release -o "$out/podish" \
-  -p:LlvmBlockJit=ON -p:NativeClangDir="$llvm/bin" \
-  -p:LlvmConfigDir="$llvm/lib/cmake/llvm" \
-  -p:DynamicInstructionSpecialization=OFF
+  -p:LinkedBlockCacheFile="$PWD/blocks.inc"
 
 python3 "$bench/measure.py" --bundle "$HOME/podish-bundle" \
   --state "$out/state" --output "$out/results" \
@@ -117,8 +114,11 @@ python3 "$bench/measure.py" --bundle "$HOME/podish-bundle" \
   --podish "$out/podish/Podish.Cli.dll" \
   --ish "$out/ish/build/ish" --fakefsify "$out/ish/build/tools/fakefsify" \
   --ish-commit "$(cat "$out/ish/commit")" \
-  --backend podish-off --backend podish-jit --backend ish
+  --backend podish-off --backend podish-linked --backend ish
 ```
+
+Generate `blocks.inc` from the workloads before comparing the two Podish modes.
+[Offline Block Cache](../../docs/instruction-specialization.txt)
 
 Add `--backend qemu-system` if you have a native QEMU installation. The runner
 records the version, which can differ from the Linux Docker version.

@@ -29,17 +29,17 @@ Performance depends on the host and the guest's memory access pattern. Frequent 
 
 An ordinary unaligned transfer within one guest cache line keeps its atomicity. On AMD x86-64, an ordinary transfer crossing an aligned eight-byte boundary can use a locked host instruction within one host cache line. A store uses `XCHG`. A load can use `LOCK XADD` with zero only after the translation also confirms writable, dirty RAM and excludes write interception. Ordinary transfers crossing a guest cache line can use aligned pieces after the usual permission checks.
 
-The native interpreter probes the ordinary L1 and L2 TLB tags first. If both miss, one inline aligned shared transfer can use either matching shared tag. Unaligned shared transfers use scalar replay on the same worker. LLVM memory templates retain their original probe order and can call the host primitive directly. A transfer stops the cohort when it needs owner work or lacks a safe host primitive.
+The native interpreter probes the ordinary L1 and L2 TLB tags first. If both miss, one inline aligned shared transfer can use either matching shared tag. Unaligned shared transfers use scalar replay on the same worker. A transfer stops the cohort when it needs owner work or lacks a safe host primitive.
 
 A change between exclusive and shared data access invalidates the engine's data TLB before the next slice. Both modes apply the same page permission, executable write interception, and fault checks.
 
-LLVM recipes record whether they were captured in a cooperative cache. The serial template drops shared-data probes. Cooperative templates retain them even if a particular round admits direct anonymous backing. Recipe equality, hashing, region identities, and offline linked keys all carry the mode. The former recipe flags still identify serial entries, and an incompatible linked-cache ABI is rejected independently.
+Offline Block Cache keys include whether the block was recorded in a cooperative cache. Generated handlers use the native memory helpers for both serial and cooperative accesses. [Offline Block Cache](instruction-specialization.txt)
 
 Enable both SMP switches to run eligible mixed i386 and AArch64 work on one vCPU pool. Each architecture keeps its own syscall ABI. A dual build with only AArch64 SMP retains the previous mixed mode with i386 on vCPU 0.
 
 Build native regression tests with `-DFIBERCPU_TEST_I386_SMP=ON`, then run `ctest --test-dir <build-dir> -R i386_smp --output-on-failure`. The memory fixture covers a shared L1 hit with a colliding L2 entry, a sibling replacing the same guest virtual page, and an ordinary cross-page store that faults on a read-only second page without changing either page. The managed suite includes `I386SmpTests` and `MixedArchitectureSmpTests`.
 
-The [ELF32 acceptance instructions](../tests/i386/README.md) cover real Make, GCC, and Node workloads with guest checksums. Node tests exercise shared memory in one process and can confirm that V8 optimized its worker loop. The native suites separately verify Podish LLVM block compilation and execution on a guest vCPU.
+The [ELF32 acceptance instructions](../tests/i386/README.md) cover real Make, GCC, and Node workloads with guest checksums. Node tests exercise shared memory in one process and can confirm that V8 optimized its worker loop. The native suites cover both serial and cooperative execution of profile-generated block handlers.
 
 ## Windows x64 validation
 

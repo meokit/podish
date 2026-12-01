@@ -10,6 +10,7 @@
 #include "../exec_utils.h"
 #include "../ops.h"
 #include "../state.h"
+#include "builder_data_native.h"
 
 namespace fiberish {
 
@@ -17,35 +18,27 @@ extern "C" uint64_t FiberReadRealtimeTsc(const EmuState* state);
 
 template <bool IsRel8>
 FORCE_INLINE LogicFlow OpJmp_Rel_Internal(LogicFuncParams) {
-    // E9: JMP rel32, EB: JMP rel8
-    (void)IsRel8;
-    *branch = GetControlTargetEip(op);
-    return LogicFlow::ExitToBranch;
+    i386::builder::NativeControlBuilder builder{{state, gpr, op, utlb}, branch};
+    return builder.JumpRelative(GetControlTargetEip(op));
 }
 
 template <uint8_t Cond, bool IsRel8>
 FORCE_INLINE LogicFlow OpJcc_Rel_Internal(LogicFuncParams) {
-    // 0F 8x: Jcc rel32, 7x: Jcc rel8
-    bool taken = CheckConditionFixed<Cond>(flags_cache);
-    if (taken) {
-        (void)IsRel8;
-        *branch = GetControlTargetEip(op);
-        return LogicFlow::ExitToBranch;
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeControlBuilder builder{{state, gpr, op, utlb}, branch};
+    return b::BuildConditionalBranch(builder, CheckConditionFixed<Cond>(flags_cache),
+                                     [&] { return GetControlTargetEip(op); });
 }
 
 template <typename T, uint8_t Condition, AddrModeSpec Form>
 FORCE_INLINE LogicFlow OpCmovWidth(LogicFuncParams) {
-    // Memory must be read even when the condition is false.
+    const bool taken = CheckConditionFixed<Condition>(flags_cache);
     if constexpr (Form == AddrModeSpec::ModReg) {
-        if (!CheckConditionFixed<Condition>(flags_cache)) return LogicFlow::Continue;
+        if (!taken) return LogicFlow::Continue;
     }
-    const auto value = ReadModRM<T, OpOnTLBMiss::Restart, 1, Form>(state, gpr, op, operand_modrm, utlb);
-    if (!value) return LogicFlow::RestartMemoryOp;
-    if (Form == AddrModeSpec::ModReg || CheckConditionFixed<Condition>(flags_cache))
-        WriteRegGeneric<T>(state, gpr, (operand_modrm >> 3) & 7, *value);
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder<Form> builder{state, gpr, op, utlb};
+    return b::BuildConditionalMove<T>(builder, taken, {operand_modrm}, {uint8_t((operand_modrm >> 3) & 7)});
 }
 
 // Helper for interrupts (Traps/Interrupts - EIP points to next instruction)
@@ -130,10 +123,9 @@ FORCE_INLINE LogicFlow OpLoop_Internal(LogicFuncParams, const Operands& operands
 
 template <typename T>
 FORCE_INLINE LogicFlow OpCallRelative(LogicFuncParams) {
-    if (!Push<T, true>(state, gpr, static_cast<T>(GetCallReturnEip<2>(state, op)), utlb, op))
-        return LogicFlow::RestartMemoryOp;
-    *branch = static_cast<T>(GetControlTargetEip(op));
-    return LogicFlow::ExitToBranch;
+    namespace b = i386::builder;
+    b::NativeControlBuilder builder{{state, gpr, op, utlb}, branch};
+    return b::BuildCallRelative<T>(builder, GetCallReturnEip<2>(state, op), [&] { return GetControlTargetEip(op); });
 }
 
 template <class Operands>
@@ -150,14 +142,9 @@ enum class RetStackAdjustment { None, Immediate };
 
 template <typename T, RetStackAdjustment Adjustment>
 FORCE_INLINE LogicFlow OpReturnNear(LogicFuncParams) {
-    const auto target = Pop<T, true>(state, gpr, utlb, op);
-    if (!target) return LogicFlow::RestartMemoryOp;
-    *branch = *target;
-    if constexpr (Adjustment == RetStackAdjustment::Immediate) {
-        gpr.SetReg(state, ESP, gpr.GetReg(state, ESP) + static_cast<uint16_t>(imm));
-        return LogicFlow::ExitToIndirectBranchWithDataSlot;
-    }
-    return LogicFlow::ExitToIndirectBranch;
+    namespace b = i386::builder;
+    b::NativeControlBuilder builder{{state, gpr, op, utlb}, branch};
+    return b::BuildReturn<T, Adjustment == RetStackAdjustment::Immediate>(builder, uint16_t(imm));
 }
 
 template <RetStackAdjustment Adjustment, class Operands = OperandSpec::Dynamic>

@@ -10,6 +10,7 @@
 #include "../exec_utils.h"
 #include "../ops.h"
 #include "../state.h"
+#include "builder_vector_native.h"
 
 namespace fiberish {
 namespace op {
@@ -112,35 +113,60 @@ FORCE_INLINE bool SseCommitConversionExceptions(EmuState* state, GprCache& gpr, 
     return false;
 }
 
+struct NativeSseConversionBuilder : i386::builder::NativeVectorBuilder {
+    FORCE_INLINE auto ReadConversionDword() const {
+        return ReadModRM<uint32_t, OpOnTLBMiss::Restart>(state, gpr, op, modrm, utlb);
+    }
+
+    template <i386::builder::VectorForm form>
+    FORCE_INLINE LogicFlow ConvertIntToVectorScalar(uint32_t value) const {
+        if constexpr (form == i386::builder::VectorForm::ScalarF64) {
+            const auto destination = simde_mm_castps_pd(ReadVectorReg(VectorReg()));
+            return WriteVectorReg(VectorReg(), simde_mm_castpd_ps(simde_mm_cvtsi32_sd(destination, int32_t(value))));
+        } else {
+            uint32_t exceptions = 0;
+            const auto result = SseInt32ToSingleBits(value, state->ctx.mxcsr, exceptions);
+            if (!SseCommitConversionExceptions(state, gpr, exceptions)) return LogicFlow::ExitOnCurrentEIP;
+            std::memcpy(&state->ctx.xmm[VectorReg()], &result, sizeof(result));
+            return LogicFlow::Continue;
+        }
+    }
+
+    template <i386::builder::VectorForm form, bool truncate>
+    FORCE_INLINE LogicFlow ConvertVectorScalarToInt(simde__m128 source) const {
+        uint32_t exceptions = 0;
+        uint32_t result;
+        if constexpr (form == i386::builder::VectorForm::ScalarF64) {
+            uint64_t bits;
+            std::memcpy(&bits, &source, sizeof(bits));
+            result = SseFloatBitsToInt32<52, 11>(bits, state->ctx.mxcsr, truncate, exceptions);
+        } else {
+            uint32_t bits;
+            std::memcpy(&bits, &source, sizeof(bits));
+            result = SseFloatBitsToInt32<23, 8>(bits, state->ctx.mxcsr, truncate, exceptions);
+        }
+        if (!SseCommitConversionExceptions(state, gpr, exceptions)) return LogicFlow::ExitOnCurrentEIP;
+        return WriteVectorGpr(VectorReg(), result);
+    }
+};
+
+FORCE_INLINE LogicFlow InvalidSseConversion(EmuState* state, GprCache& gpr) {
+    state->fault_vector = 6;
+    if (!gpr.WithCanonical(state, [&] { return state->hooks.on_invalid_opcode(state); }))
+        state->status = EmuStatus::Fault;
+    return LogicFlow::ExitOnCurrentEIP;
+}
+
 template <class Operands>
 FORCE_INLINE LogicFlow OpCvt_2AWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 2A: CVTPI2PS (MMX) / CVTSI2SS (F3) / CVTSI2SD (F2)
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    simde__m128* dest_ptr = &state->ctx.xmm[reg];
-
-    auto val_res = ReadModRM<uint32_t, OpOnTLBMiss::Restart>(state, gpr, op, operand_modrm, utlb);
-    if (!val_res) return LogicFlow::RestartMemoryOp;
-    int32_t val = (int32_t)*val_res;
-
-    if (operands.ReadPrefixes(op).flags.repne) {
-        // F2: CVTSI2SD
-        simde__m128d dest_pd = simde_mm_castps_pd(*dest_ptr);
-        simde__m128d res = simde_mm_cvtsi32_sd(dest_pd, val);
-        *dest_ptr = simde_mm_castpd_ps(res);
-    } else if (operands.ReadPrefixes(op).flags.rep) {
-        // F3: CVTSI2SS
-        uint32_t exceptions = 0;
-        const uint32_t result = SseInt32ToSingleBits(*val_res, state->ctx.mxcsr, exceptions);
-        if (!SseCommitConversionExceptions(state, gpr, exceptions)) return LogicFlow::ExitOnCurrentEIP;
-        std::memcpy(dest_ptr, &result, sizeof(result));
-    } else {
-        state->fault_vector = 6;
-        if (!gpr.WithCanonical(state, [&] { return state->hooks.on_invalid_opcode(state); })) {
-            state->status = EmuStatus::Fault;
-        }
-        return LogicFlow::ExitOnCurrentEIP;
-    }
-    return LogicFlow::Continue;
+    using i386::builder::VectorForm;
+    NativeSseConversionBuilder builder{{state, gpr, op, utlb, operand_modrm}};
+    const auto prefixes = operands.ReadPrefixes(op).flags;
+    if (prefixes.repne) return i386::builder::BuildIntToVectorScalar<VectorForm::ScalarF64>(builder);
+    if (prefixes.rep) return i386::builder::BuildIntToVectorScalar<VectorForm::ScalarF32>(builder);
+    // The original opcode path attempts the integer read before reporting #UD.
+    if (!builder.ReadConversionDword()) return builder.RestartVectorRead();
+    return InvalidSseConversion(state, gpr);
 }
 
 FORCE_INLINE LogicFlow OpCvt_2A(LogicFuncParams) {
@@ -149,39 +175,12 @@ FORCE_INLINE LogicFlow OpCvt_2A(LogicFuncParams) {
 
 template <bool Truncate, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpCvtScalarToInt32(LogicFuncParams, const Operands& operands = {}) {
-    uint32_t addr = 0;
-    if (operand_modrm < 0xC0) addr = ComputeLinearAddress(state, gpr, op);
-    uint32_t result = 0, exceptions = 0;
-    if (operands.ReadPrefixes(op).flags.repne) {  // F2: CVT[T]SD2SI
-        uint64_t bits;
-        if (operand_modrm >= 0xC0) {
-            std::memcpy(&bits, &state->ctx.xmm[operand_modrm & 7], sizeof(bits));
-        } else {
-            auto value = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!value) return LogicFlow::RestartMemoryOp;
-            bits = *value;
-        }
-        result = SseFloatBitsToInt32<52, 11>(bits, state->ctx.mxcsr, Truncate, exceptions);
-    } else if (operands.ReadPrefixes(op).flags.rep) {  // F3: CVT[T]SS2SI
-        uint32_t bits;
-        if (operand_modrm >= 0xC0) {
-            std::memcpy(&bits, &state->ctx.xmm[operand_modrm & 7], sizeof(bits));
-        } else {
-            auto value = ReadMem<uint32_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!value) return LogicFlow::RestartMemoryOp;
-            bits = *value;
-        }
-        result = SseFloatBitsToInt32<23, 8>(bits, state->ctx.mxcsr, Truncate, exceptions);
-    } else {
-        state->fault_vector = 6;
-        if (!gpr.WithCanonical(state, [&] { return state->hooks.on_invalid_opcode(state); })) {
-            state->status = EmuStatus::Fault;
-        }
-        return LogicFlow::ExitOnCurrentEIP;
-    }
-    if (!SseCommitConversionExceptions(state, gpr, exceptions)) return LogicFlow::ExitOnCurrentEIP;
-    gpr.SetReg(state, (operand_modrm >> 3) & 7, result);
-    return LogicFlow::Continue;
+    using i386::builder::VectorForm;
+    NativeSseConversionBuilder builder{{state, gpr, op, utlb, operand_modrm}};
+    const auto prefixes = operands.ReadPrefixes(op).flags;
+    if (prefixes.repne) return i386::builder::BuildVectorScalarToInt<VectorForm::ScalarF64, Truncate>(builder);
+    if (prefixes.rep) return i386::builder::BuildVectorScalarToInt<VectorForm::ScalarF32, Truncate>(builder);
+    return InvalidSseConversion(state, gpr);
 }
 
 #define FIBERCPU_BIND_OPS_SSE_CVT_IMPL_0
@@ -190,64 +189,13 @@ FORCE_INLINE LogicFlow OpCvtScalarToInt32(LogicFuncParams, const Operands& opera
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpCvt_5AWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 5A: CVTPS2PD / CVTPD2PS (66) / CVTSD2SS (F2) / CVTSS2SD (F3)
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    simde__m128* dest_ptr = &state->ctx.xmm[reg];
-
-    if (operands.ReadPrefixes(op).flags.opsize) {
-        // 66: CVTPD2PS (xmm/m128 -> xmm)
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        simde__m128d src_pd = simde_mm_castps_pd(*src_res);
-        *dest_ptr = simde_mm_cvtpd_ps(src_pd);
-
-    } else if (operands.ReadPrefixes(op).flags.repne) {
-        // F2: CVTSD2SS (xmm/m64 -> xmm)
-        simde__m128d src_pd;
-        if ((operand_modrm >> 6) == 3) {
-            src_pd = simde_mm_castps_pd(state->ctx.xmm[operand_modrm & 7]);
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto val_res = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!val_res) return LogicFlow::RestartMemoryOp;
-            src_pd = simde_mm_set_sd(*(double*)&(*val_res));
-        }
-        *dest_ptr = simde_mm_cvtsd_ss(*dest_ptr, src_pd);
-
-    } else if (operands.ReadPrefixes(op).flags.rep) {
-        // F3: CVTSS2SD (xmm/m32 -> xmm)
-        simde__m128 src_ss;
-        if ((operand_modrm >> 6) == 3) {
-            src_ss = state->ctx.xmm[operand_modrm & 7];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto val_res = ReadMem<uint32_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!val_res) return LogicFlow::RestartMemoryOp;
-            src_ss = simde_mm_set_ss(*(float*)&(*val_res));
-        }
-
-        simde__m128d dest_pd = simde_mm_castps_pd(*dest_ptr);
-        simde__m128d res = simde_mm_cvtss_sd(dest_pd, src_ss);
-        *dest_ptr = simde_mm_castpd_ps(res);
-
-    } else {
-        // 0F: CVTPS2PD (xmm/m64 -> xmm)
-        simde__m128 src;
-        if ((operand_modrm >> 6) == 3) {
-            src = state->ctx.xmm[operand_modrm & 7];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto val_res = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!val_res) return LogicFlow::RestartMemoryOp;
-            uint64_t val = *val_res;
-            uint32_t v0 = (uint32_t)val;
-            uint32_t v1 = (uint32_t)(val >> 32);
-            src = simde_mm_set_ps(0.0f, 0.0f, *(float*)&v1, *(float*)&v0);
-        }
-        simde__m128d res = simde_mm_cvtps_pd(src);
-        *dest_ptr = simde_mm_castpd_ps(res);
-    }
-    return LogicFlow::Continue;
+    using i386::builder::VectorConversion;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    const auto prefixes = operands.ReadPrefixes(op).flags;
+    if (prefixes.opsize) return i386::builder::BuildVectorConvert<VectorConversion::PackedDoubleToSingle>(builder);
+    if (prefixes.repne) return i386::builder::BuildVectorConvert<VectorConversion::ScalarDoubleToSingle>(builder);
+    if (prefixes.rep) return i386::builder::BuildVectorConvert<VectorConversion::ScalarSingleToDouble>(builder);
+    return i386::builder::BuildVectorConvert<VectorConversion::PackedSingleToDouble>(builder);
 }
 
 FORCE_INLINE LogicFlow OpCvt_5A(LogicFuncParams) {
@@ -303,24 +251,8 @@ FORCE_INLINE LogicFlow OpCvt_E6WithOperands(LogicFuncParams, const Operands& ope
         std::memcpy(dest_ptr, result, sizeof(result));
 
     } else if (operands.ReadPrefixes(op).flags.rep) {
-        // F3: CVTDQ2PD (xmm/m64 -> xmm)
-        simde__m128i isrc;
-        if ((operand_modrm >> 6) == 3) {
-            // Register: cast float to int
-            simde__m128 src = state->ctx.xmm[operand_modrm & 7];
-            isrc = simde_mm_castps_si128(src);
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto val_res = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!val_res) return LogicFlow::RestartMemoryOp;
-            uint64_t val = *val_res;
-            uint32_t v0 = (uint32_t)val;
-            uint32_t v1 = (uint32_t)(val >> 32);
-            isrc = simde_mm_set_epi32(0, 0, v1, v0);
-        }
-
-        simde__m128d res = simde_mm_cvtepi32_pd(isrc);
-        *dest_ptr = simde_mm_castpd_ps(res);
+        i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+        return i386::builder::BuildVectorConvert<i386::builder::VectorConversion::DwordsToPackedDouble>(builder);
 
     } else if (operands.ReadPrefixes(op).flags.repne) {
         // F2: CVTPD2DQ (xmm/m128 -> xmm)

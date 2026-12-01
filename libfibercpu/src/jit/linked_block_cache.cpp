@@ -1,13 +1,11 @@
 #include "jit/linked_block_cache.h"
 
-#include "jit/block_recipe.h"
-#include "jit/linked_block_cache_host.h"
+#include "jit/block_cache_kernels.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
-#include <type_traits>
 
 namespace fiberish {
 namespace {
@@ -61,8 +59,7 @@ bool TryLinkedPageRegion(EmuState& state, BasicBlock& root, block_recipe::BlockK
         bool matching = true;
         for (size_t i = 0; i < plans.size(); ++i) {
             auto& plan = plans[i];
-            if (!block_recipe::PlanBlock(state, *entries[i].block, true, plan) ||
-                plan.Key(true) != *region.members[i].key) {
+            if (!block_recipe::PlanBlock(state, *entries[i].block, plan) || plan.Key() != *region.members[i].key) {
                 matching = false;
                 break;
             }
@@ -82,9 +79,10 @@ bool TryLinkedPageRegion(EmuState& state, BasicBlock& root, block_recipe::BlockK
 }  // namespace
 
 bool LinkedBlockCacheEnabled() {
+    if (linked_cache_entries.empty()) return false;
     static const bool enabled = [] {
         const auto* value = std::getenv("FIBERCPU_LINKED_BLOCK_CACHE");
-        return (!value || std::string_view(value) != "0") && LinkedBlockCacheHostCPU() == linked_cache_cpu;
+        return !value || std::string_view(value) != "0";
     }();
     return enabled;
 }
@@ -100,9 +98,12 @@ bool LinkedPageRegionsEnabled() {
 
 bool TryLinkedBlockCache(EmuState& state, BasicBlock& block) {
     if (!LinkedBlockCacheEnabled() || !block_recipe::CanPromoteBlock(state, block)) return false;
+    const auto revision = block.invalidation_revision;
     block_recipe::Plan plan;
-    if (!block_recipe::PlanBlock(state, block, true, plan)) return false;
-    const auto key = plan.Key(true);
+    if (!block_recipe::PlanBlock(state, block, plan) || !block_recipe::CanPromoteBlock(state, block) ||
+        block.invalidation_revision != revision)
+        return false;
+    const auto key = plan.Key();
     if (TryLinkedPageRegion(state, block, key)) return true;
     const auto found = std::ranges::lower_bound(linked_cache_entries, key, {}, &LinkedBlockEntry::key);
     if (found == std::ranges::end(linked_cache_entries) || found->key != key) return false;

@@ -153,12 +153,11 @@ sequences in one handler. The MMU invalidates cached blocks when a guest
 write changes their code pages.
 [Superopcodes](docs/superopcode-design.md) · [MMU lifecycle](docs/mmu-lifecycle-model.md)
 
-The default native build runs the interpreter without a host JIT. The optional
-LLVM block JIT requires native macOS arm64 with upstream Clang. LLVM-enabled
-builds run in region mode by default. Guest code generation, such as V8 writing
-IA-32 machine code, operates on guest memory and uses the MMU's code
+The default build runs the interpreter. Native IA-32 builds can compile and
+link an offline Block Cache generated from workload profiles. Guest code
+generation, such as V8 writing IA-32 machine code, uses the MMU's code
 invalidation path.
-[Instruction specialization and LLVM JIT](docs/instruction-specialization.txt)
+[Instruction specialization and offline Block Cache](docs/instruction-specialization.txt)
 
 Production builds on ARM64 enable guest GPR pinning when Clang passes the
 handler ABI probe. The default leaves pinning off on x86-64 and WebAssembly.

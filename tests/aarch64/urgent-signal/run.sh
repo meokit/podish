@@ -35,7 +35,6 @@ PY
 
 cd "$source"
 PODISH_INGRESS_CODE="$output.bin" PODISH_INGRESS_MEASUREMENT="$output" \
-    FIBERCPU_LLVM_JIT="${FIBERCPU_LLVM_JIT:-0}" \
     dotnet test Fiberish.Tests/Fiberish.Tests.csproj -c Release --nologo \
     -p:FiberGuestI386=false -p:FiberAArch64Smp=true -p:FiberishSkipNativeBuild=true \
     -p:NativeBuildDir="$native" --filter 'FullyQualifiedName~UrgentIngressFirstSignalInstructionBenchmark'

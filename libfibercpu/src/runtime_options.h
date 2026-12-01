@@ -12,8 +12,8 @@
 
 namespace fiberish {
 
-enum class JitMode { Off, Generic, Exact, Region, LegacyProfile, Profile };
-struct WeightedProfile;
+enum class JitMode { Off, Exact, Region, Profile };
+struct BlockCacheProfile;
 
 struct ArmInstructionProfile {
     std::mutex mutex;
@@ -29,14 +29,7 @@ struct CpuRunOptions {
     size_t block_cache_bytes = 0;
     std::optional<JitMode> jit_mode;
     std::optional<uint16_t> hot_threshold;
-    std::shared_ptr<WeightedProfile> profile;
-};
-
-struct SharedJitOptions {
-    std::optional<unsigned> workers;
-    std::optional<std::string_view> pipeline;
-    std::optional<bool> fold_operand_loads;
-    size_t arena_bytes = 0;
+    std::shared_ptr<BlockCacheProfile> profile;
 };
 
 }  // namespace fiberish
