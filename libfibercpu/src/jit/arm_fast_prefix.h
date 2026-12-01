@@ -26,6 +26,10 @@
 #include "mem/page_region.h"
 #include "mem/tlb.h"
 
+#if defined(__aarch64__) && defined(__APPLE__)
+#include <asmjit/a64.h>
+#endif
+
 namespace fiberish::arm_jit {
 
 void TraceFastCode(uint64_t pc, uintptr_t address, size_t bytes, size_t members);
@@ -149,16 +153,16 @@ inline bool FastArmSamePageLinksEnabled() {
 #if defined(__aarch64__) && defined(__APPLE__) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) && \
     !FIBERCPU_AARCH64_MICRO_TLB && FIBERCPU_AARCH64_PIN_COUNT >= 2 && FIBERCPU_AARCH64_PIN_COUNT <= 3
 
+namespace a64 = asmjit::a64;
+
 // The preserve_none handler ABI carries State, slot, budget, NZCV and
 // the pinned operands in consecutive registers starting at x20.
 class FastArmPrefix {
-public:
     struct DirectBranch {
-        size_t word;
+        size_t offset;
         uintptr_t target;
     };
 
-private:
     using BasicBlock = aarch64::detail::BasicBlock;
     using DecodedOp = aarch64::detail::DecodedOp;
     using Instruction = aarch64::DecodedInstruction;
@@ -186,6 +190,7 @@ private:
         bool flags_live;
         unsigned slot_offset;
         size_t branch;
+        asmjit::Label label;
         size_t member = 0;
         bool leave = false;
         bool link = false;
@@ -201,17 +206,12 @@ private:
     };
 
     struct MemberCode {
-        size_t check = 0;
-        size_t body = 0;
-    };
-
-    struct Jump {
-        size_t branch;
-        size_t member;
+        asmjit::Label check;
+        asmjit::Label body;
     };
 
     struct RegisterLoad {
-        size_t word;
+        size_t offset;
         unsigned guest;
         unsigned host;
     };
@@ -233,59 +233,72 @@ private:
     bool uses_flags_ = false;
     bool updates_flags_ = false;
     std::optional<bool> translated_write_;
-    std::vector<uint32_t> words_;
+    struct EmissionError : asmjit::ErrorHandler {
+        bool failed = false;
+        void handle_error(asmjit::Error, const char*, asmjit::BaseEmitter*) override { failed = true; }
+    } error_;
+    asmjit::CodeHolder code_;
+    a64::Assembler assembler_;
     std::vector<Exit> exits_;
     std::span<const BasicBlock* const> members_;
     std::vector<MemberCode> member_code_;
-    std::vector<Jump> jumps_;
-    std::vector<std::pair<size_t, uintptr_t>> literals_;
+    std::vector<std::pair<asmjit::Label, uintptr_t>> literals_;
     std::vector<DirectBranch> direct_branches_;
     size_t member_ = 0;
     const BasicBlock* prefix_ = nullptr;
     std::optional<RegisterLoad> last_register_load_;
 
-    void Emit(uint32_t word) { words_.push_back(word); }
+    static a64::Gp X(unsigned reg) { return reg == zr ? a64::xzr : a64::x(reg); }
+    static a64::Gp W(unsigned reg) { return reg == zr ? a64::wzr : a64::w(reg); }
+    static a64::Gp Gpr(unsigned reg, unsigned width) { return width == 64 ? X(reg) : W(reg); }
+    static a64::Mem Mem(unsigned base, int32_t bytes = 0) { return a64::ptr(X(base), bytes); }
 
-    void LoadX(unsigned rt, unsigned base, unsigned bytes) {
-        assert(bytes % 8 == 0 && bytes / 8 < 4096);
-        Emit(0xf9400000 | ((bytes / 8) << 10) | (base << 5) | rt);
+    std::span<const uint8_t> Code() const {
+        if (error_.failed || code_.has_unresolved_fixups() || code_.has_reloc_entries()) return {};
+        const auto& buffer = code_.text_section()->buffer();
+        return {buffer.data(), buffer.size()};
     }
 
-    void StoreX(unsigned rt, unsigned base, unsigned bytes) {
-        assert(bytes % 8 == 0 && bytes / 8 < 4096);
-        Emit(0xf9000000 | ((bytes / 8) << 10) | (base << 5) | rt);
-    }
+    void LoadX(unsigned rt, unsigned base, unsigned bytes) { assembler_.ldr(X(rt), Mem(base, bytes)); }
+
+    void StoreX(unsigned rt, unsigned base, unsigned bytes) { assembler_.str(X(rt), Mem(base, bytes)); }
 
     void AddX(unsigned dest, unsigned src, int64_t displacement) {
         if (!displacement) {
-            if (dest != src) Emit(0xaa0003e0 | (src << 16) | dest);
+            if (dest != src) assembler_.mov(X(dest), X(src));
             return;
         }
-        auto magnitude = static_cast<uint64_t>(displacement < 0 ? -displacement : displacement);
-        const uint32_t instruction = displacement < 0 ? 0xd1000000 : 0x91000000;
+        const bool subtract = displacement < 0;
+        auto magnitude = uint64_t(subtract ? -displacement : displacement);
+        const auto emit = [&](uint64_t amount, unsigned shift) {
+            if (subtract)
+                assembler_.sub(X(dest), X(src), asmjit::imm(amount), a64::lsl(shift));
+            else
+                assembler_.add(X(dest), X(src), asmjit::imm(amount), a64::lsl(shift));
+        };
         if (magnitude > 4095) {
-            assert((magnitude >> 12) < 4096);
-            Emit(instruction | (1 << 22) | ((magnitude >> 12) << 10) | (src << 5) | dest);
+            emit(magnitude >> 12, 12);
             magnitude &= 4095;
             if (!magnitude) return;
             src = dest;
         }
-        Emit(instruction | (magnitude << 10) | (src << 5) | dest);
+        emit(magnitude, 0);
     }
 
     void LoadRegister(unsigned guest, unsigned host) {
-        if (last_register_load_ && last_register_load_->word + 1 == words_.size()) {
-            const auto [word, previous_guest, previous_host] = *last_register_load_;
+        if (last_register_load_ && last_register_load_->offset + 4 == assembler_.offset()) {
+            const auto [offset, previous_guest, previous_host] = *last_register_load_;
             if (guest == previous_guest + 1 || previous_guest == guest + 1) {
                 const auto lower = std::min(guest, previous_guest);
                 const auto first = guest == lower ? host : previous_host;
                 const auto second = guest == lower ? previous_host : host;
-                words_[word] = 0xa9400000 | (lower << 15) | (second << 10) | (state << 5) | first;
+                if (assembler_.set_offset(offset) != asmjit::Error::kOk) error_.failed = true;
+                assembler_.ldp(X(first), X(second), Mem(state, lower * sizeof(uint64_t)));
                 last_register_load_.reset();
                 return;
             }
         }
-        last_register_load_ = RegisterLoad{words_.size(), guest, host};
+        last_register_load_ = RegisterLoad{assembler_.offset(), guest, host};
         LoadX(host, state, guest * sizeof(uint64_t));
     }
 
@@ -317,85 +330,112 @@ private:
             constexpr unsigned base = offsetof(aarch64::State, v) / sizeof(aarch64::Vector128);
             constexpr unsigned padding = offsetof(aarch64::State, v) % sizeof(aarch64::Vector128);
             if constexpr (padding) AddX(page, state, padding);
-            Emit(0x3dc00000 | ((base + guest) << 10) | ((padding ? page : state) << 5) | host);
+            assembler_.ldr(a64::q(host), Mem(padding ? page : state, (base + guest) * 16));
         }
         return host;
     }
 
-    struct NativeVectorBuilder {
-        FastArmPrefix& emitter;
-        uint32_t word;
-
-        void read_vector(unsigned field, unsigned guest) {
-            word = Operand(word, field, emitter.VectorRegister(guest, true));
-        }
-        void read_gpr(unsigned field, unsigned guest) { word = Operand(word, field, emitter.Register(guest, true)); }
-        void write_vector(unsigned guest, bool read) {
-            word = Operand(word, 0, emitter.VectorRegister(guest, read, true));
-        }
-        void write_gpr(unsigned guest) { word = Operand(word, 0, emitter.Destination(guest)); }
-        void finish() { emitter.Emit(word); }
-    };
-
     void PrepareFlags() {
         uses_flags_ = true;
-        if (!flags_live_) Emit(0xd51b4200 | nzcv);  // msr nzcv, x23
+        if (!flags_live_) assembler_.msr(asmjit::imm(a64::Predicate::SysReg::kNZCV), X(nzcv));
         flags_live_ = true;
     }
 
     void Constant(unsigned reg, uint64_t value) {
-        Emit(0xd2800000 | (uint32_t(value & 0xffff) << 5) | reg);
-        for (unsigned half = 1; half < 4; ++half) {
-            const auto part = uint32_t((value >> (16 * half)) & 0xffff);
-            if (part) Emit(0xf2800000 | (half << 21) | (part << 5) | reg);
+        assembler_.movz(X(reg), asmjit::imm(value & 0xffff));
+        for (unsigned shift = 16; shift < 64; shift += 16) {
+            const auto part = (value >> shift) & 0xffff;
+            if (part) assembler_.movk(X(reg), asmjit::imm(part), a64::lsl(shift));
         }
     }
 
     void Literal(unsigned reg, uintptr_t value) {
-        literals_.emplace_back(words_.size(), value);
-        Emit(0x58000000 | reg);
+        const auto label = assembler_.new_label();
+        literals_.emplace_back(label, value);
+        assembler_.ldr(X(reg), a64::ptr(label));
     }
 
     void FinishLiterals() {
         if (literals_.empty()) return;
-        if (words_.size() & 1) Emit(0xd503201f);
-        for (const auto& [use, value] : literals_) {
-            words_[use] |= uint32_t(words_.size() - use) << 5;
-            Emit(uint32_t(value));
-            Emit(uint32_t(value >> 32));
+        if (assembler_.offset() % 8) assembler_.nop();
+        for (const auto& [label, value] : literals_) {
+            assembler_.bind(label);
+            assembler_.embed_uint64(value);
         }
     }
 
-    static uint32_t Operand(uint32_t word, unsigned position, unsigned reg) {
-        return (word & ~(31u << position)) | (reg << position);
+    struct ConditionBranch {
+        enum class Kind { Always, Flags, Zero, Bit } kind = Kind::Always;
+        unsigned operand = 0;
+        unsigned bit = 0;
+        bool nonzero = false;
+        unsigned width = 64;
+    };
+
+    void Branch(ConditionBranch condition, asmjit::Label target) {
+        using enum ConditionBranch::Kind;
+        const auto reg = Gpr(condition.operand, condition.width);
+        switch (condition.kind) {
+            case Always:
+                assembler_.b(target);
+                break;
+            case Flags:
+                assembler_.b(asmjit::arm::CondCode(condition.operand + 2), target);
+                break;
+            case Zero:
+                if (condition.nonzero)
+                    assembler_.cbnz(reg, target);
+                else
+                    assembler_.cbz(reg, target);
+                break;
+            case Bit:
+                if (condition.nonzero)
+                    assembler_.tbnz(reg, asmjit::imm(condition.bit), target);
+                else
+                    assembler_.tbz(reg, asmjit::imm(condition.bit), target);
+                break;
+        }
+    }
+
+    asmjit::Label Jump(ConditionBranch condition) {
+        const auto label = assembler_.new_label();
+        Branch(condition, label);
+        return label;
+    }
+
+    static ConditionBranch Zero(unsigned reg, bool nonzero = false, unsigned width = 64) {
+        return {ConditionBranch::Kind::Zero, reg, 0, nonzero, width};
+    }
+
+    static ConditionBranch Bit(unsigned reg, unsigned bit, bool nonzero = false) {
+        return {ConditionBranch::Kind::Bit, reg, bit, nonzero, bit < 32 ? 32u : 64u};
     }
 
 #include "jit/arm_fast_control_builder.inc"
 #include "jit/arm_fast_integer_builder.inc"
 
-    void Check(unsigned offset, uint32_t condition) {
-        exits_.push_back({written_, flags_dirty_, offset, words_.size(), member_});
-        Emit(condition);
+    void Check(unsigned offset, ConditionBranch condition) {
+        const auto branch = assembler_.offset();
+        const auto label = Jump(condition);
+        exits_.push_back({written_, flags_dirty_, offset, branch, label, member_});
     }
 
     void LowBits(unsigned dest, unsigned src, unsigned size) {
-        Emit(0x92400000 | ((size - 1) << 10) | (src << 5) | dest);
+        assembler_.and_(X(dest), X(src), asmjit::imm((uint64_t{1} << size) - 1));
     }
 
-    void ShiftPage(unsigned dest, unsigned src, unsigned shift) {
-        Emit(0xd340fc00 | (shift << 16) | (src << 5) | dest);
-    }
+    void ShiftPage(unsigned dest, unsigned src, unsigned shift) { assembler_.lsr(X(dest), X(src), asmjit::imm(shift)); }
 
     void PrepareMemory(unsigned offset, bool write) {
         uses_memory_ = true;
         if (!flat_loaded_) {
             if (members_.empty()) LoadX(flat, state, offsetof(aarch64::State, arm_flat_tlb));
-            Check(offset, 0xb4000000 | flat);
+            Check(offset, Zero(flat));
             flat_loaded_ = true;
         }
         if (write && !checked_monitor_) {
-            Emit(0x39400000 | (offsetof(aarch64::State, exclusive_size) << 10) | (state << 5) | temp);
-            Check(offset, 0x35000000 | temp);
+            assembler_.ldrb(W(temp), Mem(state, offsetof(aarch64::State, exclusive_size)));
+            Check(offset, Zero(temp, true, 32));
             checked_monitor_ = true;
         }
     }
@@ -403,21 +443,21 @@ private:
     void ValidateSp(unsigned offset, unsigned base) {
         if (!checked_sp_) {
             LowBits(page, base, 4);
-            Check(offset, 0xb5000000 | page);
+            Check(offset, Zero(page, true));
             checked_sp_ = true;
         }
     }
 
     void ValidateLowAddress(unsigned offset, unsigned source, unsigned alignment) {
         const auto low = std::countr_zero(alignment);
-        Emit(0x92400000 | (32 << 16) | ((31 + low) << 10) | (source << 5) | page);
-        Check(offset, 0xb5000000 | page);
+        assembler_.and_(X(page), X(source), asmjit::imm(0xffffffff00000000ULL | ((uint64_t{1} << low) - 1)));
+        Check(offset, Zero(page, true));
     }
 
     void Translate(unsigned offset, bool write, bool checked_range = false, unsigned source = address) {
         if (!checked_range) {
             ShiftPage(temp, source, 32);
-            Check(offset, 0xb5000000 | temp);
+            Check(offset, Zero(temp, true));
         }
         ShiftPage(page, source, 12);
         if (write && !store_table_loaded_) {
@@ -425,15 +465,15 @@ private:
             store_table_loaded_ = true;
         }
         const auto table = write ? store_table : flat;
-        Emit(0xf8607800 | (page << 16) | (table << 5) | temp);  // ldr x17, [table, page, lsl #3]
-        Check(offset, 0xb4000000 | temp);
+        assembler_.ldr(X(temp), a64::ptr(X(table), X(page), a64::lsl(3)));
+        Check(offset, Zero(temp));
     }
 
     void ValidateSpan(unsigned offset, unsigned bytes, unsigned source = address) {
         if (bytes <= 1) return;
         LowBits(temp, source, 12);
         AddX(temp, temp, bytes - 1);
-        Check(offset, 0x37600000 | temp);  // tbnz x17, #12
+        Check(offset, Bit(temp, 12, true));
     }
 
     bool ReusePage() const { return members_.size() <= 1 && FastArmPageReuseEnabled(); }
@@ -442,23 +482,21 @@ private:
         if (!ReusePage()) return;
         if (keep) {
             // Sign-independent page base with zero offset bits.
-            Emit(0x92400000 | (52 << 16) | (51 << 10) | (source << 5) | region_table);
+            assembler_.and_(X(region_table), X(source), asmjit::imm(~uint64_t{0xfff}));
             translated_write_ = write;
         } else {
             translated_write_.reset();
         }
     }
 
-    std::optional<size_t> TryRememberedPage(bool write, unsigned bytes, unsigned source) {
+    std::optional<asmjit::Label> TryRememberedPage(bool write, unsigned bytes, unsigned source) {
         if (translated_write_ != write) return {};
-        Emit(0xca000000 | (region_table << 16) | (source << 5) | page);
+        assembler_.eor(X(page), X(source), X(region_table));
         // Zero means both the page and transfer alignment match. A page-
         // aligned base makes the low bits of the XOR the raw offset bits.
         const auto align = std::countr_zero(bytes);
-        Emit(0x92400000 | (52 << 16) | ((51 + align) << 10) | (page << 5) | page);
-        const auto match = words_.size();
-        Emit(0xb4000000 | page);
-        return match;
+        assembler_.and_(X(page), X(page), asmjit::imm(~uint64_t{0xfff} | ((uint64_t{1} << align) - 1)));
+        return Jump(Zero(page));
     }
 
     bool NextMayReuse(const BasicBlock& block, const DecodedOp* current, bool write) const {
@@ -475,6 +513,7 @@ private:
     }
 
 #include "jit/arm_fast_memory_builder.inc"
+#include "jit/arm_fast_vector_builder.inc"
 
     void Spill(uint64_t live, bool flags_live) {
         auto dirty = uint32_t(live) & ~pin_mask;
@@ -482,7 +521,7 @@ private:
             const unsigned guest = std::countr_zero(dirty);
             dirty &= dirty - 1;
             if (guest < 31 && (dirty & (uint32_t{1} << (guest + 1)))) {
-                Emit(0xa9000000 | (guest << 15) | (regs_[guest + 1] << 10) | (state << 5) | regs_[guest]);
+                assembler_.stp(X(regs_[guest]), X(regs_[guest + 1]), Mem(state, guest * 8));
                 dirty &= dirty - 1;
             } else {
                 StoreX(regs_[guest], state, guest * 8);
@@ -494,9 +533,9 @@ private:
         for (; vectors; vectors &= vectors - 1) {
             constexpr unsigned base = offsetof(aarch64::State, v) / sizeof(aarch64::Vector128);
             const unsigned guest = std::countr_zero(vectors);
-            Emit(0x3d800000 | ((base + guest) << 10) | ((padding ? region_table : state) << 5) | vectors_[guest]);
+            assembler_.str(a64::q(vectors_[guest]), Mem(padding ? region_table : state, (base + guest) * 16));
         }
-        if (flags_live) Emit(0xd53b4200 | nzcv);  // mrs x23, nzcv
+        if (flags_live) assembler_.mrs(X(nzcv), asmjit::imm(a64::Predicate::SysReg::kNZCV));
     }
 
     void Tail(uint64_t dirty, bool flags_live, unsigned offset) {
@@ -507,12 +546,7 @@ private:
         }
         AddX(slot, slot, offset);
         LoadX(temp, slot, 0);
-        Emit(0xd61f0000 | (temp << 5));
-    }
-
-    void PatchForward(size_t branch) {
-        const auto delta = uint32_t(words_.size() - branch);
-        words_[branch] |= words_[branch] == 0x14000000 ? delta : delta << 5;
+        assembler_.br(X(temp));
     }
 
     template <class EmitTail>
@@ -522,35 +556,30 @@ private:
         const Exit* last = nullptr;
         for (const auto& exit : exits_) {
             const bool reuse = share && last && exit.SharesTail(*last);
-            if (!reuse) target = words_.size();
-            const auto branch = words_[exit.branch];
-            const auto displacement = uint32_t(target - exit.branch);
-            if (displacement >= (1 << 13)) return false;
-            words_[exit.branch] |= branch == 0x14000000 ? displacement : displacement << 5;
+            if (!reuse) target = assembler_.offset();
+            if (target - exit.branch >= (1 << 15)) return false;
+            if (code_.bind_label(exit.label, code_.text_section()->section_id(), target) != asmjit::Error::kOk)
+                return false;
             if (!reuse) emit_tail(exit);
             last = &exit;
         }
         return true;
     }
 
-    std::pair<size_t, size_t> LoadLinkHeader(unsigned target_reg) {
-        Emit(0xa9400000 | (flat << 10) | (address << 5) | temp);
-        const size_t invalid = words_.size();
-        Emit(0xb6680000 | temp);  // tbz metadata, #45
+    std::pair<asmjit::Label, asmjit::Label> LoadLinkHeader(unsigned target_reg) {
+        assembler_.ldp(X(temp), X(flat), Mem(address));
+        const auto invalid = Jump(Bit(temp, 45));
         if (target_reg == 32) return {invalid, invalid};
         LowBits(region_table, temp, 39);
-        Emit(0xca000000 | (target_reg << 16) | (region_table << 5) | region_table);
-        const size_t wrong_pc = words_.size();
-        Emit(0xb5000000 | region_table);
-        return {invalid, wrong_pc};
+        assembler_.eor(X(region_table), X(region_table), X(target_reg));
+        return {invalid, Jump(Zero(region_table, true))};
     }
 
     void TailLinked(uint64_t dirty, bool flags_live, unsigned offset, uint64_t target, unsigned refund,
                     unsigned target_reg = 32, uint64_t return_pc = 0, bool fallthrough = false) {
         const auto available = refund ? page : budget;
         if (refund) AddX(available, budget, refund);
-        const size_t budget_miss = words_.size();
-        Emit(0xb7f80000 | available);  // tbnz remaining, #63
+        const auto budget_miss = Jump(Bit(available, 63, true));
         LoadX(address, slot, offset + (fallthrough ? 0 : sizeof(DecodedOp)) + sizeof(uint64_t));
         const bool indirect = target_reg != 32;
         if (!indirect && !FastArmBoundLinksEnabled()) {
@@ -560,61 +589,54 @@ private:
         auto [invalid, wrong_pc] = LoadLinkHeader(target_reg);
         auto no_cache = budget_miss;
         if (indirect && (reglink_ || FastArmIndirectCacheEnabled())) {
-            const auto hit = words_.size();
-            Emit(0x14000000);
-            PatchForward(invalid);
-            PatchForward(wrong_pc);
+            const auto hit = Jump({});
+            assembler_.bind(invalid);
+            if (wrong_pc != invalid) assembler_.bind(wrong_pc);
             LoadX(address, state, offsetof(aarch64::State, active_run));
             LoadX(address, address, offsetof(aarch64::detail::RunFrame, indirect_targets));
-            no_cache = words_.size();
-            Emit(0xb4000000 | address);
+            no_cache = Jump(Zero(address));
             constexpr auto index_high = 2 + aarch64::detail::IndirectBranchCache::IndexBits - 1;
-            Emit(0xd3400000 | (2 << 16) | (index_high << 10) | (target_reg << 5) | region_table);
-            Emit(0xf8607800 | (region_table << 16) | (address << 5) | address);
+            assembler_.ubfm(X(region_table), X(target_reg), asmjit::imm(2), asmjit::imm(index_high));
+            assembler_.ldr(X(address), a64::ptr(X(address), X(region_table), a64::lsl(3)));
             std::tie(invalid, wrong_pc) = LoadLinkHeader(target_reg);
-            PatchForward(hit);
+            assembler_.bind(hit);
         }
         ShiftPage(region_table, temp, 48);
-        size_t hot_count;
+        asmjit::Label hot_count;
         if (reglink_) {
-            const auto zero = words_.size();
-            Emit(0xb4000000 | region_table);
+            const auto zero = Jump(Zero(region_table));
             AddX(region_table, region_table, -1);
-            hot_count = words_.size();
-            Emit(0xb4000000 | region_table);
+            hot_count = Jump(Zero(region_table));
             constexpr size_t count_offset = offsetof(aarch64::detail::BasicBlockChainPrefix, jit_hot_count);
-            Emit(0x79000000 | ((count_offset / 2) << 10) | (address << 5) | region_table);
-            PatchForward(zero);
+            assembler_.strh(W(region_table), Mem(address, count_offset));
+            assembler_.bind(zero);
         } else {
-            hot_count = words_.size();
-            Emit(0xb5000000 | region_table);
+            hot_count = Jump(Zero(region_table, true));
         }
-        std::optional<size_t> live_edge;
+        std::optional<asmjit::Label> live_edge;
         if (reglink_) {
-            Emit(0x39400000 | (offsetof(BasicBlock, flags) << 10) | (address << 5) | region_table);
-            const auto ordinary = words_.size();
-            Emit(0x36100000 | region_table);  // tbz flags, #2
+            assembler_.ldrb(W(region_table), Mem(address, offsetof(BasicBlock, flags)));
+            const auto ordinary = Jump(Bit(region_table, 2));
             Spill(dirty & ~uint64_t{linked_registers}, false);
             if (return_pc) Constant(regs_[30], return_pc);
             AddX(flat, flat, linked_prologue_bytes);
-            live_edge = words_.size();
-            Emit(0x14000000);
-            PatchForward(ordinary);
+            live_edge = Jump({});
+            assembler_.bind(ordinary);
         }
         Spill(dirty | (reglink_ ? linked_registers : 0), flags_live);
         if (return_pc) {
             Constant(store_table, return_pc);
             StoreX(store_table, state, 30 * sizeof(uint64_t));
         }
-        if (live_edge) PatchForward(*live_edge);
+        if (live_edge) assembler_.bind(*live_edge);
         StoreX(address, state, offsetof(aarch64::State, last_block));
-        Emit(0xd3400000 | (39 << 16) | (44 << 10) | (temp << 5) | temp);  // ubfx count, #39, #6
-        Emit(0xcb000000 | (temp << 16) | (available << 5) | budget);
+        assembler_.ubfm(X(temp), X(temp), asmjit::imm(39), asmjit::imm(44));
+        assembler_.sub(X(budget), X(available), X(temp));
         AddX(slot, address, sizeof(BasicBlock));
-        Emit(0xd61f0000 | (flat << 5));
-        for (const auto miss : {budget_miss, invalid, hot_count}) PatchForward(miss);
-        if (wrong_pc != invalid) PatchForward(wrong_pc);
-        if (no_cache != budget_miss) PatchForward(no_cache);
+        assembler_.br(X(flat));
+        for (const auto& miss : {budget_miss, invalid, hot_count}) assembler_.bind(miss);
+        if (wrong_pc != invalid) assembler_.bind(wrong_pc);
+        if (no_cache != budget_miss) assembler_.bind(no_cache);
         Tail(dirty, flags_live, offset);
     }
 
@@ -633,8 +655,7 @@ private:
         using namespace aarch64::detail;
         const auto available = refund ? page : budget;
         if (refund) AddX(available, budget, refund);
-        const auto exhausted = words_.size();
-        Emit(0xb7f80000 | available);
+        const auto exhausted = Jump(Bit(available, 63, true));
         // Code-cache invalidation visits every block on the backing page
         // before execution resumes. Both prefixes are bound to that page.
         const bool same_page = FastArmSamePageLinksEnabled() && prefix_->executable_page == bound.executable_page &&
@@ -643,9 +664,8 @@ private:
         if (!same_page) {
             Literal(address, reinterpret_cast<uintptr_t>(&bound));
             constexpr auto metadata = offsetof(BasicBlockChainPrefix, metadata) + 1;
-            Emit(0x39400000 | (metadata << 10) | (address << 5) | temp);
-            invalid = words_.size();
-            Emit(0x36280000 | temp);  // tbz validity byte, #5
+            assembler_.ldrb(W(temp), Mem(address, metadata));
+            invalid = Jump(Bit(temp, 5));
         }
         Spill(dirty, flags_live);
         if (return_pc) {
@@ -658,18 +678,12 @@ private:
         else
             AddX(slot, address, sizeof(BasicBlock));
         const auto entry = reinterpret_cast<uintptr_t>(bound.header.entry);
-        direct_branches_.push_back({words_.size(), entry});
+        direct_branches_.push_back({assembler_.offset(), entry});
         Literal(temp, entry);
-        Emit(0xd61f0000 | (temp << 5));
-        PatchForward(exhausted);
-        if (invalid != exhausted) PatchForward(invalid);
+        assembler_.br(X(temp));
+        assembler_.bind(exhausted);
+        if (invalid != exhausted) assembler_.bind(invalid);
         Tail(dirty, flags_live, offset);
-    }
-
-    void LongBranch(size_t target) {
-        const auto delta = int64_t(target) - int64_t(words_.size());
-        assert(delta >= -(1 << 25) && delta < (1 << 25));
-        Emit(0x14000000 | (uint32_t(delta) & 0x03ffffff));
     }
 
     size_t MemberAt(uint64_t pc) const {
@@ -679,15 +693,13 @@ private:
 
     void ToMember(size_t target, unsigned retired) {
         AddX(budget, budget, -int64_t(retired));
-        jumps_.push_back({words_.size(), target});
-        Emit(0x14000000);
+        assembler_.b(member_code_[target].check);
     }
 
     void RegionPc(unsigned dest, uint64_t offset) {
         using Region = mem::PageRegion<BasicBlock>;
         if (members_.size() == 1) {
-            const auto displacement = (0u - unsigned(sizeof(BasicBlock))) & 0x1ff;
-            Emit(0xf8400000 | (displacement << 12) | (slot << 5) | dest);
+            assembler_.ldur(X(dest), Mem(slot, -int(sizeof(BasicBlock))));
             LowBits(dest, dest, 39);
             AddX(dest, dest, int64_t(offset) - int64_t(members_[0]->start_pc() & aarch64::detail::PageMask));
         } else {
@@ -727,8 +739,8 @@ private:
             using namespace aarch64::detail;
             if (rd == 31) return;
             emitter.LoadPackedOperands(target.offset, page);
-            emitter.Emit(0x93400000 | (AddressTargetShift << 16) |
-                         ((AddressTargetShift + AddressTargetBits - 1) << 10) | (page << 5) | emitter.Destination(rd));
+            emitter.assembler_.sbfx(X(emitter.Destination(rd)), X(page), asmjit::imm(AddressTargetShift),
+                                    asmjit::imm(AddressTargetBits));
             if (emitter.members_.empty() && FastArmKnownAddressesEnabled()) {
                 const auto base = op.operation ? pc & ~PageMask : pc;
                 emitter.known_[rd] = base + op.immediate;
@@ -773,7 +785,7 @@ private:
             case Kind::Vector:
             case Kind::ScalarFloat: {
                 if (!FastArmVectorEnabled()) return ControlResult::Unsupported;
-                NativeVectorBuilder builder{*this, op.word};
+                NativeVectorBuilder builder{*this, op};
                 return result(op.kind == Kind::Vector ? BuildVector<Kind::Vector>(builder, op)
                                                       : BuildVector<Kind::ScalarFloat>(builder, op));
             }
@@ -785,10 +797,10 @@ private:
     unsigned EmitRegionMember(const BasicBlock& block, unsigned count) {
         using namespace aarch64::detail;
         auto& labels = member_code_[member_];
-        labels.check = words_.size();
-        Check(0, 0xb7f80000 | budget);  // tbnz budget, #63
+        assembler_.bind(labels.check);
+        Check(0, Bit(budget, 63, true));
         exits_.back().leave = true;
-        labels.body = words_.size();
+        assembler_.bind(labels.body);
         flat_loaded_ = false;
         checked_monitor_ = false;
         checked_sp_ = false;
@@ -821,7 +833,7 @@ private:
         if (ordinal >= count && successor != members_.size()) {
             ToMember(successor, count);
         } else {
-            Check(unsigned(reinterpret_cast<const char*>(current) - reinterpret_cast<const char*>(first)), 0x14000000);
+            Check(unsigned(reinterpret_cast<const char*>(current) - reinterpret_cast<const char*>(first)), {});
         }
         return emitted;
     }
@@ -857,7 +869,7 @@ private:
         for (unsigned guest = 0; guest <= 31; ++guest) {
             if (regs_[guest] == 32 || ((pin_mask >> guest) & 1)) continue;
             if (guest < 31 && regs_[guest + 1] < 32 && !((pin_mask >> (guest + 1)) & 1)) {
-                Emit(0xa9400000 | (guest << 15) | (regs_[guest + 1] << 10) | (state << 5) | regs_[guest]);
+                assembler_.ldp(X(regs_[guest]), X(regs_[guest + 1]), Mem(state, guest * 8));
                 ++guest;
             } else {
                 LoadX(regs_[guest], state, guest * 8);
@@ -869,12 +881,12 @@ private:
             if constexpr (padding) AddX(page, state, padding);
             for (unsigned guest = 0; guest <= 31; ++guest) {
                 if (vectors_[guest] < 32)
-                    Emit(0x3dc00000 | ((base + guest) << 10) | ((padding ? page : state) << 5) | vectors_[guest]);
+                    assembler_.ldr(a64::q(vectors_[guest]), Mem(padding ? page : state, (base + guest) * 16));
             }
         }
-        if (uses_flags_ || updates_flags_) Emit(0xd51b4200 | nzcv);  // msr nzcv, x23
+        if (uses_flags_ || updates_flags_) assembler_.msr(asmjit::imm(a64::Predicate::SysReg::kNZCV), X(nzcv));
         AddX(budget, budget, block.inst_count());
-        LongBranch(member_code_[member].body);
+        assembler_.b(member_code_[member].body);
     }
 
 public:
@@ -884,11 +896,17 @@ public:
 #define A64_RAW_PIN_INIT(reg, slot) regs_[reg] = 24 + slot;
         FIBERCPU_AARCH64_FOR_EACH_PIN(A64_RAW_PIN_INIT)
 #undef A64_RAW_PIN_INIT
-        words_.reserve(128);
+        if (code_.init(asmjit::Environment::host()) != asmjit::Error::kOk) {
+            error_.failed = true;
+            return;
+        }
+        code_.set_error_handler(&error_);
+        if (code_.attach(&assembler_) != asmjit::Error::kOk) error_.failed = true;
         exits_.reserve(32);
     }
 
-    std::vector<uint32_t> Compile(const BasicBlock& block) {
+    std::span<const uint8_t> Compile(const BasicBlock& block) {
+        if (error_.failed) return {};
         using namespace aarch64::detail;
         prefix_ = &block;
         const auto* first = block.FirstOp();
@@ -902,11 +920,11 @@ public:
             regs_[30] = 2;
             regs_[31] = 3;
             next_reg_ = 4;
-            Emit(0xa9410680);  // ldp x0, x1, [x20, #16]
-            Emit(0xa94f0e82);  // ldp x2, x3, [x20, #240]
+            assembler_.ldp(X(0), X(1), Mem(state, 2 * 8));
+            assembler_.ldp(X(2), X(3), Mem(state, 30 * 8));
             PrepareFlags();
             flags_dirty_ = true;
-            assert(words_.size() * sizeof(uint32_t) == linked_prologue_bytes);
+            assert(error_.failed || assembler_.offset() == linked_prologue_bytes);
         }
         ControlPlan plan;
         for (; current != block.Sentinel() && next_reg_ <= available_gprs - 4 && next_vector_ <= 12;) {
@@ -952,14 +970,28 @@ public:
             }))
             return {};
         FinishLiterals();
-        return std::move(words_);
+        return Code();
     }
 
-    std::span<const DirectBranch> DirectBranches() const { return direct_branches_; }
+    std::span<const uint8_t> LinkDirectBranches(uintptr_t base) {
+        if (direct_branches_.empty()) return Code();
+        if (code_.relocate_to_base(base) != asmjit::Error::kOk) return {};
+        for (const auto& branch : direct_branches_) {
+            const auto delta = std::bit_cast<int64_t>(branch.target - (base + branch.offset));
+            if (delta < -(int64_t{1} << 27) || delta >= (int64_t{1} << 27)) continue;
+            if (assembler_.set_offset(branch.offset) != asmjit::Error::kOk ||
+                assembler_.b(asmjit::imm(branch.target)) != asmjit::Error::kOk)
+                return {};
+        }
+        return Code();
+    }
 
-    std::vector<uint32_t> CompileRegion(std::span<const BasicBlock* const> members, std::vector<size_t>& wrappers) {
+    std::span<const uint8_t> CompileRegion(std::span<const BasicBlock* const> members, std::vector<size_t>& wrappers) {
+        if (error_.failed) return {};
         members_ = members;
-        member_code_.resize(members.size());
+        member_code_.reserve(members.size());
+        for (size_t i = 0; i < members.size(); ++i)
+            member_code_.push_back({assembler_.new_label(), assembler_.new_label()});
         store_table_loaded_ = true;
         unsigned emitted = 0;
         for (member_ = 0; member_ < members.size(); ++member_) {
@@ -970,11 +1002,6 @@ public:
             emitted += EmitRegionMember(block, count);
         }
         if (emitted < 2 * members.size()) return {};
-        for (const auto& jump : jumps_) {
-            const auto& target = member_code_[jump.member];
-            const auto delta = int64_t(target.check) - int64_t(jump.branch);
-            words_[jump.branch] |= uint32_t(delta) & 0x03ffffff;
-        }
         uint64_t live = 0;
         for (unsigned guest = 2; guest <= 31; ++guest) {
             if (regs_[guest] < 32) live |= uint32_t{1} << guest;
@@ -982,19 +1009,20 @@ public:
         for (unsigned guest = 0; guest <= 31; ++guest) {
             if (vectors_[guest] < 32) live |= uint64_t{1} << (32 + guest);
         }
-        const auto tail = words_.size();
+        const auto tail = assembler_.new_label();
+        assembler_.bind(tail);
         Spill(live, updates_flags_);
-        Emit(0xd61f0000 | (temp << 5));
+        assembler_.br(X(temp));
         if (!EmitExits([&](const Exit& exit) {
                 EmitRegionExit(exit);
-                LongBranch(tail);
+                assembler_.b(tail);
             }))
             return {};
         for (size_t member = 0; member < members.size(); ++member) {
-            wrappers.push_back(words_.size());
+            wrappers.push_back(assembler_.offset());
             EmitWrapper(member);
         }
-        return std::move(words_);
+        return Code();
     }
 };
 
@@ -1004,10 +1032,9 @@ class FastArmArena {
     size_t used_ = 0;
     bool permanent_ = false;
 
-    uint8_t* Install(std::span<const uint32_t> words,
-                     std::span<const FastArmPrefix::DirectBranch> direct_branches = {}) {
-        if (words.empty() || words.size_bytes() > 64 * 1024) return nullptr;
-        const auto bytes = words.size() * sizeof(uint32_t);
+    uint8_t* Install(std::span<const uint8_t> machine_code, FastArmPrefix* prefix = nullptr) {
+        const auto bytes = machine_code.size();
+        if (!bytes || bytes > 64 * 1024) return nullptr;
         if (slabs_.empty() || used_ + bytes > slabs_.back()->Size()) {
             const auto arena = ExecutableArena::Shared();
             if (!arena) return nullptr;
@@ -1022,19 +1049,15 @@ class FastArmArena {
             used_ = 0;
         }
         auto* code = slabs_.back()->Data() + used_;
+        if (prefix) {
+            machine_code = prefix->LinkDirectBranches(reinterpret_cast<uintptr_t>(code));
+            if (machine_code.empty()) return nullptr;
+            assert(machine_code.size() == bytes);
+        }
         used_ += (bytes + 15) & ~size_t{15};
         {
             ScopedJitWrite write;
-            std::memcpy(code, words.data(), bytes);
-            auto* instructions = reinterpret_cast<uint32_t*>(code);
-            for (const auto& branch : direct_branches) {
-                auto* from = instructions + branch.word;
-                const auto here = reinterpret_cast<uintptr_t>(from);
-                const auto delta = std::bit_cast<int64_t>(branch.target - here) / int64_t{sizeof(uint32_t)};
-                if (delta >= -(1 << 25) && delta < (1 << 25)) {
-                    *from = 0x14000000 | (uint32_t(delta) & 0x03ffffff);
-                }
-            }
+            std::memcpy(code, machine_code.data(), bytes);
         }
         FlushJitInstructions(code, bytes);
         return code;
@@ -1060,10 +1083,9 @@ public:
             }
         }
         FastArmPrefix compiler;
-        const auto words = compiler.Compile(block);
-        auto* code = Install(words, compiler.DirectBranches());
-        if (code)
-            TraceFastCode(block.start_pc(), reinterpret_cast<uintptr_t>(code), words.size() * sizeof(uint32_t), 1);
+        const auto machine_code = compiler.Compile(block);
+        auto* code = Install(machine_code, &compiler);
+        if (code) TraceFastCode(block.start_pc(), reinterpret_cast<uintptr_t>(code), machine_code.size(), 1);
         return reinterpret_cast<aarch64::detail::HandlerFunc>(code);
     }
 
@@ -1071,18 +1093,19 @@ public:
         std::span<const aarch64::detail::BasicBlock* const> blocks) {
         if constexpr (!kFastArmPrefixSupported) return {};
         std::vector<size_t> wrappers;
-        const auto words = FastArmPrefix().CompileRegion(blocks, wrappers);
-        if (words.empty()) return {};
-        std::string key(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(uint32_t));
+        FastArmPrefix compiler;
+        const auto machine_code = compiler.CompileRegion(blocks, wrappers);
+        if (machine_code.empty()) return {};
+        std::string key(reinterpret_cast<const char*>(machine_code.data()), machine_code.size());
         const auto known = region_code_.find(key);
-        auto* code = known == region_code_.end() ? Install(words) : known->second;
+        auto* code = known == region_code_.end() ? Install(machine_code) : known->second;
         if (!code) return {};
         if (known == region_code_.end()) region_code_.emplace(std::move(key), code);
-        TraceFastCode(blocks.front()->start_pc(), reinterpret_cast<uintptr_t>(code), words.size() * sizeof(uint32_t),
+        TraceFastCode(blocks.front()->start_pc(), reinterpret_cast<uintptr_t>(code), machine_code.size(),
                       blocks.size());
         std::vector<aarch64::detail::HandlerFunc> entries;
         for (const auto wrapper : wrappers)
-            entries.push_back(reinterpret_cast<aarch64::detail::HandlerFunc>(code + wrapper * sizeof(uint32_t)));
+            entries.push_back(reinterpret_cast<aarch64::detail::HandlerFunc>(code + wrapper));
         return entries;
     }
 };

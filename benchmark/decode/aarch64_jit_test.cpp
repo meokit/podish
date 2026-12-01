@@ -970,6 +970,8 @@ void CheckJitFlagConsumers(EmuState* state) {
         0x2b02003fu, // cmn w1, w2
         0x7100043fu, // cmp w1, #1
         0x6b224c3fu, // cmp w1, w2, uxtw #3
+        0x6b226c3fu, // cmp w1, w2, uxtx #3
+        0x6b22ec3fu, // cmp w1, w2, sxtx #3
         0x7200003fu, // tst w1, #1
         0x6a020423u, // ands w3, w1, w2, lsl #1
         0x6a220023u, // bics w3, w1, w2

@@ -53,7 +53,7 @@
             ValidateSp(offset, guest_base);
         } else if (base != 31 && FastArmSharedEnabled() && alignment > 1) {
             LowBits(temp, guest_base, std::countr_zero(alignment));
-            Check(offset, 0xb5000000 | temp);
+            Check(offset, Zero(temp, true));
         }
         AddX(address, guest_base, lower);
         if (stack_and_range) {
@@ -63,7 +63,7 @@
         ValidateSpan(offset, unsigned(upper - lower));
         Translate(offset, write, stack_and_range);
         RememberPage(write, NextMayReuse(block, current, write));
-        Emit(0x8b000000 | (temp << 16) | (guest_base << 5) | page);
+        assembler_.add(X(page), X(guest_base), X(temp));
         for (unsigned i = 0; i < count; ++i) {
             const auto& op = group[i];
             NativeMemoryBuilder<true> builder{*this, op, offset, false};
@@ -76,6 +76,60 @@
         return count;
     }
 
+    static a64::Vec VectorScalar(unsigned reg, unsigned width) {
+        switch (width) {
+            case 8: return a64::b(reg);
+            case 16: return a64::h(reg);
+            case 32: return a64::s(reg);
+            case 64: return a64::d(reg);
+            default: return a64::q(reg);
+        }
+    }
+
+    void EmitTransfer(const Instruction& op, a64::Mem host, unsigned first,
+                      bool unscaled = false, bool unprivileged = false) {
+        using namespace aarch64::detail;
+        using namespace a64::Inst;
+        const bool write = op.operation == Store;
+        if (op.word & (1u << 26)) {
+            const auto reg = VectorScalar(first, op.width);
+            if (unscaled) assembler_.emit(write ? kIdStur_v : kIdLdur_v, reg, host);
+            else if (write) assembler_.str(reg, host);
+            else assembler_.ldr(reg, host);
+            return;
+        }
+
+        struct Transfer {
+            asmjit::InstId scaled, unscaled, unprivileged;
+        };
+        constexpr Transfer stores[] = {{kIdStrb, kIdSturb, kIdSttrb}, {kIdStrh, kIdSturh, kIdSttrh},
+                                      {kIdStr, kIdStur, kIdSttr}};
+        constexpr Transfer loads[] = {{kIdLdrb, kIdLdurb, kIdLdtrb}, {kIdLdrh, kIdLdurh, kIdLdtrh},
+                                     {kIdLdr, kIdLdur, kIdLdtr}};
+        constexpr Transfer signed_loads[] = {{kIdLdrsb, kIdLdursb, kIdLdtrsb}, {kIdLdrsh, kIdLdursh, kIdLdtrsh},
+                                            {kIdLdrsw, kIdLdursw, kIdLdtrsw}};
+        const unsigned size = std::min(2, std::countr_zero(unsigned(op.width / 8)));
+        const auto encoding = write ? stores[size] : op.operation == Load ? loads[size] : signed_loads[size];
+        const auto reg = Gpr(first, op.width == 64 || op.operation == LoadSigned64 ? 64 : 32);
+        assembler_.emit(unprivileged ? encoding.unprivileged : unscaled ? encoding.unscaled : encoding.scaled,
+                        reg, host);
+    }
+
+    void EmitPair(const Instruction& op, a64::Mem host, unsigned first, unsigned second, bool non_temporal) {
+        using namespace aarch64::detail;
+        using namespace a64::Inst;
+        const bool write = op.operation == Store;
+        if (op.word & (1u << 26)) {
+            const auto id = non_temporal ? (write ? kIdStnp_v : kIdLdnp_v) : (write ? kIdStp_v : kIdLdp_v);
+            assembler_.emit(id, VectorScalar(first, op.width), VectorScalar(second, op.width), host);
+        } else if (op.operation == LoadSigned64) {
+            assembler_.ldpsw(X(first), X(second), host);
+        } else {
+            const auto id = non_temporal ? (write ? kIdStnp : kIdLdnp) : (write ? kIdStp : kIdLdp);
+            assembler_.emit(id, Gpr(first, op.width), Gpr(second, op.width), host);
+        }
+    }
+
     template <Kind kind, bool grouped>
     bool BuildNativeMemory(const Instruction& op, unsigned offset, bool keep_page) {
         using namespace aarch64::detail;
@@ -84,11 +138,14 @@
         constexpr bool literal = kind == Kind::LoadLiteral;
         const bool write = op.operation == Store;
         if constexpr (grouped) {
-            auto word = Operand(op.word, 5, page);
-            word = Operand(word, 0, write ? Register(op.rd, true) : Destination(op.rd));
-            if constexpr (pair)
-                word = Operand(word, 10, write ? Register(op.ra, true) : Destination(op.ra));
-            Emit(word);
+            const auto reg = [&](unsigned guest) { return write ? Register(guest, true) : Destination(guest); };
+            const auto first = reg(op.rd);
+            const auto host = Mem(page, int32_t(op.immediate));
+            if constexpr (pair) {
+                EmitPair(op, host, first, reg(op.ra), op.mode == 0);
+            } else {
+                EmitTransfer(op, host, first, !(op.word & (1u << 24)), op.mode == Unprivileged);
+            }
             return true;
         }
         const bool vector = op.word & (1 << 26);
@@ -112,12 +169,13 @@
         const auto source = !indexed && (post_index || !displacement) ? base : address;
         if (literal) {
             LoadPackedOperands(offset, address);
-            Emit(0x93400000 | (LiteralTargetShift << 16) | ((LiteralTargetShift + LiteralTargetBits - 1) << 10) |
-                 (address << 5) | address);
-            Emit(0xd3400000 | (62 << 16) | (61 << 10) | (address << 5) | address);
+            assembler_.sbfx(X(address), X(address), asmjit::imm(LiteralTargetShift), asmjit::imm(LiteralTargetBits));
+            assembler_.lsl(X(address), X(address), asmjit::imm(2));
         } else if (indexed) {
             const auto index = Register(op.rm, true);
-            Emit(0x8b200000 | (index << 16) | (op.mode << 13) | (op.shift << 10) | (base << 5) | address);
+            const auto extend = asmjit::arm::Shift(asmjit::arm::ShiftOp(unsigned(asmjit::arm::ShiftOp::kUXTB) + op.mode),
+                                                  op.shift);
+            assembler_.add(X(address), X(base), Gpr(index, (op.mode & 3) == 3 ? 64 : 32), extend);
         } else if (source == address) {
             AddX(address, base, post_index ? 0 : displacement);
         }
@@ -130,12 +188,12 @@
                              stack_base && !indexed && size <= 16 &&
                                  (post_index || !(displacement & (size - 1)));
         };
-        const auto reused_page = ReusePage() ? TryRememberedPage(write, bytes, source) : std::optional<size_t>{};
+        const auto reused_page = ReusePage() ? TryRememberedPage(write, bytes, source) : std::optional<asmjit::Label>{};
         const bool aligned_only = FastArmAlignedMemoryEnabled() && bytes > 1 && (op.rn != 31 || !pair);
         const bool require_natural = FastArmSharedEnabled() && element_size > 1;
         if (!aligned_only && require_natural && !alignment_proven(element_size)) {
             LowBits(temp, source, std::countr_zero(element_size));
-            Check(offset, 0xb5000000 | temp);
+            Check(offset, Zero(temp, true));
         }
         bool checked_range = stack_and_range;
         bool checked_page = false;
@@ -152,7 +210,7 @@
         }
         Translate(offset, write, checked_range, source);
         RememberPage(write, keep_page, source);
-        if (reused_page) PatchForward(*reused_page);
+        if (reused_page) assembler_.bind(*reused_page);
 
         const auto transfer_reg = [&](unsigned guest) {
             return vector ? VectorRegister(guest, write, !write) :
@@ -161,16 +219,10 @@
         const auto first = transfer_reg(op.rd);
         if (pair) {
             const auto second = transfer_reg(op.ra);
-            Emit(0x8b000000 | (temp << 16) | (source << 5) | address);
-            Emit(0x29000000 | (op.word & 0xc4400000) | (second << 10) | (address << 5) | first);
+            assembler_.add(X(address), X(source), X(temp));
+            EmitPair(op, Mem(address), first, second, false);
         } else {
-            uint32_t shape = op.word & 0xc4c00000;
-            if (literal) {
-                const auto size = element_size == 16 ? 0 : std::countr_zero(element_size);
-                const auto operation = element_size == 16 ? 3 : op.operation;
-                shape = (uint32_t(size) << 30) | (uint32_t(operation) << 22) | (vector ? 1 << 26 : 0);
-            }
-            Emit(0x38206800 | shape | (temp << 16) | (source << 5) | first);
+            EmitTransfer(op, a64::ptr(X(source), X(temp)), first);
         }
         if (writeback) {
             const auto old = known_[op.rn];

@@ -177,12 +177,17 @@ CPMAddPackage(
     VERSION 4.8.1
 )
 
-if(FIBERCPU_ENABLE_AARCH64_JIT AND FIBERCPU_AARCH64_JIT_X64)
+if(FIBERCPU_ENABLE_AARCH64_JIT)
+    if(FIBERCPU_AARCH64_JIT_X64)
+        set(_asmjit_arch_options "ASMJIT_NO_AARCH64 ON" "ASMJIT_NO_X86 OFF")
+    else()
+        set(_asmjit_arch_options "ASMJIT_NO_AARCH64 OFF" "ASMJIT_NO_X86 ON")
+    endif()
     CPMAddPackage(
         NAME asmjit
         GITHUB_REPOSITORY asmjit/asmjit
         GIT_TAG c5e044a02494a0f01c2399940b7cd50e59880d67
-        OPTIONS "ASMJIT_STATIC ON" "ASMJIT_NO_INSTALL ON" "ASMJIT_NO_AARCH64 ON" "ASMJIT_NO_BUILDER ON"
+        OPTIONS "ASMJIT_STATIC ON" "ASMJIT_NO_INSTALL ON" ${_asmjit_arch_options} "ASMJIT_NO_BUILDER ON"
                 "ASMJIT_NO_COMPILER ON" "ASMJIT_NO_UJIT ON"
     )
 endif()
@@ -1010,11 +1015,11 @@ if(FIBERCPU_ENABLE_AARCH64_JIT)
     target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_AARCH64_JIT=1)
     target_compile_definitions(fibercpu PRIVATE FIBERCPU_AARCH64_JIT=1)
     target_sources(fibercpu PRIVATE src/jit/arm_direct_jit.cpp)
+    target_link_libraries(fibercpu PRIVATE asmjit::asmjit)
     if(FIBERCPU_AARCH64_JIT_X64)
         target_compile_definitions(fibercpu_core PRIVATE FIBERCPU_AARCH64_JIT_X64=1)
         target_compile_definitions(fibercpu PRIVATE FIBERCPU_AARCH64_JIT_X64=1)
         target_sources(fibercpu PRIVATE src/jit/arm_x64_builder.cpp)
-        target_link_libraries(fibercpu PRIVATE asmjit::asmjit)
     endif()
 endif()
 

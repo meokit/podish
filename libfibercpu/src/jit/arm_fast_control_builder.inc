@@ -1,38 +1,31 @@
-// Included in FastArmPrefix. The native primitive preserves the original
-// machine encodings while BuildControl selects the instruction statically.
     template <Kind kind>
-    uint32_t Condition(const Instruction& op) {
-        switch (kind) {
-            case Kind::BranchCondition:
-                if (op.shift >= 14) return 0;
-                if (!flags_live_) {
-                    const bool inverse = op.shift & 1;
-                    if (op.shift < 8) {
-                        // The handler ABI already carries the guest's packed NZCV.
-                        constexpr unsigned flag_bits[] = {30, 29, 31, 28};
-                        const auto bit = flag_bits[op.shift / 2];
-                        return (inverse ? 0x36000000 : 0x37000000) | (bit << 19) | nzcv;
-                    }
-                    if (op.shift < 10) {
-                        // HI requires C=1 and Z=0. Invert C, then test both.
-                        Emit(0x52000000 | (3 << 16) | (nzcv << 5) | page);
-                        Emit(0x12000000 | (3 << 16) | (1 << 10) | (page << 5) | page);
-                        return (inverse ? 0x35000000 : 0x34000000) | page;
-                    }
-                    // Align V with N. GT additionally requires Z=0.
-                    Emit(0x4a000000 | (nzcv << 16) | (3 << 10) | (nzcv << 5) | page);
-                    if (op.shift >= 12)
-                        Emit(0x2a000000 | (nzcv << 16) | (1 << 10) | (page << 5) | page);
-                    return (inverse ? 0x37000000 : 0x36000000) | (31 << 19) | page;
+    std::optional<ConditionBranch> Condition(const Instruction& op) {
+        if constexpr (kind == Kind::BranchCondition) {
+            if (op.shift >= 14) return {};
+            if (!flags_live_) {
+                const bool inverse = op.shift & 1;
+                if (op.shift < 8) {
+                    // The handler ABI carries packed NZCV.
+                    constexpr unsigned flag_bits[] = {30, 29, 31, 28};
+                    return Bit(nzcv, flag_bits[op.shift / 2], !inverse);
                 }
-                PrepareFlags();
-                return 0x54000000 | op.shift;
-            case Kind::CompareBranch:
-                return (op.word & 0xff000000) | Register(op.rd, true);
-            case Kind::TestBranch:
-                return (op.word & 0xfff80000) | Register(op.rd, true);
-            default:
-                return 0;
+                if (op.shift < 10) {
+                    // HI requires C=1 and Z=0.
+                    assembler_.eor(W(page), W(nzcv), asmjit::imm(aarch64::detail::Carry));
+                    assembler_.and_(W(page), W(page), asmjit::imm(aarch64::detail::Carry | aarch64::detail::Zero));
+                    return Zero(page, inverse, 32);
+                }
+                // Align V with N. GT additionally requires Z=0.
+                assembler_.eor(W(page), W(nzcv), W(nzcv), a64::lsl(3));
+                if (op.shift >= 12) assembler_.orr(W(page), W(page), W(nzcv), a64::lsl(1));
+                return Bit(page, 31, inverse);
+            }
+            PrepareFlags();
+            return ConditionBranch{ConditionBranch::Kind::Flags, op.shift};
+        } else if constexpr (kind == Kind::CompareBranch) {
+            return Zero(Register(op.rd, true), op.operation != 0, op.width);
+        } else {
+            return Bit(Register(op.rd, true), op.shift, op.operation != 0);
         }
     }
 
@@ -81,19 +74,21 @@
                     return ControlResult::Terminal;
                 }
             } else {
-                const auto condition = emitter.Condition<kind>(op);
+                auto condition = emitter.Condition<kind>(op);
                 if (!condition) return ControlResult::Unsupported;
                 if constexpr (region) {
                     const auto target = emitter.MemberAt(pc + op.immediate);
                     if (target == emitter.members_.size()) {
-                        emitter.Check(offset, condition);
+                        emitter.Check(offset, *condition);
                     } else {
-                        const auto inverse = condition ^ (kind == Kind::BranchCondition ? 1 : 1 << 24);
-                        emitter.Emit(inverse | (3 << 5));
+                        if (condition->kind == ConditionBranch::Kind::Flags) condition->operand ^= 1;
+                        else condition->nonzero = !condition->nonzero;
+                        const auto fallthrough = emitter.Jump(*condition);
                         emitter.ToMember(target, current->GuestIndex() + 1);
+                        emitter.assembler_.bind(fallthrough);
                     }
                 } else {
-                    emitter.Check(offset, condition);
+                    emitter.Check(offset, *condition);
                     if (link && current->Has(HasBranchLink)) {
                         auto& exit = emitter.exits_.back();
                         exit.link = true;

@@ -236,8 +236,9 @@ AArch64 direct JIT
 Enable FIBERCPU_ENABLE_AARCH64_JIT in CMake with Clang and the register
 micro-TLB disabled. Native macOS arm64 uses the preserve_none handler ABI
 and X0,X1 or X0,X1,SP as pinned guest registers. The managed arm64 build
-also accepts AArch64Jit=ON. The x64 backend targets the System V ABI on
-macOS and Linux and uses AsmJit with unpinned guest registers.
+also accepts AArch64Jit=ON. Both backends emit machine code with AsmJit.
+The x64 backend targets the System V ABI on macOS and Linux with unpinned
+guest registers.
 FIBERCPU_ENABLE_LLVM_JIT controls IA-32.
 
 Use -XX:JitMode=exact for standalone compiled prefixes or
