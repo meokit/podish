@@ -1,0 +1,508 @@
+diff --git a/libfibercpu/src/aarch64/dispatch.h b/libfibercpu/src/aarch64/dispatch.h
+--- a/libfibercpu/src/aarch64/dispatch.h
++++ b/libfibercpu/src/aarch64/dispatch.h
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
++#include <array>
+ #include <bit>
++#include <cstdio>
+ 
+ #include "../mem/tlb.h"
+ #include "../musttail.h"
+@@ -18,6 +20,17 @@
+ #endif
+ 
+ namespace fiberish::aarch64::detail {
++
++#if FIBERCPU_LLVM_JIT
++enum class LLVMRunCounter : unsigned {
++    ExactEntry, RegionEntry, ExactRetired, RegionRetired, InternalDirect, InternalIndirect,
++    DirectHit, DirectMiss, FallthroughHit, FallthroughMiss, IndirectHit, IndirectMiss,
++    Replay, Refetch, RegionBudget, Count,
++};
++using LLVMRunCounts = std::array<uint64_t, static_cast<unsigned>(LLVMRunCounter::Count)>;
++std::FILE* LLVMArmProfile();
++void ReportLLVMArmRun(const LLVMRunCounts& counts, uint64_t retired);
++#endif
+ 
+ struct RunFrame {
+     const Memory& memory;
+@@ -33,6 +46,7 @@
+     IndirectBranchCache* indirect_targets = memory.indirect_targets;
+ #if FIBERCPU_LLVM_JIT
+     const BasicBlock* llvm_hot_block = nullptr;
++    LLVMRunCounts llvm_counts{};
+ #endif
+ 
+     void SetExitLink(uint64_t* link, bool indirect = false) {
+diff --git a/libfibercpu/src/aarch64/aarch64.cpp b/libfibercpu/src/aarch64/aarch64.cpp
+--- a/libfibercpu/src/aarch64/aarch64.cpp
++++ b/libfibercpu/src/aarch64/aarch64.cpp
+@@ -748,6 +748,14 @@
+     if (!memory.lookup_cached_block && memory.executable_page) local.emplace();
+ #endif
+ #if FIBERCPU_LLVM_JIT
++    struct RecordLLVMRun {
++        const detail::RunFrame& frame;
++        const uint64_t& retired;
++        bool profiling;
++        ~RecordLLVMRun() {
++            if (profiling) detail::ReportLLVMArmRun(frame.llvm_counts, retired);
++        }
++    } record_llvm{frame, executed, detail::LLVMArmProfile() != nullptr};
+     const auto observe_hot_block = [&] {
+         if (const auto* hot = std::exchange(frame.llvm_hot_block, nullptr))
+             memory.observe_hot_block(memory.context, *const_cast<BasicBlock*>(hot));
+diff --git a/libfibercpu/src/jit/llvm_block_jit.cpp b/libfibercpu/src/jit/llvm_block_jit.cpp
+--- a/libfibercpu/src/jit/llvm_block_jit.cpp
++++ b/libfibercpu/src/jit/llvm_block_jit.cpp
+@@ -75,6 +75,84 @@
+ 
+ #if FIBERCPU_GUEST_AARCH64
+ extern "C" uint64_t FiberArmReadCounter() noexcept { return aarch64::detail::ReadCounterValue(); }
++
++namespace aarch64::detail {
++namespace {
++constexpr std::array kArmCounterNames{
++    "exact_entry", "region_entry", "exact_retired", "region_retired", "region_internal_direct",
++    "region_internal_indirect", "direct_hit", "direct_miss", "fallthrough_hit", "fallthrough_miss",
++    "indirect_hit", "indirect_miss", "replay", "refetch", "region_budget",
++};
++static_assert(kArmCounterNames.size() == static_cast<unsigned>(LLVMRunCounter::Count));
++
++struct alignas(128) ArmThreadCounts {
++    std::atomic<uint64_t> retired{};
++    std::array<std::atomic<uint64_t>, kArmCounterNames.size()> counters{};
++};
++
++struct ArmThreadProfiles {
++    std::mutex mutex;
++    std::vector<std::unique_ptr<ArmThreadCounts>> threads;
++};
++
++ArmThreadProfiles& ArmProfiles() {
++    // Process-lifetime registry. Idle runtime threads may outlive the profile dump.
++    static auto* profiles = new ArmThreadProfiles;
++    return *profiles;
++}
++
++ArmThreadCounts& CurrentArmProfile() {
++    thread_local auto* profile = [] {
++        auto& profiles = ArmProfiles();
++        std::lock_guard lock(profiles.mutex);
++        return profiles.threads.emplace_back(std::make_unique<ArmThreadCounts>()).get();
++    }();
++    return *profile;
++}
++}  // namespace
++
++std::FILE* LLVMArmProfile() {
++    static auto* file = []() -> std::FILE* {
++        const auto* path = std::getenv("FIBERCPU_ARM_JIT_PROFILE");
++        if (!path || !*path) return nullptr;
++        auto* output = std::fopen(path, "w");
++        if (!output) {
++            std::perror("AArch64 JIT profile");
++            return nullptr;
++        }
++        std::fputs("compile,recipe,outcome,members,steps,shared,lookup_wall_ns,prepare_cpu_ns,"
++                   "codegen_cpu_ns,link_cpu_ns,object_bytes\n", output);
++        std::fputs("selection,root,captured_members,compiled_members,contains_root\n", output);
++        std::fputs("publish,root,members,installed\n", output);
++        std::atexit([] {
++            auto* profile = LLVMArmProfile();
++            auto& profiles = ArmProfiles();
++            std::lock_guard lock(profiles.mutex);
++            LLVMRunCounts counts{};
++            uint64_t retired = 0;
++            for (const auto& thread : profiles.threads) {
++                retired += thread->retired.load(std::memory_order_relaxed);
++                for (size_t i = 0; i < counts.size(); ++i)
++                    counts[i] += thread->counters[i].load(std::memory_order_relaxed);
++            }
++            std::fprintf(profile, "total,guest_retired,%llu\n", (unsigned long long)retired);
++            for (size_t i = 0; i < counts.size(); ++i)
++                std::fprintf(profile, "total,%s,%llu\n", kArmCounterNames[i],
++                             (unsigned long long)counts[i]);
++            std::fflush(profile);
++        });
++        return output;
++    }();
++    return file;
++}
++
++void ReportLLVMArmRun(const LLVMRunCounts& counts, uint64_t retired) {
++    auto& profile = CurrentArmProfile();
++    if (retired) profile.retired.fetch_add(retired, std::memory_order_relaxed);
++    for (size_t i = 0; i < counts.size(); ++i)
++        if (counts[i]) profile.counters[i].fetch_add(counts[i], std::memory_order_relaxed);
++}
++}  // namespace aarch64::detail
+ #endif
+ 
+ #if FIBERCPU_GUEST_I386
+@@ -750,6 +828,26 @@
+                                                                arm_jit::MemoryMode memory,
+                                                                const AsyncSignals* signals = nullptr) {
+         if (!jit_ || !JobActive(epoch, signals)) return {};
++        auto* profile = aarch64::detail::LLVMArmProfile();
++        const auto wall_now = [&]() -> uint64_t {
++            return profile ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
++        };
++        const auto cpu_now = [&]() -> uint64_t {
++            return profile ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
++        };
++        const auto lookup_start = wall_now();
++        uint64_t lookup_ns = 0, prepare_ns = 0, codegen_ns = 0, link_ns = 0;
++        size_t object_bytes = 0;
++        const auto report = [&](const char* outcome) {
++            if (!profile) return;
++            size_t steps = 0;
++            for (const auto& member : members) steps += member.steps.size();
++            std::fprintf(profile, "compile,%s,%s,%zu,%zu,%u,%llu,%llu,%llu,%llu,%zu\n",
++                         members.size() == 1 ? "exact" : "region", outcome, members.size(), steps,
++                         unsigned(memory == arm_jit::MemoryMode::Shared), (unsigned long long)lookup_ns,
++                         (unsigned long long)prepare_ns, (unsigned long long)codegen_ns,
++                         (unsigned long long)link_ns, object_bytes);
++        };
+         std::string key;
+ #if FIBERCPU_AARCH64_SMP
+         key.push_back(static_cast<char>(memory));
+@@ -766,8 +864,18 @@
+         }
+         std::unique_lock lock(mutex_);
+         compilation_done_.wait(lock, [&] { return !AcceptsJobs(epoch) || !compiling_arm_.contains(key); });
+-        if (!JobActive(epoch, signals)) return {};
+-        if (const auto found = compiled_arm_.find(key); found != compiled_arm_.end()) return found->second;
++        lookup_ns = wall_now() - lookup_start;
++        if (!JobActive(epoch, signals)) {
++            lock.unlock();
++            report("cancelled");
++            return {};
++        }
++        if (const auto found = compiled_arm_.find(key); found != compiled_arm_.end()) {
++            auto entries = found->second;
++            lock.unlock();
++            report("hit");
++            return entries;
++        }
+         const auto name =
+             (members.size() == 1 ? "FiberArmJitBlock_" : "FiberArmJitPage_") + std::to_string(next_symbol_++);
+         compiling_arm_.insert(key);
+@@ -776,14 +884,20 @@
+         const auto& options = Options();
+         const auto cancelled = [&] { return !JobActive(epoch, signals); };
+         std::unique_ptr<llvm::MemoryBuffer> object;
+-        if (auto module = arm_jit::Prepare(members, name, options.pipeline, options.fold_operand_loads,
+-                                          JitSchedulerTrace() != nullptr, memory, cancelled);
+-            module && !cancelled()) {
++        const auto prepare_start = cpu_now();
++        auto module = arm_jit::Prepare(members, name, options.pipeline, options.fold_operand_loads,
++                                       JitSchedulerTrace() != nullptr, memory, cancelled);
++        prepare_ns = cpu_now() - prepare_start;
++        if (module && !cancelled()) {
++            const auto codegen_start = cpu_now();
+             auto emitted = jit_->getIRCompileLayer().getCompiler()(*module);
+-            if (emitted)
++            codegen_ns = cpu_now() - codegen_start;
++            if (emitted) {
+                 object = std::move(*emitted);
+-            else
++                object_bytes = object->getBufferSize();
++            } else {
+                 llvm::logAllUnhandledErrors(emitted.takeError(), llvm::errs(), "A64 JIT: ");
++            }
+         }
+ 
+         std::vector<std::string> names;
+@@ -792,10 +906,12 @@
+         else
+             for (size_t i = 0; i < members.size(); ++i) names.push_back(name + "_" + std::to_string(i));
+         std::vector<aarch64::detail::HandlerFunc> entries(names.size());
+-        std::lock_guard link_lock(link_mutex_);
++        const auto link_start = cpu_now();
++        std::unique_lock link_lock(link_mutex_);
+         if (!object || !JobActive(epoch, signals) ||
+             !Materialize(std::span<const std::string>(names), std::move(object), std::span(entries)))
+             entries.clear();
++        link_ns = cpu_now() - link_start;
+         lock.lock();
+         compiling_arm_.erase(key);
+         if (!entries.empty()) {
+@@ -803,7 +919,11 @@
+             materializations.fetch_add(entries.size(), std::memory_order_relaxed);
+             compiled_arm_.emplace(std::move(key), entries);
+         }
++        const bool cancelled_before_return = cancelled();
+         compilation_done_.notify_all();
++        lock.unlock();
++        link_lock.unlock();
++        report(!entries.empty() ? "miss" : cancelled_before_return ? "cancelled" : "failed");
+         return entries;
+     }
+ #endif
+diff --git a/libfibercpu/src/jit/llvm_arm_jit.cpp b/libfibercpu/src/jit/llvm_arm_jit.cpp
+--- a/libfibercpu/src/jit/llvm_arm_jit.cpp
++++ b/libfibercpu/src/jit/llvm_arm_jit.cpp
+@@ -264,8 +264,15 @@
+ 
+ void Compile(ArmCompilation& job, const AsyncSignals* signals = nullptr) {
+     if (signals && signals->IsClosed()) return;
+-    if (job.region && !CompileRegion(*job.region, job.epoch, job.memory, signals)) job.region.reset();
+-    if (job.region && job.region->Contains(job.root.pc)) return;
++    if (job.region) {
++        const auto captured = job.region->members.size();
++        if (!CompileRegion(*job.region, job.epoch, job.memory, signals)) job.region.reset();
++        const bool contains_root = job.region && job.region->Contains(job.root.pc);
++        if (auto* profile = LLVMArmProfile())
++            std::fprintf(profile, "selection,%llu,%zu,%zu,%u\n", (unsigned long long)job.root.pc,
++                         captured, job.region ? job.region->members.size() : size_t{0}, unsigned(contains_root));
++        if (contains_root) return;
++    }
+     if (signals && signals->IsClosed()) return;
+     job.entry = CompileBlock(job.input, job.epoch, job.memory, signals);
+ }
+@@ -288,8 +295,12 @@
+         return;
+     }
+ #endif
+-    if (job.region && engine.mmu.publish_arm_page_region(job.region->stamp, job.region->entries)) {
+-        arm_jit::TraceRegion(job.page, job.region->entries.size());
++    if (job.region) {
++        const bool installed = engine.mmu.publish_arm_page_region(job.region->stamp, job.region->entries);
++        if (auto* profile = LLVMArmProfile())
++            std::fprintf(profile, "publish,%llu,%zu,%u\n", (unsigned long long)job.root.pc,
++                         job.region->entries.size(), unsigned(installed));
++        if (installed) arm_jit::TraceRegion(job.page, job.region->entries.size());
+     }
+     if (IsCurrent(engine, job.root, job.backing) && CanPromote(*job.root.block) &&
+         reinterpret_cast<const uint8_t*>(engine.mmu.try_arm_executable_page(job.page)) == job.backing) {
+diff --git a/libfibercpu/src/jit/llvm_arm_ir.cpp b/libfibercpu/src/jit/llvm_arm_ir.cpp
+--- a/libfibercpu/src/jit/llvm_arm_ir.cpp
++++ b/libfibercpu/src/jit/llvm_arm_ir.cpp
+@@ -424,6 +424,7 @@
+     llvm::Value* page_ = nullptr;
+     uint64_t single_offset_;
+     llvm::Value* region_ops_ = nullptr;
++    llvm::Value* profile_counts_ = nullptr;
+     llvm::Value* remaining_;
+     llvm::BasicBlock* leave_;
+     llvm::PHINode* leave_pc_;
+@@ -464,6 +465,16 @@
+         auto* field = ir_.CreateConstGEP1_64(ir_.getPtrTy(), region_ops_, index);
+         return ir_.CreateConstGEP1_64(ir_.getInt8Ty(), LoadInvariantRegionField(ir_, ir_.getPtrTy(), field),
+                                       sizeof(BasicBlock));
++    }
++
++    void Count(LLVMRunCounter counter, unsigned amount = 1) {
++        if (!profile_counts_ || !amount) return;
++        auto* field = ir_.CreateConstGEP1_64(ir_.getInt64Ty(), profile_counts_, static_cast<unsigned>(counter));
++        ir_.CreateStore(ir_.CreateAdd(Load64(field), ir_.getInt64(amount)), field);
++    }
++
++    void CountRetired(unsigned amount) {
++        Count(region_ops_ ? LLVMRunCounter::RegionRetired : LLVMRunCounter::ExactRetired, amount);
+     }
+ 
+     void PublishMember(llvm::Value* first) {
+@@ -589,9 +600,17 @@
+         auto* miss = Block("link.miss");
+         ir_.CreateCondBr(ir_.CreateIsNotNull(entry), linked, miss);
+ 
++        const auto hit_counter = form == BlockExitLink::Direct ? LLVMRunCounter::DirectHit :
++                                 form == BlockExitLink::Fallthrough ? LLVMRunCounter::FallthroughHit :
++                                                                    LLVMRunCounter::IndirectHit;
++        const auto miss_counter = form == BlockExitLink::Direct ? LLVMRunCounter::DirectMiss :
++                                  form == BlockExitLink::Fallthrough ? LLVMRunCounter::FallthroughMiss :
++                                                                     LLVMRunCounter::IndirectMiss;
+         ir_.SetInsertPoint(linked);
++        Count(hit_counter);
+         TailExit(llvm::FunctionCallee(entry_.getFunctionType(), entry), Load64(remaining_), next);
+         ir_.SetInsertPoint(miss);
++        Count(miss_counter);
+         TailToColdExit(resolve_, "FiberArmResolveBranchTargetSlow", next);
+     }
+ 
+@@ -615,6 +634,12 @@
+         current_ = &*arg++;
+         limit_ = &*arg++;
+         ir_.SetInsertPoint(Block("entry"));
++        if (LLVMArmProfile()) {
++            auto* frame = ir_.CreateConstGEP1_64(ir_.getInt8Ty(), state_, offsetof(State, active_run));
++            profile_counts_ = ir_.CreateConstGEP1_64(ir_.getInt8Ty(), ir_.CreateLoad(ir_.getPtrTy(), frame),
++                                                     offsetof(RunFrame, llvm_counts));
++            Count(members.size() > 1 ? LLVMRunCounter::RegionEntry : LLVMRunCounter::ExactEntry);
++        }
+         if (trace_execution) {
+             const auto trace =
+                 module.getOrInsertFunction("FiberArmJitTraceExecution", ir_.getVoidTy(), ir_.getPtrTy());
+@@ -688,6 +713,7 @@
+                 auto* exhausted = Block("region.budget");
+                 ir_.CreateCondBr(ir_.CreateICmpSGE(Load64(remaining_), ir_.getInt64(0)), run_bodies[i], exhausted);
+                 ir_.SetInsertPoint(exhausted);
++                Count(LLVMRunCounter::RegionBudget);
+                 Leave(PC(members[i].offset), MemberFirst(i));
+             }
+             ir_.SetInsertPoint(run_bodies[i]);
+@@ -705,7 +731,7 @@
+     llvm::ConstantInt* Flow(OperationFlow flow) { return ir_.getInt32(static_cast<uint32_t>(flow)); }
+ 
+     void ExitOnFlow(llvm::Value* flow, size_t member, unsigned slot_offset, uint64_t offset, llvm::Value* remaining,
+-                    bool mandatory_refetch) {
++                    unsigned retired, bool mandatory_refetch) {
+         llvm::BasicBlock* next = nullptr;
+         if (!mandatory_refetch) {
+             next = Block("step.next");
+@@ -723,8 +749,12 @@
+         ir_.CreateCondBr(ir_.CreateICmpEQ(flow, Flow(OperationFlow::Refetch)), refetch, replay);
+ 
+         ir_.SetInsertPoint(replay);
++        CountRetired(retired);
++        Count(LLVMRunCounter::Replay);
+         TailToColdExit(replay_, "FiberArmJitRetry", slot, pc);
+         ir_.SetInsertPoint(refetch);
++        CountRetired(retired + 1);
++        Count(LLVMRunCounter::Refetch);
+         TailToColdExit(refetch_, "FiberArmJitRefetch", slot, pc);
+         if (next) ir_.SetInsertPoint(next);
+     }
+@@ -734,6 +764,7 @@
+         const auto count = EmittedStepCount(members, index);
+         auto* budget = Load64(remaining_);
+         const auto retire = [&](unsigned count) {
++            CountRetired(count);
+             ir_.CreateStore(ir_.CreateSub(budget, ir_.getInt64(count)), remaining_);
+         };
+         const auto chain = [&](unsigned slot_offset, BlockExitLink form, uint64_t target) {
+@@ -742,10 +773,12 @@
+         };
+         const auto branch_to = [&](uint64_t target, unsigned slot_offset, BlockExitLink form) {
+             const auto it = std::ranges::find(members, target, &Member::offset);
+-            if (members.size() > 1 && it != members.end())
++            if (members.size() > 1 && it != members.end()) {
++                Count(LLVMRunCounter::InternalDirect);
+                 ir_.CreateBr(bodies[size_t(it - members.begin())]);
+-            else
++            } else {
+                 chain(slot_offset, form, target);
++            }
+         };
+         uint32_t dead_flags = 0;
+ #if FIBERCPU_AARCH64_DFE
+@@ -767,6 +800,7 @@
+             const auto* name = KernelName(binding.id);
+             if (!name) {
+                 retire(i);
++                Count(LLVMRunCounter::Replay);
+                 auto* first = MemberFirst(index);
+                 PublishMember(first);
+                 TailToColdExit(replay_, "FiberArmJitRetry", Slot(first, slot_offset), PC(offset));
+@@ -789,7 +823,7 @@
+             if (binding.may_exit || binding.refetch) {
+                 // Publish the prefix only for an exit. Refetch retires the
+                 // current instruction in the handler; replay has not run it.
+-                ExitOnFlow(flow, index, slot_offset, offset, ir_.CreateSub(budget, ir_.getInt64(i)), binding.refetch);
++                ExitOnFlow(flow, index, slot_offset, offset, ir_.CreateSub(budget, ir_.getInt64(i)), i, binding.refetch);
+                 if (binding.refetch) return;
+             }
+             if (binding.branch == BranchForm::Conditional) {
+@@ -810,8 +844,16 @@
+                     auto* outside = Block("region.outside");
+                     auto* lookup =
+                         ir_.CreateSwitch(ir_.CreateSub(Load64(target_), page_), outside, unsigned(members.size()));
+-                    for (size_t j = 0; j < members.size(); ++j)
+-                        lookup->addCase(ir_.getInt64(members[j].offset), bodies[j]);
++                    for (size_t j = 0; j < members.size(); ++j) {
++                        auto* inside = bodies[j];
++                        if (profile_counts_) {
++                            inside = Block("region.profile");
++                            ir_.SetInsertPoint(inside);
++                            Count(LLVMRunCounter::InternalIndirect);
++                            ir_.CreateBr(bodies[j]);
++                        }
++                        lookup->addCase(ir_.getInt64(members[j].offset), inside);
++                    }
+                     ir_.SetInsertPoint(outside);
+                 }
+                 chain(slot_offset, BlockExitLink::Indirect, member.offset + member.steps.size() * 4);
+diff --git a/libfibercpu/src/aarch64_engine.cpp b/libfibercpu/src/aarch64_engine.cpp
+--- a/libfibercpu/src/aarch64_engine.cpp
++++ b/libfibercpu/src/aarch64_engine.cpp
+@@ -2,6 +2,9 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstring>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
+ #include <limits>
+ #include "aarch64/aarch64.h"
+ #include "aarch64/baked.h"
+@@ -244,6 +247,44 @@
+     }
+ };
+ 
++#if defined(__APPLE__)
++std::FILE* GuestProfile() {
++    static std::FILE* file = []() -> std::FILE* {
++        const char* path = std::getenv("FIBERCPU_GCC_GUEST_PROFILE");
++        if (!path || !*path) return nullptr;
++        auto* result = std::fopen(path, "w");
++        if (!result) std::perror("GCC guest profile");
++        return result;
++    }();
++    return file;
++}
++
++void SampleGuestPc(uint64_t pc) {
++    auto* profile = GuestProfile();
++    if (!profile) return;
++    thread_local uint64_t deadline = 0;
++    thread_local uint32_t random = 0x9e3779b9;
++    const auto now = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    if (now < deadline) return;
++    const bool started = deadline != 0;
++    random = random * 1664525u + 1013904223u;
++    deadline = now + 750000 + ((random >> 9) & 0x7ffffu);
++    if (started) std::fprintf(profile, "pc,%llx\n", static_cast<unsigned long long>(pc));
++}
++
++void ArmSyscall(EmuState& engine, aarch64::State& cpu) {
++    auto* profile = GuestProfile();
++    const auto number = cpu.x[8];
++    const auto start = profile ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
++    if (!engine.hooks.on_interrupt(&engine, 0x80)) engine.status = EmuStatus::Fault;
++    if (profile) {
++        const auto elapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start;
++        std::fprintf(profile, "syscall,%llu,%llu\n", static_cast<unsigned long long>(number),
++                     static_cast<unsigned long long>(elapsed));
++    }
++}
++#endif
++
+ #if FIBERCPU_AARCH64_SMP
+ struct ArmRoundPoll {
+     EmuState& engine;
+@@ -261,6 +302,9 @@
+ 
+     static aarch64::Stop Check(void* context) {
+         const auto& poll = *static_cast<ArmRoundPoll*>(context);
++#if defined(__APPLE__)
++        SampleGuestPc(poll.engine.arm->pc);
++#endif
+         if (poll.engine.mmu.code_cache_flush_pending()) return aarch64::Stop::CooperativeCachePressure;
+         if (poll.StopRequested() || poll.InitialPeersFinished()) return aarch64::Stop::CooperativePause;
+         return aarch64::Stop::Continue;
+@@ -412,7 +456,11 @@
+         switch (result.reason) {
+             case aarch64::Stop::Syscall:
+                 cpu.ClearExclusive();
++#if defined(__APPLE__)
++                ArmSyscall(engine, cpu);
++#else
+                 if (!engine.hooks.on_interrupt(&engine, 0x80)) engine.status = EmuStatus::Fault;
++#endif
+                 break;
+             case aarch64::Stop::Budget:
+                 break;

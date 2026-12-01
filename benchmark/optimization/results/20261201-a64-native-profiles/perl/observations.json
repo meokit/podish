@@ -1,0 +1,3620 @@
+{
+  "revision": "cf4ee31ebb0d7e2647536708df24a7ff301b2a7e",
+  "environment": {
+    "host": "Apple M5 Max, macOS 27.2.1 (26B131)",
+    "native": "OrbStack arm64 Linux 6.17.8, VM fibercpu-coremark, tmpfs chroot, vCPU 0",
+    "podish": "1 vCPU, 1 GiB, managed .NET 11, LLVM 21.1.8, 3 MiB baking, dual guest with SMP",
+    "locale": {
+      "LC_ALL": "C",
+      "LANG": "C",
+      "TZ": "UTC"
+    },
+    "fixtures": {
+      "/usr/bin/perl": "a6097f7672f78105082b665344a2deef7f26be89833dc170fa573c0c64deba2b",
+      "/lib/aarch64-linux-gnu/libc.so.6": "e4ac8ae1d81e4865e3aadedb962879cf9415903b3f2ba81ec75e9962b86ab8b0",
+      "/lib/aarch64-linux-gnu/libm.so.6": "3c4cb3be0b974edf05f023f85ab15107fb5afc2687163593d0d4cf8e80c17b39",
+      "/lib/ld-linux-aarch64.so.1": "17538b8f9889a470c061f69a8fea8124da89627311cd16546c133a89f09056df",
+      "/opt/fiber-joint-blind-v1/records.txt": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed",
+      "/usr/lib/aarch64-linux-gnu/libcrypt.so.1": "3c70a152ded3b0eab8f2f3b3d2a80e2ce0808909e8c6828a8dcfc6b883ff30fb"
+    },
+    "gnu_build_ids": {
+      "Perl": "58b0d436963e67d2d4e1ede90c41c71399fb8faa",
+      "loader": "49057df2bb24947d2dfb9f4e21ff2a2545d30ad8",
+      "libc": "6f268ff546c56d7f14e9501a55698cc2d0ab4732",
+      "libm": "f68c2dd13b2e35335f626321ae06e85817657333"
+    },
+    "podish_package": {
+      "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+      "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+    },
+    "factorial_package": {
+      "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+      "libfibercpu.dylib": "e75efb4cf90f63169870e4136c4e8f4d1118e3c7ea5f61656d73593da21c2844"
+    }
+  },
+  "timing": {
+    "timing-frozen": {
+      "rounds": null,
+      "batch": {
+        "exact": 3,
+        "native": 16,
+        "default": 3,
+        "off": 3
+      },
+      "output_sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+      "packages": {
+        "exact": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        },
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        },
+        "off": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "native": 10.25,
+          "default": 305.83333333333337,
+          "off": 277.16666666666663,
+          "exact": 301.0
+        },
+        "ratio_control": "native",
+        "ratios": {
+          "default": {
+            "median": 29.840788250604202,
+            "min": 28.735353535353532,
+            "max": 30.71604938271605
+          },
+          "off": {
+            "median": 27.05692507901097,
+            "min": 26.795959595959594,
+            "max": 27.45679012345679
+          },
+          "exact": {
+            "median": 29.45544332210999,
+            "min": 28.957055214723926,
+            "max": 31.094949494949496
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "exact",
+            "native",
+            "default",
+            "off"
+          ],
+          "batch_wall_ms": {
+            "exact": 995,
+            "native": 173,
+            "default": 1018,
+            "off": 831
+          },
+          "cli_launch_s": {
+            "exact": 1.4367,
+            "native": 0.2018,
+            "default": 1.6007,
+            "off": 1.2876
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "native",
+            "default",
+            "off",
+            "exact"
+          ],
+          "batch_wall_ms": {
+            "native": 162,
+            "default": 933,
+            "off": 834,
+            "exact": 894
+          },
+          "cli_launch_s": {
+            "native": 0.2076,
+            "default": 1.4139,
+            "off": 1.2907,
+            "exact": 1.3476
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "default",
+            "off",
+            "exact",
+            "native"
+          ],
+          "batch_wall_ms": {
+            "default": 929,
+            "off": 827,
+            "exact": 885,
+            "native": 163
+          },
+          "cli_launch_s": {
+            "default": 1.4109,
+            "off": 1.2908,
+            "exact": 1.3509,
+            "native": 0.1989
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "off",
+            "exact",
+            "native",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "off": 829,
+            "exact": 962,
+            "native": 165,
+            "default": 906
+          },
+          "cli_launch_s": {
+            "off": 1.2847,
+            "exact": 1.4108,
+            "native": 0.2096,
+            "default": 1.4122
+          }
+        },
+        {
+          "trial": 3,
+          "warmup": false,
+          "order": [
+            "exact",
+            "native",
+            "default",
+            "off"
+          ],
+          "batch_wall_ms": {
+            "exact": 912,
+            "native": 165,
+            "default": 889,
+            "off": 837
+          },
+          "cli_launch_s": {
+            "exact": 1.4106,
+            "native": 0.2069,
+            "default": 1.4134,
+            "off": 1.2909
+          }
+        }
+      ]
+    },
+    "timing-startup": {
+      "rounds": null,
+      "batch": {
+        "default": 12,
+        "native": 100
+      },
+      "output_sha256": "48d9c676db44c8782b21417e1ebd86752d4a51ee9eaeca818eeedfed5fcdfec8",
+      "packages": {
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "native": 0.32,
+          "default": 23.25
+        },
+        "ratio_control": "native",
+        "ratios": {
+          "default": {
+            "median": 72.65625,
+            "min": 58.125,
+            "max": 74.46236559139784
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "default",
+            "native"
+          ],
+          "batch_wall_ms": {
+            "default": 277,
+            "native": 40
+          },
+          "cli_launch_s": {
+            "default": 0.7392,
+            "native": 0.0469
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "native",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "native": 32,
+            "default": 279
+          },
+          "cli_launch_s": {
+            "native": 0.0474,
+            "default": 0.7501
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "default",
+            "native"
+          ],
+          "batch_wall_ms": {
+            "default": 279,
+            "native": 40
+          },
+          "cli_launch_s": {
+            "default": 0.7508,
+            "native": 0.0463
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "native",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "native": 31,
+            "default": 277
+          },
+          "cli_launch_s": {
+            "native": 0.0474,
+            "default": 0.7519
+          }
+        }
+      ]
+    },
+    "timing-scan": {
+      "rounds": null,
+      "batch": {
+        "default": 4,
+        "native": 40
+      },
+      "output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "packages": {
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "native": 1.075,
+          "default": 49.0
+        },
+        "ratio_control": "native",
+        "ratios": {
+          "default": {
+            "median": 45.348837209302324,
+            "min": 36.9811320754717,
+            "max": 45.58139534883721
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "default",
+            "native"
+          ],
+          "batch_wall_ms": {
+            "default": 199,
+            "native": 52
+          },
+          "cli_launch_s": {
+            "default": 0.6866,
+            "native": 0.0895
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "native",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "native": 43,
+            "default": 195
+          },
+          "cli_launch_s": {
+            "native": 0.0472,
+            "default": 0.6894
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "default",
+            "native"
+          ],
+          "batch_wall_ms": {
+            "default": 196,
+            "native": 53
+          },
+          "cli_launch_s": {
+            "default": 0.6873,
+            "native": 0.0823
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "native",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "native": 43,
+            "default": 196
+          },
+          "cli_launch_s": {
+            "native": 0.0473,
+            "default": 0.6832
+          }
+        }
+      ]
+    },
+    "timing-resident": {
+      "rounds": 32,
+      "batch": {
+        "default": 1,
+        "native": 3
+      },
+      "output_sha256": "4d052cd5ccaacd03215c38e09acaf278168548a12998b9c2ca23b66b002284aa",
+      "packages": {
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "native": 298.3333333333333,
+          "default": 4727.0
+        },
+        "ratio_control": "native",
+        "ratios": {
+          "default": {
+            "median": 15.900339750849378,
+            "min": 15.844692737430169,
+            "max": 16.216666666666665
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "default",
+            "native"
+          ],
+          "batch_wall_ms": {
+            "default": 5039,
+            "native": 888
+          },
+          "cli_launch_s": {
+            "default": 5.4862,
+            "native": 0.9298
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "native",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "native": 900,
+            "default": 4865
+          },
+          "cli_launch_s": {
+            "native": 0.9204,
+            "default": 5.3658
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "default",
+            "native"
+          ],
+          "batch_wall_ms": {
+            "default": 4727,
+            "native": 895
+          },
+          "cli_launch_s": {
+            "default": 5.1835,
+            "native": 0.9058
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "native",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "native": 883,
+            "default": 4680
+          },
+          "cli_launch_s": {
+            "native": 0.9205,
+            "default": 5.193
+          }
+        }
+      ]
+    },
+    "residency-mode": {
+      "rounds": 16,
+      "batch": {
+        "exact": 1,
+        "off": 1,
+        "default": 1
+      },
+      "output_sha256": "900dcc14b878434221a29b1b2e0e9ca88fa33fe6d8b95641c8c89f549fbd3c4e",
+      "packages": {
+        "exact": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        },
+        "off": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        },
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "default": 2832.0,
+          "off": 3950.5,
+          "exact": 2875.5
+        },
+        "ratio_control": "default",
+        "ratios": {
+          "off": {
+            "median": 1.3947835253944096,
+            "min": 1.3790149892933619,
+            "max": 1.4105520614954576
+          },
+          "exact": {
+            "median": 1.0153600228647701,
+            "min": 1.015346181299072,
+            "max": 1.0153738644304682
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "exact",
+            "off",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "exact": 2851,
+            "off": 3878,
+            "default": 2829
+          },
+          "cli_launch_s": {
+            "exact": 3.329,
+            "off": 4.3471,
+            "default": 3.3288
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "default",
+            "off",
+            "exact"
+          ],
+          "batch_wall_ms": {
+            "default": 2862,
+            "off": 4037,
+            "exact": 2906
+          },
+          "cli_launch_s": {
+            "default": 3.3246,
+            "off": 4.4714,
+            "exact": 3.3909
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "exact",
+            "off",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "exact": 2845,
+            "off": 3864,
+            "default": 2802
+          },
+          "cli_launch_s": {
+            "exact": 3.3316,
+            "off": 4.2909,
+            "default": 3.2683
+          }
+        }
+      ]
+    },
+    "cache-frozen": {
+      "rounds": null,
+      "batch": {
+        "default": 3,
+        "direct256": 3,
+        "hash256": 3,
+        "direct1024": 3,
+        "hash1024": 3
+      },
+      "output_sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+      "packages": {
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        },
+        "direct256": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "e75efb4cf90f63169870e4136c4e8f4d1118e3c7ea5f61656d73593da21c2844"
+        },
+        "hash256": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "e75efb4cf90f63169870e4136c4e8f4d1118e3c7ea5f61656d73593da21c2844"
+        },
+        "direct1024": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "e75efb4cf90f63169870e4136c4e8f4d1118e3c7ea5f61656d73593da21c2844"
+        },
+        "hash1024": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "e75efb4cf90f63169870e4136c4e8f4d1118e3c7ea5f61656d73593da21c2844"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "direct256": 310.0,
+          "hash256": 305.3333333333333,
+          "direct1024": 309.6666666666667,
+          "hash1024": 306.3333333333333,
+          "default": 307.3333333333333
+        },
+        "ratio_control": "direct256",
+        "ratios": {
+          "hash256": {
+            "median": 0.9913419913419913,
+            "min": 0.9723991507430997,
+            "max": 1.0344086021505376
+          },
+          "direct1024": {
+            "median": 0.9925690021231424,
+            "min": 0.9871244635193133,
+            "max": 1.020879120879121
+          },
+          "hash1024": {
+            "median": 0.9872611464968153,
+            "min": 0.9796137339055793,
+            "max": 1.0527472527472528
+          },
+          "default": {
+            "median": 0.9883227176220806,
+            "min": 0.9699570815450642,
+            "max": 1.2373626373626374
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "default",
+            "direct256",
+            "hash256",
+            "direct1024",
+            "hash1024"
+          ],
+          "batch_wall_ms": {
+            "default": 958,
+            "direct256": 986,
+            "hash256": 926,
+            "direct1024": 917,
+            "hash1024": 913
+          },
+          "cli_launch_s": {
+            "default": 1.4109,
+            "direct256": 1.4672,
+            "hash256": 1.4109,
+            "direct1024": 1.411,
+            "hash1024": 1.4107
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "direct256",
+            "hash256",
+            "direct1024",
+            "hash1024",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "direct256": 924,
+            "hash256": 916,
+            "direct1024": 913,
+            "hash1024": 919,
+            "default": 908
+          },
+          "cli_launch_s": {
+            "direct256": 1.411,
+            "hash256": 1.3501,
+            "direct1024": 1.4079,
+            "hash1024": 1.391,
+            "default": 1.405
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "hash256",
+            "direct1024",
+            "hash1024",
+            "default",
+            "direct256"
+          ],
+          "batch_wall_ms": {
+            "hash256": 962,
+            "direct1024": 937,
+            "hash1024": 912,
+            "default": 922,
+            "direct256": 930
+          },
+          "cli_launch_s": {
+            "hash256": 1.4111,
+            "direct1024": 1.4109,
+            "hash1024": 1.3483,
+            "default": 1.4075,
+            "direct256": 1.409
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "direct1024",
+            "hash1024",
+            "default",
+            "direct256",
+            "hash256"
+          ],
+          "batch_wall_ms": {
+            "direct1024": 920,
+            "hash1024": 913,
+            "default": 904,
+            "direct256": 932,
+            "hash256": 911
+          },
+          "cli_launch_s": {
+            "direct1024": 1.4111,
+            "hash1024": 1.4108,
+            "default": 1.347,
+            "direct256": 1.4064,
+            "hash256": 1.3487
+          }
+        },
+        {
+          "trial": 3,
+          "warmup": false,
+          "order": [
+            "hash1024",
+            "default",
+            "direct256",
+            "hash256",
+            "direct1024"
+          ],
+          "batch_wall_ms": {
+            "hash1024": 930,
+            "default": 931,
+            "direct256": 942,
+            "hash256": 916,
+            "direct1024": 935
+          },
+          "cli_launch_s": {
+            "hash1024": 1.411,
+            "default": 1.411,
+            "direct256": 1.4111,
+            "hash256": 1.351,
+            "direct1024": 1.4109
+          }
+        },
+        {
+          "trial": 4,
+          "warmup": false,
+          "order": [
+            "default",
+            "direct256",
+            "hash256",
+            "direct1024",
+            "hash1024"
+          ],
+          "batch_wall_ms": {
+            "default": 1126,
+            "direct256": 910,
+            "hash256": 918,
+            "direct1024": 929,
+            "hash1024": 958
+          },
+          "cli_launch_s": {
+            "default": 1.591,
+            "direct256": 1.3509,
+            "hash256": 1.4055,
+            "direct1024": 1.4109,
+            "hash1024": 1.4107
+          }
+        }
+      ]
+    },
+    "cache-resident": {
+      "rounds": 12,
+      "batch": {
+        "default": 1,
+        "direct256": 1,
+        "hash256": 1,
+        "direct1024": 1,
+        "hash1024": 1
+      },
+      "output_sha256": "67d8008406ce335394ce3f781710946fc3e9dabbc03d4819f61b9997dd5eca20",
+      "packages": {
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db"
+        },
+        "direct256": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "e75efb4cf90f63169870e4136c4e8f4d1118e3c7ea5f61656d73593da21c2844"
+        },
+        "hash256": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "e75efb4cf90f63169870e4136c4e8f4d1118e3c7ea5f61656d73593da21c2844"
+        },
+        "direct1024": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "e75efb4cf90f63169870e4136c4e8f4d1118e3c7ea5f61656d73593da21c2844"
+        },
+        "hash1024": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "e75efb4cf90f63169870e4136c4e8f4d1118e3c7ea5f61656d73593da21c2844"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "direct256": 2350.0,
+          "hash256": 2361.0,
+          "direct1024": 2362.0,
+          "hash1024": 2424.0,
+          "default": 2353.0
+        },
+        "ratio_control": "direct256",
+        "ratios": {
+          "hash256": {
+            "median": 1.0055366269165247,
+            "min": 1.0017021276595746,
+            "max": 1.072642310960068
+          },
+          "direct1024": {
+            "median": 1.005962521294719,
+            "min": 0.9801268498942918,
+            "max": 1.9327659574468086
+          },
+          "hash1024": {
+            "median": 1.0314893617021277,
+            "min": 0.9931856899488927,
+            "max": 1.0714587737843553
+          },
+          "default": {
+            "median": 0.9978466838931955,
+            "min": 0.9949260042283298,
+            "max": 1.0630323679727427
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "default",
+            "direct256",
+            "hash256",
+            "direct1024",
+            "hash1024"
+          ],
+          "batch_wall_ms": {
+            "default": 2380,
+            "direct256": 2352,
+            "hash256": 2362,
+            "direct1024": 2367,
+            "hash1024": 2477
+          },
+          "cli_launch_s": {
+            "default": 2.8514,
+            "direct256": 2.7913,
+            "hash256": 2.8513,
+            "direct1024": 2.8513,
+            "hash1024": 2.9714
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "direct256",
+            "hash256",
+            "direct1024",
+            "hash1024",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "direct256": 2322,
+            "hash256": 2334,
+            "direct1024": 2476,
+            "hash1024": 2452,
+            "default": 2317
+          },
+          "cli_launch_s": {
+            "direct256": 2.7832,
+            "hash256": 2.7906,
+            "direct1024": 2.9695,
+            "hash1024": 2.9095,
+            "default": 2.7914
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "hash256",
+            "direct1024",
+            "hash1024",
+            "default",
+            "direct256"
+          ],
+          "batch_wall_ms": {
+            "hash256": 2393,
+            "direct1024": 2318,
+            "hash1024": 2534,
+            "default": 2353,
+            "direct256": 2365
+          },
+          "cli_launch_s": {
+            "hash256": 2.8513,
+            "direct1024": 2.7914,
+            "hash1024": 2.9714,
+            "default": 2.8504,
+            "direct256": 2.8386
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "direct1024",
+            "hash1024",
+            "default",
+            "direct256",
+            "hash256"
+          ],
+          "batch_wall_ms": {
+            "direct1024": 2362,
+            "hash1024": 2354,
+            "default": 2344,
+            "direct256": 2354,
+            "hash256": 2525
+          },
+          "cli_launch_s": {
+            "direct1024": 2.85,
+            "hash1024": 2.8513,
+            "default": 2.7914,
+            "direct256": 2.8514,
+            "hash256": 3.0215
+          }
+        },
+        {
+          "trial": 3,
+          "warmup": false,
+          "order": [
+            "hash1024",
+            "default",
+            "direct256",
+            "hash256",
+            "direct1024"
+          ],
+          "batch_wall_ms": {
+            "hash1024": 2424,
+            "default": 2382,
+            "direct256": 2350,
+            "hash256": 2354,
+            "direct1024": 4542
+          },
+          "cli_launch_s": {
+            "hash1024": 2.9108,
+            "default": 2.8514,
+            "direct256": 2.8514,
+            "hash256": 2.85,
+            "direct1024": 5.0105
+          }
+        },
+        {
+          "trial": 4,
+          "warmup": false,
+          "order": [
+            "default",
+            "direct256",
+            "hash256",
+            "direct1024",
+            "hash1024"
+          ],
+          "batch_wall_ms": {
+            "default": 2496,
+            "direct256": 2348,
+            "hash256": 2361,
+            "direct1024": 2362,
+            "hash1024": 2332
+          },
+          "cli_launch_s": {
+            "default": 2.9714,
+            "direct256": 2.8453,
+            "hash256": 2.8502,
+            "direct1024": 2.8349,
+            "hash1024": 2.7915
+          }
+        }
+      ]
+    },
+    "replay-frozen": {
+      "rounds": null,
+      "batch": {
+        "candidate": 3,
+        "default": 3
+      },
+      "output_sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+      "packages": {
+        "candidate": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "ba538562be99b209161fb77302796411542314b8efe2b2e045ab045dbf96da96"
+        },
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "5092515789172308f9bbe230aa6efd8019821fdff9a079c8f1fae7814e906398"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "default": 310.0,
+          "candidate": 311.0
+        },
+        "ratio_control": "default",
+        "ratios": {
+          "candidate": {
+            "median": 1.0,
+            "min": 0.9736286919831224,
+            "max": 1.0326797385620916
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 933,
+            "default": 925
+          },
+          "cli_launch_s": {
+            "candidate": 1.753,
+            "default": 1.8571
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 948,
+            "candidate": 923
+          },
+          "cli_launch_s": {
+            "default": 1.4109,
+            "candidate": 1.4111
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 942,
+            "default": 930
+          },
+          "cli_launch_s": {
+            "candidate": 1.4111,
+            "default": 1.4111
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 918,
+            "candidate": 948
+          },
+          "cli_launch_s": {
+            "default": 1.4106,
+            "candidate": 1.3956
+          }
+        },
+        {
+          "trial": 3,
+          "warmup": false,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 927,
+            "default": 929
+          },
+          "cli_launch_s": {
+            "candidate": 1.411,
+            "default": 1.4107
+          }
+        },
+        {
+          "trial": 4,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 933,
+            "candidate": 933
+          },
+          "cli_launch_s": {
+            "default": 1.4107,
+            "candidate": 1.4108
+          }
+        }
+      ]
+    },
+    "replay-resident": {
+      "rounds": 12,
+      "batch": {
+        "candidate": 1,
+        "default": 1
+      },
+      "output_sha256": "67d8008406ce335394ce3f781710946fc3e9dabbc03d4819f61b9997dd5eca20",
+      "packages": {
+        "candidate": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "ba538562be99b209161fb77302796411542314b8efe2b2e045ab045dbf96da96"
+        },
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "5092515789172308f9bbe230aa6efd8019821fdff9a079c8f1fae7814e906398"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "default": 2315.0,
+          "candidate": 2349.0
+        },
+        "ratio_control": "default",
+        "ratios": {
+          "candidate": {
+            "median": 1.0051502145922746,
+            "min": 0.7723048327137546,
+            "max": 1.3002159827213824
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 2315,
+            "default": 2342
+          },
+          "cli_launch_s": {
+            "candidate": 2.7914,
+            "default": 2.7912
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 2309,
+            "candidate": 2349
+          },
+          "cli_launch_s": {
+            "default": 2.7914,
+            "candidate": 2.8515
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 2322,
+            "default": 2315
+          },
+          "cli_launch_s": {
+            "candidate": 2.7913,
+            "default": 2.7912
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 3228,
+            "candidate": 2493
+          },
+          "cli_launch_s": {
+            "default": 3.6915,
+            "candidate": 2.9712
+          }
+        },
+        {
+          "trial": 3,
+          "warmup": false,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 3010,
+            "default": 2315
+          },
+          "cli_launch_s": {
+            "candidate": 3.5104,
+            "default": 2.7914
+          }
+        },
+        {
+          "trial": 4,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 2330,
+            "candidate": 2342
+          },
+          "cli_launch_s": {
+            "default": 2.7826,
+            "candidate": 2.7915
+          }
+        }
+      ]
+    },
+    "node-prefix-frozen": {
+      "rounds": null,
+      "batch": {
+        "candidate": 3,
+        "default": 3
+      },
+      "output_sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+      "packages": {
+        "candidate": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "6c540cd36973a496e17c22625b136061fa937503fa6c502a07c004988b4ecb16"
+        },
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "0a514afb2d475994a9c6785c1fa220f899b2b43f887a4b2365dde05f06758f16"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "default": 305.6666666666667,
+          "candidate": 319.3333333333333
+        },
+        "ratio_control": "default",
+        "ratios": {
+          "candidate": {
+            "median": 1.0323275862068966,
+            "min": 1.0065430752453652,
+            "max": 1.054525627044711
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 922,
+            "default": 928
+          },
+          "cli_launch_s": {
+            "candidate": 1.4107,
+            "default": 1.411
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 917,
+            "candidate": 923
+          },
+          "cli_launch_s": {
+            "default": 1.4107,
+            "candidate": 1.4042
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 958,
+            "default": 928
+          },
+          "cli_launch_s": {
+            "candidate": 1.4051,
+            "default": 1.4063
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 917,
+            "candidate": 967
+          },
+          "cli_launch_s": {
+            "default": 1.3996,
+            "candidate": 1.4706
+          }
+        }
+      ]
+    },
+    "node-prefix-startup": {
+      "rounds": null,
+      "batch": {
+        "candidate": 30,
+        "default": 30
+      },
+      "output_sha256": "48d9c676db44c8782b21417e1ebd86752d4a51ee9eaeca818eeedfed5fcdfec8",
+      "packages": {
+        "candidate": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "6c540cd36973a496e17c22625b136061fa937503fa6c502a07c004988b4ecb16"
+        },
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "0a514afb2d475994a9c6785c1fa220f899b2b43f887a4b2365dde05f06758f16"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "default": 19.066666666666666,
+          "candidate": 18.2
+        },
+        "ratio_control": "default",
+        "ratios": {
+          "candidate": {
+            "median": 0.9562937062937064,
+            "min": 0.9396551724137933,
+            "max": 0.9612676056338028
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 544,
+            "default": 567
+          },
+          "cli_launch_s": {
+            "candidate": 1.0513,
+            "default": 1.0512
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 568,
+            "candidate": 546
+          },
+          "cli_launch_s": {
+            "default": 1.0511,
+            "candidate": 1.051
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 545,
+            "default": 580
+          },
+          "cli_launch_s": {
+            "candidate": 1.0454,
+            "default": 1.051
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 572,
+            "candidate": 547
+          },
+          "cli_launch_s": {
+            "default": 1.0511,
+            "candidate": 0.9912
+          }
+        }
+      ]
+    },
+    "node-prefix-resident": {
+      "rounds": 12,
+      "batch": {
+        "candidate": 1,
+        "default": 1
+      },
+      "output_sha256": "67d8008406ce335394ce3f781710946fc3e9dabbc03d4819f61b9997dd5eca20",
+      "packages": {
+        "candidate": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "6c540cd36973a496e17c22625b136061fa937503fa6c502a07c004988b4ecb16"
+        },
+        "default": {
+          "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+          "libfibercpu.dylib": "0a514afb2d475994a9c6785c1fa220f899b2b43f887a4b2365dde05f06758f16"
+        }
+      },
+      "summary": {
+        "median_ms": {
+          "default": 2335.0,
+          "candidate": 2350.0
+        },
+        "ratio_control": "default",
+        "ratios": {
+          "candidate": {
+            "median": 1.006423982869379,
+            "min": 0.9876857749469214,
+            "max": 1.101680310211116
+          }
+        }
+      },
+      "rows": [
+        {
+          "trial": -1,
+          "warmup": true,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 2335,
+            "default": 2302
+          },
+          "cli_launch_s": {
+            "candidate": 2.7913,
+            "default": 2.7912
+          }
+        },
+        {
+          "trial": 0,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 2321,
+            "candidate": 2557
+          },
+          "cli_launch_s": {
+            "default": 2.7916,
+            "candidate": 3.0273
+          }
+        },
+        {
+          "trial": 1,
+          "warmup": false,
+          "order": [
+            "candidate",
+            "default"
+          ],
+          "batch_wall_ms": {
+            "candidate": 2326,
+            "default": 2355
+          },
+          "cli_launch_s": {
+            "candidate": 2.7912,
+            "default": 2.8511
+          }
+        },
+        {
+          "trial": 2,
+          "warmup": false,
+          "order": [
+            "default",
+            "candidate"
+          ],
+          "batch_wall_ms": {
+            "default": 2335,
+            "candidate": 2350
+          },
+          "cli_launch_s": {
+            "default": 2.8419,
+            "candidate": 2.8516
+          }
+        }
+      ]
+    }
+  },
+  "branch_cache": {
+    "cache-short-counts": {
+      "direct1024": {
+        "probes": 5415173,
+        "hits": 5402079,
+        "valid_pc_collision_misses": 3460,
+        "inserts": 3591,
+        "verified_sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521"
+      },
+      "direct256": {
+        "probes": 5380692,
+        "hits": 5236453,
+        "valid_pc_collision_misses": 138751,
+        "inserts": 134737,
+        "verified_sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521"
+      },
+      "hash1024": {
+        "probes": 5242949,
+        "hits": 5229365,
+        "valid_pc_collision_misses": 3944,
+        "inserts": 4086,
+        "verified_sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521"
+      },
+      "hash256": {
+        "probes": 5506642,
+        "hits": 5433241,
+        "valid_pc_collision_misses": 67959,
+        "inserts": 63900,
+        "verified_sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521"
+      }
+    },
+    "cache-counts": {
+      "direct1024": {
+        "probes": 13772285,
+        "hits": 13765818,
+        "valid_pc_collision_misses": 1942,
+        "inserts": 2042,
+        "verified_sha256": "82e7e0996aa5757627a1b0385d656e8475fab8d3d13c61588a50f03bfd8381a4"
+      },
+      "direct256": {
+        "probes": 14464667,
+        "hits": 14114357,
+        "valid_pc_collision_misses": 347740,
+        "inserts": 345884,
+        "verified_sha256": "82e7e0996aa5757627a1b0385d656e8475fab8d3d13c61588a50f03bfd8381a4"
+      },
+      "hash1024": {
+        "probes": 13895480,
+        "hits": 13887684,
+        "valid_pc_collision_misses": 3268,
+        "inserts": 3371,
+        "verified_sha256": "82e7e0996aa5757627a1b0385d656e8475fab8d3d13c61588a50f03bfd8381a4"
+      },
+      "hash256": {
+        "probes": 14044467,
+        "hits": 13913026,
+        "valid_pc_collision_misses": 128900,
+        "inserts": 127016,
+        "verified_sha256": "82e7e0996aa5757627a1b0385d656e8475fab8d3d13c61588a50f03bfd8381a4"
+      }
+    }
+  },
+  "native_tests": {
+    "factorial_mac": {
+      "passed": 15,
+      "total": 15
+    },
+    "replay_windows": {
+      "architectures": [
+        "AArch64 SMP on",
+        "AArch64 SMP off"
+      ],
+      "tests": [
+        "aarch64_instructions"
+      ],
+      "passed": 2,
+      "total": 2
+    },
+    "replay_mac": {
+      "passed": 15,
+      "total": 15
+    }
+  },
+  "elf_range_evidence": {
+    "ranges": [
+      [
+        "0x177544",
+        "0x17c884",
+        "regex local"
+      ],
+      [
+        "0x17ebd4",
+        "0x180360",
+        "regex local"
+      ],
+      [
+        "0x1809e0",
+        "0x187a8c",
+        "regex local"
+      ],
+      [
+        "0x187a90",
+        "0x187ba4",
+        "regex local"
+      ],
+      [
+        "0x9d100",
+        "0x9d23c",
+        "libc copy"
+      ],
+      [
+        "0x8fa84",
+        "0x903ec",
+        "libc allocator"
+      ]
+    ],
+    "branch_edges": [
+      {
+        "from": "0x18ebd4",
+        "to": "0x187a90",
+        "caller_name": "Perl_regexec_flags"
+      },
+      {
+        "from": "0x187b30",
+        "to": "0x1809e0"
+      },
+      {
+        "from": "0x183524",
+        "to": "0x177544"
+      },
+      {
+        "from": "0x1811ac",
+        "to": "0x17ebd4"
+      }
+    ],
+    "libc_copy_resolver": "memcpy at 0x96090 contains resolver return of 0x9d100 via 0x960d0, 0x960d4 and 0x960d8",
+    "libc_allocator_call": "free/packing analysis identifies the 0x8fa84 function through calls from cfree and __libc_realloc"
+  },
+  "guest_code_profiles": {
+    "native-frozen": {
+      "phase": "frozen",
+      "action": "native-perf",
+      "batch": 100,
+      "rounds": null,
+      "sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+      "total": 910,
+      "modules": {
+        "/usr/bin/perl": 717,
+        "/usr/lib/aarch64-linux-gnu/libc.so.6": 193
+      },
+      "symbol_name_unavailable_by_module": {
+        "/usr/lib/aarch64-linux-gnu/libc.so.6": 149,
+        "/usr/bin/perl": 216
+      },
+      "named_symbols": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_mg_get",
+          "count": 46
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_preinc",
+          "count": 28
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_gvsv",
+          "count": 28
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_grok_number_flags",
+          "count": 24
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_runops_standard",
+          "count": 24
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_regexec_flags",
+          "count": 24
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_2iv_flags",
+          "count": 21
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_add",
+          "count": 19
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_rv2av",
+          "count": 19
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "calloc",
+          "count": 17
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_re_intuit_start",
+          "count": 17
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "free",
+          "count": 15
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_mg_find",
+          "count": 14
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_gets",
+          "count": 14
+        }
+      ],
+      "unnamed_symbol_locations": [
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x9d100",
+          "elf_pc": "0x9d100",
+          "count": 18
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x1775bc",
+          "elf_pc": "0x1775bc",
+          "count": 9
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x17f15c",
+          "elf_pc": "0x17f15c",
+          "count": 8
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x9d168",
+          "elf_pc": "0x9d168",
+          "count": 7
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x180b70",
+          "elf_pc": "0x180b70",
+          "count": 6
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x177608",
+          "elf_pc": "0x177608",
+          "count": 6
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x90db8",
+          "elf_pc": "0x90db8",
+          "count": 6
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x1376e8",
+          "elf_pc": "0x1376e8",
+          "count": 5
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x183784",
+          "elf_pc": "0x183784",
+          "count": 5
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x4ac14",
+          "elf_pc": "0x4ac14",
+          "count": 5
+        }
+      ],
+      "initial_groups": {
+        "unresolved": 365,
+        "Perl op dispatch and pp functions": 171,
+        "scalar, array or reference helpers": 158,
+        "other": 77,
+        "regex": 66,
+        "input and output": 38,
+        "allocation and reclamation": 30,
+        "libc copy or strings": 5
+      },
+      "elf_ranges_attributed": {
+        "libc copy": 37,
+        "regex local": 144,
+        "libc allocator": 35
+      },
+      "exe_map_pids": 100,
+      "unique_perl_load_addresses": 99,
+      "excluded_lines": {}
+    },
+    "native-startup": {
+      "phase": "startup",
+      "action": "native-perf",
+      "batch": 512,
+      "rounds": null,
+      "sha256": "48d9c676db44c8782b21417e1ebd86752d4a51ee9eaeca818eeedfed5fcdfec8",
+      "total": 789,
+      "modules": {
+        "/usr/bin/perl": 387,
+        "/usr/lib/aarch64-linux-gnu/libc.so.6": 175,
+        "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1": 224,
+        "/usr/lib/aarch64-linux-gnu/libm.so.6": 3
+      },
+      "symbol_name_unavailable_by_module": {
+        "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1": 224,
+        "/usr/lib/aarch64-linux-gnu/libc.so.6": 102,
+        "/usr/bin/perl": 87,
+        "/usr/lib/aarch64-linux-gnu/libm.so.6": 2
+      },
+      "named_symbols": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_gv_fetchpvn_flags",
+          "count": 45
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_hv_common",
+          "count": 32
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_clean_objs",
+          "count": 25
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_vcatpvfn_flags",
+          "count": 18
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "calloc",
+          "count": 18
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "malloc",
+          "count": 9
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_add_backref",
+          "count": 9
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_upgrade",
+          "count": 9
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "memcmp",
+          "count": 8
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_magicext",
+          "count": 8
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "strrchr",
+          "count": 8
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "perl_construct",
+          "count": 7
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_setsv_flags",
+          "count": 7
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_newXS_len_flags",
+          "count": 6
+        }
+      ],
+      "unnamed_symbol_locations": [
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+          "symbol": "0x8568",
+          "elf_pc": "0x8568",
+          "count": 10
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x917a4",
+          "elf_pc": "0x917a4",
+          "count": 9
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+          "symbol": "0x8d10",
+          "elf_pc": "0x8d10",
+          "count": 9
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+          "symbol": "0x8ea8",
+          "elf_pc": "0x8ea8",
+          "count": 9
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x90b58",
+          "elf_pc": "0x90b58",
+          "count": 7
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+          "symbol": "0xd278",
+          "elf_pc": "0xd278",
+          "count": 7
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+          "symbol": "0x67d4",
+          "elf_pc": "0x67d4",
+          "count": 6
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x9d100",
+          "elf_pc": "0x9d100",
+          "count": 6
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x9e580",
+          "elf_pc": "0x9e580",
+          "count": 6
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+          "symbol": "0x1b85c",
+          "elf_pc": "0x1b85c",
+          "count": 5
+        }
+      ],
+      "initial_groups": {
+        "loader, startup or compile": 239,
+        "unresolved": 191,
+        "scalar, array or reference helpers": 155,
+        "other": 74,
+        "allocation and reclamation": 48,
+        "hash": 40,
+        "input and output": 19,
+        "Perl op dispatch and pp functions": 14,
+        "libc copy or strings": 8,
+        "regex": 1
+      },
+      "elf_ranges_attributed": {
+        "libc copy": 13,
+        "libc allocator": 8
+      },
+      "exe_map_pids": 512,
+      "unique_perl_load_addresses": 502,
+      "excluded_lines": {
+        "bash": 4
+      }
+    },
+    "native-resident": {
+      "phase": "resident",
+      "action": "native-perf",
+      "batch": 2,
+      "rounds": 128,
+      "sha256": "92e3a7801211d0c6b842050834b9310d2e3b09593ce0093879bb64845bd06fdf",
+      "total": 2284,
+      "modules": {
+        "/usr/bin/perl": 1864,
+        "/usr/lib/aarch64-linux-gnu/libc.so.6": 420
+      },
+      "symbol_name_unavailable_by_module": {
+        "/usr/lib/aarch64-linux-gnu/libc.so.6": 332,
+        "/usr/bin/perl": 572
+      },
+      "named_symbols": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_mg_get",
+          "count": 113
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_gvsv",
+          "count": 78
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_regexec_flags",
+          "count": 57
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_re_intuit_start",
+          "count": 54
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_2iv_flags",
+          "count": 52
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_grok_number_flags",
+          "count": 50
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_runops_standard",
+          "count": 50
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_add",
+          "count": 47
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_preinc",
+          "count": 46
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_and",
+          "count": 44
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_setpvn",
+          "count": 43
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "calloc",
+          "count": 43
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_reg_numbered_buff_fetch",
+          "count": 42
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_try_amagic_bin",
+          "count": 41
+        }
+      ],
+      "unnamed_symbol_locations": [
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x9d100",
+          "elf_pc": "0x9d100",
+          "count": 23
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x180b70",
+          "elf_pc": "0x180b70",
+          "count": 21
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x180b7c",
+          "elf_pc": "0x180b7c",
+          "count": 19
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x8fac4",
+          "elf_pc": "0x8fac4",
+          "count": 15
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x8fcb4",
+          "elf_pc": "0x8fcb4",
+          "count": 15
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x8ea58",
+          "elf_pc": "0x8ea58",
+          "count": 15
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x17f16c",
+          "elf_pc": "0x17f16c",
+          "count": 15
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x91024",
+          "elf_pc": "0x91024",
+          "count": 15
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x4a0a4",
+          "elf_pc": "0x4a0a4",
+          "count": 13
+        },
+        {
+          "module": "/usr/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x1376f4",
+          "elf_pc": "0x1376f4",
+          "count": 12
+        }
+      ],
+      "initial_groups": {
+        "unresolved": 904,
+        "Perl op dispatch and pp functions": 425,
+        "scalar, array or reference helpers": 367,
+        "other": 193,
+        "regex": 188,
+        "input and output": 126,
+        "allocation and reclamation": 71,
+        "libc copy or strings": 10
+      },
+      "elf_ranges_attributed": {
+        "libc copy": 58,
+        "regex local": 422,
+        "libc allocator": 85
+      },
+      "exe_map_pids": 2,
+      "unique_perl_load_addresses": 2,
+      "excluded_lines": {}
+    },
+    "guest-frozen": {
+      "phase": "frozen",
+      "action": "guest-pc",
+      "batch": 16,
+      "rounds": null,
+      "sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+      "total": 1009,
+      "modules": {
+        "/usr/bin/perl": 844,
+        "/lib/aarch64-linux-gnu/libc.so.6": 165
+      },
+      "symbol_name_unavailable_by_module": {
+        "/usr/bin/perl": 310,
+        "/lib/aarch64-linux-gnu/libc.so.6": 126
+      },
+      "named_symbols": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_runops_standard",
+          "count": 56
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_mg_get",
+          "count": 45
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_grok_number_flags",
+          "count": 34
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_setpvn",
+          "count": 32
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_add",
+          "count": 30
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_re_intuit_start",
+          "count": 29
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_magic_get",
+          "count": 27
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_regexec_flags",
+          "count": 26
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_gets",
+          "count": 22
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "free",
+          "count": 20
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_match",
+          "count": 19
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_2iv_flags",
+          "count": 17
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_modulo",
+          "count": 16
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_leave_scope",
+          "count": 16
+        }
+      ],
+      "unnamed_symbol_locations": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x1834cc",
+          "elf_pc": "0x1834cc",
+          "count": 14
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0xf07c4",
+          "elf_pc": "0xf07c4",
+          "count": 13
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x180ce4",
+          "elf_pc": "0x180ce4",
+          "count": 11
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x1837d4",
+          "elf_pc": "0x1837d4",
+          "count": 11
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x183528",
+          "elf_pc": "0x183528",
+          "count": 10
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x177658",
+          "elf_pc": "0x177658",
+          "count": 10
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x9d138",
+          "elf_pc": "0x9d138",
+          "count": 9
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x4a0a0",
+          "elf_pc": "0x4a0a0",
+          "count": 9
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x184ea8",
+          "elf_pc": "0x184ea8",
+          "count": 8
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x17ebd4",
+          "elf_pc": "0x17ebd4",
+          "count": 8
+        }
+      ],
+      "initial_groups": {
+        "unresolved": 436,
+        "scalar, array or reference helpers": 184,
+        "Perl op dispatch and pp functions": 155,
+        "regex": 87,
+        "other": 71,
+        "input and output": 47,
+        "allocation and reclamation": 23,
+        "hash": 4,
+        "loader, startup or compile": 1,
+        "libc copy or strings": 1
+      },
+      "elf_ranges_attributed": {
+        "regex local": 224,
+        "libc copy": 17,
+        "libc allocator": 34
+      },
+      "processes": 16,
+      "perl_load_addresses": {
+        "0x56550000": 16
+      },
+      "dropped": 0,
+      "auxv_hwcap_hwcap2": [
+        "0 0"
+      ],
+      "lr_hints": [
+        {
+          "symbol": "Perl_runops_standard",
+          "link_register_symbol": "Perl_runops_standard",
+          "count": 56
+        },
+        {
+          "symbol": "Perl_mg_get",
+          "link_register_symbol": "Perl_mg_get",
+          "count": 45
+        },
+        {
+          "symbol": "Perl_grok_number_flags",
+          "link_register_symbol": "0x129464",
+          "count": 34
+        },
+        {
+          "symbol": "Perl_pp_add",
+          "link_register_symbol": "Perl_pp_add",
+          "count": 26
+        },
+        {
+          "symbol": "Perl_sv_gets",
+          "link_register_symbol": "Perl_sv_gets",
+          "count": 22
+        },
+        {
+          "symbol": "Perl_sv_setpvn",
+          "link_register_symbol": "Perl_reg_numbered_buff_fetch",
+          "count": 22
+        },
+        {
+          "symbol": "Perl_magic_get",
+          "link_register_symbol": "Perl_mg_get",
+          "count": 22
+        },
+        {
+          "symbol": "Perl_regexec_flags",
+          "link_register_symbol": "Perl_regexec_flags",
+          "count": 20
+        }
+      ]
+    },
+    "guest-startup": {
+      "phase": "startup",
+      "action": "guest-pc",
+      "batch": 60,
+      "rounds": null,
+      "sha256": "48d9c676db44c8782b21417e1ebd86752d4a51ee9eaeca818eeedfed5fcdfec8",
+      "total": 144,
+      "modules": {
+        "/usr/bin/perl": 96,
+        "/lib/aarch64-linux-gnu/libc.so.6": 48
+      },
+      "symbol_name_unavailable_by_module": {
+        "/lib/aarch64-linux-gnu/libc.so.6": 19,
+        "/usr/bin/perl": 20
+      },
+      "named_symbols": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_leave_scope",
+          "count": 19
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "calloc",
+          "count": 16
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_yyparse",
+          "count": 10
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "free",
+          "count": 8
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_magicext",
+          "count": 6
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_hv_common",
+          "count": 4
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_vcatpvfn_flags",
+          "count": 4
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_setsv_flags",
+          "count": 4
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_mg_magical",
+          "count": 4
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_multideref",
+          "count": 3
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_newXS_len_flags",
+          "count": 3
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_clear",
+          "count": 2
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "strrchr",
+          "count": 2
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_const",
+          "count": 2
+        }
+      ],
+      "unnamed_symbol_locations": [
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x8ff24",
+          "elf_pc": "0x8ff24",
+          "count": 7
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x54ef4",
+          "elf_pc": "0x54ef4",
+          "count": 5
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x102654",
+          "elf_pc": "0x102654",
+          "count": 3
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x8fa84",
+          "elf_pc": "0x8fa84",
+          "count": 2
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x54f20",
+          "elf_pc": "0x54f20",
+          "count": 2
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x8e300",
+          "elf_pc": "0x8e300",
+          "count": 2
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x8fae8",
+          "elf_pc": "0x8fae8",
+          "count": 2
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x4ada0",
+          "elf_pc": "0x4ada0",
+          "count": 2
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x90b9c",
+          "elf_pc": "0x90b9c",
+          "count": 2
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x102f54",
+          "elf_pc": "0x102f54",
+          "count": 1
+        }
+      ],
+      "initial_groups": {
+        "unresolved": 39,
+        "other": 36,
+        "allocation and reclamation": 23,
+        "scalar, array or reference helpers": 22,
+        "loader, startup or compile": 12,
+        "Perl op dispatch and pp functions": 7,
+        "hash": 5
+      },
+      "elf_ranges_attributed": {
+        "libc allocator": 12
+      },
+      "processes": 60,
+      "perl_load_addresses": {
+        "0x56550000": 60
+      },
+      "dropped": 0,
+      "auxv_hwcap_hwcap2": [
+        "0 0"
+      ],
+      "lr_hints": [
+        {
+          "symbol": "Perl_leave_scope",
+          "link_register_symbol": "Perl_leave_scope",
+          "count": 16
+        },
+        {
+          "symbol": "calloc",
+          "link_register_symbol": "calloc",
+          "count": 14
+        },
+        {
+          "symbol": "Perl_yyparse",
+          "link_register_symbol": "Perl_yyparse",
+          "count": 10
+        },
+        {
+          "symbol": "0x8ff24",
+          "link_register_symbol": "free",
+          "count": 7
+        },
+        {
+          "symbol": "Perl_sv_magicext",
+          "link_register_symbol": "Perl_sv_magicext",
+          "count": 6
+        },
+        {
+          "symbol": "0x54ef4",
+          "link_register_symbol": "0x54ef0",
+          "count": 5
+        },
+        {
+          "symbol": "Perl_sv_vcatpvfn_flags",
+          "link_register_symbol": "Perl_sv_vcatpvfn_flags",
+          "count": 4
+        },
+        {
+          "symbol": "free",
+          "link_register_symbol": "Perl_leave_scope",
+          "count": 4
+        }
+      ]
+    },
+    "guest-resident": {
+      "phase": "resident",
+      "action": "guest-pc",
+      "batch": 1,
+      "rounds": 48,
+      "sha256": "8cbe21344685ae750cf4fc2de0bdb99a2286f2e0b7ec2c4e57b03190e7a2ac3e",
+      "total": 1655,
+      "modules": {
+        "/usr/bin/perl": 1402,
+        "/lib/aarch64-linux-gnu/libc.so.6": 253
+      },
+      "symbol_name_unavailable_by_module": {
+        "/usr/bin/perl": 508,
+        "/lib/aarch64-linux-gnu/libc.so.6": 196
+      },
+      "named_symbols": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_runops_standard",
+          "count": 83
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_mg_get",
+          "count": 77
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_grok_number_flags",
+          "count": 59
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_add",
+          "count": 54
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_regexec_flags",
+          "count": 52
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_2iv_flags",
+          "count": 46
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_gets",
+          "count": 37
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_setpvn",
+          "count": 36
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_magic_get",
+          "count": 32
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_re_intuit_start",
+          "count": 31
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_match",
+          "count": 31
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_leave_scope",
+          "count": 28
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_reg_numbered_buff_fetch",
+          "count": 28
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_aelem",
+          "count": 24
+        }
+      ],
+      "unnamed_symbol_locations": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x17781c",
+          "elf_pc": "0x17781c",
+          "count": 24
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0xf07c4",
+          "elf_pc": "0xf07c4",
+          "count": 19
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x177658",
+          "elf_pc": "0x177658",
+          "count": 17
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x129468",
+          "elf_pc": "0x129468",
+          "count": 15
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x1832e8",
+          "elf_pc": "0x1832e8",
+          "count": 15
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x177874",
+          "elf_pc": "0x177874",
+          "count": 14
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x180ce4",
+          "elf_pc": "0x180ce4",
+          "count": 14
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x17ece0",
+          "elf_pc": "0x17ece0",
+          "count": 13
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x1779ac",
+          "elf_pc": "0x1779ac",
+          "count": 13
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x1811b0",
+          "elf_pc": "0x1811b0",
+          "count": 12
+        }
+      ],
+      "initial_groups": {
+        "unresolved": 704,
+        "scalar, array or reference helpers": 317,
+        "Perl op dispatch and pp functions": 245,
+        "regex": 142,
+        "other": 113,
+        "input and output": 84,
+        "allocation and reclamation": 43,
+        "libc copy or strings": 7
+      },
+      "elf_ranges_attributed": {
+        "regex local": 355,
+        "libc copy": 36,
+        "libc allocator": 35
+      },
+      "processes": 1,
+      "perl_load_addresses": {
+        "0x56550000": 1
+      },
+      "dropped": 0,
+      "auxv_hwcap_hwcap2": [
+        "0 0"
+      ],
+      "lr_hints": [
+        {
+          "symbol": "Perl_runops_standard",
+          "link_register_symbol": "Perl_runops_standard",
+          "count": 83
+        },
+        {
+          "symbol": "Perl_mg_get",
+          "link_register_symbol": "Perl_mg_get",
+          "count": 76
+        },
+        {
+          "symbol": "Perl_grok_number_flags",
+          "link_register_symbol": "0x129464",
+          "count": 59
+        },
+        {
+          "symbol": "Perl_regexec_flags",
+          "link_register_symbol": "Perl_regexec_flags",
+          "count": 42
+        },
+        {
+          "symbol": "Perl_pp_add",
+          "link_register_symbol": "Perl_pp_add",
+          "count": 39
+        },
+        {
+          "symbol": "Perl_sv_gets",
+          "link_register_symbol": "Perl_sv_gets",
+          "count": 36
+        },
+        {
+          "symbol": "Perl_sv_2iv_flags",
+          "link_register_symbol": "Perl_sv_2iv_flags",
+          "count": 26
+        },
+        {
+          "symbol": "Perl_magic_get",
+          "link_register_symbol": "Perl_mg_get",
+          "count": 26
+        }
+      ]
+    },
+    "guest-resident-cpu": {
+      "phase": "resident",
+      "action": "guest-pc",
+      "batch": 1,
+      "rounds": 24,
+      "sha256": "423fba6ac2a38f25b333fcd528c39be42e26e9aebf1ad5a0a700e6416d497ab7",
+      "total": 919,
+      "modules": {
+        "/usr/bin/perl": 783,
+        "/lib/aarch64-linux-gnu/libc.so.6": 136
+      },
+      "symbol_name_unavailable_by_module": {
+        "/lib/aarch64-linux-gnu/libc.so.6": 115,
+        "/usr/bin/perl": 280
+      },
+      "named_symbols": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_runops_standard",
+          "count": 44
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_mg_get",
+          "count": 43
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_grok_number_flags",
+          "count": 35
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_re_intuit_start",
+          "count": 31
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_regexec_flags",
+          "count": 28
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_add",
+          "count": 26
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_2iv_flags",
+          "count": 25
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_magic_get",
+          "count": 23
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_setpvn",
+          "count": 20
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_leave_scope",
+          "count": 19
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_do_readline",
+          "count": 19
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_gets",
+          "count": 17
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_reg_numbered_buff_fetch",
+          "count": 17
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_modulo",
+          "count": 16
+        }
+      ],
+      "unnamed_symbol_locations": [
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x9d138",
+          "elf_pc": "0x9d138",
+          "count": 12
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x180ce4",
+          "elf_pc": "0x180ce4",
+          "count": 12
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x177658",
+          "elf_pc": "0x177658",
+          "count": 9
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x177544",
+          "elf_pc": "0x177544",
+          "count": 9
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x183528",
+          "elf_pc": "0x183528",
+          "count": 8
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x1811b0",
+          "elf_pc": "0x1811b0",
+          "count": 8
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x17ece0",
+          "elf_pc": "0x17ece0",
+          "count": 8
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x1834cc",
+          "elf_pc": "0x1834cc",
+          "count": 7
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x4ada0",
+          "elf_pc": "0x4ada0",
+          "count": 7
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x187c24",
+          "elf_pc": "0x187c24",
+          "count": 7
+        }
+      ],
+      "initial_groups": {
+        "unresolved": 395,
+        "scalar, array or reference helpers": 166,
+        "Perl op dispatch and pp functions": 141,
+        "regex": 92,
+        "other": 56,
+        "input and output": 47,
+        "allocation and reclamation": 22
+      },
+      "elf_ranges_attributed": {
+        "libc copy": 23,
+        "regex local": 193,
+        "libc allocator": 24
+      },
+      "processes": 1,
+      "perl_load_addresses": {
+        "0x56550000": 1
+      },
+      "dropped": 0,
+      "auxv_hwcap_hwcap2": [
+        "0 0"
+      ],
+      "lr_hints": [
+        {
+          "symbol": "Perl_runops_standard",
+          "link_register_symbol": "Perl_runops_standard",
+          "count": 44
+        },
+        {
+          "symbol": "Perl_mg_get",
+          "link_register_symbol": "Perl_mg_get",
+          "count": 43
+        },
+        {
+          "symbol": "Perl_grok_number_flags",
+          "link_register_symbol": "0x129464",
+          "count": 35
+        },
+        {
+          "symbol": "Perl_pp_add",
+          "link_register_symbol": "Perl_pp_add",
+          "count": 20
+        },
+        {
+          "symbol": "Perl_regexec_flags",
+          "link_register_symbol": "Perl_regexec_flags",
+          "count": 19
+        },
+        {
+          "symbol": "Perl_re_intuit_start",
+          "link_register_symbol": "Perl_regexec_flags",
+          "count": 19
+        },
+        {
+          "symbol": "Perl_sv_gets",
+          "link_register_symbol": "Perl_sv_gets",
+          "count": 17
+        },
+        {
+          "symbol": "Perl_reg_numbered_buff_fetch",
+          "link_register_symbol": "Perl_magic_get",
+          "count": 17
+        }
+      ]
+    },
+    "native-auxv": {
+      "phase": "resident",
+      "action": "guest-pc",
+      "batch": 1,
+      "rounds": 64,
+      "sha256": "495cbc828524c6e51f080ae88392a3dffe839e1db4bce674a6c9931c6b428328",
+      "total": 274,
+      "modules": {
+        "/usr/bin/perl": 233,
+        "/lib/aarch64-linux-gnu/libc.so.6": 41
+      },
+      "symbol_name_unavailable_by_module": {
+        "/usr/bin/perl": 83,
+        "/lib/aarch64-linux-gnu/libc.so.6": 31
+      },
+      "named_symbols": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_mg_get",
+          "count": 13
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_preinc",
+          "count": 10
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_re_intuit_start",
+          "count": 10
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_leave_scope",
+          "count": 8
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_gvsv",
+          "count": 8
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_sv_2iv_flags",
+          "count": 7
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_do_readline",
+          "count": 7
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_reg_numbered_buff_fetch",
+          "count": 6
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_regexec_flags",
+          "count": 6
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_runops_standard",
+          "count": 5
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_match",
+          "count": 5
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_try_amagic_bin",
+          "count": 5
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_add",
+          "count": 5
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "Perl_pp_and",
+          "count": 4
+        }
+      ],
+      "unnamed_symbol_locations": [
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x17795c",
+          "elf_pc": "0x17795c",
+          "count": 4
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x9d168",
+          "elf_pc": "0x9d168",
+          "count": 3
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x8e950",
+          "elf_pc": "0x8e950",
+          "count": 2
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x9d150",
+          "elf_pc": "0x9d150",
+          "count": 2
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x17ebec",
+          "elf_pc": "0x17ebec",
+          "count": 2
+        },
+        {
+          "module": "/lib/aarch64-linux-gnu/libc.so.6",
+          "symbol": "0x8ea70",
+          "elf_pc": "0x8ea70",
+          "count": 2
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x177608",
+          "elf_pc": "0x177608",
+          "count": 2
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x17f15c",
+          "elf_pc": "0x17f15c",
+          "count": 2
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0x187ccc",
+          "elf_pc": "0x187ccc",
+          "count": 2
+        },
+        {
+          "module": "/usr/bin/perl",
+          "symbol": "0xf07bc",
+          "elf_pc": "0xf07bc",
+          "count": 2
+        }
+      ],
+      "initial_groups": {
+        "unresolved": 114,
+        "Perl op dispatch and pp functions": 46,
+        "scalar, array or reference helpers": 35,
+        "other": 32,
+        "regex": 27,
+        "input and output": 13,
+        "allocation and reclamation": 5,
+        "libc copy or strings": 2
+      },
+      "elf_ranges_attributed": {
+        "regex local": 61,
+        "libc copy": 9,
+        "libc allocator": 4
+      },
+      "processes": 1,
+      "perl_load_addresses": {
+        "0xaaaac1160000": 1
+      },
+      "dropped": 0,
+      "auxv_hwcap_hwcap2": [
+        "2fb3ffff 100184181"
+      ],
+      "lr_hints": [
+        {
+          "symbol": "Perl_mg_get",
+          "link_register_symbol": "Perl_mg_get",
+          "count": 13
+        },
+        {
+          "symbol": "Perl_pp_preinc",
+          "link_register_symbol": "Perl_runops_standard",
+          "count": 10
+        },
+        {
+          "symbol": "Perl_pp_gvsv",
+          "link_register_symbol": "Perl_runops_standard",
+          "count": 8
+        },
+        {
+          "symbol": "Perl_re_intuit_start",
+          "link_register_symbol": "Perl_regexec_flags",
+          "count": 7
+        },
+        {
+          "symbol": "Perl_do_readline",
+          "link_register_symbol": "Perl_runops_standard",
+          "count": 7
+        },
+        {
+          "symbol": "Perl_runops_standard",
+          "link_register_symbol": "Perl_runops_standard",
+          "count": 5
+        },
+        {
+          "symbol": "Perl_pp_and",
+          "link_register_symbol": "Perl_runops_standard",
+          "count": 4
+        },
+        {
+          "symbol": "Perl_leave_scope",
+          "link_register_symbol": "0x184ac0",
+          "count": 4
+        }
+      ]
+    }
+  },
+  "host_profiles": {
+    "host-frozen": {
+      "guest_worker_ticks": 2835,
+      "modules": {
+        "<unknown binary>": 258,
+        "libfibercpu.dylib": 2497,
+        "libsystem_kernel.dylib": 32,
+        "libcoreclr.dylib": 8,
+        "libclrjit.dylib": 22,
+        "managed perf map": 10,
+        "dyld": 1,
+        "libdyld.dylib": 1,
+        "libSystem.Native.dylib": 1,
+        "libsystem_c.dylib": 1,
+        "libsystem_malloc.dylib": 4
+      },
+      "selected_leaves": {
+        "MemoryOpGeneric": 74,
+        "DecodeFields": 61,
+        "ProbeSharedTransfer": 59,
+        "lstat": 18,
+        "FindBakedArmHandler": 18,
+        "FindPartialPair": 17,
+        "FindBakedArmSequence": 14,
+        "DecodeLoadStore": 14,
+        "ResolveIndirectBranchTarget": 10,
+        "PackOpOperands": 6,
+        "FindBakedArmPair": 6,
+        "LookupCachedBlock": 6,
+        "ResolveBranchTargetSlow": 2,
+        "ReadFast": 2,
+        "ExecuteMemorySlow": 1
+      },
+      "compiler_workers": [
+        {
+          "libLLVM_ticks": 1452,
+          "cvwait_ticks": 1226,
+          "total_ticks": 2835
+        },
+        {
+          "libLLVM_ticks": 1467,
+          "cvwait_ticks": 1195,
+          "total_ticks": 2835
+        }
+      ]
+    },
+    "host-startup": {
+      "guest_worker_ticks": 2776,
+      "modules": {
+        "libfibercpu.dylib": 2177,
+        "libsystem_kernel.dylib": 299,
+        "<unknown binary>": 44,
+        "libsystem_platform.dylib": 30,
+        "managed perf map": 133,
+        "libsystem_malloc.dylib": 25,
+        "libcoreclr.dylib": 37,
+        "libdyld.dylib": 3,
+        "libclrjit.dylib": 20,
+        "libsystem_c.dylib": 2,
+        "libc++.1.dylib": 2,
+        "libcorecrypto.dylib": 1,
+        "libSystem.Native.dylib": 1,
+        "libc++abi.dylib": 2
+      },
+      "selected_leaves": {
+        "FindBakedArmHandler": 293,
+        "FindBakedArmSequence": 247,
+        "FindPartialPair": 236,
+        "lstat": 212,
+        "DecodeFields": 118,
+        "FindBakedArmPair": 99,
+        "PackOpOperands": 69,
+        "MemoryOpGeneric": 29,
+        "DecodeLoadStore": 20,
+        "ProbeSharedTransfer": 21,
+        "ResolveBranchTargetSlow": 11,
+        "ResolveIndirectBranchTarget": 10,
+        "LookupCachedBlock": 8,
+        "ExecuteMemorySlow": 4,
+        "ReadFast": 1
+      },
+      "compiler_workers": [
+        {
+          "libLLVM_ticks": 1446,
+          "cvwait_ticks": 1180,
+          "total_ticks": 2776
+        },
+        {
+          "libLLVM_ticks": 1493,
+          "cvwait_ticks": 1126,
+          "total_ticks": 2776
+        }
+      ]
+    },
+    "host-resident": {
+      "guest_worker_ticks": 3718,
+      "modules": {
+        "<unknown binary>": 1716,
+        "libfibercpu.dylib": 1979,
+        "libsystem_kernel.dylib": 8,
+        "libclrjit.dylib": 7,
+        "libcoreclr.dylib": 2,
+        "managed perf map": 4,
+        "libc++abi.dylib": 1,
+        "libsystem_malloc.dylib": 1
+      },
+      "selected_leaves": {
+        "MemoryOpGeneric": 191,
+        "ProbeSharedTransfer": 179,
+        "DecodeFields": 160,
+        "DecodeLoadStore": 42,
+        "ReadFast": 36,
+        "ExecuteMemorySlow": 35,
+        "ResolveIndirectBranchTarget": 20,
+        "LookupCachedBlock": 11,
+        "lstat": 8,
+        "ResolveBranchTargetSlow": 6,
+        "FindBakedArmSequence": 3
+      },
+      "compiler_workers": [
+        {
+          "libLLVM_ticks": 1039,
+          "cvwait_ticks": 2568,
+          "total_ticks": 3718
+        },
+        {
+          "libLLVM_ticks": 1082,
+          "cvwait_ticks": 2527,
+          "total_ticks": 3718
+        }
+      ]
+    }
+  },
+  "jit_profiles": {
+    "jit-diagnostic-exact": {
+      "metadata": {
+        "action": "jit"
+      },
+      "events": {
+        "arm_execute": 1,
+        "worker_cpu_ns": 1
+      },
+      "compiler_worker_cpu_ns": 3537848747,
+      "retired_counters": {
+        "guest_retired": 4151260574,
+        "exact_entry": 358454192,
+        "region_entry": 0,
+        "exact_retired": 2712957150,
+        "region_retired": 0,
+        "region_internal_direct": 0,
+        "region_internal_indirect": 0,
+        "direct_hit": 232500124,
+        "direct_miss": 91897,
+        "fallthrough_hit": 28754801,
+        "fallthrough_miss": 19625,
+        "indirect_hit": 68010017,
+        "indirect_miss": 728465,
+        "replay": 28349263,
+        "refetch": 0,
+        "region_budget": 0
+      },
+      "generated_fraction": 0.6535261040927373,
+      "compile_recipe_outcome_counts": {
+        "exact/miss": 583,
+        "exact/hit": 5
+      },
+      "llvm_prepare_cpu_ns": 1670760703,
+      "llvm_codegen_cpu_ns": 1769555508,
+      "llvm_link_cpu_ns": 14089701,
+      "wall_s": 3.419,
+      "user_s": 3.4,
+      "system_s": 0.0,
+      "launch_s": 3.8716557910083793,
+      "per_call_ms": 3419.0,
+      "batch": 1,
+      "sha256": "900dcc14b878434221a29b1b2e0e9ca88fa33fe6d8b95641c8c89f549fbd3c4e",
+      "inputs": {
+        "/usr/bin/perl": "a6097f7672f78105082b665344a2deef7f26be89833dc170fa573c0c64deba2b",
+        "/lib/aarch64-linux-gnu/libc.so.6": "e4ac8ae1d81e4865e3aadedb962879cf9415903b3f2ba81ec75e9962b86ab8b0",
+        "/lib/aarch64-linux-gnu/libm.so.6": "3c4cb3be0b974edf05f023f85ab15107fb5afc2687163593d0d4cf8e80c17b39",
+        "/lib/ld-linux-aarch64.so.1": "17538b8f9889a470c061f69a8fea8124da89627311cd16546c133a89f09056df",
+        "/opt/fiber-joint-blind-v1/records.txt": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+      },
+      "package": {
+        "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+        "libfibercpu.dylib": "776211fe2e7bdb1eb103caeabbb472b72feb4807b762eccbb6684c5801d60725"
+      }
+    },
+    "jit-diagnostic-frozen": {
+      "metadata": {
+        "action": "jit"
+      },
+      "events": {
+        "arm_region_install": 39,
+        "arm_execute": 1,
+        "worker_cpu_ns": 1
+      },
+      "compiler_worker_cpu_ns": 1060945789,
+      "retired_counters": {
+        "guest_retired": 783390831,
+        "exact_entry": 318347,
+        "region_entry": 6789505,
+        "exact_retired": 2446035,
+        "region_retired": 103172459,
+        "region_internal_direct": 12545847,
+        "region_internal_indirect": 0,
+        "direct_hit": 2012635,
+        "direct_miss": 696,
+        "fallthrough_hit": 9406,
+        "fallthrough_miss": 3,
+        "indirect_hit": 3485329,
+        "indirect_miss": 120205,
+        "replay": 1475722,
+        "refetch": 0,
+        "region_budget": 3856
+      },
+      "generated_fraction": 0.13482222387665396,
+      "compile_recipe_outcome_counts": {
+        "region/miss": 29,
+        "region/hit": 10,
+        "exact/miss": 5,
+        "exact/hit": 2,
+        "region/cancelled": 5
+      },
+      "llvm_prepare_cpu_ns": 601468168,
+      "llvm_codegen_cpu_ns": 384522085,
+      "llvm_link_cpu_ns": 1923540,
+      "wall_s": 0.94,
+      "user_s": 0.922,
+      "system_s": 0.0,
+      "launch_s": 1.4061790829873644,
+      "per_call_ms": 313.3333333333333,
+      "batch": 3,
+      "sha256": "da8448ffee9ab5d923ad77362c88834db79295d9241ab43ebf187cac205a9521",
+      "inputs": {
+        "/usr/bin/perl": "a6097f7672f78105082b665344a2deef7f26be89833dc170fa573c0c64deba2b",
+        "/lib/aarch64-linux-gnu/libc.so.6": "e4ac8ae1d81e4865e3aadedb962879cf9415903b3f2ba81ec75e9962b86ab8b0",
+        "/lib/aarch64-linux-gnu/libm.so.6": "3c4cb3be0b974edf05f023f85ab15107fb5afc2687163593d0d4cf8e80c17b39",
+        "/lib/ld-linux-aarch64.so.1": "17538b8f9889a470c061f69a8fea8124da89627311cd16546c133a89f09056df",
+        "/opt/fiber-joint-blind-v1/records.txt": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+      },
+      "package": {
+        "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+        "libfibercpu.dylib": "776211fe2e7bdb1eb103caeabbb472b72feb4807b762eccbb6684c5801d60725"
+      }
+    },
+    "jit-diagnostic-resident": {
+      "metadata": {
+        "action": "jit"
+      },
+      "events": {
+        "arm_region_install": 145,
+        "arm_execute": 1,
+        "worker_cpu_ns": 1
+      },
+      "compiler_worker_cpu_ns": 3158740639,
+      "retired_counters": {
+        "guest_retired": 4151326100,
+        "exact_entry": 46668715,
+        "region_entry": 179526832,
+        "exact_retired": 399351834,
+        "region_retired": 2349525473,
+        "region_internal_direct": 267092158,
+        "region_internal_indirect": 641,
+        "direct_hit": 75362544,
+        "direct_miss": 28189,
+        "fallthrough_hit": 3376483,
+        "fallthrough_miss": 2492,
+        "indirect_hit": 70715689,
+        "indirect_miss": 381112,
+        "replay": 76241526,
+        "refetch": 0,
+        "region_budget": 87512
+      },
+      "generated_fraction": 0.6621684832227466,
+      "compile_recipe_outcome_counts": {
+        "region/miss": 145,
+        "exact/miss": 104,
+        "region/cancelled": 2
+      },
+      "llvm_prepare_cpu_ns": 1785766373,
+      "llvm_codegen_cpu_ns": 1282635790,
+      "llvm_link_cpu_ns": 8978077,
+      "wall_s": 5.724,
+      "user_s": 5.705,
+      "system_s": 0.0,
+      "launch_s": 6.20094579202123,
+      "per_call_ms": 5724.0,
+      "batch": 1,
+      "sha256": "900dcc14b878434221a29b1b2e0e9ca88fa33fe6d8b95641c8c89f549fbd3c4e",
+      "inputs": {
+        "/usr/bin/perl": "a6097f7672f78105082b665344a2deef7f26be89833dc170fa573c0c64deba2b",
+        "/lib/aarch64-linux-gnu/libc.so.6": "e4ac8ae1d81e4865e3aadedb962879cf9415903b3f2ba81ec75e9962b86ab8b0",
+        "/lib/aarch64-linux-gnu/libm.so.6": "3c4cb3be0b974edf05f023f85ab15107fb5afc2687163593d0d4cf8e80c17b39",
+        "/lib/ld-linux-aarch64.so.1": "17538b8f9889a470c061f69a8fea8124da89627311cd16546c133a89f09056df",
+        "/opt/fiber-joint-blind-v1/records.txt": "d0b9f472ebdaca6e1ec749e37bdfdc44ae8cfc3d4310f92b985b630cbf4176ed"
+      },
+      "package": {
+        "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+        "libfibercpu.dylib": "776211fe2e7bdb1eb103caeabbb472b72feb4807b762eccbb6684c5801d60725"
+      }
+    },
+    "jit-frozen": {
+      "metadata": {
+        "action": "jit"
+      },
+      "events": {
+        "arm_region_install": 47,
+        "arm_execute": 1,
+        "worker_cpu_ns": 1
+      },
+      "compiler_worker_cpu_ns": 1025412126
+    },
+    "jit-resident": {
+      "metadata": {
+        "action": "jit"
+      },
+      "events": {
+        "arm_region_install": 136,
+        "arm_execute": 1,
+        "worker_cpu_ns": 1
+      },
+      "compiler_worker_cpu_ns": 2657697994
+    }
+  }
+}

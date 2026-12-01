@@ -973,6 +973,21 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
                                                  Nearest, false),
                           0};
         valid = true;
+    } else if constexpr (family == VectorFamily::MulByElement) {
+        const unsigned width = (size & 1) ? 64 : 32;
+        const auto h = Field(word, 11, 1);
+        const auto lane = width == 64 ? h : (h << 1) | Field(word, 21, 1);
+        const auto factor = Element(state.v[op.rm], width, lane);
+        const auto source = state.v[op.rn];
+        Vector128 result{};
+        const unsigned lanes = (q ? 128 : 64) / width;
+        for (unsigned i = 0; i < lanes; ++i) {
+            const auto product = BoundFPArithmetic<jit>(state, width, FPOp::Mul, Element(source, width, i), factor, 0,
+                                                        Nearest, false);
+            SetElement(result, width, i, product);
+        }
+        state.v[op.rd] = result;
+        valid = true;
     } else if constexpr (family == VectorFamily::ModifiedImmediate) {
         valid = VectorModifiedImmediate(state, op, q, u);
     } else if constexpr (family == VectorFamily::ShiftImmediate) {

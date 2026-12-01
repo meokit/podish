@@ -1,0 +1,72 @@
+diff --git a/libfibercpu/src/jit/llvm_ir_common.h b/libfibercpu/src/jit/llvm_ir_common.h
+--- a/libfibercpu/src/jit/llvm_ir_common.h
++++ b/libfibercpu/src/jit/llvm_ir_common.h
+@@ -31,6 +31,7 @@
+     bool prune_dead_globals = false;
+     llvm::StringRef custom_pipeline = {};
+     bool fold_operand_loads = false;
++    bool skip_gvn = false;
+     llvm::function_ref<bool()> should_cancel = {};
+     llvm::function_ref<void(llvm::Function&, llvm::FunctionAnalysisManager&)> pre_pipeline = {};
+ };
+diff --git a/libfibercpu/src/jit/llvm_ir_common.cpp b/libfibercpu/src/jit/llvm_ir_common.cpp
+--- a/libfibercpu/src/jit/llvm_ir_common.cpp
++++ b/libfibercpu/src/jit/llvm_ir_common.cpp
+@@ -30,6 +30,7 @@
+ #include <llvm/Passes/PassBuilder.h>
+ #include <llvm/Support/TargetSelect.h>
+ #include <llvm/Transforms/IPO/GlobalDCE.h>
++#include <llvm/Transforms/Scalar/GVN.h>
+ #include <llvm/Transforms/Scalar/InstSimplifyPass.h>
+ #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+ #include <llvm/Transforms/Utils/BasicBlockUtils.h>
+@@ -223,11 +224,13 @@
+     llvm::CGSCCAnalysisManager call_graph;
+     llvm::ModuleAnalysisManager modules;
+     llvm::PassInstrumentationCallbacks callbacks;
+-    if (options.should_cancel) {
+-        callbacks.registerShouldRunOptionalPassCallback([&](llvm::StringRef, llvm::Any) { return !cancelled(); });
+-    }
+-    llvm::PassBuilder passes(nullptr, llvm::PipelineTuningOptions(), std::nullopt,
+-                             options.should_cancel ? &callbacks : nullptr);
++    const bool filter_passes = options.should_cancel || options.skip_gvn;
++    if (filter_passes) {
++        callbacks.registerShouldRunOptionalPassCallback([&](llvm::StringRef pass, llvm::Any) {
++            return !cancelled() && (!options.skip_gvn || pass != llvm::GVNPass::name());
++        });
++    }
++    llvm::PassBuilder passes(nullptr, llvm::PipelineTuningOptions(), std::nullopt, filter_passes ? &callbacks : nullptr);
+     passes.registerModuleAnalyses(modules);
+     passes.registerCGSCCAnalyses(call_graph);
+     passes.registerFunctionAnalyses(functions);
+diff --git a/libfibercpu/src/jit/llvm_arm_ir.cpp b/libfibercpu/src/jit/llvm_arm_ir.cpp
+--- a/libfibercpu/src/jit/llvm_arm_ir.cpp
++++ b/libfibercpu/src/jit/llvm_arm_ir.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
++#include <cstdlib>
+ #include <string>
+ #include <utility>
+ 
+@@ -857,12 +858,18 @@
+             llvm::PromoteMemToReg({slot}, analyses.getResult<llvm::DominatorTreeAnalysis>(entry));
+             lowered = DeferredNZCV().Lower(entry, region_ops_ != nullptr);
+         };
++        static const llvm::StringRef screen = std::getenv("FIBERCPU_GCC_REGION_PIPELINE");
++        const auto variant = region_ops_ && pipeline.empty() ? screen : llvm::StringRef();
++        constexpr llvm::StringLiteral light_pipeline(
++            "function(sroa,early-cse<memssa>,instcombine<max-iterations=1000>,simplifycfg,loop-mssa(licm),"
++            "early-cse<memssa>,instcombine<max-iterations=1000>,adce,simplifycfg)");
+         if (llvm::verifyModule(module_, &llvm::errs()) ||
+             !OptimizeLLVMFunction(entry_,
+                                   {
+                                       .prune_dead_globals = true,
+-                                      .custom_pipeline = pipeline,
++                                      .custom_pipeline = variant == "light" ? llvm::StringRef(light_pipeline) : pipeline,
+                                       .fold_operand_loads = fold_operand_loads,
++                                      .skip_gvn = variant == "no-gvn",
+                                       .should_cancel = should_cancel,
+                                       .pre_pipeline = lower_flags,
+                                   }) ||

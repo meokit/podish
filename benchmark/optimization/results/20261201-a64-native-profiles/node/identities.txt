@@ -1,0 +1,33 @@
+Darwin 27.2.0 arm64
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+Apple M5 Max
+11.0.100
+Homebrew clang version 21.1.8
+Target: arm64-apple-darwin27.2.0
+Thread model: posix
+InstalledDir: /opt/homebrew/Cellar/llvm/21.1.8/bin
+Configuration file: /opt/homebrew/etc/clang/arm64-apple-darwin.cfg
+dc0ff47f92d98741d89a7dcb767f7c0bd439b20a5e8b361917b0deaab7df7202  /tmp/podish-gcc-native-profile/cf4ee31e-native.tgz
+50e0d6f7ebd0637769715433d10bde9d02034971bc985ef2cdab889bd9cdc99f  /private/tmp/podish-arm64-native-gap.9qkwpxuT/panel-root/opt/bench/node
+d09c34f17626ab66c8906508a831ea91dab4e5982b20c4d7a567ceaed42121bb  /private/tmp/podish-aarch64-smp.h3tBaM3i/store/.fiberpod/images/arm64@docker.io_library_node_16-bullseye-slim/usr/local/bin/node
+97443b04badc906cc9732e350e99a0988614f9ccb1b60ea88259e44112ad8f35  /private/tmp/podish-arm64-native-gap.9qkwpxuT/panel-root/opt/nested-training/minify.cjs
+1a87f15989eed77b2840a4cf301a41efc8fa073835f75457be3503882a2c226c  /private/tmp/podish-aarch64-smp.h3tBaM3i/store/podish-native-gap-input/acceptance-node.js
+1261925aa415c5d06f0ae386556a811fb610abef3172eebec7895fe75876f51f  /private/tmp/podish-aarch64-smp.h3tBaM3i/store/podish-native-gap-input/shared-node.js
+ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546  /private/tmp/podish-arm64-native-gap.9qkwpxuT/delivery-cli/Podish.Cli.dll
+82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52  /private/tmp/podish-arm64-native-gap.9qkwpxuT/delivery-cli/Fiberish.Core.dll
+eeafbb81981beda6ad4a180741234a5a715701897587aaa2b993fff05f9a14db  /private/tmp/podish-arm64-native-gap.9qkwpxuT/delivery-cli/libfibercpu.dylib
+ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546  clean/cli/Podish.Cli.dll
+82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52  clean/cli/Fiberish.Core.dll
+250bf2119c740401ace9ef4c1d1d011dda154c095165599b2a3ce98a24e622e4  clean/cli/libfibercpu.dylib
+ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546  candidate/cli/Podish.Cli.dll
+82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52  candidate/cli/Fiberish.Core.dll
+0a514afb2d475994a9c6785c1fa220f899b2b43f887a4b2365dde05f06758f16  candidate/cli/libfibercpu.dylib
+50e0d6f7ebd0637769715433d10bde9d02034971bc985ef2cdab889bd9cdc99f  /tmp/podish-arm64-native-gap.3ZCF625v/panel/opt/bench/node
+d09c34f17626ab66c8906508a831ea91dab4e5982b20c4d7a567ceaed42121bb  /tmp/podish-arm64-native-gap.3ZCF625v/node/usr/local/bin/node
+97443b04badc906cc9732e350e99a0988614f9ccb1b60ea88259e44112ad8f35  /tmp/podish-arm64-native-gap.3ZCF625v/panel/opt/nested-training/minify.cjs
+1a87f15989eed77b2840a4cf301a41efc8fa073835f75457be3503882a2c226c  /tmp/podish-arm64-native-gap.3ZCF625v/node/benchmark/acceptance-node.js
+1261925aa415c5d06f0ae386556a811fb610abef3172eebec7895fe75876f51f  /tmp/podish-arm64-native-gap.3ZCF625v/node/benchmark/shared-node.js
+v14.21.3
+v16.20.2
