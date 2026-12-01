@@ -43,7 +43,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-20 cmake ninja-build libc++-20-dev libc++abi-20-dev libsdl2-2.0-0
+          # Silk.NET SDL loads the unversioned library name supplied by libsdl2-dev.
+          sudo apt-get install -y clang-20 cmake ninja-build libc++-20-dev libc++abi-20-dev libsdl2-dev
           echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:

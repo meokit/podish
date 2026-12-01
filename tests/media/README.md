@@ -10,6 +10,7 @@ python tests/media/run.py --cli Podish.Cli/bin/Release/net11.0/Podish.Cli.dll --
 ```
 
 On Windows, point the same command at the Windows CLI and fixture directory.
+On Ubuntu, install `libsdl2-dev` for the shared library name used by Silk.NET.
 Use `--dotnet <path>` if .NET 11 is installed outside `PATH`. If a Windows
 clang-cl build fails to link generated SuperOpcodes, build the smoke CLI with
 `-p:FibercpuBakingPreset=custom -p:EnableSuperOpcodes=OFF` as in CI.
