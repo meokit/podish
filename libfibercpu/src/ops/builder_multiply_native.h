@@ -39,7 +39,7 @@ struct NativeMultiplyBuilder {
 
     template <bool sign>
     FORCE_INLINE void SetMultiplyOverflow(auto result, uint32_t low, unsigned width) {
-        const bool overflow = [&]() FIBERCPU_BUILDER_INLINE {
+        const bool overflow = [&]() {
             if constexpr (sign)
                 return result != static_cast<std::make_signed_t<T>>(static_cast<T>(low));
             else

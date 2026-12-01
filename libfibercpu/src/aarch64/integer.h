@@ -9,14 +9,6 @@
 #include "builder_primitives.h"
 #endif
 
-#if defined(_MSC_VER)
-#define A64_INTEGER_INLINE __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-#define A64_INTEGER_INLINE inline __attribute__((always_inline))
-#else
-#define A64_INTEGER_INLINE inline
-#endif
-
 namespace fiberish::aarch64::detail {
 
 constexpr uint32_t Negative = 1u << 31;
@@ -41,11 +33,11 @@ inline void WriteRegister(State& state, unsigned reg, unsigned width, uint64_t v
 struct ScalarRegisters {
     State& state;
 
-    A64_INTEGER_INLINE uint64_t Read(unsigned reg, unsigned width, bool use_sp = false) const {
+    FIBERCPU_FORCE_INLINE uint64_t Read(unsigned reg, unsigned width, bool use_sp = false) const {
         return ReadRegister(state, reg, width, use_sp);
     }
 
-    A64_INTEGER_INLINE void Write(unsigned reg, unsigned width, uint64_t value, bool use_sp = false) const {
+    FIBERCPU_FORCE_INLINE void Write(unsigned reg, unsigned width, uint64_t value, bool use_sp = false) const {
         WriteRegister(state, reg, width, value, use_sp);
     }
 };
@@ -57,14 +49,14 @@ struct HotRegisters {
     FIBERCPU_AARCH64_FOR_EACH_PIN(A64_PIN_FIELD)
 #undef A64_PIN_FIELD
 
-    A64_INTEGER_INLINE uint64_t Read(unsigned reg, unsigned width, bool use_sp = false) const {
+    FIBERCPU_FORCE_INLINE uint64_t Read(unsigned reg, unsigned width, bool use_sp = false) const {
 #define A64_PIN_READ(id, slot) reg == id && (id != 31 || use_sp) ? pin_##slot:
         const auto value = FIBERCPU_AARCH64_FOR_EACH_PIN(A64_PIN_READ) ReadRegister(state, reg, 64, use_sp);
 #undef A64_PIN_READ
         return value & Ones(width);
     }
 
-    A64_INTEGER_INLINE void Write(unsigned reg, unsigned width, uint64_t value, bool use_sp = false) const {
+    FIBERCPU_FORCE_INLINE void Write(unsigned reg, unsigned width, uint64_t value, bool use_sp = false) const {
 #define A64_PIN_WRITE(id, slot)              \
     if (reg == id && (id != 31 || use_sp)) { \
         pin_##slot = value & Ones(width);    \
@@ -122,8 +114,8 @@ constexpr bool WritesIntegerNZCV(const DecodedInstruction& op) {
 }
 
 template <bool write_nzcv = true>
-A64_INTEGER_INLINE uint64_t AddWithCarry(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width, bool carry,
-                                         bool set_flags) {
+FIBERCPU_FORCE_INLINE uint64_t AddWithCarry(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width, bool carry,
+                                            bool set_flags) {
     const auto result = (left + right + carry) & Ones(width);
     if constexpr (write_nzcv) {
         if (set_flags) {
@@ -156,7 +148,7 @@ A64_INTEGER_INLINE uint64_t AddWithCarry(uint32_t& nzcv, uint64_t left, uint64_t
         : "cc")
 
 template <class Word, bool use_carry>
-A64_INTEGER_INLINE Word NativeAddSubFlags(uint32_t& nzcv, Word left, Word right, bool subtract) {
+FIBERCPU_FORCE_INLINE Word NativeAddSubFlags(uint32_t& nzcv, Word left, Word right, bool subtract) {
     constexpr bool narrow = sizeof(Word) == sizeof(uint32_t);
     Word result;
     uint32_t flags;
@@ -190,7 +182,7 @@ A64_INTEGER_INLINE Word NativeAddSubFlags(uint32_t& nzcv, Word left, Word right,
 }
 
 template <class Word>
-A64_INTEGER_INLINE Word NativeAndFlags(uint32_t& nzcv, Word left, Word right) {
+FIBERCPU_FORCE_INLINE Word NativeAndFlags(uint32_t& nzcv, Word left, Word right) {
     Word result;
     uint32_t flags;
     if constexpr (sizeof(Word) == sizeof(uint32_t))
@@ -206,8 +198,8 @@ A64_INTEGER_INLINE Word NativeAndFlags(uint32_t& nzcv, Word left, Word right) {
 #endif
 
 template <bool use_carry, bool write_nzcv = true>
-A64_INTEGER_INLINE uint64_t AddSub(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width, bool subtract,
-                                   bool set_flags) {
+FIBERCPU_FORCE_INLINE uint64_t AddSub(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width, bool subtract,
+                                      bool set_flags) {
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     if constexpr (write_nzcv) {
         if (set_flags)
@@ -221,7 +213,7 @@ A64_INTEGER_INLINE uint64_t AddSub(uint32_t& nzcv, uint64_t left, uint64_t right
 }
 
 template <bool write_nzcv>
-A64_INTEGER_INLINE uint64_t AndWithFlags(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width) {
+FIBERCPU_FORCE_INLINE uint64_t AndWithFlags(uint32_t& nzcv, uint64_t left, uint64_t right, unsigned width) {
     if constexpr (write_nzcv) {
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
         return width == 32 ? NativeAndFlags<uint32_t>(nzcv, left, right) : NativeAndFlags<uint64_t>(nzcv, left, right);
@@ -266,7 +258,9 @@ constexpr bool ConditionHolds(uint32_t flags, unsigned condition) {
     return holds != bool(condition & 1);
 }
 
-A64_INTEGER_INLINE bool TestCondition(uint32_t flags, unsigned condition) { return ConditionHolds(flags, condition); }
+FIBERCPU_FORCE_INLINE bool TestCondition(uint32_t flags, unsigned condition) {
+    return ConditionHolds(flags, condition);
+}
 
 inline uint64_t ReverseBits(uint64_t value, unsigned width) {
     value = ((value & 0x5555555555555555ULL) << 1) | ((value >> 1) & 0x5555555555555555ULL);
@@ -293,7 +287,7 @@ inline uint64_t DataOneSource(uint64_t value, unsigned operation, unsigned width
     }
 }
 
-A64_INTEGER_INLINE uint32_t Crc32(uint32_t accum, uint64_t value, unsigned operation) {
+FIBERCPU_FORCE_INLINE uint32_t Crc32(uint32_t accum, uint64_t value, unsigned operation) {
     const auto polynomial = (operation & 4) ? 0x82f63b78u : 0xedb88320u;
     const unsigned size = 8u << (operation & 3);
     for (unsigned bit = 0; bit < size; ++bit) {
@@ -304,7 +298,7 @@ A64_INTEGER_INLINE uint32_t Crc32(uint32_t accum, uint64_t value, unsigned opera
     return accum;
 }
 
-A64_INTEGER_INLINE uint64_t DataTwoSource(uint64_t left, uint64_t right, unsigned operation, unsigned width) {
+FIBERCPU_FORCE_INLINE uint64_t DataTwoSource(uint64_t left, uint64_t right, unsigned operation, unsigned width) {
     switch (operation) {
         case 2:
             return right ? left / right : 0;
@@ -326,7 +320,7 @@ A64_INTEGER_INLINE uint64_t DataTwoSource(uint64_t left, uint64_t right, unsigne
 }
 
 template <class Registers>
-A64_INTEGER_INLINE uint64_t Multiply(const Registers& registers, const DecodedInstruction& op) {
+FIBERCPU_FORCE_INLINE uint64_t Multiply(const Registers& registers, const DecodedInstruction& op) {
     const auto left = registers.Read(op.rn, op.width);
     const auto right = registers.Read(op.rm, op.width);
     if (op.operation == 2) {
@@ -356,13 +350,13 @@ inline void BindBlockOperands(DecodedInstruction& op, uint64_t pc) {
 }
 
 template <Kind kind>
-A64_INTEGER_INLINE uint64_t BlockTarget(const DecodedInstruction& op) {
+FIBERCPU_FORCE_INLINE uint64_t BlockTarget(const DecodedInstruction& op) {
     if constexpr (HasBlockTarget(kind)) return op.target_pc;
     return 0;
 }
 
 template <bool bound_pc>
-A64_INTEGER_INLINE uint64_t RelativeTarget(uint64_t base, uint64_t immediate, uint64_t bound_target) {
+FIBERCPU_FORCE_INLINE uint64_t RelativeTarget(uint64_t base, uint64_t immediate, uint64_t bound_target) {
     if constexpr (bound_pc) return bound_target;
     return base + immediate;
 }
@@ -382,7 +376,7 @@ constexpr unsigned PackBitfieldShifts(unsigned width, unsigned r, unsigned s) {
 }
 
 template <class U, int operation>
-A64_INTEGER_INLINE U BitfieldByShifts(U source, U dest, unsigned shifts) {
+FIBERCPU_FORCE_INLINE U BitfieldByShifts(U source, U dest, unsigned shifts) {
     const auto left = Field(shifts, 0, 6);
     const auto right = Field(shifts, 6, 6);
     const auto position = Field(shifts, 12, 6);
@@ -402,8 +396,8 @@ A64_INTEGER_INLINE U BitfieldByShifts(U source, U dest, unsigned shifts) {
 
 template <Kind kind, unsigned fixed_width = 0, int fixed_operation = -1, int fixed_shift = -1, bool write_nzcv = true,
           bool bound_pc = false, IntegerForm form = IntegerForm::Default, class Registers>
-A64_INTEGER_INLINE StepResult IntegerKernel(const Registers& registers, const DecodedInstruction& op, uint64_t pc,
-                                            uint32_t& nzcv, uint64_t bound_target = 0) {
+FIBERCPU_FORCE_INLINE StepResult IntegerKernel(const Registers& registers, const DecodedInstruction& op, uint64_t pc,
+                                               uint32_t& nzcv, uint64_t bound_target = 0) {
 #if FIBERCPU_AARCH64_BUILDER && !defined(FIBERCPU_AARCH64_BUILDER_REFERENCE_TEST)
     if constexpr (form == IntegerForm::Default && HasGeneratedArmHandler(kind)) {
         if constexpr (HasBlockTarget(kind) && !bound_pc) {
@@ -557,8 +551,8 @@ A64_INTEGER_INLINE StepResult IntegerKernel(const Registers& registers, const De
 
 template <Kind kind, unsigned fixed_width = 0, int fixed_operation = -1, int fixed_shift = -1, bool write_nzcv = true,
           IntegerForm form = IntegerForm::Default, bool TouchesPin = true>
-A64_INTEGER_INLINE StepResult HotInteger(State& state, const DecodedInstruction& op, uint64_t pc, uint64_t bound_target,
-                                         uint32_t& nzcv A64_HOT_PIN_REF) {
+FIBERCPU_FORCE_INLINE StepResult HotInteger(State& state, const DecodedInstruction& op, uint64_t pc,
+                                            uint64_t bound_target, uint32_t& nzcv A64_HOT_PIN_REF) {
     if constexpr (TouchesPin) {
         const HotRegisters registers{state A64_HANDLER_PIN_ARGS};
         return IntegerKernel<kind, fixed_width, fixed_operation, fixed_shift, write_nzcv, true, form>(
@@ -570,5 +564,3 @@ A64_INTEGER_INLINE StepResult HotInteger(State& state, const DecodedInstruction&
 }
 
 }  // namespace fiberish::aarch64::detail
-
-#undef A64_INTEGER_INLINE

@@ -17,6 +17,7 @@
 #include <utility>
 #include "decoder.h"
 #include "dispatch.h"
+#include "guest_round_stop.h"
 #if FIBERCPU_BLOCK_COMPILATION
 #include "jit/block_recipe.h"
 #endif
@@ -78,10 +79,6 @@ struct AArch64_RoundStop {
     std::atomic<unsigned> initial_lanes{0};
     std::atomic<uint64_t> continuation_limit{0};
 };
-#endif
-#if FIBERCPU_I386_SMP
-static constexpr unsigned kGuestRoundServiceStop = 1;
-static constexpr unsigned kGuestRoundUrgentIngress = 2;
 
 GuestSmp_RoundStop* GuestSmp_CreateRoundStop() { return new (std::nothrow) GuestSmp_RoundStop; }
 
@@ -292,9 +289,8 @@ static void InternalSmcBridge(void* opaque, uint32_t addr) {
 }
 
 #if FIBERCPU_GUEST_I386
-static __attribute__((noinline, cold))
-BasicBlock* ResolveBlockForRunSlow(EmuState* state, uint32_t eip, uint32_t end_eip, BasicBlock* cached_block,
-                                   bool* use_single_step) {
+static FIBERCPU_COLD_NOINLINE BasicBlock* ResolveBlockForRunSlow(EmuState* state, uint32_t eip, uint32_t end_eip,
+                                                                 BasicBlock* cached_block, bool* use_single_step) {
     BasicBlock* new_block = DecodeBlock(state, eip, end_eip, 0, cached_block, use_single_step);
 
     if (!new_block) {
@@ -965,9 +961,9 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
     // Reset chaining state for this run
     state->last_block = state->mmu.invalid_code_block();
 #if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
-    state->llvm_hot_block = nullptr;
+    state->jit_hot_block = nullptr;
     const auto prepare_hot_block = [&] {
-        auto* block = std::exchange(state->llvm_hot_block, nullptr);
+        auto* block = std::exchange(state->jit_hot_block, nullptr);
         if (!block) return;
 #if FIBERCPU_BLOCK_CACHE_PROFILE
         if (block->chain.weighted_profile) {
@@ -1352,7 +1348,7 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
                                  : RunCooperativeArmRound(*state, budget, shared_memory, round_stop->requested,
                                                           mixed_owner, continuation, extra_limit);
         if (state->status != EmuStatus::Running && state->status != EmuStatus::Stopped)
-            round_stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
+            round_stop->requested.fetch_or(kGuestRoundServiceStop, std::memory_order_relaxed);
         return result;
     }
 #endif
@@ -1380,31 +1376,26 @@ int AArch64_RunSliceOnVirtualCpu(EmuState* state, uint64_t budget, int step, int
     return RunArm(state, 0, budget, exact_step, !exact_step, true, lane, lane_count, mixed_owner != 0);
 }
 
-AArch64_RoundStop* AArch64_CreateRoundStop() { return new (std::nothrow) AArch64_RoundStop; }
+AArch64_RoundStop* AArch64_CreateRoundStop() { return GuestSmp_CreateRoundStop(); }
 
-void AArch64_DestroyRoundStop(AArch64_RoundStop* stop) { delete stop; }
+void AArch64_DestroyRoundStop(AArch64_RoundStop* stop) { GuestSmp_DestroyRoundStop(stop); }
 
 void AArch64_BeginBudgetRoundWithLimit(AArch64_RoundStop* stop, unsigned participating_lanes, uint64_t extra_limit) {
-    if (!stop) return;
-    stop->continuation_limit.store(extra_limit, std::memory_order_relaxed);
-    stop->initial_lanes.store(participating_lanes, std::memory_order_relaxed);
-    stop->requested.store(0, std::memory_order_relaxed);
+    GuestSmp_BeginRound(stop, participating_lanes, extra_limit);
 }
 
 void AArch64_BeginBudgetRound(AArch64_RoundStop* stop, unsigned participating_lanes) {
-    AArch64_BeginBudgetRoundWithLimit(stop, participating_lanes, 0);
+    GuestSmp_BeginRound(stop, participating_lanes, 0);
 }
 
 void AArch64_SetRoundStop(AArch64_RoundStop* stop, int requested) {
-    if (!requested)
-        AArch64_BeginBudgetRound(stop, 0);
-    else if (stop)
-        stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
+    if (requested)
+        GuestSmp_RequestServiceStop(stop);
+    else
+        GuestSmp_BeginRound(stop, 0, 0);
 }
 
-void AArch64_RequestUrgentRoundStop(AArch64_RoundStop* stop) {
-    if (stop) stop->requested.fetch_or(kArmRoundUrgentIngress, std::memory_order_relaxed);
-}
+void AArch64_RequestUrgentRoundStop(AArch64_RoundStop* stop) { GuestSmp_RequestUrgentStop(stop); }
 
 int AArch64_RunInterruptibleSoloSlice(EmuState* state, uint64_t budget, AArch64_RoundStop* stop) {
     if (!stop || !budget) return 0;

@@ -163,13 +163,7 @@ struct WasmJitRuntime {
     uint16_t hot_threshold = 64;
     uint32_t requested_pool_size = 1024;
 
-    // WasmTablePool state
-    int32_t pool_base = -1;
-    uint32_t pool_size = 0;
-    uint32_t evict_cursor = 0;
-    uint32_t live_slots = 0;
-    std::vector<uint32_t> free_list;
-    std::vector<BasicBlock*> slot_owners;
+    WasmTablePool pool;
 
     // Compile-time telemetry
     uint64_t compiled_blocks = 0;
@@ -209,92 +203,39 @@ struct WasmJitRuntime {
         }
     }
 
-    bool EnsurePool() {
-        if (pool_base >= 0) return true;
-        const int base = fiber_wasm_table_pool_grow(static_cast<int>(requested_pool_size));
-        if (base < 0) return false;
-        pool_base = base;
-        pool_size = requested_pool_size;
-        slot_owners.assign(pool_size, nullptr);
-        free_list.clear();
-        free_list.reserve(pool_size);
-        for (int32_t i = static_cast<int32_t>(pool_size) - 1; i >= 0; --i) {
-            free_list.push_back(static_cast<uint32_t>(i));
+    static int HandlerSlot(HandlerFunc fn) { return static_cast<int>(reinterpret_cast<uintptr_t>(fn)); }
+
+    static HandlerFunc SlotHandler(int slot) { return reinterpret_cast<HandlerFunc>(static_cast<uintptr_t>(slot)); }
+
+    static void Detach(BasicBlock& block, int slot, uint16_t rearm_threshold) {
+        if (block.entry == SlotHandler(slot)) {
+            block.entry = block.FirstOp()->handler;
+            block.chain.jit_hot_count = rearm_threshold;
         }
-        evict_cursor = 0;
-        live_slots = 0;
-        return true;
     }
 
-    bool IsPoolEntry(HandlerFunc fn, uint32_t& out_slot) const {
-        if (pool_base < 0 || !fn) return false;
-        const uintptr_t idx = reinterpret_cast<uintptr_t>(fn);
-        const uintptr_t base = static_cast<uintptr_t>(pool_base);
-        if (idx >= base && idx < base + pool_size) {
-            out_slot = static_cast<uint32_t>(idx - base);
-            return true;
-        }
-        return false;
-    }
+    int AllocSlot(BasicBlock* owner) {
+        const int slot = pool.Acquire(requested_pool_size, owner);
+        if (slot >= 0) return slot;
 
-    HandlerFunc TableIndexToHandler(uint32_t slot) const {
-        return reinterpret_cast<HandlerFunc>(static_cast<uintptr_t>(pool_base) + slot);
-    }
-
-    int32_t AllocSlot(BasicBlock* owner) {
-        if (!EnsurePool()) return -1;
-        uint32_t slot = 0;
-        if (!free_list.empty()) {
-            slot = free_list.back();
-            free_list.pop_back();
-            live_slots++;
-        } else {
-            // FIFO eviction of oldest slot. Safe because compilation runs only in X86_Run
-            // outside any active block execution, and restoring entry = FirstOp()->handler
-            // immediately detaches all chained callers on their next dynamic entry load.
-            slot = evict_cursor;
-            evict_cursor = (evict_cursor + 1) % pool_size;
-            BasicBlock* old = slot_owners[slot];
-            if (old && old->entry == TableIndexToHandler(slot)) {
-                old->entry = old->FirstOp()->handler;
-                old->chain.llvm_hot_count = std::max<uint16_t>(hot_threshold, 64);
-            }
-            fiber_wasm_table_clear_slot(pool_base + static_cast<int>(slot));
-            evicted_blocks++;
-        }
-        slot_owners[slot] = owner;
-        return static_cast<int32_t>(slot);
-    }
-
-    void ReleaseSlot(uint32_t slot, BasicBlock* expected_owner) {
-        if (pool_base < 0 || slot >= pool_size) return;
-        if (expected_owner && slot_owners[slot] != expected_owner) return;
-        if (!slot_owners[slot]) return;
-        slot_owners[slot] = nullptr;
-        fiber_wasm_table_clear_slot(pool_base + static_cast<int>(slot));
-        free_list.push_back(slot);
-        if (live_slots > 0) live_slots--;
+        // Compilation runs outside threaded execution. Detach chained callers
+        // before clearing the old entry and trying to install new code.
+        const int victim = pool.NextVictim();
+        if (victim < 0) return -1;
+        auto* old = static_cast<BasicBlock*>(pool.ReplaceOwner(victim, owner));
+        Detach(*old, victim, std::max<uint16_t>(hot_threshold, 64));
+        fiber_wasm_table_clear_slot(victim);
+        ++evicted_blocks;
+        return victim;
     }
 
     void ResetPool() {
-        if (pool_base < 0) return;
-        for (uint32_t slot = 0; slot < pool_size; ++slot) {
-            BasicBlock* owner = slot_owners[slot];
-            if (owner) {
-                if (owner->entry == TableIndexToHandler(slot)) {
-                    owner->entry = owner->FirstOp()->handler;
-                    owner->chain.llvm_hot_count = hot_threshold;
-                }
-                slot_owners[slot] = nullptr;
-                fiber_wasm_table_clear_slot(pool_base + static_cast<int>(slot));
-            }
-        }
-        free_list.clear();
-        for (int32_t i = static_cast<int32_t>(pool_size) - 1; i >= 0; --i) {
-            free_list.push_back(static_cast<uint32_t>(i));
-        }
-        evict_cursor = 0;
-        live_slots = 0;
+        pool.Reset(
+            [](void* owner, int slot, void* context) {
+                const auto& runtime = *static_cast<const WasmJitRuntime*>(context);
+                Detach(*static_cast<BasicBlock*>(owner), slot, runtime.hot_threshold);
+            },
+            this);
     }
 };
 
@@ -329,7 +270,7 @@ constexpr uint32_t kOffMxcsr = static_cast<uint32_t>(offsetof(Context, mxcsr));
 constexpr uint32_t kOffXmm = static_cast<uint32_t>(offsetof(Context, xmm));
 constexpr uint32_t kOffLastBlock = static_cast<uint32_t>(offsetof(EmuState, last_block));
 constexpr uint32_t kOffWasmJitScratch = static_cast<uint32_t>(offsetof(EmuState, wasm_jit_scratch));
-constexpr uint32_t kOffHotBlock = static_cast<uint32_t>(offsetof(EmuState, llvm_hot_block));
+constexpr uint32_t kOffHotBlock = static_cast<uint32_t>(offsetof(EmuState, jit_hot_block));
 constexpr uint32_t kOffReadTlb = static_cast<uint32_t>(offsetof(EmuState, mmu) + mem::Mmu::ReadTlbOffset());
 constexpr uint32_t kOffWriteTlb = static_cast<uint32_t>(offsetof(EmuState, mmu) + mem::Mmu::WriteTlbOffset());
 constexpr uint32_t kTlbIdxMaskShifted = static_cast<uint32_t>((mem::TLB_INDEX_MASK) << 4);
@@ -2442,7 +2383,7 @@ private:
         w_.I64Eq();
         PushIf();
         {
-            // Check llvm_hot_count (bits 48..63)
+            // Check jit_hot_count (bits 48..63)
             w_.LocalGet(loc_tmp64_);
             w_.I64Const(kChainHotCountShift);
             w_.I64ShrU();
@@ -2464,7 +2405,7 @@ private:
                 }
                 w_.Else();
                 {
-                    // hot_count == 1: publish to state->llvm_hot_block if empty
+                    // hot_count == 1: publish to state->jit_hot_block if empty
                     w_.LocalGet(kParamState);
                     w_.I32Load(kOffHotBlock, 2);
                     w_.I32Eqz();
@@ -2714,7 +2655,7 @@ void SetWasmJitHotThreshold(uint16_t threshold) {
 
 void SetWasmJitPoolSize(uint32_t pool_size) {
     g_rt.EnsureInit();
-    if (g_rt.pool_base < 0 && pool_size >= 16 && pool_size <= 65536) {
+    if (g_rt.pool.Size() == 0 && pool_size >= 16 && pool_size <= 65536) {
         g_rt.requested_pool_size = pool_size;
     }
 }
@@ -2735,14 +2676,13 @@ uint16_t WasmJitHotThreshold(const EmuState& state) {
 void CompileHotWasmBlock(EmuState* state, BasicBlock* block) {
     if (!state || !block || !block->is_valid() || !WasmJitHotThreshold(*state)) return;
     if (state->mmu.code_cache_flush_pending()) {
-        block->chain.llvm_hot_count = 1;
+        block->chain.jit_hot_count = 1;
         return;
     }
     if (block->inst_count() == 0) return;
 
     // Already compiled?
-    uint32_t existing_slot = 0;
-    if (g_rt.IsPoolEntry(block->entry, existing_slot)) return;
+    if (g_rt.pool.Contains(WasmJitRuntime::HandlerSlot(block->entry))) return;
     if (block->entry != block->FirstOp()->handler) return;
     if (state->mmu.lookup_cached_block(block->start_eip()) != block) return;
 
@@ -2784,7 +2724,7 @@ void CompileHotWasmBlock(EmuState* state, BasicBlock* block) {
     // Require either full block coverage (>=1 op) or a meaningful prefix (>=2 ops)
     if (compiled_count == 0 || (compiled_count < total_ops && compiled_count < 2)) {
         g_rt.skipped_blocks++;
-        block->chain.llvm_hot_count = 0;
+        block->chain.jit_hot_count = 0;
         return;
     }
 
@@ -2793,32 +2733,32 @@ void CompileHotWasmBlock(EmuState* state, BasicBlock* block) {
     SingleBlockEmitter emitter(state, block, ops, compiled_count);
     if (!emitter.Emit(wasm_bytes, has_self_loop)) {
         g_rt.compile_failures++;
-        block->chain.llvm_hot_count = 0;
+        block->chain.jit_hot_count = 0;
         return;
     }
 
     const int32_t slot = g_rt.AllocSlot(block);
     if (slot < 0) {
         g_rt.compile_failures++;
-        block->chain.llvm_hot_count = 0;
+        block->chain.jit_hot_count = 0;
         return;
     }
 
     const int read_slow_idx = static_cast<int>(reinterpret_cast<uintptr_t>(&FiberWasmJitReadSlow));
     const int write_slow_idx = static_cast<int>(reinterpret_cast<uintptr_t>(&FiberWasmJitWriteSlow));
-    const int ok = fiber_wasm_compile_and_install(g_rt.pool_base + slot, wasm_bytes.data(),
-                                                  static_cast<int>(wasm_bytes.size()), read_slow_idx, write_slow_idx);
+    const int ok = fiber_wasm_compile_and_install(slot, wasm_bytes.data(), static_cast<int>(wasm_bytes.size()),
+                                                  read_slow_idx, write_slow_idx);
     const double t1 = fiber_wasm_now_ms();
 
     if (!ok) {
-        g_rt.ReleaseSlot(static_cast<uint32_t>(slot), block);
+        g_rt.pool.Release(slot, block);
         g_rt.compile_failures++;
-        block->chain.llvm_hot_count = 0;
+        block->chain.jit_hot_count = 0;
         return;
     }
 
-    block->entry = g_rt.TableIndexToHandler(static_cast<uint32_t>(slot));
-    block->chain.llvm_hot_count = 0;
+    block->entry = WasmJitRuntime::SlotHandler(slot);
+    block->chain.jit_hot_count = 0;
 
     g_rt.compiled_blocks++;
     if (has_self_loop) g_rt.self_loop_blocks++;
@@ -2833,11 +2773,9 @@ void CompileHotWasmBlock(EmuState* state, BasicBlock* block) {
 }
 
 void WasmJitOnBlockInvalidate(BasicBlock& block) {
-    uint32_t slot = 0;
-    if (g_rt.IsPoolEntry(block.entry, slot)) {
-        g_rt.ReleaseSlot(slot, &block);
+    if (g_rt.pool.Release(WasmJitRuntime::HandlerSlot(block.entry), &block)) {
         block.entry = block.FirstOp()->handler;
-        block.chain.llvm_hot_count = g_rt.enabled ? g_rt.hot_threshold : 0;
+        block.chain.jit_hot_count = g_rt.enabled ? g_rt.hot_threshold : 0;
         g_rt.invalidated_blocks++;
     }
 }
@@ -2845,9 +2783,7 @@ void WasmJitOnBlockInvalidate(BasicBlock& block) {
 void WasmJitRetireCodeCache(const mem::CodeCacheState& cache) {
     for (BasicBlock* block : cache.all_blocks) {
         if (!block) continue;
-        uint32_t slot = 0;
-        if (g_rt.IsPoolEntry(block->entry, slot)) {
-            g_rt.ReleaseSlot(slot, block);
+        if (g_rt.pool.Release(WasmJitRuntime::HandlerSlot(block->entry), block)) {
             block->entry = nullptr;
             g_rt.invalidated_blocks++;
         }
@@ -2897,8 +2833,8 @@ int WasmJitDumpStats(char* buffer, size_t buffer_size) {
         "\"dyn_jit_block_entries\":%llu,\"dyn_jit_self_loop_iters\":%llu,\"dyn_jit_insts\":%llu,"
         "\"dyn_total_insts\":%llu,\"dyn_jit_inst_pct\":%.2f,\"dyn_fallback_exits\":%llu,"
         "\"dyn_slow_reads\":%llu,\"dyn_slow_writes\":%llu}",
-        g_rt.enabled ? 1 : 0, g_rt.stats_enabled ? 1 : 0, static_cast<unsigned>(g_rt.hot_threshold), g_rt.pool_size,
-        g_rt.live_slots, static_cast<unsigned long long>(g_rt.compiled_blocks),
+        g_rt.enabled ? 1 : 0, g_rt.stats_enabled ? 1 : 0, static_cast<unsigned>(g_rt.hot_threshold), g_rt.pool.Size(),
+        g_rt.pool.LiveSlots(), static_cast<unsigned long long>(g_rt.compiled_blocks),
         static_cast<unsigned long long>(g_rt.full_blocks), static_cast<unsigned long long>(g_rt.partial_prefix_blocks),
         static_cast<unsigned long long>(g_rt.self_loop_blocks), static_cast<unsigned long long>(g_rt.skipped_blocks),
         static_cast<unsigned long long>(g_rt.compile_failures), static_cast<unsigned long long>(g_rt.evicted_blocks),

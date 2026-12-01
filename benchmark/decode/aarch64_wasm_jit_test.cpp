@@ -120,13 +120,15 @@ void CheckBudgetAndInvalidation() {
         Compare(jit, ref);
     }
     const auto& old = jit.Compiled(Pc, code.data());
+    const auto slot = old.header.entry;
     AArch64_ResetCodeCacheByRange(jit.cpu, Pc, PageBytes);
     assert(!old.IsValid());
+    assert(!(old.flags & ArmBlock::FastJitFlag) && old.header.entry == old.FirstOp()->handler);
     code[0] = 0x91000821; // ADD X1, X1, #2
     AArch64_RegWrite(jit.cpu, 0, 3);
     AArch64_RegWrite(jit.cpu, 1, 0);
     jit.Run(Pc, 24);
-    jit.Compiled(Pc, code.data());
+    assert(jit.Compiled(Pc, code.data()).header.entry == slot);
     assert(AArch64_RegRead(jit.cpu, 1) == 6 && X86_GetFaultVector(jit.cpu) == 3);
 }
 

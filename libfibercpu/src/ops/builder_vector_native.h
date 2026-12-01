@@ -173,7 +173,7 @@ struct NativeVectorBuilder {
 
     template <VectorForm form, bool aligned>
     FORCE_INLINE LogicFlow WriteVectorMemory(simde__m128 value) const {
-        const auto write = [&]() FIBERCPU_BUILDER_INLINE {
+        const auto write = [&]() {
             if constexpr (ScalarVector<form>) {
                 const auto addr = ComputeLinearAddress(state, gpr, op);
                 if constexpr (form == VectorForm::ScalarF64) {

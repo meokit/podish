@@ -11,14 +11,6 @@
 
 namespace fiberish::aarch64::detail {
 
-#if defined(_MSC_VER)
-#define A64_MEMORY_INLINE __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-#define A64_MEMORY_INLINE inline __attribute__((always_inline))
-#else
-#define A64_MEMORY_INLINE inline
-#endif
-
 template <class T, bool atomic = false>
 inline T ReadLittle(const void* data) {
     T value;
@@ -105,15 +97,15 @@ inline void WriteElement(uint8_t* data, unsigned width, uint64_t value) {
 }
 
 template <bool hot>
-A64_MEMORY_INLINE uint64_t ReadTransferRegister(const State& state, unsigned reg, bool use_sp,
-                                                [[maybe_unused]] const HotRegisters* pinned) {
+FIBERCPU_FORCE_INLINE uint64_t ReadTransferRegister(const State& state, unsigned reg, bool use_sp,
+                                                    [[maybe_unused]] const HotRegisters* pinned) {
     if constexpr (hot) return pinned->Read(reg, 64, use_sp);
     return ReadRegister(state, reg, 64, use_sp);
 }
 
 template <bool hot>
-A64_MEMORY_INLINE void WriteTransferRegister(State& state, unsigned reg, unsigned width, uint64_t value, bool use_sp,
-                                             [[maybe_unused]] const HotRegisters* pinned) {
+FIBERCPU_FORCE_INLINE void WriteTransferRegister(State& state, unsigned reg, unsigned width, uint64_t value,
+                                                 bool use_sp, [[maybe_unused]] const HotRegisters* pinned) {
     if constexpr (hot) {
         pinned->Write(reg, width, value, use_sp);
         return;
@@ -122,8 +114,8 @@ A64_MEMORY_INLINE void WriteTransferRegister(State& state, unsigned reg, unsigne
 }
 
 template <bool hot = false, bool atomic = false>
-A64_MEMORY_INLINE void StoreRegister(const State& state, uint8_t* data, unsigned reg, unsigned width, bool vector,
-                                     const HotRegisters* pinned = nullptr) {
+FIBERCPU_FORCE_INLINE void StoreRegister(const State& state, uint8_t* data, unsigned reg, unsigned width, bool vector,
+                                         const HotRegisters* pinned = nullptr) {
     if (vector) {
         WriteTransferElement<atomic>(data, width, state.v[reg].lo);
         if (width == 128) WriteLittle<uint64_t, atomic>(data + 8, state.v[reg].hi);
@@ -135,9 +127,10 @@ A64_MEMORY_INLINE void StoreRegister(const State& state, uint8_t* data, unsigned
 enum class TlbAccess { Any, Direct, SharedNative, SharedNativeScalar };
 
 template <bool write, bool full_tlb_tag = false, TlbAccess access = TlbAccess::Any>
-A64_MEMORY_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_t address, unsigned size,
-                                    const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS, uint8_t*& data,
-                                    [[maybe_unused]] bool* shared_memory = nullptr, bool naturally_aligned = false) {
+FIBERCPU_FORCE_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_t address, unsigned size,
+                                        const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS, uint8_t*& data,
+                                        [[maybe_unused]] bool* shared_memory = nullptr,
+                                        bool naturally_aligned = false) {
 #ifdef ENABLE_TLB_STATS
     auto* stats = state.active_run ? state.active_run->memory.stats : nullptr;
     if (stats) ++(write ? stats->total_writes : stats->total_reads);
@@ -207,8 +200,8 @@ A64_MEMORY_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_
 }
 
 template <bool hot = false, bool atomic = false>
-A64_MEMORY_INLINE void LoadRegister(State& state, const uint8_t* data, unsigned reg, unsigned width, bool vector,
-                                    unsigned operation, const HotRegisters* pinned = nullptr) {
+FIBERCPU_FORCE_INLINE void LoadRegister(State& state, const uint8_t* data, unsigned reg, unsigned width, bool vector,
+                                        unsigned operation, const HotRegisters* pinned = nullptr) {
     auto value = ReadTransferElement<atomic>(data, width);
     if (vector) {
         state.v[reg] = {value, width == 128 ? ReadLittle<uint64_t, atomic>(data + 8) : 0};
@@ -254,9 +247,9 @@ bool ProbeSharedTransfer(State& state, const DecodedInstruction& op, uint64_t ad
 template <Kind kind, unsigned fixed_width, int fixed_operation, int fixed_mode, int fixed_shift, int fixed_vector,
           bool probe_only, bool touches_pin = probe_only, bool full_tlb_tag = false,
           TransferMode transfer = TransferMode::Direct>
-A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstruction& op, uint64_t literal_address,
-                                               const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS, const Memory* memory,
-                                               const HotRegisters* pinned) {
+FIBERCPU_FORCE_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstruction& op, uint64_t literal_address,
+                                                   const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS,
+                                                   const Memory* memory, const HotRegisters* pinned) {
     const unsigned width = fixed_width == 0 ? op.width : fixed_width;
     const unsigned operation = fixed_operation < 0 ? op.operation : fixed_operation;
     const unsigned mode = fixed_mode < 0 ? op.mode : fixed_mode;
@@ -357,7 +350,7 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstru
 }
 
 template <Kind kind, unsigned width = 0, int operation = -1, int mode = -1, int shift = -1, int vector = -1>
-A64_MEMORY_INLINE StepResult LoadStore(State& state, const Memory& memory, const DecodedInstruction& op) {
+FIBERCPU_FORCE_INLINE StepResult LoadStore(State& state, const Memory& memory, const DecodedInstruction& op) {
     const auto literal_address = kind == Kind::LoadLiteral ? state.pc + op.immediate : 0;
 #if FIBERCPU_AARCH64_MICRO_TLB
     uint64_t utlb_tags = mem::InvalidMicroTlbAbiTags();
@@ -370,8 +363,8 @@ A64_MEMORY_INLINE StepResult LoadStore(State& state, const Memory& memory, const
 // Only a TLB hit can change guest state. A miss replays the current member.
 template <Kind kind, unsigned width = 0, int operation = -1, int mode = -1, int shift = -1, int vector = -1,
           bool TouchesPin = true, bool FullTlbTag = false, TransferMode transfer = TransferMode::Direct>
-A64_MEMORY_INLINE bool ProbeLoadStore(State& state, const DecodedInstruction& op, uint64_t literal_address,
-                                      const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS A64_HOT_PIN_REF) {
+FIBERCPU_FORCE_INLINE bool ProbeLoadStore(State& state, const DecodedInstruction& op, uint64_t literal_address,
+                                          const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS A64_HOT_PIN_REF) {
     if constexpr (TouchesPin) {
         const HotRegisters pins{state A64_HANDLER_PIN_ARGS};
         return LoadStoreTransfer<kind, width, operation, mode, shift, vector, true, true, FullTlbTag, transfer>(
@@ -383,8 +376,6 @@ A64_MEMORY_INLINE bool ProbeLoadStore(State& state, const DecodedInstruction& op
                    .reason == Stop::Continue;
     }
 }
-
-#undef A64_MEMORY_INLINE
 
 inline void AcquireFence() { std::atomic_thread_fence(std::memory_order_acquire); }
 inline void ReleaseFence() { std::atomic_thread_fence(std::memory_order_release); }

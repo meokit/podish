@@ -1,6 +1,8 @@
 #include "jit/wasm_runtime.h"
 
 #include <emscripten/em_js.h>
+#include <cassert>
+#include <utility>
 
 namespace fiberish {
 
@@ -71,5 +73,93 @@ int fiber_wasm_compile_and_install(int table_slot, const uint8_t* bytes, int siz
 void fiber_wasm_table_clear_slot(int table_slot) { fiber_wasm_table_clear_slot_js(table_slot); }
 
 double fiber_wasm_now_ms() { return fiber_wasm_now_ms_js(); }
+
+bool WasmTablePool::Contains(uintptr_t slot) const {
+    return base_ >= 0 && slot - static_cast<uintptr_t>(base_) < Size();
+}
+
+bool WasmTablePool::Grow(uint32_t capacity) {
+    if (base_ >= 0) return true;
+    slots_.reserve(capacity);
+    free_slots_.reserve(capacity);
+    const int base = fiber_wasm_table_pool_grow(static_cast<int>(capacity));
+    if (base < 0) return false;
+
+    slots_.resize(capacity);
+    base_ = base;
+    RebuildFreeSlots();
+    return true;
+}
+
+void WasmTablePool::RebuildFreeSlots() {
+    free_slots_.clear();
+    for (uint32_t offset = Size(); offset > 0; --offset) free_slots_.push_back(base_ + static_cast<int>(offset - 1));
+    eviction_cursor_ = 0;
+    next_allocation_order_ = 0;
+}
+
+int WasmTablePool::Acquire(uint32_t capacity, void* owner, const void* arena) {
+    if (!Grow(capacity) || free_slots_.empty()) return -1;
+    const int slot = free_slots_.back();
+    free_slots_.pop_back();
+    slots_[slot - base_] = {owner, arena, next_allocation_order_++};
+    return slot;
+}
+
+int WasmTablePool::NextVictim(const void* arena) {
+    if (slots_.empty() || !free_slots_.empty()) return -1;
+    if (!arena) {
+        for (uint32_t scanned = 0; scanned < Size(); ++scanned) {
+            const auto offset = eviction_cursor_;
+            eviction_cursor_ = (offset + 1) % Size();
+            if (!slots_[offset].arena) return base_ + static_cast<int>(offset);
+        }
+        return -1;
+    }
+
+    uint32_t victim = Size();
+    for (uint32_t offset = 0; offset < Size(); ++offset) {
+        const auto& slot = slots_[offset];
+        if (slot.arena == arena && (victim == Size() || slot.allocation_order < slots_[victim].allocation_order))
+            victim = offset;
+    }
+    return victim == Size() ? -1 : base_ + static_cast<int>(victim);
+}
+
+void* WasmTablePool::ReplaceOwner(int slot, void* owner) {
+    assert(Contains(slot) && slots_[slot - base_].owner);
+    auto& entry = slots_[slot - base_];
+    entry.allocation_order = next_allocation_order_++;
+    return std::exchange(entry.owner, owner);
+}
+
+bool WasmTablePool::Release(int slot, const void* expected_owner) {
+    if (!Contains(slot)) return false;
+    auto& entry = slots_[slot - base_];
+    if (!entry.owner || entry.owner != expected_owner) return false;
+    entry = {};
+    fiber_wasm_table_clear_slot(slot);
+    free_slots_.push_back(slot);
+    return true;
+}
+
+void WasmTablePool::ReleaseArena(const void* arena) {
+    for (uint32_t offset = 0; offset < Size(); ++offset) {
+        const auto& entry = slots_[offset];
+        if (entry.owner && entry.arena == arena) Release(base_ + static_cast<int>(offset), entry.owner);
+    }
+}
+
+void WasmTablePool::Reset(void (*detach)(void*, int, void*), void* context) {
+    for (uint32_t offset = 0; offset < Size(); ++offset) {
+        auto& entry = slots_[offset];
+        if (!entry.owner) continue;
+        const int slot = base_ + static_cast<int>(offset);
+        detach(entry.owner, slot, context);
+        entry = {};
+        fiber_wasm_table_clear_slot(slot);
+    }
+    RebuildFreeSlots();
+}
 
 }  // namespace fiberish

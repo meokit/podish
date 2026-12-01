@@ -107,9 +107,8 @@ FORCE_INLINE LogicFlow BuildNativeVectorFpBinary(LogicFuncParams, const Operands
     i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
     const auto prefixes = operands.ReadPrefixes(op).flags;
     return i386::builder::BuildVectorFpForm<packed_first>(
-        prefixes.opsize, prefixes.rep, prefixes.repne, [&]<i386::builder::VectorForm form>() FIBERCPU_BUILDER_INLINE {
-            return i386::builder::BuildVectorBinary<operation, form>(builder);
-        });
+        prefixes.opsize, prefixes.rep, prefixes.repne,
+        [&]<i386::builder::VectorForm form>() { return i386::builder::BuildVectorBinary<operation, form>(builder); });
 }
 
 template <bool IsMin, class Operands = OperandSpec::Dynamic>
@@ -272,10 +271,9 @@ template <class Operands>
 FORCE_INLINE LogicFlow OpSqrt_SseWithOperands(LogicFuncParams, const Operands& operands) {
     i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
     const auto prefixes = operands.ReadPrefixes(op).flags;
-    return i386::builder::BuildVectorFpForm(prefixes.opsize, prefixes.rep, prefixes.repne,
-                                            [&]<i386::builder::VectorForm form>() FIBERCPU_BUILDER_INLINE {
-                                                return i386::builder::BuildVectorSquareRoot<form>(builder);
-                                            });
+    return i386::builder::BuildVectorFpForm(
+        prefixes.opsize, prefixes.rep, prefixes.repne,
+        [&]<i386::builder::VectorForm form>() { return i386::builder::BuildVectorSquareRoot<form>(builder); });
 }
 
 FORCE_INLINE LogicFlow OpSqrt_Sse(LogicFuncParams) {

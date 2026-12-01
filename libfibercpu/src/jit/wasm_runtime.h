@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace fiberish {
 
@@ -11,5 +12,39 @@ int fiber_wasm_compile_and_install(int table_slot, const uint8_t* bytes, int siz
 void fiber_wasm_table_clear_slot(int table_slot);
 double fiber_wasm_now_ms();
 }
+
+class WasmTablePool {
+public:
+    // Slot numbers are absolute indices into the indirect function table.
+    uint32_t Size() const { return static_cast<uint32_t>(slots_.size()); }
+    uint32_t LiveSlots() const { return Size() - static_cast<uint32_t>(free_slots_.size()); }
+    bool Contains(uintptr_t slot) const;
+
+    int Acquire(uint32_t capacity, void* owner, const void* arena = nullptr);
+    // At capacity, rotate through unscoped slots or pick the oldest slot in
+    // the requesting arena.
+    int NextVictim(const void* arena = nullptr);
+    // Leave the function table entry intact for callers that install first.
+    void* ReplaceOwner(int slot, void* owner);
+    bool Release(int slot, const void* expected_owner);
+    void ReleaseArena(const void* arena);
+    void Reset(void (*detach)(void* owner, int slot, void* context), void* context);
+
+private:
+    struct Slot {
+        void* owner = nullptr;
+        const void* arena = nullptr;
+        uint64_t allocation_order = 0;
+    };
+
+    bool Grow(uint32_t capacity);
+    void RebuildFreeSlots();
+
+    int base_ = -1;
+    uint32_t eviction_cursor_ = 0;
+    uint64_t next_allocation_order_ = 0;
+    std::vector<int> free_slots_;
+    std::vector<Slot> slots_;
+};
 
 }  // namespace fiberish
