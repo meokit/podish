@@ -17,7 +17,5 @@ ARG PODISH_BENCH_COMMIT
 ENV PODISH_BENCH_COMMIT=$PODISH_BENCH_COMMIT
 WORKDIR /src
 COPY . .
-RUN dotnet publish Podish.Cli/Podish.Cli.csproj -c Release -o /opt/podish \
-    -p:LlvmBlockJit=OFF \
-    -p:DynamicInstructionSpecialization=OFF
+RUN dotnet publish Podish.Cli/Podish.Cli.csproj -c Release -o /opt/podish
 ENTRYPOINT ["python3", "/src/benchmark/emulator-comparison/measure.py"]

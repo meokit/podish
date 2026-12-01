@@ -3,10 +3,9 @@ Instruction specialization declarations
 
 libfibercpu/src/instruction_catalog.json defines decoder fallbacks,
 specialization selectors, named kernel bindings and the operations available
-to the LLVM block compiler. The catalog imports llvm_kernel_policies.json
+to the offline block cache. The catalog imports block_cache_kernel_policies.json
 for typed kernel policies. CMake runs scripts/gen_instruction_catalog.py to
-emit encoding traits, native registration, scalar bindings and LLVM operation
-IDs. The instruction kernels live in libfibercpu/src/ops/*_impl.h.
+emit encoding traits, native registration, scalar bindings and block recipe IDs. The instruction kernels live in libfibercpu/src/ops/*_impl.h.
 
 Declaring a variant
 -------------------
@@ -59,345 +58,38 @@ Baked instruction variants
 See baked-instruction-variants.md for the current CMake training targets, the
 checked-in scalar and fusion plans, and the machine-code review procedure.
 
-Dynamic operand templates
+Offline IA-32 Block Cache
 -------------------------
-Set FIBERCPU_DYNAMIC_OPERAND_PLAN_FILE to a profile-derived plan to build
-runtime machine-code templates. The option FIBERCPU_ENABLE_DYNAMIC_SPECIALIZATION
-defaults to ON, and the plan path defaults to empty. LLVM specializes, inlines
-and compiles each selected handler to an ARM64 object. The packer extracts
-machine code, immediate patches and relocations for the interpreter to apply
-at decode time. The templates can run with online LLVM JIT disabled.
-To build them, use native macOS ARM64 and matching major versions of upstream
-Clang and LLVM (21 or newer). Set FIBERCPU_DYNAMIC_SPECIALIZATION=0 to disable
-runtime materialization.
+A native IA-32 build can record the block recipes reached by a workload.
+Set -XX:WeightedProfilePath=/absolute/path/blocks.profile on a Podish run.
+The collector counts dispatcher entries and threaded links. JitHotThreshold
+sets the number of entries needed to record a recipe (default 64).
+WeightedProfileSamePage=on also records groups of decoded blocks found on
+the same read-only executable guest page. The run writes its profile on exit.
 
-LLVM block JIT
---------------
-Set FIBERCPU_ENABLE_LLVM_JIT=ON to build the ORC block compiler. It needs
-native macOS ARM64 and matching upstream Clang and LLVM major versions
-(21 or newer). Use a build with PGO and handler or sequence tracing disabled.
-The build option and runtime mode both default to off. Use JitMode=exact,
-generic, or region to select a compiler mode at launch. Native hosts can also
-set FIBERCPU_LLVM_JIT to 1, generic, or region.
+Build the generator, rank recipes by their execution counts, and emit C++:
 
-The default hot threshold is 64 block entries, including threaded links.
-An asynchronous block enters the ranking queue at the threshold. Synchronous
-compilation and profiling use the threshold for admission. To set a process
-default, use FIBERCPU_LLVM_JIT_HOT_THRESHOLD. Promotion re-decodes the guest
-bytes with architectural handlers. The compiler uses the decoded operands
-to specialize bitcode and inlines OpExitBlock when the compiled prefix
-reaches the sentinel. The prefix keeps scalar handlers for memory replay.
-Any remaining slots keep their native lowering.
+  cmake --build build/native/3m --target fibercpu_block_cache
+  build/native/3m/fibercpu_block_cache blocks.profile blocks.inc --top 2000
 
-Online JIT snapshots the published instruction bytes on the VM thread.
-Two workers re-decode, optimize and emit objects by default. The guest runs
-native handlers until the VM thread installs a compiled entry at a dispatch
-boundary. A cache reset cancels pending publication and a block invalidation
-rejects results for the previous revision.
-FIBERCPU_LLVM_JIT_WORKERS selects 0–8 workers. Set it to 0 for synchronous
-promotion. Profile collection records block recipes synchronously.
+Omit --top to emit every recorded recipe. To include the handlers in a
+native build, set -DFIBERCPU_LINKED_BLOCK_CACHE_FILE=/absolute/path/blocks.inc
+in CMake or -p:LinkedBlockCacheFile=/absolute/path/blocks.inc when building
+Podish. Consumers can set FIBERCPU_ENABLE_BLOCK_CACHE_PROFILE=OFF when
+building with CMake. Collect a fresh profile to replace a legacy LLVM
+profile or .linked archive.
 
-The IA-32 asynchronous scheduler samples recent block visits from the entry
-countdown. It ranks a bounded candidate list by visit
-rate, expected dispatch savings over the installed static handlers, and
-estimated work.
-Older candidates age out before their instructions are copied. The shared
-pool allows an initial burst of 64 ms of compiler CPU and replenishes the
-budget at half of the configured workers' CPU capacity. Completed jobs
-reconcile their reservations with measured thread CPU time.
+The generator emits a threaded handler for each selected block or prefix.
+It instantiates the shared C++ instruction kernels with the recorded widths,
+operands and slot layout. The target compiler inlines the selected kernels
+and links the handlers with libfibercpu. Decoding matches current guest code
+against the recorded recipe before installing a handler. The thread uses the
+current decoded branch target and scalar replay slots. A miss, an unsupported
+suffix, or a changed recipe follows the normal dispatch path. Page groups
+publish together when every member still matches on the same RX page.
 
-FIBERCPU_LLVM_JIT_SCHEDULER_TRACE=/path/to/trace.csv
-captures accepted submissions, queue and compiler timings, and block visits
-between JIT installation and invalidation or cache retirement.
-
-Podish passes CPU options to libfibercpu
-----------------------------------------
-Use -XX:Name=Value or repeat --cpu-opt Name=Value before the guest command.
-
-  podish run -XX:JitMode=exact -XX:JitHotThreshold=128 -XX:JitWorkers=2 \
-    '-XX:LlvmPipeline=default<O1>' -XX:BlockCacheSize=512m \
-    -XX:JitArenaSize=128m IMAGE COMMAND
-
-Run saves these strings in the container spec. Start appends its options,
-and the last value for each name wins. Podish forwards the values as UTF-8.
-libfibercpu validates the full batch before applying it and reports errors
-for unknown names, invalid values or unavailable build features.
-
-BlockCacheSize defaults to 64 MiB per MMU and is inherited by forked MMUs.
-JitArenaSize defaults to 128 MiB per host process and is rounded up to a
-host page. LLVM builds accept up to 2 GiB to keep code and data within
-the AArch64 Page21 relocation range. Sizes accept bytes or binary suffixes
-such as k, m and g.
---block-cache-size and --jit-arena-size are legacy CLI shorthands. A saved
-spec with both old JIT limits migrates to the smaller nonzero size.
-
-The IA-32 JIT accepts off, exact, generic, region or profile. JitHotThreshold
-sets the entry count before an asynchronous block is considered for ranking
-(1 through 65535). Synchronous compilation and profiling use it as the
-admission count. These options override the equivalent Host environment
-settings. JitWorkers accepts 0 through 8.
-LlvmPipeline accepts an LLVM IR optimization level (O0, O1, O2, O3, Os, Oz)
-or a textual pass pipeline. The default is O2 with dead template definitions
-removed early online. LlvmFoldOperandLoads=on enables extra folding of
-decoded operand reads after LLVM inlines the exact block template. The
-default is off. Use FIBERCPU_LLVM_FOLD_OPERAND_LOADS=1 to set the process
-default or to enable the same pass in fibercpu_llvm_cache when generating
-a linked cache. The pass uses the packed layout of single- and two-slot
-instructions and keeps branch targets, link offsets and mutable bits live.
-The existing exact-operand argument bindings apply in both settings.
-
-After inlining and optimization, the online compiler and linked cache builder
-trace single-bit tests in the block's LLVM SSA. Proven predicates can feed
-consumers such as Jcc and CMOVcc directly. Packed flags remain available at
-block exits and memory replay, and the pass leaves unproven reads in place.
-
-  podish run -XX:JitMode=exact -XX:LlvmFoldOperandLoads=on IMAGE COMMAND
-
-JitMode=region uses the exact LLVM kernels and the same compilation workers.
-When a hot block is admitted, it can compile connected, registered blocks
-from the same read-only executable backing page into a shared function.
-Each member has its own threaded entry. The entry reads a guest page base
-and the member table from the decoded block. The code key contains only
-page offsets and recipes, so the region can be reused at another guest
-address. Known local edges use a branch and the target's fixed instruction
-count. Indirect targets are matched against the compiled page offsets.
-
-Region compilation considers up to 12 i386 blocks and 192 guest
-instructions per job. Members need a complete recipe and
-must leave the shared function before any helper that may invoke a guest observer.
-External chains and memory replay materialize the current block and use
-the normal dispatcher. A hot block excluded from its region can compile
-as a standalone entry in the same job. Publication validates the entire snapshot.
-A member invalidation revokes every entry of the region and restores
-the interpreter entries at their first decoded slots.
-
-Set FIBERCPU_LLVM_SHARED_REGION_EXITS=ON at CMake configure time to share
-flag packing and exit code among region edges with the same exit action.
-The default is ON. This setting applies to online regions and to regions
-compiled by fibercpu_llvm_cache.
-
-Worker count, pipeline, operand load folding and JIT arena capacity are
-shared by the host process. Once initialized, an explicit conflicting value
-fails. A run with no override uses the shared setting.
-
-Native hosts use X86_CreateRun to validate a batch of NUL-terminated UTF-8
-Name=Value entries and X86_CreateForRun to create its CPU states. The states
-and their cloned MMUs retain the options. Call X86_FinishRun after its CPUs
-stop, then X86_DestroyRun to release the configuration. Legacy native
-callers can still set cache budgets with X86_ConfigureCodeCache.
-
-The arena charges reserved executable slabs, the dynamic instruction
-specialization region and page-rounded LLVM data. It reserves two address
-ranges at initialization, each sized to the budget, with one shared limit on
-allocations. LLVM packs code into 256 KiB slabs in the MAP_JIT range and
-allocates data pages in the nearby non-executable range. JITLink relocates
-each block at its final addresses, applies the data permissions, copies the
-code and invalidates the instruction cache before publishing the entry.
-
-Online LLVM blocks share one process-wide cache generation. Each successful
-link transfers its ORC resources to the generation tracker. The generation
-keeps compiled recipes reusable across ordinary MMU cache resets. If a new
-block would exceed the arena budget and could fit in a fresh generation,
-running MMUs leave their block chains at a dispatch boundary. The cache
-discards that generation and releases its slab and data reservations after
-active execution and linking are quiescent. Each MMU drops its old decoded
-blocks before re-entering execution. In-flight compiles from an old generation
-cannot link or publish into the next one. Destroying the last MMU also
-releases the generation. Blocks that fail linking keep their native entry.
-The linker periodically removes unreferenced symbols from failed links.
-
-Native stats report the total shared budget charge in jit_arena_used_bytes
-and the LLVM portion in llvm_code_cache_bytes. The configured capacity is
-jit_arena_capacity_bytes. A zero capacity means the arena has yet to be
-mapped. X86_GetLLVMJitBlockCount counts online block materializations.
-
-IA-32 instruction Builders
---------------------------
-The IA-32 interpreter, LLVM kernel templates, and WebAssembly JIT share
-statically polymorphic instruction recipes for integer arithmetic, shifts,
-moves, stack and branch operations, and the SSE families supported by the
-Wasm JIT. The recipes in src/ops describe operand reads, the operation, and
-the order of writes and flag updates. Native adapters execute the recipe in
-a C++ handler. Clang instantiates the same handler in the LLVM template
-bitcode for exact, generic, region, and offline emission.
-
-The Wasm adapters emit WebAssembly using the same recipes. The Wasm backend
-owns its bytecode locals, memory probes, and compiled block exits. The
-instruction support checks still control which instructions it admits.
-Opcodes outside that set use interpreter dispatch. Native-only operations
-such as x87 continue to use their C++ kernels.
-
-The Wasm liveness pass models a memory fault as an exit before the
-instruction retires. It keeps incoming flags live across faultable reads
-and writes so a failed read-modify-write preserves the previous flags.
-
-WebAssembly JIT
----------------
-Emscripten wasm32 builds enable the Wasm JIT for the guest architectures
-included in the build. FIBERCPU_ENABLE_WASM_JIT controls IA-32 and
-FIBERCPU_ENABLE_AARCH64_WASM_JIT controls AArch64. Both backends use named
-instructions from the vendored WABT opcode table at C++ compile time.
-The browser compiles the emitted modules using WebAssembly.Module and
-installs the handlers in the shared indirect function table.
-
-For AArch64, use -XX:JitMode=exact or -XX:JitMode=region together with the
-optional -XX:JitHotThreshold. The Wasm backend shares the integer, control,
-and memory Builder templates. It compiles address generation, immediate
-and shifted or extended Add/Sub, MOVN/MOVZ/MOVK, direct and conditional
-branches, and scalar offset loads and stores, including signed loads.
-Region mode can keep a block self-loop inside its generated Wasm function.
-A prefix tail-calls the original interpreter slot on a memory miss or an
-unsupported instruction.
-
-AArch64 direct JIT
-------------------
-Enable FIBERCPU_ENABLE_AARCH64_JIT in CMake with Clang and the register
-micro-TLB disabled. Native macOS arm64 uses the preserve_none handler ABI
-and X0,X1 or X0,X1,SP as pinned guest registers. The managed arm64 build
-also accepts AArch64Jit=ON. Both backends emit machine code with AsmJit.
-The x64 backend targets the System V ABI on macOS and Linux with unpinned
-guest registers.
-FIBERCPU_ENABLE_LLVM_JIT controls IA-32.
-
-Use -XX:JitMode=exact for standalone compiled prefixes or
--XX:JitMode=region for same-page regions. -XX:JitHotThreshold selects the
-number of block entries before compilation and defaults to 8. On arm64,
-FIBERCPU_ARM_FAST_SHARED=1 enables the direct JIT in shared-memory slices.
-JitMode=off selects the interpreter.
-
-AArch64 counts block entries in dispatch and block links. When a counter
-expires, the executing vCPU emits machine code at the next safe dispatch
-point. The emitter uses the AArch64 Builder templates and the existing
-threaded handler ABI. A prefix returns to an original decoded instruction
-when it needs interpreter handling. On x64 the initial coverage includes
-ADR/ADRP, immediate and shifted Add/Sub, B/BL, B.cond, and offset integer
-loads and stores in solo slices. The x64 backend links internal region
-edges with direct jumps and uses the flat data TLB below 4 GiB.
-
-A region joins up to 24 connected blocks and 192 guest instructions on a
-read-only executable page. Selection prioritizes cycles through the hot
-entry, and a page can contain
-several nonoverlapping regions. Invalidation restores the interpreter
-entries and clears the region context before freeing the table. Backing
-invalidation also covers blocks decoded through guest aliases.
-
-Set FIBERCPU_ARM_JIT_TRACE to a file path to record emitted code addresses
-and sizes, region installations, and the first shared-mode installation.
-AArch64ProfilePath collects interpreter baking data.
-
-Linked LLVM block cache
------------------------
-Use an LLVM-enabled producer to collect exact block recipes with an
-execution weight. The workload uses native dispatch during collection.
-
-  podish run -XX:JitMode=profile -XX:JitHotThreshold=64 \
-    -XX:WeightedProfilePath=/tmp/blocks.profile IMAGE COMMAND
-
-An explicit profile path selects profile mode when JitMode is omitted.
-A relative path is resolved from the host working directory at launch.
-Use WeightedProfilePath= to clear an inherited path when changing modes.
-Each eligible recipe admitted at the hot threshold records its total
-block entries, including earlier entries before admission. Counts for
-the same recipe are merged across guest MMUs and cache resets in the
-same run. Podish finalizes the run after the scheduler returns and native
-code writes the profile atomically.
-
-WeightedProfileSamePage=on also samples the valid registered blocks starting
-in the hot block's guest page in the same MMU when the threshold is reached.
-Recipe generation runs at the dispatch boundary. Members that can be
-compiled use the same entry counters, with an export weight of one for
-registered recipes with zero entries. The weighted profile supplies
-independent block recipes. Supply a region trace to compile page regions.
-
-A block key contains the exit and ordered catalog-assigned operation IDs.
-Exact keys include decoded operand shapes and the relative guest EIP
-layout. Compiled
-handlers derive their guest EIP base from the installed block, so identical
-recipes can share code across guest addresses. The profile and linked bundle
-must be regenerated for the relative EIP key format. LLVM
-templates are indexed by the same IDs. Weighted profiles store each key's
-64-bit entry count in little-endian order before its encoded record.
-The legacy unweighted format, produced using FIBERCPU_LLVM_JIT=profile
-and FIBERCPU_LLVM_JIT_PROFILE, also works with the offline tool. Profiles
-validate embedded bitcode, LLVM version and host CPU target. Regenerate
-profiles and linked bundles when changing the producer.
-
-  <producer>/fibercpu_llvm_cache --linked /tmp/blocks.profile blocks.linked \
-    --top 512 --llvm-opt-level O2
-
-The offline tool sorts weighted recipes by descending entry count.
---top limits the number of independent block objects. --llvm-opt-level and
---llvm-pass-pipeline are mutually exclusive.
-
-To add page regions, collect a block profile with JitMode=profile. Run the
-workload again with JitMode=region and FIBERCPU_LLVM_JIT_SCHEDULER_TRACE set
-to a file. The trace records the relative member offsets and exact recipes of
-published regions. Pass the trace as --regions to fibercpu_llvm_cache along
-with the block profile. The tool emits standalone objects from the profile
-and one object per compiled region. Region members are selected from the
-trace independently of the standalone object limit.
-The consumer publishes a region once all registered member blocks match its
-recipes and backing page. FIBERCPU_LINKED_PAGE_REGIONS=0 keeps the
-independent cache active and skips region installation.
-
-Configure the interpreter using the same sources, compiler, target and VM
-layout settings as the producer, with the linked bundle as a build input.
-Use the same FIBERCPU_LLVM_SHARED_REGION_EXITS setting in both builds.
-
-  cmake -S libfibercpu -B <consumer> -DFIBERCPU_ENABLE_LLVM_JIT=OFF \
-    -DFIBERCPU_LINKED_BLOCK_CACHE_FILE=/absolute/path/blocks.linked
-  cmake --build <consumer>
-
-The C++ table and its objects link into libfibercpu. This build needs Python
-and an upstream Clang toolchain on native macOS ARM64. An LLVM-disabled
-build runs without the LLVM libraries. The linked handlers use the library's
-normal executable pages and receive their relocations from the platform
-linker. Use trusted build-time bundles. CMake checks the ABI fingerprint,
-and a different host CPU falls back to native dispatch.
-
-The linked cache is enabled at runtime by default when built in.
-FIBERCPU_LINKED_BLOCK_CACHE=0 disables its use independently of
-FIBERCPU_LLVM_JIT. The linked cache alone tries each decoded block on its first
-entry and falls back to native dispatch on a miss. When online JIT is also
-enabled, the online hot threshold controls promotion. The linked lookup runs
-first, and misses go to the online compiler. X86_GetLinkedBlockHitCount counts
-linked block entry installations. Linked handlers persist for the lifetime of the
-library and use no per-MMU JIT allocation budget.
-
-Tool metadata
--------------
-X86_GetInstructionVariantCount/GetInstructionVariant expose the architectural
-catalog with normalized encodings and stable variant keys. X86_GetTrainingHandlerId
-canonicalizes native and baked handlers to structured training IDs. Use the
-handler-reflection API to inspect individual native symbols within the current
-process. The baked-fusion generator reads the numerical sequences from its
-profile manifest.
-
-Migration evidence (2026-11-17, Apple M5 Max, macOS ARM64)
----------------------------------------------------------
-The migration preserved the normalized constraints and precedence for the 503
-unique selected variants and 411 final fallbacks in the captured registry.
-The regression fixture records that baseline. The migration combined 32
-duplicate MOV rows. The measured builds reflected 943 handler entries with
-71 fused sequences and 872 with generated fusion disabled.
-
-Final CPU suite: 3145 passed with fusion ON and 3145 passed with fusion OFF,
-including 32 exhaustive cases and four new catalog regression tests.
-PerfTools: 29 passed, including byte-for-byte regeneration of the checked-in
-fusion source, metadata-driven expansion and stale-snapshot rejection.
-Python reflection tooling: 5 passed. Compile-time contract checks also run in
-all native builds.
-
-Serial rotating GCC CoreMark comparison, fixed 60000 iterations, three rounds:
-  old registry median 3265.306122
-  unified registry   3284.971257  (+0.602%)
-All six CRC and timing validations passed. We changed the native library and
-used the same managed CLI, rootfs, guest binary, compiler and fusion table.
-We measured each build in isolation from build and profiling jobs.
-Two-round independent throughput comparison (all 12 output checks passed):
-  GNU gzip       -0.285%
-  GNU SHA256     +1.144%
-  Zig CoreMark   +0.038%
-Executable __text fell from 688372 to 651212 bytes (-5.398%) in this comparison.
-The migration stored its raw logs, library hashes and isolated binaries under
-artifacts/specialization-refactor-20261117/.
+X86_GetLinkedBlockHitCount and X86_GetLinkedPageRegionHitCount report handler
+installs and page group installs. Use FIBERCPU_LINKED_BLOCK_CACHE=0 to measure
+the interpreter in the same build, or FIBERCPU_LINKED_PAGE_REGIONS=0 to
+measure individual cached block installs. The cache source is a build input
+with the same trust requirements as other C++ sources.

@@ -145,8 +145,8 @@ struct NativeVectorBuilder {
 
     template <VectorForm form, bool aligned, bool move = false>
     FORCE_INLINE std::optional<simde__m128> ReadVectorSource() const {
+        if (!VectorSourceIsMemory()) return ReadVectorReg(VectorRm());
         if constexpr (ScalarVector<form>) {
-            if (!VectorSourceIsMemory()) return ReadVectorReg(VectorRm());
             const uint32_t address = ComputeLinearAddress(state, gpr, op);
             if constexpr (form == VectorForm::ScalarF64) {
                 const auto value = ReadMem<double, OpOnTLBMiss::Restart>(state, gpr, address, utlb, op);

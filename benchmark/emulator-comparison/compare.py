@@ -8,6 +8,7 @@ from pathlib import Path
 BACKEND_LABELS = {
     "podish-off": "Podish interpreter",
     "podish-jit": "Podish LLVM JIT",
+    "podish-linked": "Podish Block Cache",
     "qemu-user": "QEMU Usermode TCG",
     "qemu-system": "QEMU system TCG",
     "ish": "iSH",

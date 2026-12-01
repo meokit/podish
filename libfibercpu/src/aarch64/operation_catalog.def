@@ -1,4 +1,4 @@
-// Order is shared by the native fallback table and LLVM operation IDs.
+// The order defines the native fallback table indices.
 ARM_INTEGER(Address)
 ARM_INTEGER(AddSubImmediate)
 ARM_INTEGER(AddSubShifted)

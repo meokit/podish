@@ -1,8 +1,11 @@
 #pragma once
 
-#include "jit/llvm_block_jit.h"
+#include <cstdint>
 
 namespace fiberish {
+
+struct EmuState;
+struct BasicBlock;
 
 bool LinkedBlockCacheEnabled();
 bool LinkedPageRegionsEnabled();

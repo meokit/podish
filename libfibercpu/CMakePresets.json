@@ -7,9 +7,7 @@
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/../build/native/${presetName}",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "FIBERCPU_ENABLE_LLVM_JIT": false,
-        "FIBERCPU_ENABLE_DYNAMIC_SPECIALIZATION": false
+        "CMAKE_BUILD_TYPE": "Release"
       }
     },
     {

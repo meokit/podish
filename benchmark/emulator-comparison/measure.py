@@ -21,7 +21,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 CASES = json.loads((HERE / "cases.json").read_text())
-BACKENDS = ("podish-off", "podish-jit", "qemu-user", "qemu-system", "ish")
+BACKENDS = ("podish-off", "podish-linked", "qemu-user", "qemu-system", "ish")
 GUEST_ENV = {"LC_ALL": "C", "LANG": "C", "TZ": "UTC", "UV_THREADPOOL_SIZE": "1"}
 FILE_RESULTS = {"sort": "sort.txt", "webpack": "bundle.js", "gzip": "gzip.bin", "gemm": "gemm.txt"}
 
@@ -90,14 +90,10 @@ def launcher(options, root, ish_root, case, backend):
         guest_command += " 2> out/gemm.txt"
 
     if backend.startswith("podish-"):
-        jit = ["-XX:JitMode=off"] if backend == "podish-off" else [
-            f"-XX:JitMode={options.jit_mode}", "-XX:JitWorkers=2",
-            f"-XX:JitArenaSize={options.jit_arena}",
-        ]
         return [
             "dotnet", str(options.podish), "run", "--rm", "--log-driver", "none",
             "--rootfs", str(root), "--memory", "1G",
-            f"-XX:BlockCacheSize={options.block_cache}", *jit,
+            f"-XX:BlockCacheSize={options.block_cache}",
             *[item for assignment in env for item in ("-e", assignment)],
             "--", "/bin/sh", "-c", guest_command, "bench", guest_program, *arguments,
         ]
@@ -231,10 +227,10 @@ def measure(options, root, ish_root, case, backend, round_number):
     for filename in FILE_RESULTS.values():
         (output_dir / filename).unlink(missing_ok=True)
     argv = launcher(options, root, ish_root, case, backend)
-    env = dict(
-        os.environ, **{**GUEST_ENV, "FIBERCPU_LLVM_JIT": "0", "FIBERCPU_LINKED_BLOCK_CACHE": "0",
-                      "FIBERCPU_DYNAMIC_SPECIALIZATION": "0", "DOTNET_CLI_TELEMETRY_OPTOUT": "1"},
-    )
+    env = {
+        **os.environ, **GUEST_ENV, "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+        "FIBERCPU_LINKED_BLOCK_CACHE": "1" if backend == "podish-linked" else "0",
+    }
     row = {"case": case, "backend": backend, "round": round_number, "argv": argv}
     stdout, stderr = b"", b""
     try:
@@ -311,8 +307,6 @@ def main():
     parser.add_argument("--qemu-user", default="qemu-i386")
     parser.add_argument("--qemu-system", default="qemu-system-i386")
     parser.add_argument("--qemu-cpu", default="max")
-    parser.add_argument("--jit-mode", choices=("exact", "region"), default="exact")
-    parser.add_argument("--jit-arena", default="400m")
     parser.add_argument("--block-cache", default="400m")
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--warmup", type=int, default=1, help="Unscored rounds before measurements")
@@ -344,8 +338,6 @@ def main():
         path = getattr(options, name)
         if path is not None:
             setattr(options, name, path.resolve())
-    if "podish-jit" in options.backend and not (sys.platform == "darwin" and platform.machine() == "arm64"):
-        parser.error("Podish Host LLVM JIT requires native macOS arm64")
 
     fixture = verify_bundle(options.bundle)
     options.state.mkdir(parents=True, exist_ok=True)
@@ -398,8 +390,7 @@ def main():
         if "static=ON;fusion=EXTENDED;enabled=ON;" not in config:
             raise ValueError(f"unexpected Podish optimization configuration: {config}")
         meta.update(podish_optimization=config, podish_library_sha256=digest(library),
-                    block_cache=options.block_cache, jit_mode=options.jit_mode, jit_workers=2,
-                    jit_arena=options.jit_arena)
+                    block_cache=options.block_cache)
     (options.output / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
 
     rows = []

@@ -26,7 +26,7 @@
 #include "mem/page_region.h"
 #include "mem/tlb.h"
 
-#if defined(__aarch64__) && defined(__APPLE__)
+#if (defined(__aarch64__) || defined(_M_ARM64))
 #include <asmjit/a64.h>
 #endif
 
@@ -34,7 +34,7 @@ namespace fiberish::arm_jit {
 
 void TraceFastCode(uint64_t pc, uintptr_t address, size_t bytes, size_t members);
 
-#if defined(__aarch64__) && defined(__APPLE__) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) && \
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) && \
     !FIBERCPU_AARCH64_MICRO_TLB && FIBERCPU_AARCH64_PIN_COUNT >= 2 && FIBERCPU_AARCH64_PIN_COUNT <= 3
 inline constexpr bool kFastArmPrefixSupported =
 #define A64_RAW_PIN_ORDER(reg, slot) &&(reg == (slot == 2 ? 31 : slot))
@@ -150,7 +150,7 @@ inline bool FastArmSamePageLinksEnabled() {
     return enabled;
 }
 
-#if defined(__aarch64__) && defined(__APPLE__) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) && \
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) && \
     !FIBERCPU_AARCH64_MICRO_TLB && FIBERCPU_AARCH64_PIN_COUNT >= 2 && FIBERCPU_AARCH64_PIN_COUNT <= 3
 
 namespace a64 = asmjit::a64;
@@ -1041,14 +1041,13 @@ class FastArmArena {
             constexpr size_t slab_size = 64 * 1024;
             constexpr size_t max_shared_slabs = (16 * 1024 * 1024) / slab_size;
             if (permanent_ && slabs_.size() >= max_shared_slabs) return nullptr;
-            const auto lifetime =
-                permanent_ ? ExecutableArena::Lifetime::Permanent : ExecutableArena::Lifetime::Generation;
-            auto slab = arena->Reserve(slab_size, lifetime);
+            auto slab = arena->Reserve(slab_size);
             if (!slab) return nullptr;
             slabs_.push_back(std::move(slab));
             used_ = 0;
         }
         auto* code = slabs_.back()->Data() + used_;
+        auto* writable = slabs_.back()->WritableData() + used_;
         if (prefix) {
             machine_code = prefix->LinkDirectBranches(reinterpret_cast<uintptr_t>(code));
             if (machine_code.empty()) return nullptr;
@@ -1057,9 +1056,9 @@ class FastArmArena {
         used_ += (bytes + 15) & ~size_t{15};
         {
             ScopedJitWrite write;
-            std::memcpy(code, machine_code.data(), bytes);
+            std::memcpy(writable, machine_code.data(), bytes);
         }
-        FlushJitInstructions(code, bytes);
+        FlushJitInstructions(writable, code, bytes);
         return code;
     }
 

@@ -134,8 +134,6 @@ public:
     }
 };
 
-// The LLVM template compiler must keep symbolic flag producers in the
-// operation body. A large dispatch lambda can get outlined at -O1.
 template <class Builder, typename T>
 struct FinishNativeRmAlu {
     Builder& builder;

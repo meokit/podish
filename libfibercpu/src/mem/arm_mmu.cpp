@@ -63,9 +63,6 @@ CodeCacheState& Mmu::arm_code_cache() {
         auto cache = std::make_unique<CodeCacheState>();
         cache->block_budget_bytes = budget;
         cache->run_options = core_->code_cache.run_options;
-#if FIBERCPU_LLVM_JIT
-        cache->llvm_cache_epoch = LLVMJitCacheEpoch();
-#endif
         return cache;
     };
     if (arm_cache_lane_ >= 0) {

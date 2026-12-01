@@ -10,7 +10,7 @@ Use these helpers when editing an instruction or exposing flags to a caller.
 
 | Task | Helper |
 | --- | --- |
-| Read `CF`, `ZF`, `SF`, `OF`, or `AF` | Use `ReadCF`, `ReadZF`, `ReadSF`, `ReadOF`, or `ReadAF`. These helpers emit per-flag reads in LLVM templates. |
+| Read `CF`, `ZF`, `SF`, `OF`, or `AF` | Use `ReadCF`, `ReadZF`, `ReadSF`, `ReadOF`, or `ReadAF`. |
 | Read `PF` | Use `EvaluatePF`. `GetFlags32` and `GetFlags32NoPF` both return the raw low word, which can contain a stale `PF` bit. |
 | Read or replace persisted EFLAGS | Use `GetArchitecturalEflags` to materialize `PF` and `SetArchitecturalEflags` to initialize the parity state. The native EFLAGS APIs call these helpers. |
 | Persist the threaded value | Use `CommitFlagsCache`. It stores the entire word, including deferred parity. |
@@ -25,8 +25,8 @@ Handlers pass the cache through successful links, including links that the slow 
 
 The carry-dependent memory forms of `ADC`, `SBB`, `RCL`, and `RCR` preserve their input flags when the slow store fails. The slow handler publishes the input before the store and stores the candidate flags on success. Its caller reloads the cache from state. See [ops_carry_rmw_impl.h](../libfibercpu/src/ops/ops_carry_rmw_impl.h) and [CarryRmwSmcTests.cs](../Fiberish.X86.Tests/Regression/CarryRmwSmcTests.cs).
 
-## LLVM block and page-region compilation
+## Offline block handlers
 
-After inlining the instruction kernels, the compiler lowers the symbolic flag reads and writes in `DeferredFlags`. It tracks the arithmetic flag fields and parity byte as separate SSA values, including across control-flow joins. A per-flag read uses its field directly. Uses that require the handler ABI word receive a packed value.
-
-When you enable `FIBERCPU_LLVM_SHARED_REGION_EXITS`, the region builder joins compatible exits so the compiler can pack flags at their shared ABI boundary. See [llvm_operand_ir.cpp](../libfibercpu/src/jit/llvm_operand_ir.cpp) and [LLVM block JIT options](instruction-specialization.txt).
+Generated block handlers inline C++ instruction kernels and pass the local
+flags word to the interpreter's threaded exits. The baked operand and flag
+policies come from the instruction catalog.

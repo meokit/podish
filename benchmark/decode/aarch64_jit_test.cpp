@@ -21,6 +21,9 @@ using namespace fiberish::aarch64;
 using namespace fiberish::aarch64::detail;
 using ArmBlock = fiberish::aarch64::detail::BasicBlock;
 
+// Synthetic unlinked target for tests that reset a decoded branch link.
+const ArmBlock InvalidLink{};
+
 constexpr uint64_t Pc = 0x35'0040'0000;
 constexpr uint64_t Alias = 0x72'0040'0000;
 constexpr uint64_t Data = (1ull << 39) - PageBytes;
@@ -87,7 +90,7 @@ void CheckLoop(EmuState* state, bool region) {
         assert(first->header.entry != second->header.entry);
         assert(first->RegionContext() == second->RegionContext());
         for (const auto* member : {first, second})
-            BranchLink(*member) = BlockLink(&ArmBlock::Invalid);
+            BranchLink(*member) = BlockLink(&InvalidLink);
     }
     AArch64_RegWrite(state, 0, 3);
     AArch64_RegWrite(state, 1, 0);
@@ -483,7 +486,7 @@ void CheckRegionExternalLink(EmuState* state, bool indirect) {
     assert(!first->HasSentinel() && second->HasSentinel());
     auto& first_exit = BranchLink(*first);
     auto& second_exit = second->Sentinel()->payload;
-    first_exit = second_exit = BlockLink(&ArmBlock::Invalid);
+    first_exit = second_exit = BlockLink(&InvalidLink);
     AArch64_RegWrite(state, 7, external);
     for (unsigned run = 0; run < 2; ++run) {
         AArch64_RegWrite(state, 0, 1);
@@ -491,7 +494,7 @@ void CheckRegionExternalLink(EmuState* state, bool indirect) {
         Run(state, start, 10);
         assert(AArch64_RegRead(state, 1) == 9 && AArch64_RegRead(state, 32) == external + 4);
         assert(AArch64_RegRead(state, 30) == second_pc);
-        assert(LoadBlockLink(first_exit) == &ArmBlock::Invalid && LoadBlockLink(second_exit) == target);
+        assert(LoadBlockLink(first_exit) == &InvalidLink && LoadBlockLink(second_exit) == target);
     }
 
     AArch64_MemUnmap(state, Pc, 2 * PageBytes);
@@ -552,7 +555,7 @@ void CheckIndirectTargets(EmuState* state, bool jit) {
     const auto target = [&](unsigned i) { return Lookup(state, dest + stride * i, targets.data()); };
     auto* cache = state->mmu.code_cache().arm_indirect_targets.get();
     assert(cache);
-    blr_link = ret_link = BlockLink(&ArmBlock::Invalid);
+    blr_link = ret_link = BlockLink(&InvalidLink);
     cache->Clear();
     branch(blr, 1, 1);
     branch(blr, 2, 2);
@@ -590,7 +593,7 @@ void CheckIndirectTargets(EmuState* state, bool jit) {
 #endif
     branch(blr, 1, 5);
     branch(blr, 2, 2);
-    blr_link = BlockLink(&ArmBlock::Invalid);
+    blr_link = BlockLink(&InvalidLink);
     branch(blr, 1, 5);
     assert(cache->Find(dest + stride) == target(1));
 
@@ -601,7 +604,7 @@ void CheckIndirectTargets(EmuState* state, bool jit) {
     Put(replacement.data() + stride, std::array{add_x1 | (6u << 10), loop});
     assert(AArch64_MemMapHostPage(state, dest, replacement.data(), 5));
     branch(blr, 1, 6);
-    blr_link = BlockLink(&ArmBlock::Invalid);
+    blr_link = BlockLink(&InvalidLink);
     branch(blr, 1, 6);
     assert(cache->Find(dest + stride) == Lookup(state, dest + stride, replacement.data()));
 
@@ -618,7 +621,7 @@ void CheckIndirectTargets(EmuState* state, bool jit) {
     Run(state, svc, 1);
     X86_SetInterruptHook(state, 0x80, nullptr, nullptr);
     assert(requested_reset && state->mmu.code_cache().pending_flush);
-    assert(state->mmu.code_cache().generation == generation && cache->Find(dest + stride) == &ArmBlock::Invalid);
+    assert(state->mmu.code_cache().generation == generation && !cache->Find(dest + stride)->IsValid());
     branch(blr, 1, 6);
     assert(state->mmu.code_cache().generation != generation);
 

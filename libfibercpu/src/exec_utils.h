@@ -175,15 +175,6 @@ constexpr uint8_t FLAGS_CACHE_PF_KNOWN_FALSE = 1;
 
 constexpr uint32_t ARITHMETIC_FLAGS_MASK = CF_MASK | PF_MASK | AF_MASK | ZF_MASK | SF_MASK | OF_MASK;
 
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-// These calls express flag producers and reads in the bitcode templates.
-// Block assembly lowers them before the resulting code is emitted.
-extern "C" uint64_t FiberLLVMWriteArithmeticFlags(uint64_t, uint32_t, uint8_t) __attribute__((const));
-extern "C" uint64_t FiberLLVMWriteLogicalFlags(uint64_t, uint32_t, unsigned) __attribute__((const));
-extern "C" uint64_t FiberLLVMWriteIncDecFlags(uint64_t, uint32_t, unsigned, bool) __attribute__((const));
-extern "C" bool FiberLLVMReadFlag(uint64_t, unsigned) __attribute__((const));
-#endif
-
 FORCE_INLINE uint8_t EncodeKnownParityState(bool pf_set) {
     return pf_set ? FLAGS_CACHE_PF_KNOWN_TRUE : FLAGS_CACHE_PF_KNOWN_FALSE;
 }
@@ -257,11 +248,7 @@ FORCE_INLINE void ClearFlagBits(uint64_t& flags_cache, uint32_t mask) {
 FORCE_INLINE bool TestFlagBits(uint64_t flags_cache, uint32_t mask) { return (GetFlags32(flags_cache) & mask) != 0; }
 template <uint32_t Mask>
 FORCE_INLINE bool ReadArithmeticFlag(uint64_t flags_cache) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    return FiberLLVMReadFlag(flags_cache, Mask);
-#else
     return TestFlagBits(flags_cache, Mask);
-#endif
 }
 FORCE_INLINE bool ReadCF(uint64_t flags_cache) { return ReadArithmeticFlag<CF_MASK>(flags_cache); }
 FORCE_INLINE bool ReadZF(uint64_t flags_cache) { return ReadArithmeticFlag<ZF_MASK>(flags_cache); }
@@ -287,11 +274,7 @@ FORCE_INLINE uint32_t BuildArithmeticFlagsBase(uint64_t flags_cache) {
     return GetFlags32NoPF(flags_cache) & ~ARITHMETIC_FLAGS_MASK;
 }
 FORCE_INLINE void WriteArithmeticFlags(uint64_t& flags_cache, uint32_t flags, uint8_t parity_state) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    flags_cache = FiberLLVMWriteArithmeticFlags(flags_cache, flags, parity_state);
-#else
     SetFlags32AndParityState(flags_cache, BuildArithmeticFlagsBase(flags_cache) | flags, parity_state);
-#endif
 }
 FORCE_INLINE void ClearArithmeticFlags(uint64_t& flags_cache) {
     SetFlags32(flags_cache, GetFlags32NoPF(flags_cache) & ~(CF_MASK | PF_MASK | AF_MASK | ZF_MASK | SF_MASK | OF_MASK));
@@ -631,20 +614,12 @@ FORCE_INLINE MemResult<void> WriteMem(EmuState* state, GprCache& gpr, uint32_t a
     }
 }
 
-// Use only before the instruction has committed any effects. LLVM hands a
-// write miss to the scalar handler, which performs the blocking transaction
-// and computes flags from the original value. A miss must not queue a store
-// that could change the value before the scalar handler reads it.
 template <typename T>
 FORCE_INLINE LogicFlow WriteRestartableRmw(EmuState* state, GprCache& gpr, const DecodedOp* op, uint32_t address,
                                            T value, mem::MicroTLB* utlb) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    return state->mmu.write<T, true>(address, value, utlb, op) ? LogicFlow::Continue : LogicFlow::ReplayInInterpreter;
-#else
     return WriteMem<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, address, value, utlb, op)
                ? LogicFlow::Continue
                : LogicFlow::ExitOnCurrentEIP;
-#endif
 }
 
 // Resolve the destination once for one attempt at a read-modify-write.
@@ -793,12 +768,6 @@ FORCE_INLINE T AluAdd(EmuState* state, uint64_t& flags_cache, T dest, T src) {
     if constexpr (UpdateFlags) {
         uint32_t msb_idx = sizeof(T) * 8 - 1;
         T sign_mask = (T)1 << msb_idx;
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-        const uint32_t flags =
-            (res == 0 ? ZF_MASK : 0) | ((res >> msb_idx) ? SF_MASK : 0) | (res < dest ? CF_MASK : 0) |
-            (!((dest ^ src) & sign_mask) && ((dest ^ res) & sign_mask) ? OF_MASK : 0) | ((dest ^ src ^ res) & AF_MASK);
-        WriteArithmeticFlags(flags_cache, flags, static_cast<uint8_t>(res));
-#else
         ClearArithmeticFlags(flags_cache);
         AssignZF(flags_cache, res == 0);
         AssignSF(flags_cache, ((res >> msb_idx) & 1) != 0);
@@ -806,7 +775,6 @@ FORCE_INLINE T AluAdd(EmuState* state, uint64_t& flags_cache, T dest, T src) {
         AssignOF(flags_cache, !((dest ^ src) & sign_mask) && ((dest ^ res) & sign_mask));
         AssignAF(flags_cache, ((dest ^ src ^ res) & AF_MASK) != 0);
         SetParityState(flags_cache, static_cast<uint8_t>(res));
-#endif
     }
     return res;
 }
@@ -895,17 +863,11 @@ FORCE_INLINE T AluSub(EmuState* state, uint64_t& flags_cache, T dest, T src) {
 
 template <typename T, bool UpdateFlags = true>
 FORCE_INLINE T AluIncDec(EmuState* state, uint64_t& flags_cache, T dest, bool decrement) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    const T result = decrement ? dest - T{1} : dest + T{1};
-    if constexpr (UpdateFlags) flags_cache = FiberLLVMWriteIncDecFlags(flags_cache, result, sizeof(T) * 8, decrement);
-    return result;
-#else
     const bool carry = ReadCF(flags_cache);
     const T result = decrement ? AluSub<T, UpdateFlags>(state, flags_cache, dest, T{1})
                                : AluAdd<T, UpdateFlags>(state, flags_cache, dest, T{1});
     if constexpr (UpdateFlags) AssignCF(flags_cache, carry);
     return result;
-#endif
 }
 
 template <typename T, bool UpdateFlags = true>
@@ -973,12 +935,8 @@ struct LogicalResultFlags {
 
 template <typename T>
 FORCE_INLINE void SetLogicalResultFlags(uint64_t& flags_cache, T res) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    flags_cache = FiberLLVMWriteLogicalFlags(flags_cache, res, sizeof(T) * 8);
-#else
     const LogicalResultFlags<T> flags{res};
     flags.Pack(flags_cache, flags.IsZero());
-#endif
 }
 
 template <typename T, bool UpdateFlags = true>

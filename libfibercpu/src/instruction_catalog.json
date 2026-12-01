@@ -8,7 +8,7 @@
       384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399
     ]
   },
-  "specialization_sources": ["llvm_kernel_policies.json"],
+  "specialization_sources": ["block_cache_kernel_policies.json"],
   "scalar_width_kernels": {
     "OpLea": "OpLea_Impl",
     "OpMov_EvIz": "OpMovImmediateRmWidth"
@@ -801,7 +801,7 @@
       {"name": "OpPsrlq_Sse", "kernel": "OpPsrlq_Sse_Internal", "arguments": ["false"]}
     ]
   },
-  "llvm_block_operations": ["OpGroup1_EbIb_Generic", "OpGroup1_EvIz_Generic", "OpMov_EvGv", "OpMov_GvEv", "OpMov_RegImm", "OpMovsx_Word", "OpMovsx_Byte", "OpMovzx_Word", "OpMovzx_Byte", "OpLea", "OpGroup1_EvIb_Generic", "OpAdd_EvGv", "OpAdd_GvEv", "OpAdd_EaxImm", "OpSub_EvGv", "OpSub_GvEv", "OpSub_EaxImm", "OpCmp_EvGv", "OpCmp_GvEv", "OpCmp_EaxImm", "OpAnd_EvGv", "OpAnd_GvEv", "OpOr_EvGv", "OpOr_GvEv", "OpXor_EvGv", "OpXor_GvEv", "OpTest_EvGv", "OpJcc_O_Rel8", "OpJcc_NO_Rel8", "OpJcc_B_Rel8", "OpJcc_AE_Rel8", "OpJcc_E_Rel8", "OpJcc_NE_Rel8", "OpJcc_BE_Rel8", "OpJcc_A_Rel8", "OpJcc_S_Rel8", "OpJcc_NS_Rel8", "OpJcc_P_Rel8", "OpJcc_NP_Rel8", "OpJcc_L_Rel8", "OpJcc_GE_Rel8", "OpJcc_LE_Rel8", "OpJcc_G_Rel8", "OpJcc_O_Rel32", "OpJcc_NO_Rel32", "OpJcc_B_Rel32", "OpJcc_AE_Rel32", "OpJcc_E_Rel32", "OpJcc_NE_Rel32", "OpJcc_BE_Rel32", "OpJcc_A_Rel32", "OpJcc_S_Rel32", "OpJcc_NS_Rel32", "OpJcc_P_Rel32", "OpJcc_NP_Rel32", "OpJcc_L_Rel32", "OpJcc_GE_Rel32", "OpJcc_LE_Rel32", "OpJcc_G_Rel32", "OpJmp_Rel32", "OpJmp_Rel8"],
+  "block_cache_operations": ["OpGroup1_EbIb_Generic", "OpGroup1_EvIz_Generic", "OpMov_EvGv", "OpMov_GvEv", "OpMov_RegImm", "OpMovsx_Word", "OpMovsx_Byte", "OpMovzx_Word", "OpMovzx_Byte", "OpLea", "OpGroup1_EvIb_Generic", "OpAdd_EvGv", "OpAdd_GvEv", "OpAdd_EaxImm", "OpSub_EvGv", "OpSub_GvEv", "OpSub_EaxImm", "OpCmp_EvGv", "OpCmp_GvEv", "OpCmp_EaxImm", "OpAnd_EvGv", "OpAnd_GvEv", "OpOr_EvGv", "OpOr_GvEv", "OpXor_EvGv", "OpXor_GvEv", "OpTest_EvGv", "OpJcc_O_Rel8", "OpJcc_NO_Rel8", "OpJcc_B_Rel8", "OpJcc_AE_Rel8", "OpJcc_E_Rel8", "OpJcc_NE_Rel8", "OpJcc_BE_Rel8", "OpJcc_A_Rel8", "OpJcc_S_Rel8", "OpJcc_NS_Rel8", "OpJcc_P_Rel8", "OpJcc_NP_Rel8", "OpJcc_L_Rel8", "OpJcc_GE_Rel8", "OpJcc_LE_Rel8", "OpJcc_G_Rel8", "OpJcc_O_Rel32", "OpJcc_NO_Rel32", "OpJcc_B_Rel32", "OpJcc_AE_Rel32", "OpJcc_E_Rel32", "OpJcc_NE_Rel32", "OpJcc_BE_Rel32", "OpJcc_A_Rel32", "OpJcc_S_Rel32", "OpJcc_NS_Rel32", "OpJcc_P_Rel32", "OpJcc_NP_Rel32", "OpJcc_L_Rel32", "OpJcc_GE_Rel32", "OpJcc_LE_Rel32", "OpJcc_G_Rel32", "OpJmp_Rel32", "OpJmp_Rel8"],
   "pin_rules": [
     {"opcodes": [0, 8, 16, 24, 32, 40, 48, 136], "role": "Rm", "byte": true, "form": "ModRM", "minimum_pin_mode": 0, "basic": true, "memory": true},
     {"opcodes": [1, 9, 17, 25, 33, 41, 49, 137], "role": "Rm", "byte": false, "form": "ModRM", "minimum_pin_mode": 0, "basic": true, "memory": true},

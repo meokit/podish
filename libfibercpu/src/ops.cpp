@@ -46,7 +46,7 @@ HandlerFunc IntraBlockScalarHandler(uint16_t opcode, IntraBlockDirection directi
     return (direction == IntraBlockDirection::Forward ? forward : backward)[condition];
 }
 
-#if FIBERCPU_BLOCK_COMPILATION
+#if FIBERCPU_BLOCK_CACHE_PROFILE
 extern "C" ATTR_PRESERVE_NONE int64_t FiberX86ProfiledChain(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
                                                             int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
                                                             mem::MicroTlbAbiWord utlb_addend, uint32_t,
@@ -54,7 +54,7 @@ extern "C" ATTR_PRESERVE_NONE int64_t FiberX86ProfiledChain(EmuState* RESTRICT s
     // The dispatch thread owns the published entry, including any JIT installation.
     auto* block = state->last_block;
     const auto entry = block->entry;
-    CountLLVMBlockEntry(state, block, block->chain);
+    CountBlockEntry(state, block, block->chain);
     ATTR_MUSTTAIL return entry(state, op, instr_limit, utlb_tags, utlb_addend, std::numeric_limits<uint32_t>::max(),
                                flags_cache FIBERCPU_PIN_ARGS);
 }
@@ -64,8 +64,15 @@ extern "C" uint64_t FiberReadRealtimeTsc(const EmuState* state) {
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - state->tsc_start_time)
             .count();
-    __extension__ unsigned __int128 ticks = static_cast<unsigned __int128>(elapsed) * state->tsc_frequency;
-    return state->tsc_offset + static_cast<uint64_t>(ticks / 1000000000ULL);
+    constexpr uint64_t ns_per_second = 1'000'000'000;
+    const auto nanoseconds = static_cast<uint64_t>(elapsed);
+    const auto remainder = nanoseconds % ns_per_second;
+    const auto frequency = state->tsc_frequency;
+    // Split both factors so the fractional product fits in 64 bits. Whole
+    // ticks wrap at the architectural TSC width.
+    const auto fractional =
+        remainder * (frequency / ns_per_second) + remainder * (frequency % ns_per_second) / ns_per_second;
+    return state->tsc_offset + (nanoseconds / ns_per_second) * frequency + fractional;
 }
 
 template <typename T>
@@ -193,7 +200,7 @@ static FORCE_INLINE ATTR_PRESERVE_NONE int64_t ChainToKnownBlock(EmuState* RESTR
     BasicBlock* next_block = state->last_block;
     instr_limit -= next_block->inst_count();
     DecodedOp* next_head = next_block->FirstOp();
-    CountLLVMBlockEntry(state, next_block, next_block->chain);
+    CountBlockEntry(state, next_block, next_block->chain);
 #if defined(FIBERCPU_ENABLE_BLOCK_PROFILE) || defined(FIBERCPU_ENABLE_HANDLER_PROFILE)
     next_block->ExecCountStorage()++;
 #endif

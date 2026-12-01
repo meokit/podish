@@ -11,7 +11,7 @@ struct IndirectBranchCache {
 
     IndirectBranchCache() { Clear(); }
 
-    void Clear() { targets_.fill(&BasicBlock::Invalid); }
+    void Clear();
     const BasicBlock* Find(uint64_t pc) const { return targets_[Index(pc)]; }
     void Insert(uint64_t pc, const BasicBlock* block) { targets_[Index(pc)] = block; }
 

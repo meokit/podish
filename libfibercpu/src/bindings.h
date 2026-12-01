@@ -136,7 +136,7 @@ int AArch64_TryInstallFaultPage(EmuState* state, uint64_t address, void* host_pa
 // The caller holds the immutable pooled backing and rules out writable
 // aliases in other MMUs. Shared MMU publications are staged until join.
 int AArch64_TryInstallResidentFileFaultPage(EmuState* state, uint64_t address, void* host_page, uint8_t permissions,
-                                          int shared);
+                                            int shared);
 // Reserve shared-round alias headroom and later promote already-live pages.
 // Both calls require every lane using the MMU to have exited.
 void AArch64_PrepareStagedFaultPages(EmuState* state);
@@ -241,8 +241,6 @@ int X86_EngineAttachMmuForExec(EmuState* state, X86_MmuHandle* mmu);
 // Execution
 // Returns zero if a host callback attempts to re-enter native execution.
 int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts);
-uint64_t X86_GetLLVMJitBlockCount();
-uint64_t X86_GetLLVMJitLiveBlockCount();
 uint64_t X86_GetLinkedBlockHitCount();
 uint64_t X86_GetLinkedPageRegionHitCount();
 // Wasm JIT (Route B) controls and diagnostics
@@ -254,10 +252,6 @@ void X86_SetWasmJitStatsEnabled(int enabled);
 int X86_DumpWasmJitStats(char* buffer, size_t buffer_size);
 void X86_ResetWasmJitStats(void);
 void X86_ResetWasmJitPool(void);
-// Returns the number of compiled entries, or -1 on failure.
-int X86_BuildLinkedLLVMBlockCache(const char* profile_path, const char* cache_path);
-int X86_BuildLinkedLLVMBlockCacheWithOptions(const char* profile_path, const char* cache_path, uint32_t limit,
-                                             const char* opt_level, const char* pass_pipeline);
 void X86_EmuStop(EmuState* state);
 void X86_EmuFault(EmuState* state);
 void X86_EmuYield(EmuState* state);

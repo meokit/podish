@@ -1,9 +1,6 @@
 #include "superopcodes.h"
 #include "instruction_variants.h"
 #include "operand_specialization.h"
-#if FIBERCPU_DYNAMIC_OPERANDS
-#include "dynamic_operand_specialization.h"
-#endif
 
 #include <ankerl/unordered_dense.h>
 #include <algorithm>
@@ -73,36 +70,6 @@ void ApplySuperOpcodesToBlockOps(DecodedInstruction* ops, uint32_t op_count,
         std::ranges::find(binding_indices, ScalarBindingIndex::Unknown) == binding_indices.end();
     const auto view = known_canonical ? std::vector<DecodedInstruction>{} : BuildFusionLookupView(ops, op_count);
     const auto* fusion_ops = view.empty() ? ops : view.data();
-#endif
-
-#if FIBERCPU_LOWER_OPERANDS || FIBERCPU_DYNAMIC_OPERANDS
-    for (uint32_t i = 0; i < op_count; ++i) {
-        auto& op = ops[i];
-#if FIBERCPU_ENABLE_SUPEROPCODES
-        if (i + 1 < op_count) {
-            if (auto handler = FindSuperOpcode(&fusion_ops[i])) {
-                op.handler = handler;
-                op.meta.flags.operand_lowered = 1;
-            }
-        }
-#endif
-        // Fusion matching only looks forward, so lowering this entry cannot
-        // hide the canonical identities needed at the next offset.
-        if (op.len && !IsLinkOnlyReturn(op.meta.all)) {
-#if FIBERCPU_DYNAMIC_OPERANDS
-            auto original = op.handler;
-#if FIBERCPU_LOWER_OPERANDS
-            original = CanonicalOperandHandler(original);
-#endif
-            if (auto handler = LowerDynamicOperandHandler(&op, original, op_count - i)) {
-                op.handler = handler;
-                op.meta.flags.operand_lowered = 1;
-                continue;
-            }
-#endif
-        }
-    }
-#elif FIBERCPU_ENABLE_SUPEROPCODES
     for (uint32_t i = 0; i + 1 < op_count; ++i) {
         if (auto handler = FindSuperOpcode(&fusion_ops[i])) {
             ops[i].handler = handler;

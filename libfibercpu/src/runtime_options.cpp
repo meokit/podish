@@ -1,5 +1,8 @@
 #include "runtime_options.h"
 #include "bindings.h"
+#if FIBERCPU_BLOCK_CACHE_PROFILE
+#include "jit/block_cache_profile.h"
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -10,11 +13,7 @@
 #include <limits>
 #include <utility>
 
-#if FIBERCPU_LLVM_JIT
-#include <filesystem>
-#include "jit/llvm_block_jit.h"
-#endif
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
+#if FIBERCPU_I386_NATIVE_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
 #include "jit/executable_arena.h"
 #endif
 
@@ -81,24 +80,10 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
 
     // Keep only the final value of each key before validating values. This is
     // also how a start-time value overrides an option saved by run.
-    enum Key {
-        BlockSize,
-        ArenaSize,
-        Mode,
-        Threshold,
-        Workers,
-        Pipeline,
-        FoldOperands,
-        ProfilePath,
-        ProfileSamePage,
-        ArmProfilePath,
-        Count
-    };
+    enum Key { BlockSize, ArenaSize, Mode, Threshold, ProfilePath, ProfileSamePage, ArmProfilePath, Count };
     constexpr std::string_view names[] = {
-        "BlockCacheSize",       "JitArenaSize",        "JitMode",
-        "JitHotThreshold",      "JitWorkers",          "LlvmPipeline",
-        "LlvmFoldOperandLoads", "WeightedProfilePath", "WeightedProfileSamePage",
-        "AArch64ProfilePath",
+        "BlockCacheSize",          "JitArenaSize",       "JitMode", "JitHotThreshold", "WeightedProfilePath",
+        "WeightedProfileSamePage", "AArch64ProfilePath",
     };
     static_assert(std::size(names) == Count);
     std::optional<std::string_view> values[Count];
@@ -129,17 +114,15 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
         return fail("AArch64ProfilePath requires an AArch64 guest build");
 #endif
     }
-    SharedJitOptions shared;
+    size_t arena_bytes = 0;
     if (values[BlockSize] && !ReadSize(*values[BlockSize], options->block_cache_bytes))
         return fail("BlockCacheSize requires a positive size in bytes, optionally suffixed with k, m or g");
-    if (values[ArenaSize] && !ReadSize(*values[ArenaSize], shared.arena_bytes))
+    if (values[ArenaSize] && !ReadSize(*values[ArenaSize], arena_bytes))
         return fail("JitArenaSize requires a positive size in bytes, optionally suffixed with k, m or g");
     if (values[Mode]) {
         const auto mode = *values[Mode];
         if (mode == "off")
             options->jit_mode = JitMode::Off;
-        else if (mode == "generic")
-            options->jit_mode = JitMode::Generic;
         else if (mode == "exact")
             options->jit_mode = JitMode::Exact;
         else if (mode == "region")
@@ -147,32 +130,13 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
         else if (mode == "profile")
             options->jit_mode = JitMode::Profile;
         else
-            return fail("JitMode requires off, generic, exact, region or profile");
+            return fail("JitMode requires off, exact, region or profile");
     }
     if (values[Threshold]) {
         uint16_t threshold = 0;
         if (!ReadNumber(*values[Threshold], threshold) || !threshold)
             return fail("JitHotThreshold requires an integer in 1..65535");
         options->hot_threshold = threshold;
-    }
-    if (values[Workers]) {
-        unsigned workers = 0;
-        if (!ReadNumber(*values[Workers], workers) || workers > 8)
-            return fail("JitWorkers requires an integer in 0..8");
-        shared.workers = workers;
-    }
-    if (values[Pipeline]) {
-        if (values[Pipeline]->empty()) return fail("LlvmPipeline requires an optimization level or pass pipeline");
-        shared.pipeline = values[Pipeline];
-    }
-    if (values[FoldOperands]) {
-        const auto value = *values[FoldOperands];
-        if (value == "on" || value == "1")
-            shared.fold_operand_loads = true;
-        else if (value == "off" || value == "0")
-            shared.fold_operand_loads = false;
-        else
-            return fail("LlvmFoldOperandLoads requires on or off");
     }
     if (values[ProfilePath] && values[ProfilePath]->empty()) values[ProfilePath].reset();
     if (values[ProfilePath]) {
@@ -193,39 +157,26 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
             return fail("WeightedProfileSamePage requires WeightedProfilePath");
     }
 
-    const auto mode = options->jit_mode.value_or(JitMode::Off);
-#if FIBERCPU_AARCH64_JIT
-    const bool direct_options = mode == JitMode::Off || mode == JitMode::Exact || mode == JitMode::Region;
-#else
-    constexpr bool direct_options = false;
-#endif
-    const bool llvm_requested = (!direct_options && (mode != JitMode::Off || options->hot_threshold)) ||
-                                shared.workers || shared.pipeline || shared.fold_operand_loads;
-#if FIBERCPU_LLVM_JIT
-    if (llvm_requested && !LLVMBlockJitSupported())
-        return fail("LLVM CPU options require LLVM block JIT support on this host");
-#if FIBERCPU_GUEST_I386
     if (values[ProfilePath]) {
+#if FIBERCPU_BLOCK_CACHE_PROFILE
         std::error_code ec;
         run->profile_path = std::filesystem::absolute(std::filesystem::path(*values[ProfilePath]), ec).string();
-        if (ec) return fail("WeightedProfilePath: " + ec.message());
-        options->profile = CreateLLVMWeightedProfile(profile_same_page);
-    }
+        if (ec) return fail(ec.message());
+        options->profile = std::make_shared<BlockCacheProfile>(profile_same_page);
 #else
-    if (values[ProfilePath]) return fail("WeightedProfilePath requires an i386 guest build");
+        return fail("WeightedProfilePath requires a native IA-32 build with block cache profiling");
 #endif
-    if (shared.workers || shared.pipeline || shared.fold_operand_loads || shared.arena_bytes) {
-        std::string diagnostic;
-        if (!ConfigureLLVMBlockJit(shared, diagnostic)) return fail(diagnostic);
     }
-#else
-    if (llvm_requested) return fail("Requested CPU options require the IA-32 LLVM JIT or the AArch64 direct JIT");
-#if FIBERCPU_DYNAMIC_OPERANDS || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
-    if (shared.arena_bytes && !ExecutableArena::Shared(shared.arena_bytes))
+#if !FIBERCPU_AARCH64_JIT && !FIBERCPU_I386_NATIVE_JIT
+    if (!options->profile &&
+        (options->hot_threshold || options->jit_mode == JitMode::Exact || options->jit_mode == JitMode::Region))
+        return fail("Requested JIT options require a JIT-enabled build");
+#endif
+#if FIBERCPU_I386_NATIVE_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
+    if (arena_bytes && !ExecutableArena::Shared(arena_bytes))
         return fail("JitArenaSize conflicts with the existing arena or could not be allocated");
 #else
-    if (shared.arena_bytes) return fail("JitArenaSize requires an executable arena in this build");
-#endif
+    if (arena_bytes) return fail("JitArenaSize requires an executable arena in this build");
 #endif
     run->options = std::move(options);
     return run.release();

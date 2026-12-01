@@ -54,8 +54,7 @@ enum class LogicFlow : uint8_t {
     RetryMemoryOp = 5,
     ExitToBranch = 6,
     ExitToIndirectBranch,
-    ReplayInInterpreter,
-    ExitToIndirectBranchWithDataSlot,
+    ExitToIndirectBranchWithDataSlot = 9,
 };
 
 #define LogicFuncParams                                                                                         \
@@ -472,25 +471,7 @@ FORCE_INLINE uint32_t GetDisplacement(const DecodedInstruction* op) { return op-
 FORCE_INLINE uint32_t GetNextEip(const EmuState* state, const DecodedOp* op);
 FORCE_INLINE uint8_t GetOpLength(const EmuState* state, const DecodedOp* op);
 
-enum class LLVMBlockEipField : uint8_t { Next, BranchTarget, Fallthrough };
-
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-extern "C" [[gnu::const]] uint32_t FiberLLVMReadEip(const DecodedOp* op, uint32_t fallback, LLVMBlockEipField field);
-#endif
-
-template <LLVMBlockEipField Field>
-FORCE_INLINE uint32_t BakeableBlockEip(const DecodedOp* op, uint32_t fallback) {
-#ifdef FIBERCPU_LLVM_BLOCK_TEMPLATE
-    return FiberLLVMReadEip(op, fallback, Field);
-#else
-    (void)op;
-    return fallback;
-#endif
-}
-
-FORCE_INLINE uint32_t GetControlTargetEip(const DecodedOp* op) {
-    return BakeableBlockEip<LLVMBlockEipField::BranchTarget>(op, op->Primary());
-}
+FORCE_INLINE uint32_t GetControlTargetEip(const DecodedOp* op) { return op->Primary(); }
 
 struct BlockSlotLayout {
     uint8_t logical_slot_count;
@@ -505,10 +486,10 @@ struct BasicBlockChainPrefix {
     uint64_t inst_count : 8;
     uint64_t valid : 1;
     uint64_t weighted_profile : 1;
-    uint64_t jit_execution_profile : 1;
+    uint64_t has_native_jit_context : 1;
     uint64_t has_region_context : 1;
     uint64_t has_exec_count : 1;
-    uint64_t reserved : 3;
+    uint64_t reserved_tail : 3;
     uint64_t llvm_hot_count : 16;
 };
 
@@ -535,17 +516,19 @@ struct alignas(16) BasicBlock {
 
     static constexpr size_t AlignFooter(size_t offset) { return (offset + 7) & ~size_t{7}; }
 
-    // Relative to FirstOp(), also used by the LLVM region entry wrapper.
+    // Relative to FirstOp().
     static constexpr size_t SlotStorageSize(size_t physical_slots, bool has_data_slots) {
         return sizeof(DecodedOp) * physical_slots + (has_data_slots ? sizeof(uint64_t) : 0);
     }
 
     static constexpr size_t CalculateSize(BlockSlotLayout layout,
                                           BlockHandlerStorage unfused = BlockHandlerStorage::None,
-                                          bool retain_region_context = false, bool retain_exec_count = false) {
+                                          bool retain_region_context = false, bool retain_exec_count = false,
+                                          bool retain_native_jit_context = false) {
         if (!layout.logical_slot_count) return sizeof(BasicBlock);
         size_t size = offsetof(BasicBlock, slots) + SlotStorageSize(layout.PhysicalSlotCount(), layout.data_slot_count);
         if (retain_region_context) size += sizeof(void*);
+        if (retain_native_jit_context) size += sizeof(void*);
         size += (layout.logical_slot_count - 1) * (sizeof(uint16_t) + BlockHandlerWidth<HandlerFunc>(unfused));
         if (retain_exec_count) size = AlignFooter(size) + sizeof(uint64_t);
         return size;
@@ -628,11 +611,25 @@ struct alignas(16) BasicBlock {
         return offsetof(BasicBlock, slots) + SlotStorageSize(slot_count, HasDataSlots());
     }
 
+    size_t NativeJitContextOffset() const {
+        return RegionContextOffset() + (chain.has_region_context ? sizeof(void*) : 0);
+    }
+    void SetNativeJitContext(const void* context) {
+        assert(chain.has_native_jit_context);
+        auto* pointer = reinterpret_cast<const void**>(reinterpret_cast<std::byte*>(this) + NativeJitContextOffset());
+        *pointer = context;
+    }
+    const void* NativeJitContext() const {
+        if (!chain.has_native_jit_context) return nullptr;
+        return *reinterpret_cast<const void* const*>(reinterpret_cast<const std::byte*>(this) +
+                                                     NativeJitContextOffset());
+    }
+
     // Scalar handlers and PC offsets are indexed by guest instruction, never data slot.
     bool HasUnfusedHandlers() const { return unfused_storage != BlockHandlerStorage::None; }
 
     const std::byte* UnfusedFooter() const {
-        const size_t offset = RegionContextOffset() + (chain.has_region_context ? sizeof(void*) : 0);
+        const size_t offset = NativeJitContextOffset() + (chain.has_native_jit_context ? sizeof(void*) : 0);
         return reinterpret_cast<const std::byte*>(this) + offset;
     }
     std::byte* UnfusedFooter() { return const_cast<std::byte*>(std::as_const(*this).UnfusedFooter()); }
@@ -674,14 +671,7 @@ struct alignas(16) BasicBlock {
         return start_eip() + PCEnds()[slot];
     }
     FORCE_INLINE uint32_t GetNextEip(const DecodedOp* op) const { return GetNextEip(LogicalIndex(op)); }
-    // Keep the native handlers' EIP recovery out of line. LLVM region
-    // compilation still binds the current block while inlining its template.
-#if defined(FIBERCPU_LLVM_BLOCK_TEMPLATE)
-    FORCE_INLINE
-#else
-    [[gnu::pure, gnu::noinline]] inline
-#endif
-    uint32_t GetStartEip(const DecodedOp* op) const {
+    [[gnu::pure, gnu::noinline]] inline uint32_t GetStartEip(const DecodedOp* op) const {
         const auto slot = LogicalIndex(op);
         if (slot == inst_count()) [[unlikely]]
             return sentinel_eip;
@@ -751,12 +741,13 @@ InstructionDecodeResult FetchAndDecodeInstruction(EmuState* state, uint32_t eip,
 // Shared Step/block preparation, without dead-flags analysis.
 void FinalizeDecodedInstruction(EmuState* state, uint32_t eip, uint16_t handler_index, DecodedInstruction* op,
                                 DecodeHandlerMode mode = DecodeHandlerMode::Native);
-bool RedecodeGenericInstruction(EmuState* state, const DecodedInstruction& published, DecodedInstruction& generic);
+bool RedecodeGenericInstruction(EmuState* state, const DecodedInstruction& published, DecodedInstruction& generic,
+                                uint16_t* decoded_opcode = nullptr);
 // Snapshot a published slot, including any absorbed NOPs, without invoking
 // guest callbacks. Generic re-decode of those bytes can then run on a worker.
 bool CopyDecodedInstructionBytes(EmuState* state, const DecodedInstruction& published, std::span<uint8_t> bytes);
 bool RedecodeGenericInstruction(std::span<const uint8_t> bytes, const DecodedInstruction& published,
-                                DecodedInstruction& generic);
+                                DecodedInstruction& generic, uint16_t* decoded_opcode = nullptr);
 
 // Start EIP, Limit EIP, Max Instructions -> Returns Pointer to allocated block or nullptr
 BasicBlock* DecodeBlock(EmuState* state, uint32_t start_eip, uint32_t limit_eip, uint64_t max_insts,

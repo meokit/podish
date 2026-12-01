@@ -5,8 +5,7 @@ CMake generates native scalar handlers for the interpreter's 16-byte slots from 
 [scalar plan](../libfibercpu/presets/3m/scalar.json) in the default `3m`
 preset. The [native build presets](build-presets.md) describe the other table sets.
 The scalar plan binds prefixes, flag liveness, effective addresses and immediates
-for selected shapes. The C++ and exact LLVM paths use the catalog kernel
-bindings. You can build and run the C++ handlers without LLVM.
+for selected shapes. Baked scalar handlers and offline block handlers use the catalog kernel bindings.
 
 The decoder tries exact scalar, partial scalar, and ModRM bindings in that
 order. A ModRM entry can also bind width and flags. For some memory operands,
@@ -24,7 +23,7 @@ entries retain the version 3 format. Fusion plans still use exact shapes.
 Fusions also come from recorded profiles. The checked-in sequence manifest
 contains canonical instruction IDs. The decoder selects a fusion when all of
 its operand shapes match an entry in the baked plan. Other sequences use their
-scalar handlers. The LLVM JIT re-decodes guest bytes with architectural handlers
+scalar handlers. The offline block cache re-decodes guest bytes with architectural handlers
 to build exact block recipes. See [the JIT options](instruction-specialization.txt).
 
 ## Train the baking presets
@@ -206,35 +205,20 @@ Inspect the emitted machine code as part of a table update.
 | --- | --- |
 | Baked scalar | An exact scalar shape passes fixed prefixes, effective address and immediate values to the shared kernel. The fixed ModRM operand reaches the kernel as a literal. Register selection and the ModRM register-versus-memory decision disappear when the kernel uses them. The instruction advances one or two slots with a fixed displacement. A ModRM-only key leaves other operands dynamic. A matching scalar policy additionally fixes the width and omits updates to dead flags where specified. |
 | Baked fusion | The exact operand records supply the ModRM, immediates and slot count of every constituent. The final handler performs one tail dispatch. Each memory operation retains its restart/retry exit. |
-| LLVM exact | The block compiler inlines the operation templates with their decoded operands before running the LLVM optimization pipeline. On the ordinary path, a baked memory immediate should appear as an instruction constant and the PC for replay should be a fixed offset from the original slot pointer. Branch targets and links still come from block runtime storage. |
+| Offline block cache | The target compiler inlines the selected C++ instruction kernels with their decoded operands. A baked immediate can become a machine instruction constant. Relative branch targets and links come from the current decoded block. |
 
 On ARM64, use `llvm-nm` and `llvm-objdump -d` on libfibercpu to inspect
 `DispatchWrapper` instantiations with `WithModRM` and `SlotBound` in the
 signature. Include a register form and a two-slot memory-immediate form.
-Use `JitMode=profile` and `WeightedProfilePath` to capture the LLVM probe recipe.
-`fibercpu_llvm_cache --linked PROFILE BUNDLE --llvm-opt-level O2` emits objects
-with the online compiler's exact-operand preparation. Run
-[extract_linked_block_cache.py](../scripts/extract_linked_block_cache.py) with
-the bundle and the producer ABI fingerprint, then disassemble the matching
-object. Run the probe with `JitMode=exact` to check execution and replay.
-
-Use `-XX:LlvmFoldOperandLoads=on` for the extra post-inline folding pass in
-the online exact compiler. To compare linked-cache objects from the same
-profile, run `fibercpu_llvm_cache` with `FIBERCPU_LLVM_FOLD_OPERAND_LOADS=1`,
-then with `FIBERCPU_LLVM_FOLD_OPERAND_LOADS=0` and a different output path.
-
-The initial ARM64 review, recorded on 2026-11-20, counted 1,258 baked scalar symbols, including 17
-two-slot bindings. The inspected Group 1 register add advanced 16 bytes. The
-two-slot memory compare loaded its immediate from offset 24 and advanced 32
-bytes. Both selected the ModRM operation at compile time. The LLVM exact
-probe materialized `0x12345678` with `mov` and `movk`, inlined the instruction
-bodies and retained the MMU replay and block-link exits.
+For a block handler, collect a profile and build with its generated C++
+source. Inspect the corresponding `CachedBlock` symbol in the library.
+[Offline Block Cache](instruction-specialization.txt)
 
 ## AArch64 plans
 
 The AArch64 interpreter records executed integer, branch and memory words using `-XX:AArch64ProfilePath=/absolute/path/to/words.json` on a Podish run. Version 2 also records a histogram of ordered, retired blocks up to 24 instructions, including words with no baking candidate. Page edges, control transfers and runtime exits split the stream. Word, pair and sequence counts are retained. Item-level training requires version 2 captures. Recording disables cached execution for that run so instruction counts also include normally fused constituents.
 
-The cooperative interpreter can use a bounded set of baked memory handlers that perform the same tagged atomic transfers as generic shared handlers. The generator takes its most frequent matching words, partial words, pairs and sequences from the ordinary plan. LLVM-exact and region execution select the ordinary shared resolver while compilation is active. [Transfer measurements and budgets](aarch64-smp-memory-paths.md)
+The cooperative interpreter can use a bounded set of baked memory handlers that perform the same tagged atomic transfers as generic shared handlers. The generator takes its most frequent matching words, partial words, pairs and sequences from the ordinary plan. [Transfer measurements and budgets](aarch64-smp-memory-paths.md)
 
 `scripts/train_nested_presets.py` uses the shared workload configuration. It
 normalizes each workload's capture before ranking candidates and measures

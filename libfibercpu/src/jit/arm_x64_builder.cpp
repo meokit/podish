@@ -24,7 +24,7 @@ using namespace aarch64::detail;
 using namespace asmjit;
 namespace x = asmjit::x86;
 
-// The x64 threaded handler uses the System V ABI with no guest pins.
+// The x64 threaded handler uses the System V ABI on all hosts.
 constexpr auto state = x::rdi;
 constexpr auto slot = x::rsi;
 constexpr auto budget = x::rdx;
@@ -494,17 +494,18 @@ uint8_t* X64ArmArena::Install(std::span<const uint8_t> code) {
     if (slabs_.empty() || used_ + code.size() > slabs_.back()->Size()) {
         const auto arena = ExecutableArena::Shared();
         if (!arena) return nullptr;
-        auto slab = arena->Reserve(slab_size, ExecutableArena::Lifetime::Generation);
+        auto slab = arena->Reserve(slab_size);
         if (!slab) return nullptr;
         slabs_.push_back(std::move(slab));
         used_ = 0;
     }
     auto* entry = slabs_.back()->Data() + used_;
+    auto* writable = slabs_.back()->WritableData() + used_;
     {
         const ScopedJitWrite write;
-        std::memcpy(slabs_.back()->WritableData() + used_, code.data(), code.size());
+        std::memcpy(writable, code.data(), code.size());
     }
-    FlushJitInstructions(entry, code.size());
+    FlushJitInstructions(writable, entry, code.size());
     used_ += (code.size() + alignment - 1) & ~(alignment - 1);
     return entry;
 }

@@ -6,7 +6,6 @@ Run from a clean host with at least four available logical CPUs. Use scratch sou
 sh tests/aarch64/urgent-signal/run.sh "$SCRATCH_SOURCE" "$NATIVE_BUILD" "$PWD/signals.json"
 ```
 
-The runner defaults to the interpreter. To measure LLVM exact with an LLVM-enabled native library, prefix the invocation with `FIBERCPU_LLVM_JIT=1 FIBERCPU_LLVM_JIT_WORKERS=2 FIBERCPU_LLVM_JIT_HOT_THRESHOLD=32`.
 
 The native guest has a single-instruction observation point at signal-handler entry. Its first instruction is `stlr w0, [x20]`, which publishes the delivered signal number to an already mapped page. A dedicated host thread waits for each participating guest's progress marker, timestamps immediately before calling `SignalTaskFromAnyThread`, and reads the signal marker with acquire semantics. The endpoint is the host's first observation after the call returns. It includes posting, publication visibility, and host polling latency. The guest makes no syscall and writes no pipe on this measured path. The progress marker confirms that each task reached its native loop in the sample's phase. Tasks can progress at different rates after the marker.
 

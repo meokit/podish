@@ -1,9 +1,13 @@
 #include "jit/block_recipe.h"
+#include "runtime_options.h"
 
 #include <ankerl/unordered_dense.h>
 #include <algorithm>
 #include <ranges>
 
+#if FIBERCPU_I386_NATIVE_JIT
+#include "jit/i386_native_jit.h"
+#endif
 #if FIBERCPU_LINKED_BLOCK_CACHE
 #include "jit/linked_block_cache.h"
 #endif
@@ -29,10 +33,10 @@ namespace {
 
 const auto& Operations() {
     static const ankerl::unordered_dense::map<uint32_t, Operation> operations = {
-#define FIBERCPU_LLVM_OP(Id, Name, Exact, Requirements, Extensions) \
+#define FIBERCPU_BLOCK_CACHE_OP(Id, Name, Exact, Requirements, Extensions) \
     {FindScalarTrainingId(DispatchWrapper<op::Name>), {OpId{Id}, Requirements, Extensions}},
-#include "llvm_block_operations.inc"
-#undef FIBERCPU_LLVM_OP
+#include "block_cache_operations.inc"
+#undef FIBERCPU_BLOCK_CACHE_OP
     };
     return operations;
 }
@@ -40,24 +44,26 @@ const auto& Operations() {
 }  // namespace
 
 uint16_t HotThreshold(const EmuState& state) {
-#if FIBERCPU_LLVM_JIT
-    if (const auto online = LLVMJitHotThreshold(state)) return online;
+#if FIBERCPU_BLOCK_CACHE_PROFILE
+    if (const auto* options = state.mmu.code_cache().run_options.get(); options && options->profile)
+        return options->hot_threshold.value_or(64);
 #else
     (void)state;
 #endif
 #if FIBERCPU_LINKED_BLOCK_CACHE
-    return LinkedBlockCacheEnabled() ? 1 : 0;
+    if (LinkedBlockCacheEnabled()) return 1;
+#endif
+#if FIBERCPU_I386_NATIVE_JIT
+    return I386NativeJitHotThreshold(state);
 #else
     return 0;
 #endif
 }
 
-void InitializeOperationLookup() { (void)Operations(); }
-
-OpId FindOperation(const DecodedInstruction& op, const BoundScalarHandler& binding, bool exact) {
+OpId FindOperation(const DecodedInstruction& op, const BoundScalarHandler& binding) {
     const auto& operations = Operations();
     const auto match = operations.find(binding.id);
-    return match != operations.end() && match->second.Matches(op, exact) ? match->second.id : kInvalidOpId;
+    return match != operations.end() && match->second.Matches(op) ? match->second.id : kInvalidOpId;
 }
 
 bool CanPromoteBlock(EmuState& state, BasicBlock& block) {
@@ -65,15 +71,15 @@ bool CanPromoteBlock(EmuState& state, BasicBlock& block) {
            block.entry == block.FirstOp()->handler && state.mmu.lookup_cached_block(block.start_eip()) == &block;
 }
 
-LLVMBlockExit FullBlockExit(const BasicBlock& block) {
+BlockExit FullBlockExit(const BasicBlock& block) {
     auto handler = block.Sentinel()->handler;
     if (std::ranges::find(g_ExitHandlersFallthrough, handler) != g_ExitHandlersFallthrough.end())
-        return LLVMBlockExit::Fallthrough;
-    if (std::ranges::find(g_ExitHandlersBranch, handler) != g_ExitHandlersBranch.end()) return LLVMBlockExit::Branch;
-    return LLVMBlockExit::Dispatch;
+        return BlockExit::Fallthrough;
+    if (std::ranges::find(g_ExitHandlersBranch, handler) != g_ExitHandlersBranch.end()) return BlockExit::Branch;
+    return BlockExit::Dispatch;
 }
 
-bool PlanBlock(EmuState& state, const BasicBlock& block, bool exact, Plan& plan) {
+bool PlanBlock(EmuState& state, const BasicBlock& block, Plan& plan) {
 #if FIBERCPU_I386_SMP
     plan.parallel_memory = state.mmu.i386_parallel_selected();
 #endif
@@ -81,7 +87,7 @@ bool PlanBlock(EmuState& state, const BasicBlock& block, bool exact, Plan& plan)
     const auto ops =
         std::views::iota(size_t{0}, count) | std::views::transform([&](size_t slot) { return block.ReadOp(slot); });
     return PlanBlock(
-        ops, block.start_eip(), block.inst_count(), FullBlockExit(block), exact,
+        ops, block.start_eip(), block.inst_count(), FullBlockExit(block),
         [&](const DecodedInstruction& op, DecodedInstruction& generic) {
             return RedecodeGenericInstruction(&state, op, generic);
         },

@@ -14,12 +14,15 @@
 
 #include "compare_branch.h"
 #include "flag_liveness.h"
+#include "indirect_branch_cache.h"
 #include "lowering.h"
 
 namespace fiberish::aarch64 {
 const detail::BasicBlock detail::BasicBlock::Invalid{};
 
 namespace detail {
+
+void IndirectBranchCache::Clear() { targets_.fill(&BasicBlock::Invalid); }
 
 void DisableIndirectBranchCache(State& state) {
     if (state.active_run) state.active_run->indirect_targets = nullptr;

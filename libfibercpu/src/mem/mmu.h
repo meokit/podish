@@ -33,18 +33,13 @@ namespace fiberish {
 namespace mem {
 struct CodeCacheState;
 }
-struct LLVMAsyncState;
-struct ArmDirectJit;
-struct CpuRunOptions;
-#if FIBERCPU_LLVM_JIT
-void CancelPendingLLVMBlockCompilations(LLVMAsyncState& state);
-bool LLVMJitCacheFlushPending();
-uint64_t LLVMJitCacheEpoch();
-void LLVMJitMmuCreated();
-void LLVMJitMmuDestroyed();
-void RetireLLVMWeightedProfile(const mem::CodeCacheState& cache);
-void RetireLLVMJitTrace(const mem::CodeCacheState& cache);
+#if FIBERCPU_BLOCK_CACHE_PROFILE
+void RetireBlockCacheProfile(const mem::CodeCacheState& cache);
 #endif
+
+struct ArmDirectJit;
+struct I386NativeJit;
+struct CpuRunOptions;
 #if FIBERCPU_WASM_JIT
 void WasmJitRetireCodeCache(const mem::CodeCacheState& cache);
 #endif
@@ -504,21 +499,18 @@ struct CodeCacheState {
     std::vector<BasicBlock*> all_blocks;
     BasicBlock dummy_invalid_block;
     ankerl::unordered_dense::map<uintptr_t, std::vector<PageBlockRef>> page_to_blocks;
-    ankerl::unordered_dense::map<BasicBlock*, uint16_t> pending_page_profile;
     std::unique_ptr<PageRegions> page_regions;
     size_t requested_block_bytes = 0;
     size_t block_budget_bytes = kDefaultBlockBudgetBytes;
     uint64_t flush_count = 0;
     uint64_t generation = 0;
     uint64_t reset_request_epoch = 0;
-    uint64_t llvm_cache_epoch = 0;
     bool pending_flush = false;
     bool pending_budget_flush = false;
     bool has_weighted_profile = false;
-    bool has_jit_trace = false;
     std::shared_ptr<const CpuRunOptions> run_options;
-#if FIBERCPU_I386_SMP && FIBERCPU_LLVM_JIT
-    std::shared_ptr<LLVMAsyncState> i386_lane_llvm_async;
+#if FIBERCPU_I386_NATIVE_JIT
+    std::shared_ptr<I386NativeJit> i386_native_jit;
 #endif
 #if FIBERCPU_GUEST_I386
     std::unique_ptr<IndirectBranchCache> indirect_targets;
@@ -534,9 +526,8 @@ struct CodeCacheState {
 
     CodeCacheState() { InitializeInvalidBasicBlock(dummy_invalid_block); }
     ~CodeCacheState() {
-#if FIBERCPU_LLVM_JIT && FIBERCPU_GUEST_I386
-        if (has_weighted_profile) RetireLLVMWeightedProfile(*this);
-        if (has_jit_trace) RetireLLVMJitTrace(*this);
+#if FIBERCPU_BLOCK_CACHE_PROFILE
+        if (has_weighted_profile) RetireBlockCacheProfile(*this);
 #endif
 #if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
         WasmJitRetireCodeCache(*this);
@@ -576,7 +567,6 @@ struct CodeCacheState {
         const uint64_t next_flush_count = flush_count + flush_count_increment;
         const uint64_t next_generation = generation + generation_increment;
         const uint64_t next_reset_request_epoch = reset_request_epoch;
-        const uint64_t previous_llvm_epoch = llvm_cache_epoch;
         auto preserved_run_options = run_options;
 
         this->~CodeCacheState();
@@ -585,7 +575,6 @@ struct CodeCacheState {
         flush_count = next_flush_count;
         generation = next_generation;
         reset_request_epoch = next_reset_request_epoch;
-        llvm_cache_epoch = previous_llvm_epoch;
         run_options = std::move(preserved_run_options);
     }
 
@@ -1017,7 +1006,6 @@ struct MmuCore {
     }
 #endif
     RuntimeTlbShootdownRing runtime_tlb_shootdown_ring;
-    std::shared_ptr<LLVMAsyncState> llvm_async;
 #if FIBERCPU_GUEST_AARCH64
     // When page_directory is active, retain only the ARM-only high mappings.
     std::unique_ptr<ArmPageTable> arm_pages;
@@ -1466,10 +1454,6 @@ private:
         core->page_directory = std::move(page_directory);
         core->identity = next_identity();
         core->state_flags = 0;
-#if FIBERCPU_LLVM_JIT
-        LLVMJitMmuCreated();
-        core->code_cache.llvm_cache_epoch = LLVMJitCacheEpoch();
-#endif
         if (parent) {
             core->code_cache.block_budget_bytes = parent->code_cache.block_budget_bytes;
             core->code_cache.run_options = parent->code_cache.run_options;
@@ -1486,9 +1470,6 @@ private:
         if (!core) return;
         if (core->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             delete core;
-#if FIBERCPU_LLVM_JIT
-            LLVMJitMmuDestroyed();
-#endif
         }
     }
 
@@ -1852,15 +1833,6 @@ public:
 #endif
 #endif
 
-#if FIBERCPU_LLVM_JIT && FIBERCPU_GUEST_I386
-    [[nodiscard]] std::shared_ptr<LLVMAsyncState>& i386_llvm_async_state() {
-#if FIBERCPU_I386_SMP
-        if (i386_lane_cache_) return code_cache().i386_lane_llvm_async;
-#endif
-        return core_->llvm_async;
-    }
-#endif
-
     [[nodiscard]] PageDirectory* page_directory() { return current_page_directory(); }
 
     [[nodiscard]] const PageDirectory* page_directory() const { return current_page_directory(); }
@@ -1892,7 +1864,6 @@ public:
         uint32_t guest_page;
         uint64_t cache_generation;
         uint64_t invalidation_epoch;
-        uint64_t arena_epoch;
         bool operator==(const PageRegionStamp&) const = default;
     };
 
@@ -1904,12 +1875,8 @@ public:
         if (!backing) return std::nullopt;
         auto& cache = code_cache();
         if (!cache.page_regions) cache.page_regions = std::make_unique<CodeCacheState::PageRegions>();
-        return PageRegionStamp{core_->identity,
-                               *backing,
-                               eip & ~uint32_t(PAGE_MASK),
-                               cache.generation,
-                               cache.page_regions->invalidation_epoch,
-                               cache.llvm_cache_epoch};
+        return PageRegionStamp{core_->identity, *backing, eip & ~uint32_t(PAGE_MASK), cache.generation,
+                               cache.page_regions->invalidation_epoch};
     }
 
     [[nodiscard]] bool publish_page_region(const PageRegionStamp& snapshot,
@@ -1941,20 +1908,7 @@ public:
 
     [[nodiscard]] void* try_allocate_block_bytes(size_t size, uint32_t guest_eip);
 
-    [[nodiscard]] bool code_cache_epoch_current() const {
-#if FIBERCPU_LLVM_JIT
-        return code_cache().llvm_cache_epoch == LLVMJitCacheEpoch();
-#else
-        return true;
-#endif
-    }
-
-    [[nodiscard]] bool code_cache_flush_pending() const {
-#if FIBERCPU_LLVM_JIT
-        if (LLVMJitCacheFlushPending() || !code_cache_epoch_current()) return true;
-#endif
-        return code_cache().pending_flush;
-    }
+    [[nodiscard]] bool code_cache_flush_pending() const { return code_cache().pending_flush; }
 
     void begin_execution() {
 #if FIBERCPU_I386_SMP
@@ -2016,9 +1970,6 @@ public:
         }
 
         bind_core(core, add_ref);
-#if FIBERCPU_LLVM_JIT
-        if (!code_cache_epoch_current()) flush_pending_code_cache_before_run();
-#endif
         return true;
     }
 
@@ -2029,14 +1980,8 @@ public:
 #endif
         auto& cache = code_cache();
         if (core_->execution_active) return;
-        bool global_flush = false;
-#if FIBERCPU_LLVM_JIT
-        const auto epoch = LLVMJitCacheEpoch();
-        global_flush = cache.llvm_cache_epoch != epoch && cache.requested_block_bytes != 0;
-        cache.llvm_cache_epoch = epoch;
-#endif
-        if (!cache.pending_flush && !global_flush) return;
-        cache.HardResetReleaseAll(1, cache.pending_budget_flush || global_flush ? 1 : 0);
+        if (!cache.pending_flush) return;
+        cache.HardResetReleaseAll(1, cache.pending_budget_flush ? 1 : 0);
         on_code_cache_hard_reset();
     }
 

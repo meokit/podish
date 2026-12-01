@@ -45,25 +45,21 @@ FORCE_INLINE LogicFlow BranchOnCompare(LogicFuncParams, SubtractionResultFlags<T
     do {                                                                                                              \
         switch (flow) {                                                                                               \
             case LogicFlow::ExitOnCurrentEIP:                                                                         \
-                RestoreLLVMBlockOnExit(state);                                                                        \
                 RecordBlockHandlersThrough(state, flow_op);                                                           \
                 if (!(state)->eip_dirty) (state)->sync_eip_to_op_start(flow_op);                                      \
                 ATTR_MUSTTAIL return ReturnFromBlock(state, flow_op, instr_limit, utlb_tags, utlb_addend, branch,     \
                                                      flags_cache FIBERCPU_PIN_ARGS);                                  \
             case LogicFlow::ExitOnNextEIP:                                                                            \
-                RestoreLLVMBlockOnExit(state);                                                                        \
                 RecordBlockHandlersThrough(state, flow_op);                                                           \
                 if (!(state)->eip_dirty) (state)->sync_eip_to_op_end(flow_op);                                        \
                 ATTR_MUSTTAIL return ReturnFromBlock(state, flow_op, instr_limit, utlb_tags, utlb_addend, branch,     \
                                                      flags_cache FIBERCPU_PIN_ARGS);                                  \
             case LogicFlow::RestartMemoryOp:                                                                          \
-                RestoreLLVMBlockOnExit(state);                                                                        \
                 RecordBlockHandlersThrough(state, flow_op);                                                           \
                 mem::EncodeMicroTlbAbi(utlb, utlb_tags, utlb_addend);                                                 \
                 ATTR_MUSTTAIL return MemoryOpRestart(state, flow_op, instr_limit, utlb_tags, utlb_addend, branch,     \
                                                      flags_cache FIBERCPU_PIN_RELOAD);                                \
             case LogicFlow::RetryMemoryOp:                                                                            \
-                RestoreLLVMBlockOnExit(state);                                                                        \
                 RecordBlockHandlersThrough(state, flow_op);                                                           \
                 mem::EncodeMicroTlbAbi(utlb, utlb_tags, utlb_addend);                                                 \
                 ATTR_MUSTTAIL return MemoryOpRetry(state, flow_op, instr_limit, utlb_tags, utlb_addend, branch,       \
@@ -77,16 +73,15 @@ FORCE_INLINE LogicFlow BranchOnCompare(LogicFuncParams, SubtractionResultFlags<T
             case LogicFlow::ExitToIndirectBranch:                                                                     \
                 RecordBlockHandlersThrough(state, flow_op);                                                           \
                 mem::EncodeMicroTlbAbi(utlb, utlb_tags, utlb_addend);                                                 \
-                ATTR_MUSTTAIL return ResolveBranchTargetInline<0, true, true>(                                        \
+                ATTR_MUSTTAIL return ResolveBranchTargetInline<0, true>(                                              \
                     state, flow_op, instr_limit, utlb_tags, utlb_addend, branch, flags_cache FIBERCPU_PIN_RELOAD);    \
             case LogicFlow::ExitToIndirectBranchWithDataSlot:                                                         \
                 RecordBlockHandlersThrough(state, flow_op);                                                           \
                 mem::EncodeMicroTlbAbi(utlb, utlb_tags, utlb_addend);                                                 \
-                ATTR_MUSTTAIL return ResolveBranchTargetInline<1, true, true>(                                        \
+                ATTR_MUSTTAIL return ResolveBranchTargetInline<1, true>(                                              \
                     state, flow_op, (instr_limit) + (taken_suffix), utlb_tags, utlb_addend, branch,                   \
                     flags_cache FIBERCPU_PIN_RELOAD);                                                                 \
             default:                                                                                                  \
-                RestoreLLVMBlockOnExit(state);                                                                        \
                 ATTR_MUSTTAIL return ReturnFromBlock(state, flow_op, instr_limit, utlb_tags, utlb_addend, branch,     \
                                                      flags_cache FIBERCPU_PIN_ARGS);                                  \
         }                                                                                                             \

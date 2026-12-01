@@ -45,8 +45,7 @@ cmake -S libfibercpu --preset 1.5m
 ```
 
 Substitute `3m` or `10m` in both commands for a larger preset. Each writes
-to `build/native/<preset>/`. These CMake presets use Release and disable
-Host LLVM JIT and runtime specialization.
+to `build/native/<preset>/`. These CMake presets use Release.
 
 For an existing build directory, a custom generator, or a toolchain file,
 set the selector directly:
@@ -60,8 +59,7 @@ cmake --build build/native/my-build --config Release --target fibercpu
 Use `FIBERCPU_BAKING_PRESET=custom` to set the baking options individually.
 Its default inputs are the `3m` tables. The explicit `BASE` fusion strategy
 selects the legacy 32-sequence table.
-The GPR pin, instrumentation, JIT, and dynamic specialization settings
-remain independent. `X86_GetOptimizationConfig()` reports the selected
+The GPR pin, instrumentation, and JIT settings are independent. `X86_GetOptimizationConfig()` reports the selected
 preset as `baking_preset`.
 
 Set `-DFIBERCPU_DATA_TLB_ENTRIES=512` to change the capacity of each software
@@ -80,6 +78,32 @@ use the same tables, with final code size determined by the application link.
 
 Existing CMake cache values and MSBuild properties using `1.75m` or `3.5m`
 resolve to `1.5m` or `3m` respectively.
+
+## Native JIT host matrix
+
+Native builds on macOS, Linux, and Windows can enable the AsmJit backends
+for ARM64 and x86-64 hosts. Enable the guest backends independently with
+`-DFIBERCPU_ENABLE_AARCH64_JIT=ON` and `-DFIBERCPU_ENABLE_I386_JIT=ON`.
+The corresponding Podish build properties are `AArch64Jit` and `I386Jit`.
+Both require a Clang toolchain with C++23 support. Windows builds use
+clang-cl and the MSVC and Windows SDK libraries for the target architecture.
+
+| Guest | ARM64 host | x86-64 host |
+| --- | --- | --- |
+| AArch64 | Native ARM64 blocks and same-page regions. Clang must support the `preserve_none` threaded ABI. Use `X0,X1` or `X0,X1,SP` pins. | Native x86-64 blocks and same-page regions. Use unpinned guest registers. |
+| IA-32 | Native ARM64 code for hot prefixes of supported 32-bit register instructions. | Native x86-64 code for the same prefixes. |
+
+Run with `-XX:JitMode=exact` to enable block compilation. Use `region` to
+enable same-page regions for the AArch64 guest. The IA-32 JIT emits moves,
+arithmetic, comparisons, and logical operations on 32-bit registers and
+immediates. Its interpreter handles the remaining suffix, including memory
+and control-flow instructions. The offline IA-32 block cache can also be
+linked into the native build.
+
+Enable `FIBERCPU_TEST_I386_JIT` and `FIBERCPU_TEST_AARCH64` for the native
+JIT regressions. The AArch64 tests check installation and replay in block
+and region mode. The IA-32 test compares register results and EFLAGS against
+the interpreter and exercises code replacement and cache reset.
 
 ## Build Podish with a preset
 
