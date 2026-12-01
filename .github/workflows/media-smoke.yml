@@ -10,13 +10,12 @@ permissions:
 jobs:
   guest:
     name: Build IA-32 media fixture
-    runs-on: ubuntu-latest
+    # The Ubuntu 26.04 Docker profile blocks socketcall in i386 containers.
+    # https://github.com/actions/runner-images/issues/14790
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: bash tests/media/build-fixture.sh media-fixture
-        # Use the runner's resolver for Debian package downloads in BuildKit.
-        env:
-          CONTAINER_BUILD_NETWORK: host
       - uses: actions/upload-artifact@v4
         with:
           name: media-fixture
