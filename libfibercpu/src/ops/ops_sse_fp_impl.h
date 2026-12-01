@@ -8,6 +8,7 @@
 #include "../exec_utils.h"
 #include "../ops.h"
 #include "../state.h"
+#include "builder_vector_native.h"
 
 namespace fiberish {
 
@@ -101,139 +102,25 @@ FORCE_INLINE simde__m128 Helper_CmpSS(simde__m128 a, simde__m128 b, uint8_t pred
 
 namespace op {
 
+template <i386::builder::VectorBinary operation, bool packed_first, class Operands>
+FORCE_INLINE LogicFlow BuildNativeVectorFpBinary(LogicFuncParams, const Operands& operands) {
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    const auto prefixes = operands.ReadPrefixes(op).flags;
+    return i386::builder::BuildVectorFpForm<packed_first>(
+        prefixes.opsize, prefixes.rep, prefixes.repne, [&]<i386::builder::VectorForm form>() FIBERCPU_BUILDER_INLINE {
+            return i386::builder::BuildVectorBinary<operation, form>(builder);
+        });
+}
+
 template <bool IsMin, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpMaxMin_Sse_Impl(LogicFuncParams, const Operands& operands = {}) {
-    // 0F 5F: MAX (PD/SD/PS/SS)
-    // 0F 5D: MIN (PD/SD/PS/SS)
-
-    uint8_t reg_idx = (operand_modrm >> 3) & 7;
-
-    if (operands.ReadPrefixes(op).flags.repne) {  // F2: Scalar Double
-        double b;
-        if (operand_modrm >= 0xC0) {
-            b = ((double*)&state->ctx.xmm[operand_modrm & 7])[0];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto b_res = ReadMem<double, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!b_res) return LogicFlow::RestartMemoryOp;
-            b = *b_res;
-        }
-
-        double* dest = (double*)&state->ctx.xmm[reg_idx];  // [0]
-        if constexpr (IsMin)
-            *dest = (*dest < b) ? *dest : b;
-        else
-            *dest = (*dest > b) ? *dest : b;
-        // High 64 bits unmodified
-
-    } else if (operands.ReadPrefixes(op).flags.rep) {  // F3: Scalar Single
-        float b;
-        if (operand_modrm >= 0xC0) {
-            b = ((float*)&state->ctx.xmm[operand_modrm & 7])[0];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto b_res = ReadMem<float, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!b_res) return LogicFlow::RestartMemoryOp;
-            b = *b_res;
-        }
-
-        float* dest = (float*)&state->ctx.xmm[reg_idx];  // [0]
-        if constexpr (IsMin)
-            *dest = (*dest < b) ? *dest : b;
-        else
-            *dest = (*dest > b) ? *dest : b;
-        // High 96 bits unmodified
-
-    } else if (operands.ReadPrefixes(op).flags.opsize) {  // 66: Packed Double
-        auto val_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!val_res) return LogicFlow::RestartMemoryOp;
-        simde__m128d a = simde_mm_castps_pd(state->ctx.xmm[reg_idx]);
-        simde__m128d b = simde_mm_castps_pd(*val_res);
-        // Select b on equality (including signed zero) and unordered inputs,
-        // independently of the host SIMD min/max tie-breaking rules.
-        simde__m128d mask = IsMin ? simde_mm_cmplt_pd(a, b) : simde_mm_cmpgt_pd(a, b);
-        simde__m128d res = simde_mm_or_pd(simde_mm_and_pd(mask, a), simde_mm_andnot_pd(mask, b));
-        state->ctx.xmm[reg_idx] = simde_mm_castpd_ps(res);
-
-    } else {  // None: Packed Single
-        auto val_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!val_res) return LogicFlow::RestartMemoryOp;
-        simde__m128 a = state->ctx.xmm[reg_idx];
-        state->ctx.xmm[reg_idx] = IsMin ? simde_mm_min_ps(a, *val_res) : simde_mm_max_ps(a, *val_res);
-    }
-    return LogicFlow::Continue;
-}
-
-template <auto Arithmetic, bool Memory>
-FORCE_INLINE LogicFlow OpScalarSingleSse(LogicFuncParams) {
-    const uint8_t dest = (operand_modrm >> 3) & 7;
-    simde__m128 source;
-    if constexpr (Memory) {
-        const uint32_t address = ComputeLinearAddress(state, gpr, op);
-        auto value = ReadMem<float, OpOnTLBMiss::Restart>(state, gpr, address, utlb, op);
-        if (!value) return LogicFlow::RestartMemoryOp;
-        source = simde_mm_set_ss(*value);
-    } else {
-        source = state->ctx.xmm[operand_modrm & 7];
-    }
-    state->ctx.xmm[dest] = Arithmetic(state->ctx.xmm[dest], source);
-    return LogicFlow::Continue;
-}
-
-FORCE_INLINE LogicFlow OpAddss_Reg(LogicFuncParams) {
-    return OpScalarSingleSse<simde_mm_add_ss, false>(LogicPassParams);
-}
-FORCE_INLINE LogicFlow OpAddss_Mem(LogicFuncParams) {
-    return OpScalarSingleSse<simde_mm_add_ss, true>(LogicPassParams);
-}
-FORCE_INLINE LogicFlow OpMulss_Reg(LogicFuncParams) {
-    return OpScalarSingleSse<simde_mm_mul_ss, false>(LogicPassParams);
-}
-FORCE_INLINE LogicFlow OpMulss_Mem(LogicFuncParams) {
-    return OpScalarSingleSse<simde_mm_mul_ss, true>(LogicPassParams);
+    constexpr auto operation = IsMin ? i386::builder::VectorBinary::Min : i386::builder::VectorBinary::Max;
+    return BuildNativeVectorFpBinary<operation, false>(LogicPassParams, operands);
 }
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpAdd_SseWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 58: ADDPS/ADDPD/ADDSS/ADDSD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t rm = operand_modrm & 7;
-
-    // Dest is always Register
-    simde__m128 dst_val = state->ctx.xmm[reg];
-    simde__m128 src_val;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: ADDPD (Packed Double)
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        src_val = *src_res;
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_add_pd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else if (operands.ReadPrefixes(op).flags.repne) {  // F2: ADDSD (Scalar Double)
-        // Src is 64-bit (Mem) or 128-bit (Reg)
-        if ((operand_modrm >> 6) == 3) {
-            src_val = state->ctx.xmm[rm];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto mem_res = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!mem_res) return LogicFlow::RestartMemoryOp;
-            uint64_t mem_val = *mem_res;
-            double d_val;
-            std::memcpy(&d_val, &mem_val, 8);
-            src_val = simde_mm_castpd_ps(simde_mm_set_sd(d_val));
-        }
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_add_sd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else if (operands.ReadPrefixes(op).flags.rep) {  // F3
-        if ((operand_modrm >> 6) == 3) return OpAddss_Reg(LogicPassParams);
-        return OpAddss_Mem(LogicPassParams);
-    } else {  // None: ADDPS (Packed Single)
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        src_val = *src_res;
-        state->ctx.xmm[reg] = simde_mm_add_ps(dst_val, src_val);
-    }
-    return LogicFlow::Continue;
+    return BuildNativeVectorFpBinary<i386::builder::VectorBinary::Add, true>(LogicPassParams, operands);
 }
 
 FORCE_INLINE LogicFlow OpAdd_Sse(LogicFuncParams) {
@@ -242,53 +129,7 @@ FORCE_INLINE LogicFlow OpAdd_Sse(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpSub_SseWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 5C: SUBPS/SUBPD/SUBSS/SUBSD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t rm = operand_modrm & 7;
-
-    simde__m128 dst_val = state->ctx.xmm[reg];
-    simde__m128 src_val;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: SUBPD
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        src_val = *src_res;
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_sub_pd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else if (operands.ReadPrefixes(op).flags.repne) {  // F2: SUBSD
-        if ((operand_modrm >> 6) == 3) {
-            src_val = state->ctx.xmm[rm];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto mem_res = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!mem_res) return LogicFlow::RestartMemoryOp;
-            uint64_t mem_val = *mem_res;
-            double d_val;
-            std::memcpy(&d_val, &mem_val, 8);
-            src_val = simde_mm_castpd_ps(simde_mm_set_sd(d_val));
-        }
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_sub_sd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else if (operands.ReadPrefixes(op).flags.rep) {  // F3: SUBSS
-        if ((operand_modrm >> 6) == 3) {
-            src_val = state->ctx.xmm[rm];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto mem_res = ReadMem<uint32_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!mem_res) return LogicFlow::RestartMemoryOp;
-            uint32_t mem_val = *mem_res;
-            float f_val;
-            std::memcpy(&f_val, &mem_val, 4);
-            src_val = simde_mm_set_ss(f_val);
-        }
-        state->ctx.xmm[reg] = simde_mm_sub_ss(dst_val, src_val);
-    } else {  // None: SUBPS
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        src_val = *src_res;
-        state->ctx.xmm[reg] = simde_mm_sub_ps(dst_val, src_val);
-    }
-    return LogicFlow::Continue;
+    return BuildNativeVectorFpBinary<i386::builder::VectorBinary::Subtract, true>(LogicPassParams, operands);
 }
 
 FORCE_INLINE LogicFlow OpSub_Sse(LogicFuncParams) {
@@ -297,43 +138,7 @@ FORCE_INLINE LogicFlow OpSub_Sse(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpMul_SseWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 59: MULPS/MULPD/MULSS/MULSD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t rm = operand_modrm & 7;
-
-    simde__m128 dst_val = state->ctx.xmm[reg];
-    simde__m128 src_val;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: MULPD
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        src_val = *src_res;
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_mul_pd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else if (operands.ReadPrefixes(op).flags.repne) {  // F2: MULSD
-        if ((operand_modrm >> 6) == 3) {
-            src_val = state->ctx.xmm[rm];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto mem_res = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!mem_res) return LogicFlow::RestartMemoryOp;
-            uint64_t mem_val = *mem_res;
-            double d_val;
-            std::memcpy(&d_val, &mem_val, 8);
-            src_val = simde_mm_castpd_ps(simde_mm_set_sd(d_val));
-        }
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_mul_sd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else if (operands.ReadPrefixes(op).flags.rep) {  // F3
-        if ((operand_modrm >> 6) == 3) return OpMulss_Reg(LogicPassParams);
-        return OpMulss_Mem(LogicPassParams);
-    } else {  // None: MULPS
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        src_val = *src_res;
-        state->ctx.xmm[reg] = simde_mm_mul_ps(dst_val, src_val);
-    }
-    return LogicFlow::Continue;
+    return BuildNativeVectorFpBinary<i386::builder::VectorBinary::Multiply, true>(LogicPassParams, operands);
 }
 
 FORCE_INLINE LogicFlow OpMul_Sse(LogicFuncParams) {
@@ -342,53 +147,7 @@ FORCE_INLINE LogicFlow OpMul_Sse(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpDiv_SseWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 5E: DIVPS/DIVPD/DIVSS/DIVSD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t rm = operand_modrm & 7;
-
-    simde__m128 dst_val = state->ctx.xmm[reg];
-    simde__m128 src_val;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: DIVPD
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        src_val = *src_res;
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_div_pd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else if (operands.ReadPrefixes(op).flags.repne) {  // F2: DIVSD
-        if ((operand_modrm >> 6) == 3) {
-            src_val = state->ctx.xmm[rm];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto mem_res = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!mem_res) return LogicFlow::RestartMemoryOp;
-            uint64_t mem_val = *mem_res;
-            double d_val;
-            std::memcpy(&d_val, &mem_val, 8);
-            src_val = simde_mm_castpd_ps(simde_mm_set_sd(d_val));
-        }
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_div_sd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else if (operands.ReadPrefixes(op).flags.rep) {  // F3: DIVSS
-        if ((operand_modrm >> 6) == 3) {
-            src_val = state->ctx.xmm[rm];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto mem_res = ReadMem<uint32_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!mem_res) return LogicFlow::RestartMemoryOp;
-            uint32_t mem_val = *mem_res;
-            float f_val;
-            std::memcpy(&f_val, &mem_val, 4);
-            src_val = simde_mm_set_ss(f_val);
-        }
-        state->ctx.xmm[reg] = simde_mm_div_ss(dst_val, src_val);
-    } else {  // None: DIVPS
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        src_val = *src_res;
-        state->ctx.xmm[reg] = simde_mm_div_ps(dst_val, src_val);
-    }
-    return LogicFlow::Continue;
+    return BuildNativeVectorFpBinary<i386::builder::VectorBinary::Divide, true>(LogicPassParams, operands);
 }
 
 FORCE_INLINE LogicFlow OpDiv_Sse(LogicFuncParams) {
@@ -397,20 +156,8 @@ FORCE_INLINE LogicFlow OpDiv_Sse(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpAnd_SseWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 54: ANDPS/ANDPD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    simde__m128 dst_val = state->ctx.xmm[reg];
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128 src_val = *src_res;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: ANDPD
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_and_pd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else {  // None (or F2/F3 ignored): ANDPS
-        state->ctx.xmm[reg] = simde_mm_and_ps(dst_val, src_val);
-    }
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::And, i386::builder::VectorForm::Bits>(builder);
 }
 
 FORCE_INLINE LogicFlow OpAnd_Sse(LogicFuncParams) {
@@ -419,20 +166,9 @@ FORCE_INLINE LogicFlow OpAnd_Sse(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpAndn_SseWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 55: ANDNPS/ANDNPD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    simde__m128 dst_val = state->ctx.xmm[reg];
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128 src_val = *src_res;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: ANDNPD
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_andnot_pd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else {  // None: ANDNPS
-        state->ctx.xmm[reg] = simde_mm_andnot_ps(dst_val, src_val);
-    }
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::AndNot, i386::builder::VectorForm::Bits>(
+        builder);
 }
 
 FORCE_INLINE LogicFlow OpAndn_Sse(LogicFuncParams) {
@@ -441,20 +177,8 @@ FORCE_INLINE LogicFlow OpAndn_Sse(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpOr_SseWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 56: ORPS/ORPD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    simde__m128 dst_val = state->ctx.xmm[reg];
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128 src_val = *src_res;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: ORPD
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_or_pd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else {  // ORPS
-        state->ctx.xmm[reg] = simde_mm_or_ps(dst_val, src_val);
-    }
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Or, i386::builder::VectorForm::Bits>(builder);
 }
 
 FORCE_INLINE LogicFlow OpOr_Sse(LogicFuncParams) {
@@ -463,20 +187,8 @@ FORCE_INLINE LogicFlow OpOr_Sse(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpXor_SseWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 57: XORPS/XORPD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    simde__m128 dst_val = state->ctx.xmm[reg];
-    auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    simde__m128 src_val = *src_res;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: XORPD
-        state->ctx.xmm[reg] =
-            simde_mm_castpd_ps(simde_mm_xor_pd(simde_mm_castps_pd(dst_val), simde_mm_castps_pd(src_val)));
-    } else {  // XORPS
-        state->ctx.xmm[reg] = simde_mm_xor_ps(dst_val, src_val);
-    }
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorBinary<i386::builder::VectorBinary::Xor, i386::builder::VectorForm::Bits>(builder);
 }
 
 FORCE_INLINE LogicFlow OpXor_Sse(LogicFuncParams) {
@@ -547,153 +259,64 @@ FORCE_INLINE LogicFlow OpCmp_Sse(LogicFuncParams) {
 #undef FIBERCPU_BIND_OPS_SSE_FP_IMPL_0
 
 FORCE_INLINE LogicFlow OpMovAp_Load(LogicFuncParams) {
-    // 0F 28: MOVAPS xmm1, xmm2/m128 (Load/Move)
-    auto val_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-    if (!val_res) return LogicFlow::RestartMemoryOp;
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    state->ctx.xmm[reg] = *val_res;
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorLoad<i386::builder::VectorForm::Bits, true>(builder);
 }
 
 FORCE_INLINE LogicFlow OpMovAp_Store(LogicFuncParams) {
-    // 0F 29: MOVAPS xmm2/m128, xmm1 (Store)
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    simde__m128 val = state->ctx.xmm[reg];
-    if (!WriteModRM<simde__m128, OpOnTLBMiss::RetryRestartable, 16>(state, gpr, op, operand_modrm, val, utlb))
-        return LogicFlow::RetryMemoryOp;
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    return i386::builder::BuildVectorStore<i386::builder::VectorForm::Bits, true>(builder);
 }
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpSqrt_SseWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 51: SQRTPS
-    // 66 0F 51: SQRTPD
-    // F2 0F 51: SQRTSD
-    // F3 0F 51: SQRTSS
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-
-    if (operands.ReadPrefixes(op).flags.repne) {  // F2: SQRTSD
-        simde__m128d dest = simde_mm_castps_pd(state->ctx.xmm[reg]);
-        simde__m128d src;
-
-        if ((operand_modrm >> 6) == 3) {
-            src = simde_mm_castps_pd(state->ctx.xmm[operand_modrm & 7]);
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto val_res = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!val_res) return LogicFlow::RestartMemoryOp;
-            double d;
-            std::memcpy(&d, &(*val_res), 8);
-            src = simde_mm_set_sd(d);
-        }
-
-        simde__m128d res = simde_mm_sqrt_sd(dest, src);
-        state->ctx.xmm[reg] = simde_mm_castpd_ps(res);
-
-    } else if (operands.ReadPrefixes(op).flags.rep) {  // F3: SQRTSS
-        simde__m128 dest = state->ctx.xmm[reg];
-        simde__m128 src;
-
-        if ((operand_modrm >> 6) == 3) {
-            src = state->ctx.xmm[operand_modrm & 7];
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto val_res = ReadMem<uint32_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!val_res) return LogicFlow::RestartMemoryOp;
-            float f;
-            std::memcpy(&f, &(*val_res), 4);
-            src = simde_mm_set_ss(f);
-        }
-
-        simde__m128 sqrt_val = simde_mm_sqrt_ss(src);
-        state->ctx.xmm[reg] = simde_mm_move_ss(dest, sqrt_val);
-
-    } else if (operands.ReadPrefixes(op).flags.opsize) {  // 66: SQRTPD
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        simde__m128d src = simde_mm_castps_pd(*src_res);
-        simde__m128d res = simde_mm_sqrt_pd(src);
-        state->ctx.xmm[reg] = simde_mm_castpd_ps(res);
-
-    } else {  // None: SQRTPS
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        simde__m128 src = *src_res;
-        simde__m128 res = simde_mm_sqrt_ps(src);
-        state->ctx.xmm[reg] = res;
-    }
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    const auto prefixes = operands.ReadPrefixes(op).flags;
+    return i386::builder::BuildVectorFpForm(prefixes.opsize, prefixes.rep, prefixes.repne,
+                                            [&]<i386::builder::VectorForm form>() FIBERCPU_BUILDER_INLINE {
+                                                return i386::builder::BuildVectorSquareRoot<form>(builder);
+                                            });
 }
 
 FORCE_INLINE LogicFlow OpSqrt_Sse(LogicFuncParams) {
     return OpSqrt_SseWithOperands(LogicPassParams, OperandSpec::Dynamic{});
 }
 
+struct NativeSseCompareBuilder : i386::builder::NativeVectorBuilder {
+    uint64_t& flags;
+
+    FORCE_INLINE void BeforeVectorCompare() const {}
+    FORCE_INLINE bool VectorCompareFlagsLive() const { return true; }
+
+    template <i386::builder::VectorForm form>
+    FORCE_INLINE LogicFlow CompareVectorScalars(simde__m128 destination, simde__m128 source) const {
+        const auto low = [](simde__m128 value) {
+            if constexpr (form == i386::builder::VectorForm::ScalarF64)
+                return simde_mm_cvtsd_f64(simde_mm_castps_pd(value));
+            else
+                return simde_mm_cvtss_f32(value);
+        };
+        const auto left = low(destination);
+        const auto right = low(source);
+        uint32_t updated = GetFlags32(flags) & ~ARITHMETIC_FLAGS_MASK;
+        if (std::isnan(left) || std::isnan(right))
+            updated |= ZF_MASK | PF_MASK | CF_MASK;
+        else if (left < right)
+            updated |= CF_MASK;
+        else if (left == right)
+            updated |= ZF_MASK;
+        SetFlags32AndSyncParityState(flags, updated);
+        return LogicFlow::Continue;
+    }
+};
+
 template <class Operands>
 FORCE_INLINE LogicFlow OpUcomis_UnifiedWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 2E: UCOMISS
-    // 66 0F 2E: UCOMISD
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint32_t flags = GetFlags32(flags_cache) & ~(ZF_MASK | PF_MASK | CF_MASK | OF_MASK | AF_MASK | SF_MASK);
-
-    bool is_unordered = false;
-    bool is_less = false;
-    bool is_equal = false;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: UCOMISD
-        simde__m128d va = simde_mm_castps_pd(state->ctx.xmm[reg]);
-        double a = simde_mm_cvtsd_f64(va);
-        double b;
-        if ((operand_modrm >> 6) == 3) {
-            simde__m128d vb = simde_mm_castps_pd(state->ctx.xmm[operand_modrm & 7]);
-            b = simde_mm_cvtsd_f64(vb);
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto val_res = ReadMem<uint64_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!val_res) return LogicFlow::RestartMemoryOp;
-            std::memcpy(&b, &(*val_res), 8);
-        }
-
-        if (std::isnan(a) || std::isnan(b))
-            is_unordered = true;
-        else if (a < b)
-            is_less = true;
-        else if (a == b)
-            is_equal = true;
-
-    } else {  // None: UCOMISS
-        float a = simde_mm_cvtss_f32(state->ctx.xmm[reg]);
-        float b;
-        if ((operand_modrm >> 6) == 3) {
-            b = simde_mm_cvtss_f32(state->ctx.xmm[operand_modrm & 7]);
-        } else {
-            uint32_t addr = ComputeLinearAddress(state, gpr, op);
-            auto val_res = ReadMem<uint32_t, OpOnTLBMiss::Restart>(state, gpr, addr, utlb, op);
-            if (!val_res) return LogicFlow::RestartMemoryOp;
-            std::memcpy(&b, &(*val_res), 4);
-        }
-
-        if (std::isnan(a) || std::isnan(b))
-            is_unordered = true;
-        else if (a < b)
-            is_less = true;
-        else if (a == b)
-            is_equal = true;
-    }
-
-    if (is_unordered) {
-        flags |= ZF_MASK | PF_MASK | CF_MASK;
-    } else if (is_less) {
-        flags |= CF_MASK;
-    } else if (is_equal) {
-        flags |= ZF_MASK;
-    }
-    // Else (Greater): All Clear
-
-    SetFlags32AndSyncParityState(flags_cache, flags);
-    return LogicFlow::Continue;
+    using i386::builder::VectorForm;
+    NativeSseCompareBuilder builder{{state, gpr, op, utlb, operand_modrm}, flags_cache};
+    if (operands.ReadPrefixes(op).flags.opsize)
+        return i386::builder::BuildVectorScalarCompare<VectorForm::ScalarF64>(builder);
+    return i386::builder::BuildVectorScalarCompare<VectorForm::ScalarF32>(builder);
 }
 
 FORCE_INLINE LogicFlow OpUcomis_Unified(LogicFuncParams) {
@@ -763,37 +386,11 @@ FORCE_INLINE LogicFlow OpRsqrt_Sse(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpShuf_UnifiedWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F C6: SHUFPS
-    // 66 0F C6: SHUFPD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: SHUFPD
-        double* dest_arr = (double*)&state->ctx.xmm[reg];
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        double* src_arr = (double*)&(*src_res);
-
-        double result[2];
-        result[0] = dest_arr[(imm & 1)];        // Select from dest
-        result[1] = src_arr[((imm >> 1) & 1)];  // Select from src
-
-        std::memcpy(&state->ctx.xmm[reg], result, 16);
-
-    } else {  // None: SHUFPS
-        float* dest_arr = (float*)&state->ctx.xmm[reg];
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        float* src_arr = (float*)&(*src_res);
-
-        float result[4];
-        result[0] = dest_arr[(imm & 3)];         // Select from dest[0:1]
-        result[1] = dest_arr[((imm >> 2) & 3)];  // Select from dest[0:1]
-        result[2] = src_arr[((imm >> 4) & 3)];   // Select from src[2:3]
-        result[3] = src_arr[((imm >> 6) & 3)];   // Select from src[2:3]
-
-        std::memcpy(&state->ctx.xmm[reg], result, 16);
-    }
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    using i386::builder::VectorShuffle;
+    if (operands.ReadPrefixes(op).flags.opsize)
+        return i386::builder::BuildVectorShuffle<VectorShuffle::Float64>(builder, uint8_t(imm));
+    return i386::builder::BuildVectorShuffle<VectorShuffle::Float32>(builder, uint8_t(imm));
 }
 
 FORCE_INLINE LogicFlow OpShuf_Unified(LogicFuncParams) {
@@ -802,26 +399,11 @@ FORCE_INLINE LogicFlow OpShuf_Unified(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpUnpckl_UnifiedWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 14: UNPCKLPS
-    // 66 0F 14: UNPCKLPD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: UNPCKLPD
-        simde__m128d dest = simde_mm_castps_pd(state->ctx.xmm[reg]);
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        simde__m128d src = simde_mm_castps_pd(*src_res);
-        simde__m128d res = simde_mm_unpacklo_pd(dest, src);
-        state->ctx.xmm[reg] = simde_mm_castpd_ps(res);
-    } else {  // None: UNPCKLPS
-        simde__m128 dest = state->ctx.xmm[reg];
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        simde__m128 src = *src_res;
-        simde__m128 res = simde_mm_unpacklo_ps(dest, src);
-        state->ctx.xmm[reg] = res;
-    }
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    constexpr auto operation = i386::builder::VectorBinary::UnpackLow;
+    if (operands.ReadPrefixes(op).flags.opsize)
+        return i386::builder::BuildVectorBinary<operation, i386::builder::VectorForm::PackedF64>(builder);
+    return i386::builder::BuildVectorBinary<operation, i386::builder::VectorForm::PackedF32>(builder);
 }
 
 FORCE_INLINE LogicFlow OpUnpckl_Unified(LogicFuncParams) {
@@ -830,26 +412,11 @@ FORCE_INLINE LogicFlow OpUnpckl_Unified(LogicFuncParams) {
 
 template <class Operands>
 FORCE_INLINE LogicFlow OpUnpckh_UnifiedWithOperands(LogicFuncParams, const Operands& operands) {
-    // 0F 15: UNPCKHPS
-    // 66 0F 15: UNPCKHPD
-    uint8_t reg = (operand_modrm >> 3) & 7;
-
-    if (operands.ReadPrefixes(op).flags.opsize) {  // 66: UNPCKHPD
-        simde__m128d dest = simde_mm_castps_pd(state->ctx.xmm[reg]);
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        simde__m128d src = simde_mm_castps_pd(*src_res);
-        simde__m128d res = simde_mm_unpackhi_pd(dest, src);
-        state->ctx.xmm[reg] = simde_mm_castpd_ps(res);
-    } else {  // None: UNPCKHPS
-        simde__m128 dest = state->ctx.xmm[reg];
-        auto src_res = ReadModRM<simde__m128, OpOnTLBMiss::Restart, 16>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        simde__m128 src = *src_res;
-        simde__m128 res = simde_mm_unpackhi_ps(dest, src);
-        state->ctx.xmm[reg] = res;
-    }
-    return LogicFlow::Continue;
+    i386::builder::NativeVectorBuilder builder{state, gpr, op, utlb, operand_modrm};
+    constexpr auto operation = i386::builder::VectorBinary::UnpackHigh;
+    if (operands.ReadPrefixes(op).flags.opsize)
+        return i386::builder::BuildVectorBinary<operation, i386::builder::VectorForm::PackedF64>(builder);
+    return i386::builder::BuildVectorBinary<operation, i386::builder::VectorForm::PackedF32>(builder);
 }
 
 FORCE_INLINE LogicFlow OpUnpckh_Unified(LogicFuncParams) {

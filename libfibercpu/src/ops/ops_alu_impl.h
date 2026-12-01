@@ -8,751 +8,387 @@
 #include "../exec_utils.h"
 #include "../ops.h"
 #include "../state.h"
-#include "ops_carry_rmw_impl.h"
+#include "builder_alu_native.h"
 
 namespace fiberish {
 
-template <typename T, AddrModeSpec Form, auto Calculate>
-FORCE_INLINE LogicFlow OpBinaryRmwValue(LogicFuncParams) {
-    const ModRMRmwOperand<Form> operand(state, gpr, op, operand_modrm);
-    const auto destination = operand.template Read<T, OpOnTLBMiss::Restart>(state, gpr, op, utlb);
-    if (!destination) return LogicFlow::RestartMemoryOp;
-
-    const T source = ReadRegGeneric<T>(state, gpr, (operand_modrm >> 3) & 7);
-    uint64_t updated_flags = flags_cache;
-    const T result = Calculate(state, updated_flags, *destination, source);
-    if (const auto flow = operand.WriteRmw(state, gpr, op, result, utlb); flow != LogicFlow::Continue) return flow;
-    flags_cache = updated_flags;
-    return LogicFlow::Continue;
-}
-
-template <CarryRmwKind Kind, typename T, bool UpdateFlags, AddrModeSpec Form>
-FORCE_INLINE LogicFlow OpBinaryCarryRmwValue(LogicFuncParams) {
-    const ModRMRmwOperand<Form> operand(state, gpr, op, operand_modrm);
-    const auto destination = operand.template Read<T, OpOnTLBMiss::Restart>(state, gpr, op, utlb);
-    if (!destination) return LogicFlow::RestartMemoryOp;
-
-    const T source = ReadRegGeneric<T>(state, gpr, (operand_modrm >> 3) & 7);
-    return ExecuteCarryRmw<Kind, T, UpdateFlags>(state, gpr, op, operand, *destination, source, utlb, flags_cache);
-}
+using i386::builder::AluOperand;
+using i386::builder::AluOperation;
+using i386::builder::RunNativeAlu;
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdd_EbGb_Internal(LogicFuncParams) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
-    return OpBinaryRmwValue<uint8_t, AddrMode, AluAdd<uint8_t, update_flags>>(LogicPassParams);
+    return RunNativeAlu<uint8_t, AluOperation::Add, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdd_EvGv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
     if (OperandIs16<Opsize>(op, operands))
-        return OpBinaryRmwValue<uint16_t, AddrMode, AluAdd<uint16_t, update_flags>>(LogicPassParams);
-    return OpBinaryRmwValue<uint32_t, AddrMode, AluAdd<uint32_t, update_flags>>(LogicPassParams);
+        return RunNativeAlu<uint16_t, AluOperation::Add, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Add, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdd_GbEb_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 02: ADD r8, r/m8
-    auto src_res = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    uint8_t src = *src_res;
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t dest = gpr.GetReg8(state, reg);
-    uint8_t res = AluAdd<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-
-    if (reg < 4)
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFFFF00) | res);
-    else
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFF00FF) | (res << 8));
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Add, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdd_GvEv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 03: ADD r16/32, r/m16/32
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    if (OperandIs16<Opsize>(op, operands)) {
-        auto src_res = ReadModRM<uint16_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint16_t src = *src_res;
-
-        uint16_t dest = gpr.GetReg(state, reg) & 0xFFFF;
-        uint16_t res = AluAdd<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | res);
-    } else {
-        auto src_res = ReadModRM<uint32_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint32_t src = *src_res;
-
-        uint32_t dest = gpr.GetReg(state, reg);
-        uint32_t res = AluAdd<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Add, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Add, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdc_EbGb_Internal(LogicFuncParams) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
-    return OpBinaryCarryRmwValue<CarryRmwKind::Adc, uint8_t, update_flags, AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint8_t, AluOperation::Adc, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdc_EvGv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
     if (OperandIs16<Opsize>(op, operands))
-        return OpBinaryCarryRmwValue<CarryRmwKind::Adc, uint16_t, update_flags, AddrMode>(LogicPassParams);
-    return OpBinaryCarryRmwValue<CarryRmwKind::Adc, uint32_t, update_flags, AddrMode>(LogicPassParams);
+        return RunNativeAlu<uint16_t, AluOperation::Adc, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Adc, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdc_GbEb_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 12: ADC r8, r/m8
-    auto src_res = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    uint8_t src = *src_res;
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t dest = gpr.GetReg8(state, reg);
-    uint8_t res = AluAdc<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-
-    // Write back to reg8
-    if (reg < 4)
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFFFF00) | res);
-    else
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFF00FF) | (res << 8));
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Adc, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdc_GvEv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 13: ADC r16/32, r/m16/32
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    if (OperandIs16<Opsize>(op, operands)) {
-        auto src_res = ReadModRM<uint16_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint16_t src = *src_res;
-
-        uint16_t dest = gpr.GetReg(state, reg) & 0xFFFF;
-        uint16_t res = AluAdc<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | res);
-    } else {
-        auto src_res = ReadModRM<uint32_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint32_t src = *src_res;
-
-        uint32_t dest = gpr.GetReg(state, reg);
-        uint32_t res = AluAdc<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Adc, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Adc, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSub_EvGv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
     if (OperandIs16<Opsize>(op, operands))
-        return OpBinaryRmwValue<uint16_t, AddrMode, AluSub<uint16_t, update_flags>>(LogicPassParams);
-    return OpBinaryRmwValue<uint32_t, AddrMode, AluSub<uint32_t, update_flags>>(LogicPassParams);
+        return RunNativeAlu<uint16_t, AluOperation::Subtract, AluOperand::Rm, AluOperand::Register,
+                            Flags != FlagsSpec::Dead, AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Subtract, AluOperand::Rm, AluOperand::Register,
+                        Flags != FlagsSpec::Dead, AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAnd_EbGb_Internal(LogicFuncParams) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
-    return OpBinaryRmwValue<uint8_t, AddrMode, AluAnd<uint8_t, update_flags>>(LogicPassParams);
+    return RunNativeAlu<uint8_t, AluOperation::And, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAnd_EvGv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
     if (OperandIs16<Opsize>(op, operands))
-        return OpBinaryRmwValue<uint16_t, AddrMode, AluAnd<uint16_t, update_flags>>(LogicPassParams);
-    return OpBinaryRmwValue<uint32_t, AddrMode, AluAnd<uint32_t, update_flags>>(LogicPassParams);
+        return RunNativeAlu<uint16_t, AluOperation::And, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::And, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAnd_GbEb_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 22: AND r8, r/m8
-    auto src_res = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    uint8_t src = *src_res;
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t dest = gpr.GetReg8(state, reg);
-    uint8_t res = AluAnd<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-
-    if (reg < 4)
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFFFF00) | res);
-    else
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFF00FF) | (res << 8));
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::And, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAnd_GvEv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 23: AND r16/32, r/m16/32
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    if (OperandIs16<Opsize>(op, operands)) {
-        auto src_res = ReadModRM<uint16_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint16_t src = *src_res;
-
-        uint16_t dest = gpr.GetReg(state, reg) & 0xFFFF;
-        uint16_t res = AluAnd<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | res);
-    } else {
-        auto src_res = ReadModRM<uint32_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint32_t src = *src_res;
-
-        uint32_t dest = gpr.GetReg(state, reg);
-        uint32_t res = AluAnd<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::And, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::And, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpOr_EvGv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
     if (OperandIs16<Opsize>(op, operands))
-        return OpBinaryRmwValue<uint16_t, AddrMode, AluOr<uint16_t, update_flags>>(LogicPassParams);
-    return OpBinaryRmwValue<uint32_t, AddrMode, AluOr<uint32_t, update_flags>>(LogicPassParams);
+        return RunNativeAlu<uint16_t, AluOperation::Or, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Or, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpXor_EvGv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
     if (OperandIs16<Opsize>(op, operands))
-        return OpBinaryRmwValue<uint16_t, AddrMode, AluXor<uint16_t, update_flags>>(LogicPassParams);
-    return OpBinaryRmwValue<uint32_t, AddrMode, AluXor<uint32_t, update_flags>>(LogicPassParams);
+        return RunNativeAlu<uint16_t, AluOperation::Xor, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Xor, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           RmOperandSpec FixedReg = RmOperandSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpInc_Reg_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 40+rd: INC r16/32
     const uint8_t reg = FixedReg == RmOperandSpec::Dynamic
                             ? operand_modrm & 7
                             : static_cast<uint8_t>(FixedReg) - static_cast<uint8_t>(RmOperandSpec::Reg0);
-
-    if (OperandIs16<Opsize>(op, operands)) {
-        uint16_t val = (uint16_t)gpr.GetReg(state, reg);
-        uint16_t res = AluIncDec<uint16_t, UpdateFlags>(state, flags_cache, val, false);
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | res);
-    } else {
-        uint32_t val = gpr.GetReg(state, reg);
-        uint32_t res = AluIncDec<uint32_t, UpdateFlags>(state, flags_cache, val, false);
-        gpr.SetReg(state, reg, res);
-    }
-    return LogicFlow::Continue;
+    using namespace i386::builder;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Increment, AluOperand::Rm, AluOperand::One,
+                            Flags != FlagsSpec::Dead, AddrModeSpec::ModReg>(state, op, utlb, imm, reg, branch,
+                                                                            flags_cache, gpr);
+    return RunNativeAlu<uint32_t, AluOperation::Increment, AluOperand::Rm, AluOperand::One, Flags != FlagsSpec::Dead,
+                        AddrModeSpec::ModReg>(state, op, utlb, imm, reg, branch, flags_cache, gpr);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           RmOperandSpec FixedReg = RmOperandSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpDec_Reg_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 48+rd: DEC r16/32
     const uint8_t reg = FixedReg == RmOperandSpec::Dynamic
                             ? operand_modrm & 7
                             : static_cast<uint8_t>(FixedReg) - static_cast<uint8_t>(RmOperandSpec::Reg0);
-
-    if (OperandIs16<Opsize>(op, operands)) {
-        uint16_t val = (uint16_t)gpr.GetReg(state, reg);
-        uint16_t res = AluIncDec<uint16_t, UpdateFlags>(state, flags_cache, val, true);
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | res);
-    } else {
-        uint32_t val = gpr.GetReg(state, reg);
-        uint32_t res = AluIncDec<uint32_t, UpdateFlags>(state, flags_cache, val, true);
-        gpr.SetReg(state, reg, res);
-    }
-    return LogicFlow::Continue;
+    using namespace i386::builder;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Decrement, AluOperand::Rm, AluOperand::One,
+                            Flags != FlagsSpec::Dead, AddrModeSpec::ModReg>(state, op, utlb, imm, reg, branch,
+                                                                            flags_cache, gpr);
+    return RunNativeAlu<uint32_t, AluOperation::Decrement, AluOperand::Rm, AluOperand::One, Flags != FlagsSpec::Dead,
+                        AddrModeSpec::ModReg>(state, op, utlb, imm, reg, branch, flags_cache, gpr);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdd_AlImm_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 04: ADD AL, imm8
-    uint8_t dest = gpr.GetReg8(state, EAX);  // AL is Reg 0 low byte
-    uint8_t src = (uint8_t)imm;
-    uint8_t res = AluAdd<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-
-    // Write back to AL
-    uint32_t val = gpr.GetReg(state, EAX);
-    val = (val & 0xFFFFFF00) | res;
-    gpr.SetReg(state, EAX, val);
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Add, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdd_EaxImm_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 05: ADD EAX, imm32
-    if (OperandIs16<Opsize>(op, operands)) {
-        // ADD AX, imm16
-        uint16_t dest = gpr.GetReg(state, EAX) & 0xFFFF;
-        uint16_t src = (uint16_t)imm;
-        uint16_t res = AluAdd<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-
-        uint32_t val = gpr.GetReg(state, EAX);
-        val = (val & 0xFFFF0000) | res;
-        gpr.SetReg(state, EAX, val);
-    } else {
-        // ADD EAX, imm32
-        uint32_t dest = gpr.GetReg(state, EAX);
-        uint32_t src = imm;
-        uint32_t res = AluAdd<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, EAX, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Add, AluOperand::Accumulator, AluOperand::Immediate,
+                            Flags != FlagsSpec::Dead>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Add, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpOr_EbGb_Internal(LogicFuncParams) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
-    return OpBinaryRmwValue<uint8_t, AddrMode, AluOr<uint8_t, update_flags>>(LogicPassParams);
+    return RunNativeAlu<uint8_t, AluOperation::Or, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpOr_GbEb_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 0A: OR r8, r/m8
-    auto src_res = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    uint8_t src = *src_res;
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t dest = gpr.GetReg8(state, reg);
-    uint8_t res = AluOr<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-
-    if (reg < 4)
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFFFF00) | res);
-    else
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFF00FF) | (res << 8));
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Or, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpOr_GvEv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 0B: OR r16/32, r/m16/32
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    if (OperandIs16<Opsize>(op, operands)) {
-        auto src_res = ReadModRM<uint16_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint16_t src = *src_res;
-
-        uint16_t dest = gpr.GetReg(state, reg) & 0xFFFF;
-        uint16_t res = AluOr<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | res);
-    } else {
-        auto src_res = ReadModRM<uint32_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint32_t src = *src_res;
-
-        uint32_t dest = gpr.GetReg(state, reg);
-        uint32_t res = AluOr<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Or, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Or, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic>
 FORCE_INLINE LogicFlow OpOr_AlImm_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 0C: OR AL, imm8
-    uint8_t dest = gpr.GetReg8(state, EAX);
-    uint8_t src = (uint8_t)imm;
-    uint8_t res = AluOr<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-
-    uint32_t val = gpr.GetReg(state, EAX);
-    val = (val & 0xFFFFFF00) | res;
-    gpr.SetReg(state, EAX, val);
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Or, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpOr_EaxImm_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 0D: OR EAX, imm32
-    if (OperandIs16<Opsize>(op, operands)) {
-        uint16_t dest = gpr.GetReg(state, EAX) & 0xFFFF;
-        uint16_t src = (uint16_t)imm;
-        uint16_t res = AluOr<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        uint32_t val = gpr.GetReg(state, EAX);
-        val = (val & 0xFFFF0000) | res;
-        gpr.SetReg(state, EAX, val);
-    } else {
-        uint32_t dest = gpr.GetReg(state, EAX);
-        uint32_t src = imm;
-        uint32_t res = AluOr<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, EAX, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Or, AluOperand::Accumulator, AluOperand::Immediate,
+                            Flags != FlagsSpec::Dead>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Or, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdc_AlImm_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 14: ADC AL, imm8
-    uint8_t dest = gpr.GetReg8(state, EAX);
-    uint8_t src = (uint8_t)imm;
-    uint8_t res = AluAdc<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-
-    uint32_t val = gpr.GetReg(state, EAX);
-    val = (val & 0xFFFFFF00) | res;
-    gpr.SetReg(state, EAX, val);
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Adc, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAdc_EaxImm_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 15: ADC EAX, imm32
-    if (OperandIs16<Opsize>(op, operands)) {
-        uint16_t dest = gpr.GetReg(state, EAX) & 0xFFFF;
-        uint16_t src = (uint16_t)imm;
-        uint16_t res = AluAdc<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        uint32_t val = gpr.GetReg(state, EAX);
-        val = (val & 0xFFFF0000) | res;
-        gpr.SetReg(state, EAX, val);
-    } else {
-        uint32_t dest = gpr.GetReg(state, EAX);
-        uint32_t src = imm;
-        uint32_t res = AluAdc<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, EAX, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Adc, AluOperand::Accumulator, AluOperand::Immediate,
+                            Flags != FlagsSpec::Dead>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Adc, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSbb_EbGb_Internal(LogicFuncParams) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
-    return OpBinaryCarryRmwValue<CarryRmwKind::Sbb, uint8_t, update_flags, AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint8_t, AluOperation::Sbb, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSbb_EvGv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
     if (OperandIs16<Opsize>(op, operands))
-        return OpBinaryCarryRmwValue<CarryRmwKind::Sbb, uint16_t, update_flags, AddrMode>(LogicPassParams);
-    return OpBinaryCarryRmwValue<CarryRmwKind::Sbb, uint32_t, update_flags, AddrMode>(LogicPassParams);
+        return RunNativeAlu<uint16_t, AluOperation::Sbb, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Sbb, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSbb_GbEb_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 1A: SBB r8, r/m8
-    auto src_res = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    uint8_t src = *src_res;
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t dest = gpr.GetReg8(state, reg);
-    uint8_t res = AluSbb<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-
-    if (reg < 4)
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFFFF00) | res);
-    else
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFF00FF) | (res << 8));
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Sbb, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSbb_GvEv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 1B: SBB r16/32, r/m16/32
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    if (OperandIs16<Opsize>(op, operands)) {
-        auto src_res = ReadModRM<uint16_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint16_t src = *src_res;
-
-        uint16_t dest = gpr.GetReg(state, reg) & 0xFFFF;
-        uint16_t res = AluSbb<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | res);
-    } else {
-        auto src_res = ReadModRM<uint32_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint32_t src = *src_res;
-
-        uint32_t dest = gpr.GetReg(state, reg);
-        uint32_t res = AluSbb<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Sbb, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Sbb, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSbb_AlImm_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 1C: SBB AL, imm8
-    uint8_t dest = gpr.GetReg8(state, EAX);
-    uint8_t src = (uint8_t)imm;
-    uint8_t res = AluSbb<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-    uint32_t val = gpr.GetReg(state, EAX);
-    val = (val & 0xFFFFFF00) | res;
-    gpr.SetReg(state, EAX, val);
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Sbb, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSbb_EaxImm_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 1D: SBB EAX, imm32
-    if (OperandIs16<Opsize>(op, operands)) {
-        uint16_t dest = gpr.GetReg(state, EAX) & 0xFFFF;
-        uint16_t src = (uint16_t)imm;
-        uint16_t res = AluSbb<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        uint32_t val = gpr.GetReg(state, EAX);
-        val = (val & 0xFFFF0000) | res;
-        gpr.SetReg(state, EAX, val);
-    } else {
-        uint32_t dest = gpr.GetReg(state, EAX);
-        uint32_t src = imm;
-        uint32_t res = AluSbb<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, EAX, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Sbb, AluOperand::Accumulator, AluOperand::Immediate,
+                            Flags != FlagsSpec::Dead>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Sbb, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAnd_AlImm_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 24: AND AL, imm8
-    uint8_t dest = gpr.GetReg8(state, EAX);
-    uint8_t src = (uint8_t)imm;
-    uint8_t res = AluAnd<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-    uint32_t val = gpr.GetReg(state, EAX);
-    val = (val & 0xFFFFFF00) | res;
-    gpr.SetReg(state, EAX, val);
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::And, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpAnd_EaxImm_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 25: AND EAX, imm32
-    if (OperandIs16<Opsize>(op, operands)) {
-        uint16_t dest = gpr.GetReg(state, EAX) & 0xFFFF;
-        uint16_t src = (uint16_t)imm;
-        uint16_t res = AluAnd<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        uint32_t val = gpr.GetReg(state, EAX);
-        val = (val & 0xFFFF0000) | res;
-        gpr.SetReg(state, EAX, val);
-    } else {
-        uint32_t dest = gpr.GetReg(state, EAX);
-        uint32_t src = imm;
-        uint32_t res = AluAnd<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, EAX, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::And, AluOperand::Accumulator, AluOperand::Immediate,
+                            Flags != FlagsSpec::Dead>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::And, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSub_EbGb_Internal(LogicFuncParams) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
-    return OpBinaryRmwValue<uint8_t, AddrMode, AluSub<uint8_t, update_flags>>(LogicPassParams);
+    return RunNativeAlu<uint8_t, AluOperation::Subtract, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSub_GbEb_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 2A: SUB r8, r/m8
-    auto src_res = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    uint8_t src = *src_res;
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t dest = gpr.GetReg8(state, reg);
-    uint8_t res = AluSub<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-
-    if (reg < 4)
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFFFF00) | res);
-    else
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFF00FF) | (res << 8));
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Subtract, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSub_GvEv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 2B: SUB r16/32, r/m16/32
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    if (OperandIs16<Opsize>(op, operands)) {
-        auto src_res = ReadModRM<uint16_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint16_t src = *src_res;
-
-        uint16_t dest = gpr.GetReg(state, reg) & 0xFFFF;
-        uint16_t res = AluSub<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | res);
-    } else {
-        auto src_res = ReadModRM<uint32_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint32_t src = *src_res;
-
-        uint32_t dest = gpr.GetReg(state, reg);
-        uint32_t res = AluSub<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Subtract, AluOperand::Register, AluOperand::Rm,
+                            Flags != FlagsSpec::Dead, AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Subtract, AluOperand::Register, AluOperand::Rm,
+                        Flags != FlagsSpec::Dead, AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSub_AlImm_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 2C: SUB AL, imm8
-    uint8_t dest = gpr.GetReg8(state, EAX);
-    uint8_t src = (uint8_t)imm;
-    uint8_t res = AluSub<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-    uint32_t val = gpr.GetReg(state, EAX);
-    val = (val & 0xFFFFFF00) | res;
-    gpr.SetReg(state, EAX, val);
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Subtract, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSub_EaxImm_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 2D: SUB EAX, imm32
-    if (OperandIs16<Opsize>(op, operands)) {
-        uint16_t dest = gpr.GetReg(state, EAX) & 0xFFFF;
-        uint16_t src = (uint16_t)imm;
-        uint16_t res = AluSub<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        uint32_t val = gpr.GetReg(state, EAX);
-        val = (val & 0xFFFF0000) | res;
-        gpr.SetReg(state, EAX, val);
-    } else {
-        uint32_t dest = gpr.GetReg(state, EAX);
-        uint32_t src = imm;
-        uint32_t res = AluSub<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, EAX, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Subtract, AluOperand::Accumulator, AluOperand::Immediate,
+                            Flags != FlagsSpec::Dead>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Subtract, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpXor_EbGb_Internal(LogicFuncParams) {
-    constexpr bool update_flags = Flags != FlagsSpec::Dead;
-    return OpBinaryRmwValue<uint8_t, AddrMode, AluXor<uint8_t, update_flags>>(LogicPassParams);
+    return RunNativeAlu<uint8_t, AluOperation::Xor, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, AddrModeSpec AddrMode = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpXor_GbEb_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 32: XOR r8, r/m8
-    auto src_res = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-    if (!src_res) return LogicFlow::RestartMemoryOp;
-    uint8_t src = *src_res;
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    uint8_t dest = gpr.GetReg8(state, reg);
-    uint8_t res = AluXor<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-    if (reg < 4)
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFFFF00) | res);
-    else
-        gpr.SetReg(state, reg & 3, (gpr.GetReg(state, reg & 3) & 0xFFFF00FF) | (res << 8));
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Xor, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           AddrModeSpec AddrMode = AddrModeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpXor_GvEv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 33: XOR r16/32, r/m16/32
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    if (OperandIs16<Opsize>(op, operands)) {
-        auto src_res = ReadModRM<uint16_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint16_t src = *src_res;
-
-        uint16_t dest = gpr.GetReg(state, reg) & 0xFFFF;
-        uint16_t res = AluXor<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, (gpr.GetReg(state, reg) & 0xFFFF0000) | res);
-    } else {
-        auto src_res = ReadModRM<uint32_t, OpOnTLBMiss::Restart, 1, AddrMode>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint32_t src = *src_res;
-
-        uint32_t dest = gpr.GetReg(state, reg);
-        uint32_t res = AluXor<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, reg, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Xor, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                            AddrMode>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Xor, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        AddrMode>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic>
 FORCE_INLINE LogicFlow OpXor_AlImm_Internal(LogicFuncParams) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 34: XOR AL, imm8
-    uint8_t dest = gpr.GetReg8(state, EAX);
-    uint8_t src = (uint8_t)imm;
-    uint8_t res = AluXor<uint8_t, UpdateFlags>(state, flags_cache, dest, src);
-    uint32_t val = gpr.GetReg(state, EAX);
-    val = (val & 0xFFFFFF00) | res;
-    gpr.SetReg(state, EAX, val);
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Xor, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 template <FlagsSpec Flags = FlagsSpec::Dynamic, OpsizeSpec Opsize = OpsizeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpXor_EaxImm_Internal(LogicFuncParams, const Operands& operands = {}) {
-    constexpr bool UpdateFlags = Flags != FlagsSpec::Dead;
-    // 35: XOR EAX, imm32
-    if (OperandIs16<Opsize>(op, operands)) {
-        uint16_t dest = gpr.GetReg(state, EAX) & 0xFFFF;
-        uint16_t src = (uint16_t)imm;
-        uint16_t res = AluXor<uint16_t, UpdateFlags>(state, flags_cache, dest, src);
-        uint32_t val = gpr.GetReg(state, EAX);
-        val = (val & 0xFFFF0000) | res;
-        gpr.SetReg(state, EAX, val);
-    } else {
-        uint32_t dest = gpr.GetReg(state, EAX);
-        uint32_t src = imm;
-        uint32_t res = AluXor<uint32_t, UpdateFlags>(state, flags_cache, dest, src);
-        gpr.SetReg(state, EAX, res);
-    }
-    return LogicFlow::Continue;
+    if (OperandIs16<Opsize>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Xor, AluOperand::Accumulator, AluOperand::Immediate,
+                            Flags != FlagsSpec::Dead>(LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Xor, AluOperand::Accumulator, AluOperand::Immediate,
+                        Flags != FlagsSpec::Dead>(LogicPassParams);
 }
 
 enum class AccumulatorTest { Compare, Bitwise };
 
 template <typename T, AccumulatorTest Test, FlagsSpec Flags>
 FORCE_INLINE LogicFlow OpTestAccumulatorValue(LogicFuncParams) {
-    const T value = ReadRegGeneric<T>(state, gpr, EAX);
-    const auto operand = static_cast<T>(imm);
-    if constexpr (Test == AccumulatorTest::Compare)
-        AluSub<T, Flags != FlagsSpec::Dead>(state, flags_cache, value, operand);
-    else
-        AluAnd<T, Flags != FlagsSpec::Dead>(state, flags_cache, value, operand);
-    return LogicFlow::Continue;
+    constexpr auto operation = Test == AccumulatorTest::Compare ? AluOperation::Compare : AluOperation::Test;
+    return RunNativeAlu<T, operation, AluOperand::Accumulator, AluOperand::Immediate, Flags != FlagsSpec::Dead>(
+        LogicPassParams);
 }
 
 template <AccumulatorTest Test, bool Byte, OpsizeSpec Size = OpsizeSpec::Dynamic, FlagsSpec Flags = FlagsSpec::Dynamic,
@@ -768,11 +404,8 @@ FORCE_INLINE LogicFlow OpTestAccumulator_Internal(LogicFuncParams, const Operand
 
 template <AddrModeSpec Form = AddrModeSpec::Dynamic, FlagsSpec Flags = FlagsSpec::Dynamic>
 FORCE_INLINE LogicFlow OpTest_EbGb_Internal(LogicFuncParams) {
-    const auto destination = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, Form>(state, gpr, op, operand_modrm, utlb);
-    if (!destination) return LogicFlow::RestartMemoryOp;
-    const uint8_t source = gpr.GetReg8(state, (operand_modrm >> 3) & 7);
-    AluAnd<uint8_t, Flags != FlagsSpec::Dead>(state, flags_cache, *destination, source);
-    return LogicFlow::Continue;
+    return RunNativeAlu<uint8_t, AluOperation::Test, AluOperand::Rm, AluOperand::Register, Flags != FlagsSpec::Dead,
+                        Form>(LogicPassParams);
 }
 
 namespace op {
@@ -787,19 +420,16 @@ namespace op {
 // register-allocation/stack-frame requirements. Selected once during decoding.
 template <CarryRmwKind Kind, bool IsByte, bool UpdateFlags>
 FORCE_INLINE LogicFlow OpCarryRmw_ModReg_Internal(LogicFuncParams) {
-    const ModRMRmwOperand<AddrModeSpec::ModReg> operand(state, gpr, op, operand_modrm);
-    const uint8_t rm = operand.Reg();
-    const uint8_t reg = (operand_modrm >> 3) & 7;
+    constexpr auto operation = Kind == CarryRmwKind::Adc ? AluOperation::Adc : AluOperation::Sbb;
     if constexpr (IsByte) {
-        return ExecuteCarryRmw<Kind, uint8_t, UpdateFlags>(state, gpr, op, operand, gpr.GetReg8(state, rm),
-                                                           gpr.GetReg8(state, reg), utlb, flags_cache);
-    } else if (GetPrefixes(op).flags.opsize) {
-        return ExecuteCarryRmw<Kind, uint16_t, UpdateFlags>(
-            state, gpr, op, operand, static_cast<uint16_t>(gpr.GetReg(state, rm)),
-            static_cast<uint16_t>(gpr.GetReg(state, reg)), utlb, flags_cache);
+        return RunNativeAlu<uint8_t, operation, AluOperand::Rm, AluOperand::Register, UpdateFlags,
+                            AddrModeSpec::ModReg>(LogicPassParams);
     } else {
-        return ExecuteCarryRmw<Kind, uint32_t, UpdateFlags>(state, gpr, op, operand, gpr.GetReg(state, rm),
-                                                            gpr.GetReg(state, reg), utlb, flags_cache);
+        if (GetPrefixes(op).flags.opsize)
+            return RunNativeAlu<uint16_t, operation, AluOperand::Rm, AluOperand::Register, UpdateFlags,
+                                AddrModeSpec::ModReg>(LogicPassParams);
+        return RunNativeAlu<uint32_t, operation, AluOperand::Rm, AluOperand::Register, UpdateFlags,
+                            AddrModeSpec::ModReg>(LogicPassParams);
     }
 }
 

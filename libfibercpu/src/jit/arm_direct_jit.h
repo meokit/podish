@@ -1,0 +1,16 @@
+#pragma once
+
+#include "aarch64/aarch64.h"
+
+namespace fiberish::aarch64::detail {
+extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitLeave(A64_HANDLER_PARAMS);
+}
+
+namespace fiberish {
+struct EmuState;
+bool ArmDirectJitEnabled(const EmuState& state);
+bool ArmDirectRegionEnabled(const EmuState& state);
+bool ArmDirectSharedEnabled();
+void InitializeArmDirectBlock(EmuState& state, aarch64::detail::BasicBlock& block);
+void ObserveArmDirectHotBlock(EmuState& state, aarch64::detail::BasicBlock& block);
+}  // namespace fiberish

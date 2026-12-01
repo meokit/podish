@@ -86,7 +86,7 @@ A64_FORCE_INLINE uint64_t VectorLogical(uint64_t old, uint64_t a, uint64_t b, un
     }
 }
 
-template <bool floating, bool jit = false>
+template <bool floating>
 A64_VECTOR_INLINE bool VectorThree(State& state, const DecodedInstruction& op, bool q, bool u, bool scalar,
                                    unsigned size) {
     const auto old = state.v[op.rd];
@@ -163,8 +163,7 @@ A64_VECTOR_INLINE bool VectorThree(State& state, const DecodedInstruction& op, b
                 b = Element(source, width, 2 * (i % half) + 1);
             }
             if (fp == FPOp::Fused && size_high) a ^= FPBits(width).sign;
-            SetElement(result, width, i,
-                       BoundFPArithmetic<jit>(state, width, fp, a, b, Element(old, width, i), Nearest, false));
+            SetElement(result, width, i, FPArithmetic(state, width, fp, a, b, Element(old, width, i), Nearest, false));
         }
         state.v[op.rd] = result;
         return true;
@@ -371,7 +370,7 @@ A64_VECTOR_INLINE bool VectorWiden(State& state, const DecodedInstruction& op, b
     return true;
 }
 
-template <bool floating, bool jit = false>
+template <bool floating>
 A64_VECTOR_INLINE bool VectorMisc(State& state, const DecodedInstruction& op, bool q, bool u, bool scalar,
                                   unsigned size) {
     const unsigned operation = Field(op.word, 12, 5);
@@ -390,11 +389,11 @@ A64_VECTOR_INLINE bool VectorMisc(State& state, const DecodedInstruction& op, bo
                 else
                     value &= ~FPBits(width).sign;
             } else if (operation == 31 && size >= 2 && u && !scalar) {
-                value = BoundFPArithmetic<jit>(state, width, FPOp::Sqrt, value, 0, 0, Nearest, false);
+                value = FPArithmetic(state, width, FPOp::Sqrt, value, 0, 0, Nearest, false);
             } else if (operation == 27 && size >= 2) {
                 value = FPToInt(state, width, value, width, u, 0, TowardZero);
             } else if (operation == 29 && size < 2) {
-                value = BoundIntToFP<jit>(state, width, value, width, u, 0);
+                value = IntToFP(state, width, value, width, u, 0);
             } else {
                 return false;
             }
@@ -883,18 +882,11 @@ inline StepResult VectorStructure(State& state, const Memory* memory, const Deco
 #endif
     if constexpr (hot) {
         [[maybe_unused]] bool shared_memory = shared_only;
-#if FIBERCPU_AARCH64_SMP && defined(FIBERCPU_LLVM_ARM_TEMPLATE)
-        constexpr auto access = TlbAccess::Any;
-        auto* shared_flag = &shared_memory;
-#else
         constexpr auto access = shared_only ? TlbAccess::Any : TlbAccess::Direct;
         constexpr bool* shared_flag = nullptr;
-#endif
-        const bool hit = load
-                             ? ProbeDataTlb<false, false, access>(state, address, total, data_tlb A64_UTLB_ARGS, data,
-                                                                 shared_flag)
-                             : ProbeDataTlb<true, false, access>(state, address, total, data_tlb A64_UTLB_ARGS, data,
-                                                                shared_flag);
+        const bool hit =
+            load ? ProbeDataTlb<false, false, access>(state, address, total, data_tlb A64_UTLB_ARGS, data, shared_flag)
+                 : ProbeDataTlb<true, false, access>(state, address, total, data_tlb A64_UTLB_ARGS, data, shared_flag);
         if (!hit) return {Stop::Replay};
 #if FIBERCPU_AARCH64_SMP
         if (shared_memory) [[unlikely]] {
@@ -931,7 +923,8 @@ inline StepResult VectorStructure(State& state, const Memory* memory, const Deco
     if (!load) {
         if constexpr (hot) {
 #if FIBERCPU_AARCH64_SMP
-            if (host) [[unlikely]] mem::ArmSharedStore(host, data, total, address);
+            if (host) [[unlikely]]
+                mem::ArmSharedStore(host, data, total, address);
 #endif
             ClearOverlappingExclusive(state, address, total);
         } else if (!WriteMemory(state, *memory, address, data, total)) {
@@ -945,7 +938,7 @@ inline StepResult VectorStructure(State& state, const Memory* memory, const Deco
     return {};
 }
 
-template <VectorFamily family, bool jit = false, class Registers>
+template <VectorFamily family, class Registers>
 inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const Registers& registers) {
     const auto word = op.word;
     const bool q = Field(word, 30, 1);
@@ -955,11 +948,11 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
 
     bool valid = false;
     if constexpr (family == VectorFamily::Three || family == VectorFamily::ThreeFloat) {
-        valid = VectorThree<family == VectorFamily::ThreeFloat, jit>(state, op, q, u, scalar, size);
+        valid = VectorThree<family == VectorFamily::ThreeFloat>(state, op, q, u, scalar, size);
     } else if constexpr (family == VectorFamily::Widen) {
         valid = VectorWiden(state, op, q, u, size);
     } else if constexpr (family == VectorFamily::Misc || family == VectorFamily::MiscFloat) {
-        valid = VectorMisc<family == VectorFamily::MiscFloat, jit>(state, op, q, u, scalar, size);
+        valid = VectorMisc<family == VectorFamily::MiscFloat>(state, op, q, u, scalar, size);
     } else if constexpr (family == VectorFamily::Reduction) {
         valid = VectorReduction(state, op, q, u, size);
     } else if constexpr (family == VectorFamily::PairAdd) {
@@ -969,9 +962,8 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
     } else if constexpr (family == VectorFamily::PairFloatAdd) {
         const unsigned width = (size & 1) ? 64 : 32;
         const auto a = state.v[op.rn];
-        state.v[op.rd] = {BoundFPArithmetic<jit>(state, width, FPOp::Add, Element(a, width, 0), Element(a, width, 1), 0,
-                                                 Nearest, false),
-                          0};
+        state.v[op.rd] = {
+            FPArithmetic(state, width, FPOp::Add, Element(a, width, 0), Element(a, width, 1), 0, Nearest, false), 0};
         valid = true;
     } else if constexpr (family == VectorFamily::ModifiedImmediate) {
         valid = VectorModifiedImmediate(state, op, q, u);

@@ -31,8 +31,8 @@ struct RunFrame {
     uintptr_t exit_link = 0;
     uint64_t exit_target = 0;
     IndirectBranchCache* indirect_targets = memory.indirect_targets;
-#if FIBERCPU_LLVM_JIT
-    const BasicBlock* llvm_hot_block = nullptr;
+#if FIBERCPU_AARCH64_JIT
+    const BasicBlock* jit_hot_block = nullptr;
 #endif
 
     void SetExitLink(uint64_t* link, bool indirect = false) {
@@ -105,17 +105,17 @@ inline int64_t ReturnFromBlock(State& state, const DecodedOp* current, int64_t i
     return instr_limit + state.last_block->inst_count() - current->GuestIndex() - int64_t(RetiresOnExit(step.reason));
 }
 
-#if FIBERCPU_LLVM_JIT
-A64_FORCE_INLINE void CountLLVMBlockEntry(State& state, const BasicBlock& block, BasicBlockChainPrefix chain) {
-    const auto count = chain.llvm_hot_count;
+#if FIBERCPU_AARCH64_JIT
+A64_FORCE_INLINE void CountJitBlockEntry(State& state, const BasicBlock& block, BasicBlockChainPrefix chain) {
+    const auto count = chain.jit_hot_count;
     if (!count) [[likely]]
         return;
     if (count > 1) {
-        block.header.chain.llvm_hot_count = count - 1;
+        block.header.chain.jit_hot_count = count - 1;
     } else [[unlikely]] {
-        auto& pending = state.active_run->llvm_hot_block;
+        auto& pending = state.active_run->jit_hot_block;
         if (!pending) {
-            block.header.chain.llvm_hot_count = 0;
+            block.header.chain.jit_hot_count = 0;
             pending = &block;
         }
     }
@@ -173,8 +173,8 @@ A64_FORCE_INLINE HandlerFunc TryChainBlock(State& state, const BasicBlock*& targ
 #endif
     state.last_block = target;
     instr_limit -= header.inst_count();
-#if FIBERCPU_LLVM_JIT
-    CountLLVMBlockEntry(state, *target, header.chain);
+#if FIBERCPU_AARCH64_JIT
+    CountJitBlockEntry(state, *target, header.chain);
 #endif
 #if defined(__clang__)
     __builtin_assume(header.entry != nullptr);

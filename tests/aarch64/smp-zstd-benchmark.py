@@ -111,7 +111,7 @@ def podish_build(args, fixture, jobs, label, trace=False):
     if trace:
         command.append("trace")
     environment = os.environ.copy()
-    for flag in ("FIBERCPU_LLVM_JIT_SCHEDULER_TRACE", "PODISH_QUIESCENCE_TRACE"):
+    for flag in ("FIBERCPU_ARM_JIT_TRACE", "PODISH_QUIESCENCE_TRACE"):
         environment.pop(flag, None)
     cpu_begin = cpu_seconds()
     started = time.monotonic()

@@ -64,19 +64,6 @@ A64_FORCE_INLINE StepResult ProbeAtomicOperation(State& state, const DecodedInst
             if (unmatched_store || mem::ArmNativeMemory(host, address))
                 return ExecuteNativeAtomic<action, T, order>(state, op, address, registers, host);
         }
-#if defined(FIBERCPU_LLVM_ARM_TEMPLATE)
-        else {
-            const auto binding = NativeAtomicBinding(op);
-            if (binding.bytes && (unmatched_store || mem::ArmNativeMemory(host, address))) {
-                return SelectAtomic<kind>(binding, [&]<NativeAtomic selected, class Word, unsigned Ordering> {
-                    if constexpr (selected != NativeAtomic::Generic)
-                        return ExecuteNativeAtomic<selected, Word, Ordering>(state, op, address, registers, host);
-                    else
-                        return StepResult{Stop::Replay};
-                });
-            }
-        }
-#endif
     }
     const HostAtomicTransfers memory{state, readable, writable};
 #else

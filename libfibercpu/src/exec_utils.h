@@ -5,6 +5,7 @@
 #include "common.h"
 #include "decoder.h"
 #include "instruction_kernel_spec.h"
+#include "ops/builder_scalar_native.h"
 #include "state.h"
 
 namespace fiberish {
@@ -1007,33 +1008,28 @@ FORCE_INLINE T AluXor(EmuState* state, uint64_t& flags_cache, T dest, T src) {
 // Shift / Rotate
 // ------------------------------------------------------------------------------------------------
 
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluShl(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
-    if (count == 0) return dest;
-    count &= 0x1F;
-    if (count == 0) return dest;
+template <i386::builder::Shift operation, typename T, bool UpdateFlags>
+FORCE_INLINE T AluShift(uint64_t& flags_cache, T dest, uint8_t count) {
+    using namespace i386::builder;
+    constexpr NativeScalarBuilder b;
+    constexpr unsigned width = sizeof(T) * 8;
+    const auto amount = MaskShiftCount(b, count);
+    if (amount == 0) return dest;
 
-    // Widen before shifting: narrow unsigned operands otherwise promote to
-    // signed int, and counts above the operand width must not underflow the
-    // carry-bit index. CF is undefined for SHL counts >= the operand width.
-    uint32_t width = sizeof(T) * 8;
-    uint64_t bits = static_cast<std::make_unsigned_t<T>>(dest);
-    bool cf = count <= width && ((bits >> (width - count)) & 1);
-
-    T res = static_cast<T>(bits << count);
-
+    const auto value = static_cast<uint32_t>(static_cast<std::make_unsigned_t<T>>(dest));
+    const auto result = BuildShiftResult<operation>(b, width, value, amount);
     if constexpr (UpdateFlags) {
-        ClearArithmeticFlags(flags_cache);
-        AssignZF(flags_cache, res == 0);
-        AssignSF(flags_cache, ((res >> (width - 1)) & 1) != 0);
-        AssignCF(flags_cache, cf);
-        if (count == 1) {
-            bool msb_res = (res >> (width - 1)) & 1;
-            AssignOF(flags_cache, msb_res != cf);
+        if constexpr (!Rotate<operation>) {
+            ClearArithmeticFlags(flags_cache);
+            AssignZF(flags_cache, result == 0);
+            AssignSF(flags_cache, (result >> (width - 1)) != 0);
+            SetParityState(flags_cache, static_cast<uint8_t>(result));
         }
-        SetParityState(flags_cache, static_cast<uint8_t>(res));
+        const auto carry = BuildShiftCarry<operation>(b, width, value, amount, result);
+        AssignCF(flags_cache, carry != 0);
+        if (amount == 1) AssignOF(flags_cache, BuildShiftOverflow<operation>(b, width, value, result, carry) != 0);
     }
-    return res;
+    return static_cast<T>(result);
 }
 
 template <typename T>
@@ -1057,90 +1053,14 @@ struct RightShiftResultFlags {
 // The caller has already masked the count and ruled out zero.
 template <typename T>
 FORCE_INLINE RightShiftResultFlags<T> CalculateRightShift(T dest, uint8_t count) {
-    return {static_cast<T>(dest >> count), ((dest >> (count - 1)) & 1) != 0,
-            count == 1 && ((dest >> (sizeof(T) * 8 - 1)) & 1) != 0};
-}
-
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluShr(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
-    count &= 0x1F;
-    if (count == 0) return dest;
-    const auto flags = CalculateRightShift(dest, count);
-    if constexpr (UpdateFlags) flags.Pack(flags_cache, flags.IsZero());
-    return flags.result;
-}
-
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluSar(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
-    if (count == 0) return dest;
-    count &= 0x1F;
-    if (count == 0) return dest;
-
-    // Arithmetic Shift
-    using ST = std::make_signed_t<T>;
-    ST sdest = (ST)dest;
-    ST sres = sdest >> count;
-    T res = (T)sres;
-
-    // Once all original bits have left the operand, SAR keeps shifting out
-    // the replicated sign bit. Unlike SHL/SHR, CF is defined in this case.
-    uint32_t width = sizeof(T) * 8;
-    bool cf = count >= width ? sdest < 0 : ((dest >> (count - 1)) & 1) != 0;
-
-    if constexpr (UpdateFlags) {
-        ClearArithmeticFlags(flags_cache);
-        AssignZF(flags_cache, res == 0);
-        AssignSF(flags_cache, ((res >> (sizeof(T) * 8 - 1)) & 1) != 0);
-        AssignCF(flags_cache, cf);
-        SetParityState(flags_cache, static_cast<uint8_t>(res));
-    }
-    return res;
-}
-
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluRol(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
+    using namespace i386::builder;
+    constexpr NativeScalarBuilder b;
     constexpr unsigned width = sizeof(T) * 8;
-    uint8_t masked_count = count & 0x1F;
-    if (masked_count == 0) return dest;
-
-    // A full byte/word turn preserves the value but still updates CF.
-    T res = std::rotl(dest, masked_count);
-
-    if constexpr (UpdateFlags) {
-        // SF/ZF/PF/AF are untouched, including any deferred parity state.
-        bool cf = (res & 1) != 0;
-        AssignCF(flags_cache, cf);
-
-        // OF is defined only when the masked (not modulo-width) count is 1.
-        if (masked_count == 1) {
-            bool msb = (res >> (width - 1)) & 1;
-            AssignOF(flags_cache, msb != cf);
-        }
-    }
-    return res;
-}
-
-template <typename T, bool UpdateFlags = true>
-FORCE_INLINE T AluRor(EmuState* state, uint64_t& flags_cache, T dest, uint8_t count) {
-    constexpr unsigned width = sizeof(T) * 8;
-    uint8_t masked_count = count & 0x1F;
-    if (masked_count == 0) return dest;
-
-    T res = std::rotr(dest, masked_count);
-
-    if constexpr (UpdateFlags) {
-        // CF: MSB of result
-        bool cf = (res >> (width - 1)) & 1;
-        AssignCF(flags_cache, cf);
-
-        // SF/ZF/PF/AF are preserved; OF is undefined for masked counts > 1.
-        if (masked_count == 1) {
-            bool msb = (res >> (width - 1)) & 1;
-            bool smsb = (res >> (width - 2)) & 1;
-            AssignOF(flags_cache, msb != smsb);
-        }
-    }
-    return res;
+    const auto value = static_cast<uint32_t>(dest);
+    const auto result = BuildShiftResult<Shift::Shr>(b, width, value, count);
+    const auto carry = BuildShiftCarry<Shift::Shr>(b, width, value, count, result);
+    return {static_cast<T>(result), carry != 0,
+            count == 1 && BuildShiftOverflow<Shift::Shr>(b, width, value, result, carry) != 0};
 }
 
 template <typename T, bool UpdateFlags = true>

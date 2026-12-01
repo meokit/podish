@@ -9,6 +9,7 @@
 #include "../ops.h"
 #include "../ops_helpers_template.h"
 #include "../state.h"
+#include "builder_data_native.h"
 
 namespace fiberish {
 
@@ -20,29 +21,20 @@ enum class Group1Immediate { Byte, OperandWidth, SignExtendedByte };
 
 template <typename T, Group1Immediate Immediate, FlagsSpec Flags, GroupOpSpec SubOp, RmOperandSpec Rm>
 FORCE_INLINE LogicFlow OpGroup1_T_Internal(LogicFuncParams) {
+    using namespace i386::builder;
     constexpr auto form = Rm == RmOperandSpec::Dynamic ? AddrModeSpec::Dynamic : AddrModeSpec::ModReg;
-    const bool register_operand = OperandIsReg<form>(operand_modrm);
     const uint8_t rm = Rm >= RmOperandSpec::Reg0 && Rm <= RmOperandSpec::Reg7
                            ? uint8_t(Rm) - uint8_t(RmOperandSpec::Reg0)
                            : operand_modrm & 7;
-    T dest;
-    uint32_t address = 0;
-    if (register_operand) {
-        dest = ReadRegGeneric<T>(state, gpr, rm);
-    } else {
-        // The read either completes or restarts the instruction. Reuse the
-        // address for writeback once the read has completed.
-        address = ComputeLinearAddress(state, gpr, op);
-        const auto res = ReadMem<T, OpOnTLBMiss::Restart>(state, gpr, address, utlb, op);
-        if (!res) return LogicFlow::RestartMemoryOp;
-        dest = *res;
-    }
-
-    auto src = static_cast<T>(imm);
-    if constexpr (Immediate == Group1Immediate::SignExtendedByte) src = static_cast<T>(static_cast<int8_t>(imm));
-
-    return Helper_Group1<T, Flags != FlagsSpec::Dead, SubOp>(state, gpr, op, operand_modrm, flags_cache, dest, src,
-                                                             utlb, register_operand, rm, address);
+    const uint8_t bound_modrm = (operand_modrm & 0xf8) | rm;
+    NativeAluBuilder<T, Flags != FlagsSpec::Dead, form, true> builder{state,       op,  utlb,       gpr,
+                                                                      flags_cache, imm, bound_modrm};
+    const auto left = builder.template Read<AluOperand::Rm, AluInput::Destination>();
+    if (!left) return builder.ReadFailed();
+    T right = static_cast<T>(imm);
+    if constexpr (Immediate == Group1Immediate::SignExtendedByte) right = static_cast<T>(static_cast<int8_t>(imm));
+    return VisitBinaryAlu(GroupOperation<SubOp>(operand_modrm), FinishNativeRmAlu{builder, *left, right},
+                          LogicFlow::ExitOnCurrentEIP);
 }
 
 template <Group1Immediate Immediate, FlagsSpec Flags = FlagsSpec::Dynamic, GroupOpSpec SubOp = GroupOpSpec::Dynamic,
@@ -111,11 +103,24 @@ FORCE_INLINE LogicFlow OpGroup4_Eb_Internal(LogicFuncParams) {
 
 template <typename T, bool UpdateFlags, GroupOpSpec FixedSubOp = GroupOpSpec::Dynamic>
 FORCE_INLINE LogicFlow OpGroup5_Ev_T_Internal(LogicFuncParams) {
+    if constexpr (FixedSubOp != GroupOpSpec::Ext0 && FixedSubOp != GroupOpSpec::Ext1) {
+        namespace b = i386::builder;
+        b::NativeIndirectControlBuilder builder{{state, gpr, op, utlb}, branch};
+        const b::ModRmOperand source{operand_modrm};
+        switch (GroupOperation<FixedSubOp>(operand_modrm)) {
+            case 2:
+                return b::BuildCallIndirect<T>(builder, source, [&] { return GetCallReturnEip(state, op); });
+            case 4:
+                return b::BuildJumpIndirect<T>(builder, source);
+            case 6:
+                return b::BuildPush<T>(builder, source);
+        }
+    }
+
     const ModRMRmwOperand<> operand(state, gpr, op, operand_modrm);
     const auto value = operand.Read<T, OpOnTLBMiss::BlockingRestartable>(state, gpr, op, utlb);
     if (!value) return LogicFlow::ExitOnCurrentEIP;
-    return Helper_Group5<T, UpdateFlags, FixedSubOp>(state, gpr, op, operand_modrm, operand, flags_cache, *value, utlb,
-                                                     branch);
+    return Helper_Group5<T, UpdateFlags, FixedSubOp>(state, gpr, op, operand_modrm, operand, flags_cache, *value, utlb);
 }
 
 template <typename T, bool UpdateFlags, GroupOpSpec FixedSubOp>
@@ -200,24 +205,18 @@ FORCE_INLINE LogicFlow OpPrefetch(LogicFuncParams) {
 }
 
 FORCE_INLINE LogicFlow OpCdq(LogicFuncParams) {
-    uint32_t eax = gpr.GetReg(state, EAX);
-    uint32_t edx = ((int32_t)eax < 0) ? 0xFFFFFFFF : 0;
-    gpr.SetReg(state, EDX, edx);
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    if (OperandIs16<OpsizeSpec::Dynamic>(op)) return b::BuildSignFillAccumulator<uint16_t>(builder);
+    return b::BuildSignFillAccumulator<uint32_t>(builder);
 }
 
 template <OpsizeSpec Size = OpsizeSpec::Dynamic, class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpCwde_Internal(LogicFuncParams, const Operands& operands = {}) {
-    if (OperandIs16<Size>(op, operands)) {
-        int8_t val = (int8_t)gpr.GetReg(state, EAX);
-        uint32_t current = gpr.GetReg(state, EAX);
-        uint32_t res = (current & 0xFFFF0000) | (uint16_t)(int16_t)val;
-        gpr.SetReg(state, EAX, res);
-    } else {
-        int16_t val = (int16_t)gpr.GetReg(state, EAX);
-        gpr.SetReg(state, EAX, (uint32_t)(int32_t)val);
-    }
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder builder{state, gpr, op, utlb};
+    if (OperandIs16<Size>(op, operands)) return b::BuildSignExtendAccumulator<int8_t, uint16_t>(builder);
+    return b::BuildSignExtendAccumulator<int16_t, uint32_t>(builder);
 }
 
 FORCE_INLINE LogicFlow OpCwde(LogicFuncParams) { return OpCwde_Internal<>(LogicPassParams); }

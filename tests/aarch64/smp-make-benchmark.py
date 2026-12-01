@@ -74,7 +74,7 @@ else:
 
 def run(cli, args, script, mounts, vcpus, jobs, artifact):
     env = os.environ.copy()
-    env.pop("FIBERCPU_LLVM_JIT_SCHEDULER_TRACE", None)
+    env.pop("FIBERCPU_ARM_JIT_TRACE", None)
     if args.rootfs:
         source_arguments = ["--rootfs", str(args.rootfs)]
         image = []

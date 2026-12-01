@@ -14,7 +14,7 @@
 #include <filesystem>
 #include "jit/llvm_block_jit.h"
 #endif
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT
+#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || FIBERCPU_AARCH64_JIT
 #include "jit/executable_arena.h"
 #endif
 
@@ -193,7 +193,13 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
             return fail("WeightedProfileSamePage requires WeightedProfilePath");
     }
 
-    const bool llvm_requested = (options->jit_mode && options->jit_mode != JitMode::Off) || options->hot_threshold ||
+    const auto mode = options->jit_mode.value_or(JitMode::Off);
+#if FIBERCPU_AARCH64_JIT
+    const bool direct_options = mode == JitMode::Off || mode == JitMode::Exact || mode == JitMode::Region;
+#else
+    constexpr bool direct_options = false;
+#endif
+    const bool llvm_requested = (!direct_options && (mode != JitMode::Off || options->hot_threshold)) ||
                                 shared.workers || shared.pipeline || shared.fold_operand_loads;
 #if FIBERCPU_LLVM_JIT
     if (llvm_requested && !LLVMBlockJitSupported())
@@ -213,8 +219,8 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
         if (!ConfigureLLVMBlockJit(shared, diagnostic)) return fail(diagnostic);
     }
 #else
-    if (llvm_requested) return fail("LLVM CPU options require a build with LLVM block JIT");
-#if FIBERCPU_DYNAMIC_OPERANDS
+    if (llvm_requested) return fail("Requested CPU options require the IA-32 LLVM JIT or the AArch64 direct JIT");
+#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_AARCH64_JIT
     if (shared.arena_bytes && !ExecutableArena::Shared(shared.arena_bytes))
         return fail("JitArenaSize conflicts with the existing arena or could not be allocated");
 #else

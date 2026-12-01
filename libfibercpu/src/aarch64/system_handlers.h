@@ -117,15 +117,9 @@ A64_FORCE_INLINE bool ProbeZeroCacheLine(State& state, unsigned rd, const HotReg
                                          const mem::SoftTlb* tlb A64_UTLB_REF_PARAMS) {
     const auto address = registers.Read(rd, 64) & ~uint64_t{ZeroBlockBytes - 1};
     uint8_t* data = nullptr;
-#if FIBERCPU_AARCH64_SMP && defined(FIBERCPU_LLVM_ARM_TEMPLATE)
-    bool shared_memory = false;
-    if (!ProbeDataTlb<true>(state, address, ZeroBlockBytes, tlb A64_UTLB_ARGS, data, &shared_memory))
-        return false;
-#else
     [[maybe_unused]] constexpr bool shared_memory = shared_only;
     constexpr auto access = shared_only ? TlbAccess::Any : TlbAccess::Direct;
     if (!ProbeDataTlb<true, false, access>(state, address, ZeroBlockBytes, tlb A64_UTLB_ARGS, data)) return false;
-#endif
 #if FIBERCPU_AARCH64_SMP
     if (shared_memory) [[unlikely]] {
         constexpr std::array<uint8_t, ZeroBlockBytes> zero{};

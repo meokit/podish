@@ -5,6 +5,7 @@
 #include "../dispatch.h"
 #include "../exec_utils.h"
 #include "../ops.h"
+#include "builder_multiply_native.h"
 
 namespace fiberish {
 
@@ -13,9 +14,8 @@ enum class ImulSource { Register, OperandWidthImmediate, SignedByteImmediate };
 template <typename T, ImulSource Source, AddrModeSpec Form, FlagsSpec Flags>
 FORCE_INLINE LogicFlow OpImul_T(LogicFuncParams) {
     using Signed = std::make_signed_t<T>;
-    using Wide = std::conditional_t<sizeof(T) == 2, int32_t, int64_t>;
     const uint8_t reg = (operand_modrm >> 3) & 7;
-    const Signed lhs = [&]() -> Signed {
+    const Signed lhs = [&]() FIBERCPU_BUILDER_INLINE -> Signed {
         if constexpr (Source == ImulSource::Register) return static_cast<Signed>(gpr.GetReg(state, reg));
         if constexpr (Source == ImulSource::SignedByteImmediate) return static_cast<int8_t>(imm);
         return static_cast<Signed>(imm);
@@ -23,15 +23,10 @@ FORCE_INLINE LogicFlow OpImul_T(LogicFuncParams) {
     const auto rhs = ReadModRM<T, OpOnTLBMiss::Restart, 1, Form>(state, gpr, op, operand_modrm, utlb);
     if (!rhs) return LogicFlow::RestartMemoryOp;
 
-    const Wide product = static_cast<Wide>(lhs) * static_cast<Signed>(*rhs);
-    const T result = static_cast<T>(product);
-    WriteRegGeneric<T>(state, gpr, reg, result);
-    if constexpr (Flags != FlagsSpec::Dead) {
-        if (product != static_cast<Signed>(result))
-            SetFlagBits(flags_cache, OF_MASK | CF_MASK);
-        else
-            ClearFlagBits(flags_cache, OF_MASK | CF_MASK);
-    }
+    using namespace i386::builder;
+    NativeMultiplyBuilder<T> builder{state, gpr, flags_cache, reg};
+    BuildMultiply<true, ProductTarget::Register>(builder, static_cast<T>(lhs), *rhs, sizeof(T) * 8,
+                                                 Flags != FlagsSpec::Dead);
     return LogicFlow::Continue;
 }
 

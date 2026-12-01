@@ -516,11 +516,11 @@ bool ExactIntegerToDoubleEnvironment() {
     using namespace fiberish::aarch64::detail;
     const auto read_host_environment = [] {
         std::array<uint64_t, 2> result{};
-        asm volatile("mrs %0, fpcr\n\tmrs %1, fpsr" : "=r"(result[0]), "=r"(result[1]) :: "memory");
+        asm volatile("mrs %0, fpcr\n\tmrs %1, fpsr" : "=r"(result[0]), "=r"(result[1])::"memory");
         return result;
     };
     const auto write_host_environment = [](uint64_t control, uint64_t flags) {
-        asm volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"(control), "r"(flags) : "memory");
+        asm volatile("msr fpcr, %0\n\tmsr fpsr, %1" ::"r"(control), "r"(flags) : "memory");
     };
     const auto saved = read_host_environment();
     const auto passed = [&] {
@@ -545,30 +545,36 @@ bool ExactIntegerToDoubleEnvironment() {
                 IntToFP(state, 64, Limit, 64, false, 0) != 0x4340000000000000ULL ||
                 IntToFP(state, 64, uint64_t{0} - Limit, 64, false, 64) != 0xbf40000000000000ULL ||
                 IntToFP(state, 64, minus_one, 64, false, 0) != 0xbff0000000000000ULL ||
-                IntToFP(state, 64, minimum, 64, false, 0) != 0xc3e0000000000000ULL ||
-                state.fpsr != GuestSticky || read_host_environment() != host) return false;
+                IntToFP(state, 64, minimum, 64, false, 0) != 0xc3e0000000000000ULL || state.fpsr != GuestSticky ||
+                read_host_environment() != host)
+                return false;
 
             state.fpsr = 0;
             if (IntToFP(state, 64, Limit + 1, 64, false, 0) !=
                     (0x4340000000000000ULL | unsigned((mode & 3) == PlusInf)) ||
-                state.fpsr != FPInexact || read_host_environment() != host) return false;
+                state.fpsr != FPInexact || read_host_environment() != host)
+                return false;
             state.fpsr = 0;
             if (IntToFP(state, 64, uint64_t{0} - Limit - 1, 64, false, 0) !=
                     (0xc340000000000000ULL | unsigned((mode & 3) == MinusInf)) ||
-                state.fpsr != FPInexact || read_host_environment() != host) return false;
+                state.fpsr != FPInexact || read_host_environment() != host)
+                return false;
             state.fpsr = 0;
             const auto expected = (mode & 2) ? 0x43efffffffffffffULL : 0x43f0000000000000ULL;
-            if (IntToFP(state, 64, UINT64_MAX, 64, true, 0) != expected ||
-                state.fpsr != FPInexact || read_host_environment() != host) return false;
+            if (IntToFP(state, 64, UINT64_MAX, 64, true, 0) != expected || state.fpsr != FPInexact ||
+                read_host_environment() != host)
+                return false;
 
             state.fpcr |= 1u << 25;
             state.fpsr = 0;
-            if (FPConvert(state, 32, 64, 0x7f800001) != 0x7ff8000000000000ULL ||
-                state.fpsr != FPInvalid || read_host_environment() != host) return false;
+            if (FPConvert(state, 32, 64, 0x7f800001) != 0x7ff8000000000000ULL || state.fpsr != FPInvalid ||
+                read_host_environment() != host)
+                return false;
             state.fpsr = 0;
             const bool flush = (mode & 4) != 0;
             if (FPConvert(state, 32, 64, 1) != (flush ? 0 : 0x36a0000000000000ULL) ||
-                state.fpsr != (flush ? FPInputDenormal : 0) || read_host_environment() != host) return false;
+                state.fpsr != (flush ? FPInputDenormal : 0) || read_host_environment() != host)
+                return false;
         }
         return true;
     }();
@@ -1154,6 +1160,37 @@ bool StackPointerAndZeroRegisterRoles() {
            state.x[1] == 0x1010;
 }
 
+bool StackTransferAfterSpUpdate() {
+#if FIBERCPU_AARCH64_TAIL_DISPATCH
+    constexpr uint64_t Data = 0x410000;
+    Backing backing;
+    backing.Code(Base, {0x910043ff, 0xf94003e2, 0xf90007e1, 0xd4000001});
+    std::array<uint8_t, Page> data{};
+    detail::WriteLittle(data.data() + 32, uint64_t{0x1234});
+    fiberish::mem::SoftTlb tlb;
+    const auto tag = ArmPageTag(Data);
+    const auto index = tag & fiberish::mem::TLB_INDEX_MASK;
+    tlb.read_tlb[index] = tlb.write_tlb[index] = {
+        fiberish::mem::PackMicroTlbTags(tag, tag),
+        reinterpret_cast<uintptr_t>(data.data()) - Data,
+    };
+    auto memory = backing.Callbacks();
+    memory.data_tlb = &tlb;
+    memory.read = nullptr;
+    memory.write = nullptr;
+    State state;
+    state.pc = Base;
+    state.sp = Data + 16;
+    state.x[1] = 0x4321;
+    const auto result = Run(state, memory, 4);
+    return result.reason == Stop::Syscall && result.executed == 4 && state.sp == Data + 32 && state.x[2] == 0x1234 &&
+           detail::ReadLittle<uint64_t>(data.data() + 40) == 0x4321 &&
+           detail::ReadLittle<uint64_t>(data.data() + 24) == 0;
+#else
+    return true;
+#endif
+}
+
 bool PinnedOperandClassification() {
     using namespace fiberish::aarch64::detail;
     uint32_t pins = 0;
@@ -1393,7 +1430,8 @@ template <uint32_t... Words>
 A64_FORCE_INLINE StepResult CountingBakedLogic(State& state, const detail::DecodedOp*& current A64_UTLB_REF_PARAMS,
                                                uint32_t& flags_cache A64_HOT_PIN_REF) {
     ++static_cast<Backing*>(state.active_run->memory.context)->sequences;
-    return detail::BakedLogic<false, 0, false, Words...>(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS);
+    return detail::BakedLogic<false, 0, false, Words...>(state, current A64_UTLB_ARGS,
+                                                         flags_cache A64_HANDLER_PIN_ARGS);
 }
 
 bool FusedLoadRefetch() {
@@ -1475,7 +1513,8 @@ bool FusedLoadReplay() {
             return nullptr;
         *matched = 3;
 #if FIBERCPU_AARCH64_SMP
-        if constexpr (shared) return SharedBakedFusion<Prefix, Load, Observe>.Select(dead, 3);
+        if constexpr (shared)
+            return SharedBakedFusion<Prefix, Load, Observe>.Select(dead, 3);
 #endif
         return BindBakedFusion<Prefix, Load, Observe>(dead);
     };
@@ -1508,7 +1547,8 @@ bool FusedLoadReplay() {
     fiberish::mem::SoftTlb tlb;
     auto tag = ArmPageTag(HotData);
 #if FIBERCPU_AARCH64_SMP
-    if constexpr (shared) tag |= fiberish::mem::ArmSharedAccessBit;
+    if constexpr (shared)
+        tag |= fiberish::mem::ArmSharedAccessBit;
 #endif
     tlb.read_tlb[(HotData >> fiberish::mem::PAGE_SHIFT) & fiberish::mem::TLB_INDEX_MASK] = {
         fiberish::mem::PackMicroTlbTags(tag, fiberish::mem::kInvalidMicroTlbTag),
@@ -1529,9 +1569,8 @@ bool FusedLoadReplay() {
         state.pc = Lead;
         state.x[AddressReg] = HotData + 1;
         const auto split = Run(state, memory, 4, profile);
-        if (split.reason != Stop::Budget || split.executed != 4 || state.x[Target] != 0 ||
-            state.x[Counter] != 1 || state.x[AddressReg] != HotData + 5 || state.x[Observer] != HotData + 5 ||
-            backing.sequences != 1)
+        if (split.reason != Stop::Budget || split.executed != 4 || state.x[Target] != 0 || state.x[Counter] != 1 ||
+            state.x[AddressReg] != HotData + 5 || state.x[Observer] != HotData + 5 || backing.sequences != 1)
             return false;
     }
 #endif
@@ -1569,7 +1608,7 @@ A64_FORCE_INLINE StepResult CountSharedBakedLoad(State& state, const detail::Dec
 bool SharedBakedResolverSwitch() {
     constexpr auto Start = Base + Page - 4;
     constexpr auto Data = Base + Page;
-    constexpr uint32_t Load = 0xb9400062;  // ldr w2, [x3]
+    constexpr uint32_t Load = 0xb9400062; // ldr w2, [x3]
     alignas(16) std::array<uint32_t, Page / sizeof(uint32_t)> data{42};
     fiberish::mem::SoftTlb tlb;
     tlb.fill_arm(Data, reinterpret_cast<fiberish::mem::HostAddr>(data.data()), fiberish::mem::Property::Read, true);
@@ -1583,7 +1622,8 @@ bool SharedBakedResolverSwitch() {
     auto baked = generic;
     baked.baked_shared_memory = true;
     baked.resolve = [](const DecodedInstruction& op, bool) -> detail::HandlerFunc {
-        if (op.word != Load) return nullptr;
+        if (op.word != Load)
+            return nullptr;
         return &detail::DispatchWrapper<CountSharedBakedLoad<Load>, detail::BakedPolicy<0, Load>()>;
     };
     for (const auto* profile : {&baked, &generic, &baked}) {
@@ -1592,8 +1632,7 @@ bool SharedBakedResolverSwitch() {
         state.pc = Start;
         state.x[3] = Data;
         const auto result = Run(state, memory, 1, *profile);
-        if (result.reason != Stop::Budget || result.executed != 1 || state.x[2] != 42 ||
-            backing.sequences != expected)
+        if (result.reason != Stop::Budget || result.executed != 1 || state.x[2] != 42 || backing.sequences != expected)
             return false;
     }
     return true;
@@ -2622,6 +2661,7 @@ int main() {
         {"compare and conditional branch preserve flags and budget boundaries", CompareBranchPair()},
         {"baked compare branch suffix preserves flags at a successor fault", BakedCompareBranchSuffix()},
         {"SP remains distinct from XZR across threaded writes", StackPointerAndZeroRegisterRoles()},
+        {"stack TLB transfers see a preceding SP update", StackTransferAfterSpUpdate()},
         {"decoded pin operands and compare-branch handler selection", PinnedOperandClassification()},
         {"generic BL and BLR publish their implicit link register writes", GenericLinkRegisterWrites()},
 #if FIBERCPU_AARCH64_TAIL_DISPATCH

@@ -80,9 +80,7 @@ inline uint64_t ReadTransferElement(const uint8_t* data, unsigned width) {
     }
 }
 
-inline uint64_t ReadElement(const uint8_t* data, unsigned width) {
-    return ReadTransferElement<false>(data, width);
-}
+inline uint64_t ReadElement(const uint8_t* data, unsigned width) { return ReadTransferElement<false>(data, width); }
 
 template <bool atomic>
 inline void WriteTransferElement(uint8_t* data, unsigned width, uint64_t value) {
@@ -139,7 +137,7 @@ enum class TlbAccess { Any, Direct, SharedNative, SharedNativeScalar };
 template <bool write, bool full_tlb_tag = false, TlbAccess access = TlbAccess::Any>
 A64_MEMORY_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_t address, unsigned size,
                                     const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS, uint8_t*& data,
-                                    [[maybe_unused]] bool* shared_memory = nullptr) {
+                                    [[maybe_unused]] bool* shared_memory = nullptr, bool naturally_aligned = false) {
 #ifdef ENABLE_TLB_STATS
     auto* stats = state.active_run ? state.active_run->memory.stats : nullptr;
     if (stats) ++(write ? stats->total_writes : stats->total_reads);
@@ -152,14 +150,14 @@ A64_MEMORY_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_
             // bytes. With its power-of-two width, alignment prevents a page crossing.
             return (address & (~(mem::ArmTaskSize - 1) | (size - 1))) == 0;
         } else {
-            return (full_address_tag || address < mem::ArmTaskSize) && (address & PageMask) <= PageBytes - size;
+            return (full_address_tag || address < mem::ArmTaskSize) &&
+                   (naturally_aligned || (address & PageMask) <= PageBytes - size);
         }
     }();
     if (valid_address) [[likely]] {
         const auto tag = mem::ArmPageTag(address);
         const auto matches = [&](uint32_t encoded) {
-            if constexpr (shared_native)
-                return encoded == (tag | mem::ArmSharedAccessBit);
+            if constexpr (shared_native) return encoded == (tag | mem::ArmSharedAccessBit);
             const auto stored = access == TlbAccess::Direct ? encoded : mem::ArmTlbPageTag(encoded);
             if constexpr (full_tlb_tag) {
                 static_assert(((mem::ArmTaskSize - 1) >> mem::PAGE_SHIFT) <= INT32_MAX);
@@ -276,13 +274,8 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstru
     if constexpr (literal) {
         address = literal_address;
     } else {
-        uint64_t base;
-        if (op.rn == 31) {
-            base = state.sp;
-            if (base & 15) return Alignment(base, access);
-        } else {
-            base = ReadTransferRegister<touches_pin>(state, op.rn, false, pinned);
-        }
+        const auto base = ReadTransferRegister<touches_pin>(state, op.rn, true, pinned);
+        if (op.rn == 31 && (base & 15)) return Alignment(base, access);
         if constexpr (kind == Kind::LoadStoreRegister) {
             const auto index = ReadTransferRegister<touches_pin>(state, op.rm, false, pinned);
             address = base + Extend(index, mode, shift, 64);
@@ -313,15 +306,25 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstru
     // before it simplifies away the unreachable uses of that input.
     auto* data = probe_only && atomic ? nullptr : storage.data();
     if constexpr (probe_only) {
-        constexpr auto tlb_access = atomic ? (pair ? TlbAccess::SharedNative : TlbAccess::SharedNativeScalar)
-                                           : TlbAccess::Direct;
+        constexpr auto tlb_access =
+            atomic ? (pair ? TlbAccess::SharedNative : TlbAccess::SharedNativeScalar) : TlbAccess::Direct;
+        // The SP check above proves 16-byte alignment. A displacement
+        // that preserves transfer-size alignment cannot cross a page.
+        bool naturally_aligned = false;
+        if constexpr (full_tlb_tag && !literal && kind != Kind::LoadStoreRegister) {
+            naturally_aligned = op.rn == 31 && size <= 16 && (mode == PostIndex || (op.immediate & (size - 1)) == 0);
+        }
         const bool hit = operation == Store
-                             ? ProbeDataTlb<true, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data)
-                             : ProbeDataTlb<false, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data);
-        if (!hit) [[unlikely]] return {Stop::Replay};
+                             ? ProbeDataTlb<true, full_tlb_tag, tlb_access>(
+                                   state, address, size, data_tlb A64_UTLB_ARGS, data, nullptr, naturally_aligned)
+                             : ProbeDataTlb<false, full_tlb_tag, tlb_access>(
+                                   state, address, size, data_tlb A64_UTLB_ARGS, data, nullptr, naturally_aligned);
+        if (!hit) [[unlikely]]
+            return {Stop::Replay};
 #if FIBERCPU_AARCH64_SMP
         if constexpr (atomic && pair) {
-            if (address & (bytes - 1)) [[unlikely]] return {Stop::Replay};
+            if (address & (bytes - 1)) [[unlikely]]
+                return {Stop::Replay};
         }
 #endif
     }
@@ -346,7 +349,8 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstru
             if (refetch && !ReadMemory(*memory, address, data, size)) return Fault(address, access);
         }
         LoadRegister<touches_pin, atomic>(state, data, op.rd, width, vector, operation, pinned);
-        if constexpr (pair) LoadRegister<touches_pin, atomic>(state, data + bytes, op.ra, width, vector, operation, pinned);
+        if constexpr (pair)
+            LoadRegister<touches_pin, atomic>(state, data + bytes, op.ra, width, vector, operation, pinned);
     }
     if (update_base) WriteTransferRegister<touches_pin>(state, op.rn, 64, writeback, true, pinned);
     return refetch ? StepResult{Stop::Refetch} : StepResult{};
@@ -603,9 +607,9 @@ inline StepResult ResolveAtomic(State& state, const Memory& memory, const Decode
     const unsigned size = op.width / 8 * (pair ? 2 : 1);
     const auto access = load ? Access::Read : Access::Write;
     if ((op.rn == 31 && (address & 15)) || (address & (size - 1))) return Alignment(address, access);
-    if (exclusive && (load ? (pair && op.rd == op.ra)
-                           : (op.rm != 31 && (op.rm == op.rd || (pair && op.rm == op.ra))) ||
-                                 (op.rn != 31 && op.rm == op.rn)))
+    if (exclusive &&
+        (load ? (pair && op.rd == op.ra)
+              : (op.rm != 31 && (op.rm == op.rd || (pair && op.rm == op.ra))) || (op.rn != 31 && op.rm == op.rn)))
         return Undefined(state.pc);
 
     void* host = nullptr;

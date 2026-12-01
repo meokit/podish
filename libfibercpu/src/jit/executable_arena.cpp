@@ -5,12 +5,16 @@
 #include <limits>
 #include <utility>
 
+#if FIBERCPU_AARCH64_JIT_X64 && !defined(__APPLE__)
+#include <asmjit/core/virt_mem.h>
+#else
 #include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
 #if FIBERCPU_LLVM_JIT
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
-#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -40,8 +44,7 @@ uint8_t* ReserveNearbyData(uint8_t* code, size_t capacity) {
         mach_vm_address_t candidate = address;
         // Do not pass VM_FLAGS_OVERWRITE. The reservation must fail if another
         // mapping occupies any part of this address range.
-        if (mach_vm_map(task, &candidate, capacity, 0, VM_FLAGS_FIXED,
-                        MEMORY_OBJECT_NULL, 0, false, VM_PROT_NONE,
+        if (mach_vm_map(task, &candidate, capacity, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0, false, VM_PROT_NONE,
                         VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_DEFAULT) != KERN_SUCCESS)
             return nullptr;
         return reinterpret_cast<uint8_t*>(candidate);
@@ -89,7 +92,7 @@ uint8_t* ReserveNearbyData(uint8_t* code, size_t capacity) {
 }  // namespace
 
 ExecutableArena::Region::Region(std::shared_ptr<ExecutableArena> arena, Pool& pool, size_t offset, size_t size,
-                               Lifetime lifetime)
+                                Lifetime lifetime)
     : arena_(std::move(arena)), pool_(pool), offset_(offset), size_(size), lifetime_(lifetime) {}
 
 ExecutableArena::Region::~Region() {
@@ -102,8 +105,13 @@ ExecutableArena::ExecutableArena(uint8_t* code, uint8_t* data, size_t capacity)
 }
 
 ExecutableArena::~ExecutableArena() {
+#if FIBERCPU_AARCH64_JIT_X64 && !defined(__APPLE__)
+    asmjit::VirtMem::DualMapping mapping{code_.base, code_.writable};
+    (void)asmjit::VirtMem::release_dual_mapping(mapping, capacity_);
+#else
     if (data_.base) munmap(data_.base, capacity_);
     munmap(code_.base, capacity_);
+#endif
 }
 
 std::shared_ptr<ExecutableArena> ExecutableArena::Shared(size_t requested_bytes) {
@@ -118,14 +126,31 @@ std::shared_ptr<ExecutableArena> ExecutableArena::Shared(size_t requested_bytes)
         return state.instance;
     }
 
-    if (!pthread_jit_write_protect_supported_np()) return {};
     const size_t capacity = rounded ? rounded : kDefaultArenaBytes;
+#if FIBERCPU_AARCH64_JIT_X64 && !defined(__APPLE__)
+    asmjit::VirtMem::DualMapping mapping{};
+    if (asmjit::VirtMem::alloc_dual_mapping(asmjit::Out(mapping), capacity, asmjit::VirtMem::MemoryFlags::kAccessRWX) !=
+        asmjit::Error::kOk)
+        return {};
+    if (mprotect(mapping.rx, capacity, PROT_NONE) != 0) {
+        (void)asmjit::VirtMem::release_dual_mapping(mapping, capacity);
+        return {};
+    }
+    state.instance =
+        std::shared_ptr<ExecutableArena>(new ExecutableArena(static_cast<uint8_t*>(mapping.rx), nullptr, capacity));
+    state.instance->code_.writable = static_cast<uint8_t*>(mapping.rw);
+#else
+#if !FIBERCPU_AARCH64_JIT_X64
+    if (!pthread_jit_write_protect_supported_np()) return {};
+#endif
 #if FIBERCPU_LLVM_JIT
     if (capacity > kMaxLLVMCapacity) return {};
 #endif
     const auto map_code = [capacity](void* hint) -> uint8_t* {
-        void* memory = mmap(hint, capacity, PROT_READ | PROT_WRITE | PROT_EXEC,
-                            MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        // A single virtual address lets Rosetta invalidate translated code
+        // when the x64 backend recycles space in this arena.
+        void* memory =
+            mmap(hint, capacity, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
         return memory == MAP_FAILED ? nullptr : static_cast<uint8_t*>(memory);
     };
     auto* code = map_code(nullptr);
@@ -145,6 +170,7 @@ std::shared_ptr<ExecutableArena> ExecutableArena::Shared(size_t requested_bytes)
     }
 #endif
     state.instance = std::shared_ptr<ExecutableArena>(new ExecutableArena(code, data, capacity));
+#endif
     return state.instance;
 }
 
@@ -175,6 +201,9 @@ std::unique_ptr<ExecutableArena::Region> ExecutableArena::Reserve(Pool& pool, si
     for (auto it = free_ranges.begin(); it != free_ranges.end(); ++it) {
         if (it->second < size) continue;
         const auto [offset, available] = *it;
+#if FIBERCPU_AARCH64_JIT_X64 && !defined(__APPLE__)
+        if (&pool == &code_ && mprotect(pool.base + offset, size, PROT_READ | PROT_EXEC) != 0) return {};
+#endif
         free_ranges.erase(it);
         if (available > size) free_ranges.emplace(offset + size, available - size);
         used_bytes_ += size;
@@ -191,6 +220,11 @@ bool ExecutableArena::FitsFreshGeneration(size_t code_bytes, size_t data_bytes) 
 }
 
 void ExecutableArena::Release(Pool& pool, size_t offset, size_t size, Lifetime lifetime) {
+#if FIBERCPU_AARCH64_JIT_X64 && !defined(__APPLE__)
+    // Retiring the executable view also invalidates translations that
+    // cannot observe writes made through the writable alias.
+    if (&pool == &code_ && mprotect(pool.base + offset, size, PROT_NONE) != 0) return;
+#endif
     if (&pool == &data_) {
         auto* address = pool.base + offset;
         mprotect(address, size, PROT_NONE);
@@ -216,10 +250,27 @@ void ExecutableArena::Release(Pool& pool, size_t offset, size_t size, Lifetime l
     free_ranges.emplace(offset, size);
 }
 
+#if FIBERCPU_AARCH64_JIT_X64 && !defined(__APPLE__)
+ScopedJitWrite::ScopedJitWrite() = default;
+ScopedJitWrite::~ScopedJitWrite() = default;
+
+void FlushJitInstructions(void* address, size_t bytes) { asmjit::VirtMem::flush_instruction_cache(address, bytes); }
+#elif FIBERCPU_AARCH64_JIT_X64
+ScopedJitWrite::ScopedJitWrite() {
+    if (pthread_jit_write_protect_supported_np()) pthread_jit_write_protect_np(0);
+}
+
+ScopedJitWrite::~ScopedJitWrite() {
+    if (pthread_jit_write_protect_supported_np()) pthread_jit_write_protect_np(1);
+}
+
+void FlushJitInstructions(void* address, size_t bytes) { sys_icache_invalidate(address, bytes); }
+#else
 ScopedJitWrite::ScopedJitWrite() { pthread_jit_write_protect_np(0); }
 
 ScopedJitWrite::~ScopedJitWrite() { pthread_jit_write_protect_np(1); }
 
 void FlushJitInstructions(void* address, size_t bytes) { sys_icache_invalidate(address, bytes); }
+#endif
 
 }  // namespace fiberish

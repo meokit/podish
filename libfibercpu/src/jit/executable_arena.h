@@ -14,6 +14,7 @@ class ExecutableArena final : public std::enable_shared_from_this<ExecutableAren
     struct Pool {
         uint8_t* base;
         std::map<size_t, size_t> free_ranges;
+        uint8_t* writable = nullptr;
     };
 
 public:
@@ -35,12 +36,12 @@ public:
         Region(const Region&) = delete;
         Region& operator=(const Region&) = delete;
         uint8_t* Data() const { return pool_.base + offset_; }
+        uint8_t* WritableData() const { return (pool_.writable ? pool_.writable : pool_.base) + offset_; }
         size_t Size() const { return size_; }
 
     private:
         friend class ExecutableArena;
-        Region(std::shared_ptr<ExecutableArena> arena, Pool& pool, size_t offset, size_t size,
-               Lifetime lifetime);
+        Region(std::shared_ptr<ExecutableArena> arena, Pool& pool, size_t offset, size_t size, Lifetime lifetime);
 
         std::shared_ptr<ExecutableArena> arena_;
         Pool& pool_;

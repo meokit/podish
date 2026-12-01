@@ -106,10 +106,11 @@ def node_checksum(seed):
 
 def run(cli, args, image, command, trace):
     env = os.environ.copy()
-    env["FIBERCPU_LLVM_JIT_SCHEDULER_TRACE"] = str(trace)
+    env["FIBERCPU_ARM_JIT_TRACE"] = str(trace)
     jit_args = [f"-XX:JitMode={args.jit_mode}"]
     if args.jit_mode != "off":
-        jit_args += ["-XX:JitWorkers=2", "-XX:JitHotThreshold=32"]
+        env["FIBERCPU_ARM_FAST_SHARED"] = "1"
+        jit_args += ["-XX:JitHotThreshold=32"]
     started = time.monotonic()
     process = subprocess.run(
         cli + [
@@ -132,10 +133,9 @@ def run(cli, args, image, command, trace):
     print(f"{image} completed in {time.monotonic() - started:.2f}s")
     if args.jit_mode != "off":
         events = trace.read_text() if trace.is_file() else ""
-        worker = re.search(r"^worker_cpu_ns,([1-9]\d*)$", events, re.M)
-        if "arm_parallel_execute" not in events.splitlines() or not worker:
-            raise RuntimeError(f"{image} did not execute asynchronously compiled Podish LLVM code in a parallel slice")
-        print(f"Podish {args.jit_mode} LLVM code executed in a parallel slice, compiler worker CPU {worker[1]} ns")
+        if "arm_parallel_install" not in events.splitlines():
+            raise RuntimeError(f"{image} did not install AArch64 JIT code during a shared-memory slice")
+        print(f"Podish {args.jit_mode} JIT installed code during a shared-memory slice")
     return process.stdout
 
 

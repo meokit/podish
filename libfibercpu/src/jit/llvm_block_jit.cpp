@@ -10,22 +10,11 @@
 #if FIBERCPU_GUEST_I386
 #include "linked_block_cache_abi.h"
 #endif
-#if FIBERCPU_GUEST_AARCH64
-#include "aarch64/dispatch.h"
-#include "aarch64/softfloat_jit_helpers.h"
-#include "aarch64/system_handlers.h"
-#include "jit/llvm_arm_ir.h"
-#include "jit/llvm_arm_jit.h"
-#if FIBERCPU_AARCH64_SMP
-#include "mem/arm_shared_memory.h"
-#endif
-#endif
 
 #include <ankerl/unordered_dense.h>
 #include <algorithm>
 #include <atomic>
 #include <bit>
-#include <cfenv>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -73,10 +62,6 @@
 
 namespace fiberish {
 
-#if FIBERCPU_GUEST_AARCH64
-extern "C" uint64_t FiberArmReadCounter() noexcept { return aarch64::detail::ReadCounterValue(); }
-#endif
-
 #if FIBERCPU_GUEST_I386
 using RecipeWeights = ankerl::unordered_dense::map<std::string, uint64_t>;
 
@@ -94,9 +79,6 @@ struct WeightedProfile {
 namespace {
 
 FILE* JitSchedulerTrace();
-#if FIBERCPU_GUEST_AARCH64
-extern "C" void FiberArmJitTraceExecution(const aarch64::State* state);
-#endif
 
 #if FIBERCPU_GUEST_I386
 #include "llvm_block_bitcode.inc"
@@ -219,7 +201,8 @@ struct BlockKey {
 #endif
           operations(key.operations.begin(), key.operations.end()),
           operands(key.operands.begin(), key.operands.end()),
-          eips(key.eips.begin(), key.eips.end()) {}
+          eips(key.eips.begin(), key.eips.end()) {
+    }
 
     operator BlockKeyView() const {
         return BlockKeyView{exit, operations, operands, eips, uncompiled_ops}.WithParallelMemory(parallel_memory);
@@ -455,10 +438,6 @@ class BlockCompiler {
     ankerl::unordered_dense::map<std::string, CompiledPageRegion> compiled_regions_;
 #endif
 
-#if FIBERCPU_GUEST_AARCH64
-    ankerl::unordered_dense::map<std::string, std::vector<aarch64::detail::HandlerFunc>> compiled_arm_;
-    ankerl::unordered_dense::set<std::string> compiling_arm_;
-#endif
     uint64_t next_symbol_ = 0;
 
     unsigned failed_links_ = 0;
@@ -620,32 +599,6 @@ public:
 #endif
 #endif
 
-#if FIBERCPU_GUEST_AARCH64
-        bind("FiberArmJitRetry", &aarch64::detail::FiberArmJitRetry);
-        bind("FiberArmJitLeave", &aarch64::detail::FiberArmJitLeave);
-        bind("FiberArmResolveBranchTargetSlow", &aarch64::detail::ResolveBranchTargetSlow);
-        bind("FiberArmJitRefetch", &aarch64::detail::FiberArmJitRefetch);
-        bind("FiberArmReadCounter", &FiberArmReadCounter);
-        bind("FiberArmJitTraceExecution", &FiberArmJitTraceExecution);
-#if FIBERCPU_AARCH64_SMP
-        bind("FiberArmSharedLoadSlow", &mem::FiberArmSharedLoadSlow);
-        bind("FiberArmSharedStoreSlow", &mem::FiberArmSharedStoreSlow);
-        bind("FiberArmAtomicCompareExchange", &mem::FiberArmAtomicCompareExchange);
-#if defined(__x86_64__) || defined(_M_X64)
-        bind("FiberArmNativePairs", &mem::FiberArmNativePairs);
-#endif
-#endif
-#if FIBERCPU_AARCH64_SOFTFLOAT
-        bind("FiberArmSoftFloatArithmetic", &aarch64::detail::FiberArmSoftFloatArithmetic);
-        bind("FiberArmSoftFloatConvert", &aarch64::detail::FiberArmSoftFloatConvert);
-        bind("FiberArmSoftFloatIntToFP", &aarch64::detail::FiberArmSoftFloatIntToFP);
-#else
-        bind("feholdexcept", &std::feholdexcept);
-        bind("fesetenv", &std::fesetenv);
-        bind("fesetround", &std::fesetround);
-        bind("fetestexcept", &std::fetestexcept);
-#endif
-#endif
         if (auto error = (*engine)->getMainJITDylib().define(llvm::orc::absoluteSymbols(std::move(slow_paths)))) {
             llvm::consumeError(std::move(error));
             return;
@@ -745,69 +698,6 @@ public:
 
 #endif
 
-#if FIBERCPU_GUEST_AARCH64
-    std::vector<aarch64::detail::HandlerFunc> FindOrCompileArm(std::span<const arm_jit::Member> members, uint64_t epoch,
-                                                               arm_jit::MemoryMode memory,
-                                                               const AsyncSignals* signals = nullptr) {
-        if (!jit_ || !JobActive(epoch, signals)) return {};
-        std::string key;
-#if FIBERCPU_AARCH64_SMP
-        key.push_back(static_cast<char>(memory));
-#endif
-        for (const auto& member : members) {
-            const uint16_t offset = members.size() == 1 ? 0 : member.offset;
-            const uint16_t count = uint16_t(member.steps.size());
-            key.append(reinterpret_cast<const char*>(&offset), sizeof(offset));
-            key.append(reinterpret_cast<const char*>(&count), sizeof(count));
-            for (const auto& step : member.steps) {
-                key.append(reinterpret_cast<const char*>(&step.word), sizeof(step.word));
-                key.push_back(char(step.slots));
-            }
-        }
-        std::unique_lock lock(mutex_);
-        compilation_done_.wait(lock, [&] { return !AcceptsJobs(epoch) || !compiling_arm_.contains(key); });
-        if (!JobActive(epoch, signals)) return {};
-        if (const auto found = compiled_arm_.find(key); found != compiled_arm_.end()) return found->second;
-        const auto name =
-            (members.size() == 1 ? "FiberArmJitBlock_" : "FiberArmJitPage_") + std::to_string(next_symbol_++);
-        compiling_arm_.insert(key);
-        lock.unlock();
-
-        const auto& options = Options();
-        const auto cancelled = [&] { return !JobActive(epoch, signals); };
-        std::unique_ptr<llvm::MemoryBuffer> object;
-        if (auto module = arm_jit::Prepare(members, name, options.pipeline, options.fold_operand_loads,
-                                          JitSchedulerTrace() != nullptr, memory, cancelled);
-            module && !cancelled()) {
-            auto emitted = jit_->getIRCompileLayer().getCompiler()(*module);
-            if (emitted)
-                object = std::move(*emitted);
-            else
-                llvm::logAllUnhandledErrors(emitted.takeError(), llvm::errs(), "A64 JIT: ");
-        }
-
-        std::vector<std::string> names;
-        if (members.size() == 1)
-            names.push_back(name);
-        else
-            for (size_t i = 0; i < members.size(); ++i) names.push_back(name + "_" + std::to_string(i));
-        std::vector<aarch64::detail::HandlerFunc> entries(names.size());
-        std::lock_guard link_lock(link_mutex_);
-        if (!object || !JobActive(epoch, signals) ||
-            !Materialize(std::span<const std::string>(names), std::move(object), std::span(entries)))
-            entries.clear();
-        lock.lock();
-        compiling_arm_.erase(key);
-        if (!entries.empty()) {
-            live_blocks.fetch_add(entries.size(), std::memory_order_relaxed);
-            materializations.fetch_add(entries.size(), std::memory_order_relaxed);
-            compiled_arm_.emplace(std::move(key), entries);
-        }
-        compilation_done_.notify_all();
-        return entries;
-    }
-#endif
-
     void ResetGeneration() {
         std::lock_guard link_lock(link_mutex_);
         std::lock_guard lock(mutex_);
@@ -818,9 +708,6 @@ public:
         compiled_regions_.clear();
 #endif
 
-#if FIBERCPU_GUEST_AARCH64
-        compiled_arm_.clear();
-#endif
         if (generation_tracker_) {
             if (auto error = generation_tracker_->remove())
                 llvm::logAllUnhandledErrors(std::move(error), llvm::errs(), "JIT cache flush: ");
@@ -954,20 +841,6 @@ void ReportJitSchedulerTotals() {
     std::fprintf(JitSchedulerTrace(), "worker_cpu_ns,%llu\n",
                  (unsigned long long)traced_worker_cpu_ns.load(std::memory_order_relaxed));
 }
-
-#if FIBERCPU_GUEST_AARCH64
-extern "C" void FiberArmJitTraceExecution([[maybe_unused]] const aarch64::State* state) {
-    static std::atomic_flag reported;
-    if (!reported.test_and_set(std::memory_order_relaxed))
-        std::fputs("arm_execute\n", JitSchedulerTrace());
-#if FIBERCPU_AARCH64_SMP
-    static std::atomic_flag reported_parallel;
-    const auto* engine = static_cast<const EmuState*>(state->active_run->memory.context);
-    if (engine->arm_mmu->shared_memory && !reported_parallel.test_and_set(std::memory_order_relaxed))
-        std::fputs("arm_parallel_execute\n", JitSchedulerTrace());
-#endif
-}
-#endif
 
 #if FIBERCPU_GUEST_I386
 struct RegionResult {
@@ -1370,8 +1243,10 @@ void FinishPendingFlush([[maybe_unused]] bool can_wait = true) {
     if (!flush_requested.load(std::memory_order_acquire)) return;
 #if (FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP) && FIBERCPU_GUEST_I386
     std::unique_lock lock(execution_gate, std::defer_lock);
-    if (can_wait) lock.lock();
-    else if (!lock.try_lock()) return;
+    if (can_wait)
+        lock.lock();
+    else if (!lock.try_lock())
+        return;
 #else
     std::unique_lock lock(execution_gate);
 #endif
@@ -1505,42 +1380,6 @@ void ObserveHotBlock(EmuState* state, BasicBlock* block, bool exact) {
 
 }  // namespace
 
-#if FIBERCPU_GUEST_AARCH64
-namespace arm_jit {
-bool Enabled(const EmuState& state) {
-    const auto mode = RuntimeMode(state);
-    return mode == JitMode::Exact || mode == JitMode::Generic || mode == JitMode::Region;
-}
-
-std::vector<aarch64::detail::HandlerFunc> Compile(std::span<const Member> members, uint64_t epoch,
-                                                  MemoryMode memory,
-                                                  const AsyncSignals* signals) {
-    return Compiler().FindOrCompileArm(members, epoch, memory, signals);
-}
-
-unsigned WorkerLimit() { return WorkerCount(); }
-
-bool CanQueue() { return Workers().CanSubmit(); }
-
-void TraceRegion(uint64_t page, size_t members) {
-    if (auto* trace = JitSchedulerTrace())
-        std::fprintf(trace, "arm_region_install,%llu,%zu\n", static_cast<unsigned long long>(page), members);
-}
-
-bool Queue(std::weak_ptr<AsyncSignals> signals, std::function<void()> work) {
-    return Workers().Submit(signals, [signals, work = std::move(work)]() -> uint64_t {
-        auto control = signals.lock();
-        if (!control || control->IsClosed()) return 0;
-        const uint64_t start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-        work();
-        const auto elapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start;
-        if (JitSchedulerTrace()) traced_worker_cpu_ns.fetch_add(elapsed, std::memory_order_relaxed);
-        return elapsed;
-    });
-}
-}  // namespace arm_jit
-#endif
-
 #if (FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP) && FIBERCPU_GUEST_I386
 ScopedLLVMJitExecution::ScopedLLVMJitExecution(const EmuState& state, bool can_wait) : can_wait_(can_wait) {
 #else
@@ -1661,8 +1500,7 @@ bool LLVMJitTraceEnabled() { return JitSchedulerTrace() != nullptr; }
 #if FIBERCPU_I386_SMP
 void TraceLLVMParallelI386Execution() {
     static std::atomic_flag reported;
-    if (!reported.test_and_set(std::memory_order_relaxed))
-        std::fputs("i386_parallel_execute\n", JitSchedulerTrace());
+    if (!reported.test_and_set(std::memory_order_relaxed)) std::fputs("i386_parallel_execute\n", JitSchedulerTrace());
 }
 #endif
 

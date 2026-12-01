@@ -8,6 +8,8 @@
 #include "../exec_utils.h"
 #include "../ops.h"
 #include "../state.h"
+#include "builder_alu_native.h"
+#include "builder_data_native.h"
 
 namespace fiberish {
 
@@ -25,34 +27,12 @@ FORCE_INLINE MemResult<T> ReadCompareRm(EmuState* state, GprCache& gpr, DecodedO
 template <OpsizeSpec Size = OpsizeSpec::Dynamic, AddrModeSpec Form = AddrModeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpCmp_EvGv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    // 39: CMP r/m16/32, r16/32
-    const bool opsize = OperandIs16<Size>(op, operands);
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    if (opsize) {
-        uint16_t dest;
-        if constexpr (Form == AddrModeSpec::ModReg) {
-            dest = (uint16_t)gpr.GetReg(state, operand_modrm & 7);
-        } else {
-            auto dest_res = ReadModRM<uint16_t, OpOnTLBMiss::Restart, 1, Form>(state, gpr, op, operand_modrm, utlb);
-            if (!dest_res) return LogicFlow::RestartMemoryOp;
-            dest = *dest_res;
-        }
-        uint16_t src = (uint16_t)gpr.GetReg(state, reg);
-        AluCmp<uint16_t>(state, flags_cache, dest, src);
-    } else {
-        uint32_t dest;
-        if constexpr (Form == AddrModeSpec::ModReg) {
-            dest = gpr.GetReg(state, operand_modrm & 7);
-        } else {
-            auto dest_res = ReadModRM<uint32_t, OpOnTLBMiss::Restart, 1, Form>(state, gpr, op, operand_modrm, utlb);
-            if (!dest_res) return LogicFlow::RestartMemoryOp;
-            dest = *dest_res;
-        }
-        uint32_t src = gpr.GetReg(state, reg);
-        AluCmp<uint32_t>(state, flags_cache, dest, src);
-    }
-    return LogicFlow::Continue;
+    using namespace i386::builder;
+    if (OperandIs16<Size>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Compare, AluOperand::Rm, AluOperand::Register, true, Form>(
+            LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Compare, AluOperand::Rm, AluOperand::Register, true, Form>(
+        LogicPassParams);
 }
 
 // ============================================================================
@@ -62,24 +42,12 @@ FORCE_INLINE LogicFlow OpCmp_EvGv_Internal(LogicFuncParams, const Operands& oper
 template <OpsizeSpec Size = OpsizeSpec::Dynamic, AddrModeSpec Form = AddrModeSpec::Dynamic,
           class Operands = OperandSpec::Dynamic>
 FORCE_INLINE LogicFlow OpCmp_GvEv_Internal(LogicFuncParams, const Operands& operands = {}) {
-    // 3B: CMP r16/32, r/m16/32
-    const bool opsize = OperandIs16<Size>(op, operands);
-
-    uint8_t reg = (operand_modrm >> 3) & 7;
-    if (opsize) {
-        uint16_t dest = (uint16_t)gpr.GetReg(state, reg);
-        auto src_res = ReadCompareRm<uint16_t, Form>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint16_t src = *src_res;
-        AluCmp<uint16_t>(state, flags_cache, dest, src);
-    } else {
-        uint32_t dest = gpr.GetReg(state, reg);
-        auto src_res = ReadCompareRm<uint32_t, Form>(state, gpr, op, operand_modrm, utlb);
-        if (!src_res) return LogicFlow::RestartMemoryOp;
-        uint32_t src = *src_res;
-        AluCmp<uint32_t>(state, flags_cache, dest, src);
-    }
-    return LogicFlow::Continue;
+    using namespace i386::builder;
+    if (OperandIs16<Size>(op, operands))
+        return RunNativeAlu<uint16_t, AluOperation::Compare, AluOperand::Register, AluOperand::Rm, true, Form>(
+            LogicPassParams);
+    return RunNativeAlu<uint32_t, AluOperation::Compare, AluOperand::Register, AluOperand::Rm, true, Form>(
+        LogicPassParams);
 }
 
 // ============================================================================
@@ -96,10 +64,8 @@ FORCE_INLINE MemResult<T> ReadTestModRM(LogicFuncParams) {
 
 template <typename T, AddrModeSpec Form>
 FORCE_INLINE LogicFlow OpTest_EvGvWidth(LogicFuncParams) {
-    const auto result = ReadTestModRM<T, Form>(LogicPassParams);
-    if (!result) return LogicFlow::RestartMemoryOp;
-    SetLogicalResultFlags(flags_cache, *result);
-    return LogicFlow::Continue;
+    using namespace i386::builder;
+    return RunNativeAlu<T, AluOperation::Test, AluOperand::Rm, AluOperand::Register, true, Form>(LogicPassParams);
 }
 
 template <OpsizeSpec Size = OpsizeSpec::Dynamic, AddrModeSpec Form = AddrModeSpec::Dynamic,
@@ -196,10 +162,9 @@ FORCE_INLINE LogicFlow OpCmpxchg_Internal(LogicFuncParams, const Operands& opera
 
 template <uint8_t Cond, AddrModeSpec Form = AddrModeSpec::Dynamic>
 FORCE_INLINE LogicFlow OpSetcc_Internal(LogicFuncParams) {
-    const uint8_t val = CheckCondition(flags_cache, Cond) ? 1 : 0;
-    if (!WriteModRM<uint8_t, OpOnTLBMiss::RetryRestartable, 1, Form>(state, gpr, op, operand_modrm, val, utlb))
-        return LogicFlow::RetryMemoryOp;
-    return LogicFlow::Continue;
+    namespace b = i386::builder;
+    b::NativeDataBuilder<Form> builder{state, gpr, op, utlb};
+    return b::BuildSetCondition(builder, CheckCondition(flags_cache, Cond), {operand_modrm});
 }
 
 enum class ByteCompareDestination { Rm, Register };
@@ -207,18 +172,12 @@ enum class ByteCompareDestination { Rm, Register };
 template <ByteCompareDestination Destination, AddrModeSpec Form = AddrModeSpec::Dynamic,
           FlagsSpec Flags = FlagsSpec::Dynamic>
 FORCE_INLINE LogicFlow OpCmp_Byte_Internal(LogicFuncParams) {
-    const uint8_t reg = (operand_modrm >> 3) & 7;
-    if constexpr (Destination == ByteCompareDestination::Rm) {
-        const auto dest = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, Form>(state, gpr, op, operand_modrm, utlb);
-        if (!dest) return LogicFlow::RestartMemoryOp;
-        AluSub<uint8_t, Flags != FlagsSpec::Dead>(state, flags_cache, *dest, gpr.GetReg8(state, reg));
-    } else {
-        const uint8_t dest = gpr.GetReg8(state, reg);
-        const auto src = ReadModRM<uint8_t, OpOnTLBMiss::Restart, 1, Form>(state, gpr, op, operand_modrm, utlb);
-        if (!src) return LogicFlow::RestartMemoryOp;
-        AluSub<uint8_t, Flags != FlagsSpec::Dead>(state, flags_cache, dest, *src);
-    }
-    return LogicFlow::Continue;
+    using namespace i386::builder;
+    if constexpr (Destination == ByteCompareDestination::Rm)
+        return RunNativeAlu<uint8_t, AluOperation::Compare, AluOperand::Rm, AluOperand::Register,
+                            Flags != FlagsSpec::Dead, Form>(LogicPassParams);
+    return RunNativeAlu<uint8_t, AluOperation::Compare, AluOperand::Register, AluOperand::Rm, Flags != FlagsSpec::Dead,
+                        Form>(LogicPassParams);
 }
 
 namespace op {

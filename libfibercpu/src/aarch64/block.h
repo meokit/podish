@@ -130,7 +130,7 @@ static_assert(sizeof(DecodedOpWithDataSlot) == 32);
 struct BasicBlockChainPrefix {
     uint32_t pc_low;
     uint16_t metadata;
-    mutable uint16_t llvm_hot_count;
+    mutable uint16_t jit_hot_count;
 
     static constexpr unsigned CountShift = 7;
     static constexpr uint16_t Valid = uint16_t{1} << 13;
@@ -146,7 +146,7 @@ struct BasicBlockChainPrefix {
 
     uint64_t Packed() const {
         if constexpr (std::endian::native == std::endian::little) return std::bit_cast<uint64_t>(*this);
-        return (uint64_t{llvm_hot_count} << 48) | (uint64_t{metadata} << 32) | pc_low;
+        return (uint64_t{jit_hot_count} << 48) | (uint64_t{metadata} << 32) | pc_low;
     }
 
     uint64_t start_pc() const { return Packed() & StartPcMask; }
@@ -168,7 +168,7 @@ struct alignas(16) BasicBlock {
     static constexpr size_t MaxRegionMembers = 24;
     static const BasicBlock Invalid;
 
-    enum : uint8_t { HasSentinelFlag = 1, HasInlineWordsFlag = 2 };
+    enum : uint8_t { HasSentinelFlag = 1, HasInlineWordsFlag = 2, FastJitFlag = 4 };
 
     BasicBlockHeader header;
     const uint8_t* executable_page = nullptr;
@@ -238,7 +238,7 @@ inline uint64_t DecodedOp::GetStartPc(const State& state) const {
 static_assert(alignof(BasicBlock) >= alignof(DecodedOp));
 static_assert(mem::ArmTaskSize == (uint64_t{1} << 39) && BlockMax < 64);
 static_assert(sizeof(BasicBlockChainPrefix) == 8);
-static_assert(offsetof(BasicBlockChainPrefix, llvm_hot_count) == 6);
+static_assert(offsetof(BasicBlockChainPrefix, jit_hot_count) == 6);
 static_assert(sizeof(BasicBlockHeader) == 16);
 static_assert(offsetof(BasicBlockHeader, chain) == 0 && offsetof(BasicBlockHeader, entry) == 8);
 static_assert(offsetof(BasicBlock, header) == 0);

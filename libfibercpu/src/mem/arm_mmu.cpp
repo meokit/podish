@@ -126,8 +126,7 @@ void Mmu::invalidate_arm_code_backings(const HostPageSet& backings) {
 }
 
 template <bool Write>
-bool Mmu::copy_arm_guest_no_fault(uint64_t address, size_t size,
-                                 std::conditional_t<Write, const void*, void*> buffer) {
+bool Mmu::copy_arm_guest_no_fault(uint64_t address, size_t size, std::conditional_t<Write, const void*, void*> buffer) {
     if (!has_arm_address_space() || !ArmAddressRangeValid(address, size) || has_arm_mem_hook()) return false;
 
     // Existing mappings remain in place throughout the slice. Probe the
@@ -139,8 +138,8 @@ bool Mmu::copy_arm_guest_no_fault(uint64_t address, size_t size,
         const auto permissions = mapping->GetPermissions();
         if constexpr (Write) {
             constexpr auto required = Property::Write | Property::Dirty | Property::StableBacking;
-            if (!has_property(permissions, required) ||
-                has_property(permissions, Property::ForceWriteSlow) || has_property(permissions, Property::ArmCodeMutable))
+            if (!has_property(permissions, required) || has_property(permissions, Property::ForceWriteSlow) ||
+                has_property(permissions, Property::ArmCodeMutable))
                 return false;
             if (!mapping->staged_fault_page) {
                 const auto aliases = core_->host_page_aliases.find(reinterpret_cast<uintptr_t>(mapping->page));
@@ -158,8 +157,10 @@ bool Mmu::copy_arm_guest_no_fault(uint64_t address, size_t size,
         const auto offset = static_cast<size_t>(current & PAGE_MASK);
         const auto count = std::min(static_cast<size_t>(end - current), PAGE_SIZE - offset);
         auto* host = find_arm_page(current)->page + offset;
-        if constexpr (Write) ArmSharedStore(host, bytes, count, current);
-        else ArmSharedLoad(bytes, host, count, current);
+        if constexpr (Write)
+            ArmSharedStore(host, bytes, count, current);
+        else
+            ArmSharedLoad(bytes, host, count, current);
         bytes += count;
         current += count;
     }
@@ -189,7 +190,8 @@ void Mmu::enable_arm_address_space() {
 #if FIBERCPU_I386_SMP
         || core_->i386_lane_count
 #endif
-        ) reset_code_cache();
+    )
+        reset_code_cache();
 #if FIBERCPU_I386_SMP
     core_->i386_lane_count = 0;
 #endif
@@ -235,8 +237,7 @@ void Mmu::enable_i386_address_space() {
     });
 
 #if FIBERCPU_AARCH64_SMP
-    if (arm_private_code_cache_ && core_->code_cache.requested_block_bytes)
-        core_->code_cache.HardResetReleaseAll(1, 0);
+    if (arm_private_code_cache_ && core_->code_cache.requested_block_bytes) core_->code_cache.HardResetReleaseAll(1, 0);
     reset_code_cache();
 #else
     if (code_cache().requested_block_bytes) reset_code_cache();
@@ -335,7 +336,8 @@ void Mmu::flush_arm_tlb_for_hook() {
     if (const auto& runtime = get_state()->arm_mmu) runtime->tlb.flush();
 }
 
-const SoftTlb* Mmu::arm_data_tlb([[maybe_unused]] bool shared_memory) {
+const SoftTlb* Mmu::arm_data_tlb([[maybe_unused]] bool shared_memory, [[maybe_unused]] bool flat,
+                                 [[maybe_unused]] bool shared_flat) {
     auto& runtime = arm_runtime();
     sync_arm_tlb_shootdowns(runtime);
 #if FIBERCPU_AARCH64_SMP
@@ -344,6 +346,14 @@ const SoftTlb* Mmu::arm_data_tlb([[maybe_unused]] bool shared_memory) {
     if (runtime.shared_memory != shared_memory) {
         runtime.shared_memory = shared_memory;
         runtime.tlb.flush();
+    }
+#endif
+#if FIBERCPU_AARCH64_JIT
+    if (!flat) runtime.tlb.arm_flat = nullptr;
+    if (flat && !runtime.tlb.arm_flat) {
+        runtime.flat_tlb.Enable();
+        runtime.flat_tlb.shared_native = shared_flat;
+        if (runtime.flat_tlb.addends) runtime.tlb.arm_flat = &runtime.flat_tlb;
     }
 #endif
     return has_arm_mem_hook() ? nullptr : &runtime.tlb;
@@ -589,10 +599,12 @@ bool Mmu::can_publish_arm_fault_mapping(uint64_t address, bool shared) {
     // workers that have not entered native execution yet.
     if (!active_arm_core_ || active_arm_core_ != core_ ||
         (!shared && core_->arm_executors.load(std::memory_order_relaxed) != 1) || !has_arm_address_space() ||
-        has_arm_mem_hook() || !ArmAddressRangeValid(address, PAGE_SIZE) || (address & PAGE_MASK)) return false;
+        has_arm_mem_hook() || !ArmAddressRangeValid(address, PAGE_SIZE) || (address & PAGE_MASK))
+        return false;
     const auto* state = get_state();
     if (state->status != EmuStatus::Running || state->fault_vector != 14 ||
-        (state->arm_fault_address & ~uint64_t{PAGE_MASK}) != address) return false;
+        (state->arm_fault_address & ~uint64_t{PAGE_MASK}) != address)
+        return false;
     const auto* entry = core_->arm_pages->Find(address);
     return !entry || !entry->page;
 }
@@ -610,7 +622,8 @@ bool Mmu::can_install_arm_fault_page(uint64_t address, bool shared) {
 
 bool Mmu::reuse_arm_fault_page(uint64_t address, bool write) const {
     if (!active_arm_core_ || active_arm_core_ != core_ || !has_arm_address_space() || has_arm_mem_hook() ||
-        !core_->arm_fault_pages.pending.load(std::memory_order_acquire)) return false;
+        !core_->arm_fault_pages.pending.load(std::memory_order_acquire))
+        return false;
     const auto* entry = find_staged_arm_fault_page(address);
     return entry && has_property(entry->GetPermissions(), write ? Property::Write : Property::Read);
 }
@@ -618,7 +631,8 @@ bool Mmu::reuse_arm_fault_page(uint64_t address, bool write) const {
 bool Mmu::reuse_arm_fault_page_for_callback(uint64_t address) {
     address &= ~uint64_t{PAGE_MASK};
     if (!can_publish_arm_fault_mapping(address, true) ||
-        !core_->arm_fault_pages.pending.load(std::memory_order_acquire)) return false;
+        !core_->arm_fault_pages.pending.load(std::memory_order_acquire))
+        return false;
     const auto* entry = find_staged_arm_fault_page(address);
     const auto access = arm_runtime().callback_fault_permission;
     return entry && access != Property::None && has_property(entry->GetPermissions(), access) &&
@@ -630,7 +644,8 @@ bool Mmu::stage_arm_fault_page(uint64_t address, HostAddr page, Property perms, 
     const std::lock_guard guard(staged.lock);
     if (staged.entries.size() == MmuCore::ArmFaultPages::kCapacity ||
         core_->host_page_aliases.size() + staged.entries.size() >= staged.reserved_alias_capacity ||
-        staged.entries.contains(address) || (resident_file && staged.resident_file_backings.contains(page))) return false;
+        staged.entries.contains(address) || (resident_file && staged.resident_file_backings.contains(page)))
+        return false;
     if (!core_->arm_pages->Find(address)) {
         if (!staged.prepared_paths) staged.prepared_paths.reset(new (std::nothrow) ArmPageTable());
         if (!staged.prepared_paths || !core_->arm_pages->PrepareMissingPath(*staged.prepared_paths, address))
@@ -657,9 +672,10 @@ bool Mmu::stage_arm_fault_page(uint64_t address, HostAddr page, Property perms, 
 
 bool Mmu::install_arm_fault_page(uint64_t address, HostAddr page, uint8_t requested, bool shared) noexcept {
     const auto perms = static_cast<Property>(requested);
-    if (!page || (reinterpret_cast<uintptr_t>(page) & PAGE_MASK) ||
-        perms != (Property::Read | Property::Write) || !can_install_arm_fault_page(address, shared) ||
-        core_->host_page_aliases.contains(reinterpret_cast<uintptr_t>(page))) return false;
+    if (!page || (reinterpret_cast<uintptr_t>(page) & PAGE_MASK) || perms != (Property::Read | Property::Write) ||
+        !can_install_arm_fault_page(address, shared) ||
+        core_->host_page_aliases.contains(reinterpret_cast<uintptr_t>(page)))
+        return false;
 
     const auto permissions = perms | Property::StableBacking;
     if (shared) return stage_arm_fault_page(address, page, permissions, false);
@@ -677,7 +693,7 @@ bool Mmu::install_arm_fault_page(uint64_t address, HostAddr page, uint8_t reques
 }
 
 bool Mmu::install_resident_arm_file_fault_page(uint64_t address, HostAddr page, uint8_t requested,
-                                              bool shared) noexcept {
+                                               bool shared) noexcept {
     const auto perms = static_cast<Property>(requested);
     if (!page || (reinterpret_cast<uintptr_t>(page) & PAGE_MASK) ||
         (perms != Property::Read && perms != Property::RX) || !can_publish_arm_fault_mapping(address, shared))

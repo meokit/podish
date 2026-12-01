@@ -514,6 +514,112 @@ bool TestDemandFaultAndAbort() {
     return true;
 }
 
+uint64_t ReadWasmJitCounter(const char* name) {
+    char stats[1024]{};
+    if (X86_DumpWasmJitStats(stats, sizeof(stats)) <= 0)
+        return 0;
+    const auto key = std::string{"\""} + name + "\":";
+    const char* value = std::strstr(stats, key.c_str());
+    return value ? std::strtoull(value + key.size(), nullptr, 10) : 0;
+}
+
+bool TestBuilderWriteFaultFlags() {
+    X86_SetWasmJitEnabled(1);
+    const bool has_wasm_jit = X86_GetWasmJitEnabled() != 0;
+    X86_SetWasmJitHotThreshold(1);
+    X86_SetWasmJitStatsEnabled(1);
+
+    constexpr std::array cases{
+        std::array<uint8_t, 3>{0x83, 0x03, 1},    // add dword [ebx], 1
+        std::array<uint8_t, 3>{0x83, 0x13, 0xff}, // adc dword [ebx], -1
+        std::array<uint8_t, 3>{0x83, 0x1b, 0xff}, // sbb dword [ebx], -1
+        std::array<uint8_t, 3>{0xff, 0x03, 0x90}, // inc dword [ebx]; nop
+    };
+    for (const auto& rmw : cases) {
+        for (bool jit : {false, true}) {
+            if (jit && !has_wasm_jit)
+                continue;
+            X86_SetWasmJitEnabled(jit);
+
+            GuestMem memory;
+            const std::unique_ptr<EmuState, decltype(&X86_Destroy)> state{X86_Create(), X86_Destroy};
+            if (!state)
+                return false;
+            auto* const cpu = state.get();
+            constexpr uint32_t Code = 0x10000;
+            constexpr uint32_t Writable = 0x20000;
+            constexpr uint32_t ReadOnly = 0x21000;
+            auto* code = memory.MapPage(cpu, Code, 5);
+            auto* writable = memory.MapPage(cpu, Writable, 3);
+            auto* read_only = memory.MapPage(cpu, ReadOnly, 1);
+            if (!code || !writable || !read_only)
+                return false;
+            constexpr uint32_t InitialValue = 1;
+            std::memcpy(read_only, &InitialValue, sizeof(InitialValue));
+            const std::array<uint8_t, 6> program{0x39, 0xc8, rmw[0], rmw[1], rmw[2], 0x90}; // cmp eax, ecx; RMW; nop
+            std::memcpy(code, program.data(), program.size());
+
+            const auto run = [&](uint32_t destination) {
+                X86_RegWrite(cpu, 0, 0);           // EAX
+                X86_RegWrite(cpu, 1, 1);           // ECX
+                X86_RegWrite(cpu, 3, destination); // EBX
+                X86_SetEFLAGS(cpu, 0x202);
+                X86_SetEIP(cpu, Code);
+                X86_Run(cpu, Code + static_cast<uint32_t>(program.size()), 64);
+            };
+            for (unsigned warmup = 0; warmup < 3; ++warmup) {
+                std::memcpy(writable, &InitialValue, sizeof(InitialValue));
+                run(Writable);
+                if (X86_GetStatus(cpu) != 1)
+                    return false;
+            }
+
+            const auto writes_before = ReadWasmJitCounter("dyn_slow_writes");
+            run(ReadOnly);
+            constexpr uint32_t ArithmeticFlags = 0x8d5;
+            constexpr uint32_t CompareFlags = 0x95; // SF | AF | PF | CF after 0 - 1.
+            uint32_t value = 0;
+            std::memcpy(&value, read_only, sizeof(value));
+            const auto writes = ReadWasmJitCounter("dyn_slow_writes") - writes_before;
+            if (X86_GetStatus(cpu) != 2 || X86_GetEIP(cpu) != Code + 2 || X86_GetFaultVector(cpu) != 14 ||
+                X86_GetFaultAddress(cpu) != ReadOnly || (X86_GetEFLAGS(cpu) & ArithmeticFlags) != CompareFlags ||
+                value != InitialValue || (jit && writes != 1)) {
+                std::fprintf(stderr,
+                             "[FAIL] RMW %02x %02x with JIT=%d: pc=%08x flags=%03x value=%08x wasm_writes=%llu\n",
+                             rmw[0], rmw[1], jit, X86_GetEIP(cpu), X86_GetEFLAGS(cpu) & ArithmeticFlags, value,
+                             static_cast<unsigned long long>(writes));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool TestBuilderArithmeticEdges() {
+    X86_SetWasmJitEnabled(1);
+    const bool has_wasm_jit = X86_GetWasmJitEnabled() != 0;
+    X86_SetWasmJitStatsEnabled(1);
+    const auto instructions_before = ReadWasmJitCounter("dyn_jit_insts");
+    const auto fallbacks_before = ReadWasmJitCounter("dyn_fallback_exits");
+    const uint32_t regs[8] = {0xa5a50011};
+    const std::vector<uint8_t> code{
+        0x66, 0xc1, 0xc8, 16,   // ror ax, 16
+        0x0f, 0x92, 0xc6,       // setc dh
+        0xc0, 0xc0, 8,          // rol al, 8
+        0x0f, 0x92, 0xc2,       // setc dl
+        0xc1, 0xe0, 32,         // shl eax, 32
+        0x0f, 0x92, 0xc7,       // setc bh
+        0x66, 0x6b, 0xc0, 0xfb, // imul ax, ax, -5
+        0x90,
+    };
+    if (!CompareSnippet("Builder arithmetic edges", code, regs, 0x203, 3))
+        return false;
+    if (!has_wasm_jit)
+        return true;
+    return ReadWasmJitCounter("dyn_jit_insts") > instructions_before &&
+           ReadWasmJitCounter("dyn_fallback_exits") == fallbacks_before;
+}
+
 bool TestSegmentsAndTls() {
     X86_SetWasmJitEnabled(1);
     X86_SetWasmJitHotThreshold(1);
@@ -976,6 +1082,8 @@ int RunSelfTests() {
     all_ok &= check("WasmTablePool_Exhaustion_Eviction", TestPoolExhaustion());
     all_ok &= check("DemandFault_Replay_And_Abort", TestDemandFaultAndAbort());
     all_ok &= check("Segment_GS_TLS", TestSegmentsAndTls());
+    all_ok &= check("Builder_RMW_WriteFault_Flags", TestBuilderWriteFaultFlags());
+    all_ok &= check("Builder_Arithmetic_Edges", TestBuilderArithmeticEdges());
 
     char stats[1024];
     X86_DumpWasmJitStats(stats, sizeof(stats));
@@ -983,7 +1091,7 @@ int RunSelfTests() {
         std::fprintf(stderr, "[FAIL] Non-zero compile_failures in selftest!\n");
         all_ok = false;
     }
-    std::printf("SelfTest summary: %d/15 passed. WasmJIT stats: %s\n", passed, stats);
+    std::printf("SelfTest summary: %d/17 passed. WasmJIT stats: %s\n", passed, stats);
     return all_ok ? 0 : 1;
 }
 

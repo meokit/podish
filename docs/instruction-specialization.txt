@@ -97,8 +97,8 @@ rejects results for the previous revision.
 FIBERCPU_LLVM_JIT_WORKERS selects 0–8 workers. Set it to 0 for synchronous
 promotion. Profile collection records block recipes synchronously.
 
-Both guests use the same asynchronous scheduler to sample recent block visits
-from the existing entry countdown. It ranks a bounded candidate list by visit
+The IA-32 asynchronous scheduler samples recent block visits from the entry
+countdown. It ranks a bounded candidate list by visit
 rate, expected dispatch savings over the installed static handlers, and
 estimated work.
 Older candidates age out before their instructions are copied. The shared
@@ -131,7 +131,7 @@ such as k, m and g.
 --block-cache-size and --jit-arena-size are legacy CLI shorthands. A saved
 spec with both old JIT limits migrates to the smaller nonzero size.
 
-JitMode selects off, exact, generic, region or profile for the run. JitHotThreshold
+The IA-32 JIT accepts off, exact, generic, region or profile. JitHotThreshold
 sets the entry count before an asynchronous block is considered for ranking
 (1 through 65535). Synchronous compilation and profiling use it as the
 admission count. These options override the equivalent Host environment
@@ -162,8 +162,8 @@ page offsets and recipes, so the region can be reused at another guest
 address. Known local edges use a branch and the target's fixed instruction
 count. Indirect targets are matched against the compiled page offsets.
 
-Region compilation considers up to 12 i386 blocks or 24 AArch64 blocks
-and 192 guest instructions per job. Members need a complete recipe and
+Region compilation considers up to 12 i386 blocks and 192 guest
+instructions per job. Members need a complete recipe and
 must leave the shared function before any helper that may invoke a guest observer.
 External chains and memory replay materialize the current block and use
 the normal dispatcher. A hot block excluded from its region can compile
@@ -211,56 +211,60 @@ and the LLVM portion in llvm_code_cache_bytes. The configured capacity is
 jit_arena_capacity_bytes. A zero capacity means the arena has yet to be
 mapped. X86_GetLLVMJitBlockCount counts online block materializations.
 
-AArch64 online JIT
+IA-32 instruction Builders
+--------------------------
+The IA-32 interpreter, LLVM kernel templates, and WebAssembly JIT share
+statically polymorphic instruction recipes for integer arithmetic, shifts,
+moves, stack and branch operations, and the SSE families supported by the
+Wasm JIT. The recipes in src/ops describe operand reads, the operation, and
+the order of writes and flag updates. Native adapters execute the recipe in
+a C++ handler. Clang instantiates the same handler in the LLVM template
+bitcode for exact, generic, region, and offline emission.
+
+The Wasm adapters emit WebAssembly using the same recipes. The Wasm backend
+owns its bytecode locals, memory probes, and compiled block exits. The
+instruction support checks still control which instructions it admits.
+Opcodes outside that set use interpreter dispatch. Native-only operations
+such as x87 continue to use their C++ kernels.
+
+The Wasm liveness pass models a memory fault as an exit before the
+instruction retires. It keeps incoming flags live across faultable reads
+and writes so a failed read-modify-write preserves the previous flags.
+
+AArch64 direct JIT
 ------------------
-The same native macOS ARM64 build supports online JIT with either or both
-guests enabled. Use -XX:JitMode=exact for single blocks or -XX:JitMode=region
-for same-page regions. Both guests share the LLVM workers, optimization
-pipeline, executable arena and cache generations. AArch64 generic mode
-uses the same specialized instruction-word recipes as exact mode.
+Enable FIBERCPU_ENABLE_AARCH64_JIT in CMake with Clang and the register
+micro-TLB disabled. Native macOS arm64 uses the preserve_none handler ABI
+and X0,X1 or X0,X1,SP as pinned guest registers. The managed arm64 build
+also accepts AArch64Jit=ON. The x64 backend targets the System V ABI on
+macOS and Linux and uses AsmJit with unpinned guest registers.
+FIBERCPU_ENABLE_LLVM_JIT controls IA-32.
 
-AArch64 counts entries in the existing dispatch and block-link paths.
-An expired counter records a candidate for the VM thread to process after
-the threaded chain returns. The worker queue ranks asynchronous candidates
-by recent visits and expected dispatch savings and expires inactive
-candidates. Standalone recipes can share machine code across guest page
-offsets. Concurrent requests for an identical recipe share a compilation.
-The recipe records the physical width of each decoded step. The compiler
-accumulates those widths to recover the original decoded slot for replay
-and external links. Each region member publishes its own
-threaded wrapper. The wrapper reads the optional region table pointer
-from the block footer and enters the shared body. Links and replay use
-the original slots and the interpreter's block-header validation.
+Use -XX:JitMode=exact for standalone compiled prefixes or
+-XX:JitMode=region for same-page regions. -XX:JitHotThreshold selects the
+number of block entries before compilation and defaults to 8. On arm64,
+FIBERCPU_ARM_FAST_SHARED=1 enables the direct JIT in shared-memory slices.
+JitMode=off selects the interpreter.
 
-The AArch64 operation catalog supplies interpreter bindings and LLVM
-operation IDs from the same instruction families. The LLVM template takes
-decoded operands, guest PC, TLB and live handler state, and returns
-one of Continue, Branch, Replay or Refetch. The existing tail ABI holds
-NZCV and any pinned GPR across ordinary dispatch. The JIT inlines the
-same operation implementations for integer, FP, NEON, ordinary and atomic
-transfers and supported system instructions. Syscalls and unsupported
-encodings use the interpreter at the original decoded slot.
+AArch64 counts block entries in dispatch and block links. When a counter
+expires, the executing vCPU emits machine code at the next safe dispatch
+point. The emitter uses the AArch64 Builder templates and the existing
+threaded handler ABI. A prefix returns to an original decoded instruction
+when it needs interpreter handling. On x64 the initial coverage includes
+ADR/ADRP, immediate and shifted Add/Sub, B/BL, B.cond, and offset integer
+loads and stores in solo slices. The x64 backend links internal region
+edges with direct jumps and uses the flat data TLB below 4 GiB.
 
-Replay leaves the instruction unretired and starts at its original
-slot. The fast transfers check permissions before guest-visible effects.
-Refetch retires one instruction and leaves the region with the next guest
-PC. Folded NOPs still consume guest instruction budget. Region members
-are connected decoded blocks on a read-only executable page. Selection
-prioritizes cycles through the hot entry and favors frequently visited
-neighbors. A page can hold multiple nonoverlapping regions. Invalidation
-restores the members' interpreter entries and
-clears their region contexts before releasing the table. Host backing
+A region joins up to 24 connected blocks and 192 guest instructions on a
+read-only executable page. Selection prioritizes cycles through the hot
+entry, and a page can contain
+several nonoverlapping regions. Invalidation restores the interpreter
+entries and clears the region context before freeing the table. Backing
 invalidation also covers blocks decoded through guest aliases.
 
-FIBERCPU_LLVM_SHARED_REGION_EXITS defaults to ON for both guests. Region
-bodies share cold tails by destination. i386 also shares flag packing at
-those exits. AArch64 shares retry, refetch and slow branch resolution tails.
-Setting the CMake option to OFF disables this exit sharing.
-
-FIBERCPU_LLVM_JIT_SCHEDULER_TRACE records AArch64 region installations as
-arm_region_install events. WeightedProfilePath and the offline linked
-block-cache format still apply to i386 recipes. AArch64ProfilePath
-continues to collect interpreter baking data.
+Set FIBERCPU_ARM_JIT_TRACE to a file path to record emitted code addresses
+and sizes, region installations, and the first shared-mode installation.
+AArch64ProfilePath collects interpreter baking data.
 
 Linked LLVM block cache
 -----------------------

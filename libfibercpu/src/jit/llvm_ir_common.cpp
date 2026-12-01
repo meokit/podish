@@ -180,10 +180,6 @@ public:
 bool InitializeLLVMTarget() {
     static const bool initialized = [] {
         if (llvm::InitializeNativeTarget() || llvm::InitializeNativeTargetAsmPrinter()) return false;
-#if FIBERCPU_GUEST_AARCH64 && FIBERCPU_LLVM_JIT
-        // A64 FP and SIMD kernels contain native inline assembly.
-        if (llvm::InitializeNativeTargetAsmParser()) return false;
-#endif
         return true;
     }();
     return initialized;

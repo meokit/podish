@@ -7,7 +7,6 @@
 #include "register_decoder.h"
 
 #if FIBERCPU_AARCH64_SOFTFLOAT
-#include "softfloat_jit_helpers.h"
 extern "C" {
 #include "../../3rdparty/softfloat/softfloat.h"
 }
@@ -425,29 +424,6 @@ inline uint64_t IntToFP(State& state, unsigned width, uint64_t bits, unsigned in
     return result;
 }
 
-// Lowered SoftFloat calls resolve to native C symbols so the interpreter
-// and compiled code share the same thread-local floating-point environment.
-template <bool jit>
-inline constexpr auto BoundFPArithmetic =
-#if FIBERCPU_AARCH64_SOFTFLOAT
-    jit ? &FiberArmSoftFloatArithmetic :
-#endif
-        &FPArithmetic;
-
-template <bool jit>
-inline constexpr auto BoundFPConvert =
-#if FIBERCPU_AARCH64_SOFTFLOAT
-    jit ? &FiberArmSoftFloatConvert :
-#endif
-        &FPConvert;
-
-template <bool jit>
-inline constexpr auto BoundIntToFP =
-#if FIBERCPU_AARCH64_SOFTFLOAT
-    jit ? &FiberArmSoftFloatIntToFP :
-#endif
-        &IntToFP;
-
 inline uint64_t FPToInt(State& state, unsigned width, uint64_t bits, unsigned integer_width, bool is_unsigned,
                         unsigned scale, FPRound round) {
     const auto f = FPBits(width);
@@ -500,7 +476,7 @@ A64_FORCE_INLINE constexpr uint64_t FPImmediate(unsigned width, unsigned b) {
 
 A64_FORCE_INLINE void WriteFloatResult(State& state, unsigned rd, uint64_t value) { state.v[rd] = {value, 0}; }
 
-template <FloatFamily family, bool jit = false, class Registers>
+template <FloatFamily family, class Registers>
 inline bool FloatRegisterOp(State& state, const DecodedInstruction& op, uint32_t& flags, const Registers& registers) {
     const auto word = op.word;
     const auto type = Field(word, 22, 2);
@@ -513,7 +489,7 @@ inline bool FloatRegisterOp(State& state, const DecodedInstruction& op, uint32_t
         const auto operation = Field(word, 15, 6);
         if (type == 2 || operation - 4 == type) return false;
         const unsigned dest = operation == 4 ? 32 : operation == 5 ? 64 : 16;
-        WriteFloatResult(state, op.rd, BoundFPConvert<jit>(state, width, dest, left));
+        WriteFloatResult(state, op.rd, FPConvert(state, width, dest, left));
         return true;
     }
     if constexpr (family == FloatFamily::Fused) {
@@ -521,8 +497,8 @@ inline bool FloatRegisterOp(State& state, const DecodedInstruction& op, uint32_t
         const bool negate_product = negate_addend != bool(Field(word, 15, 1));
         const auto addend = (state.v[op.ra].lo & Ones(width)) ^ (negate_addend ? f.sign : 0);
         WriteFloatResult(state, op.rd,
-                         BoundFPArithmetic<jit>(state, width, FPOp::Fused, left ^ (negate_product ? f.sign : 0), right,
-                                                addend, Nearest, false));
+                         FPArithmetic(state, width, FPOp::Fused, left ^ (negate_product ? f.sign : 0), right, addend,
+                                      Nearest, false));
         return true;
     }
     if constexpr (family == FloatFamily::Compare) {
@@ -543,8 +519,7 @@ inline bool FloatRegisterOp(State& state, const DecodedInstruction& op, uint32_t
     if constexpr (family == FloatFamily::Binary) {
         const auto operation = Field(word, 12, 4);
         if (operation > unsigned(FPOp::NegMul)) return false;
-        WriteFloatResult(state, op.rd,
-                         BoundFPArithmetic<jit>(state, width, FPOp(operation), left, right, 0, Nearest, false));
+        WriteFloatResult(state, op.rd, FPArithmetic(state, width, FPOp(operation), left, right, 0, Nearest, false));
         return true;
     }
     if constexpr (family == FloatFamily::Immediate) {
@@ -564,8 +539,7 @@ inline bool FloatRegisterOp(State& state, const DecodedInstruction& op, uint32_t
                 WriteFloatResult(state, op.rd, left ^ f.sign);
                 return true;
             case 3:
-                WriteFloatResult(state, op.rd,
-                                 BoundFPArithmetic<jit>(state, width, FPOp::Sqrt, left, 0, 0, Nearest, false));
+                WriteFloatResult(state, op.rd, FPArithmetic(state, width, FPOp::Sqrt, left, 0, 0, Nearest, false));
                 return true;
             case 8:
             case 9:
@@ -574,10 +548,10 @@ inline bool FloatRegisterOp(State& state, const DecodedInstruction& op, uint32_t
             case 12:
             case 14:
             case 15:
-                WriteFloatResult(state, op.rd,
-                                 BoundFPArithmetic<jit>(state, width, FPOp::Round, left, 0, 0,
-                                                        operation < 13 ? FPRound(operation - 8) : FPRounding(state),
-                                                        operation == 14));
+                WriteFloatResult(
+                    state, op.rd,
+                    FPArithmetic(state, width, FPOp::Round, left, 0, 0,
+                                 operation < 13 ? FPRound(operation - 8) : FPRounding(state), operation == 14));
                 return true;
             default:
                 return false;
@@ -610,9 +584,9 @@ inline bool FloatRegisterOp(State& state, const DecodedInstruction& op, uint32_t
     const unsigned scale = fixed ? 64 - Field(word, 10, 6) : 0;
     if (scale > integer_width) return false;
     if (operation == 2 || operation == 3) {
-        WriteFloatResult(state, op.rd,
-                         BoundIntToFP<jit>(state, width, registers.Read(op.rn, integer_width), integer_width,
-                                           operation == 3, scale));
+        WriteFloatResult(
+            state, op.rd,
+            IntToFP(state, width, registers.Read(op.rn, integer_width), integer_width, operation == 3, scale));
     } else if (!fixed && integer_width == width && (operation == 6 || operation == 7)) {
         if (operation == 6)
             registers.Write(op.rd, integer_width, left);

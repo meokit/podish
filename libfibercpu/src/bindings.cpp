@@ -20,7 +20,7 @@
 #if FIBERCPU_BLOCK_COMPILATION
 #include "jit/block_recipe.h"
 #endif
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT
+#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || FIBERCPU_AARCH64_JIT
 #include "jit/executable_arena.h"
 #endif
 #if FIBERCPU_LLVM_JIT
@@ -903,9 +903,9 @@ static bool ExecuteSingleInstructionOnStack(EmuState* state) {
 #if FIBERCPU_I386_SMP
 extern "C++" {
 template <bool Cooperative, bool OwnerWindow = false>
-static int RunI386(EmuState* state, uint32_t end_eip, uint64_t max_insts,
-                   [[maybe_unused]] int lane, [[maybe_unused]] int lane_count,
-                   [[maybe_unused]] GuestSmp_RoundStop* stop, bool exclusive_data = false) {
+static int RunI386(EmuState* state, uint32_t end_eip, uint64_t max_insts, [[maybe_unused]] int lane,
+                   [[maybe_unused]] int lane_count, [[maybe_unused]] GuestSmp_RoundStop* stop,
+                   bool exclusive_data = false) {
 #else
 int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
 #endif
@@ -1052,7 +1052,8 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
                                          rep_slice_limit - std::min(rep_slice_limit - 1, total_rep_iterations),
                                          std::max<uint64_t>(1, max_insts - std::min(max_insts, total_run_insts))));
 #if FIBERCPU_I386_SMP
-        if constexpr (Cooperative || OwnerWindow) state->rep_allowance = std::min(state->rep_allowance, cooperative_checkpoint);
+        if constexpr (Cooperative || OwnerWindow)
+            state->rep_allowance = std::min(state->rep_allowance, cooperative_checkpoint);
 #endif
         const auto charge_rep = [&] {
             if (max_insts != 0) total_rep_iterations += state->rep_iterations;
@@ -1088,7 +1089,8 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
                 state->intercept_exec_write_for_smc = true;
                 int64_t batch_limit = state->mmu.code_cache_flush_pending() ? block_ptr->inst_count() : 100000;
 #if FIBERCPU_I386_SMP
-                if constexpr (Cooperative || OwnerWindow) batch_limit = std::min<int64_t>(batch_limit, cooperative_checkpoint);
+                if constexpr (Cooperative || OwnerWindow)
+                    batch_limit = std::min<int64_t>(batch_limit, cooperative_checkpoint);
 #endif
                 if (max_insts != 0) {
                     uint64_t remaining_budget = max_insts - total_run_insts;
@@ -1214,7 +1216,7 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
 }
 
 int X86_RunI386OwnerWindow([[maybe_unused]] EmuState* state, [[maybe_unused]] uint64_t budget,
-                          [[maybe_unused]] GuestSmp_RoundStop* stop) {
+                           [[maybe_unused]] GuestSmp_RoundStop* stop) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     if (!stop || !budget) return 0;
     return RunI386<false, true>(state, 0, budget, -1, 0, stop);
@@ -1223,17 +1225,15 @@ int X86_RunI386OwnerWindow([[maybe_unused]] EmuState* state, [[maybe_unused]] ui
 #endif
 }
 
-int X86_CanRunCooperativeSlice(EmuState* state) {
-    return state && state->mmu.can_enter_i386_parallel(state->ctx.eip);
-}
+int X86_CanRunCooperativeSlice(EmuState* state) { return state && state->mmu.can_enter_i386_parallel(state->ctx.eip); }
 
 int X86_PrepareParallelCodeCache(EmuState* state, int lane_count) {
     return state && state->mmu.prepare_i386_parallel_code_cache(lane_count);
 }
 
 int X86_CanRunCooperativePair(EmuState* first, EmuState* second, X86_ParallelMemoryStamp* stamp) {
-    if (!stamp || !first || !second || !first->mmu.can_run_i386_parallel() ||
-        !second->mmu.can_run_i386_parallel()) return 0;
+    if (!stamp || !first || !second || !first->mmu.can_run_i386_parallel() || !second->mmu.can_run_i386_parallel())
+        return 0;
     const auto* first_core = first->mmu.core_handle();
     const auto* second_core = second->mmu.core_handle();
     const auto first_seq = first_core->runtime_tlb_shootdown_ring.write_seq;
@@ -1277,10 +1277,11 @@ int X86_CanRunCooperativePair(EmuState* first, EmuState* second, X86_ParallelMem
     return stamp->compatible;
 }
 
-static int RunScheduledI386Slice(EmuState* state, uint64_t budget, int lane, int lane_count,
-                                 GuestSmp_RoundStop* stop, bool exclusive_data) {
+static int RunScheduledI386Slice(EmuState* state, uint64_t budget, int lane, int lane_count, GuestSmp_RoundStop* stop,
+                                 bool exclusive_data) {
     if (!stop || !budget || lane_count < 2 || lane_count > 64 || lane < 0 || lane >= lane_count ||
-        !X86_CanRunCooperativeSlice(state)) return 0;
+        !X86_CanRunCooperativeSlice(state))
+        return 0;
     const auto result = RunI386<true>(state, 0, budget, lane, lane_count, stop, exclusive_data);
     if (result && state->status != EmuStatus::Running && state->status != EmuStatus::Stopped)
         stop->requested.fetch_or(kGuestRoundServiceStop, std::memory_order_relaxed);
@@ -1354,19 +1355,6 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
 #if FIBERCPU_AARCH64_SMP
     state->mmu.select_arm_code_cache(shared_memory, lane, lane_count);
 #endif
-#if FIBERCPU_LLVM_JIT
-#if FIBERCPU_AARCH64_SMP && FIBERCPU_GUEST_I386
-    ScopedLLVMJitExecution jit_execution(*state, !mixed_owner);
-    if (!jit_execution.CanExecute()) {
-        state->status = EmuStatus::CachePressure;
-        if constexpr (Cooperative)
-            round_stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
-        return 1;
-    }
-#else
-    ScopedLLVMJitExecution jit_execution(*state);
-#endif
-#endif
     state->mmu.flush_pending_code_cache_before_run();
     ScopedNativeExecution execution(state);
     if (!execution) return step ? -1 : 0;
@@ -1376,8 +1364,8 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
         auto* continuation = !mixed_owner && initial_lanes.load(std::memory_order_relaxed) ? &initial_lanes : nullptr;
         const auto extra_limit = continuation ? round_stop->continuation_limit.load(std::memory_order_relaxed) : 0;
         const auto result = step ? RunArmEngine(*state, 0, 1, true, false, true)
-                                 : RunCooperativeArmRound(*state, budget, shared_memory, round_stop->requested, mixed_owner,
-                                                          continuation, extra_limit);
+                                 : RunCooperativeArmRound(*state, budget, shared_memory, round_stop->requested,
+                                                          mixed_owner, continuation, extra_limit);
         if (state->status != EmuStatus::Running && state->status != EmuStatus::Stopped)
             round_stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
         return result;
@@ -1399,7 +1387,8 @@ int AArch64_RunSliceWithMemoryMode(EmuState* state, uint64_t budget, int step, i
 }
 
 #if FIBERCPU_AARCH64_SMP
-int AArch64_RunSliceOnVirtualCpu(EmuState* state, uint64_t budget, int step, int lane, int lane_count, int mixed_owner) {
+int AArch64_RunSliceOnVirtualCpu(EmuState* state, uint64_t budget, int step, int lane, int lane_count,
+                                 int mixed_owner) {
     if (lane_count < 2 || lane_count > mem::MmuCore::kMaxArmVirtualCpus || lane < 0 || lane >= lane_count)
         return step ? -1 : 0;
     const bool exact_step = step != 0;
@@ -1422,8 +1411,10 @@ void AArch64_BeginBudgetRound(AArch64_RoundStop* stop, unsigned participating_la
 }
 
 void AArch64_SetRoundStop(AArch64_RoundStop* stop, int requested) {
-    if (!requested) AArch64_BeginBudgetRound(stop, 0);
-    else if (stop) stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
+    if (!requested)
+        AArch64_BeginBudgetRound(stop, 0);
+    else if (stop)
+        stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
 }
 
 void AArch64_RequestUrgentRoundStop(AArch64_RoundStop* stop) {
@@ -1442,9 +1433,11 @@ int AArch64_PrepareParallelCodeCache(EmuState* state, int lane_count, int exclus
 int AArch64_RunCooperativeSlice(EmuState* state, uint64_t budget, int step, int cache_lane, int lane_count,
                                 int mixed_owner, AArch64_RoundStop* stop) {
     if (!stop || !budget || lane_count < 2 || lane_count > mem::MmuCore::kMaxArmVirtualCpus || cache_lane < 0 ||
-        cache_lane >= lane_count) return step ? -1 : 0;
+        cache_lane >= lane_count)
+        return step ? -1 : 0;
     const bool exact_step = step != 0;
-    return RunArm<true>(state, 0, budget, exact_step, !exact_step, true, cache_lane, lane_count, mixed_owner != 0, stop);
+    return RunArm<true>(state, 0, budget, exact_step, !exact_step, true, cache_lane, lane_count, mixed_owner != 0,
+                        stop);
 }
 
 int AArch64_CanInstallFaultPage(EmuState* state, uint64_t address, int shared) {
@@ -1460,14 +1453,14 @@ int AArch64_ReuseFaultPageForCallback(EmuState* state, uint64_t address) {
 }
 
 int AArch64_TryInstallFaultPage(EmuState* state, uint64_t address, void* page, uint8_t permissions, int shared) {
-    return state && state->mmu.install_arm_fault_page(address, static_cast<mem::HostAddr>(page), permissions,
-                                                     shared != 0);
+    return state &&
+           state->mmu.install_arm_fault_page(address, static_cast<mem::HostAddr>(page), permissions, shared != 0);
 }
 
 int AArch64_TryInstallResidentFileFaultPage(EmuState* state, uint64_t address, void* page, uint8_t permissions,
-                                           int shared) {
+                                            int shared) {
     return state && state->mmu.install_resident_arm_file_fault_page(address, static_cast<mem::HostAddr>(page),
-                                                                  permissions, shared != 0);
+                                                                    permissions, shared != 0);
 }
 
 void AArch64_PrepareStagedFaultPages(EmuState* state) {
@@ -1495,7 +1488,8 @@ int AArch64_TryWriteGuestMemoryNoFault(EmuState* state, uint64_t address, const 
 #if FIBERCPU_GUEST_I386
 int AArch64_CanShareI386Slice(EmuState* arm, EmuState* i386, AArch64_MixedMemoryStamp* stamp) {
     if (!arm || !i386 || !stamp || !arm->mmu.has_arm_address_space() || i386->mmu.has_arm_address_space() ||
-        i386->mem_hook || arm->mmu.has_arm_mem_hook()) return 0;
+        i386->mem_hook || arm->mmu.has_arm_mem_hook())
+        return 0;
 
     const auto* arm_core = arm->mmu.core_handle();
     const auto* i386_core = i386->mmu.core_handle();
@@ -1503,7 +1497,8 @@ int AArch64_CanShareI386Slice(EmuState* arm, EmuState* i386, AArch64_MixedMemory
     const auto arm_seq = arm_core->runtime_tlb_shootdown_ring.write_seq;
     const auto i386_seq = i386_core->runtime_tlb_shootdown_ring.write_seq;
     if (stamp->arm_identity == arm_core->identity && stamp->arm_mapping_sequence == arm_seq &&
-        stamp->i386_identity == i386_core->identity && stamp->i386_mapping_sequence == i386_seq) return stamp->compatible;
+        stamp->i386_identity == i386_core->identity && stamp->i386_mapping_sequence == i386_seq)
+        return stamp->compatible;
 
     const auto* smaller = &arm_core->host_page_aliases;
     const auto* larger = &i386_core->host_page_aliases;
@@ -1521,9 +1516,9 @@ int AArch64_CanShareI386Slice(EmuState* arm, EmuState* i386, AArch64_MixedMemory
         const auto match = larger->find(page);
         if (match != larger->end() && (aliases.write_count || match->second.write_count
 #if FIBERCPU_I386_PRIVATE_CLAIMS
-                                      || i386_core->HasI386Claim(page)
+                                       || i386_core->HasI386Claim(page)
 #endif
-                                      )) {
+                                           )) {
             stamp->compatible = 0;
             break;
         }
@@ -1877,7 +1872,7 @@ int X86_ConfigureCodeCache(EmuState* state, uint64_t block_bytes, uint64_t arena
     auto* core = state->mmu.core_handle();
     if (!core || core->IsExecutionActive() || state->mmu.code_cache().requested_block_bytes) return 0;
     if (arena_bytes) {
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT
+#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || FIBERCPU_AARCH64_JIT
         if (!ExecutableArena::Shared(static_cast<size_t>(arena_bytes))) return 0;
 #else
         return 0;
@@ -1945,7 +1940,7 @@ void X86_ResetTlbStats(EmuState* state) {
 int X86_DumpStats(EmuState* state, char* buffer, size_t buffer_size) {
     if (!state || !buffer || buffer_size == 0) return -1;
     const auto& code_cache = state->mmu.code_cache();
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT
+#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || FIBERCPU_AARCH64_JIT
     const auto arena = ExecutableArena::SharedUsage();
 #else
     constexpr struct {

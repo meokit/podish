@@ -616,6 +616,7 @@ bool VerifyShiftBitMemory(bool enabled) {
 
 bool VerifyExtendedInteger(bool enabled) {
     constexpr uint8_t code[] = {
+        0x66, 0x99,                         // CWD clears DX and preserves the upper half of EDX
         0x69, 0xc0, 0xfe, 0xff, 0xff, 0xff, // IMUL EAX, EAX, -2
         0x0f, 0xa4, 0xc8, 4,                // SHLD EAX, ECX, 4
         0x0f, 0x9c, 0xc2,                   // SETL DL
@@ -623,9 +624,10 @@ bool VerifyExtendedInteger(bool enabled) {
     auto state = LoadCode(code, sizeof(code));
     X86_RegWrite(state.get(), 0, 3);
     X86_RegWrite(state.get(), 1, 0xf0000000);
+    X86_RegWrite(state.get(), 2, 0x1234ffff);
     const auto end = code_address + sizeof(code);
     return X86_Run(state.get(), end, 16) && X86_GetEIP(state.get()) == end &&
-           X86_RegRead(state.get(), 0) == 0xffffffaf && X86_RegRead(state.get(), 2) == 1 &&
+           X86_RegRead(state.get(), 0) == 0xffffffaf && X86_RegRead(state.get(), 2) == 0x12340001 &&
            HasCompiledEntry(state.get()) == enabled;
 }
 
