@@ -115,7 +115,8 @@ public class HostSuperBlock : SuperBlock, IDentryCacheDropper
         return TryGetDentry(hostPath, name, parent, out var dentry, out _) ? dentry : null;
     }
 
-    internal bool TryGetDentry(string hostPath, FsName name, Dentry? parent, out Dentry? dentry, out int error)
+    internal bool TryGetDentry(string hostPath, FsName name, Dentry? parent, out Dentry? dentry, out int error,
+        HostInodeKey? enumeratedFile = null)
     {
         var normalizedPath = NormalizeHostPath(hostPath);
         dentry = null;
@@ -124,7 +125,11 @@ public class HostSuperBlock : SuperBlock, IDentryCacheDropper
         {
             if (_dentryCache.TryGetValue(normalizedPath, out var cached))
             {
-                if (PathExistsOnHost(normalizedPath))
+                if ((enumeratedFile is { } enumeratedIdentity && cached.Inode is HostInode cachedInode &&
+                     cachedInode.Identity == enumeratedIdentity && _mountBoundaryPolicy.Allows(HostRoot, normalizedPath,
+                         _rootMountDomainId, enumeratedIdentity.Value0) &&
+                     _specialNodePolicy.TryMapType(InodeType.File, out _)) ||
+                    PathExistsOnHost(normalizedPath))
                 {
                     if (parent != null)
                         cached.Parent = parent;
@@ -3796,22 +3801,33 @@ public partial class HostInode : MappingBackedInode, IHostMappedCacheDropper
         var sb = (HostSuperBlock)SuperBlock;
         var hostPath = ResolveHostPath();
         sb.SweepWindowsDeletedEntriesInDirectory(hostPath);
-        var entries = Directory.GetFileSystemEntries(hostPath);
-        foreach (var entryPath in entries)
+        var parent = Dentries.Count > 0 ? Dentries[0] : null;
+
+        void AddEntry(string name, string entryPath, HostInodeKey? enumeratedFile = null)
         {
-            var name = Path.GetFileName(entryPath);
             if (name == HostfsMetadataStore.MetaDirName || sb.IsInternalHiddenName(name))
-                continue;
+                return;
             if (!HostSuperBlock.TryCreateFsNameFromHostName(name, out var encodedName))
-                continue;
-            var dentry = sb.GetDentry(entryPath, encodedName, Dentries.Count > 0 ? Dentries[0] : null);
-            if (dentry != null)
+                return;
+            if (sb.TryGetDentry(entryPath, encodedName, parent, out var dentry, out _, enumeratedFile))
                 list.Add(new DirectoryEntry
                 {
                     Name = encodedName,
-                    Ino = dentry.Inode!.Ino,
+                    Ino = dentry!.Inode!.Ino,
                     Type = dentry.Inode.Type
                 });
+        }
+
+        if (OperatingSystem.IsMacOS() && sb.Options.MetadataLess &&
+            HostInodeIdentityResolver.TryReadDarwinDirectory(hostPath, out var entries))
+        {
+            foreach (var (name, identity) in entries)
+                AddEntry(name, Path.Combine(hostPath, name), identity);
+        }
+        else
+        {
+            foreach (var entryPath in Directory.GetFileSystemEntries(hostPath))
+                AddEntry(Path.GetFileName(entryPath), entryPath);
         }
 
         return list;

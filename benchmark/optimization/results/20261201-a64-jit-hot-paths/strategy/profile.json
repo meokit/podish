@@ -1,0 +1,997 @@
+{
+  "cc1-both-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 4,
+        "budget_percent": 200,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 543,
+        "start": 543,
+        "finish": 543
+      },
+      "max_active": 4,
+      "max_queued": 2,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 172915659,
+        "1": 1263101427,
+        "2": 4373893122,
+        "3": 31503001,
+        "4": 3992999
+      },
+      "finished_job_cpu_ns": 10095482372,
+      "total_reported_worker_cpu_ns": 10095482372,
+      "region_installs": 425,
+      "region_installed_members": 3995
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 3776332002,
+        "exact_entry": 17040651,
+        "region_entry": 58111740,
+        "exact_retired": 111360223,
+        "region_retired": 1136492994,
+        "region_internal_direct": 149801845,
+        "region_internal_indirect": 1449938,
+        "direct_hit": 38576040,
+        "direct_miss": 16488,
+        "fallthrough_hit": 817570,
+        "fallthrough_miss": 667,
+        "indirect_hit": 31713907,
+        "indirect_miss": 2659909,
+        "replay": 1319991,
+        "refetch": 0,
+        "region_budget": 47819
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 422,
+          "prepare_cpu_ns": 5657927810,
+          "codegen_cpu_ns": 3621431723,
+          "link_cpu_ns": 24429672
+        },
+        "region_cancelled": {
+          "count": 17,
+          "prepare_cpu_ns": 138554461,
+          "codegen_cpu_ns": 33473376,
+          "link_cpu_ns": 2834
+        },
+        "exact_miss": {
+          "count": 98,
+          "prepare_cpu_ns": 238217045,
+          "codegen_cpu_ns": 270860043,
+          "link_cpu_ns": 2965121
+        },
+        "region_hit": {
+          "count": 5,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_hit": {
+          "count": 1,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        }
+      },
+      "publication_outcomes": {
+        "1": 425
+      },
+      "generated_fraction": 0.33044054821957364
+    }
+  },
+  "cc1-default-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 2,
+        "budget_percent": 100,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 303,
+        "start": 303,
+        "finish": 303
+      },
+      "max_active": 2,
+      "max_queued": 1,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 1239363424,
+        "1": 3466660419,
+        "2": 1280144532
+      },
+      "finished_job_cpu_ns": 5997825042,
+      "total_reported_worker_cpu_ns": 5997825042,
+      "region_installs": 246,
+      "region_installed_members": 2443
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 3776510312,
+        "exact_entry": 12357498,
+        "region_entry": 43704459,
+        "exact_retired": 76342280,
+        "region_retired": 863319331,
+        "region_internal_direct": 118768562,
+        "region_internal_indirect": 595259,
+        "direct_hit": 27625949,
+        "direct_miss": 10913,
+        "fallthrough_hit": 477920,
+        "fallthrough_miss": 432,
+        "indirect_hit": 24691467,
+        "indirect_miss": 1800492,
+        "replay": 1417205,
+        "refetch": 0,
+        "region_budget": 37579
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 248,
+          "prepare_cpu_ns": 3427811915,
+          "codegen_cpu_ns": 2170093369,
+          "link_cpu_ns": 15221333
+        },
+        "region_cancelled": {
+          "count": 5,
+          "prepare_cpu_ns": 33869165,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 790
+        },
+        "exact_miss": {
+          "count": 49,
+          "prepare_cpu_ns": 117499414,
+          "codegen_cpu_ns": 137200083,
+          "link_cpu_ns": 1589582
+        },
+        "exact_hit": {
+          "count": 1,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        }
+      },
+      "publication_outcomes": {
+        "1": 246
+      },
+      "generated_fraction": 0.24881743550764068
+    }
+  },
+  "cc1-morebudget-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 2,
+        "budget_percent": 200,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 542,
+        "start": 535,
+        "finish": 535,
+        "prune": 7
+      },
+      "max_active": 2,
+      "max_queued": 2,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 124309791,
+        "1": 1228205762,
+        "2": 4381381947
+      },
+      "finished_job_cpu_ns": 9963843960,
+      "total_reported_worker_cpu_ns": 9963843960,
+      "region_installs": 425,
+      "region_installed_members": 3971
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 3776353398,
+        "exact_entry": 12024485,
+        "region_entry": 58067626,
+        "exact_retired": 80523616,
+        "region_retired": 1220796003,
+        "region_internal_direct": 165812774,
+        "region_internal_indirect": 1627217,
+        "direct_hit": 34091834,
+        "direct_miss": 13386,
+        "fallthrough_hit": 844954,
+        "fallthrough_miss": 605,
+        "indirect_hit": 31657883,
+        "indirect_miss": 2552806,
+        "replay": 875766,
+        "refetch": 0,
+        "region_budget": 54877
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 424,
+          "prepare_cpu_ns": 5699483992,
+          "codegen_cpu_ns": 3566224276,
+          "link_cpu_ns": 23982591
+        },
+        "region_cancelled": {
+          "count": 9,
+          "prepare_cpu_ns": 64694458,
+          "codegen_cpu_ns": 9898959,
+          "link_cpu_ns": 1416
+        },
+        "exact_miss": {
+          "count": 95,
+          "prepare_cpu_ns": 227577460,
+          "codegen_cpu_ns": 260893423,
+          "link_cpu_ns": 2916252
+        },
+        "region_hit": {
+          "count": 5,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_hit": {
+          "count": 2,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        }
+      },
+      "publication_outcomes": {
+        "1": 425
+      },
+      "generated_fraction": 0.3445968853680892
+    }
+  },
+  "cc1-moreworkers-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 4,
+        "budget_percent": 100,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 314,
+        "start": 314,
+        "finish": 314
+      },
+      "max_active": 2,
+      "max_queued": 1,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 1271341957,
+        "1": 3373407655,
+        "2": 1307474346
+      },
+      "finished_job_cpu_ns": 5963666718,
+      "total_reported_worker_cpu_ns": 5963666718,
+      "region_installs": 248,
+      "region_installed_members": 2418
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 3776513773,
+        "exact_entry": 13772991,
+        "region_entry": 46360546,
+        "exact_retired": 87508292,
+        "region_retired": 860447330,
+        "region_internal_direct": 114607192,
+        "region_internal_indirect": 563856,
+        "direct_hit": 32390751,
+        "direct_miss": 13675,
+        "fallthrough_hit": 868976,
+        "fallthrough_miss": 607,
+        "indirect_hit": 24287014,
+        "indirect_miss": 1819602,
+        "replay": 717999,
+        "refetch": 0,
+        "region_budget": 34913
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 248,
+          "prepare_cpu_ns": 3337470419,
+          "codegen_cpu_ns": 2116663375,
+          "link_cpu_ns": 14579796
+        },
+        "region_cancelled": {
+          "count": 9,
+          "prepare_cpu_ns": 75715333,
+          "codegen_cpu_ns": 9916917,
+          "link_cpu_ns": 1418
+        },
+        "exact_miss": {
+          "count": 56,
+          "prepare_cpu_ns": 149715287,
+          "codegen_cpu_ns": 165850960,
+          "link_cpu_ns": 1704459
+        },
+        "region_hit": {
+          "count": 1,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        }
+      },
+      "publication_outcomes": {
+        "1": 248
+      },
+      "generated_fraction": 0.2510134158062291
+    }
+  },
+  "cc1-recent8-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 2,
+        "budget_percent": 100,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 298,
+        "start": 297,
+        "finish": 297,
+        "prune": 1
+      },
+      "max_active": 2,
+      "max_queued": 1,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 1284443452,
+        "1": 3511473963,
+        "2": 1311700294
+      },
+      "finished_job_cpu_ns": 6095640786,
+      "total_reported_worker_cpu_ns": 6095640786,
+      "region_installs": 246,
+      "region_installed_members": 2527
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 3776346664,
+        "exact_entry": 11729779,
+        "region_entry": 50090482,
+        "exact_retired": 92671329,
+        "region_retired": 883743047,
+        "region_internal_direct": 117776875,
+        "region_internal_indirect": 753480,
+        "direct_hit": 31216745,
+        "direct_miss": 13921,
+        "fallthrough_hit": 891375,
+        "fallthrough_miss": 743,
+        "indirect_hit": 25003350,
+        "indirect_miss": 1935342,
+        "replay": 2722640,
+        "refetch": 0,
+        "region_budget": 36145
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 247,
+          "prepare_cpu_ns": 3515492291,
+          "codegen_cpu_ns": 2196471947,
+          "link_cpu_ns": 15167551
+        },
+        "region_cancelled": {
+          "count": 4,
+          "prepare_cpu_ns": 33916458,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 875
+        },
+        "exact_miss": {
+          "count": 46,
+          "prepare_cpu_ns": 110516540,
+          "codegen_cpu_ns": 129067918,
+          "link_cpu_ns": 1510166
+        }
+      },
+      "publication_outcomes": {
+        "1": 246
+      },
+      "generated_fraction": 0.25856057795439724
+    }
+  },
+  "cc1-stock4-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 4,
+        "budget_percent": 200,
+        "fifo_cap": 4
+      },
+      "events": {
+        "submit": 618,
+        "start": 618,
+        "finish": 618
+      },
+      "max_active": 4,
+      "max_queued": 2,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 486190455,
+        "1": 1450504963,
+        "2": 1893039333,
+        "3": 1372263118,
+        "4": 535497423
+      },
+      "finished_job_cpu_ns": 11423647784,
+      "total_reported_worker_cpu_ns": 11423647784,
+      "region_installs": 485,
+      "region_installed_members": 4553
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 3776405607,
+        "exact_entry": 14596750,
+        "region_entry": 61324600,
+        "exact_retired": 89483012,
+        "region_retired": 1231867838,
+        "region_internal_direct": 161548893,
+        "region_internal_indirect": 1642851,
+        "direct_hit": 38267444,
+        "direct_miss": 15633,
+        "fallthrough_hit": 1398930,
+        "fallthrough_miss": 1235,
+        "indirect_hit": 32512396,
+        "indirect_miss": 2756526,
+        "replay": 916801,
+        "refetch": 0,
+        "region_budget": 52385
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 484,
+          "prepare_cpu_ns": 6499094581,
+          "codegen_cpu_ns": 4099702877,
+          "link_cpu_ns": 28793381
+        },
+        "region_cancelled": {
+          "count": 15,
+          "prepare_cpu_ns": 94004959,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 2623
+        },
+        "exact_miss": {
+          "count": 113,
+          "prepare_cpu_ns": 271628710,
+          "codegen_cpu_ns": 314134916,
+          "link_cpu_ns": 3589633
+        },
+        "region_hit": {
+          "count": 4,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_hit": {
+          "count": 2,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        }
+      },
+      "publication_outcomes": {
+        "1": 485
+      },
+      "generated_fraction": 0.34989643261590464
+    }
+  },
+  "zlib-j4-both-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 4,
+        "budget_percent": 200,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 2424,
+        "start": 2410,
+        "finish": 2410,
+        "finish_zero_cpu": 4,
+        "prune": 14
+      },
+      "max_active": 4,
+      "max_queued": 2,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 1696711085,
+        "1": 3820075944,
+        "2": 7116024891,
+        "3": 2312154497,
+        "4": 1843823916
+      },
+      "finished_job_cpu_ns": 32261250684,
+      "total_reported_worker_cpu_ns": 32261250684,
+      "region_installs": 1949,
+      "region_installed_members": 21308
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 19317416823,
+        "exact_entry": 20993966,
+        "region_entry": 137177202,
+        "exact_retired": 146864838,
+        "region_retired": 2813638379,
+        "region_internal_direct": 386493853,
+        "region_internal_indirect": 2571372,
+        "direct_hit": 76883599,
+        "direct_miss": 452514,
+        "fallthrough_hit": 2741429,
+        "fallthrough_miss": 30291,
+        "indirect_hit": 67539238,
+        "indirect_miss": 5013927,
+        "replay": 3924549,
+        "refetch": 0,
+        "region_budget": 1585621
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 1078,
+          "prepare_cpu_ns": 18115842115,
+          "codegen_cpu_ns": 11056392064,
+          "link_cpu_ns": 86005710
+        },
+        "region_cancelled": {
+          "count": 190,
+          "prepare_cpu_ns": 1610555332,
+          "codegen_cpu_ns": 465959671,
+          "link_cpu_ns": 47541
+        },
+        "region_hit": {
+          "count": 888,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_miss": {
+          "count": 124,
+          "prepare_cpu_ns": 333631919,
+          "codegen_cpu_ns": 373844792,
+          "link_cpu_ns": 5384371
+        },
+        "exact_hit": {
+          "count": 129,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_cancelled": {
+          "count": 2,
+          "prepare_cpu_ns": 6533041,
+          "codegen_cpu_ns": 5010500,
+          "link_cpu_ns": 374
+        }
+      },
+      "publication_outcomes": {
+        "1": 1949
+      },
+      "generated_fraction": 0.15325564717716916
+    }
+  },
+  "zlib-j4-default-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 2,
+        "budget_percent": 100,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 962,
+        "start": 954,
+        "finish": 954,
+        "prune": 8
+      },
+      "max_active": 2,
+      "max_queued": 2,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 4070644126,
+        "1": 7831181087,
+        "2": 4117753620
+      },
+      "finished_job_cpu_ns": 16036956279,
+      "total_reported_worker_cpu_ns": 16036956279,
+      "region_installs": 787,
+      "region_installed_members": 9119
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 19317701763,
+        "exact_entry": 8720913,
+        "region_entry": 79222318,
+        "exact_retired": 61033028,
+        "region_retired": 1665626502,
+        "region_internal_direct": 237114266,
+        "region_internal_indirect": 1844223,
+        "direct_hit": 42770712,
+        "direct_miss": 265038,
+        "fallthrough_hit": 891796,
+        "fallthrough_miss": 8227,
+        "indirect_hit": 37794834,
+        "indirect_miss": 2776337,
+        "replay": 2454661,
+        "refetch": 0,
+        "region_budget": 981626
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 550,
+          "prepare_cpu_ns": 9176024585,
+          "codegen_cpu_ns": 5599607450,
+          "link_cpu_ns": 42144255
+        },
+        "region_cancelled": {
+          "count": 83,
+          "prepare_cpu_ns": 677757793,
+          "codegen_cpu_ns": 171740876,
+          "link_cpu_ns": 14333
+        },
+        "region_hit": {
+          "count": 244,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_miss": {
+          "count": 42,
+          "prepare_cpu_ns": 111590375,
+          "codegen_cpu_ns": 124692498,
+          "link_cpu_ns": 1588628
+        },
+        "exact_hit": {
+          "count": 35,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        }
+      },
+      "publication_outcomes": {
+        "1": 787
+      },
+      "generated_fraction": 0.08938224387060074
+    }
+  },
+  "zlib-j4-morebudget-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 2,
+        "budget_percent": 200,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 2209,
+        "start": 2048,
+        "finish": 2048,
+        "prune": 161,
+        "finish_zero_cpu": 10
+      },
+      "max_active": 2,
+      "max_queued": 2,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 143550081,
+        "1": 1628925200,
+        "2": 14453717969
+      },
+      "finished_job_cpu_ns": 30498988170,
+      "total_reported_worker_cpu_ns": 30498988170,
+      "region_installs": 1669,
+      "region_installed_members": 18237
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 19318215879,
+        "exact_entry": 21525333,
+        "region_entry": 126016724,
+        "exact_retired": 143359894,
+        "region_retired": 2656063598,
+        "region_internal_direct": 359885539,
+        "region_internal_indirect": 2792968,
+        "direct_hit": 70013060,
+        "direct_miss": 403575,
+        "fallthrough_hit": 2419644,
+        "fallthrough_miss": 36125,
+        "indirect_hit": 64390034,
+        "indirect_miss": 4666038,
+        "replay": 4057829,
+        "refetch": 0,
+        "region_budget": 1555752
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 1039,
+          "prepare_cpu_ns": 17124805121,
+          "codegen_cpu_ns": 10438373768,
+          "link_cpu_ns": 80123539
+        },
+        "region_cancelled": {
+          "count": 130,
+          "prepare_cpu_ns": 1513656750,
+          "codegen_cpu_ns": 437503876,
+          "link_cpu_ns": 23639
+        },
+        "region_hit": {
+          "count": 646,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_miss": {
+          "count": 130,
+          "prepare_cpu_ns": 329665369,
+          "codegen_cpu_ns": 378305882,
+          "link_cpu_ns": 5413957
+        },
+        "exact_hit": {
+          "count": 100,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_cancelled": {
+          "count": 1,
+          "prepare_cpu_ns": 2683208,
+          "codegen_cpu_ns": 3208125,
+          "link_cpu_ns": 208
+        }
+      },
+      "publication_outcomes": {
+        "1": 1669
+      },
+      "generated_fraction": 0.1449110782038176
+    }
+  },
+  "zlib-j4-moreworkers-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 4,
+        "budget_percent": 100,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 999,
+        "start": 994,
+        "finish": 994,
+        "prune": 5,
+        "finish_zero_cpu": 2
+      },
+      "max_active": 4,
+      "max_queued": 2,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 4773633721,
+        "1": 7124946558,
+        "2": 3559653854,
+        "3": 470777408,
+        "4": 135082584
+      },
+      "finished_job_cpu_ns": 16144328653,
+      "total_reported_worker_cpu_ns": 16144328653,
+      "region_installs": 823,
+      "region_installed_members": 9636
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 19316961509,
+        "exact_entry": 7164204,
+        "region_entry": 81494210,
+        "exact_retired": 57130351,
+        "region_retired": 1691904720,
+        "region_internal_direct": 237595886,
+        "region_internal_indirect": 969181,
+        "direct_hit": 42999976,
+        "direct_miss": 273749,
+        "fallthrough_hit": 847160,
+        "fallthrough_miss": 7465,
+        "indirect_hit": 38185755,
+        "indirect_miss": 2762459,
+        "replay": 2585322,
+        "refetch": 0,
+        "region_budget": 996528
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 527,
+          "prepare_cpu_ns": 9048455926,
+          "codegen_cpu_ns": 5504458369,
+          "link_cpu_ns": 40974494
+        },
+        "region_cancelled": {
+          "count": 99,
+          "prepare_cpu_ns": 907055708,
+          "codegen_cpu_ns": 238615835,
+          "link_cpu_ns": 18711
+        },
+        "region_hit": {
+          "count": 302,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_miss": {
+          "count": 44,
+          "prepare_cpu_ns": 128411789,
+          "codegen_cpu_ns": 138002125,
+          "link_cpu_ns": 1816712
+        },
+        "exact_hit": {
+          "count": 19,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_cancelled": {
+          "count": 1,
+          "prepare_cpu_ns": 4693833,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 209
+        }
+      },
+      "publication_outcomes": {
+        "1": 823
+      },
+      "generated_fraction": 0.09054400559762486
+    }
+  },
+  "zlib-j4-recent8-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 2,
+        "budget_percent": 100,
+        "fifo_cap": 2
+      },
+      "events": {
+        "submit": 907,
+        "start": 904,
+        "finish": 904,
+        "prune": 3
+      },
+      "max_active": 2,
+      "max_queued": 2,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 4102824328,
+        "1": 7823524776,
+        "2": 4141065355
+      },
+      "finished_job_cpu_ns": 16064451030,
+      "total_reported_worker_cpu_ns": 16064451030,
+      "region_installs": 752,
+      "region_installed_members": 8847
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 19317575944,
+        "exact_entry": 9344876,
+        "region_entry": 76223552,
+        "exact_retired": 63249371,
+        "region_retired": 1567443792,
+        "region_internal_direct": 213868345,
+        "region_internal_indirect": 1604357,
+        "direct_hit": 44282223,
+        "direct_miss": 298890,
+        "fallthrough_hit": 683314,
+        "fallthrough_miss": 10337,
+        "indirect_hit": 34974850,
+        "indirect_miss": 2356510,
+        "replay": 2086371,
+        "refetch": 0,
+        "region_budget": 875933
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 531,
+          "prepare_cpu_ns": 9149844267,
+          "codegen_cpu_ns": 5516704873,
+          "link_cpu_ns": 40753722
+        },
+        "region_cancelled": {
+          "count": 75,
+          "prepare_cpu_ns": 758396629,
+          "codegen_cpu_ns": 201163087,
+          "link_cpu_ns": 13585
+        },
+        "region_hit": {
+          "count": 226,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_miss": {
+          "count": 45,
+          "prepare_cpu_ns": 124969538,
+          "codegen_cpu_ns": 139828457,
+          "link_cpu_ns": 1766666
+        },
+        "exact_hit": {
+          "count": 29,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        }
+      },
+      "publication_outcomes": {
+        "1": 752
+      },
+      "generated_fraction": 0.08441499946614626
+    }
+  },
+  "zlib-j4-stock4-trial0": {
+    "queue": {
+      "settings": {
+        "workers": 4,
+        "budget_percent": 200,
+        "fifo_cap": 4
+      },
+      "events": {
+        "submit": 2328,
+        "start": 2308,
+        "finish": 2308,
+        "prune": 20,
+        "finish_zero_cpu": 1
+      },
+      "max_active": 4,
+      "max_queued": 4,
+      "elapsed_ns_by_active_workers_between_events": {
+        "0": 2636805629,
+        "1": 3682535492,
+        "2": 4315926102,
+        "3": 3401206968,
+        "4": 2846923684
+      },
+      "finished_job_cpu_ns": 33735228257,
+      "total_reported_worker_cpu_ns": 33735228257,
+      "region_installs": 1892,
+      "region_installed_members": 20237
+    },
+    "retirement": {
+      "instructions": {
+        "guest_retired": 19317015156,
+        "exact_entry": 22491734,
+        "region_entry": 129578668,
+        "exact_retired": 157494241,
+        "region_retired": 2643959040,
+        "region_internal_direct": 368785896,
+        "region_internal_indirect": 1926325,
+        "direct_hit": 72563907,
+        "direct_miss": 437125,
+        "fallthrough_hit": 2154421,
+        "fallthrough_miss": 27445,
+        "indirect_hit": 66096479,
+        "indirect_miss": 5074175,
+        "replay": 4226008,
+        "refetch": 0,
+        "region_budget": 1490842
+      },
+      "compilations": {
+        "region_miss": {
+          "count": 1142,
+          "prepare_cpu_ns": 19091041999,
+          "codegen_cpu_ns": 11693516141,
+          "link_cpu_ns": 90343720
+        },
+        "region_cancelled": {
+          "count": 144,
+          "prepare_cpu_ns": 1493728588,
+          "codegen_cpu_ns": 337612500,
+          "link_cpu_ns": 25755
+        },
+        "region_hit": {
+          "count": 761,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_miss": {
+          "count": 136,
+          "prepare_cpu_ns": 374512128,
+          "codegen_cpu_ns": 414603374,
+          "link_cpu_ns": 5964335
+        },
+        "exact_hit": {
+          "count": 126,
+          "prepare_cpu_ns": 0,
+          "codegen_cpu_ns": 0,
+          "link_cpu_ns": 0
+        },
+        "exact_cancelled": {
+          "count": 3,
+          "prepare_cpu_ns": 17910542,
+          "codegen_cpu_ns": 9830750,
+          "link_cpu_ns": 625
+        }
+      },
+      "publication_outcomes": {
+        "1": 1892,
+        "0": 1
+      },
+      "generated_fraction": 0.14502516348287117
+    }
+  }
+}

@@ -1,0 +1,936 @@
+diff --git a/libfibercpu/CMakeLists.txt b/libfibercpu/CMakeLists.txt
+index 23c5c2c7..5ab30c8e 100644
+--- a/libfibercpu/CMakeLists.txt
++++ b/libfibercpu/CMakeLists.txt
+@@ -1282,7 +1282,7 @@ if(FIBERCPU_GUEST_AARCH64 AND FIBERCPU_TEST_AARCH64)
+         endforeach()
+         if(UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+             add_executable(fibercpu_aarch64_differential_test
+-                ../tests/aarch64/native-differential.cpp src/aarch64/aarch64.cpp)
++                ../tests/aarch64/native-differential.cpp src/aarch64/aarch64.cpp src/aarch64/arm_path_probe.cpp)
+             target_compile_definitions(fibercpu_aarch64_differential_test PRIVATE
+                 $<TARGET_PROPERTY:fibercpu_core,COMPILE_DEFINITIONS>
+                 FIBERCPU_AARCH64_UNMANAGED_CACHE=1 FIBERCPU_TEST_ARM_LLVM=1)
+diff --git a/libfibercpu/src/aarch64/aarch64.cpp b/libfibercpu/src/aarch64/aarch64.cpp
+index c0c028bf..f801ab74 100644
+--- a/libfibercpu/src/aarch64/aarch64.cpp
++++ b/libfibercpu/src/aarch64/aarch64.cpp
+@@ -3,6 +3,7 @@
+ #include <array>
+ #include <cassert>
+ #include <cstring>
++#include <ctime>
+ #include <limits>
+ #include <utility>
+ 
+@@ -21,6 +22,76 @@ const detail::BasicBlock detail::BasicBlock::Invalid{};
+ 
+ namespace detail {
+ 
++#if FIBERCPU_LLVM_JIT
++static bool IsOrdinaryPathMemory(const DecodedInstruction& op) {
++    return op.kind >= Kind::LoadStoreImmediate && op.kind <= Kind::LoadLiteral &&
++           !((op.kind == Kind::LoadStoreImmediate || op.kind == Kind::LoadStoreRegister) && op.operation == Prefetch);
++}
++
++void RecordArmPathInterp(State& state, const DecodedOp* first, const DecodedOp* last, StepResult step) {
++    auto& frame = *state.active_run;
++    auto* counts = frame.arm_path_counts;
++    if (!counts) return;
++    const auto* block = state.last_block;
++    const auto start = first->GuestIndex();
++    const auto terminal = last->GuestIndex();
++    // Folded NOPs between a successful instruction and its successor retire
++    // with the former. A taken branch skips them and a replay has not run them.
++    unsigned end = terminal + 1;
++    if (step.reason == Stop::Continue) {
++        const auto* next = last->NextOp();
++        end = next == block->Sentinel() ? block->inst_count() : next->GuestIndex();
++    }
++    for (unsigned i = start; i < end; ++i) {
++        const auto pc = block->start_pc() + 4 * i;
++        const auto index = ArmPathIndex(pc);
++        if (!index) continue;
++        if (!counts[index + unsigned(ArmPathEvent::Handler)])
++            counts[index + unsigned(ArmPathEvent::Handler)] = reinterpret_cast<uintptr_t>(first->handler);
++        const auto op = DecodeFields(block->Word(i));
++        const auto reason = i == terminal ? step.reason : Stop::Continue;
++        const bool memory = IsOrdinaryPathMemory(op);
++        if (reason == Stop::Replay) {
++            CountArmPath(counts, index, memory ? ArmPathEvent::MemoryReplay : ArmPathEvent::Replay);
++            continue;
++        }
++        if (frame.arm_path_retry_pc == pc) frame.arm_path_retry_pc = 0;
++        if (reason == Stop::Continue || RetiresOnExit(reason))
++            CountArmPath(counts, index, ArmPathEvent::Retired);
++        if (memory && reason == Stop::Continue)
++            CountArmPath(counts, index, ArmPathEvent::MemoryFast);
++        if (reason == Stop::Refetch) CountArmPath(counts, index, ArmPathEvent::Refetch);
++        if (reason == Stop::Fault || reason == Stop::Alignment) CountArmPath(counts, index, ArmPathEvent::Fault);
++        if (reason == Stop::Syscall || reason == Stop::Undefined || reason == Stop::Breakpoint)
++            CountArmPath(counts, index, ArmPathEvent::OtherExit);
++        if (BranchPolicy(op.kind) != DispatchBranch::None)
++            CountArmPath(counts, index, reason == Stop::Branch ? ArmPathEvent::BranchTaken : ArmPathEvent::BranchNotTaken);
++    }
++}
++
++unsigned ArmPathLinkIndex(const State& state, const DecodedOp* slot, bool end) {
++    const auto* block = state.last_block;
++    if (!(block->flags & ArmPathBlockFlag)) return 0;
++    return ArmPathIndex(end ? block->end_pc() - 4 : slot->GetStartPc(state));
++}
++
++void RecordArmPathLink(State& state, unsigned index, bool end, bool hit, bool budget) {
++    const auto event = end ? (hit ? ArmPathEvent::EndHit : budget ? ArmPathEvent::EndBudget : ArmPathEvent::EndMiss)
++                           : (hit ? ArmPathEvent::LinkHit : budget ? ArmPathEvent::LinkBudget : ArmPathEvent::LinkMiss);
++    CountArmPath(state.active_run->arm_path_counts, index, event);
++}
++
++static uint64_t PathThreadCpuNs() {
++#if defined(__APPLE__) || defined(__linux__)
++    timespec time{};
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time);
++    return uint64_t(time.tv_sec) * 1000000000 + uint64_t(time.tv_nsec);
++#else
++    return 0;
++#endif
++}
++#endif
++
+ void DisableIndirectBranchCache(State& state) {
+     if (state.active_run) state.active_run->indirect_targets = nullptr;
+ }
+@@ -108,11 +179,21 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t MemoryOpGeneric(A64_HANDLER_PARAMS) {
+     const auto pc = current->GetStartPc(state);
+     // A slow access can unmap the executable page before reporting a fault.
+     const auto word = state.last_block->Word(current->GuestIndex());
++#if FIBERCPU_LLVM_JIT
++    auto& path_frame = *state.active_run;
++    const unsigned path_index = (state.last_block->flags & ArmPathBlockFlag) ? ArmPathIndex(pc) : 0;
++    const bool from_jit = path_index && path_frame.arm_path_retry_pc == pc;
++    if (from_jit) path_frame.arm_path_retry_pc = 0;
++#endif
+ #if FIBERCPU_AARCH64_SMP
+     // A direct-access tag miss can still hit a shared translation. Retry it
+     // here so the plain handler can tail-dispatch without building a frame.
+     if (current->Has(RetainsPage) &&
+         TrySharedMemoryTransfer(state, word, pc, HotRegisters{state A64_HANDLER_PIN_ARGS} A64_UTLB_ARGS)) {
++#if FIBERCPU_LLVM_JIT
++        CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::SlowShared);
++        CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::Retired);
++#endif
+         A64_DISPATCH_NEXT(current->NextOp());
+     }
+ #endif
+@@ -120,13 +201,39 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t MemoryOpGeneric(A64_HANDLER_PARAMS) {
+     const auto& memory = state.active_run->memory;
+ #ifdef ENABLE_TLB_STATS
+     if (auto* stats = memory.dispatch_stats) ++stats->memory_replays;
++#endif
++#if FIBERCPU_LLVM_JIT
++    const auto path_start_cpu = path_index ? PathThreadCpuNs() : 0;
+ #endif
+     auto step = CompleteStep(state, current, ExecuteMemorySlow(state, memory, word));
++#if FIBERCPU_LLVM_JIT
++    if (path_index) {
++        const auto elapsed = PathThreadCpuNs() - path_start_cpu;
++        CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::SlowMemory);
++        CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::SlowCpuNs, elapsed);
++        if (from_jit) {
++            CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::JitOriginSlowMemory);
++            CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::JitOriginSlowCpuNs, elapsed);
++        }
++    }
++#endif
+ #if FIBERCPU_AARCH64_SMP
+     // A fault callback can replace the executable backing while resolving
+     // the data access. Retire the access and refetch its successor.
+     if (step.reason == Stop::Continue && !state.last_block->IsValid() && !state.last_block->HasInlineWords())
+         step.reason = Stop::Refetch;
++#endif
++#if FIBERCPU_LLVM_JIT
++    if (path_index) {
++        if (step.reason == Stop::Continue || RetiresOnExit(step.reason)) {
++            CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::SlowRetired);
++            CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::Retired);
++        }
++        if (step.reason == Stop::Refetch)
++            CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::Refetch);
++        if (step.reason == Stop::Fault || step.reason == Stop::Alignment)
++            CountArmPath(path_frame.arm_path_counts, path_index, ArmPathEvent::Fault);
++    }
+ #endif
+     A64_UTLB_INVALIDATE();
+     flags_cache = state.nzcv;
+@@ -203,11 +310,20 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveIndirectBranchTarget(A64_HANDLER_PAR
+     auto& frame = *state.active_run;
+     const auto target_pc = frame.exit_target;
+     const BasicBlock* target;
++#if FIBERCPU_LLVM_JIT
++    const auto path_index = ArmPathLinkIndex(state, current, false);
++#endif
+     if (const auto entry = TryChainBlock<ChainProbe::IndirectCache>(state, target, 0, target_pc, instr_limit)) {
++#if FIBERCPU_LLVM_JIT
++        if (path_index) RecordArmPathLink(state, path_index, false, true, false);
++#endif
+         ATTR_MUSTTAIL return entry(state, target->FirstOp(), instr_limit A64_UTLB_ARGS,
+                                    flags_cache A64_HANDLER_PIN_ARGS);
+     }
+ 
++#if FIBERCPU_LLVM_JIT
++    if (path_index) RecordArmPathLink(state, path_index, false, false, instr_limit < 0);
++#endif
+     const auto& branch = GetExtraOperands(*current);
+     auto& link = target_pc == branch.primary + 4 ? current->NextOp<true>()->payload : branch.secondary;
+     frame.SetExitLink(&link, true);
+@@ -248,7 +364,18 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ExitIntraBlockBranch(A64_HANDLER_PARAMS) {
+ 
+ template <unsigned condition, bool backward>
+ FIBERCPU_AARCH64_HANDLER_ABI int64_t IntraBlockCondition(A64_HANDLER_PARAMS) {
+-    if (ConditionHolds(flags_cache, condition)) {
++    const bool taken = ConditionHolds(flags_cache, condition);
++#if FIBERCPU_LLVM_JIT
++    if (state.last_block->flags & ArmPathBlockFlag) [[unlikely]] {
++        RecordArmPathInterp(state, current, current, taken ? StepResult{Stop::Branch} : StepResult{});
++        if (taken) {
++            const auto index = ArmPathIndex(current->GetStartPc(state));
++            const auto event = backward && instr_limit < 0 ? ArmPathEvent::LinkBudget : ArmPathEvent::Internal;
++            CountArmPath(state.active_run->arm_path_counts, index, event);
++        }
++    }
++#endif
++    if (taken) {
+         if constexpr (backward) {
+             if (instr_limit < 0) [[unlikely]] {
+                 ATTR_MUSTTAIL return ExitIntraBlockBranch(A64_HANDLER_ARGS);
+@@ -635,6 +762,10 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
+         block.sentinel_slot_index = uint8_t(stored_units);
+         block.flags =
+             (has_sentinel ? BasicBlock::HasSentinelFlag : 0) | (has_inline_words ? BasicBlock::HasInlineWordsFlag : 0);
++#if FIBERCPU_LLVM_JIT
++        if (ArmPathCountsEnabled() && ArmPathFocus(pc, pc + uint64_t(count) * 4))
++            block.flags |= ArmPathBlockFlag;
++#endif
+         block.executable_page = executable;
+ 
+         auto* bytes = reinterpret_cast<std::byte*>(&block + 1);
+@@ -697,6 +828,9 @@ SingleStepResult ExecuteSingleInstructionOnStack(State& state, RunFrame& frame,
+     block.header.chain = BasicBlockChainPrefix::Pack(pc, 1, false, false);
+     block.sentinel_slot_index = uint8_t(units);
+     block.flags = BasicBlock::HasSentinelFlag | BasicBlock::HasInlineWordsFlag;
++#if FIBERCPU_LLVM_JIT
++    if (frame.arm_path_counts && ArmPathIndex(pc)) block.flags |= ArmPathBlockFlag;
++#endif
+ 
+     auto* bytes = WriteDecodedSlot(reinterpret_cast<std::byte*>(&block + 1), binding, pc, 1);
+     new (bytes) DecodedOp{.handler = &OpExitSingleStep, .payload = BlockLink(&BasicBlock::Invalid)};
+@@ -734,6 +868,9 @@ static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget
+     // lifetime instruction count. Single steps always use exact accounting.
+     const bool exact = budget_mode == BudgetMode::Exact || budget == 1 || budget > MaxBatch;
+     detail::RunFrame frame{memory, exact ? BlockMax - 1 : 0};
++#if FIBERCPU_LLVM_JIT
++    frame.arm_path_counts = detail::ArmPathThreadCounters();
++#endif
+     const RunScope scope(state, frame);
+     uint64_t executed = 0;
+     uint64_t dispatch_budget = budget;
+diff --git a/libfibercpu/src/aarch64/arm_path_probe.cpp b/libfibercpu/src/aarch64/arm_path_probe.cpp
+new file mode 100644
+index 00000000..6eebf663
+--- /dev/null
++++ b/libfibercpu/src/aarch64/arm_path_probe.cpp
+@@ -0,0 +1,175 @@
++#include "arm_path_probe.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iomanip>
++#include <memory>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#if defined(__APPLE__) || defined(__linux__)
++#include <dlfcn.h>
++#endif
++
++namespace fiberish::aarch64::detail {
++namespace {
++
++struct Range {
++    uint64_t start, end;
++    unsigned offset;
++};
++
++struct Layout {
++    std::vector<Range> ranges;
++    unsigned words = 0;
++    const char* counts_path = std::getenv("FIBERCPU_ARM_PATH_COUNTS");
++    const char* dump_dir = std::getenv("FIBERCPU_ARM_PATH_DUMP");
++
++    Layout() {
++        const auto* path = std::getenv("FIBERCPU_ARM_PATH_RANGES");
++        if (!path || (!counts_path && !dump_dir)) return;
++        std::ifstream input(path);
++        if (!input) {
++            std::fprintf(stderr, "Arm path probe cannot read %s\n", path);
++            std::abort();
++        }
++        std::string line;
++        while (std::getline(input, line)) {
++            const auto comment = line.find('#');
++            if (comment != std::string::npos) line.resize(comment);
++            std::istringstream parser(line);
++            parser >> std::ws;
++            if (parser.eof()) continue;
++            uint64_t start, end;
++            if (!(parser >> std::setbase(0) >> start >> end) || !start || start >= end || ((start | end) & 3) ||
++                end - start > (1u << 18)) {
++                std::fprintf(stderr, "Invalid Arm path range in %s: %s\n", path, line.c_str());
++                std::abort();
++            }
++            ranges.push_back({start, end, 0});
++        }
++        std::ranges::sort(ranges, {}, &Range::start);
++        uint64_t previous_end = 0;
++        for (auto& range : ranges) {
++            if (previous_end > range.start) {
++                std::fprintf(stderr, "Overlapping Arm path ranges in %s\n", path);
++                std::abort();
++            }
++            range.offset = words;
++            words += unsigned((range.end - range.start) / 4);
++            previous_end = range.end;
++        }
++    }
++};
++
++const Layout& GetLayout() {
++    static const auto* layout = new Layout;
++    return *layout;
++}
++
++struct Registry {
++    std::mutex mutex;
++    std::vector<std::unique_ptr<std::vector<uint64_t>>> threads;
++};
++
++Registry& Threads() {
++    static auto* registry = new Registry;
++    return *registry;
++}
++
++void WriteCounts() {
++    static constexpr std::array names{
++        "retired", "memory_fast", "memory_replay", "replay", "refetch", "fault", "other_exit", "branch_taken",
++        "branch_not_taken", "link_hit", "link_miss", "link_budget", "internal", "end_hit", "end_miss", "end_budget",
++        "slow_shared", "slow_memory", "slow_retired", "slow_cpu_ns", "jit_origin_slow_memory", "jit_origin_slow_cpu_ns",
++        "handler_offset",
++    };
++    static_assert(names.size() == ArmPathWidth);
++    const auto& layout = GetLayout();
++    auto* out = std::fopen(layout.counts_path, "w");
++    if (!out) {
++        std::perror("Arm path probe output");
++        return;
++    }
++    auto& registry = Threads();
++    std::lock_guard lock(registry.mutex);
++    std::fputs("pc,mode,threads", out);
++    for (const auto* name : names) std::fprintf(out, ",%s", name);
++    std::fputc('\n', out);
++    for (const auto& range : layout.ranges) {
++        for (uint64_t pc = range.start; pc < range.end; pc += 4) {
++            const auto interp = ArmPathIndex(pc);
++            for (unsigned generated = 0; generated <= 1; ++generated) {
++                const unsigned index = interp + generated * ArmPathWidth;
++                std::array<uint64_t, ArmPathWidth> totals{};
++                unsigned active = 0;
++                for (const auto& thread : registry.threads) {
++                    bool used = false;
++                    for (unsigned event = 0; event < ArmPathWidth; ++event) {
++                        const auto cell = (*thread)[index + event];
++                        used |= cell != 0;
++                        if (event == unsigned(ArmPathEvent::Handler)) {
++#if defined(__APPLE__) || defined(__linux__)
++                            Dl_info image{};
++                            if (cell && !totals[event] && dladdr(reinterpret_cast<void*>(cell), &image))
++                                totals[event] = cell - reinterpret_cast<uintptr_t>(image.dli_fbase);
++#endif
++                        } else {
++                            totals[event] += cell;
++                        }
++                    }
++                    active += used;
++                }
++                if (!active) continue;
++                std::fprintf(out, "0x%llx,%s,%u", (unsigned long long)pc, generated ? "jit" : "interp", active);
++                for (auto value : totals) std::fprintf(out, ",%llu", (unsigned long long)value);
++                std::fputc('\n', out);
++            }
++        }
++    }
++    std::fclose(out);
++}
++
++}  // namespace
++
++bool ArmPathCountsEnabled() {
++    const auto& layout = GetLayout();
++    return layout.counts_path && layout.words;
++}
++
++bool ArmPathFocus(uint64_t start, uint64_t end) {
++    for (const auto& range : GetLayout().ranges)
++        if (start < range.end && end > range.start) return true;
++    return false;
++}
++
++unsigned ArmPathIndex(uint64_t pc) {
++    for (const auto& range : GetLayout().ranges) {
++        if (pc >= range.start && pc < range.end)
++            return 2 * ArmPathWidth * (1u + range.offset + unsigned((pc - range.start) / 4));
++    }
++    return 0;
++}
++
++uint64_t* ArmPathThreadCounters() {
++    const auto& layout = GetLayout();
++    if (!layout.counts_path || !layout.words) return nullptr;
++    thread_local auto* counts = [&] {
++        static const bool registered = [] { std::atexit(&WriteCounts); return true; }();
++        (void)registered;
++        auto& registry = Threads();
++        std::lock_guard lock(registry.mutex);
++        return registry.threads.emplace_back(std::make_unique<std::vector<uint64_t>>(
++            2 * ArmPathWidth * (1 + layout.words))).get()->data();
++    }();
++    return counts;
++}
++
++const char* ArmPathDumpDirectory() { return GetLayout().dump_dir; }
++
++}  // namespace fiberish::aarch64::detail
+diff --git a/libfibercpu/src/aarch64/arm_path_probe.h b/libfibercpu/src/aarch64/arm_path_probe.h
+new file mode 100644
+index 00000000..08a3ad24
+--- /dev/null
++++ b/libfibercpu/src/aarch64/arm_path_probe.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include <cstdint>
++
++namespace fiberish::aarch64::detail {
++
++enum class ArmPathEvent : unsigned {
++    Retired, MemoryFast, MemoryReplay, Replay, Refetch, Fault, OtherExit, BranchTaken,
++    BranchNotTaken, LinkHit, LinkMiss, LinkBudget, Internal, EndHit, EndMiss, EndBudget,
++    SlowShared, SlowMemory, SlowRetired, SlowCpuNs, JitOriginSlowMemory, JitOriginSlowCpuNs,
++    Handler, Width,
++};
++
++constexpr unsigned ArmPathWidth = unsigned(ArmPathEvent::Width);
++
++constexpr uint8_t ArmPathBlockFlag = 1u << 2;
++bool ArmPathCountsEnabled();
++bool ArmPathFocus(uint64_t start, uint64_t end);
++unsigned ArmPathIndex(uint64_t pc);
++uint64_t* ArmPathThreadCounters();
++const char* ArmPathDumpDirectory();
++
++inline void CountArmPath(uint64_t* counts, unsigned index, ArmPathEvent event, uint64_t amount = 1) {
++    if (counts && index) counts[index + unsigned(event)] += amount;
++}
++
++}  // namespace fiberish::aarch64::detail
+diff --git a/libfibercpu/src/aarch64/dispatch.h b/libfibercpu/src/aarch64/dispatch.h
+index 74c3b872..d4199236 100644
+--- a/libfibercpu/src/aarch64/dispatch.h
++++ b/libfibercpu/src/aarch64/dispatch.h
+@@ -5,6 +5,9 @@
+ #include "../mem/tlb.h"
+ #include "../musttail.h"
+ #include "block.h"
++#if FIBERCPU_LLVM_JIT
++#include "arm_path_probe.h"
++#endif
+ #include "indirect_branch_cache.h"
+ 
+ #if FIBERCPU_AARCH64_UNMANAGED_CACHE
+@@ -33,6 +36,8 @@ struct RunFrame {
+     IndirectBranchCache* indirect_targets = memory.indirect_targets;
+ #if FIBERCPU_LLVM_JIT
+     const BasicBlock* llvm_hot_block = nullptr;
++    uint64_t* arm_path_counts = nullptr;
++    uint64_t arm_path_retry_pc = 0;
+ #endif
+ 
+     void SetExitLink(uint64_t* link, bool indirect = false) {
+@@ -200,16 +205,34 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitSingleStep(A64_HANDLER_PARAMS);
+     ATTR_MUSTTAIL return ::fiberish::aarch64::detail::MemoryOpGeneric(state, (slot), instr_limit A64_UTLB_ARGS, \
+                                                                       flags_cache A64_HANDLER_PIN_ARGS)
+ 
++#if FIBERCPU_LLVM_JIT
++void RecordArmPathInterp(State& state, const DecodedOp* first, const DecodedOp* last, StepResult step);
++void RecordArmPathLink(State& state, unsigned index, bool end, bool hit, bool budget);
++unsigned ArmPathLinkIndex(const State& state, const DecodedOp* slot, bool end);
++#define A64_PATH_LINK_SITE() \
++    const bool a64_path_end = current == state.last_block->Sentinel(); \
++    const auto a64_path_index = (state.last_block->flags & ::fiberish::aarch64::detail::ArmPathBlockFlag)   \
++        ? ::fiberish::aarch64::detail::ArmPathLinkIndex(state, current, a64_path_end) : 0
++#define A64_PATH_LINK(hit, budget) \
++    if (a64_path_index) ::fiberish::aarch64::detail::RecordArmPathLink(state, a64_path_index, a64_path_end, hit, budget)
++#else
++#define A64_PATH_LINK_SITE() (void)0
++#define A64_PATH_LINK(hit, budget) (void)0
++#endif
++
+ #define A64_RESOLVE_BRANCH_TARGET_INLINE(link, target_pc, indirect)                                          \
+     do {                                                                                                     \
+         auto& a64_link = (link);                                                                             \
++        A64_PATH_LINK_SITE();                                                                                \
+         const auto a64_target_pc = (target_pc);                                                              \
+         const ::fiberish::aarch64::detail::BasicBlock* a64_target_block;                                     \
+         if (const auto a64_entry = ::fiberish::aarch64::detail::TryChainBlock(                               \
+                 state, a64_target_block, a64_link, a64_target_pc, instr_limit)) [[likely]] {                 \
++            A64_PATH_LINK(true, false);                                                                       \
+             ATTR_MUSTTAIL return a64_entry(state, a64_target_block->FirstOp(), instr_limit A64_UTLB_ARGS,    \
+                                            flags_cache A64_HANDLER_PIN_ARGS);                                \
+         }                                                                                                    \
++        if constexpr (!(indirect)) { A64_PATH_LINK(false, instr_limit < 0); }                                                                \
+         auto& a64_frame = *state.active_run;                                                                 \
+         a64_frame.exit_target = a64_target_pc;                                                               \
+         if constexpr (indirect) {                                                                            \
+@@ -258,11 +281,18 @@ template <LogicFunc Logic, DispatchPolicy Policy>
+ [[gnu::visibility("hidden")]]
+ #endif
+ FIBERCPU_AARCH64_HANDLER_ABI int64_t DispatchWrapper(A64_HANDLER_PARAMS) {
++#if FIBERCPU_LLVM_JIT
++    const auto* path_first = current;
++#endif
+     StepResult step;
+ #if defined(__clang__)
+     [[clang::always_inline]]
+ #endif
+     step = Logic(state, current A64_UTLB_ARGS, flags_cache A64_HANDLER_PIN_ARGS);
++#if FIBERCPU_LLVM_JIT
++    if (state.last_block->flags & ArmPathBlockFlag) [[unlikely]]
++        RecordArmPathInterp(state, path_first, current, step);
++#endif
+     if constexpr (Policy.may_replay) {
+         if (step.reason == Stop::Replay) [[unlikely]] {
+             A64_MEMORY_OP_GENERIC(current);
+diff --git a/libfibercpu/src/jit/llvm_arm_ir.cpp b/libfibercpu/src/jit/llvm_arm_ir.cpp
+index c3a83d02..68b4428a 100644
+--- a/libfibercpu/src/jit/llvm_arm_ir.cpp
++++ b/libfibercpu/src/jit/llvm_arm_ir.cpp
+@@ -10,6 +10,7 @@
+ #include <llvm/ADT/SetVector.h>
+ #include <llvm/ADT/SmallPtrSet.h>
+ #include <llvm/Bitcode/BitcodeReader.h>
++#include <llvm/IR/DIBuilder.h>
+ #include <llvm/IR/Dominators.h>
+ #include <llvm/IR/IRBuilder.h>
+ #include <llvm/IR/InlineAsm.h>
+@@ -424,6 +425,9 @@ class Builder {
+     llvm::Value* page_ = nullptr;
+     uint64_t single_offset_;
+     llvm::Value* region_ops_ = nullptr;
++    llvm::Value* profile_counts_ = nullptr;
++    uint64_t profile_page_ = 0;
++    llvm::DISubprogram* guest_lines_ = nullptr;
+     llvm::Value* remaining_;
+     llvm::BasicBlock* leave_;
+     llvm::PHINode* leave_pc_;
+@@ -433,6 +437,7 @@ class Builder {
+         llvm::BasicBlock* block = nullptr;
+         llvm::PHINode* op = nullptr;
+         llvm::PHINode* pc = nullptr;
++        llvm::PHINode* profile = nullptr;
+     };
+ 
+     ColdExit replay_;
+@@ -466,6 +471,24 @@ class Builder {
+                                       sizeof(BasicBlock));
+     }
+ 
++    unsigned PathIndex(uint64_t offset) const {
++        if (!profile_counts_) return 0;
++        const unsigned index = ArmPathIndex(profile_page_ + offset);
++        return index ? index + ArmPathWidth : 0;
++    }
++
++    void CountPath(llvm::Value* index, ArmPathEvent event) {
++        if (!profile_counts_ || !index) return;
++        if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(index); constant && constant->isZero()) return;
++        auto* field = ir_.CreateGEP(ir_.getInt64Ty(), profile_counts_,
++                                    ir_.CreateAdd(index, ir_.getInt64(unsigned(event))));
++        ir_.CreateStore(ir_.CreateAdd(Load64(field), ir_.getInt64(1)), field);
++    }
++
++    void CountPath(unsigned index, ArmPathEvent event) {
++        if (index) CountPath(ir_.getInt64(index), event);
++    }
++
+     void PublishMember(llvm::Value* first) {
+         if (!region_ops_) return;
+         auto* last_block = ir_.CreateConstGEP1_64(ir_.getInt8Ty(), state_, offsetof(State, last_block));
+@@ -552,13 +575,14 @@ class Builder {
+         ir_.CreateBr(exit.block);
+     }
+ 
+-    void ChainBlock(llvm::Value* first, llvm::Value* slot, BlockExitLink form, uint64_t end_offset) {
++    void ChainBlock(llvm::Value* first, llvm::Value* slot, BlockExitLink form, uint64_t end_offset,
++                    unsigned profile_index) {
+         // On a link hit, TryChainBlock publishes the target. On a miss the
+         // dispatcher needs the source to resolve or cache the link.
+         PublishMember(first);
+         auto* fallthrough_pc = form == BlockExitLink::Direct ? ir_.getInt64(0) : PC(end_offset);
+         if (!FIBERCPU_LLVM_SHARED_REGION_EXITS || !region_ops_) {
+-            EmitChainBlock(slot, form, fallthrough_pc);
++            EmitChainBlock(slot, form, fallthrough_pc, ir_.getInt64(profile_index));
+             return;
+         }
+ 
+@@ -570,15 +594,18 @@ class Builder {
+             ir_.SetInsertPoint(link.block);
+             link.op = ir_.CreatePHI(ir_.getPtrTy(), 2, "branch.op");
+             if (form != BlockExitLink::Direct) link.pc = ir_.CreatePHI(ir_.getInt64Ty(), 2, "fallthrough.pc");
+-            EmitChainBlock(link.op, form, link.pc ? link.pc : fallthrough_pc);
++            if (profile_counts_) link.profile = ir_.CreatePHI(ir_.getInt64Ty(), 2, "profile.index");
++            EmitChainBlock(link.op, form, link.pc ? link.pc : fallthrough_pc, link.profile);
+             ir_.SetInsertPoint(source);
+         }
+         link.op->addIncoming(slot, source);
+         if (link.pc) link.pc->addIncoming(fallthrough_pc, source);
++        if (link.profile) link.profile->addIncoming(ir_.getInt64(profile_index), source);
+         ir_.CreateBr(link.block);
+     }
+ 
+-    void EmitChainBlock(llvm::Value* slot, BlockExitLink form, llvm::Value* fallthrough_pc) {
++    void EmitChainBlock(llvm::Value* slot, BlockExitLink form, llvm::Value* fallthrough_pc,
++                        llvm::Value* profile_index) {
+         auto* kind = ir_.getInt8(static_cast<uint8_t>(form));
+         auto* indirect_pc = form == BlockExitLink::Indirect ? Load64(target_) : ir_.getInt64(0);
+         auto* entry = ir_.CreateCall(module_.getFunction("FiberArmJitTryLink"),
+@@ -589,9 +616,24 @@ class Builder {
+         auto* miss = Block("link.miss");
+         ir_.CreateCondBr(ir_.CreateIsNotNull(entry), linked, miss);
+ 
++        const bool end = form == BlockExitLink::Fallthrough;
+         ir_.SetInsertPoint(linked);
++        CountPath(profile_index, end ? ArmPathEvent::EndHit : ArmPathEvent::LinkHit);
+         TailExit(llvm::FunctionCallee(entry_.getFunctionType(), entry), Load64(remaining_), next);
+         ir_.SetInsertPoint(miss);
++        if (profile_counts_ && profile_index) {
++            auto* budget = Block("link.budget");
++            auto* lookup = Block("link.lookup");
++            auto* done = Block("link.counted");
++            ir_.CreateCondBr(ir_.CreateICmpSLT(Load64(remaining_), ir_.getInt64(0)), budget, lookup);
++            ir_.SetInsertPoint(budget);
++            CountPath(profile_index, end ? ArmPathEvent::EndBudget : ArmPathEvent::LinkBudget);
++            ir_.CreateBr(done);
++            ir_.SetInsertPoint(lookup);
++            CountPath(profile_index, end ? ArmPathEvent::EndMiss : ArmPathEvent::LinkMiss);
++            ir_.CreateBr(done);
++            ir_.SetInsertPoint(done);
++        }
+         TailToColdExit(resolve_, "FiberArmResolveBranchTargetSlow", next);
+     }
+ 
+@@ -615,6 +657,29 @@ public:
+         current_ = &*arg++;
+         limit_ = &*arg++;
+         ir_.SetInsertPoint(Block("entry"));
++        if (ArmPathCountsEnabled() && std::ranges::any_of(members, [](const Member& member) {
++                return member.pc && ArmPathFocus(member.pc, member.pc + 4 * member.steps.size());
++            })) {
++            profile_page_ = members.front().pc - members.front().offset;
++            auto* frame = ir_.CreateConstGEP1_64(ir_.getInt8Ty(), state_, offsetof(State, active_run));
++            auto* counts = ir_.CreateConstGEP1_64(ir_.getInt8Ty(), ir_.CreateLoad(ir_.getPtrTy(), frame),
++                                                 offsetof(RunFrame, arm_path_counts));
++            profile_counts_ = ir_.CreateLoad(ir_.getPtrTy(), counts);
++        }
++        if (ArmPathDumpDirectory() && std::ranges::any_of(members, [](const Member& member) {
++                return member.pc && ArmPathFocus(member.pc, member.pc + 4 * member.steps.size());
++            })) {
++            module_.addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
++            llvm::DIBuilder debug(module_);
++            auto* file = debug.createFile(name.str() + ".guest", ".");
++            debug.createCompileUnit(llvm::dwarf::DW_LANG_C_plus_plus, file, "FiberCPU", true, "", 0, "",
++                                    llvm::DICompileUnit::LineTablesOnly);
++            auto* type = debug.createSubroutineType(debug.getOrCreateTypeArray({}));
++            guest_lines_ = debug.createFunction(file, entry_.getName(), entry_.getName(), file, 1, type, 1,
++                                                llvm::DINode::FlagZero, llvm::DISubprogram::SPFlagDefinition);
++            entry_.setSubprogram(guest_lines_);
++            debug.finalize();
++        }
+         if (trace_execution) {
+             const auto trace =
+                 module.getOrInsertFunction("FiberArmJitTraceExecution", ir_.getVoidTy(), ir_.getPtrTy());
+@@ -694,6 +759,7 @@ public:
+             EmitMember(members, bodies, i);
+         }
+ 
++        ir_.SetCurrentDebugLocation(llvm::DebugLoc());
+         ir_.SetInsertPoint(leave_);
+         if (leave_pc_->getNumIncomingValues())
+             ExitMember("FiberArmJitLeave", leave_op_, leave_pc_);
+@@ -705,7 +771,7 @@ public:
+     llvm::ConstantInt* Flow(OperationFlow flow) { return ir_.getInt32(static_cast<uint32_t>(flow)); }
+ 
+     void ExitOnFlow(llvm::Value* flow, size_t member, unsigned slot_offset, uint64_t offset, llvm::Value* remaining,
+-                    bool mandatory_refetch) {
++                    bool mandatory_refetch, unsigned path_index, bool memory) {
+         llvm::BasicBlock* next = nullptr;
+         if (!mandatory_refetch) {
+             next = Block("step.next");
+@@ -723,29 +789,35 @@ public:
+         ir_.CreateCondBr(ir_.CreateICmpEQ(flow, Flow(OperationFlow::Refetch)), refetch, replay);
+ 
+         ir_.SetInsertPoint(replay);
++        CountPath(path_index, memory ? ArmPathEvent::MemoryReplay : ArmPathEvent::Replay);
+         TailToColdExit(replay_, "FiberArmJitRetry", slot, pc);
+         ir_.SetInsertPoint(refetch);
++        CountPath(path_index, ArmPathEvent::Refetch);
++        CountPath(path_index, ArmPathEvent::Retired);
+         TailToColdExit(refetch_, "FiberArmJitRefetch", slot, pc);
+         if (next) ir_.SetInsertPoint(next);
+     }
+ 
+     void EmitMember(std::span<const Member> members, std::span<llvm::BasicBlock* const> bodies, size_t index) {
++        ir_.SetCurrentDebugLocation(llvm::DebugLoc());
+         const auto& member = members[index];
+         const auto count = EmittedStepCount(members, index);
+         auto* budget = Load64(remaining_);
+         const auto retire = [&](unsigned count) {
+             ir_.CreateStore(ir_.CreateSub(budget, ir_.getInt64(count)), remaining_);
+         };
+-        const auto chain = [&](unsigned slot_offset, BlockExitLink form, uint64_t target) {
++        const auto chain = [&](unsigned slot_offset, BlockExitLink form, uint64_t target, unsigned path_index) {
+             auto* first = MemberFirst(index);
+-            ChainBlock(first, Slot(first, slot_offset), form, target);
++            ChainBlock(first, Slot(first, slot_offset), form, target, path_index);
+         };
+-        const auto branch_to = [&](uint64_t target, unsigned slot_offset, BlockExitLink form) {
++        const auto branch_to = [&](uint64_t target, unsigned slot_offset, BlockExitLink form, unsigned path_index) {
+             const auto it = std::ranges::find(members, target, &Member::offset);
+-            if (members.size() > 1 && it != members.end())
++            if (members.size() > 1 && it != members.end()) {
++                CountPath(path_index, ArmPathEvent::Internal);
+                 ir_.CreateBr(bodies[size_t(it - members.begin())]);
+-            else
+-                chain(slot_offset, form, target);
++            } else {
++                chain(slot_offset, form, target, path_index);
++            }
+         };
+         uint32_t dead_flags = 0;
+ #if FIBERCPU_AARCH64_DFE
+@@ -758,14 +830,22 @@ public:
+         auto offset = uint64_t(member.offset);
+         unsigned next_slot = 0;
+         for (unsigned i = 0; i < count; ++i, offset += 4) {
++            if (guest_lines_)
++                ir_.SetCurrentDebugLocation(llvm::DILocation::get(module_.getContext(), unsigned(offset / 4 + 1),
++                                                                  0, guest_lines_));
+             const auto& step = member.steps[i];
+             const auto slot_offset = next_slot;
+             next_slot += step.slots;
+             const auto op = DecodeFields(step.word);
+             const auto binding = BindOperation(op);
+-            if (binding.id == OperationId::Nop) continue;
++            const auto path_index = PathIndex(offset);
++            if (binding.id == OperationId::Nop) {
++                CountPath(path_index, ArmPathEvent::Retired);
++                continue;
++            }
+             const auto* name = KernelName(binding.id);
+             if (!name) {
++                CountPath(path_index, ArmPathEvent::Replay);
+                 retire(i);
+                 auto* first = MemberFirst(index);
+                 PublishMember(first);
+@@ -786,40 +866,59 @@ public:
+             for (auto* pin : pins_) args.push_back(pin);
+             auto* flow = ir_.CreateCall(module_.getFunction(name), args);
+             inline_calls_.push_back(flow);
++            const bool memory = op.kind >= Kind::LoadStoreImmediate && op.kind <= Kind::LoadLiteral &&
++                                !((op.kind == Kind::LoadStoreImmediate || op.kind == Kind::LoadStoreRegister) &&
++                                  op.operation == Prefetch);
+             if (binding.may_exit || binding.refetch) {
+                 // Publish the prefix only for an exit. Refetch retires the
+                 // current instruction in the handler; replay has not run it.
+-                ExitOnFlow(flow, index, slot_offset, offset, ir_.CreateSub(budget, ir_.getInt64(i)), binding.refetch);
++                ExitOnFlow(flow, index, slot_offset, offset, ir_.CreateSub(budget, ir_.getInt64(i)),
++                           binding.refetch, path_index, memory);
+                 if (binding.refetch) return;
+             }
++            CountPath(path_index, ArmPathEvent::Retired);
++            if (memory) CountPath(path_index, ArmPathEvent::MemoryFast);
+             if (binding.branch == BranchForm::Conditional) {
+                 auto* taken = Block("branch.taken");
+                 auto* fallthrough = Block("branch.fallthrough");
+                 ir_.CreateCondBr(ir_.CreateICmpEQ(flow, Flow(OperationFlow::Branch)), taken, fallthrough);
+                 ir_.SetInsertPoint(taken);
++                CountPath(path_index, ArmPathEvent::BranchTaken);
+                 retire(i + 1);
+-                branch_to(offset + op.immediate, slot_offset, BlockExitLink::Direct);
++                branch_to(offset + op.immediate, slot_offset, BlockExitLink::Direct, path_index);
+                 ir_.SetInsertPoint(fallthrough);
++                CountPath(path_index, ArmPathEvent::BranchNotTaken);
+             } else if (binding.branch == BranchForm::Direct) {
++                CountPath(path_index, ArmPathEvent::BranchTaken);
+                 retire(i + 1);
+-                branch_to(offset + op.immediate, slot_offset, BlockExitLink::Direct);
++                branch_to(offset + op.immediate, slot_offset, BlockExitLink::Direct, path_index);
+                 return;
+             } else if (binding.branch == BranchForm::Indirect) {
++                CountPath(path_index, ArmPathEvent::BranchTaken);
+                 retire(i + 1);
+                 if (members.size() > 1) {
+                     auto* outside = Block("region.outside");
+                     auto* lookup =
+                         ir_.CreateSwitch(ir_.CreateSub(Load64(target_), page_), outside, unsigned(members.size()));
+-                    for (size_t j = 0; j < members.size(); ++j)
+-                        lookup->addCase(ir_.getInt64(members[j].offset), bodies[j]);
++                    for (size_t j = 0; j < members.size(); ++j) {
++                        if (path_index) {
++                            auto* inside = Block("region.inside");
++                            lookup->addCase(ir_.getInt64(members[j].offset), inside);
++                            ir_.SetInsertPoint(inside);
++                            CountPath(path_index, ArmPathEvent::Internal);
++                            ir_.CreateBr(bodies[j]);
++                        } else {
++                            lookup->addCase(ir_.getInt64(members[j].offset), bodies[j]);
++                        }
++                    }
+                     ir_.SetInsertPoint(outside);
+                 }
+-                chain(slot_offset, BlockExitLink::Indirect, member.offset + member.steps.size() * 4);
++                chain(slot_offset, BlockExitLink::Indirect, member.offset + member.steps.size() * 4, path_index);
+                 return;
+             }
+         }
+         retire(count);
+-        branch_to(offset, next_slot, BlockExitLink::Fallthrough);
++        branch_to(offset, next_slot, BlockExitLink::Fallthrough, PathIndex(offset - 4));
+     }
+ 
+     bool Optimize(size_t member_count, llvm::StringRef pipeline, bool fold_operand_loads,
+diff --git a/libfibercpu/src/jit/llvm_arm_ir.h b/libfibercpu/src/jit/llvm_arm_ir.h
+index 788b366d..06e1de1e 100644
+--- a/libfibercpu/src/jit/llvm_arm_ir.h
++++ b/libfibercpu/src/jit/llvm_arm_ir.h
+@@ -31,6 +31,7 @@ struct Member {
+     uint16_t offset;
+     bool has_sentinel;
+     std::vector<Step> steps;
++    uint64_t pc = 0;
+ 
+     unsigned SlotCount() const {
+         unsigned count = 0;
+diff --git a/libfibercpu/src/jit/llvm_arm_jit.cpp b/libfibercpu/src/jit/llvm_arm_jit.cpp
+index 9c6a0641..6b7cc764 100644
+--- a/libfibercpu/src/jit/llvm_arm_jit.cpp
++++ b/libfibercpu/src/jit/llvm_arm_jit.cpp
+@@ -21,6 +21,8 @@ namespace fiberish::aarch64::detail {
+ 
+ extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitRetry(A64_HANDLER_PARAMS) {
+     if (state.last_block->IsValid()) {
++        if (state.last_block->flags & ArmPathBlockFlag)
++            state.active_run->arm_path_retry_pc = current->GetStartPc(state);
+         instr_limit -= state.last_block->inst_count() - current->GuestIndex();
+         ATTR_MUSTTAIL return current->handler(A64_HANDLER_ARGS);
+     }
+@@ -136,6 +138,7 @@ RegionCandidate RegionEdges(ArmBlock& block) {
+ 
+ arm_jit::Member CaptureMember(const ArmBlock& block) {
+     arm_jit::Member member{uint16_t(block.start_pc() & PageMask), block.HasSentinel(), {}};
++    member.pc = block.start_pc();
+     member.steps.reserve(block.inst_count());
+     const auto* op = block.FirstOp();
+     const auto* sentinel = block.Sentinel();
+diff --git a/libfibercpu/src/jit/llvm_block_jit.cpp b/libfibercpu/src/jit/llvm_block_jit.cpp
+index 0a5a846e..88582a58 100644
+--- a/libfibercpu/src/jit/llvm_block_jit.cpp
++++ b/libfibercpu/src/jit/llvm_block_jit.cpp
+@@ -751,7 +751,17 @@ public:
+                                                                arm_jit::MemoryMode memory,
+                                                                const AsyncSignals* signals = nullptr) {
+         if (!jit_ || !JobActive(epoch, signals)) return {};
++        const bool focused = std::ranges::any_of(members, [](const arm_jit::Member& member) {
++            return member.pc && aarch64::detail::ArmPathFocus(member.pc, member.pc + 4 * member.steps.size());
++        });
+         std::string key;
++        key.push_back(static_cast<char>(focused));
++        if (focused) {
++            const uint64_t page = members.front().pc - members.front().offset;
++            key.append(reinterpret_cast<const char*>(&page), sizeof(page));
++            if (members.size() == 1)
++                key.append(reinterpret_cast<const char*>(&members.front().offset), sizeof(members.front().offset));
++        }
+ #if FIBERCPU_AARCH64_SMP
+         key.push_back(static_cast<char>(memory));
+ #endif
+@@ -776,10 +786,17 @@ public:
+ 
+         const auto& options = Options();
+         const auto cancelled = [&] { return !JobActive(epoch, signals); };
++        const auto* dump_dir = focused ? aarch64::detail::ArmPathDumpDirectory() : nullptr;
++        const auto dump = dump_dir ? std::string(dump_dir) + "/" + name : std::string{};
+         std::unique_ptr<llvm::MemoryBuffer> object;
+         if (auto module = arm_jit::Prepare(members, name, options.pipeline, options.fold_operand_loads,
+                                           JitSchedulerTrace() != nullptr, memory, cancelled);
+             module && !cancelled()) {
++            if (dump_dir) {
++                std::error_code ec;
++                llvm::raw_fd_ostream ir(dump + ".ll", ec);
++                if (!ec) module->print(ir, nullptr);
++            }
+             auto emitted = jit_->getIRCompileLayer().getCompiler()(*module);
+             if (emitted)
+                 object = std::move(*emitted);
+@@ -792,11 +809,37 @@ public:
+             names.push_back(name);
+         else
+             for (size_t i = 0; i < members.size(); ++i) names.push_back(name + "_" + std::to_string(i));
++        if (dump_dir && object) {
++            std::error_code ec;
++            llvm::raw_fd_ostream file(dump + ".o", ec);
++            if (!ec) file << object->getBuffer();
++            if (auto* map = std::fopen((dump + ".csv").c_str(), "w")) {
++                std::fputs("member,guest_pc,word,offset,slots,memory_mode\n", map);
++                for (size_t i = 0; i < members.size(); ++i) {
++                    const auto& member = members[i];
++                    for (size_t step = 0; step < member.steps.size(); ++step)
++                        std::fprintf(map, "%s,0x%llx,0x%08x,%zu,%u,%s\n", names[i].c_str(),
++                                     (unsigned long long)(member.pc + 4 * step), member.steps[step].word,
++                                     member.offset + 4 * step, unsigned(member.steps[step].slots),
++                                     memory == arm_jit::MemoryMode::Shared ? "shared" : "solo");
++                }
++                std::fclose(map);
++            }
++        }
+         std::vector<aarch64::detail::HandlerFunc> entries(names.size());
+         std::lock_guard link_lock(link_mutex_);
+         if (!object || !JobActive(epoch, signals) ||
+             !Materialize(std::span<const std::string>(names), std::move(object), std::span(entries)))
+             entries.clear();
++        if (dump_dir && !entries.empty()) {
++            if (auto* runtime = std::fopen((dump + ".entries.csv").c_str(), "w")) {
++                std::fputs("member,host_entry\n", runtime);
++                for (size_t i = 0; i < entries.size(); ++i)
++                    std::fprintf(runtime, "%s,0x%llx\n", names[i].c_str(),
++                                 (unsigned long long)reinterpret_cast<uintptr_t>(entries[i]));
++                std::fclose(runtime);
++            }
++        }
+         lock.lock();
+         compiling_arm_.erase(key);
+         if (!entries.empty()) {

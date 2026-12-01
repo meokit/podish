@@ -1,0 +1,131 @@
+{
+  "settings": {
+    "default": {
+      "FIBERCPU_LLVM_JIT_WORKERS": "2",
+      "FIBERCPU_STRATEGY_BUDGET_PERCENT": "100",
+      "FIBERCPU_STRATEGY_FIFO_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_PENDING_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_RECENT_VISITS": "0"
+    },
+    "morebudget": {
+      "FIBERCPU_LLVM_JIT_WORKERS": "2",
+      "FIBERCPU_STRATEGY_BUDGET_PERCENT": "200",
+      "FIBERCPU_STRATEGY_FIFO_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_PENDING_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_RECENT_VISITS": "0"
+    },
+    "both": {
+      "FIBERCPU_LLVM_JIT_WORKERS": "4",
+      "FIBERCPU_STRATEGY_BUDGET_PERCENT": "200",
+      "FIBERCPU_STRATEGY_FIFO_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_PENDING_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_RECENT_VISITS": "0"
+    }
+  },
+  "package_sha256": {
+    "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+    "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+    "libfibercpu.dylib": "171c8b1e9146c32966351732df0d8e488c2dd0feadda8c3a9ffec9608d366ff5"
+  },
+  "profiled": true,
+  "workloads": {
+    "zlib-j4": {
+      "pairs": [
+        {
+          "trial": 0,
+          "order": [
+            "default",
+            "morebudget",
+            "both"
+          ],
+          "observations": {
+            "default": {
+              "launch_wall_s": 16.467043916,
+              "work_s": 9.523,
+              "make_user_s": 31.096,
+              "make_system_s": 0.0,
+              "check": "5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d",
+              "profile_clock": {
+                "pid": 11262,
+                "launched_ns": 477692539180875,
+                "finished_ns": 477709006224791,
+                "start": 477695301667416,
+                "end": 477704825041916
+              }
+            },
+            "morebudget": {
+              "launch_wall_s": 16.628162833,
+              "work_s": 9.595,
+              "make_user_s": 31.27,
+              "make_system_s": 0.0,
+              "check": "5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d",
+              "profile_clock": {
+                "pid": 11299,
+                "launched_ns": 477709008269833,
+                "finished_ns": 477725636432666,
+                "start": 477711810446291,
+                "end": 477721406177666
+              }
+            },
+            "both": {
+              "launch_wall_s": 17.351406416,
+              "work_s": 10.299,
+              "make_user_s": 33.347,
+              "make_system_s": 0.0,
+              "check": "5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d",
+              "profile_clock": {
+                "pid": 11335,
+                "launched_ns": 477725638784000,
+                "finished_ns": 477742990190416,
+                "start": 477728461237791,
+                "end": 477738760566000
+              }
+            }
+          }
+        }
+      ],
+      "summary": {
+        "work_s": {
+          "default": {
+            "median": 9.523,
+            "paired_ratios_to_default": [
+              1.0
+            ]
+          },
+          "morebudget": {
+            "median": 9.595,
+            "paired_ratios_to_default": [
+              1.0075606426546257
+            ]
+          },
+          "both": {
+            "median": 10.299,
+            "paired_ratios_to_default": [
+              1.081486926388743
+            ]
+          }
+        },
+        "launch_wall_s": {
+          "default": {
+            "median": 16.467043916,
+            "paired_ratios_to_default": [
+              1.0
+            ]
+          },
+          "morebudget": {
+            "median": 16.628162833,
+            "paired_ratios_to_default": [
+              1.0097843254576768
+            ]
+          },
+          "both": {
+            "median": 17.351406416,
+            "paired_ratios_to_default": [
+              1.0537049943214591
+            ]
+          }
+        }
+      }
+    }
+  }
+}

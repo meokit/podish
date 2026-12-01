@@ -31,6 +31,8 @@ CASES = {
                 "KMS GBM EGL smoke passed", "KMS EGL presented a GPU frame"),
 }
 BASE_CASES = ("fbdev", "wayland", "kms", "pulse")
+NATIVE_WINDOW_CASES = {"wayland", "wayland-egl", "kms-egl", "kms-es3"}
+HEADLESS_CASES = tuple(case for case in BASE_CASES if case not in NATIVE_WINDOW_CASES)
 IMAGE = "localhost/podish-media-smoke:latest"
 STK_OPTIONS = ["--kmsdrm", "--gles", "-m", "2G", "-e", "SDL_VIDEODRIVER=kmsdrm",
                "-e", "SDL_AUDIODRIVER=dummy", "-e", "SDL_VIDEO_GL_DRIVER=libGLESv2.so.2",
@@ -49,13 +51,15 @@ def main():
     parser.add_argument("--dotnet", default="dotnet", help="dotnet launcher for a DLL CLI")
     parser.add_argument("--fixture", required=True, type=Path, help="build-fixture.sh output directory")
     parser.add_argument("--headless", action="store_true", help="use SDL dummy video/audio; no visible or audible output")
-    parser.add_argument("--case", action="append", choices=CASES, help="repeat to select cases; default: fbdev, Wayland, KMS, Pulse")
+    parser.add_argument("--case", action="append", choices=CASES,
+                        help="repeat to select cases; defaults include Wayland only without --headless")
     parser.add_argument("--stk-rootfs", type=Path, help="run only the 30-second SuperTuxKart KMS race using this rootfs tar")
     parser.add_argument("--logs", type=Path, help="keep guest and engine logs in this directory")
     parser.add_argument("--require-renderer", help="require this substring in the STK host GL_RENDERER")
     args = parser.parse_args()
     cli = args.cli.resolve()
     fixture = args.fixture.resolve()
+    cases = args.case or (HEADLESS_CASES if args.headless else BASE_CASES)
     env = os.environ.copy()
     env["PODISH_GLES_GUEST_DIR"] = str(fixture / "guest-graphics")
     if args.stk_rootfs and (args.case or args.headless):
@@ -64,10 +68,14 @@ def main():
         parser.error("--require-renderer requires --stk-rootfs")
     if args.headless:
         env.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
-        if any(case in ("kms-egl", "kms-es3") for case in (args.case or ())):
-            parser.error("KMS EGL cases require a real SDL window system")
-    if (args.stk_rootfs or any("--gles" in CASES[case][0] for case in (args.case or ()))) and not env.get("PODISH_ANGLE_DIR"):
-        parser.error("EGL cases require PODISH_ANGLE_DIR")
+        native_cases = [case for case in cases if case in NATIVE_WINDOW_CASES]
+        if native_cases:
+            parser.error(f"these cases require a native SDL window: {', '.join(native_cases)}")
+    needs_angle = args.stk_rootfs is not None or any(
+        case in NATIVE_WINDOW_CASES or "--gles" in CASES[case][0] for case in cases
+    )
+    if needs_angle and not env.get("PODISH_ANGLE_DIR"):
+        parser.error("Wayland compositor and EGL cases require PODISH_ANGLE_DIR")
     if args.logs:
         args.logs.mkdir(parents=True, exist_ok=True)
         args.logs = args.logs.resolve()
@@ -83,7 +91,7 @@ def main():
             print(imported.stdout.decode(errors="replace"))
             return 1
         failed = 0
-        for name in (("stk",) if args.stk_rootfs else args.case or BASE_CASES):
+        for name in (("stk",) if args.stk_rootfs else cases):
             game = name == "stk"
             if game:
                 options, probe, guest_marker, host_marker = (

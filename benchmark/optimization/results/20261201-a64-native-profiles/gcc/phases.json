@@ -1,0 +1,2959 @@
+{
+  "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9",
+  "podish_native_library_sha256": "4d76ca233634afa47029114b1359dba57a74a9e6964d721645438eb6088aab5f",
+  "podish_native_ctest_passed": 15,
+  "repetitions": [
+    {
+      "native": {
+        "bash_wall_user_system_s": [
+          0.283,
+          0.257,
+          0.026
+        ],
+        "total_user_system_wall_ggc": [
+          0.25,
+          0.02,
+          0.28,
+          "27M"
+        ],
+        "passes_user_system_wall_ggc": {
+          "phase setup": [
+            0.0,
+            0.0,
+            0.0,
+            "3390k"
+          ],
+          "phase parsing": [
+            0.01,
+            0.01,
+            0.02,
+            "2228k"
+          ],
+          "phase opt and generate": [
+            0.24,
+            0.01,
+            0.26,
+            "22M"
+          ],
+          "dump files": [
+            0.02,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "callgraph functions expansion": [
+            0.22,
+            0.01,
+            0.23,
+            "18M"
+          ],
+          "callgraph ipa passes": [
+            0.02,
+            0.0,
+            0.02,
+            "2226k"
+          ],
+          "cfg cleanup": [
+            0.0,
+            0.0,
+            0.01,
+            "210k"
+          ],
+          "df scan insns": [
+            0.01,
+            0.0,
+            0.0,
+            "18k"
+          ],
+          "df live regs": [
+            0.02,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df reg dead/unused notes": [
+            0.01,
+            0.0,
+            0.01,
+            "166k"
+          ],
+          "alias analysis": [
+            0.0,
+            0.0,
+            0.01,
+            "908k"
+          ],
+          "alias stmt walking": [
+            0.0,
+            0.0,
+            0.03,
+            "124k"
+          ],
+          "preprocessing": [
+            0.01,
+            0.0,
+            0.01,
+            "160k"
+          ],
+          "lexical analysis": [
+            0.0,
+            0.01,
+            0.01,
+            "0"
+          ],
+          "inline parameters": [
+            0.01,
+            0.0,
+            0.0,
+            "81k"
+          ],
+          "integration": [
+            0.0,
+            0.0,
+            0.0,
+            "1144k"
+          ],
+          "tree gimplify": [
+            0.0,
+            0.0,
+            0.01,
+            "991k"
+          ],
+          "tree CFG cleanup": [
+            0.0,
+            0.0,
+            0.01,
+            "50k"
+          ],
+          "dominator optimization": [
+            0.02,
+            0.0,
+            0.03,
+            "457k"
+          ],
+          "backwards jump threading": [
+            0.01,
+            0.0,
+            0.02,
+            "85k"
+          ],
+          "tree PRE": [
+            0.0,
+            0.01,
+            0.0,
+            "561k"
+          ],
+          "tree FRE": [
+            0.0,
+            0.0,
+            0.02,
+            "107k"
+          ],
+          "tree forward propagate": [
+            0.01,
+            0.0,
+            0.0,
+            "57k"
+          ],
+          "tree aggressive DCE": [
+            0.0,
+            0.0,
+            0.01,
+            "100k"
+          ],
+          "tree canonical iv": [
+            0.01,
+            0.0,
+            0.0,
+            "9968"
+          ],
+          "tree slp vectorization": [
+            0.02,
+            0.0,
+            0.0,
+            "4743k"
+          ],
+          "tree switch lowering": [
+            0.0,
+            0.0,
+            0.01,
+            "56k"
+          ],
+          "expand": [
+            0.01,
+            0.0,
+            0.0,
+            "1917k"
+          ],
+          "dead store elim2": [
+            0.0,
+            0.0,
+            0.02,
+            "274k"
+          ],
+          "loop init": [
+            0.01,
+            0.0,
+            0.0,
+            "414k"
+          ],
+          "CPROP": [
+            0.01,
+            0.0,
+            0.0,
+            "471k"
+          ],
+          "PRE": [
+            0.01,
+            0.0,
+            0.0,
+            "26k"
+          ],
+          "auto inc dec": [
+            0.0,
+            0.0,
+            0.01,
+            "1088"
+          ],
+          "combiner": [
+            0.0,
+            0.0,
+            0.01,
+            "1290k"
+          ],
+          "scheduling": [
+            0.01,
+            0.0,
+            0.02,
+            "392k"
+          ],
+          "integrated RA": [
+            0.01,
+            0.0,
+            0.01,
+            "1962k"
+          ],
+          "LRA non-specific": [
+            0.0,
+            0.0,
+            0.01,
+            "45k"
+          ],
+          "LRA hard reg assignment": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "reload CSE regs": [
+            0.01,
+            0.0,
+            0.0,
+            "346k"
+          ],
+          "thread pro- & epilogue": [
+            0.0,
+            0.0,
+            0.01,
+            "229k"
+          ],
+          "scheduling fusion": [
+            0.01,
+            0.0,
+            0.0,
+            "30k"
+          ],
+          "final": [
+            0.01,
+            0.0,
+            0.0,
+            "393k"
+          ]
+        }
+      },
+      "podish_fmul": {
+        "bash_wall_user_system_s": [
+          5.734,
+          5.725,
+          0.0
+        ],
+        "total_user_system_wall_ggc": [
+          5.7,
+          0.0,
+          5.71,
+          "27M"
+        ],
+        "passes_user_system_wall_ggc": {
+          "phase setup": [
+            0.03,
+            0.0,
+            0.04,
+            "3390k"
+          ],
+          "phase parsing": [
+            0.22,
+            0.0,
+            0.22,
+            "2228k"
+          ],
+          "phase opt and generate": [
+            5.45,
+            0.0,
+            5.45,
+            "22M"
+          ],
+          "dump files": [
+            0.0,
+            0.0,
+            0.02,
+            "0"
+          ],
+          "callgraph construction": [
+            0.01,
+            0.0,
+            0.0,
+            "80k"
+          ],
+          "callgraph functions expansion": [
+            4.87,
+            0.0,
+            4.87,
+            "18M"
+          ],
+          "callgraph ipa passes": [
+            0.52,
+            0.0,
+            0.52,
+            "2226k"
+          ],
+          "ipa function summary": [
+            0.01,
+            0.0,
+            0.02,
+            "91k"
+          ],
+          "ipa dead code removal": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "ipa inlining heuristics": [
+            0.02,
+            0.0,
+            0.01,
+            "235k"
+          ],
+          "ipa pure const": [
+            0.01,
+            0.0,
+            0.0,
+            "3912"
+          ],
+          "ipa icf": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "ipa SRA": [
+            0.0,
+            0.0,
+            0.01,
+            "5160"
+          ],
+          "ipa modref": [
+            0.01,
+            0.0,
+            0.0,
+            "78k"
+          ],
+          "cfg cleanup": [
+            0.09,
+            0.0,
+            0.09,
+            "210k"
+          ],
+          "trivially dead code": [
+            0.0,
+            0.0,
+            0.02,
+            "0"
+          ],
+          "df scan insns": [
+            0.01,
+            0.0,
+            0.01,
+            "18k"
+          ],
+          "df reaching defs": [
+            0.02,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df live regs": [
+            0.14,
+            0.0,
+            0.09,
+            "0"
+          ],
+          "df live&initialized regs": [
+            0.05,
+            0.0,
+            0.03,
+            "0"
+          ],
+          "df use-def / def-use chains": [
+            0.01,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "df reg dead/unused notes": [
+            0.02,
+            0.0,
+            0.01,
+            "166k"
+          ],
+          "register information": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "alias analysis": [
+            0.06,
+            0.0,
+            0.06,
+            "908k"
+          ],
+          "alias stmt walking": [
+            0.16,
+            0.0,
+            0.19,
+            "124k"
+          ],
+          "register scan": [
+            0.0,
+            0.0,
+            0.01,
+            "98k"
+          ],
+          "preprocessing": [
+            0.01,
+            0.0,
+            0.03,
+            "160k"
+          ],
+          "lexical analysis": [
+            0.04,
+            0.0,
+            0.04,
+            "0"
+          ],
+          "parser (global)": [
+            0.06,
+            0.0,
+            0.07,
+            "935k"
+          ],
+          "parser struct body": [
+            0.02,
+            0.0,
+            0.01,
+            "48k"
+          ],
+          "parser function body": [
+            0.08,
+            0.0,
+            0.07,
+            "974k"
+          ],
+          "parser inl. func. body": [
+            0.01,
+            0.0,
+            0.0,
+            "42k"
+          ],
+          "inline parameters": [
+            0.04,
+            0.0,
+            0.03,
+            "81k"
+          ],
+          "integration": [
+            0.03,
+            0.0,
+            0.04,
+            "1144k"
+          ],
+          "tree gimplify": [
+            0.05,
+            0.0,
+            0.05,
+            "991k"
+          ],
+          "tree CFG cleanup": [
+            0.1,
+            0.0,
+            0.16,
+            "50k"
+          ],
+          "tree tail merge": [
+            0.01,
+            0.0,
+            0.0,
+            "89k"
+          ],
+          "tree VRP": [
+            0.27,
+            0.0,
+            0.33,
+            "115k"
+          ],
+          "tree Early VRP": [
+            0.12,
+            0.0,
+            0.11,
+            "67k"
+          ],
+          "tree copy propagation": [
+            0.02,
+            0.0,
+            0.01,
+            "2608"
+          ],
+          "tree PTA": [
+            0.06,
+            0.0,
+            0.03,
+            "113k"
+          ],
+          "tree SSA rewrite": [
+            0.01,
+            0.0,
+            0.01,
+            "197k"
+          ],
+          "tree SSA incremental": [
+            0.03,
+            0.0,
+            0.01,
+            "77k"
+          ],
+          "tree operand scan": [
+            0.01,
+            0.0,
+            0.03,
+            "666k"
+          ],
+          "dominator optimization": [
+            0.47,
+            0.0,
+            0.42,
+            "457k"
+          ],
+          "backwards jump threading": [
+            0.26,
+            0.0,
+            0.34,
+            "85k"
+          ],
+          "tree SRA": [
+            0.01,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "tree CCP": [
+            0.09,
+            0.0,
+            0.11,
+            "34k"
+          ],
+          "tree reassociation": [
+            0.01,
+            0.0,
+            0.01,
+            "12k"
+          ],
+          "tree PRE": [
+            0.2,
+            0.0,
+            0.17,
+            "561k"
+          ],
+          "tree FRE": [
+            0.27,
+            0.0,
+            0.23,
+            "107k"
+          ],
+          "tree RPO VN": [
+            0.03,
+            0.0,
+            0.01,
+            "10k"
+          ],
+          "tree code sinking": [
+            0.03,
+            0.0,
+            0.02,
+            "240k"
+          ],
+          "tree linearize phis": [
+            0.0,
+            0.0,
+            0.01,
+            "40k"
+          ],
+          "tree forward propagate": [
+            0.05,
+            0.0,
+            0.03,
+            "57k"
+          ],
+          "tree conservative DCE": [
+            0.02,
+            0.0,
+            0.0,
+            "3600"
+          ],
+          "tree aggressive DCE": [
+            0.01,
+            0.0,
+            0.01,
+            "100k"
+          ],
+          "tree DSE": [
+            0.06,
+            0.0,
+            0.03,
+            "35k"
+          ],
+          "tree loop invariant motion": [
+            0.01,
+            0.0,
+            0.0,
+            "688"
+          ],
+          "tree canonical iv": [
+            0.0,
+            0.0,
+            0.01,
+            "9968"
+          ],
+          "tree loop unswitching": [
+            0.01,
+            0.0,
+            0.01,
+            "36k"
+          ],
+          "complete unrolling": [
+            0.01,
+            0.0,
+            0.03,
+            "143k"
+          ],
+          "tree vectorization": [
+            0.02,
+            0.0,
+            0.02,
+            "225k"
+          ],
+          "tree slp vectorization": [
+            0.17,
+            0.0,
+            0.2,
+            "4743k"
+          ],
+          "tree loop distribution": [
+            0.01,
+            0.0,
+            0.0,
+            "12k"
+          ],
+          "tree iv optimization": [
+            0.03,
+            0.0,
+            0.02,
+            "164k"
+          ],
+          "predictive commoning": [
+            0.01,
+            0.0,
+            0.0,
+            "39k"
+          ],
+          "tree SSA uncprop": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "tree switch lowering": [
+            0.01,
+            0.0,
+            0.0,
+            "56k"
+          ],
+          "tree strlen optimization": [
+            0.01,
+            0.0,
+            0.0,
+            "22k"
+          ],
+          "tree modref": [
+            0.03,
+            0.0,
+            0.0,
+            "89k"
+          ],
+          "dominance computation": [
+            0.04,
+            0.0,
+            0.06,
+            "0"
+          ],
+          "out of ssa": [
+            0.01,
+            0.0,
+            0.0,
+            "13k"
+          ],
+          "expand": [
+            0.11,
+            0.0,
+            0.12,
+            "1917k"
+          ],
+          "post expand cleanups": [
+            0.01,
+            0.0,
+            0.01,
+            "105k"
+          ],
+          "forward prop": [
+            0.02,
+            0.0,
+            0.08,
+            "58k"
+          ],
+          "CSE": [
+            0.18,
+            0.0,
+            0.17,
+            "65k"
+          ],
+          "dead code elimination": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "dead store elim1": [
+            0.03,
+            0.0,
+            0.03,
+            "257k"
+          ],
+          "dead store elim2": [
+            0.05,
+            0.0,
+            0.06,
+            "274k"
+          ],
+          "loop analysis": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "loop init": [
+            0.0,
+            0.0,
+            0.02,
+            "414k"
+          ],
+          "loop invariant motion": [
+            0.0,
+            0.0,
+            0.01,
+            "4608"
+          ],
+          "CPROP": [
+            0.03,
+            0.0,
+            0.07,
+            "471k"
+          ],
+          "PRE": [
+            0.07,
+            0.0,
+            0.05,
+            "26k"
+          ],
+          "auto inc dec": [
+            0.02,
+            0.0,
+            0.0,
+            "1088"
+          ],
+          "CSE 2": [
+            0.11,
+            0.0,
+            0.09,
+            "44k"
+          ],
+          "branch prediction": [
+            0.01,
+            0.0,
+            0.0,
+            "27k"
+          ],
+          "combiner": [
+            0.37,
+            0.0,
+            0.36,
+            "1290k"
+          ],
+          "if-conversion": [
+            0.0,
+            0.0,
+            0.01,
+            "57k"
+          ],
+          "scheduling": [
+            0.27,
+            0.0,
+            0.32,
+            "392k"
+          ],
+          "integrated RA": [
+            0.15,
+            0.0,
+            0.15,
+            "1962k"
+          ],
+          "LRA non-specific": [
+            0.08,
+            0.0,
+            0.02,
+            "45k"
+          ],
+          "LRA reload inheritance": [
+            0.0,
+            0.0,
+            0.01,
+            "10k"
+          ],
+          "LRA create live ranges": [
+            0.02,
+            0.0,
+            0.02,
+            "21k"
+          ],
+          "reload CSE regs": [
+            0.13,
+            0.0,
+            0.12,
+            "346k"
+          ],
+          "load CSE after reload": [
+            0.02,
+            0.0,
+            0.04,
+            "16k"
+          ],
+          "ree": [
+            0.01,
+            0.0,
+            0.0,
+            "4528"
+          ],
+          "thread pro- & epilogue": [
+            0.02,
+            0.0,
+            0.04,
+            "229k"
+          ],
+          "peephole 2": [
+            0.0,
+            0.0,
+            0.01,
+            "7272"
+          ],
+          "scheduling fusion": [
+            0.12,
+            0.0,
+            0.1,
+            "30k"
+          ],
+          "hard reg cprop": [
+            0.02,
+            0.0,
+            0.01,
+            "10k"
+          ],
+          "scheduling 2": [
+            0.16,
+            0.0,
+            0.13,
+            "29k"
+          ],
+          "reorder blocks": [
+            0.01,
+            0.0,
+            0.01,
+            "128k"
+          ],
+          "shorten branches": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "final": [
+            0.05,
+            0.0,
+            0.04,
+            "393k"
+          ],
+          "tree if-combine": [
+            0.01,
+            0.0,
+            0.0,
+            "14k"
+          ],
+          "straight-line strength reduction": [
+            0.0,
+            0.0,
+            0.01,
+            "26k"
+          ],
+          "store merging": [
+            0.0,
+            0.0,
+            0.02,
+            "2376"
+          ],
+          "initialize rtl": [
+            0.02,
+            0.0,
+            0.02,
+            "15k"
+          ],
+          "access analysis": [
+            0.02,
+            0.0,
+            0.01,
+            "6384"
+          ],
+          "rest of compilation": [
+            0.05,
+            0.0,
+            0.07,
+            "104k"
+          ],
+          "remove unused locals": [
+            0.01,
+            0.0,
+            0.02,
+            "0"
+          ],
+          "repair loop structures": [
+            0.0,
+            0.0,
+            0.01,
+            "576"
+          ]
+        }
+      }
+    },
+    {
+      "native": {
+        "bash_wall_user_system_s": [
+          0.292,
+          0.256,
+          0.035
+        ],
+        "total_user_system_wall_ggc": [
+          0.25,
+          0.03,
+          0.29,
+          "27M"
+        ],
+        "passes_user_system_wall_ggc": {
+          "phase setup": [
+            0.0,
+            0.0,
+            0.01,
+            "3390k"
+          ],
+          "phase parsing": [
+            0.02,
+            0.01,
+            0.03,
+            "2228k"
+          ],
+          "phase opt and generate": [
+            0.23,
+            0.02,
+            0.25,
+            "22M"
+          ],
+          "callgraph optimization": [
+            0.0,
+            0.0,
+            0.01,
+            "1568"
+          ],
+          "callgraph functions expansion": [
+            0.21,
+            0.02,
+            0.22,
+            "18M"
+          ],
+          "callgraph ipa passes": [
+            0.02,
+            0.0,
+            0.03,
+            "2226k"
+          ],
+          "cfg cleanup": [
+            0.01,
+            0.0,
+            0.01,
+            "210k"
+          ],
+          "df reaching defs": [
+            0.02,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df live regs": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df live&initialized regs": [
+            0.01,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "df use-def / def-use chains": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "df reg dead/unused notes": [
+            0.0,
+            0.0,
+            0.01,
+            "166k"
+          ],
+          "alias stmt walking": [
+            0.0,
+            0.0,
+            0.02,
+            "124k"
+          ],
+          "preprocessing": [
+            0.0,
+            0.01,
+            0.0,
+            "160k"
+          ],
+          "lexical analysis": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "parser (global)": [
+            0.01,
+            0.0,
+            0.01,
+            "935k"
+          ],
+          "parser function body": [
+            0.0,
+            0.0,
+            0.02,
+            "974k"
+          ],
+          "integration": [
+            0.0,
+            0.0,
+            0.0,
+            "1144k"
+          ],
+          "tree CFG cleanup": [
+            0.01,
+            0.0,
+            0.0,
+            "50k"
+          ],
+          "tree VRP": [
+            0.01,
+            0.0,
+            0.0,
+            "115k"
+          ],
+          "tree Early VRP": [
+            0.01,
+            0.0,
+            0.0,
+            "67k"
+          ],
+          "tree SSA incremental": [
+            0.0,
+            0.0,
+            0.01,
+            "77k"
+          ],
+          "dominator optimization": [
+            0.02,
+            0.0,
+            0.0,
+            "457k"
+          ],
+          "backwards jump threading": [
+            0.01,
+            0.0,
+            0.0,
+            "85k"
+          ],
+          "tree PRE": [
+            0.0,
+            0.0,
+            0.01,
+            "561k"
+          ],
+          "tree DSE": [
+            0.01,
+            0.0,
+            0.0,
+            "35k"
+          ],
+          "tree slp vectorization": [
+            0.01,
+            0.0,
+            0.02,
+            "4743k"
+          ],
+          "tree iv optimization": [
+            0.0,
+            0.01,
+            0.0,
+            "164k"
+          ],
+          "dominance computation": [
+            0.01,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "out of ssa": [
+            0.01,
+            0.0,
+            0.0,
+            "13k"
+          ],
+          "expand": [
+            0.0,
+            0.0,
+            0.0,
+            "1917k"
+          ],
+          "dead store elim1": [
+            0.0,
+            0.0,
+            0.01,
+            "257k"
+          ],
+          "loop init": [
+            0.0,
+            0.0,
+            0.01,
+            "414k"
+          ],
+          "CPROP": [
+            0.0,
+            0.0,
+            0.01,
+            "471k"
+          ],
+          "CSE 2": [
+            0.0,
+            0.0,
+            0.02,
+            "44k"
+          ],
+          "branch prediction": [
+            0.01,
+            0.0,
+            0.0,
+            "27k"
+          ],
+          "combiner": [
+            0.01,
+            0.0,
+            0.01,
+            "1290k"
+          ],
+          "if-conversion": [
+            0.01,
+            0.0,
+            0.0,
+            "57k"
+          ],
+          "scheduling": [
+            0.02,
+            0.0,
+            0.01,
+            "392k"
+          ],
+          "integrated RA": [
+            0.0,
+            0.01,
+            0.0,
+            "1962k"
+          ],
+          "LRA non-specific": [
+            0.0,
+            0.0,
+            0.01,
+            "45k"
+          ],
+          "reload CSE regs": [
+            0.0,
+            0.0,
+            0.02,
+            "346k"
+          ],
+          "thread pro- & epilogue": [
+            0.01,
+            0.0,
+            0.0,
+            "229k"
+          ],
+          "scheduling fusion": [
+            0.0,
+            0.0,
+            0.01,
+            "30k"
+          ],
+          "scheduling 2": [
+            0.01,
+            0.0,
+            0.01,
+            "29k"
+          ],
+          "access analysis": [
+            0.0,
+            0.0,
+            0.01,
+            "6384"
+          ],
+          "rest of compilation": [
+            0.01,
+            0.0,
+            0.0,
+            "104k"
+          ]
+        }
+      },
+      "podish_fmul": {
+        "bash_wall_user_system_s": [
+          5.786,
+          5.777,
+          0.0
+        ],
+        "total_user_system_wall_ggc": [
+          5.76,
+          0.0,
+          5.76,
+          "27M"
+        ],
+        "passes_user_system_wall_ggc": {
+          "phase setup": [
+            0.03,
+            0.0,
+            0.04,
+            "3390k"
+          ],
+          "phase parsing": [
+            0.22,
+            0.0,
+            0.21,
+            "2228k"
+          ],
+          "phase opt and generate": [
+            5.5,
+            0.0,
+            5.51,
+            "22M"
+          ],
+          "phase last asm": [
+            0.01,
+            0.0,
+            0.0,
+            "960"
+          ],
+          "dump files": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "callgraph construction": [
+            0.01,
+            0.0,
+            0.01,
+            "80k"
+          ],
+          "callgraph optimization": [
+            0.0,
+            0.0,
+            0.01,
+            "1568"
+          ],
+          "callgraph functions expansion": [
+            4.91,
+            0.0,
+            4.92,
+            "18M"
+          ],
+          "callgraph ipa passes": [
+            0.53,
+            0.0,
+            0.52,
+            "2226k"
+          ],
+          "ipa function summary": [
+            0.02,
+            0.0,
+            0.02,
+            "91k"
+          ],
+          "ipa cp": [
+            0.01,
+            0.0,
+            0.0,
+            "52k"
+          ],
+          "ipa inlining heuristics": [
+            0.01,
+            0.0,
+            0.01,
+            "235k"
+          ],
+          "ipa function splitting": [
+            0.01,
+            0.0,
+            0.01,
+            "29k"
+          ],
+          "ipa pure const": [
+            0.01,
+            0.0,
+            0.0,
+            "3912"
+          ],
+          "ipa icf": [
+            0.02,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "ipa modref": [
+            0.0,
+            0.0,
+            0.01,
+            "78k"
+          ],
+          "cfg construction": [
+            0.01,
+            0.0,
+            0.0,
+            "56k"
+          ],
+          "cfg cleanup": [
+            0.05,
+            0.0,
+            0.06,
+            "210k"
+          ],
+          "trivially dead code": [
+            0.01,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "df scan insns": [
+            0.03,
+            0.0,
+            0.01,
+            "18k"
+          ],
+          "df reaching defs": [
+            0.03,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df live regs": [
+            0.06,
+            0.0,
+            0.08,
+            "0"
+          ],
+          "df live&initialized regs": [
+            0.05,
+            0.0,
+            0.05,
+            "0"
+          ],
+          "df must-initialized regs": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df use-def / def-use chains": [
+            0.01,
+            0.0,
+            0.02,
+            "0"
+          ],
+          "df reg dead/unused notes": [
+            0.07,
+            0.0,
+            0.02,
+            "166k"
+          ],
+          "alias analysis": [
+            0.0,
+            0.0,
+            0.06,
+            "908k"
+          ],
+          "alias stmt walking": [
+            0.19,
+            0.0,
+            0.22,
+            "124k"
+          ],
+          "rebuild jump labels": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "preprocessing": [
+            0.03,
+            0.0,
+            0.04,
+            "160k"
+          ],
+          "lexical analysis": [
+            0.02,
+            0.0,
+            0.07,
+            "0"
+          ],
+          "parser (global)": [
+            0.05,
+            0.0,
+            0.03,
+            "935k"
+          ],
+          "parser struct body": [
+            0.02,
+            0.0,
+            0.0,
+            "48k"
+          ],
+          "parser function body": [
+            0.09,
+            0.0,
+            0.06,
+            "974k"
+          ],
+          "parser inl. func. body": [
+            0.01,
+            0.0,
+            0.01,
+            "42k"
+          ],
+          "early inlining heuristics": [
+            0.0,
+            0.0,
+            0.01,
+            "11k"
+          ],
+          "inline parameters": [
+            0.02,
+            0.0,
+            0.02,
+            "81k"
+          ],
+          "integration": [
+            0.01,
+            0.0,
+            0.05,
+            "1144k"
+          ],
+          "tree gimplify": [
+            0.04,
+            0.0,
+            0.04,
+            "991k"
+          ],
+          "tree eh": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "tree CFG construction": [
+            0.0,
+            0.0,
+            0.01,
+            "221k"
+          ],
+          "tree CFG cleanup": [
+            0.05,
+            0.0,
+            0.1,
+            "50k"
+          ],
+          "tree tail merge": [
+            0.03,
+            0.0,
+            0.0,
+            "89k"
+          ],
+          "tree VRP": [
+            0.33,
+            0.0,
+            0.32,
+            "115k"
+          ],
+          "tree Early VRP": [
+            0.12,
+            0.0,
+            0.08,
+            "67k"
+          ],
+          "tree copy propagation": [
+            0.02,
+            0.0,
+            0.01,
+            "2608"
+          ],
+          "tree PTA": [
+            0.1,
+            0.0,
+            0.07,
+            "113k"
+          ],
+          "tree SSA rewrite": [
+            0.01,
+            0.0,
+            0.01,
+            "197k"
+          ],
+          "tree SSA incremental": [
+            0.03,
+            0.0,
+            0.02,
+            "77k"
+          ],
+          "tree operand scan": [
+            0.01,
+            0.0,
+            0.01,
+            "666k"
+          ],
+          "dominator optimization": [
+            0.56,
+            0.0,
+            0.42,
+            "457k"
+          ],
+          "backwards jump threading": [
+            0.22,
+            0.0,
+            0.3,
+            "85k"
+          ],
+          "tree CCP": [
+            0.11,
+            0.0,
+            0.13,
+            "34k"
+          ],
+          "tree reassociation": [
+            0.01,
+            0.0,
+            0.02,
+            "12k"
+          ],
+          "tree PRE": [
+            0.2,
+            0.0,
+            0.15,
+            "561k"
+          ],
+          "tree FRE": [
+            0.2,
+            0.0,
+            0.28,
+            "107k"
+          ],
+          "tree code sinking": [
+            0.01,
+            0.0,
+            0.0,
+            "240k"
+          ],
+          "tree linearize phis": [
+            0.01,
+            0.0,
+            0.0,
+            "40k"
+          ],
+          "tree forward propagate": [
+            0.04,
+            0.0,
+            0.06,
+            "57k"
+          ],
+          "tree conservative DCE": [
+            0.0,
+            0.0,
+            0.02,
+            "3600"
+          ],
+          "tree aggressive DCE": [
+            0.02,
+            0.0,
+            0.04,
+            "100k"
+          ],
+          "tree DSE": [
+            0.05,
+            0.0,
+            0.02,
+            "35k"
+          ],
+          "tree loop invariant motion": [
+            0.03,
+            0.0,
+            0.03,
+            "688"
+          ],
+          "complete unrolling": [
+            0.01,
+            0.0,
+            0.02,
+            "143k"
+          ],
+          "tree vectorization": [
+            0.03,
+            0.0,
+            0.03,
+            "225k"
+          ],
+          "tree slp vectorization": [
+            0.16,
+            0.0,
+            0.16,
+            "4743k"
+          ],
+          "tree loop distribution": [
+            0.01,
+            0.0,
+            0.0,
+            "12k"
+          ],
+          "tree iv optimization": [
+            0.03,
+            0.0,
+            0.03,
+            "164k"
+          ],
+          "predictive commoning": [
+            0.01,
+            0.0,
+            0.01,
+            "39k"
+          ],
+          "tree switch lowering": [
+            0.01,
+            0.0,
+            0.01,
+            "56k"
+          ],
+          "tree modref": [
+            0.01,
+            0.0,
+            0.03,
+            "89k"
+          ],
+          "dominance computation": [
+            0.05,
+            0.0,
+            0.04,
+            "0"
+          ],
+          "expand": [
+            0.14,
+            0.0,
+            0.11,
+            "1917k"
+          ],
+          "post expand cleanups": [
+            0.01,
+            0.0,
+            0.0,
+            "105k"
+          ],
+          "forward prop": [
+            0.03,
+            0.0,
+            0.04,
+            "58k"
+          ],
+          "CSE": [
+            0.17,
+            0.0,
+            0.21,
+            "65k"
+          ],
+          "dead code elimination": [
+            0.02,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "dead store elim1": [
+            0.04,
+            0.0,
+            0.06,
+            "257k"
+          ],
+          "dead store elim2": [
+            0.03,
+            0.0,
+            0.04,
+            "274k"
+          ],
+          "loop init": [
+            0.04,
+            0.0,
+            0.04,
+            "414k"
+          ],
+          "loop invariant motion": [
+            0.0,
+            0.0,
+            0.01,
+            "4608"
+          ],
+          "loop fini": [
+            0.0,
+            0.0,
+            0.01,
+            "472"
+          ],
+          "CPROP": [
+            0.07,
+            0.0,
+            0.06,
+            "471k"
+          ],
+          "PRE": [
+            0.08,
+            0.0,
+            0.04,
+            "26k"
+          ],
+          "CSE 2": [
+            0.13,
+            0.0,
+            0.1,
+            "44k"
+          ],
+          "branch prediction": [
+            0.0,
+            0.0,
+            0.03,
+            "27k"
+          ],
+          "combiner": [
+            0.35,
+            0.0,
+            0.36,
+            "1290k"
+          ],
+          "if-conversion": [
+            0.02,
+            0.0,
+            0.03,
+            "57k"
+          ],
+          "scheduling": [
+            0.33,
+            0.0,
+            0.3,
+            "392k"
+          ],
+          "integrated RA": [
+            0.11,
+            0.0,
+            0.16,
+            "1962k"
+          ],
+          "LRA non-specific": [
+            0.07,
+            0.0,
+            0.07,
+            "45k"
+          ],
+          "LRA reload inheritance": [
+            0.0,
+            0.0,
+            0.01,
+            "10k"
+          ],
+          "LRA create live ranges": [
+            0.01,
+            0.0,
+            0.02,
+            "21k"
+          ],
+          "LRA hard reg assignment": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "reload": [
+            0.01,
+            0.0,
+            0.0,
+            "480"
+          ],
+          "reload CSE regs": [
+            0.12,
+            0.0,
+            0.08,
+            "346k"
+          ],
+          "load CSE after reload": [
+            0.03,
+            0.0,
+            0.01,
+            "16k"
+          ],
+          "ree": [
+            0.0,
+            0.0,
+            0.01,
+            "4528"
+          ],
+          "thread pro- & epilogue": [
+            0.01,
+            0.0,
+            0.05,
+            "229k"
+          ],
+          "if-conversion 2": [
+            0.0,
+            0.0,
+            0.01,
+            "136"
+          ],
+          "scheduling fusion": [
+            0.14,
+            0.0,
+            0.1,
+            "30k"
+          ],
+          "hard reg cprop": [
+            0.0,
+            0.0,
+            0.03,
+            "10k"
+          ],
+          "scheduling 2": [
+            0.12,
+            0.0,
+            0.17,
+            "29k"
+          ],
+          "reorder blocks": [
+            0.03,
+            0.0,
+            0.0,
+            "128k"
+          ],
+          "shorten branches": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "final": [
+            0.07,
+            0.0,
+            0.04,
+            "393k"
+          ],
+          "symout": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "straight-line strength reduction": [
+            0.0,
+            0.0,
+            0.01,
+            "26k"
+          ],
+          "initialize rtl": [
+            0.02,
+            0.0,
+            0.02,
+            "15k"
+          ],
+          "access analysis": [
+            0.03,
+            0.0,
+            0.01,
+            "6384"
+          ],
+          "rest of compilation": [
+            0.04,
+            0.0,
+            0.05,
+            "104k"
+          ],
+          "remove unused locals": [
+            0.01,
+            0.0,
+            0.02,
+            "0"
+          ],
+          "address taken": [
+            0.01,
+            0.0,
+            0.02,
+            "0"
+          ],
+          "rebuild frequencies": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ]
+        }
+      }
+    },
+    {
+      "native": {
+        "bash_wall_user_system_s": [
+          0.266,
+          0.245,
+          0.021
+        ],
+        "total_user_system_wall_ggc": [
+          0.24,
+          0.02,
+          0.27,
+          "27M"
+        ],
+        "passes_user_system_wall_ggc": {
+          "phase setup": [
+            0.0,
+            0.0,
+            0.0,
+            "3390k"
+          ],
+          "phase parsing": [
+            0.0,
+            0.01,
+            0.02,
+            "2228k"
+          ],
+          "phase opt and generate": [
+            0.24,
+            0.01,
+            0.25,
+            "22M"
+          ],
+          "callgraph functions expansion": [
+            0.22,
+            0.01,
+            0.23,
+            "18M"
+          ],
+          "callgraph ipa passes": [
+            0.02,
+            0.0,
+            0.02,
+            "2226k"
+          ],
+          "cfg cleanup": [
+            0.0,
+            0.0,
+            0.02,
+            "210k"
+          ],
+          "df reaching defs": [
+            0.01,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "df live regs": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df live&initialized regs": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "df reg dead/unused notes": [
+            0.0,
+            0.01,
+            0.01,
+            "166k"
+          ],
+          "register scan": [
+            0.01,
+            0.0,
+            0.0,
+            "98k"
+          ],
+          "preprocessing": [
+            0.0,
+            0.0,
+            0.01,
+            "160k"
+          ],
+          "lexical analysis": [
+            0.0,
+            0.01,
+            0.01,
+            "0"
+          ],
+          "integration": [
+            0.01,
+            0.0,
+            0.0,
+            "1144k"
+          ],
+          "tree VRP": [
+            0.0,
+            0.0,
+            0.01,
+            "115k"
+          ],
+          "tree Early VRP": [
+            0.0,
+            0.0,
+            0.01,
+            "67k"
+          ],
+          "tree operand scan": [
+            0.01,
+            0.0,
+            0.0,
+            "666k"
+          ],
+          "dominator optimization": [
+            0.0,
+            0.0,
+            0.03,
+            "457k"
+          ],
+          "backwards jump threading": [
+            0.01,
+            0.0,
+            0.0,
+            "85k"
+          ],
+          "tree CCP": [
+            0.01,
+            0.0,
+            0.0,
+            "34k"
+          ],
+          "tree PRE": [
+            0.0,
+            0.0,
+            0.03,
+            "561k"
+          ],
+          "tree forward propagate": [
+            0.01,
+            0.0,
+            0.0,
+            "57k"
+          ],
+          "tree conservative DCE": [
+            0.0,
+            0.0,
+            0.01,
+            "3600"
+          ],
+          "tree aggressive DCE": [
+            0.0,
+            0.0,
+            0.01,
+            "100k"
+          ],
+          "tree slp vectorization": [
+            0.01,
+            0.0,
+            0.01,
+            "4743k"
+          ],
+          "tree iv optimization": [
+            0.0,
+            0.0,
+            0.01,
+            "164k"
+          ],
+          "dominance computation": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "out of ssa": [
+            0.01,
+            0.0,
+            0.0,
+            "13k"
+          ],
+          "expand": [
+            0.0,
+            0.0,
+            0.0,
+            "1917k"
+          ],
+          "forward prop": [
+            0.01,
+            0.0,
+            0.0,
+            "58k"
+          ],
+          "loop init": [
+            0.01,
+            0.0,
+            0.0,
+            "414k"
+          ],
+          "CPROP": [
+            0.0,
+            0.0,
+            0.01,
+            "471k"
+          ],
+          "CSE 2": [
+            0.01,
+            0.0,
+            0.0,
+            "44k"
+          ],
+          "combiner": [
+            0.01,
+            0.0,
+            0.02,
+            "1290k"
+          ],
+          "scheduling": [
+            0.03,
+            0.0,
+            0.01,
+            "392k"
+          ],
+          "integrated RA": [
+            0.0,
+            0.0,
+            0.01,
+            "1962k"
+          ],
+          "LRA non-specific": [
+            0.0,
+            0.0,
+            0.01,
+            "45k"
+          ],
+          "reload CSE regs": [
+            0.01,
+            0.0,
+            0.02,
+            "346k"
+          ],
+          "thread pro- & epilogue": [
+            0.01,
+            0.0,
+            0.0,
+            "229k"
+          ],
+          "final": [
+            0.01,
+            0.0,
+            0.0,
+            "393k"
+          ],
+          "rest of compilation": [
+            0.02,
+            0.0,
+            0.0,
+            "104k"
+          ],
+          "remove unused locals": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ]
+        }
+      },
+      "podish_fmul": {
+        "bash_wall_user_system_s": [
+          5.777,
+          5.768,
+          0.0
+        ],
+        "total_user_system_wall_ggc": [
+          5.75,
+          0.0,
+          5.75,
+          "27M"
+        ],
+        "passes_user_system_wall_ggc": {
+          "phase setup": [
+            0.03,
+            0.0,
+            0.04,
+            "3390k"
+          ],
+          "phase parsing": [
+            0.22,
+            0.0,
+            0.22,
+            "2228k"
+          ],
+          "phase opt and generate": [
+            5.5,
+            0.0,
+            5.49,
+            "22M"
+          ],
+          "dump files": [
+            0.02,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "callgraph construction": [
+            0.03,
+            0.0,
+            0.0,
+            "80k"
+          ],
+          "callgraph optimization": [
+            0.01,
+            0.0,
+            0.01,
+            "1568"
+          ],
+          "callgraph functions expansion": [
+            4.91,
+            0.0,
+            4.9,
+            "18M"
+          ],
+          "callgraph ipa passes": [
+            0.53,
+            0.0,
+            0.53,
+            "2226k"
+          ],
+          "ipa function summary": [
+            0.02,
+            0.0,
+            0.01,
+            "91k"
+          ],
+          "ipa cp": [
+            0.02,
+            0.0,
+            0.0,
+            "52k"
+          ],
+          "ipa inlining heuristics": [
+            0.01,
+            0.0,
+            0.01,
+            "235k"
+          ],
+          "ipa function splitting": [
+            0.0,
+            0.0,
+            0.01,
+            "29k"
+          ],
+          "ipa pure const": [
+            0.0,
+            0.0,
+            0.01,
+            "3912"
+          ],
+          "ipa icf": [
+            0.0,
+            0.0,
+            0.02,
+            "0"
+          ],
+          "ipa modref": [
+            0.01,
+            0.0,
+            0.0,
+            "78k"
+          ],
+          "cfg cleanup": [
+            0.12,
+            0.0,
+            0.07,
+            "210k"
+          ],
+          "trivially dead code": [
+            0.02,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "df scan insns": [
+            0.01,
+            0.0,
+            0.01,
+            "18k"
+          ],
+          "df reaching defs": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df live regs": [
+            0.11,
+            0.0,
+            0.11,
+            "0"
+          ],
+          "df live&initialized regs": [
+            0.04,
+            0.0,
+            0.04,
+            "0"
+          ],
+          "df must-initialized regs": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df use-def / def-use chains": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "df reg dead/unused notes": [
+            0.04,
+            0.0,
+            0.03,
+            "166k"
+          ],
+          "alias analysis": [
+            0.03,
+            0.0,
+            0.09,
+            "908k"
+          ],
+          "alias stmt walking": [
+            0.14,
+            0.0,
+            0.15,
+            "124k"
+          ],
+          "preprocessing": [
+            0.02,
+            0.0,
+            0.04,
+            "160k"
+          ],
+          "lexical analysis": [
+            0.06,
+            0.0,
+            0.05,
+            "0"
+          ],
+          "parser (global)": [
+            0.05,
+            0.0,
+            0.03,
+            "935k"
+          ],
+          "parser struct body": [
+            0.01,
+            0.0,
+            0.02,
+            "48k"
+          ],
+          "parser enumerator list": [
+            0.0,
+            0.0,
+            0.01,
+            "67k"
+          ],
+          "parser function body": [
+            0.08,
+            0.0,
+            0.07,
+            "974k"
+          ],
+          "inline parameters": [
+            0.02,
+            0.0,
+            0.04,
+            "81k"
+          ],
+          "integration": [
+            0.04,
+            0.0,
+            0.01,
+            "1144k"
+          ],
+          "tree gimplify": [
+            0.04,
+            0.0,
+            0.06,
+            "991k"
+          ],
+          "tree CFG cleanup": [
+            0.08,
+            0.0,
+            0.05,
+            "50k"
+          ],
+          "tree tail merge": [
+            0.0,
+            0.0,
+            0.02,
+            "89k"
+          ],
+          "tree VRP": [
+            0.29,
+            0.0,
+            0.35,
+            "115k"
+          ],
+          "tree Early VRP": [
+            0.12,
+            0.0,
+            0.16,
+            "67k"
+          ],
+          "tree copy propagation": [
+            0.0,
+            0.0,
+            0.03,
+            "2608"
+          ],
+          "tree PTA": [
+            0.12,
+            0.0,
+            0.1,
+            "113k"
+          ],
+          "tree SSA rewrite": [
+            0.01,
+            0.0,
+            0.01,
+            "197k"
+          ],
+          "tree SSA incremental": [
+            0.05,
+            0.0,
+            0.03,
+            "77k"
+          ],
+          "tree operand scan": [
+            0.01,
+            0.0,
+            0.01,
+            "666k"
+          ],
+          "dominator optimization": [
+            0.43,
+            0.0,
+            0.45,
+            "457k"
+          ],
+          "backwards jump threading": [
+            0.34,
+            0.0,
+            0.28,
+            "85k"
+          ],
+          "tree CCP": [
+            0.11,
+            0.0,
+            0.09,
+            "34k"
+          ],
+          "tree split crit edges": [
+            0.0,
+            0.0,
+            0.01,
+            "130k"
+          ],
+          "tree reassociation": [
+            0.01,
+            0.0,
+            0.04,
+            "12k"
+          ],
+          "tree PRE": [
+            0.21,
+            0.0,
+            0.19,
+            "561k"
+          ],
+          "tree FRE": [
+            0.25,
+            0.0,
+            0.21,
+            "107k"
+          ],
+          "tree RPO VN": [
+            0.0,
+            0.0,
+            0.01,
+            "10k"
+          ],
+          "tree code sinking": [
+            0.01,
+            0.0,
+            0.0,
+            "240k"
+          ],
+          "tree linearize phis": [
+            0.02,
+            0.0,
+            0.0,
+            "40k"
+          ],
+          "tree backward propagate": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "tree forward propagate": [
+            0.03,
+            0.0,
+            0.03,
+            "57k"
+          ],
+          "tree conservative DCE": [
+            0.01,
+            0.0,
+            0.0,
+            "3600"
+          ],
+          "tree aggressive DCE": [
+            0.03,
+            0.0,
+            0.01,
+            "100k"
+          ],
+          "tree buildin call DCE": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "tree DSE": [
+            0.04,
+            0.0,
+            0.03,
+            "35k"
+          ],
+          "tree loop invariant motion": [
+            0.02,
+            0.0,
+            0.03,
+            "688"
+          ],
+          "scev constant prop": [
+            0.01,
+            0.0,
+            0.0,
+            "1448"
+          ],
+          "tree loop unswitching": [
+            0.01,
+            0.0,
+            0.0,
+            "36k"
+          ],
+          "complete unrolling": [
+            0.0,
+            0.0,
+            0.03,
+            "143k"
+          ],
+          "tree vectorization": [
+            0.02,
+            0.0,
+            0.02,
+            "225k"
+          ],
+          "tree slp vectorization": [
+            0.16,
+            0.0,
+            0.16,
+            "4743k"
+          ],
+          "tree loop distribution": [
+            0.0,
+            0.0,
+            0.01,
+            "12k"
+          ],
+          "tree iv optimization": [
+            0.05,
+            0.0,
+            0.04,
+            "164k"
+          ],
+          "predictive commoning": [
+            0.02,
+            0.0,
+            0.0,
+            "39k"
+          ],
+          "tree NRV optimization": [
+            0.0,
+            0.0,
+            0.01,
+            "1680"
+          ],
+          "tree switch lowering": [
+            0.0,
+            0.0,
+            0.01,
+            "56k"
+          ],
+          "gimple widening/fma detection": [
+            0.01,
+            0.0,
+            0.0,
+            "1440"
+          ],
+          "tree modref": [
+            0.02,
+            0.0,
+            0.01,
+            "89k"
+          ],
+          "dominance computation": [
+            0.04,
+            0.0,
+            0.04,
+            "0"
+          ],
+          "out of ssa": [
+            0.01,
+            0.0,
+            0.0,
+            "13k"
+          ],
+          "expand": [
+            0.09,
+            0.0,
+            0.12,
+            "1917k"
+          ],
+          "forward prop": [
+            0.06,
+            0.0,
+            0.08,
+            "58k"
+          ],
+          "CSE": [
+            0.24,
+            0.0,
+            0.14,
+            "65k"
+          ],
+          "dead code elimination": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "dead store elim1": [
+            0.03,
+            0.0,
+            0.04,
+            "257k"
+          ],
+          "dead store elim2": [
+            0.03,
+            0.0,
+            0.02,
+            "274k"
+          ],
+          "loop init": [
+            0.05,
+            0.0,
+            0.04,
+            "414k"
+          ],
+          "loop fini": [
+            0.0,
+            0.0,
+            0.02,
+            "472"
+          ],
+          "CPROP": [
+            0.05,
+            0.0,
+            0.04,
+            "471k"
+          ],
+          "PRE": [
+            0.05,
+            0.0,
+            0.06,
+            "26k"
+          ],
+          "CSE 2": [
+            0.09,
+            0.0,
+            0.11,
+            "44k"
+          ],
+          "branch prediction": [
+            0.02,
+            0.0,
+            0.02,
+            "27k"
+          ],
+          "combiner": [
+            0.33,
+            0.0,
+            0.36,
+            "1290k"
+          ],
+          "if-conversion": [
+            0.0,
+            0.0,
+            0.04,
+            "57k"
+          ],
+          "scheduling": [
+            0.31,
+            0.0,
+            0.32,
+            "392k"
+          ],
+          "early rematerialization": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "integrated RA": [
+            0.12,
+            0.0,
+            0.13,
+            "1962k"
+          ],
+          "LRA non-specific": [
+            0.04,
+            0.0,
+            0.07,
+            "45k"
+          ],
+          "LRA virtuals elimination": [
+            0.01,
+            0.0,
+            0.0,
+            "672"
+          ],
+          "LRA reload inheritance": [
+            0.02,
+            0.0,
+            0.0,
+            "10k"
+          ],
+          "LRA create live ranges": [
+            0.02,
+            0.0,
+            0.01,
+            "21k"
+          ],
+          "LRA hard reg assignment": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "reload CSE regs": [
+            0.08,
+            0.0,
+            0.12,
+            "346k"
+          ],
+          "load CSE after reload": [
+            0.02,
+            0.0,
+            0.02,
+            "16k"
+          ],
+          "ree": [
+            0.0,
+            0.0,
+            0.02,
+            "4528"
+          ],
+          "thread pro- & epilogue": [
+            0.03,
+            0.0,
+            0.02,
+            "229k"
+          ],
+          "if-conversion 2": [
+            0.0,
+            0.0,
+            0.01,
+            "136"
+          ],
+          "scheduling fusion": [
+            0.12,
+            0.0,
+            0.15,
+            "30k"
+          ],
+          "hard reg cprop": [
+            0.01,
+            0.0,
+            0.03,
+            "10k"
+          ],
+          "scheduling 2": [
+            0.15,
+            0.0,
+            0.14,
+            "29k"
+          ],
+          "reorder blocks": [
+            0.01,
+            0.0,
+            0.01,
+            "128k"
+          ],
+          "shorten branches": [
+            0.01,
+            0.0,
+            0.0,
+            "0"
+          ],
+          "final": [
+            0.04,
+            0.0,
+            0.05,
+            "393k"
+          ],
+          "tree if-combine": [
+            0.0,
+            0.0,
+            0.01,
+            "14k"
+          ],
+          "if to switch conversion": [
+            0.01,
+            0.0,
+            0.0,
+            "4104"
+          ],
+          "initialize rtl": [
+            0.02,
+            0.0,
+            0.02,
+            "15k"
+          ],
+          "tree loop if-conversion": [
+            0.01,
+            0.0,
+            0.0,
+            "28k"
+          ],
+          "access analysis": [
+            0.04,
+            0.0,
+            0.01,
+            "6384"
+          ],
+          "rest of compilation": [
+            0.06,
+            0.0,
+            0.04,
+            "104k"
+          ],
+          "remove unused locals": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "address taken": [
+            0.0,
+            0.0,
+            0.01,
+            "0"
+          ],
+          "rebuild frequencies": [
+            0.01,
+            0.0,
+            0.01,
+            "0"
+          ]
+        }
+      }
+    }
+  ]
+}

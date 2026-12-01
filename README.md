@@ -63,6 +63,12 @@ Use `--rootfs` to open a shell in a local IA-32 root filesystem.
 dotnet run --project Podish.Cli/Podish.Cli.csproj -- run --rm -i -t --rootfs /path/to/rootfs /bin/sh
 ```
 
+On macOS, hostfs mounts without sidecar metadata can read names and file
+identities in batches. Each reused file entry needs a matching host device and
+inode and must pass the mount and special-node policies. Directories, symlinks,
+cache misses, and batches without usable metadata use per-path checks. Windows
+and Linux use host directory enumeration with per-path checks.
+
 | Option | Behavior |
 | --- | --- |
 | `-i -t` | Keep standard input open and allocate a guest TTY. |

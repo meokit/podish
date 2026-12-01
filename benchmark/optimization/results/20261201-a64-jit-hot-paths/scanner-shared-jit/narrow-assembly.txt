@@ -1,0 +1,128 @@
+Dump-only Solo LLVM objects from fresh one-vCPU phase fixture invocations.
+DWARF line 145 maps to guest 0xfb2240, line 72 to guest 0xfa711c.
+Compilation selected different members and register allocation between arms.
+
+Switch halfword control, direct full tag
+/private/tmp/podish-scanner-bench.d0vb05FD/narrow-dump-control/dump/FiberArmJitBlock_9.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitBlock_9():
+; ./FiberArmJitBlock_9.guest:145
+      20: d34cfd2b     	lsr	x11, x9, #12
+      24: d34c552c     	ubfx	x12, x9, #12, #10
+      28: 8b0c114a     	add	x10, x10, x12, lsl #4
+      2c: b980014c     	ldrsw	x12, [x10]
+      30: eb0c017f     	cmp	x11, x12
+      34: 54000581     	b.ne	0xe4 <ltmp0+0xe4>
+      38: f940054a     	ldr	x10, [x10, #0x8]
+      3c: 78696949     	ldrh	w9, [x10, x9]
+
+Switch halfword control, miss tail
+/private/tmp/podish-scanner-bench.d0vb05FD/narrow-dump-control/dump/FiberArmJitBlock_9.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitBlock_9():
+; ./FiberArmJitBlock_9.guest:145
+      e4: 92409908     	and	x8, x8, #0x7fffffffff
+      e8: 91002108     	add	x8, x8, #0x8
+      ec: f9008288     	str	x8, [x20, #0x100]
+      f0: 910082b5     	add	x21, x21, #0x20
+      f4: 910012d6     	add	x22, x22, #0x4
+      f8: 14000000     	b	0xf8 <ltmp0+0xf8>
+		00000000000000f8:  ARM64_RELOC_BRANCH26	_FiberArmJitRetry
+
+Switch halfword candidate, direct full tag and continuation
+/private/tmp/podish-scanner-bench.d0vb05FD/narrow-dump-candidate/dump/FiberArmJitPage_8.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_8_body():
+; ./FiberArmJitPage_8.guest:145
+     684: d34cfd0a     	lsr	x10, x8, #12
+     688: d34c5509     	ubfx	x9, x8, #12, #10
+     68c: 8b091269     	add	x9, x19, x9, lsl #4
+     690: f940012b     	ldr	x11, [x9]
+     694: eb2bc15f     	cmp	x10, w11, sxtw
+     698: 54000c01     	b.ne	0x818 <ltmp0+0x818>
+     69c: f9400529     	ldr	x9, [x9, #0x8]
+     6a0: 78686928     	ldrh	w8, [x9, x8]
+; ./FiberArmJitPage_8.guest:146
+     6a4: 91094019     	add	x25, x0, #0x250
+; ./FiberArmJitPage_8.guest:147
+     6a8: 937e3d08     	sbfiz	x8, x8, #2, #16
+     6ac: 8b190109     	add	x9, x8, x25
+
+Switch halfword candidate, native shared tag match and generic atomic helper
+/private/tmp/podish-scanner-bench.d0vb05FD/narrow-dump-candidate/dump/FiberArmJitPage_8.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_8_body():
+     818: a90087f0     	stp	x16, x1, [sp, #0x8]
+     81c: a901c7e0     	stp	x0, x17, [sp, #0x18]
+; ./FiberArmJitPage_8.guest:145
+     820: 3201014a     	orr	w10, w10, #0x80000000
+     824: d367fd0c     	lsr	x12, x8, #39
+     828: f100019f     	cmp	x12, #0x0
+     82c: 7a4b0140     	ccmp	w10, w11, #0x0, eq
+     830: 540001a1     	b.ne	0x864 <ltmp0+0x864>
+     834: f9400529     	ldr	x9, [x9, #0x8]
+     838: 8b080121     	add	x1, x9, x8
+     83c: 9100bbe2     	add	x2, sp, #0x2e
+     840: 52800040     	mov	w0, #0x2                ; =2
+     844: 52800003     	mov	w3, #0x0                ; =0
+     848: 94000000     	bl	0x848 <ltmp0+0x848>
+		0000000000000848:  ARM64_RELOC_BRANCH26	___atomic_load
+     84c: 79405fe8     	ldrh	w8, [sp, #0x2e]
+     850: a941c7e0     	ldp	x0, x17, [sp, #0x18]
+     854: a94087f0     	ldp	x16, x1, [sp, #0x8]
+     858: 52923182     	mov	w2, #0x918c             ; =37260
+     85c: 72a01f42     	movk	w2, #0xfa, lsl #16
+     860: 17ffff91     	b	0x6a4 <ltmp0+0x6a4>
+     864: a940a7e8     	ldp	x8, x9, [sp, #0x8]
+
+Immediate halfword 0xfa711c control
+/private/tmp/podish-scanner-bench.d0vb05FD/narrow-dump-control/dump/FiberArmJitPage_13.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_13_body():
+; ./FiberArmJitPage_13.guest:72
+     1c4: 2a2e03ed     	mvn	w13, w14
+     1c8: f2402dbf     	tst	x13, #0xfff
+     1cc: 54006f80     	b.eq	0xfbc <ltmp0+0xfbc>
+     1d0: d34cfdcf     	lsr	x15, x14, #12
+     1d4: d34c55cd     	ubfx	x13, x14, #12, #10
+     1d8: 8b0d116d     	add	x13, x11, x13, lsl #4
+     1dc: b98001b0     	ldrsw	x16, [x13]
+     1e0: eb1001ff     	cmp	x15, x16
+     1e4: 54006ec1     	b.ne	0xfbc <ltmp0+0xfbc>
+     1e8: f94005ad     	ldr	x13, [x13, #0x8]
+     1ec: 786e69b9     	ldrh	w25, [x13, x14]
+
+Immediate halfword 0xfa711c candidate
+/private/tmp/podish-scanner-bench.d0vb05FD/narrow-dump-candidate/dump/FiberArmJitPage_9.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_9_body():
+; ./FiberArmJitPage_9.guest:72
+     a00: 2a3503e8     	mvn	w8, w21
+     a04: f2402d1f     	tst	x8, #0xfff
+     a08: 540052a0     	b.eq	0x145c <ltmp0+0x145c>
+     a0c: d34cfea8     	lsr	x8, x21, #12
+     a10: d34c56b9     	ubfx	x25, x21, #12, #10
+     a14: 8b1911b9     	add	x25, x13, x25, lsl #4
+     a18: b9800323     	ldrsw	x3, [x25]
+     a1c: eb03011f     	cmp	x8, x3
+     a20: 540051e1     	b.ne	0x145c <ltmp0+0x145c>
+     a24: f9400728     	ldr	x8, [x25, #0x8]
+     a28: 78756919     	ldrh	w25, [x8, x21]

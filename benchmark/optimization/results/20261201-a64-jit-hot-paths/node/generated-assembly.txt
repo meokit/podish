@@ -1,0 +1,158 @@
+Node 14 Scanner::Next
+
+Cold ELF .rodata and executable PT_LOAD
+  [15] .rodata           PROGBITS        0000000001b69df0 1769df0 2300328 00   A  0   0 16
+  LOAD           0x000000 0x0000000000400000 0x0000000000400000 0x3d5ee93 0x3d5ee93 R E 0x10000
+
+Cold mapped-file examples from the host vmmap snapshot
+mapped file                 11c7c8000-11cbc8000    [ 4096K  1200K     0K     0K] r--/r-x SM=ALI          /private/tmp/podish-arm64-native-gap.9qkwpxuT/panel-root/opt/bench/node
+mapped file                 11cfa0000-11d5a0000    [ 6144K  2224K     0K     0K] r--/r-x SM=ALI          /private/tmp/podish-arm64-native-gap.9qkwpxuT/panel-root/opt/bench/node
+mapped file                 1689dc000-168ddc000    [ 4096K  1328K     0K     0K] r--/r-x SM=ALI          /private/tmp/podish-arm64-native-gap.9qkwpxuT/panel-root/opt/bench/node
+mapped file                 17f2b0000-17feb0000    [ 12.0M  2576K     0K     0K] r--/r-x SM=ALI          /private/tmp/podish-arm64-native-gap.9qkwpxuT/panel-root/opt/bench/node
+mapped file                7009224000-7009c24000   [ 10.0M  2304K     0K     0K] r--/r-x SM=ALI          /private/tmp/podish-arm64-native-gap.9qkwpxuT/panel-root/opt/bench/node
+
+Counter-free compiled scanner rows
+member,guest_pc,word,offset,slots,memory_mode
+FiberArmJitPage_12_4,0xfb2238,0xb0007d40,568,1,solo
+FiberArmJitPage_12_4,0xfb223c,0x91063000,572,1,solo
+FiberArmJitPage_12_4,0xfb2240,0x78765800,576,1,solo
+FiberArmJitPage_12_4,0xfb2244,0x10000061,580,1,solo
+FiberArmJitPage_12_4,0xfb2248,0x8b20a820,584,1,solo
+FiberArmJitPage_12_4,0xfb224c,0xd61f0000,588,2,solo
+
+/private/tmp/podish-node-hot-paths.4kECPgSf/cold-dump-host/dump/FiberArmJitPage_12.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_12_body():
+; ./FiberArmJitPage_12.guest:143
+     c18: 9108e148     	add	x8, x10, #0x238
+     c1c: 9274cd08     	and	x8, x8, #0xfffffffffffff000
+; ./FiberArmJitPage_12.guest:145
+     c20: d37f7d71     	ubfiz	x17, x11, #1, #32
+; ./FiberArmJitPage_12.guest:144
+     c24: 8b0e0118     	add	x24, x8, x14
+; ./FiberArmJitPage_12.guest:145
+     c28: 8b180228     	add	x8, x17, x24
+     c2c: d34cfd1a     	lsr	x26, x8, #12
+     c30: d34c5511     	ubfx	x17, x8, #12, #10
+     c34: 8b1111f1     	add	x17, x15, x17, lsl #4
+     c38: b980023b     	ldrsw	x27, [x17]
+     c3c: eb1b035f     	cmp	x26, x27
+     c40: 540028c1     	b.ne	0x1158 <ltmp0+0x1158>
+     c44: f9400631     	ldr	x17, [x17, #0x8]
+     c48: 78686a28     	ldrh	w8, [x17, x8]
+; ./FiberArmJitPage_12.guest:146
+     c4c: 91094159     	add	x25, x10, #0x250
+; ./FiberArmJitPage_12.guest:147
+     c50: 937e3d08     	sbfiz	x8, x8, #2, #16
+
+/private/tmp/podish-node-hot-paths.4kECPgSf/cold-dump-host/dump/FiberArmJitPage_12.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_12_body():
+; ./FiberArmJitPage_12.guest:145
+    1158: a909b693     	stp	x19, x13, [x20, #0x98]
+    115c: a90aae8c     	stp	x12, x11, [x20, #0xa8]
+    1160: f9007690     	str	x16, [x20, #0xe8]
+    1164: f9007e95     	str	x21, [x20, #0xf8]
+    1168: d1000ad6     	sub	x22, x22, #0x2
+    116c: f9401128     	ldr	x8, [x9, #0x20]
+    1170: 91010115     	add	x21, x8, #0x40
+    1174: f901aa88     	str	x8, [x20, #0x350]
+    1178: 91090149     	add	x9, x10, #0x240
+; ./FiberArmJitPage_12.guest:107
+    117c: f9008289     	str	x9, [x20, #0x100]
+    1180: 14000000     	b	0x1180 <ltmp0+0x1180>
+		0000000000001180:  ARM64_RELOC_BRANCH26	_FiberArmJitRetry
+
+Node 16 longest_match shared generated region
+member,guest_pc,word,offset,slots,memory_mode
+FiberArmJitPage_86_0,0x14e2d2c,0x78617961,3372,1,shared
+FiberArmJitPage_86_0,0x14e2d4c,0x3867c845,3404,1,shared
+FiberArmJitPage_86_0,0x14e2d54,0x54fffea1,3412,2,shared
+FiberArmJitPage_86_1,0x14e2d4c,0x3867c845,3404,1,shared
+FiberArmJitPage_86_1,0x14e2d54,0x54fffea1,3412,2,shared
+FiberArmJitPage_86_2,0x14e2d4c,0x3867c845,3404,1,shared
+FiberArmJitPage_86_2,0x14e2d54,0x54fffea1,3412,2,shared
+
+/private/tmp/podish-node-hot-paths.4kECPgSf/workers-dump-host/dump/FiberArmJitPage_86.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_86_body():
+; ./FiberArmJitPage_86.guest:843
+     1c4: b940628e     	ldr	w14, [x20, #0x60]
+     1c8: 0a0e0339     	and	w25, w25, w14
+; ./FiberArmJitPage_86.guest:844
+     1cc: f9402e8e     	ldr	x14, [x20, #0x58]
+     1d0: 8b3945ce     	add	x14, x14, w25, uxtw #1
+     1d4: f25965df     	tst	x14, #0xffffff8000000001
+     1d8: 540017a1     	b.ne	0x4cc <ltmp0+0x4cc>
+     1dc: d34cfdd5     	lsr	x21, x14, #12
+     1e0: d34c55d3     	ubfx	x19, x14, #12, #10
+     1e4: 8b131173     	add	x19, x11, x19, lsl #4
+     1e8: b940027a     	ldr	w26, [x19]
+     1ec: 320102b5     	orr	w21, w21, #0x80000000
+     1f0: 6b1a02bf     	cmp	w21, w26
+     1f4: 540016c1     	b.ne	0x4cc <ltmp0+0x4cc>
+     1f8: f9400673     	ldr	x19, [x19, #0x8]
+     1fc: 786e6a79     	ldrh	w25, [x19, x14]
+; ./FiberArmJitPage_86.guest:845
+     200: b9404a8e     	ldr	w14, [x20, #0x48]
+; ./FiberArmJitPage_86.guest:846
+     204: d10012d6     	sub	x22, x22, #0x4
+     208: 6b1901df     	cmp	w14, w25
+     20c: d53b4217     	mrs	x23, NZCV
+     210: 6b1901df     	cmp	w14, w25
+     214: 54001a82     	b.hs	0x564 <ltmp0+0x564>
+; ./FiberArmJitPage_86.guest:846
+     218: b7f82316     	tbnz	x22, #0x3f, 0x678 <ltmp0+0x678>
+     21c: aa0a03ee     	mov	x14, x10
+; ./FiberArmJitPage_86.guest:848
+     220: d1000ad6     	sub	x22, x22, #0x2
+; ./FiberArmJitPage_86.guest:847
+     224: 710005ca     	subs	w10, w14, #0x1
+; ./FiberArmJitPage_86.guest:848
+     228: 54000081     	b.ne	0x238 <ltmp0+0x238>
+     22c: 710005df     	cmp	w14, #0x1
+     230: d53b4217     	mrs	x23, NZCV
+     234: 140000cc     	b	0x564 <ltmp0+0x564>
+     238: 710005df     	cmp	w14, #0x1
+     23c: d53b4217     	mrs	x23, NZCV
+     240: b7f82476     	tbnz	x22, #0x3f, 0x6cc <ltmp0+0x6cc>
+     244: aa1103ee     	mov	x14, x17
+; ./FiberArmJitPage_86.guest:849
+     248: 2a1903ec     	mov	w12, w25
+; ./FiberArmJitPage_86.guest:850
+     24c: 310005df     	cmn	w14, #0x1
+     250: b2607ff0     	mov	x16, #-0x100000000      ; =-4294967296
+     254: 9a90c3f0     	csel	x16, xzr, x16, gt
+     258: b3407dd0     	bfxil	x16, x14, #0, #32
+; ./FiberArmJitPage_86.guest:851
+     25c: f9402291     	ldr	x17, [x20, #0x40]
+     260: 8b0c0233     	add	x19, x17, x12
+     264: f9000a93     	str	x19, [x20, #0x10]
+; ./FiberArmJitPage_86.guest:852
+     268: 8b2ec271     	add	x17, x19, w14, sxtw
+     26c: d367fe35     	lsr	x21, x17, #39
+     270: b5000fd5     	cbnz	x21, 0x468 <ltmp0+0x468>
+     274: d34cfe3a     	lsr	x26, x17, #12
+     278: d34c5635     	ubfx	x21, x17, #12, #10
+     27c: 8b151175     	add	x21, x11, x21, lsl #4
+     280: b94002bb     	ldr	w27, [x21]
+     284: 3201035a     	orr	w26, w26, #0x80000000
+     288: 6b1b035f     	cmp	w26, w27
+     28c: 54000ee1     	b.ne	0x468 <ltmp0+0x468>
+     290: f94006b5     	ldr	x21, [x21, #0x8]
+     294: 38716ab1     	ldrb	w17, [x21, x17]
+     298: f9001691     	str	x17, [x20, #0x28]
+; ./FiberArmJitPage_86.guest:853
+     29c: b9405295     	ldr	w21, [x20, #0x50]
+; ./FiberArmJitPage_86.guest:854
+     2a0: 6b15023f     	cmp	w17, w21
+     2a4: 54000b61     	b.ne	0x410 <ltmp0+0x410>

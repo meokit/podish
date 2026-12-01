@@ -1,0 +1,22 @@
+0x83b7c8 # bitmap_set_bit reload
+0x83b7d0 # bitmap_set_bit pointer traversal backedge
+0x83b8c0 # bitmap_set_bit paired zero store
+0x83b8c8 # bitmap_set_bit backwards edge to 0x83b7c8
+0xc11790 # constrain_operands halfword load
+0xc11794 # constrain_operands adjacent conditional
+0xc11898 # constrain_operands external backward branch
+0x830644 # ggc_internal_alloc indirect return
+0xcec8a0 # get_ref_base_and_extent first loop load
+0xcec8a4 # get_ref_base_and_extent dependent load
+0xcec8a8 # get_ref_base_and_extent loop stack store
+0xcec8f0 # get_ref_base_and_extent final loop store
+0xcec8fc # get_ref_base_and_extent loop backedge
+0xced2bc # get_ref_base_and_extent external backedge
+0xeff690 # tree_strip_nop_conversions halfword load
+0xeff6a0 # tree_strip_nop_conversions later branch
+0xeff6fc # tree_strip_nop_conversions loop backedge
+0xeff710 # tree_strip_nop_conversions return
+0xf61e20 # wi::force_to_size copy load
+0xf61e24 # wi::force_to_size copy store
+0xf61e30 # wi::force_to_size copy backedge
+0xf61e88 # wi::force_to_size backward jump to copy setup

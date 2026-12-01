@@ -1,0 +1,62 @@
+Node v14.21.3, ELF SHA-256 50e0d6f7ebd0637769715433d10bde9d02034971bc985ef2cdab889bd9cdc99f
+
+fb2214: b0007d40  adrp	x0, 0x1f5b000
+fb2218: 910ec000  add	x0, x0, #0x3b0
+fb221c: 3874c816  ldrb	w22, [x0, w20, sxtw]
+fb2220: 7101cadf  cmp	w22, #0x72
+fb2224: 540000a9  b.ls	0xfb2238
+fb2228: 90007940  adrp	x0, 0x1eda000
+fb222c: 911ae000  add	x0, x0, #0x6b8
+fb2230: a9046bf9  stp	x25, x26, [sp, #0x40]
+fb2234: 942523b7  bl	0x18fb110
+fb2238: b0007d40  adrp	x0, 0x1f5b000
+fb223c: 91063000  add	x0, x0, #0x18c
+fb2240: 78765800  ldrh	w0, [x0, w22, uxtw #1]
+fb2244: 10000061  adr	x1, 0xfb2250
+fb2248: 8b20a820  add	x0, x1, w0, sxth #2
+fb224c: d61f0000  br	x0
+
+fa70e4: f94002a0  ldr	x0, [x21]
+fa70e8: 12001c36  and	w22, w1, #0xff
+fa70ec: f9400c14  ldr	x20, [x0, #0x18]
+fa70f0: 9100229b  add	x27, x20, #0x8
+fa70f4: f9400a80  ldr	x0, [x20, #0x10]
+fa70f8: b9401361  ldr	w1, [x27, #0x10]
+fa70fc: 6b00003f  cmp	w1, w0
+fa7100: 54000a8a  b.ge	0xfa7250
+fa7104: f9400680  ldr	x0, [x20, #0x8]
+fa7108: 91001274  add	x20, x19, #0x4
+fa710c: 3821c816  strb	w22, [x0, w1, sxtw]
+fa7110: b9401360  ldr	w0, [x27, #0x10]
+fa7114: 11000400  add	w0, w0, #0x1
+fa7118: b9001360  str	w0, [x27, #0x10]
+fa711c: 79400a61  ldrh	w1, [x19, #0x4]
+fa7120: 7101fc3f  cmp	w1, #0x7f
+
+fa7140: f94002a0  ldr	x0, [x21]
+fa7144: 12001c36  and	w22, w1, #0xff
+fa7148: f9400c14  ldr	x20, [x0, #0x18]
+fa714c: 9100229b  add	x27, x20, #0x8
+fa7150: f9400a80  ldr	x0, [x20, #0x10]
+fa7154: b9401361  ldr	w1, [x27, #0x10]
+fa7158: 6b00003f  cmp	w1, w0
+fa715c: 5400082a  b.ge	0xfa7260
+fa7160: f9400680  ldr	x0, [x20, #0x8]
+fa7164: 91001a74  add	x20, x19, #0x6
+fa7168: 3821c816  strb	w22, [x0, w1, sxtw]
+fa716c: b9401360  ldr	w0, [x27, #0x10]
+fa7170: 11000400  add	w0, w0, #0x1
+fa7174: b9001360  str	w0, [x27, #0x10]
+fa7178: 79400e61  ldrh	w1, [x19, #0x6]
+fa717c: 7101fc3f  cmp	w1, #0x7f
+fa7180: 540005c8  b.hi	0xfa7238
+fa7184: f94006a3  ldr	x3, [x21, #0x8]
+fa7188: 3861cb00  ldrb	w0, [x24, w1, sxtw]
+fa718c: 39400062  ldrb	w2, [x3]
+
+bd95d8: 38401485  ldrb	w5, [x4], #0x1
+bd95dc: 0b0000a0  add	w0, w5, w0
+bd95e0: eb04003f  cmp	x1, x4
+bd95e4: 0b002800  add	w0, w0, w0, lsl #10
+bd95e8: 4a401800  eor	w0, w0, w0, lsr #6
+bd95ec: 54ffff61  b.ne	0xbd95d8
