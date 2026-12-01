@@ -49,8 +49,8 @@ jobs:
         with:
           name: media-fixture
           path: media-fixture
-      - name: Build CLI
-        # Media probes do not depend on the generated CPU superopcode set.
-        run: dotnet build Podish.Cli -c Release -m:1 -p:FibercpuBakingPreset=custom -p:EnableSuperOpcodes=OFF
-      - name: Exercise guest devices and host SDL
+      - name: Build CLI and test Wayland protocol and virtual KMS
+        # The test project builds the CLI and uses an in-process presenter without a native window.
+        run: dotnet test Podish.Wayland.Tests -c Release -m:1 -p:FibercpuBakingPreset=custom -p:EnableSuperOpcodes=OFF
+      - name: Exercise guest devices and headless SDL
         run: python tests/media/run.py --cli Podish.Cli/bin/Release/net11.0/Podish.Cli.dll --fixture media-fixture --headless

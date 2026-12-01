@@ -6,11 +6,11 @@ Linux (WSL2 is fine) with Docker or `CONTAINER_ENGINE=podman`:
 ```sh
 bash tests/media/build-fixture.sh media-fixture
 dotnet build Podish.Cli -c Release -m:1
-python tests/media/run.py --cli Podish.Cli/bin/Release/net11.0/Podish.Cli.dll --fixture media-fixture
+python tests/media/run.py --cli Podish.Cli/bin/Release/net11.0/Podish.Cli.dll --fixture media-fixture --headless
 ```
 
 On Windows, point the same command at the Windows CLI and fixture directory.
-Use `--dotnet <path>` if .NET 10 is installed outside `PATH`. If a Windows
+Use `--dotnet <path>` if .NET 11 is installed outside `PATH`. If a Windows
 clang-cl build fails to link generated SuperOpcodes, build the smoke CLI with
 `-p:FibercpuBakingPreset=custom -p:EnableSuperOpcodes=OFF` as in CI.
 
@@ -18,8 +18,11 @@ The probes cover framebuffer ioctl and shared memory, Wayland `xdg_shell`
 configure and a shared-memory frame with callback/release, KMS modeset and
 page-flip events plus a pixel check on the CPU preview, and PulseAudio PCM
 playback/drain. Each also requires evidence from Podish's host SDL backend.
-Pass `--headless` to use SDL dummy video/audio. The Windows/Linux CI smoke
-job runs these four headlessly; it does not exercise real windows or speakers.
+With `--headless`, the default cases are fbdev, KMS, and PulseAudio using SDL
+dummy video/audio. The Windows and Linux CI jobs also run `Podish.Wayland.Tests`
+for Wayland protocol handling, buffer release, frame callbacks, and virtual
+KMS. Omit `--headless` and set `PODISH_ANGLE_DIR` to run the Wayland guest
+probe with a native window and a hardware GLES3 renderer.
 The runner uses an isolated OCI store and `overlay-tmpfs` so the media probes
 do not depend on the host SQLite installation.
 
