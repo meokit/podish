@@ -9,7 +9,8 @@ constexpr bool HasBuilderControl(Kind kind) { return kind >= Kind::BranchImmedia
 // NZCV occupies the architectural high four bits. Conditions 14 and 15 are
 // both unconditional, matching ConditionHolds and the existing decoder.
 template <class Builder>
-auto BuildCondition(Builder& b, decltype(b.constant(0)) flags, decltype(b.constant(0)) condition) {
+FIBERCPU_FORCE_INLINE auto BuildCondition(Builder& b, decltype(b.constant(0)) flags,
+                                          decltype(b.constant(0)) condition) {
     if constexpr (requires { b.test_condition(flags, condition); }) {
         return b.test_condition(flags, condition);
     } else {
@@ -29,7 +30,7 @@ auto BuildCondition(Builder& b, decltype(b.constant(0)) flags, decltype(b.consta
 }
 
 template <Kind kind, class Builder>
-decltype(auto) BuildControl(Builder& b) {
+FIBERCPU_FORCE_INLINE decltype(auto) BuildControl(Builder& b) {
     static_assert(HasBuilderControl(kind));
     if constexpr (requires { b.template native_control<kind>(); }) {
         return b.template native_control<kind>();
@@ -46,8 +47,12 @@ decltype(auto) BuildControl(Builder& b) {
                     return b.read_gpr(operand(BuilderOperand::Rn), zero);
             }();
             const auto link = b.ne(operand(BuilderOperand::Operation), zero);
-            const auto old_lr = b.read_gpr(c(30), zero);
-            b.write_gpr(c(30), zero, b.select(link, b.add(b.pc(), c(4)), old_lr));
+            if constexpr (requires { b.write_link(link); }) {
+                b.write_link(link);
+            } else {
+                const auto old_lr = b.read_gpr(c(30), zero);
+                b.write_gpr(c(30), zero, b.select(link, b.add(b.pc(), c(4)), old_lr));
+            }
             b.branch(c(1), target);
         } else if constexpr (kind == Kind::BranchCondition) {
             b.branch(BuildCondition(b, b.read_nzcv(), operand(BuilderOperand::Shift)), b.bound_target());

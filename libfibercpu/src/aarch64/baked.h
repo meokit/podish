@@ -1,9 +1,9 @@
 #pragma once
 
 #include "baking_fields.h"
+#include "builder_memory_native.h"
 #include "compare_branch.h"
 #include "flag_liveness.h"
-#include "memory.h"
 
 namespace fiberish::aarch64 {
 
@@ -67,9 +67,11 @@ A64_FORCE_INLINE StepResult ExecuteBakedOps(State& state, const DecodedOp*& memb
     const auto target = GetBoundTarget<op.kind>(*member);
     if constexpr (IsBakedTransfer(op.kind)) {
         constexpr auto transfer = shared ? TransferMode::SharedFast : TransferMode::Direct;
-        if (!ProbeLoadStore<op.kind, op.width, op.operation, op.mode, op.shift, Field(Word, 26, 1), true, false, transfer>(
-                state, operands, target, state.data_tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)) [[unlikely]]
-            return {Stop::Replay};
+        const auto step =
+            BuildNativeMemory<op.kind, op.width, op.operation, op.mode, op.shift, Field(Word, 26, 1), true, transfer>(
+                state, operands, target A64_UTLB_ARGS A64_HANDLER_PIN_ARGS);
+        if (step.reason != Stop::Continue) [[unlikely]]
+            return step;
     } else {
         uint64_t pc = 0;
         if constexpr (op.kind == Kind::BranchImmediate && op.operation != 0) pc = member->GetStartPc(state);
@@ -88,7 +90,7 @@ A64_FORCE_INLINE StepResult ExecuteBakedOps(State& state, const DecodedOp*& memb
         else
             member = member->NextOp<HasExtraOperandSlot(op)>();
         return ExecuteBakedOps<shared, (dead >> 1), (dynamic_mask >> 1), Rest...>(state, member A64_UTLB_ARGS,
-                                                                          flags_cache A64_HANDLER_PIN_ARGS);
+                                                                                  flags_cache A64_HANDLER_PIN_ARGS);
     }
 }
 
@@ -96,7 +98,7 @@ template <bool shared, uint32_t dead, uint32_t dynamic_mask, uint32_t... Words>
 A64_FORCE_INLINE StepResult BakedLogic(State& state, const DecodedOp*& current A64_UTLB_REF_PARAMS,
                                        uint32_t& flags_cache A64_HOT_PIN_REF) {
     return ExecuteBakedOps<shared, dead, dynamic_mask, Words...>(state, current A64_UTLB_ARGS,
-                                                         flags_cache A64_HANDLER_PIN_ARGS);
+                                                                 flags_cache A64_HANDLER_PIN_ARGS);
 }
 
 template <uint32_t dynamic_mask, uint32_t... Words>
@@ -173,7 +175,8 @@ constexpr BakedFusionBinding GetBakedFusion() {
         constexpr auto dead_out = DeadSequenceFlags<Words...>(0);
         constexpr auto policy = detail::BakedPolicy<dynamic_mask, Words...>();
         constexpr bool shared_transfer = shared && (IsBakedTransfer(detail::DecodeFields(Words).kind) || ...);
-        binding.normal = &detail::DispatchWrapper<detail::BakedLogic<shared_transfer, 0, dynamic_mask, Words...>, policy>;
+        binding.normal =
+            &detail::DispatchWrapper<detail::BakedLogic<shared_transfer, 0, dynamic_mask, Words...>, policy>;
         if constexpr (live_out != 0) {
             binding.live_out = live_out;
             binding.omit_live_out =

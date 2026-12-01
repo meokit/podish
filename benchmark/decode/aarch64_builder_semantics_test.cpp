@@ -6,12 +6,6 @@
 #include <cstdio>
 #include <limits>
 
-namespace fiberish::aarch64::detail {
-#define A64_INTEGER_INLINE inline
-#include "aarch64_builder_handlers.generated.h"
-#undef A64_INTEGER_INLINE
-} // namespace fiberish::aarch64::detail
-
 using namespace fiberish::aarch64;
 using namespace fiberish::aarch64::detail;
 
@@ -126,9 +120,6 @@ struct ConcreteBuilder {
     uint64_t ule(uint64_t a, uint64_t b) {
         return a <= b;
     }
-    uint64_t slt(uint64_t a, uint64_t b) {
-        return std::bit_cast<int64_t>(a) < std::bit_cast<int64_t>(b);
-    }
     uint64_t select(uint64_t c, uint64_t a, uint64_t b) {
         return c ? a : b;
     }
@@ -146,9 +137,6 @@ struct ConcreteBuilder {
     uint64_t clz(uint64_t a) {
         return std::countl_zero(a);
     }
-    uint64_t ctz(uint64_t a) {
-        return std::countr_zero(a);
-    }
     uint64_t umulh(uint64_t a, uint64_t b) {
         return uint64_t((__uint128_t(a) * b) >> 64);
     }
@@ -157,58 +145,103 @@ struct ConcreteBuilder {
     }
 };
 
-template <Kind kind, bool dead>
-bool Run(const DecodedInstruction& op, State initial, uint64_t pc) {
-    auto expected = initial, actual = initial, generated = initial;
-    ScalarRegisters regs{expected};
-    const auto reference = IntegerKernel<kind, 0, -1, -1, !dead>(regs, op, pc, expected.nzcv);
-    ConcreteBuilder builder{actual, op, pc};
+bool Match(const DecodedInstruction& op, bool dead, const char* path, const State& initial, const State& expected,
+           const State& actual, StepResult reference, StepResult result) {
+    if (actual.x == expected.x && actual.sp == expected.sp && actual.nzcv == expected.nzcv &&
+        result.reason == reference.reason && result.access == reference.access &&
+        result.immediate == reference.immediate && result.address == reference.address)
+        return true;
+
+    std::fprintf(stderr,
+                 "%s mismatch word=%08x kind=%u width=%u op=%u mode=%u shift=%u rd=%u rn=%u rm=%u dead=%d "
+                 "flags=%08x/%08x/%08x stop=%u/%u target=%llx/%llx\n",
+                 path, op.word, unsigned(op.kind), op.width, op.operation, op.mode, op.shift, op.rd, op.rn, op.rm, dead,
+                 initial.nzcv, expected.nzcv, actual.nzcv, unsigned(reference.reason), unsigned(result.reason),
+                 (unsigned long long)reference.address, (unsigned long long)result.address);
+    for (unsigned i = 0; i < 31; ++i) {
+        if (actual.x[i] != expected.x[i])
+            std::fprintf(stderr, "x%u input=%llx expected=%llx actual=%llx\n", i, (unsigned long long)initial.x[i],
+                         (unsigned long long)expected.x[i], (unsigned long long)actual.x[i]);
+    }
+    if (actual.sp != expected.sp)
+        std::fprintf(stderr, "sp input=%llx expected=%llx actual=%llx\n", (unsigned long long)initial.sp,
+                     (unsigned long long)expected.sp, (unsigned long long)actual.sp);
+    return false;
+}
+
+template <Kind kind, bool dead, unsigned width = 0, int operation = -1, int shift = -1,
+          IntegerForm form = IntegerForm::Default>
+bool Run(const DecodedInstruction& op, const State& initial, uint64_t pc) {
+    auto expected = initial;
+    ConcreteBuilder oracle{expected, op, pc};
     if constexpr (HasBuilderControl(kind))
-        BuildControl<kind>(builder);
+        BuildControl<kind>(oracle);
     else
-        BuildInteger<kind, dead>(builder);
-    if (actual.x != expected.x || actual.sp != expected.sp || actual.nzcv != expected.nzcv ||
-        builder.result.reason != reference.reason ||
-        (reference.reason == Stop::Branch && builder.result.address != reference.address)) {
-        std::fprintf(stderr,
-                     "mismatch word=%08x kind=%u width=%u op=%u mode=%u shift=%u rd=%u rn=%u rm=%u dead=%d flags=%08x "
-                     "expected=%08x actual=%08x branch=%llx/%llx\n",
-                     op.word, unsigned(kind), op.width, op.operation, op.mode, op.shift, op.rd, op.rn, op.rm, dead,
-                     initial.nzcv, expected.nzcv, actual.nzcv, (unsigned long long)reference.address,
-                     (unsigned long long)builder.result.address);
-        for (unsigned i = 0; i < 31; ++i)
-            if (actual.x[i] != expected.x[i])
-                std::fprintf(stderr, "x%u input=%llx expected=%llx actual=%llx\n", i, (unsigned long long)initial.x[i],
-                             (unsigned long long)expected.x[i], (unsigned long long)actual.x[i]);
-        if (actual.sp != expected.sp)
-            std::fprintf(stderr, "sp input=%llx expected=%llx actual=%llx\n", (unsigned long long)initial.sp,
-                         (unsigned long long)expected.sp, (unsigned long long)actual.sp);
+        BuildInteger<kind, dead>(oracle);
+
+    auto operands = op;
+    if constexpr (form == IntegerForm::BitfieldShifts)
+        operands.immediate = PackBitfieldShifts(op.width, op.shift, op.rm);
+    auto actual = initial;
+    const auto scalar = IntegerKernel<kind, width, operation, shift, !dead, false, form>(ScalarRegisters{actual},
+                                                                                         operands, pc, actual.nzcv);
+    if (!Match(op, dead, "scalar", initial, expected, actual, oracle.result, scalar))
         return false;
-    }
-    const auto aot = GeneratedArmHandler<kind>::template Run<0, -1, -1, !dead>(ScalarRegisters{generated}, op, pc,
-                                                                               generated.nzcv, builder.bound_target());
-    if (generated.x != expected.x || generated.sp != expected.sp || generated.nzcv != expected.nzcv ||
-        aot.reason != reference.reason || (reference.reason == Stop::Branch && aot.address != reference.address)) {
-        std::fprintf(stderr, "generated handler mismatch word=%08x kind=%u dead=%d flags=%08x/%08x\n", op.word,
-                     unsigned(kind), dead, generated.nzcv, expected.nzcv);
-        return false;
-    }
-    return true;
+
+    actual = initial;
+    BindBlockOperands(operands, pc);
+    // Keep the hot register values distinct from the backing state.
+#define TEST_PIN(reg, slot)                                                                                            \
+    uint64_t pin_##slot = PinSlot<reg>(actual);                                                                        \
+    PinSlot<reg>(actual) = ~pin_##slot;
+    FIBERCPU_AARCH64_FOR_EACH_PIN(TEST_PIN)
+#undef TEST_PIN
+    const auto hot = HotInteger<kind, width, operation, shift, !dead, form>(
+        actual, operands, pc, BlockTarget<kind>(operands), actual.nzcv A64_HANDLER_PIN_ARGS);
+#define TEST_PIN(reg, slot) PinSlot<reg>(actual) = pin_##slot;
+    FIBERCPU_AARCH64_FOR_EACH_PIN(TEST_PIN)
+#undef TEST_PIN
+    return Match(op, dead, "hot", initial, expected, actual, oracle.result, hot);
+}
+
+bool CheckSpecializations() {
+    State state{};
+    state.x[0] = 0xfedcba9876543281;
+    state.x[1] = 0x9753102468abcdef;
+    state.sp = 0x8000000080000000;
+    state.nzcv = FlagMask;
+    const auto uxtb = DecodeFields(0x8b2103e0);    // ADD X0, SP, W1, UXTB
+    const auto uxtw = DecodeFields(0xab2143ff);    // CMN SP, W1, UXTW
+    const auto ror = DecodeFields(0x13807c01);     // ROR W1, W0, #31
+    const auto bfm = DecodeFields(0xb3781c20);     // BFM X0, X1, #56, #7
+    const auto logical = DecodeFields(0xf2401c3f); // TST X1, #255
+    return uxtb.kind == Kind::AddSubExtended && uxtb.mode == 0 && uxtw.kind == Kind::AddSubExtended && uxtw.mode == 2 &&
+           IsRotateImmediate(ror) && bfm.kind == Kind::Bitfield && logical.kind == Kind::LogicalImmediate &&
+           Run<Kind::AddSubExtended, false, 64, 0, 0, IntegerForm::Uxtb>(uxtb, state, 0) &&
+           Run<Kind::AddSubExtended, false, 64, 1, 0, IntegerForm::Uxtw>(uxtw, state, 0) &&
+           Run<Kind::AddSubExtended, true, 64, 1, 0, IntegerForm::Uxtw>(uxtw, state, 0) &&
+           Run<Kind::Extract, false, 32, 0, -1, IntegerForm::RotateRight>(ror, state, 0) &&
+           Run<Kind::Bitfield, false, 64, 1, -1, IntegerForm::BitfieldShifts>(bfm, state, 0) &&
+           Run<Kind::LogicalImmediate, false, 64, 3, -1, IntegerForm::InlineLogical64>(logical, state, 0) &&
+           Run<Kind::LogicalImmediate, true, 64, 3, -1, IntegerForm::InlineLogical64>(logical, state, 0);
 }
 
 bool Dispatch(const DecodedInstruction& op, const State& state, uint64_t pc) {
-#define TEST_KIND(k)                                                                                                   \
-    case Kind::k:                                                                                                      \
-        return Run<Kind::k, false>(op, state, pc) && Run<Kind::k, true>(op, state, pc);
     switch (op.kind) {
-        TEST_KIND(Address)
-        TEST_KIND(AddSubImmediate) TEST_KIND(AddSubShifted) TEST_KIND(AddSubExtended) TEST_KIND(AddSubCarry)
-            TEST_KIND(LogicalImmediate) TEST_KIND(LogicalShifted) TEST_KIND(MoveWide) TEST_KIND(Bitfield)
-                TEST_KIND(Extract) TEST_KIND(ConditionalCompare) TEST_KIND(ConditionalSelect) TEST_KIND(DataOneSource)
-                    TEST_KIND(DataTwoSource) TEST_KIND(Multiply) TEST_KIND(BranchImmediate) TEST_KIND(BranchRegister)
-                        TEST_KIND(BranchCondition) TEST_KIND(CompareBranch) TEST_KIND(TestBranch) default : return true;
+#define ARM_INTEGER(name)                                                                                              \
+    case Kind::name:                                                                                                   \
+        return Run<Kind::name, false>(op, state, pc) && Run<Kind::name, true>(op, state, pc);
+#define ARM_BRANCH(name, form) ARM_INTEGER(name)
+#define ARM_MEMORY(name, width)
+#define ARM_EXTRA(name)
+#include "aarch64/operation_catalog.def"
+#undef ARM_EXTRA
+#undef ARM_MEMORY
+#undef ARM_BRANCH
+#undef ARM_INTEGER
+    default:
+        return true;
     }
-#undef TEST_KIND
 }
 } // namespace
 
@@ -252,6 +285,10 @@ int main() {
             std::fprintf(stderr, "missing coverage for kind %u\n", kind);
             return 1;
         }
+    }
+    if (!CheckSpecializations()) {
+        std::fputs("AArch64 builder specialization test failed\n", stderr);
+        return 1;
     }
     std::puts("AArch64 builder differential test passed");
     return 0;
