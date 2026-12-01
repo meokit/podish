@@ -27,7 +27,11 @@ cp "$root"/tests/gles/{fbdev,es3}.c "$context/tests/gles/"
 cp -r "$root"/graphics/guest "$context/graphics/"
 cp "$root"/spec/wayland/xdg-shell.xml "$context/spec/wayland/"
 
-"$engine" build --platform linux/386 -f "$context/tests/media/Dockerfile" \
+build_args=(--platform linux/386)
+if [[ -n ${CONTAINER_BUILD_NETWORK:-} ]]; then
+    build_args+=(--network "$CONTAINER_BUILD_NETWORK")
+fi
+"$engine" build "${build_args[@]}" -f "$context/tests/media/Dockerfile" \
     --iidfile "$context/image-id" "$context"
 container=$("$engine" create --platform linux/386 "$(cat "$context/image-id")")
 "$engine" export -o "$out/rootfs.tar" "$container"
