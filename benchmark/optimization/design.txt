@@ -167,10 +167,11 @@ and LLVM major versions, at least LLVM 21. Select a deployment target
 supported by the installed LLVM library. The build packages Clang bitcode
 for the generic logic and parameterized templates selected in the catalog.
 
-Launch with FIBERCPU_LLVM_JIT=1 to bind decoded operands in the IR, or
-FIBERCPU_LLVM_JIT=generic to exercise the generic IR. Set it to 0 or omit it
-to use ordinary block entry points. The runtime switches are read from the
-host environment on first use. They are independent of the build switches.
+LLVM-enabled builds use page-region compilation by default. Launch with
+FIBERCPU_LLVM_JIT=1 to compile exact single blocks, or FIBERCPU_LLVM_JIT=generic
+to exercise the generic IR. Set it to 0 to use ordinary block entry points.
+The runtime switches are read from the host environment on first use. They
+are independent of the build switches.
 
 The compiler patches the decoded operand fields and immediate on each call
 site in the block template, then explicitly inlines the opcode IR before

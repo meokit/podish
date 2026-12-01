@@ -34,6 +34,11 @@ void Run(EmuState* state, uint64_t pc, uint64_t budget) {
     assert(AArch64_Run(state, 0, budget, 0));
 }
 
+void RunSolo(EmuState* state, uint64_t pc, uint64_t budget) {
+    AArch64_RegWrite(state, 32, pc);
+    assert(AArch64_RunSliceWithMemoryMode(state, budget, 0, 0));
+}
+
 ArmBlock* Lookup(EmuState* state, uint64_t pc, const uint8_t* code) {
     return state->mmu.lookup_arm_block(pc, code);
 }
@@ -45,11 +50,15 @@ uint64_t& BranchLink(const ArmBlock& block) {
     std::abort();
 }
 
-void WaitForJit(EmuState* state, uint64_t pc, unsigned budget, const uint8_t* code, unsigned minimum_size) {
+void WaitForJit(EmuState* state, uint64_t pc, unsigned budget, const uint8_t* code, unsigned minimum_size,
+                bool solo = false) {
     const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     do {
         AArch64_RegWrite(state, 0, 64);
-        Run(state, pc, budget);
+        if (solo)
+            RunSolo(state, pc, budget);
+        else
+            Run(state, pc, budget);
         const auto* block = Lookup(state, pc, code);
         if (block && block->header.entry != block->FirstOp()->handler) {
             if (minimum_size == 1)
@@ -213,6 +222,52 @@ void CheckMultiplePageRegions() {
             assert(!member->IsValid() && !member->RegionContext() &&
                    member->header.entry == member->FirstOp()->handler);
     }
+    X86_Destroy(state);
+    X86_DestroyRun(run);
+}
+
+void CheckRegionInstructionLimit() {
+    using namespace std::string_view_literals;
+    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0"sv;
+    char error[256]{};
+    auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
+    assert(run);
+    auto* state = X86_CreateForRun(run);
+    assert(state);
+    AArch64_Reset(state);
+
+    constexpr unsigned instructions = 32;
+    constexpr unsigned block_bytes = instructions * sizeof(uint32_t);
+    constexpr unsigned blocks = 4;
+    constexpr unsigned start_offset = PageBytes - blocks * block_bytes;
+    constexpr uint64_t start = Pc + start_offset;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    alignas(PageBytes) std::array<uint8_t, PageBytes> continuation{};
+
+    std::array<uint32_t, instructions> member;
+    member.fill(0x91000421u);       // add x1, x1, #1
+    member.back() = 0x14000001u;   // b .+4
+    for (unsigned i = 0; i < blocks; ++i)
+        Put(code.data() + start_offset + i * block_bytes, member);
+    constexpr uint32_t displacement = uint32_t(0) - (blocks * instructions + 1);
+    Put(continuation.data(), std::array{0x91000421u, 0x14000000u | (displacement & 0x03ffffffu)});
+
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, Pc + PageBytes, continuation.data(), 5));
+    for (unsigned i = 0; i < blocks; ++i)
+        Run(state, start + i * block_bytes, instructions);
+    WaitForJit(state, start, instructions, code.data(), 3);
+    const auto* first = Lookup(state, start, code.data());
+    const auto* region = static_cast<const fiberish::mem::PageRegion<ArmBlock>*>(first->RegionContext());
+    assert(region->count == 3);
+    for (unsigned i = 0; i < region->count; ++i)
+        assert(region->members[i] == Lookup(state, start + i * block_bytes, code.data()));
+    assert(!Lookup(state, start + 3 * block_bytes, code.data())->RegionContext());
+
+    AArch64_RegWrite(state, 1, 0);
+    Run(state, start, 2 * (blocks * instructions + 2));
+    assert(AArch64_RegRead(state, 1) == 2 * (blocks * (instructions - 1) + 1));
+    assert(AArch64_RegRead(state, 32) == start);
     X86_Destroy(state);
     X86_DestroyRun(run);
 }
@@ -542,6 +597,10 @@ void CheckIndirectTargets(EmuState* state, bool jit, bool region) {
             WaitForJit(state, site - 4, budget, source.data(), region ? 2 : 1);
         else
             Run(state, site - 4, budget);
+        const auto* block = Lookup(state, site - 4, source.data());
+        assert(block && block->HasRegionContext() == region);
+        if (!jit)
+            assert(block->header.entry == block->FirstOp()->handler);
     };
     warm_source(blr);
     warm_source(ret);
@@ -1091,6 +1150,94 @@ void CheckStandaloneReuse(EmuState* state) {
 }
 
 #if FIBERCPU_AARCH64_SMP
+struct LoadReplay {
+    HandlerFunc handler;
+    unsigned calls = 0;
+};
+thread_local LoadReplay* load_replay;
+
+FIBERCPU_AARCH64_HANDLER_ABI int64_t ObserveLoadReplay(A64_HANDLER_PARAMS) {
+    ++load_replay->calls;
+    ATTR_MUSTTAIL return load_replay->handler(A64_HANDLER_ARGS);
+}
+
+void CheckSoloSharedScalarLoads(EmuState* state) {
+    using namespace fiberish::mem;
+    constexpr uint64_t native_page = Data - PageBytes;
+    constexpr uint64_t slow_page = Data;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    alignas(PageBytes) std::array<uint8_t, PageBytes> aligned{0x81, 0x92, 0xa3, 0xb4};
+    alignas(PageBytes) std::array<uint8_t, PageBytes + 1> unaligned{0, 0x5a, 0xa5};
+    aligned[PageBytes - 2] = 0x61;
+    aligned.back() = 0x6b;
+    if (!ArmNativeMemory(aligned.data(), 0)) return;
+
+    constexpr std::array loads{0x3865c88eu,  // ldrb w14, [x4, w5, sxtw]
+                               0x7865588eu,  // ldrh w14, [x4, w5, uxtw #1]
+                               0x38e5c88eu,  // ldrsb w14, [x4, w5, sxtw]
+                               0x78a5588eu}; // ldrsh x14, [x4, w5, uxtw #1]
+    constexpr std::array<uint64_t, loads.size()> expected{0x92, 0xb4a3, 0xffffff92, 0xffffffffffffb4a3};
+    for (size_t i = 0; i < loads.size(); ++i)
+        Put(code.data() + 16 * i, std::array{loads[i], 0x14000000u}); // b .
+    // A preceding byte read warms the register micro-TLB when enabled.
+    Put(code.data(), std::array{0x3865c88fu, loads[0], 0x14000000u});
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, native_page, aligned.data(), 1));
+    assert(AArch64_MemMapHostPage(state, slow_page, unaligned.data() + 1, 1));
+    AArch64_RegWrite(state, 5, 0x1'0000'0001);
+
+    const auto run_load = [&](size_t i, uint64_t address) {
+        const auto pc = Pc + 16 * i;
+        const auto* block = Lookup(state, pc, code.data());
+        const auto* first = block->FirstOp();
+        auto* slot = const_cast<DecodedOp*>(i == 0 ? first->NextOp() : first);
+        assert(slot->GuestIndex() == (i == 0 ? 1 : 0) && block->header.entry != first->handler);
+        // The compiled entry sends a replay to the decoded load handler.
+        LoadReplay replay{slot->handler};
+        load_replay = &replay;
+        slot->handler = &ObserveLoadReplay;
+        AArch64_RegWrite(state, 4, address);
+        AArch64_RegWrite(state, 14, 0xfeed);
+        RunSolo(state, pc, i == 0 ? 3 : 2);
+        slot->handler = replay.handler;
+        load_replay = nullptr;
+        return replay.calls;
+    };
+
+    for (size_t i = 0; i < loads.size(); ++i) {
+        AArch64_RegWrite(state, 4, native_page);
+        WaitForJit(state, Pc + 16 * i, i == 0 ? 3 : 2, code.data(), 1, true);
+        assert(!state->arm_mmu->shared_memory);
+        const auto vpn = ArmPageTag(native_page);
+        assert(state->arm_mmu->tlb.read_tlb[vpn & TLB_INDEX_MASK].ReadTag() == (vpn | ArmSharedAccessBit));
+        assert(run_load(i, native_page) == 0);
+        assert(X86_GetFaultVector(state) == -1 && AArch64_RegRead(state, 14) == expected[i]);
+    }
+
+    constexpr size_t halfword = 1;
+    AArch64_RegWrite(state, 5, 0);
+    const auto check_halfword = [&](uint64_t address, uint16_t value, unsigned replays) {
+        assert(run_load(halfword, address) == replays);
+        assert(X86_GetFaultVector(state) == -1 && AArch64_RegRead(state, 14) == value);
+    };
+    check_halfword(slow_page - 2, 0x6b61, 0);
+    check_halfword(native_page + 1, 0xa392, 1);
+    check_halfword(slow_page, 0xa55a, 1);
+    const auto slow_vpn = ArmPageTag(slow_page);
+    assert(state->arm_mmu->tlb.read_tlb[slow_vpn & TLB_INDEX_MASK].ReadTag() ==
+           (slow_vpn | ArmSharedAccessBit | ArmSharedSlowBit));
+    check_halfword(slow_page, 0xa55a, 1);
+    check_halfword(slow_page - 1, 0x5a6b, 1);
+    for (auto address : {native_page - PageBytes, ArmTaskSize - 1, native_page | (uint64_t{1} << 44),
+                         native_page | (uint64_t{1} << 43), native_page | (uint64_t{1} << 42)}) {
+        assert(run_load(halfword, address) == 1);
+        assert(X86_GetFaultVector(state) == 14 && AArch64_GetFaultAddress(state) == address);
+        assert(AArch64_RegRead(state, 32) == Pc + 16 * halfword && AArch64_RegRead(state, 14) == 0xfeed);
+    }
+    AArch64_MemUnmap(state, native_page, 2 * PageBytes);
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
 void CheckMemoryModeTransition(EmuState* solo) {
     constexpr uint64_t entry = Pc + 8 * PageBytes;
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
@@ -1246,11 +1393,16 @@ void CheckDetachedPeerTeardown(X86_RunContext* run) {
 
 int main(int argc, char** argv) {
     using namespace std::string_view_literals;
-    const bool region = argc > 1 && argv[1] == "region"sv;
-    const bool jit = argc == 1 || argv[1] != "off"sv;
-    const auto options = !jit     ? "JitMode=off\0"sv
-                         : region ? "JitMode=region\0JitHotThreshold=1\0"sv
-                                  : "JitMode=exact\0JitHotThreshold=1\0"sv;
+    const auto mode = argc > 1 ? std::string_view(argv[1]) : ""sv;
+    const bool region = mode.empty() || mode == "region"sv;
+    const bool jit = mode != "off"sv;
+    auto options = "JitHotThreshold=1\0"sv;
+    if (!jit)
+        options = "JitMode=off\0"sv;
+    else if (mode == "region"sv)
+        options = "JitMode=region\0JitHotThreshold=1\0"sv;
+    else if (!mode.empty())
+        options = "JitMode=exact\0JitHotThreshold=1\0"sv;
     char error[256]{};
     auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
     if (!run)
@@ -1281,6 +1433,7 @@ int main(int argc, char** argv) {
     if (region) {
         CheckRegionNZCVJoin(state);
         CheckMultiplePageRegions();
+        CheckRegionInstructionLimit();
         CheckRegionRejectedRoot();
         CheckRegionReplay(state);
         CheckRegionLoadTemporaries(state);
@@ -1292,6 +1445,7 @@ int main(int argc, char** argv) {
         CheckStandaloneReuse(state);
     }
 #if FIBERCPU_AARCH64_SMP
+    CheckSoloSharedScalarLoads(state);
     CheckMemoryModeTransition(state);
 #if FIBERCPU_GUEST_I386
     CheckMixedOwnerLLVMExecution(run);

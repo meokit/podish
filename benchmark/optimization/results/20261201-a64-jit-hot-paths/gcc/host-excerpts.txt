@@ -1,0 +1,386 @@
+Interpreter guest 0xc11790 (ldrh w1, [x19])
+/private/tmp/a64-perl-profile.MLsNLIxO/integration/candidate-cli/libfibercpu.dylib:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+00000000001b3a08 <__ZN8fiberish7aarch646detail15DispatchWrapperIXadL_ZNS1_10BakedLogicILb0ELj0ELj1EJLj2034238049EEEENS0_10StepResultERNS0_5StateERPKNS1_9DecodedOpERjRySC_EEXtlNS1_14DispatchPolicyELb0ELb1EEEEExS6_S9_xjyy>:
+  1b3a08: f94006a8     	ldr	x8, [x21, #0x8]
+  1b3a0c: d3514108     	lsl	x8, x8, #47
+  1b3a10: f9404e89     	ldr	x9, [x20, #0x98]
+  1b3a14: 8b88bd28     	add	x8, x9, x8, asr #47
+  1b3a18: d367fd09     	lsr	x9, x8, #39
+  1b3a1c: b50001e9     	cbnz	x9, 0x1b3a58
+  1b3a20: 92402d09     	and	x9, x8, #0xfff
+  1b3a24: f13ffd3f     	cmp	x9, #0xfff
+  1b3a28: 54000180     	b.eq	0x1b3a58
+  1b3a2c: f941ae89     	ldr	x9, [x20, #0x358]
+  1b3a30: d34cfd0a     	lsr	x10, x8, #12
+  1b3a34: d34c550b     	ubfx	x11, x8, #12, #10
+  1b3a38: 8b0b1129     	add	x9, x9, x11, lsl #4
+  1b3a3c: b940012b     	ldr	w11, [x9]
+  1b3a40: 6b0a017f     	cmp	w11, w10
+  1b3a44: 540000a1     	b.ne	0x1b3a58
+  1b3a48: f9400529     	ldr	x9, [x9, #0x8]
+  1b3a4c: 78686939     	ldrh	w25, [x9, x8]
+  1b3a50: f8410ea0     	ldr	x0, [x21, #0x10]!
+  1b3a54: d61f0000     	br	x0
+  1b3a58: 140eea73     	b	0x56e424 <__ZN8fiberish7aarch646detail15MemoryOpGenericERNS0_5StateEPKNS1_9DecodedOpExjyy>
+
+Interpreter guest 0xc11794 (b.ne 0xc11a58)
+/private/tmp/a64-perl-profile.MLsNLIxO/integration/candidate-cli/libfibercpu.dylib:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000170304 <__ZN8fiberish7aarch646detail15DispatchWrapperIXadL_ZNS1_10BakedLogicILb0ELj0ELj0EJLj1409286145EEEENS0_10StepResultERNS0_5StateERPKNS1_9DecodedOpERjRySC_EEXtlNS1_14DispatchPolicyELb1ELb0ELb0ELNS1_14DispatchBranchE2EEEEExS6_S9_xjyy>:
+  170304: 37f00277     	tbnz	w23, #0x1e, 0x170350
+  170308: a940aaa8     	ldp	x8, x10, [x21, #0x8]
+  17030c: d36ec908     	ubfx	x8, x8, #46, #5
+  170310: 910062ab     	add	x11, x21, #0x18
+  170314: ab160116     	adds	x22, x8, x22
+  170318: 54000204     	b.mi	0x170358
+  17031c: f9400168     	ldr	x8, [x11]
+  170320: a9400109     	ldp	x9, x0, [x8]
+  170324: b66801a9     	tbz	x9, #0x2d, 0x170358
+  170328: 9240992c     	and	x12, x9, #0x7fffffffff
+  17032c: eb0a019f     	cmp	x12, x10
+  170330: 54000141     	b.ne	0x170358
+  170334: f901aa88     	str	x8, [x20, #0x350]
+  170338: d370fd2a     	lsr	x10, x9, #48
+  17033c: b500014a     	cbnz	x10, 0x170364
+  170340: d367b129     	ubfx	x9, x9, #39, #6
+  170344: cb0902d6     	sub	x22, x22, x9
+  170348: 91008115     	add	x21, x8, #0x20
+  17034c: d61f0000     	br	x0
+  170350: f8420ea0     	ldr	x0, [x21, #0x20]!
+  170354: d61f0000     	br	x0
+  170358: f941a688     	ldr	x8, [x20, #0x348]
+  17035c: a903290b     	stp	x11, x10, [x8, #0x30]
+  170360: 141005c6     	b	0x571a78 <__ZN8fiberish7aarch646detail23ResolveBranchTargetSlowERNS0_5StateEPKNS1_9DecodedOpExjyy>
+  170364: d371fd2b     	lsr	x11, x9, #49
+  170368: b40000eb     	cbz	x11, 0x170384
+  17036c: 5100054a     	sub	w10, w10, #0x1
+  170370: 79000d0a     	strh	w10, [x8, #0x6]
+  170374: d367b129     	ubfx	x9, x9, #39, #6
+  170378: cb0902d6     	sub	x22, x22, x9
+  17037c: 91008115     	add	x21, x8, #0x20
+  170380: d61f0000     	br	x0
+  170384: f941a68a     	ldr	x10, [x20, #0x348]
+  170388: f940254b     	ldr	x11, [x10, #0x48]
+  17038c: b5fffdab     	cbnz	x11, 0x170340
+  170390: 79000d1f     	strh	wzr, [x8, #0x6]
+  170394: f9002548     	str	x8, [x10, #0x48]
+  170398: d367b129     	ubfx	x9, x9, #39, #6
+  17039c: cb0902d6     	sub	x22, x22, x9
+  1703a0: 91008115     	add	x21, x8, #0x20
+  1703a4: d61f0000     	br	x0
+
+Interpreter guest 0xf61e20 (ldr x7, [x8, x6])
+/private/tmp/a64-perl-profile.MLsNLIxO/integration/candidate-cli/libfibercpu.dylib:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+000000000006f45c <__ZN8fiberish7aarch646detail15DispatchWrapperIXadL_ZNS1_14LoadStoreLogicILNS0_4KindE22ELj64ELi1ELi3ELi0ELi0ELb0ELNS1_12TransferModeE0EEENS0_10StepResultERNS0_5StateERPKNS1_9DecodedOpERjRySE_EEXtlNS1_14DispatchPolicyELb0ELb1EEEEExS8_SB_xjyy>:
+   6f45c: f94006a8     	ldr	x8, [x21, #0x8]
+   6f460: 2a2803ea     	mvn	w10, w8
+   6f464: f941ae89     	ldr	x9, [x20, #0x358]
+   6f468: f27b115f     	tst	x10, #0x3e0
+   6f46c: 54000121     	b.ne	0x6f490
+   6f470: f9407e8a     	ldr	x10, [x20, #0xf8]
+   6f474: f2400d5f     	tst	x10, #0xf
+   6f478: 54000401     	b.ne	0x6f4f8
+   6f47c: 530a390b     	ubfx	w11, w8, #10, #5
+   6f480: 71007d7f     	cmp	w11, #0x1f
+   6f484: 54000101     	b.ne	0x6f4a4
+   6f488: d280000b     	mov	x11, #0x0               ; =0
+   6f48c: 14000007     	b	0x6f4a8
+   6f490: d345250a     	ubfx	x10, x8, #5, #5
+   6f494: f86a7a8a     	ldr	x10, [x20, x10, lsl #3]
+   6f498: 530a390b     	ubfx	w11, w8, #10, #5
+   6f49c: 71007d7f     	cmp	w11, #0x1f
+   6f4a0: 54ffff40     	b.eq	0x6f488
+   6f4a4: f86b5a8b     	ldr	x11, [x20, w11, uxtw #3]
+   6f4a8: 8b0a016a     	add	x10, x11, x10
+   6f4ac: d367fd4b     	lsr	x11, x10, #39
+   6f4b0: b500024b     	cbnz	x11, 0x6f4f8
+   6f4b4: 92402d4b     	and	x11, x10, #0xfff
+   6f4b8: f13fe17f     	cmp	x11, #0xff8
+   6f4bc: 540001e8     	b.hi	0x6f4f8
+   6f4c0: d34cfd4b     	lsr	x11, x10, #12
+   6f4c4: d34c554c     	ubfx	x12, x10, #12, #10
+   6f4c8: 8b0c1129     	add	x9, x9, x12, lsl #4
+   6f4cc: b940012c     	ldr	w12, [x9]
+   6f4d0: 6b0b019f     	cmp	w12, w11
+   6f4d4: 54000121     	b.ne	0x6f4f8
+   6f4d8: 92401108     	and	x8, x8, #0x1f
+   6f4dc: f1007d1f     	cmp	x8, #0x1f
+   6f4e0: 54000080     	b.eq	0x6f4f0
+   6f4e4: f9400529     	ldr	x9, [x9, #0x8]
+   6f4e8: f86a6929     	ldr	x9, [x9, x10]
+   6f4ec: f8287a89     	str	x9, [x20, x8, lsl #3]
+   6f4f0: f8410ea0     	ldr	x0, [x21, #0x10]!
+   6f4f4: d61f0000     	br	x0
+   6f4f8: 1413fbcb     	b	0x56e424 <__ZN8fiberish7aarch646detail15MemoryOpGenericERNS0_5StateEPKNS1_9DecodedOpExjyy>
+
+Interpreter guest 0xf61e24 (str x7, [x0, x6])
+/private/tmp/a64-perl-profile.MLsNLIxO/integration/candidate-cli/libfibercpu.dylib:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+000000000006f170 <__ZN8fiberish7aarch646detail15DispatchWrapperIXadL_ZNS1_14LoadStoreLogicILNS0_4KindE22ELj64ELi0ELi3ELi0ELi0ELb1ELNS1_12TransferModeE0EEENS0_10StepResultERNS0_5StateERPKNS1_9DecodedOpERjRySE_EEXtlNS1_14DispatchPolicyELb0ELb1EEEEExS8_SB_xjyy>:
+   6f170: f94006a8     	ldr	x8, [x21, #0x8]
+   6f174: f941ae89     	ldr	x9, [x20, #0x358]
+   6f178: 5305250b     	ubfx	w11, w8, #5, #5
+   6f17c: aa1803ea     	mov	x10, x24
+   6f180: 3400012b     	cbz	w11, 0x6f1a4
+   6f184: aa1903ea     	mov	x10, x25
+   6f188: 7100057f     	cmp	w11, #0x1
+   6f18c: 540000c0     	b.eq	0x6f1a4
+   6f190: 71007d7f     	cmp	w11, #0x1f
+   6f194: 54000101     	b.ne	0x6f1b4
+   6f198: f9407e8a     	ldr	x10, [x20, #0xf8]
+   6f19c: f2400d5f     	tst	x10, #0xf
+   6f1a0: 54000621     	b.ne	0x6f264
+   6f1a4: 530a390b     	ubfx	w11, w8, #10, #5
+   6f1a8: aa1803ec     	mov	x12, x24
+   6f1ac: 350000eb     	cbnz	w11, 0x6f1c8
+   6f1b0: 1400000e     	b	0x6f1e8
+   6f1b4: d345250a     	ubfx	x10, x8, #5, #5
+   6f1b8: f86a7a8a     	ldr	x10, [x20, x10, lsl #3]
+   6f1bc: 530a390b     	ubfx	w11, w8, #10, #5
+   6f1c0: aa1803ec     	mov	x12, x24
+   6f1c4: 3400012b     	cbz	w11, 0x6f1e8
+   6f1c8: 71007d7f     	cmp	w11, #0x1f
+   6f1cc: 540000c0     	b.eq	0x6f1e4
+   6f1d0: aa1903ec     	mov	x12, x25
+   6f1d4: 7100057f     	cmp	w11, #0x1
+   6f1d8: 54000080     	b.eq	0x6f1e8
+   6f1dc: f86b5a8c     	ldr	x12, [x20, w11, uxtw #3]
+   6f1e0: 14000002     	b	0x6f1e8
+   6f1e4: d280000c     	mov	x12, #0x0               ; =0
+   6f1e8: 8b0a018a     	add	x10, x12, x10
+   6f1ec: d367fd4b     	lsr	x11, x10, #39
+   6f1f0: b50003ab     	cbnz	x11, 0x6f264
+   6f1f4: 92402d4b     	and	x11, x10, #0xfff
+   6f1f8: f13fe17f     	cmp	x11, #0xff8
+   6f1fc: 54000348     	b.hi	0x6f264
+   6f200: d34cfd4b     	lsr	x11, x10, #12
+   6f204: d34c554c     	ubfx	x12, x10, #12, #10
+   6f208: 8b0c1129     	add	x9, x9, x12, lsl #4
+   6f20c: 91401129     	add	x9, x9, #0x4, lsl #12   ; =0x4000
+   6f210: b940052c     	ldr	w12, [x9, #0x4]
+   6f214: eb0b019f     	cmp	x12, x11
+   6f218: 54000261     	b.ne	0x6f264
+   6f21c: f9400529     	ldr	x9, [x9, #0x8]
+   6f220: aa1803eb     	mov	x11, x24
+   6f224: 1200110c     	and	w12, w8, #0x1f
+   6f228: 3400014c     	cbz	w12, 0x6f250
+   6f22c: 71007d9f     	cmp	w12, #0x1f
+   6f230: 540000e0     	b.eq	0x6f24c
+   6f234: aa1903eb     	mov	x11, x25
+   6f238: 7100059f     	cmp	w12, #0x1
+   6f23c: 540000a0     	b.eq	0x6f250
+   6f240: 92401108     	and	x8, x8, #0x1f
+   6f244: f8687a8b     	ldr	x11, [x20, x8, lsl #3]
+   6f248: 14000002     	b	0x6f250
+   6f24c: d280000b     	mov	x11, #0x0               ; =0
+   6f250: f82a692b     	str	x11, [x9, x10]
+   6f254: 394d0288     	ldrb	w8, [x20, #0x340]
+   6f258: b5000088     	cbnz	x8, 0x6f268
+   6f25c: f8410ea0     	ldr	x0, [x21, #0x10]!
+   6f260: d61f0000     	br	x0
+   6f264: 1413fc70     	b	0x56e424 <__ZN8fiberish7aarch646detail15MemoryOpGenericERNS0_5StateEPKNS1_9DecodedOpExjyy>
+   6f268: f9419689     	ldr	x9, [x20, #0x328]
+   6f26c: cb09014b     	sub	x11, x10, x9
+   6f270: eb08017f     	cmp	x11, x8
+   6f274: 54000083     	b.lo	0x6f284
+   6f278: cb0a0128     	sub	x8, x9, x10
+   6f27c: f1001d1f     	cmp	x8, #0x7
+   6f280: 54fffee8     	b.hi	0x6f25c
+   6f284: 390d029f     	strb	wzr, [x20, #0x340]
+   6f288: f8410ea0     	ldr	x0, [x21, #0x10]!
+   6f28c: d61f0000     	br	x0
+
+Interpreter guest 0xf61e88 (cbnz w1, 0xf61e18)
+/private/tmp/a64-perl-profile.MLsNLIxO/integration/candidate-cli/libfibercpu.dylib:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000162e34 <__ZN8fiberish7aarch646detail15DispatchWrapperIXadL_ZNS1_10BakedLogicILb0ELj0ELj0EJLj889192449EEEENS0_10StepResultERNS0_5StateERPKNS1_9DecodedOpERjRySC_EEXtlNS1_14DispatchPolicyELb1ELb0ELb0ELNS1_14DispatchBranchE2EEEEExS6_S9_xjyy>:
+  162e34: 340002d9     	cbz	w25, 0x162e8c
+  162e38: a940aaa8     	ldp	x8, x10, [x21, #0x8]
+  162e3c: d36ec908     	ubfx	x8, x8, #46, #5
+  162e40: 910062ab     	add	x11, x21, #0x18
+  162e44: ab160116     	adds	x22, x8, x22
+  162e48: 540001c4     	b.mi	0x162e80
+  162e4c: f9400168     	ldr	x8, [x11]
+  162e50: a9400109     	ldp	x9, x0, [x8]
+  162e54: b6680169     	tbz	x9, #0x2d, 0x162e80
+  162e58: 9240992c     	and	x12, x9, #0x7fffffffff
+  162e5c: eb0a019f     	cmp	x12, x10
+  162e60: 54000101     	b.ne	0x162e80
+  162e64: f901aa88     	str	x8, [x20, #0x350]
+  162e68: d370fd2a     	lsr	x10, x9, #48
+  162e6c: b500014a     	cbnz	x10, 0x162e94
+  162e70: d367b129     	ubfx	x9, x9, #39, #6
+  162e74: cb0902d6     	sub	x22, x22, x9
+  162e78: 91008115     	add	x21, x8, #0x20
+  162e7c: d61f0000     	br	x0
+  162e80: f941a688     	ldr	x8, [x20, #0x348]
+  162e84: a903290b     	stp	x11, x10, [x8, #0x30]
+  162e88: 14103afc     	b	0x571a78 <__ZN8fiberish7aarch646detail23ResolveBranchTargetSlowERNS0_5StateEPKNS1_9DecodedOpExjyy>
+  162e8c: f8420ea0     	ldr	x0, [x21, #0x20]!
+  162e90: d61f0000     	br	x0
+  162e94: d371fd2b     	lsr	x11, x9, #49
+  162e98: b40000eb     	cbz	x11, 0x162eb4
+  162e9c: 5100054a     	sub	w10, w10, #0x1
+  162ea0: 79000d0a     	strh	w10, [x8, #0x6]
+  162ea4: d367b129     	ubfx	x9, x9, #39, #6
+  162ea8: cb0902d6     	sub	x22, x22, x9
+  162eac: 91008115     	add	x21, x8, #0x20
+  162eb0: d61f0000     	br	x0
+  162eb4: f941a68a     	ldr	x10, [x20, #0x348]
+  162eb8: f940254b     	ldr	x11, [x10, #0x48]
+  162ebc: b5fffdab     	cbnz	x11, 0x162e70
+  162ec0: 79000d1f     	strh	wzr, [x8, #0x6]
+  162ec4: f9002548     	str	x8, [x10, #0x48]
+  162ec8: d367b129     	ubfx	x9, x9, #39, #6
+  162ecc: cb0902d6     	sub	x22, x22, x9
+  162ed0: 91008115     	add	x21, x8, #0x20
+  162ed4: d61f0000     	br	x0
+
+Counter-free JIT FiberArmJitPage_309, guest 0xc11790 (line 485) and 0xc11794 (line 486)
+captures/dump/cc1-default-trial0/FiberArmJitPage_309.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_309_body():
+; ./FiberArmJitPage_309.guest:1
+       0: f941ae8a     	ldr	x10, [x20, #0x358]
+       4: 924012ab     	and	x11, x21, #0x1f
+       8: 927beaa8     	and	x8, x21, #0xffffffffffffffe0
+       c: f9406509     	ldr	x9, [x8, #0xc8]
+      10: 9000000c     	adrp	x12, 0x0
+		0000000000000010:  ARM64_RELOC_PAGE21	ltmp1
+      14: 9100018c     	add	x12, x12, #0x0
+		0000000000000014:  ARM64_RELOC_PAGEOFF12	ltmp1
+      18: 1000000d     	adr	x13, 0x18
+      1c: b8ab798e     	ldrsw	x14, [x12, x11, lsl #2]
+      20: 8b0e01ad     	add	x13, x13, x14
+      24: d61f01a0     	br	x13
+      28: 91001ed6     	add	x22, x22, #0x7
+; ./FiberArmJitPage_309.guest:482
+      2c: 34002038     	cbz	w24, 0x430
+; ./FiberArmJitPage_309.guest:483
+      30: b940ba8c     	ldr	w12, [x20, #0xb8]
+; ./FiberArmJitPage_309.guest:484
+      34: 37f8224c     	tbnz	w12, #0x1f, 0x47c
+; ./FiberArmJitPage_309.guest:485
+      38: f9404e8b     	ldr	x11, [x20, #0x98]
+      3c: 2a2b03ed     	mvn	w13, w11
+      40: f2402dbf     	tst	x13, #0xfff
+      44: 54002ea0     	b.eq	0x618
+      48: d34cfd6e     	lsr	x14, x11, #12
+      4c: d34c556d     	ubfx	x13, x11, #12, #10
+      50: 8b0d114d     	add	x13, x10, x13, lsl #4
+      54: b98001af     	ldrsw	x15, [x13]
+      58: eb0f01df     	cmp	x14, x15
+      5c: 54002de1     	b.ne	0x618
+      60: f94005ad     	ldr	x13, [x13, #0x8]
+      64: 786b69b9     	ldrh	w25, [x13, x11]
+; ./FiberArmJitPage_309.guest:486
+      68: 340023cc     	cbz	w12, 0x4e0
+      6c: d10016d6     	sub	x22, x22, #0x5
+      70: 6b1f019f     	cmp	w12, wzr
+      74: d53b4217     	mrs	x23, NZCV
+; ./FiberArmJitPage_309.guest:616
+      78: b6f80b36     	tbz	x22, #0x3f, 0x1dc
+      7c: 14000290     	b	0xabc
+
+Counter-free JIT FiberArmJitPage_309, guest 0xc11790 replay after a failed guard
+captures/dump/cc1-default-trial0/FiberArmJitPage_309.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_309_body():
+; ./FiberArmJitPage_309.guest:485
+     618: d1000ed6     	sub	x22, x22, #0x3
+     61c: f9400108     	ldr	x8, [x8]
+     620: 9101c115     	add	x21, x8, #0x70
+     624: f901aa88     	str	x8, [x20, #0x350]
+     628: 911e4128     	add	x8, x9, #0x790
+     62c: 6b1f019f     	cmp	w12, wzr
+     630: d53b4217     	mrs	x23, NZCV
+     634: f9008288     	str	x8, [x20, #0x100]
+     638: 14000000     	b	0x638
+		0000000000000638:  ARM64_RELOC_BRANCH26	_FiberArmJitRetry
+
+Counter-free JIT FiberArmJitPage_19, guest 0xf61e20 (line 905) and 0xf61e24 (line 906)
+captures/dump/cc1-default-trial0/FiberArmJitPage_19.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitPage_19_body():
+; ./FiberArmJitPage_19.guest:905
+     220: f9402291     	ldr	x17, [x20, #0x40]
+     224: 8b110151     	add	x17, x10, x17
+     228: 92402e33     	and	x19, x17, #0xfff
+     22c: f13fe27f     	cmp	x19, #0xff8
+     230: 54000b08     	b.hi	0x390
+     234: d34cfe35     	lsr	x21, x17, #12
+     238: d34c5633     	ubfx	x19, x17, #12, #10
+     23c: 8b1311d3     	add	x19, x14, x19, lsl #4
+     240: b980027a     	ldrsw	x26, [x19]
+     244: eb1a02bf     	cmp	x21, x26
+     248: 54000a41     	b.ne	0x390
+     24c: f940066b     	ldr	x11, [x19, #0x8]
+     250: f871696b     	ldr	x11, [x11, x17]
+; ./FiberArmJitPage_19.guest:906
+     254: 8b180151     	add	x17, x10, x24
+     258: 92402e33     	and	x19, x17, #0xfff
+     25c: f13fe27f     	cmp	x19, #0xff8
+     260: 54000aa8     	b.hi	0x3b4
+     264: d34cfe35     	lsr	x21, x17, #12
+     268: d34c5633     	ubfx	x19, x17, #12, #10
+     26c: 8b1311d3     	add	x19, x14, x19, lsl #4
+     270: 91401273     	add	x19, x19, #0x4, lsl #12 ; =0x4000
+     274: b980067a     	ldrsw	x26, [x19, #0x4]
+     278: eb1a02bf     	cmp	x21, x26
+     27c: 540009c1     	b.ne	0x3b4
+     280: f9400673     	ldr	x19, [x19, #0x8]
+     284: f8316a6b     	str	x11, [x19, x17]
+     288: 394d0293     	ldrb	w19, [x20, #0x340]
+
+Counter-free JIT FiberArmJitBlock_32, guest 0xf61e88 (line 931), external linked branch and resolver
+captures/dump/cc1-default-trial0/FiberArmJitBlock_32.o:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000000000 <ltmp0>:
+; FiberArmJitBlock_32():
+; ./FiberArmJitBlock_32.guest:931
+      2c: b40002d9     	cbz	x25, 0x84
+      30: f9402aab     	ldr	x11, [x21, #0x50]
+      34: 910162aa     	add	x10, x21, #0x58
+      38: b10006d6     	adds	x22, x22, #0x1
+      3c: 540001c4     	b.mi	0x74
+      40: f9400148     	ldr	x8, [x10]
+      44: a9400109     	ldp	x9, x0, [x8]
+      48: b6680169     	tbz	x9, #0x2d, 0x74
+      4c: 9240992c     	and	x12, x9, #0x7fffffffff
+      50: eb0b019f     	cmp	x12, x11
+      54: 54000101     	b.ne	0x74
+      58: f901aa88     	str	x8, [x20, #0x350]
+      5c: d370fd2a     	lsr	x10, x9, #48
+      60: b50003ea     	cbnz	x10, 0xdc
+      64: d367b129     	ubfx	x9, x9, #39, #6
+      68: cb0902d6     	sub	x22, x22, x9
+      6c: 91008115     	add	x21, x8, #0x20
+      70: d61f0000     	br	x0
+      74: f941a688     	ldr	x8, [x20, #0x348]
+      78: a9032d0a     	stp	x10, x11, [x8, #0x30]
+      7c: 910102b5     	add	x21, x21, #0x40
+      80: 14000000     	b	0x80
+		0000000000000080:  ARM64_RELOC_BRANCH26	_FiberArmResolveBranchTargetSlow

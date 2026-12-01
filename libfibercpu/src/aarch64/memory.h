@@ -220,7 +220,7 @@ A64_MEMORY_INLINE void LoadRegister(State& state, const uint8_t* data, unsigned 
     }
 }
 
-enum class TransferMode { Direct, SharedFast, SharedReplay };
+enum class TransferMode { Direct, SharedFast, SharedReplay, SoloWithSharedLoads };
 
 #if FIBERCPU_AARCH64_SMP
 template <bool pair, bool touches_pin>
@@ -318,7 +318,23 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstru
         const bool hit = operation == Store
                              ? ProbeDataTlb<true, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data)
                              : ProbeDataTlb<false, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data);
-        if (!hit) [[unlikely]] return {Stop::Replay};
+        if (!hit) [[unlikely]] {
+#if FIBERCPU_AARCH64_SMP
+            if constexpr (transfer == TransferMode::SoloWithSharedLoads) {
+                static_assert(kind == Kind::LoadStoreRegister);
+                // A null input keeps the atomic pointer independent of the
+                // direct probe's stack buffer and preserves natural alignment.
+                uint8_t* shared_data = nullptr;
+                if (operation != Store && !vector && width <= 16 &&
+                    ProbeDataTlb<false, full_tlb_tag, TlbAccess::SharedNativeScalar>(
+                        state, address, size, data_tlb A64_UTLB_ARGS, shared_data)) {
+                    LoadRegister<touches_pin, true>(state, shared_data, op.rd, width, false, operation, pinned);
+                    return {};
+                }
+            }
+#endif
+            return {Stop::Replay};
+        }
 #if FIBERCPU_AARCH64_SMP
         if constexpr (atomic && pair) {
             if (address & (bytes - 1)) [[unlikely]] return {Stop::Replay};

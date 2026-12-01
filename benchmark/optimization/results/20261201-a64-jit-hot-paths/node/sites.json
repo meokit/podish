@@ -1,0 +1,28 @@
+{
+  "cold": {
+    "elf_dso": "/opt/bench/node",
+    "ranges": {
+      "Scanner::Next": ["0xfb21a8", "0xfb334c"],
+      "UTF-16 identifier scan": ["0xfa6fb0", "0xfa744c"]
+    },
+    "windows": {
+      "Token class lookup and range check": ["0xfb2214", "0xfb2228"],
+      "Token switch table dispatch": ["0xfb2238", "0xfb2250"],
+      "First UTF-16 dependent access chain": ["0xfa70e4", "0xfa7128"],
+      "Second UTF-16 dependent access chain": ["0xfa7140", "0xfa7184"]
+    }
+  },
+  "workers": {
+    "elf_dso": "/usr/local/bin/node",
+    "ranges": {
+      "longest_match (sampled copy)": ["0x14e2cb0", "0x14e2eac"],
+      "longest_match (other copy)": ["0x1b3d9c8", "0x1b3dbc4"]
+    },
+    "windows": {
+      "Hash-chain advance and bounds": ["0x14e2d28", "0x14e2d40"],
+      "First candidate byte check": ["0x14e2d40", "0x14e2d58"],
+      "Further candidate byte checks": ["0x14e2d58", "0x14e2d88"],
+      "Unrolled byte comparison loop": ["0x14e2d90", "0x14e2e20"]
+    }
+  }
+}

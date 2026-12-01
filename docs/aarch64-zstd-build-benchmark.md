@@ -180,7 +180,7 @@ Native engine CPU fell across all four tagged inputs. `zstd_double_fast.c` went 
 
 The full-table experimental SharedFast build was tested with an environment-only switch in a single native package for each mode. On the four-object Mac exact screen it measured 31.987 s with the switch off and 31.720 s with it on, with host CPU 103.373 to 100.624 s. The equivalent interpreter screen measured 34.846 to 33.617 s and 77.391 to 72.667 host CPU seconds. Each is a single pair. The enlarged native text was 3,438,204 bytes under a preset that reports a 3,145,728-byte budget, and the separate original exact screen measured 31.419 s. The full-table shape stayed in the scratch build.
 
-The smaller interpreter-only follow-up used 512 top memory words, 256 partial encodings, 256 pairs and 128 fused sequences. It measured 34.944 to 33.620 s and 77.334 to 73.061 host CPU seconds in one Mac pair with the same four object hashes. Two Windows pairs on overlapping GCC invocations gave a paired wall speedup of 1.082× (1.073–1.090×). The bounded table shipped for cooperative interpretation. LLVM exact and region keep the normal JIT dispatch profile.
+The smaller interpreter-only follow-up used 512 top memory words, 256 partial encodings, 256 pairs and 128 fused sequences. It measured 34.944 to 33.620 s and 77.334 to 73.061 host CPU seconds in one Mac pair with the same four object hashes. Two Windows pairs on overlapping GCC invocations gave a paired wall speedup of 1.082× (1.073–1.090×). The bounded table initially shipped for cooperative interpretation. A later Node comparison also enabled it for LLVM region mode. [Region-mode follow-up](../benchmark/optimization/results/20261201-a64-native-profiles/node/README.md)
 
 ## Integrated release validation
 

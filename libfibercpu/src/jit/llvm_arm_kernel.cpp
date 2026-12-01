@@ -89,8 +89,13 @@ template <Kind kind>
                    state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)
                    ? OperationFlow::Continue
                    : OperationFlow::Replay;
+    constexpr auto solo = kind == Kind::LoadStoreRegister ? TransferMode::SoloWithSharedLoads
+                                                         : TransferMode::Direct;
+#else
+    constexpr auto solo = TransferMode::Direct;
 #endif
-    return ProbeLoadStore<kind, 0, -1, -1, -1, -1, true, true>(state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)
+    return ProbeLoadStore<kind, 0, -1, -1, -1, -1, true, true, solo>(
+               state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)
                ? OperationFlow::Continue
                : OperationFlow::Replay;
 }

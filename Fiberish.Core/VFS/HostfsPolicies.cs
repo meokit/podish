@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
 namespace Fiberish.VFS;
@@ -107,6 +109,98 @@ internal static partial class HostInodeIdentityResolver
 
     [LibraryImport("libc", EntryPoint = "lstat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int lstat_darwin(string path, out DarwinStat stat);
+
+    // Darwin getattrlistbulk can return names and the same device/inode identity that lstat returns.
+    // Only use the bulk identity for regular files. The kernel can report the covered node of a directory mount.
+    private const uint DarwinName = 0x00000001;
+    private const uint DarwinDevice = 0x00000002;
+    private const uint DarwinType = 0x00000008;
+    private const uint DarwinFileId = 0x02000000;
+    private const uint DarwinReturned = 0x80000000;
+    private const uint DarwinDirectoryAttributes = DarwinName | DarwinDevice | DarwinType | DarwinFileId | DarwinReturned;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DarwinAttrList
+    {
+        public ushort BitmapCount;
+        public ushort Reserved;
+        public uint Common;
+        public uint Volume;
+        public uint Directory;
+        public uint File;
+        public uint Extended;
+    }
+
+    [LibraryImport("libc", EntryPoint = "open", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int OpenDarwinDirectory(string path, int flags);
+
+    [LibraryImport("libc", EntryPoint = "close")]
+    private static partial int CloseDarwinDirectory(int fd);
+
+    [LibraryImport("libc", EntryPoint = "getattrlistbulk")]
+    private static unsafe partial int ReadDarwinDirectoryAttributes(int fd, ref DarwinAttrList attrs, byte* buffer,
+        nuint size, ulong options);
+
+    internal static unsafe bool TryReadDarwinDirectory(string path, out List<(string Name, HostInodeKey? File)> entries)
+    {
+        entries = [];
+        const int directoryFlags = 0x00100000 | 0x01000000 | 0x0100; // O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+        var fd = OpenDarwinDirectory(path, directoryFlags);
+        if (fd < 0) return false;
+
+        var attrs = new DarwinAttrList { BitmapCount = 5, Common = DarwinDirectoryAttributes };
+        byte[]? buffer = null;
+        try
+        {
+            buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+            fixed (byte* data = buffer)
+            {
+                const ulong noFollow = 1; // FSOPT_NOFOLLOW
+                int count;
+                while ((count = ReadDarwinDirectoryAttributes(fd, ref attrs, data, (nuint)buffer.Length, noFollow)) > 0)
+                {
+                    var records = buffer.AsSpan();
+                    for (var i = 0; i < count; i++)
+                    {
+                        if (records.Length < 48) return false;
+                        var length = BinaryPrimitives.ReadInt32LittleEndian(records);
+                        if (length < 48 || length > records.Length) return false;
+                        var record = records[..length];
+                        records = records[length..];
+
+                        if ((BinaryPrimitives.ReadUInt32LittleEndian(record[4..]) & DarwinDirectoryAttributes) !=
+                            DarwinDirectoryAttributes)
+                            return false;
+                        // The name reference follows the length and five returned attribute bitmaps.
+                        var nameOffset = (long)BinaryPrimitives.ReadInt32LittleEndian(record[24..]) + 24;
+                        var nameLength = BinaryPrimitives.ReadInt32LittleEndian(record[28..]);
+                        if (nameOffset < 48 || nameLength <= 1 || nameOffset + nameLength > record.Length)
+                            return false;
+                        var bytes = record.Slice((int)nameOffset, nameLength);
+                        if (bytes[^1] != 0 || bytes[..^1].Contains((byte)'/') || bytes[..^1].Contains((byte)0) ||
+                            !FsEncoding.TryDecodeUtf8(bytes[..^1], out var name))
+                            return false;
+                        if (name is "." or "..") continue;
+
+                        const uint regular = 1; // VREG
+                        var type = BinaryPrimitives.ReadUInt32LittleEndian(record[36..]);
+                        var key = type == regular
+                            ? HostInodeKey.Unix(BinaryPrimitives.ReadUInt32LittleEndian(record[32..]),
+                                BinaryPrimitives.ReadUInt64LittleEndian(record[40..]))
+                            : (HostInodeKey?)null;
+                        entries.Add((name, key));
+                    }
+                }
+                return count == 0;
+            }
+        }
+        finally
+        {
+            CloseDarwinDirectory(fd);
+            if (buffer != null)
+                ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
 
     public static bool TryProbe(string hostPath, out HostNodeInfo node)
     {

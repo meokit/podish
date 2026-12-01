@@ -1196,7 +1196,7 @@ bool VerifyCpuRunOptions(const char* path) {
     const std::string output = std::string("WeightedProfilePath=") + path;
     const auto profile =
         configure({"JitMode=profile", output, "JitHotThreshold=3", "JitHotThreshold=2", "BlockCacheSize=1m"});
-    const auto second_profile = configure({"JitMode=profile", "JitHotThreshold=1", output + ".second"});
+    const auto second_profile = configure({"JitHotThreshold=1", output + ".second"});
     if (!profile || !second_profile)
         return false;
 
@@ -1449,9 +1449,10 @@ bool VerifyRegionRejectedRoot() {
     constexpr uint32_t first = code_address + 16;
     constexpr uint32_t second = code_address + 32;
     alignas(4096) std::array<uint8_t, 4096> code{};
-    constexpr uint8_t root[] = {0x40, 0x86, 0x01, 0xeb, 11}; // INC EAX; XCHG [ECX],AL; JMP first
-    constexpr uint8_t a[] = {0x40, 0xeb, 13};                // INC EAX; JMP second
-    constexpr uint8_t b[] = {0x42, 0xeb, uint8_t(-35)};      // INC EDX; JMP root
+    // The two INCs qualify as a standalone prefix. LOCK XCHG stays in the native suffix in either SMP build.
+    constexpr uint8_t root[] = {0x40, 0x42, 0xf0, 0x86, 0x01, 0xeb, 9};
+    constexpr uint8_t a[] = {0x40, 0xeb, 13};          // INC EAX; JMP second
+    constexpr uint8_t b[] = {0x42, 0xeb, uint8_t(-35)}; // INC EDX; JMP root
     std::copy(std::begin(root), std::end(root), code.begin());
     std::copy(std::begin(a), std::end(a), code.begin() + 16);
     std::copy(std::begin(b), std::end(b), code.begin() + 32);
@@ -1478,8 +1479,10 @@ bool VerifyRegionRejectedRoot() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     do {
         X86_RegWrite(cpu, 0, 6);
+        X86_RegWrite(cpu, 2, 0);
         *data = std::byte{11};
-        if (!step(code_address, 3) || X86_RegRead(cpu, 0) != 11 || *data != std::byte{7})
+        if (!step(code_address, 4) || X86_GetEIP(cpu) != first || X86_RegRead(cpu, 0) != 11 ||
+            X86_RegRead(cpu, 2) != 1 || *data != std::byte{7})
             return false;
         const auto* a_block = FindCompiledBlock(cpu, first);
         const auto* b_block = FindCompiledBlock(cpu, second);
@@ -1749,12 +1752,26 @@ int main(int argc, char** argv) {
     }
 #if FIBERCPU_LLVM_JIT
     if (argc == 2 && std::strcmp(argv[1], "region") == 0) {
-        if (VerifyPageRegion() && VerifyPageRegion(true) && VerifyConditionalFallthrough(true) &&
-            VerifyRegionFlagsAtExits() && VerifyMultiplePageRegions() && VerifyRegionRejectedRoot() &&
-            VerifyRegionRmwWriteMiss() && VerifyPolymorphicIndirectLinks())
-            return 0;
-        std::fprintf(stderr, "LLVM page region publication, relocation or memory restart mismatch\n");
-        return 1;
+        const struct {
+            const char* name;
+            bool (*verify)();
+        } cases[] = {
+            {"page relocation and restart", [] { return VerifyPageRegion(); }},
+            {"cross-page exits", [] { return VerifyPageRegion(true); }},
+            {"conditional fallthrough", [] { return VerifyConditionalFallthrough(true); }},
+            {"flags at region exits", VerifyRegionFlagsAtExits},
+            {"multiple regions on one page", VerifyMultiplePageRegions},
+            {"region excludes unlowerable root", VerifyRegionRejectedRoot},
+            {"read-modify-write page fault", VerifyRegionRmwWriteMiss},
+            {"polymorphic indirect links", VerifyPolymorphicIndirectLinks},
+        };
+        for (const auto& [name, verify] : cases) {
+            if (!verify()) {
+                std::fprintf(stderr, "LLVM page region test failed: %s\n", name);
+                return 1;
+            }
+        }
+        return 0;
     }
     if (argc == 3 && std::strcmp(argv[1], "options") == 0) {
         if (VerifyCpuRunOptions(argv[2]))

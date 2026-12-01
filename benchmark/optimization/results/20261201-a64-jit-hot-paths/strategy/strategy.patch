@@ -1,0 +1,183 @@
+diff --git a/libfibercpu/src/jit/llvm_arm_ir.h b/libfibercpu/src/jit/llvm_arm_ir.h
+index 788b366..d5be0f5 100644
+--- a/libfibercpu/src/jit/llvm_arm_ir.h
++++ b/libfibercpu/src/jit/llvm_arm_ir.h
+@@ -44,6 +44,8 @@ enum class MemoryMode : uint8_t { Solo, Shared };
+ bool CanLower(uint32_t word);
+ bool Enabled(const EmuState& state);
+ unsigned WorkerLimit();
++unsigned PendingLimit();
++unsigned MinRecentVisits();
+ bool CanQueue();
+ void TraceRegion(uint64_t page, size_t members);
+ bool Queue(std::weak_ptr<AsyncSignals> signals, std::function<void()> work);
+diff --git a/libfibercpu/src/jit/llvm_arm_jit.cpp b/libfibercpu/src/jit/llvm_arm_jit.cpp
+index 9c6a064..f96cc92 100644
+--- a/libfibercpu/src/jit/llvm_arm_jit.cpp
++++ b/libfibercpu/src/jit/llvm_arm_jit.cpp
+@@ -378,11 +378,11 @@ void ScheduleCandidates(EmuState& engine, LLVMArmJobs& jobs, JitClock::time_poin
+     jobs.Schedule(
+         engine.mmu.code_cache_flush_pending(), now, RetryCount(engine),
+         [&](const HotBlock& target) { return IsCurrentCandidate(engine, target); },
+-        [&] { return jobs.pending.size() < arm_jit::WorkerLimit() && arm_jit::CanQueue(); },
++        [&] { return jobs.pending.size() < arm_jit::PendingLimit() && arm_jit::CanQueue(); },
+         [&](const HotBlock& target) { return !region || !PagePending(jobs, *target.Block()); },
+         [&](const HotBlock& target) {
+             return QueueBlock(jobs, engine, *target.Block()) ? QueueResult::Submitted : QueueResult::Retry;
+-        });
++        }, region ? arm_jit::MinRecentVisits() : 0);
+ }
+ 
+ }  // namespace
+diff --git a/libfibercpu/src/jit/llvm_async_controller.h b/libfibercpu/src/jit/llvm_async_controller.h
+index d17fd4e..026c8c8 100644
+--- a/libfibercpu/src/jit/llvm_async_controller.h
++++ b/libfibercpu/src/jit/llvm_async_controller.h
+@@ -54,10 +54,11 @@ public:
+ 
+     template <typename IsCurrent, typename CanQueue, typename PageAvailable, typename Submit>
+     void Schedule(bool flush_pending, jit_hotness::Clock::time_point now, uint16_t retry_count, IsCurrent&& is_current,
+-                  CanQueue&& can_queue, PageAvailable&& page_available, Submit&& submit) {
++                  CanQueue&& can_queue, PageAvailable&& page_available, Submit&& submit,
++                  unsigned min_recent_visits = 0) {
+         if (flush_pending || !candidates.BeginSample(now)) return;
+         candidates.Schedule(now, retry_count, std::forward<IsCurrent>(is_current), std::forward<CanQueue>(can_queue),
+-                            std::forward<PageAvailable>(page_available), std::forward<Submit>(submit));
++                            std::forward<PageAvailable>(page_available), std::forward<Submit>(submit), min_recent_visits);
+     }
+ 
+     template <typename IsPending, typename IsCurrent, typename EstimateBenefit>
+diff --git a/libfibercpu/src/jit/llvm_block_jit.cpp b/libfibercpu/src/jit/llvm_block_jit.cpp
+index 0a5a846..a312054 100644
+--- a/libfibercpu/src/jit/llvm_block_jit.cpp
++++ b/libfibercpu/src/jit/llvm_block_jit.cpp
+@@ -1253,7 +1253,9 @@ class CompilationPool {
+     std::deque<Job> jobs_;
+     size_t active_jobs_ = 0;
+     bool stopping_ = false;
+-    const unsigned worker_count_;
++    const unsigned budget_percent_;
++    const unsigned queue_capacity_;
++    FILE* const trace_;
+     // Spend half of the available worker CPU over time, while allowing a
+     // short burst to compile the first hot loop on both workers.
+     static constexpr int64_t kBurstNs = 64'000'000;
+@@ -1270,6 +1272,7 @@ class CompilationPool {
+             if (!control || control->IsClosed()) {
+                 credit_ns_ = std::min(kBurstNs, credit_ns_ + it->reserved_cpu_ns);
+                 it = jobs_.erase(it);
++                TraceQueue("prune");
+             } else {
+                 ++it;
+             }
+@@ -1280,9 +1283,16 @@ class CompilationPool {
+         PruneCancelledLocked();
+         const auto now = JitClock::now();
+         const auto refill = std::min<int64_t>(Ns(now - budget_updated_), kBurstNs * 2);
+-        credit_ns_ = std::min(kBurstNs, credit_ns_ + refill * worker_count_ / 2);
++        credit_ns_ = std::min(kBurstNs, credit_ns_ + refill * budget_percent_ / 100);
+         budget_updated_ = now;
+-        return credit_ns_ >= job_estimate_ns_ && jobs_.size() < worker_count_;
++        return credit_ns_ >= job_estimate_ns_ && jobs_.size() < queue_capacity_;
++    }
++
++    void TraceQueue(const char* event, uint64_t cpu_ns = 0) {
++        if (trace_) std::fprintf(trace_, "pool,%llu,%s,%zu,%zu,%lld,%llu\n",
++                                 (unsigned long long)Ns(JitClock::now().time_since_epoch()), event,
++                                 active_jobs_, jobs_.size(), (long long)credit_ns_,
++                                 (unsigned long long)cpu_ns);
+     }
+ 
+     void Run() {
+@@ -1295,6 +1305,7 @@ class CompilationPool {
+                 job = std::move(jobs_.front());
+                 jobs_.pop_front();
+                 ++active_jobs_;
++                TraceQueue("start");
+             }
+             const auto cpu_ns = job.run();
+             std::lock_guard lock(mutex_);
+@@ -1303,12 +1314,18 @@ class CompilationPool {
+                 job_estimate_ns_ =
+                     std::clamp((7 * job_estimate_ns_ + int64_t(cpu_ns)) / 8, int64_t{1'000'000}, kBurstNs);
+             }
+-            if (--active_jobs_ == 0 && jobs_.empty()) idle_.notify_all();
++            --active_jobs_;
++            TraceQueue("finish", cpu_ns);
++            if (active_jobs_ == 0 && jobs_.empty()) idle_.notify_all();
+         }
+     }
+ 
+ public:
+-    explicit CompilationPool(unsigned count) : worker_count_(count) {
++    explicit CompilationPool(unsigned count)
++        : budget_percent_(ReadPositiveSetting("FIBERCPU_STRATEGY_BUDGET_PERCENT", count * 50)),
++          queue_capacity_(ReadPositiveSetting("FIBERCPU_STRATEGY_FIFO_CAP", count)),
++          trace_(JitSchedulerTrace()) {
++        if (trace_) std::fprintf(trace_, "pool_config,%u,%u,%u\n", count, budget_percent_, queue_capacity_);
+         workers_.reserve(count);
+         for (unsigned i = 0; i < count; ++i) workers_.emplace_back([this] { Run(); });
+     }
+@@ -1332,6 +1349,7 @@ public:
+             if (!lock.owns_lock() || !HasCredit()) return false;
+             credit_ns_ -= job_estimate_ns_;
+             jobs_.push_back({std::move(signals), std::move(run), job_estimate_ns_});
++            TraceQueue("submit");
+         }
+         queued_.notify_one();
+         return true;
+@@ -1521,6 +1539,16 @@ std::vector<aarch64::detail::HandlerFunc> Compile(std::span<const Member> member
+ 
+ unsigned WorkerLimit() { return WorkerCount(); }
+ 
++unsigned PendingLimit() {
++    static const auto limit = ReadPositiveSetting("FIBERCPU_STRATEGY_ARM_PENDING_CAP", WorkerCount());
++    return limit;
++}
++
++unsigned MinRecentVisits() {
++    static const auto visits = ReadPositiveSetting("FIBERCPU_STRATEGY_ARM_RECENT_VISITS", 0u);
++    return visits;
++}
++
+ bool CanQueue() { return Workers().CanSubmit(); }
+ 
+ void TraceRegion(uint64_t page, size_t members) {
+diff --git a/libfibercpu/src/jit/llvm_hotness.h b/libfibercpu/src/jit/llvm_hotness.h
+index da97536..163aadc 100644
+--- a/libfibercpu/src/jit/llvm_hotness.h
++++ b/libfibercpu/src/jit/llvm_hotness.h
+@@ -36,6 +36,7 @@ class HotCandidates {
+         uint16_t counter = kCandidateCounter;
+         float rate = 1;
+         bool sampled_once = false;
++        unsigned recent_visits = 0;
+ 
+         float Score() const { return rate * benefit_per_cost; }
+ 
+@@ -43,6 +44,7 @@ class HotCandidates {
+             const auto current = target.Count();
+             const unsigned visits = counter >= current ? unsigned(counter) - current : 0;
+             counter = current;
++            recent_visits = visits;
+             if (visits) last_active = now;
+             const auto window = std::max(std::chrono::milliseconds(1),
+                                          std::chrono::duration_cast<std::chrono::milliseconds>(now - sampled));
+@@ -100,7 +102,7 @@ public:
+ 
+     template <class IsCurrent, class CanSubmit, class Eligible, class Submit>
+     void Schedule(Clock::time_point now, uint16_t retry, IsCurrent is_current, CanSubmit can_submit, Eligible eligible,
+-                  Submit submit) {
++                  Submit submit, unsigned min_recent_visits = 0) {
+         std::erase_if(candidates_, [&](Candidate& candidate) {
+             if (!is_current(candidate.target)) return true;
+             candidate.Sample(now);
+@@ -112,7 +114,7 @@ public:
+         while (!Empty() && can_submit()) {
+             auto best = candidates_.end();
+             for (auto it = candidates_.begin(); it != candidates_.end(); ++it) {
+-                if (!eligible(it->target)) continue;
++                if (it->recent_visits < min_recent_visits || !eligible(it->target)) continue;
+                 if (best == candidates_.end() || it->Score() > best->Score()) best = it;
+             }
+             if (best == candidates_.end()) break;

@@ -1,0 +1,34 @@
+diff --git a/libfibercpu/src/aarch64/memory.h b/libfibercpu/src/aarch64/memory.h
+--- a/libfibercpu/src/aarch64/memory.h
++++ b/libfibercpu/src/aarch64/memory.h
+@@ -324,6 +324,6 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstruc
+         if (!hit) [[unlikely]] {
+ #if FIBERCPU_AARCH64_SMP
+-            if constexpr (transfer == TransferMode::SoloWithSharedLoads && !pair) {
+-                if (operation != Store && !vector &&
++            if constexpr (transfer == TransferMode::SoloWithSharedLoads) {
++                if (operation != Store && !vector && width <= 16 &&
+                     ProbeDataTlb<false, full_tlb_tag, TlbAccess::SharedNativeScalar>(
+                         state, address, size, data_tlb A64_UTLB_ARGS, data)) {
+diff --git a/libfibercpu/src/jit/llvm_arm_ir.cpp b/libfibercpu/src/jit/llvm_arm_ir.cpp
+--- a/libfibercpu/src/jit/llvm_arm_ir.cpp
++++ b/libfibercpu/src/jit/llvm_arm_ir.cpp
+@@ -905,4 +905,4 @@ std::unique_ptr<llvm::Module> Prepare(std::span<const Member> members, llvm::Strin
+ #if FIBERCPU_AARCH64_SMP
+     // Select the transfer kernel before inlining. The solo kernel probes for
+-    // direct backing first and can read ordinary scalars from native shared backing.
++    // direct backing first and accepts native shared backing for small indexed GPR loads.
+     if (auto* selector = module->getFunction("FiberArmJitUseSharedTransfers")) {
+diff --git a/libfibercpu/src/jit/llvm_arm_kernel.cpp b/libfibercpu/src/jit/llvm_arm_kernel.cpp
+--- a/libfibercpu/src/jit/llvm_arm_kernel.cpp
++++ b/libfibercpu/src/jit/llvm_arm_kernel.cpp
+@@ -88,7 +88,8 @@ template <Kind kind>
+         return ProbeLoadStore<kind, 0, -1, -1, -1, -1, true, true, TransferMode::SharedFast>(
+                    state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)
+                    ? OperationFlow::Continue
+                    : OperationFlow::Replay;
+-    constexpr auto solo = TransferMode::SoloWithSharedLoads;
++    constexpr auto solo = kind == Kind::LoadStoreRegister ? TransferMode::SoloWithSharedLoads
++                                                         : TransferMode::Direct;
+ #else
+     constexpr auto solo = TransferMode::Direct;

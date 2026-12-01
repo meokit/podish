@@ -10,7 +10,9 @@ permissions:
 jobs:
   guest:
     name: Build IA-32 media fixture
-    runs-on: ubuntu-latest
+    # The Ubuntu 26.04 Docker profile blocks socketcall in i386 containers.
+    # https://github.com/actions/runner-images/issues/14790
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: bash tests/media/build-fixture.sh media-fixture
@@ -41,14 +43,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-20 cmake ninja-build libc++-20-dev libc++abi-20-dev libsdl2-2.0-0
+          # Silk.NET SDL loads the unversioned library name supplied by libsdl2-dev.
+          sudo apt-get install -y clang-20 cmake ninja-build libc++-20-dev libc++abi-20-dev libsdl2-dev
           echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
       - uses: actions/download-artifact@v4
         with:
           name: media-fixture
           path: media-fixture
-      - name: Build CLI
-        # Media probes do not depend on the generated CPU superopcode set.
-        run: dotnet build Podish.Cli -c Release -m:1 -p:FibercpuBakingPreset=custom -p:EnableSuperOpcodes=OFF
-      - name: Exercise guest devices and host SDL
+      - name: Build CLI and test Wayland protocol and virtual KMS
+        # The test project builds the CLI and uses an in-process presenter without a native window.
+        run: dotnet test Podish.Wayland.Tests -c Release -m:1 -p:FibercpuBakingPreset=custom -p:EnableSuperOpcodes=OFF
+      - name: Exercise guest devices and headless SDL
         run: python tests/media/run.py --cli Podish.Cli/bin/Release/net11.0/Podish.Cli.dll --fixture media-fixture --headless

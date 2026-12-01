@@ -336,11 +336,13 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #endif
 #if FIBERCPU_AARCH64_SMP && FIBERCPU_AARCH64_BAKED
     if constexpr (Cooperative) {
+        bool use_shared_baking = shared_memory;
 #if FIBERCPU_LLVM_JIT
-        if (shared_memory && !memory.track_llvm_entries) {
-#else
-        if (shared_memory) {
+        // Region capture uses the original words and slot widths. Shared-safe
+        // handlers remain available if an emitted member replays in the interpreter.
+        use_shared_baking &= !memory.track_llvm_entries || memory.retain_region_context;
 #endif
+        if (use_shared_baking) {
             profile.baked_shared_memory = true;
             profile.resolve = baked_arm_shared::FindBakedArmHandler;
             profile.resolve_pair = baked_arm_shared::FindBakedArmPair;

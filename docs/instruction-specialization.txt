@@ -73,12 +73,18 @@ runtime materialization.
 
 LLVM block JIT
 --------------
-Set FIBERCPU_ENABLE_LLVM_JIT=ON to build the ORC block compiler. It needs
-native macOS ARM64 and matching upstream Clang and LLVM major versions
-(21 or newer). Use a build with PGO and handler or sequence tracing disabled.
-The build option and runtime mode both default to off. Use JitMode=exact,
-generic, or region to select a compiler mode at launch. Native hosts can also
-set FIBERCPU_LLVM_JIT to 1, generic, or region.
+Set FIBERCPU_ENABLE_LLVM_JIT=ON in CMake or build Podish with
+-p:LlvmBlockJit=ON to include the ORC block compiler. It needs native macOS
+ARM64 and matching upstream Clang and LLVM major versions (21 or newer).
+Use a build with PGO and handler or sequence tracing disabled.
+The build option defaults to off. On supported hosts, LLVM-enabled builds
+default to region mode for both guests. Use JitMode=off, exact, generic, or
+region to select a mode at launch. An explicit per-run mode takes precedence
+over the host's FIBERCPU_LLVM_JIT setting. Set it to 0 for interpreter dispatch,
+1 for exact single-block compilation, generic for generic compilation, or
+region for page-region compilation. Leave it unset to use the runtime default.
+Without LLVM support, ordinary launches use native interpreter dispatch and
+an explicit request for an LLVM mode is rejected.
 
 The default hot threshold is 64 block entries, including threaded links.
 An asynchronous block enters the ranking queue at the threshold. Synchronous
@@ -162,9 +168,10 @@ page offsets and recipes, so the region can be reused at another guest
 address. Known local edges use a branch and the target's fixed instruction
 count. Indirect targets are matched against the compiled page offsets.
 
-Region compilation considers up to 12 i386 blocks or 24 AArch64 blocks
-and 192 guest instructions per job. Members need a complete recipe and
-must leave the shared function before any helper that may invoke a guest observer.
+Region compilation considers up to 12 i386 blocks and 192 guest instructions
+per job, or 24 AArch64 blocks and 96 guest instructions per job. Members need
+a complete recipe and must leave the shared function before any helper that
+may invoke a guest observer.
 External chains and memory replay materialize the current block and use
 the normal dispatcher. A hot block excluded from its region can compile
 as a standalone entry in the same job. Publication validates the entire snapshot.
@@ -214,10 +221,10 @@ mapped. X86_GetLLVMJitBlockCount counts online block materializations.
 AArch64 online JIT
 ------------------
 The same native macOS ARM64 build supports online JIT with either or both
-guests enabled. Use -XX:JitMode=exact for single blocks or -XX:JitMode=region
-for same-page regions. Both guests share the LLVM workers, optimization
-pipeline, executable arena and cache generations. AArch64 generic mode
-uses the same specialized instruction-word recipes as exact mode.
+guests enabled. Region mode compiles same-page regions by default. Use
+-XX:JitMode=exact for single blocks. Both guests share the LLVM workers,
+optimization pipeline, executable arena and cache generations. AArch64 generic
+mode uses the same specialized instruction-word recipes as exact mode.
 
 AArch64 counts entries in the existing dispatch and block-link paths.
 An expired counter records a candidate for the VM thread to process after

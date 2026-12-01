@@ -1,0 +1,331 @@
+{
+  "cold": {
+    "control": {
+      "arm": "podish",
+      "workload": "phase",
+      "capture": "wall",
+      "vcpus": 1,
+      "repeats": 1,
+      "stdout_sha256": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+      "phases": [
+        {
+          "rounds": 1,
+          "entryMs": 405.609959,
+          "readyMs": 1097.941542,
+          "firstMs": 1411.621042,
+          "endMs": 1411.635667,
+          "digest": "271d6d2918f7dd64273be432df8b0870b7f5116c3824492e693b43617ef5536a"
+        }
+      ],
+      "wall_s": 2.007174958,
+      "process_user_s": 3.500491,
+      "process_system_s": 0.089198,
+      "package_sha256": {
+        "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+        "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+        "libfibercpu.dylib": "e65db9b44674c48183e1d476a96df0c423df2f7e3e4f6e8684ed74e96ac9c86e"
+      }
+    },
+    "counts": {
+      "arm": "podish",
+      "workload": "phase",
+      "capture": "wall",
+      "vcpus": 1,
+      "repeats": 1,
+      "stdout_sha256": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+      "phases": [
+        {
+          "rounds": 1,
+          "entryMs": 581.912209,
+          "readyMs": 1499.815959,
+          "firstMs": 1887.211167,
+          "endMs": 1887.227792,
+          "digest": "271d6d2918f7dd64273be432df8b0870b7f5116c3824492e693b43617ef5536a"
+        }
+      ],
+      "wall_s": 2.4821609170000003,
+      "process_user_s": 4.516009,
+      "process_system_s": 0.093279,
+      "package_sha256": {
+        "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+        "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+        "libfibercpu.dylib": "76f2d9a83358ce0b0191b40368a9c7e4ed0082306aa9fcf9384f369af7c3c006"
+      }
+    },
+    "dump-host": {
+      "arm": "podish",
+      "workload": "phase",
+      "capture": "host",
+      "vcpus": 1,
+      "repeats": 1,
+      "stdout_sha256": "c3afbc1b1fd39657e9b9d6b6eff840c432269ce199b5911dec81fe9a9bfd4c62",
+      "phases": [
+        {
+          "rounds": 1,
+          "entryMs": 924.223459,
+          "readyMs": 1816.9158750000001,
+          "firstMs": 2213.385709,
+          "endMs": 2213.4006670000003,
+          "digest": "271d6d2918f7dd64273be432df8b0870b7f5116c3824492e693b43617ef5536a"
+        }
+      ],
+      "wall_s": 2.8983292499999997,
+      "package_sha256": {
+        "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+        "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+        "libfibercpu.dylib": "76f2d9a83358ce0b0191b40368a9c7e4ed0082306aa9fcf9384f369af7c3c006"
+      },
+      "dump_objects": {
+        "FiberArmJitBlock_21.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": []
+        },
+        "FiberArmJitPage_10.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": []
+        },
+        "FiberArmJitPage_12.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": [
+            {
+              "member": "FiberArmJitPage_12_4",
+              "guest_pc": "0xfb2240",
+              "word": "0x78765800",
+              "offset": "576",
+              "slots": "1",
+              "memory_mode": "solo"
+            }
+          ]
+        },
+        "FiberArmJitPage_14.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": [
+            {
+              "member": "FiberArmJitPage_14_0",
+              "guest_pc": "0xfa710c",
+              "word": "0x3821c816",
+              "offset": "268",
+              "slots": "1",
+              "memory_mode": "solo"
+            }
+          ]
+        },
+        "FiberArmJitPage_16.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": []
+        },
+        "FiberArmJitPage_19.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": []
+        },
+        "FiberArmJitPage_20.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": []
+        },
+        "FiberArmJitPage_22.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": []
+        },
+        "FiberArmJitPage_28.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": []
+        }
+      }
+    }
+  },
+  "workers": {
+    "control": {
+      "arm": "podish",
+      "workload": "workers",
+      "capture": "wall",
+      "vcpus": 4,
+      "repeats": 1,
+      "check": "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]",
+      "turbo_fan_queued": 3,
+      "turbo_fan_completed": 3,
+      "work_ns": [
+        2849209459
+      ],
+      "wall_s": 4.802895875,
+      "process_user_s": 17.836583,
+      "process_system_s": 0.387549,
+      "package_sha256": {
+        "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+        "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+        "libfibercpu.dylib": "e65db9b44674c48183e1d476a96df0c423df2f7e3e4f6e8684ed74e96ac9c86e"
+      },
+      "acceptance_excerpt": [
+        "smp-node version=v16.20.2 arch=arm64",
+        "smp-work-start pid=1 workers=4",
+        "[completed optimizing <JSFunction smpHot (sfi = 0xdde88421)> (target TURBOFAN)]",
+        "[completed optimizing 0x0000df002ae9 <JSFunction smpHot (sfi = 0xddf0a8f1)> - took 16.211, 48.033, 0.828 ms (target TURBOFAN)]",
+        "[completed optimizing 0x0000f4142739 <JSFunction smpHot (sfi = 0xddec6981)> (target TURBOFAN)]",
+        "smp-work-end rounds=256",
+        "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]"
+      ]
+    },
+    "counts": {
+      "arm": "podish",
+      "workload": "workers",
+      "capture": "wall",
+      "vcpus": 4,
+      "repeats": 1,
+      "check": "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]",
+      "turbo_fan_queued": 5,
+      "turbo_fan_completed": 4,
+      "work_ns": [
+        3229881666
+      ],
+      "wall_s": 5.192314667,
+      "process_user_s": 20.219764,
+      "process_system_s": 0.27575099999999997,
+      "package_sha256": {
+        "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+        "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+        "libfibercpu.dylib": "76f2d9a83358ce0b0191b40368a9c7e4ed0082306aa9fcf9384f369af7c3c006"
+      },
+      "acceptance_excerpt": [
+        "smp-node version=v16.20.2 arch=arm64",
+        "smp-work-start pid=1 workers=4",
+        "[completed optimizing 0x0000f4082819 <JSFunction smpHot (sfi = 0xde1c8281)> (target TURBOFAN)]",
+        "[completed optimizing 0x0000df682771 [optimizing 0x0000df942841 <JSFunction smpHot (sfi = 0xde187e89)> (target TURBOFAN)<JSFunction smpHot (sfi = 0xde207541)> - took 8.519, 39.208, 0.247 ms (target TURBOFAN)]",
+        "[completed optimizing 0x0000df942841 <JSFunction smpHot (sfi = 0xde187e89)> (target TURBOFAN)]",
+        "[completed optimizing 0x0000df782519 <JSFunction smpHot (sfi = 0xde1485d1)> (target TURBOFAN)]",
+        "smp-work-end rounds=256",
+        "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]"
+      ]
+    },
+    "dump-host": {
+      "arm": "podish",
+      "workload": "workers",
+      "capture": "host",
+      "vcpus": 4,
+      "repeats": 1,
+      "check": "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]",
+      "turbo_fan_queued": 3,
+      "turbo_fan_completed": 3,
+      "work_ns": [
+        3596859542
+      ],
+      "wall_s": 6.314082583,
+      "package_sha256": {
+        "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+        "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+        "libfibercpu.dylib": "76f2d9a83358ce0b0191b40368a9c7e4ed0082306aa9fcf9384f369af7c3c006"
+      },
+      "acceptance_excerpt": [
+        "smp-node version=v16.20.2 arch=arm64",
+        "smp-work-start pid=1 workers=4",
+        "[completed optimizing 0x0000f40c2731 <JSFunction smpHot (sfi = 0xddd46ce1)> (target TURBOFAN)]",
+        "[optimizing [completed optimizing 0x0000df382ae9 0x0000df602819 <JSFunction smpHot (sfi = 0xddd89859)><JSFunction smpHot (sfi = 0xdddc90b1)> (target TURBOFAN) (target TURBOFAN)]",
+        "[completed optimizing 0x0000df382ae9 <JSFunction smpHot (sfi = 0xddd89859)> (target TURBOFAN)]",
+        "smp-work-end rounds=256",
+        "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]"
+      ],
+      "dump_objects": {
+        "FiberArmJitBlock_100.entries.csv": {
+          "memory_modes": [
+            "shared"
+          ],
+          "watched_guest_instructions": []
+        },
+        "FiberArmJitPage_223.entries.csv": {
+          "memory_modes": [
+            "solo"
+          ],
+          "watched_guest_instructions": [
+            {
+              "member": "FiberArmJitPage_223_0",
+              "guest_pc": "0x14e2d2c",
+              "word": "0x78617961",
+              "offset": "3372",
+              "slots": "1",
+              "memory_mode": "solo"
+            },
+            {
+              "member": "FiberArmJitPage_223_0",
+              "guest_pc": "0x14e2d4c",
+              "word": "0x3867c845",
+              "offset": "3404",
+              "slots": "1",
+              "memory_mode": "solo"
+            },
+            {
+              "member": "FiberArmJitPage_223_1",
+              "guest_pc": "0x14e2d4c",
+              "word": "0x3867c845",
+              "offset": "3404",
+              "slots": "1",
+              "memory_mode": "solo"
+            },
+            {
+              "member": "FiberArmJitPage_223_2",
+              "guest_pc": "0x14e2d4c",
+              "word": "0x3867c845",
+              "offset": "3404",
+              "slots": "1",
+              "memory_mode": "solo"
+            }
+          ]
+        },
+        "FiberArmJitPage_86.entries.csv": {
+          "memory_modes": [
+            "shared"
+          ],
+          "watched_guest_instructions": [
+            {
+              "member": "FiberArmJitPage_86_0",
+              "guest_pc": "0x14e2d2c",
+              "word": "0x78617961",
+              "offset": "3372",
+              "slots": "1",
+              "memory_mode": "shared"
+            },
+            {
+              "member": "FiberArmJitPage_86_0",
+              "guest_pc": "0x14e2d4c",
+              "word": "0x3867c845",
+              "offset": "3404",
+              "slots": "1",
+              "memory_mode": "shared"
+            },
+            {
+              "member": "FiberArmJitPage_86_1",
+              "guest_pc": "0x14e2d4c",
+              "word": "0x3867c845",
+              "offset": "3404",
+              "slots": "1",
+              "memory_mode": "shared"
+            },
+            {
+              "member": "FiberArmJitPage_86_2",
+              "guest_pc": "0x14e2d4c",
+              "word": "0x3867c845",
+              "offset": "3404",
+              "slots": "1",
+              "memory_mode": "shared"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

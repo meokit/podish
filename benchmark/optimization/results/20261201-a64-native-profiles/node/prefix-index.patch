@@ -1,0 +1,119 @@
+diff --git a/scripts/gen_operand_specializations.py b/scripts/gen_operand_specializations.py
+--- a/scripts/gen_operand_specializations.py
++++ b/scripts/gen_operand_specializations.py
+@@ -270,12 +270,41 @@
+     newline = "\n"
+     return f'''#include <algorithm>
+ #include <array>
++#include <cstdint>
++#include <limits>
++#include <ranges>
++#include <type_traits>
+ #include "aarch64/baked.h"
+ 
+ namespace fiberish {{
+ {scope_open}namespace {{
+ 
+ using aarch64::detail::HandlerFunc;
++
++template <auto& Entries, auto Project, typename Key>
++auto BakedSearchRange(Key key) {{
++    auto first = Entries.begin();
++    auto last = Entries.end();
++    if constexpr (Entries.size() >= 128) {{
++        // The top byte of a scalar key or a pair's first word identifies a
++        // contiguous range in the already sorted table.
++        constexpr auto bucket = [](Key value) {{ return value >> (std::numeric_limits<Key>::digits - 8); }};
++        static constexpr auto bounds = [bucket] {{
++            using Offset = std::conditional_t<(Entries.size() <= std::numeric_limits<uint16_t>::max()), uint16_t, size_t>;
++            std::array<Offset, 257> offsets{{}};
++            size_t cursor = 0;
++            for (size_t index = 0; index < offsets.size(); ++index) {{
++                while (cursor < Entries.size() && bucket(Entries[cursor].*Project) < index) ++cursor;
++                offsets[index] = static_cast<Offset>(cursor);
++            }}
++            return offsets;
++        }}();
++        const auto index = bucket(key);
++        first += bounds[index];
++        last = Entries.begin() + bounds[index + 1];
++    }}
++    return std::ranges::subrange(first, last);
++}}
+ 
+ struct ScalarVariants {{
+     HandlerFunc normal;
+@@ -302,11 +331,12 @@
+ }};
+ {pair_tables}
+ 
+-template <size_t N>
+-HandlerFunc FindPair(const std::array<PairBinding, N>& entries, uint32_t a, uint32_t b, uint32_t dead) {{
++template <auto& Entries>
++HandlerFunc FindPair(uint32_t a, uint32_t b, uint32_t dead) {{
+     const uint64_t key = (uint64_t{{a}} << 32) | b;
+-    const auto pair = std::ranges::lower_bound(entries, key, {{}}, &PairBinding::key);
+-    return pair != entries.end() && pair->key == key ? pair->handlers.Select(dead, 2) : nullptr;
++    const auto range = BakedSearchRange<Entries, &PairBinding::key>(key);
++    const auto pair = std::ranges::lower_bound(range, key, {{}}, &PairBinding::key);
++    return pair != range.end() && pair->key == key ? pair->handlers.Select(dead, 2) : nullptr;
+ }}
+ 
+ HandlerFunc FindPartialPair(const aarch64::DecodedInstruction& a, const aarch64::DecodedInstruction& b,
+@@ -316,12 +346,12 @@
+     const auto am = aarch64::PartialImmediateMask(a);
+     const auto bm = aarch64::PartialImmediateMask(b);
+     if (am) {{
+-        if (const auto match = FindPair(BakedFirstDynamic, ca & ~am, cb, dead)) return match;
++        if (const auto match = FindPair<BakedFirstDynamic>(ca & ~am, cb, dead)) return match;
+     }}
+     if (bm) {{
+-        if (const auto match = FindPair(BakedSecondDynamic, ca, cb & ~bm, dead)) return match;
++        if (const auto match = FindPair<BakedSecondDynamic>(ca, cb & ~bm, dead)) return match;
+     }}
+-    return am && bm ? FindPair(BakedBothDynamic, ca & ~am, cb & ~bm, dead) : nullptr;
++    return am && bm ? FindPair<BakedBothDynamic>(ca & ~am, cb & ~bm, dead) : nullptr;
+ }}
+ 
+ struct SequenceBinding {{
+@@ -342,21 +372,23 @@
+ 
+ aarch64::detail::HandlerFunc FindBakedArmHandler(const aarch64::DecodedInstruction& op, bool omit_nzcv) {{
+     const auto word = aarch64::detail::CanonicalizeBakedWord(op);
+-    const auto exact = std::ranges::lower_bound(BakedExact, word, {{}}, &ScalarBinding::word);
+-    if (exact != BakedExact.end() && exact->word == word)
++    const auto exact_range = BakedSearchRange<BakedExact, &ScalarBinding::word>(word);
++    const auto exact = std::ranges::lower_bound(exact_range, word, {{}}, &ScalarBinding::word);
++    if (exact != exact_range.end() && exact->word == word)
+         return omit_nzcv ? exact->handlers.omit_nzcv : exact->handlers.normal;
+ 
+     const auto immediate = aarch64::PartialImmediateMask(op);
+     if (!immediate) return nullptr;
+     const uint32_t shape = op.word & ~immediate;
+-    const auto partial = std::ranges::lower_bound(BakedPartial, shape, {{}}, &ScalarBinding::word);
+-    if (partial != BakedPartial.end() && partial->word == shape)
++    const auto partial_range = BakedSearchRange<BakedPartial, &ScalarBinding::word>(shape);
++    const auto partial = std::ranges::lower_bound(partial_range, shape, {{}}, &ScalarBinding::word);
++    if (partial != partial_range.end() && partial->word == shape)
+         return omit_nzcv ? partial->handlers.omit_nzcv : partial->handlers.normal;
+     return nullptr;
+ }}
+ 
+ aarch64::detail::HandlerFunc FindBakedArmPair(uint32_t a, uint32_t b, uint32_t dead) {{
+-    return FindPair(BakedPairs, a, b, dead);
++    return FindPair<BakedPairs>(a, b, dead);
+ }}
+ 
+ decltype(aarch64::Profile::resolve_partial_pair) GetBakedArmPartialPairResolver() {{
+@@ -368,8 +400,9 @@
+ aarch64::detail::HandlerFunc FindBakedArmSequence(const uint32_t* words, unsigned count,
+                                                 unsigned* matched, uint32_t dead) {{
+     if (count < 3) return nullptr;
+-    auto seq = std::ranges::lower_bound(BakedSequences, words[0], {{}}, &SequenceBinding::first);
+-    for (; seq != BakedSequences.end() && seq->first == words[0]; ++seq) {{
++    const auto range = BakedSearchRange<BakedSequences, &SequenceBinding::first>(words[0]);
++    auto seq = std::ranges::lower_bound(range, words[0], {{}}, &SequenceBinding::first);
++    for (; seq != range.end() && seq->first == words[0]; ++seq) {{
+         const auto* tail = BakedSequenceTails.data() + seq->tail_offset;
+         if (count >= seq->length && std::equal(tail, tail + (seq->length - 1), words + 1)) {{
+             *matched = seq->length;

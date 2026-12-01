@@ -903,8 +903,8 @@ std::unique_ptr<llvm::Module> Prepare(std::span<const Member> members, llvm::Str
     if (should_cancel && should_cancel()) return {};
     auto module = KernelModule().Clone(source, kernels.getArrayRef());
 #if FIBERCPU_AARCH64_SMP
-    // Select the transfer kernel before inlining. The solo kernel checks the
-    // whole TLB tag and replays if a shared mapping appears later.
+    // Select the transfer kernel before inlining. The solo kernel probes for
+    // direct backing first and accepts native shared backing for small indexed GPR loads.
     if (auto* selector = module->getFunction("FiberArmJitUseSharedTransfers")) {
         auto* shared = llvm::ConstantInt::getBool(module->getContext(), memory == MemoryMode::Shared);
         while (!selector->use_empty()) {

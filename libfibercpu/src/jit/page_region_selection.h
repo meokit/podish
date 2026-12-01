@@ -17,7 +17,8 @@ inline constexpr size_t kMaxRegionInstructions = 192;
 template <typename Candidate, typename Block, typename HasEdge, typename AddInstructions,
           typename Priority = std::nullptr_t>
 auto SelectPageRegion(std::span<const Candidate> available, const Block& root, HasEdge has_edge,
-                      AddInstructions add_instructions, Priority priority = nullptr) {
+                      AddInstructions add_instructions, Priority priority = nullptr,
+                      size_t instruction_limit = kMaxRegionInstructions) {
     constexpr auto max_members = mem::PageRegion<Block>::MaxMembers;
     llvm::SmallVector<const Candidate*, max_members> selected;
     const auto entry = std::ranges::find(available, &root, &Candidate::block);
@@ -33,7 +34,7 @@ auto SelectPageRegion(std::span<const Candidate> available, const Block& root, H
         const auto* source = *next;
         frontier.erase(next);
         auto extended = add_instructions(*source, instructions);
-        if (extended.count() > kMaxRegionInstructions) continue;
+        if (extended.count() > instruction_limit) continue;
         selected.push_back(source);
         instructions = extended;
         if (selected.size() == max_members) break;

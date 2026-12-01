@@ -456,6 +456,68 @@ bool VectorLaneBoundaries() {
     return true;
 }
 
+bool VectorMultiplyByElement() {
+    using namespace fiberish::aarch64::detail;
+    constexpr Vector128 SingleInput{0x40800000c0000000, 0xc10000003f800000}; // -2, 4, 1, -8
+    struct Case {
+        uint32_t word;
+        Vector128 left;
+        Vector128 right;
+        Vector128 result;
+        uint32_t fpcr = 0;
+        uint32_t fpsr = 0;
+    };
+    constexpr Case cases[] = {
+        // GCC libtimevar call site, with destination equal to the first source.
+        {0x4fc29000, {0x3ff8000000000000, 0xc000000000000000}, {0x4008000000000000, 0},
+         {0x4012000000000000, 0xc018000000000000}}, // fmul v0.2d, v0.2d, v2.d[0]
+        {0x4fdf983f, {0x4000000000000000, 0x4010000000000000}, {0, 0x3fe0000000000000},
+         {0x3ff0000000000000, 0x4000000000000000}}, // fmul v31.2d, v1.2d, v31.d[1]
+        {0x0fa09820, SingleInput, {0, 0x3f00000000000000}, {0x40000000bf800000, 0}}, // fmul v0.2s, v1.2s, v0.s[3]
+        {0x4fa29020, SingleInput, {0x4000000000000000, 0},
+         {0x41000000c0800000, 0xc180000040000000}}, // fmul v0.4s, v1.4s, v2.s[1]
+        {0x4f9f9820, SingleInput, {0, 0x000000003f000000},
+         {0x40000000bf800000, 0xc08000003f000000}}, // fmul v0.4s, v1.4s, v31.s[2]
+        {0x4f829020, SingleInput, {0x7f800001, 0}, {0x7fc000007fc00000, 0x7fc000007fc00000},
+         1u << 25, FPInvalid}, // Default NaN and signaling-NaN exception.
+        {0x0f829020, {0x3f8000003f800001, 0}, {0x3f800001, 0}, {0x3f8000013f800003, 0},
+         1u << 22, FPInexact}, // Positive rounding mode for a product just above its nearest result.
+    };
+    constexpr Vector128 Initial{0x1111222233334444, 0x5555666677778888};
+    Backing backing;
+    for (bool cached : {false, true}) {
+        auto memory = backing.Callbacks();
+        if (!cached) memory.executable_page = nullptr;
+        for (const auto& test : cases) {
+            backing.Code(Base, {test.word, 0xd4200000});
+            State state{};
+            state.pc = Base;
+            state.v.fill(Initial);
+            state.v[Field(test.word, 5, 5)] = test.left;
+            state.v[Field(test.word, 16, 5)] = test.right;
+            state.fpcr = test.fpcr;
+            state.fpsr = FPDivZero;
+            const auto run = Run(state, memory, 2);
+            const auto result = state.v[Field(test.word, 0, 5)];
+            if (run.reason != Stop::Breakpoint || result.lo != test.result.lo || result.hi != test.result.hi ||
+                state.fpcr != test.fpcr || state.fpsr != (FPDivZero | test.fpsr))
+                return false;
+        }
+        for (const uint32_t word : {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x5fc29000u, 0x6fc29000u}) {
+            backing.Code(Base, {word});
+            State state{};
+            state.pc = Base;
+            state.v[0] = Initial;
+            state.fpsr = FPDivZero;
+            const auto run = Run(state, memory, 1);
+            if (run.reason != Stop::Undefined || run.executed || state.pc != Base || state.v[0].lo != Initial.lo ||
+                state.v[0].hi != Initial.hi || state.fpsr != FPDivZero)
+                return false;
+        }
+    }
+    return true;
+}
+
 bool Va39DataBounds() {
     constexpr uint64_t LastPage = ArmTaskSize - Page;
     constexpr uint64_t LowAlias = LastPage & UINT32_MAX;
@@ -2607,6 +2669,7 @@ int main() {
 #endif
         {"scalar FP and SIMD structure transfers", FloatingAndVector()},
         {"SIMD lane order, saturation, rounding and table index boundaries", VectorLaneBoundaries()},
+        {"vector FMUL by element, overlap, FP exceptions and reserved encodings", VectorMultiplyByElement()},
         {"cached instructions after memory callbacks", CodeCoherence()},
         {"dispatch across many blocks and executable pages", DispatchAcrossPages()},
         {"direct branch links compare all 39 PC bits", Va39BlockLink()},
