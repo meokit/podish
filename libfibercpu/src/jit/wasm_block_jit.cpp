@@ -18,6 +18,7 @@
 #include "dispatch.h"
 #include "exec_utils.h"
 #include "jit/wasm_builder.h"
+#include "jit/wasm_runtime.h"
 #include "jit/wasm_scalar_builder.h"
 #include "mem/mmu.h"
 #include "ops.h"
@@ -27,70 +28,9 @@
 #include "ops/builder_vector.h"
 #include "state.h"
 
-#ifdef __EMSCRIPTEN__
-#include <emscripten/em_js.h>
-#endif
-
 namespace fiberish {
 
 #ifdef __EMSCRIPTEN__
-
-// ============================================================================
-// JS / WebAssembly Runtime Bridge (CoreCLR-compatible wasmTable + wasmMemory)
-// ============================================================================
-
-// clang-format off
-EM_JS(int, fiber_wasm_table_pool_grow, (int pool_size), {
-    var tbl = (typeof wasmTable !== 'undefined')
-                  ? wasmTable
-                  : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
-    if (!tbl || typeof wasmMemory === 'undefined') return -1;
-    try {
-        return tbl.grow(pool_size);
-    } catch (e) {
-        console.error('[WasmJIT] table.grow failed:', e);
-        return -1;
-    }
-});
-
-EM_JS(int, fiber_wasm_compile_and_install,
-      (int table_slot, const uint8_t* ptr, int len, int read_slow_idx, int write_slow_idx), {
-          var tbl = (typeof wasmTable !== 'undefined')
-                        ? wasmTable
-                        : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
-          if (!tbl) return 0;
-          try {
-              var bytes = (typeof SharedArrayBuffer !== 'undefined' && HEAPU8.buffer instanceof SharedArrayBuffer)
-                              ? HEAPU8.slice(ptr, ptr + len)
-                              : HEAPU8.subarray(ptr, ptr + len);
-              var mod = new WebAssembly.Module(bytes);
-              var imports = {
-                  env : {
-                      memory : wasmMemory,
-                      __indirect_function_table : tbl,
-                      read_slow : tbl.get(read_slow_idx),
-                      write_slow : tbl.get(write_slow_idx),
-                  }
-              };
-              var inst = new WebAssembly.Instance(mod, imports);
-              tbl.set(table_slot, inst.exports.f);
-              return 1;
-          } catch (e) {
-              console.error('[WasmJIT] compile/instantiate failed (len=' + len + '):', e);
-              return 0;
-          }
-      });
-
-EM_JS(void, fiber_wasm_table_clear_slot, (int table_slot), {
-    var tbl = (typeof wasmTable !== 'undefined')
-                  ? wasmTable
-                  : (typeof __indirect_function_table !== 'undefined' ? __indirect_function_table : null);
-    if (tbl) tbl.set(table_slot, null);
-});
-
-EM_JS(double, fiber_wasm_now_ms, (),
-      { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); });
-// clang-format on
 
 namespace {
 
@@ -401,9 +341,12 @@ constexpr uint32_t kParamUtlbTags = 3;
 constexpr uint32_t kParamUtlbAddend = 4;
 constexpr uint32_t kParamFlags = 6;
 
-// Imported function indices
-constexpr uint32_t kFuncReadSlow = 0;
-constexpr uint32_t kFuncWriteSlow = 1;
+// Bit offsets within BasicBlockChainPrefix.
+constexpr uint32_t kChainInstCountShift = 32;
+constexpr uint32_t kChainHotCountShift = 48;
+constexpr uint32_t kOffChainHotCount = offsetof(BasicBlock, chain) + kChainHotCountShift / 8;
+constexpr uint64_t kChainValidMask = uint64_t{1} << 40;
+constexpr uint64_t kChainTargetMask = kChainValidMask | UINT32_MAX;
 
 // ============================================================================
 // Decoded Instruction Representation for Single-Block Compilation
@@ -1025,7 +968,7 @@ public:
         : state_(state), block_(block), ops_(ops), compiled_count_(compiled_count) {}
 
     bool Emit(std::vector<uint8_t>& out_wasm, bool& out_has_self_loop) {
-        w_.ResetAll(7);  // 7 HandlerFunc params
+        w_.ResetAll(kIA32HandlerParamCount);
 
         // 1. Pre-scan register touches, memory ops, and backward flag liveness
         uint8_t touched_mask = 0;
@@ -1237,8 +1180,8 @@ public:
                 w_.I32Const(-1);
                 w_.LocalGet(kParamFlags);
                 w_.I32ConstU(reinterpret_cast<uint32_t>(next_op));
-                w_.I32Load(0, 2);  // next_op->handler
-                w_.ReturnCallIndirect(0, 0);
+                w_.I32Load(offsetof(DecodedOp, handler), 2);
+                w_.ReturnCallIndirect(kHandlerTypeIndex, kDispatchTableIndex);
             }
         }
 
@@ -1517,7 +1460,7 @@ private:
         w_.I32ConstU(inst_eip);
         w_.LocalGet(addr_local);
         w_.I32Const(static_cast<int32_t>(size));
-        w_.Call(kFuncReadSlow);
+        w_.Call(kIA32ReadSlowFunctionIndex);
         w_.LocalTee(loc_tmp64_);
         w_.I64Const(32);
         w_.I64ShrU();
@@ -1617,7 +1560,7 @@ private:
         w_.LocalGet(addr_local);
         w_.LocalGet(val_local);
         w_.I32Const(static_cast<int32_t>(size));
-        w_.Call(kFuncWriteSlow);
+        w_.Call(kIA32WriteSlowFunctionIndex);
         w_.I32Eqz();
         PushIf();
         // Fault / SMC / yield: return instr_limit with exact pre-instruction state!
@@ -1715,7 +1658,7 @@ private:
         w_.I32ConstU(inst_eip);
         w_.LocalGet(addr_local);
         w_.I32Const(static_cast<int32_t>(size_arg));
-        w_.Call(kFuncReadSlow);
+        w_.Call(kIA32ReadSlowFunctionIndex);
         w_.LocalTee(loc_tmp64_);
         w_.I64Const(32);
         w_.I64ShrU();
@@ -1863,7 +1806,7 @@ private:
         w_.LocalGet(addr_local);
         w_.I32Const(0);
         w_.I32Const(8);
-        w_.Call(kFuncWriteSlow);
+        w_.Call(kIA32WriteSlowFunctionIndex);
         w_.I32Eqz();
         PushIf();
         w_.LocalGet(kParamLimit);
@@ -1890,7 +1833,7 @@ private:
         w_.LocalGet(src_xmm_local);
         w_.I32x4ExtractLane(lane);
         w_.I32Const(4);
-        w_.Call(kFuncWriteSlow);
+        w_.Call(kIA32WriteSlowFunctionIndex);
         w_.I32Eqz();
         PushIf();
         w_.LocalGet(kParamLimit);
@@ -1919,7 +1862,7 @@ private:
         w_.LocalGet(addr_local);
         w_.I32Const(0);
         w_.I32Const(static_cast<int32_t>(align16 ? (16u | 0x80u) : 16u));
-        w_.Call(kFuncWriteSlow);
+        w_.Call(kIA32WriteSlowFunctionIndex);
         w_.I32Eqz();
         PushIf();
         w_.LocalGet(kParamLimit);
@@ -2398,7 +2341,7 @@ private:
         w_.I32ConstU(branch_val);
         w_.LocalGet(kParamFlags);
         w_.I32ConstU(handler_idx);
-        w_.ReturnCallIndirect(0, 0);
+        w_.ReturnCallIndirect(kHandlerTypeIndex, kDispatchTableIndex);
     }
 
     // Emit block exit for either a constant `target_eip` (is_const_target=true) or dynamic target in `target_local`.
@@ -2477,22 +2420,22 @@ private:
         // next_block = (exit_op + link_slot)->payload (low 32 bits)
         const uint32_t exit_op_addr = reinterpret_cast<uint32_t>(exit_op);
         w_.I32ConstU(exit_op_addr);
-        w_.I32Load(link_slot * 16 + 8, 2);
+        w_.I32Load(link_slot * sizeof(DecodedOp) + offsetof(DecodedOp, payload), 2);
         w_.LocalTee(loc_tmp0_);  // loc_tmp0_ = next_block
 
         // Load 8-byte BasicBlockChainPrefix: low32=start_eip, bit 40=valid, bits 32..39=inst_count, bits 48..63=hot
-        w_.I64Load(0, 3);
+        w_.I64Load(offsetof(BasicBlock, chain), 3);
         w_.LocalTee(loc_tmp64_);
 
         // Check valid (bit 40) AND start_eip == target_eip in one 64-bit mask+compare!
-        w_.I64ConstU(0x00000100FFFFFFFFull);
+        w_.I64ConstU(kChainTargetMask);
         w_.I64And();
         if (is_const_target) {
-            w_.I64ConstU(0x0000010000000000ull | static_cast<uint64_t>(const_target_eip));
+            w_.I64ConstU(kChainValidMask | const_target_eip);
         } else {
             w_.LocalGet(target_local);
             w_.I64ExtendI32U();
-            w_.I64ConstU(0x0000010000000000ull);
+            w_.I64ConstU(kChainValidMask);
             w_.I64Or();
         }
         w_.I64Eq();
@@ -2500,7 +2443,7 @@ private:
         {
             // Check llvm_hot_count (bits 48..63)
             w_.LocalGet(loc_tmp64_);
-            w_.I64Const(48);
+            w_.I64Const(kChainHotCountShift);
             w_.I64ShrU();
             w_.I32WrapI64();
             w_.LocalTee(loc_tmp1_);
@@ -2516,7 +2459,7 @@ private:
                     w_.LocalGet(loc_tmp1_);
                     w_.I32Const(1);
                     w_.I32Sub();
-                    w_.I32Store16(6, 1);
+                    w_.I32Store16(kOffChainHotCount, 1);
                 }
                 w_.Else();
                 {
@@ -2527,7 +2470,7 @@ private:
                     PushIf();
                     w_.LocalGet(loc_tmp0_);
                     w_.I32Const(0);
-                    w_.I32Store16(6, 1);
+                    w_.I32Store16(kOffChainHotCount, 1);
                     w_.LocalGet(kParamState);
                     w_.LocalGet(loc_tmp0_);
                     w_.I32Store(kOffHotBlock, 2);
@@ -2545,17 +2488,17 @@ private:
             // instr_limit -= inst_count (bits 32..39)
             w_.LocalGet(kParamLimit);
             w_.LocalGet(loc_tmp64_);
-            w_.I64Const(32);
+            w_.I64Const(kChainInstCountShift);
             w_.I64ShrU();
-            w_.I64Const(0xFF);
+            w_.I64Const(UINT8_MAX);
             w_.I64And();
             w_.I64Sub();
             w_.LocalSet(kParamLimit);
 
-            // return_call_indirect next_block->entry(state, next_block + 32, instr_limit, utlb, -1, flags)
+            // Tail-call next_block->entry with its first decoded operation.
             w_.LocalGet(kParamState);
             w_.LocalGet(loc_tmp0_);
-            w_.I32Const(32);
+            w_.I32Const(offsetof(BasicBlock, slots));
             w_.I32Add();
             w_.LocalGet(kParamLimit);
             w_.LocalGet(kParamUtlbTags);
@@ -2563,8 +2506,8 @@ private:
             w_.I32Const(-1);
             w_.LocalGet(kParamFlags);
             w_.LocalGet(loc_tmp0_);
-            w_.I32Load(8, 2);  // next_block->entry
-            w_.ReturnCallIndirect(0, 0);
+            w_.I32Load(offsetof(BasicBlock, entry), 2);
+            w_.ReturnCallIndirect(kHandlerTypeIndex, kDispatchTableIndex);
         }
         PopStructured();
 
@@ -2584,7 +2527,7 @@ private:
             w_.LocalGet(target_local);
         w_.LocalGet(kParamFlags);
         w_.I32ConstU(slow_resolver_idx);
-        w_.ReturnCallIndirect(0, 0);
+        w_.ReturnCallIndirect(kHandlerTypeIndex, kDispatchTableIndex);
     }
 
     void EmitBlockExitConst(uint32_t target_eip, const DecodedOp* exit_op, uint32_t link_slot, uint32_t suffix_refund,

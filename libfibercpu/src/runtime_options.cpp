@@ -14,7 +14,7 @@
 #include <filesystem>
 #include "jit/llvm_block_jit.h"
 #endif
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || FIBERCPU_AARCH64_JIT
+#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
 #include "jit/executable_arena.h"
 #endif
 
@@ -220,7 +220,7 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
     }
 #else
     if (llvm_requested) return fail("Requested CPU options require the IA-32 LLVM JIT or the AArch64 direct JIT");
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_AARCH64_JIT
+#if FIBERCPU_DYNAMIC_OPERANDS || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
     if (shared.arena_bytes && !ExecutableArena::Shared(shared.arena_bytes))
         return fail("JitArenaSize conflicts with the existing arena or could not be allocated");
 #else

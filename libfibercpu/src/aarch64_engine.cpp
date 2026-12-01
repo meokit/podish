@@ -345,7 +345,9 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
         profile.record = ArmCapture::Record;
     }
 #if FIBERCPU_AARCH64_JIT
+#if !FIBERCPU_AARCH64_WASM_JIT
     memory.retain_region_context = flat && ArmDirectRegionEnabled(engine);
+#endif
     memory.track_jit_entries = flat;
     if (memory.track_jit_entries) {
         memory.observe_hot_block = [](void* opaque, aarch64::detail::BasicBlock& block) {

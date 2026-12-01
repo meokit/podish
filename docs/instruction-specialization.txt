@@ -231,6 +231,24 @@ The Wasm liveness pass models a memory fault as an exit before the
 instruction retires. It keeps incoming flags live across faultable reads
 and writes so a failed read-modify-write preserves the previous flags.
 
+WebAssembly JIT
+---------------
+Emscripten wasm32 builds enable the Wasm JIT for the guest architectures
+included in the build. FIBERCPU_ENABLE_WASM_JIT controls IA-32 and
+FIBERCPU_ENABLE_AARCH64_WASM_JIT controls AArch64. Both backends use named
+instructions from the vendored WABT opcode table at C++ compile time.
+The browser compiles the emitted modules using WebAssembly.Module and
+installs the handlers in the shared indirect function table.
+
+For AArch64, use -XX:JitMode=exact or -XX:JitMode=region together with the
+optional -XX:JitHotThreshold. The Wasm backend shares the integer, control,
+and memory Builder templates. It compiles address generation, immediate
+and shifted or extended Add/Sub, MOVN/MOVZ/MOVK, direct and conditional
+branches, and scalar offset loads and stores, including signed loads.
+Region mode can keep a block self-loop inside its generated Wasm function.
+A prefix tail-calls the original interpreter slot on a memory miss or an
+unsupported instruction.
+
 AArch64 direct JIT
 ------------------
 Enable FIBERCPU_ENABLE_AARCH64_JIT in CMake with Clang and the register

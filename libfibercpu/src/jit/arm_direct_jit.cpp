@@ -1,6 +1,7 @@
 #include "jit/arm_direct_jit.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bitset>
 #include <cstdio>
@@ -13,11 +14,16 @@
 #include "aarch64/decoder.h"
 #include "aarch64/dispatch.h"
 #include "aarch64/operation_binding.h"
+#if FIBERCPU_AARCH64_WASM_JIT
+#include "jit/arm_wasm_builder.h"
+#include "jit/wasm_runtime.h"
+#else
 #include "jit/arm_fast_prefix.h"
 #if FIBERCPU_AARCH64_JIT_X64
 #include "jit/arm_x64_builder.h"
 #endif
 #include "jit/page_region_selection.h"
+#endif
 #include "runtime_options.h"
 #include "state.h"
 
@@ -36,7 +42,7 @@ extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitLeave(A64_HANDLER_PAR
 
 namespace fiberish {
 
-#if !FIBERCPU_AARCH64_JIT_X64
+#if !FIBERCPU_AARCH64_JIT_X64 && !FIBERCPU_AARCH64_WASM_JIT
 static_assert(arm_jit::kFastArmPrefixSupported, "AArch64 JIT requires the native arm64 handler ABI");
 #endif
 
@@ -56,21 +62,108 @@ void TraceFastCode(uint64_t pc, uintptr_t address, size_t bytes, size_t members)
         std::fprintf(trace, "arm_fast_code,%llu,%llu,%zu,%zu\n", static_cast<unsigned long long>(pc),
                      static_cast<unsigned long long>(address), bytes, members);
 }
+
+#if FIBERCPU_AARCH64_WASM_JIT
+namespace {
+
+using aarch64::detail::BasicBlock;
+using aarch64::detail::HandlerFunc;
+
+struct ArmWasmTable {
+    std::array<int, 1024> free_slots;
+    size_t free_count = 0;
+    bool initialized = false;
+
+    int Acquire() {
+        if (!initialized) {
+            initialized = true;
+            const auto count = int(free_slots.size());
+            const int base = fiber_wasm_table_pool_grow(count);
+            if (base >= 0) {
+                for (int i = 0; i < count; ++i) free_slots[i] = base + count - i - 1;
+                free_count = free_slots.size();
+            }
+        }
+        return free_count ? free_slots[--free_count] : -1;
+    }
+
+    void Release(int slot) {
+        fiber_wasm_table_clear_slot(slot);
+        free_slots[free_count++] = slot;
+    }
+};
+
+ArmWasmTable& ArmTable() {
+    static ArmWasmTable table{};
+    return table;
+}
+
+class ArmWasmArena {
+    struct Entry {
+        BasicBlock* block;
+        int slot;
+    };
+    std::vector<Entry> entries_;
+    size_t next_victim_ = 0;
+
+public:
+    ~ArmWasmArena() {
+        for (const auto& entry : entries_) ArmTable().Release(entry.slot);
+    }
+
+    HandlerFunc Compile(BasicBlock& block, bool region) {
+        const auto bytes = CompileArmWasmBlock(block, &aarch64::detail::FiberArmJitLeave, {}, region);
+        if (bytes.empty()) return nullptr;
+        int slot = ArmTable().Acquire();
+        auto victim = entries_.end();
+        if (slot < 0) {
+            if (entries_.empty()) return nullptr;
+            victim = std::ranges::find_if(entries_, [](const Entry& entry) { return !entry.block->IsValid(); });
+            if (victim == entries_.end()) victim = entries_.begin() + (next_victim_++ % entries_.size());
+            slot = victim->slot;
+        }
+        if (!fiber_wasm_compile_and_install(slot, bytes.data(), int(bytes.size()))) {
+            if (victim == entries_.end()) ArmTable().Release(slot);
+            return nullptr;
+        }
+        // Publication takes place after the threaded invocation returns.
+        if (victim != entries_.end()) {
+            auto& old = *victim->block;
+            old.header.entry = old.FirstOp()->handler;
+            old.flags &= ~BasicBlock::FastJitFlag;
+            old.header.chain.jit_hot_count = 64;
+            *victim = {&block, slot};
+        } else {
+            entries_.push_back({&block, slot});
+        }
+        TraceFastCode(block.start_pc(), uintptr_t(slot), bytes.size(), 1);
+        return reinterpret_cast<HandlerFunc>(uintptr_t(slot));
+    }
+};
+
+}  // namespace
+#endif
 }  // namespace arm_jit
 
 struct ArmDirectJit {
-#if FIBERCPU_AARCH64_JIT_X64
+#if FIBERCPU_AARCH64_WASM_JIT
+    arm_jit::ArmWasmArena arena;
+#elif FIBERCPU_AARCH64_JIT_X64
     arm_jit::X64ArmArena arena;
 #else
     arm_jit::FastArmArena arena;
 #endif
+#if !FIBERCPU_AARCH64_WASM_JIT
     std::unordered_map<uint64_t, unsigned> region_attempts;
+#endif
 };
 
 namespace {
 using ArmBlock = aarch64::detail::BasicBlock;
+#if !FIBERCPU_AARCH64_WASM_JIT
 using ArmRegionStamp = mem::Mmu::ArmPageRegionStamp;
 using ArmRegionEntry = mem::CodeCacheState::ArmBlocks::RegionEntry;
+#endif
 using namespace aarch64;
 using namespace aarch64::detail;
 
@@ -100,6 +193,7 @@ bool CanCompileMemory([[maybe_unused]] const EmuState& engine) {
 #endif
 }
 
+#if !FIBERCPU_AARCH64_WASM_JIT
 struct CapturedRegion {
     ArmRegionStamp stamp;
     std::vector<ArmRegionEntry> entries;
@@ -254,6 +348,7 @@ bool TryFastRegion(ArmDirectJit& jit, EmuState& engine, ArmBlock& block) {
         std::fprintf(trace, "arm_region_install,%llu,%zu\n", static_cast<unsigned long long>(page), code.size());
     return true;
 }
+#endif
 
 }  // namespace
 
@@ -268,7 +363,7 @@ bool ArmDirectRegionEnabled(const EmuState& engine) {
 }
 
 bool ArmDirectSharedEnabled() {
-#if FIBERCPU_AARCH64_JIT_X64
+#if FIBERCPU_AARCH64_JIT_X64 || FIBERCPU_AARCH64_WASM_JIT
     return false;
 #else
     return arm_jit::FastArmSharedEnabled();
@@ -287,12 +382,14 @@ void ObserveArmDirectHotBlock(EmuState& engine, ArmBlock& block) {
     auto& jit = engine.mmu.code_cache().arm_direct_jit;
     if (!jit) jit = std::make_shared<ArmDirectJit>();
     const bool region = ArmDirectRegionEnabled(engine);
+#if !FIBERCPU_AARCH64_WASM_JIT
     if (region && arm_jit::FastArmRegionEnabled() && TryFastRegion(*jit, engine, block)) {
         TraceInstall(engine);
         return;
     }
+#endif
     if (block.flags & ArmBlock::FastJitFlag) return;
-#if FIBERCPU_AARCH64_JIT_X64
+#if FIBERCPU_AARCH64_JIT_X64 || FIBERCPU_AARCH64_WASM_JIT
     const auto entry = jit->arena.Compile(block, region);
 #else
     const auto entry = arm_jit::FastArmSharedCodeEnabled() ? arm_jit::SharedPrefixes().Find(block, region, true)
@@ -312,7 +409,7 @@ void InitializeArmDirectBlock(EmuState& engine, ArmBlock& block) {
     if (!engine.mmu.arm_block_can_compile(block.start_pc() & ~PageMask, block.executable_page)) return;
 #endif
     if (CanCompile(block.Word(0))) block.header.chain.jit_hot_count = HotThreshold(engine);
-#if !FIBERCPU_AARCH64_JIT_X64
+#if !FIBERCPU_AARCH64_JIT_X64 && !FIBERCPU_AARCH64_WASM_JIT
     if (arm_jit::FastArmSharedCodeEnabled()) {
         if (auto entry = arm_jit::SharedPrefixes().Find(block, ArmDirectRegionEnabled(engine), false)) {
             block.header.entry = entry;

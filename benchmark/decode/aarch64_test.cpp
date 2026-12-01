@@ -999,7 +999,7 @@ bool BroaderPartialImmediateOperands() {
     const auto tag = ArmPageTag(Data);
     tlb.read_tlb[tag & fiberish::mem::TLB_INDEX_MASK] = tlb.write_tlb[tag & fiberish::mem::TLB_INDEX_MASK] = {
         fiberish::mem::PackMicroTlbTags(tag, tag),
-        reinterpret_cast<uintptr_t>(backing.data.data() + Page) - Data,
+        reinterpret_cast<uintptr_t>(backing.data.data() + Page) - static_cast<uintptr_t>(Data),
     };
     auto memory = backing.Callbacks();
     memory.data_tlb = &tlb;
@@ -1062,7 +1062,7 @@ bool PartialImmediatePairs() {
     const auto tag = ArmPageTag(Data);
     tlb.read_tlb[tag & fiberish::mem::TLB_INDEX_MASK] = {
         fiberish::mem::PackMicroTlbTags(tag, fiberish::mem::kInvalidMicroTlbTag),
-        reinterpret_cast<uintptr_t>(backing.data.data() + Page) - Data,
+        reinterpret_cast<uintptr_t>(backing.data.data() + Page) - static_cast<uintptr_t>(Data),
     };
     memory.data_tlb = &tlb;
     for (unsigned offset : {6u, 11u}) {
@@ -1172,7 +1172,7 @@ bool StackTransferAfterSpUpdate() {
     const auto index = tag & fiberish::mem::TLB_INDEX_MASK;
     tlb.read_tlb[index] = tlb.write_tlb[index] = {
         fiberish::mem::PackMicroTlbTags(tag, tag),
-        reinterpret_cast<uintptr_t>(data.data()) - Data,
+        reinterpret_cast<uintptr_t>(data.data()) - static_cast<uintptr_t>(Data),
     };
     auto memory = backing.Callbacks();
     memory.data_tlb = &tlb;
@@ -1335,7 +1335,7 @@ bool PinFreeDispatchKeepsLivePins() {
     fiberish::mem::SoftTlb tlb;
     tlb.read_tlb[(Data >> fiberish::mem::PAGE_SHIFT) & fiberish::mem::TLB_INDEX_MASK] = {
         fiberish::mem::PackMicroTlbTags(ArmPageTag(Data), fiberish::mem::kInvalidMicroTlbTag),
-        reinterpret_cast<uintptr_t>(host_data.data()) - Data,
+        reinterpret_cast<uintptr_t>(host_data.data()) - static_cast<uintptr_t>(Data),
     };
     for (const auto address : {Data, Data + Page}) {
         for (bool tlb_hit : {false, true}) {
@@ -2345,7 +2345,7 @@ bool CompactOperandDispatch() {
         const auto tag = ArmPageTag(Data);
         tlb.write_tlb[tag & fiberish::mem::TLB_INDEX_MASK] = {
             fiberish::mem::PackMicroTlbTags(fiberish::mem::kInvalidMicroTlbTag, tag),
-            reinterpret_cast<uintptr_t>(backing.data.data() + Page) - Data,
+            reinterpret_cast<uintptr_t>(backing.data.data() + Page) - static_cast<uintptr_t>(Data),
         };
         memory.data_tlb = &tlb;
         State state{};
@@ -2441,7 +2441,7 @@ bool CompactLiteralOperands() {
         const auto tag = ArmPageTag(Base);
         tlb.read_tlb[tag & fiberish::mem::TLB_INDEX_MASK] = {
             fiberish::mem::PackMicroTlbTags(tag, fiberish::mem::kInvalidMicroTlbTag),
-            reinterpret_cast<uintptr_t>(backing.data.data()) - Base,
+            reinterpret_cast<uintptr_t>(backing.data.data()) - static_cast<uintptr_t>(Base),
         };
         memory.data_tlb = &tlb;
         State state;

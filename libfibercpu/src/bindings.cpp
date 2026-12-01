@@ -20,7 +20,7 @@
 #if FIBERCPU_BLOCK_COMPILATION
 #include "jit/block_recipe.h"
 #endif
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || FIBERCPU_AARCH64_JIT
+#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
 #include "jit/executable_arena.h"
 #endif
 #if FIBERCPU_LLVM_JIT
@@ -1872,7 +1872,7 @@ int X86_ConfigureCodeCache(EmuState* state, uint64_t block_bytes, uint64_t arena
     auto* core = state->mmu.core_handle();
     if (!core || core->IsExecutionActive() || state->mmu.code_cache().requested_block_bytes) return 0;
     if (arena_bytes) {
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || FIBERCPU_AARCH64_JIT
+#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
         if (!ExecutableArena::Shared(static_cast<size_t>(arena_bytes))) return 0;
 #else
         return 0;
@@ -1940,7 +1940,7 @@ void X86_ResetTlbStats(EmuState* state) {
 int X86_DumpStats(EmuState* state, char* buffer, size_t buffer_size) {
     if (!state || !buffer || buffer_size == 0) return -1;
     const auto& code_cache = state->mmu.code_cache();
-#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || FIBERCPU_AARCH64_JIT
+#if FIBERCPU_DYNAMIC_OPERANDS || FIBERCPU_LLVM_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
     const auto arena = ExecutableArena::SharedUsage();
 #else
     constexpr struct {
