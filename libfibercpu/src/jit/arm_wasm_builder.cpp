@@ -9,8 +9,9 @@
 #include "aarch64/block_operands.h"
 #include "aarch64/builder_integer.h"
 #include "aarch64/builder_memory.h"
+#include "aarch64/builder_primitives.h"
 #include "aarch64/decoder.h"
-#include "aarch64/integer.h"
+#include "aarch64/flag_liveness.h"
 #include "jit/wasm_builder.h"
 #include "mem/tlb.h"
 
@@ -42,8 +43,12 @@ class BlockEmitter {
     HandlerFunc leave_;
     WasmCodeEmitter w_;
     bool self_loop_;
-    std::array<uint32_t, 24> temporaries_{};
-    unsigned used_ = 0, allocated_ = 0;
+    std::array<uint32_t, 32> registers_{};
+    uint32_t initialized_ = 0;
+    uint32_t dirty_ = 0;
+    uint32_t memory_address_ = 0;
+    std::vector<uint32_t> temporaries_;
+    unsigned used_ = 0;
 
     static bool HasSelfLoop(const BasicBlock& block) {
         for (auto* op = block.FirstOp(); op != block.Sentinel(); op = op->NextOp()) {
@@ -59,9 +64,43 @@ class BlockEmitter {
         return reg == 31 ? offsetof(State, sp) : offsetof(State, x) + reg * sizeof(uint64_t);
     }
 
+    uint32_t RegisterLocal(unsigned reg) {
+        auto& local = registers_[reg];
+        if (!local) local = w_.AddLocal(ValType::I64);
+        return local;
+    }
+
+    uint32_t ReadRegister(unsigned reg) {
+        const auto local = RegisterLocal(reg);
+        const auto bit = uint32_t{1} << reg;
+        // A first-touch load must dominate later reads on every continuing path.
+        if (!(initialized_ & bit)) {
+            w_.LocalGet(Cpu);
+            w_.I64Load(RegisterOffset(reg), 3);
+            w_.LocalSet(local);
+            initialized_ |= bit;
+        }
+        return local;
+    }
+
+    void WriteRegister(unsigned reg) {
+        w_.LocalSet(RegisterLocal(reg));
+        const auto bit = uint32_t{1} << reg;
+        initialized_ |= bit;
+        dirty_ |= bit;
+    }
+
+    void FlushRegisters(uint32_t dirty) {
+        for (; dirty; dirty &= dirty - 1) {
+            const auto reg = std::countr_zero(dirty);
+            w_.LocalGet(Cpu);
+            w_.LocalGet(registers_[reg]);
+            w_.I64Store(RegisterOffset(reg), 3);
+        }
+    }
+
     uint32_t ReserveTemp() {
-        assert(used_ < temporaries_.size());
-        if (used_ == allocated_) temporaries_[allocated_++] = w_.AddLocal(ValType::I64);
+        if (used_ == temporaries_.size()) temporaries_.push_back(w_.AddLocal(ValType::I64));
         return temporaries_[used_++];
     }
 
@@ -77,12 +116,10 @@ class BlockEmitter {
                 w_.I64ConstU(value.data);
                 break;
             case Value::Kind::Register:
-                w_.LocalGet(Cpu);
+                w_.LocalGet(ReadRegister(value.data));
                 if (value.narrow) {
-                    w_.I32Load(RegisterOffset(value.data), 2);
+                    w_.I32WrapI64();
                     w_.I64ExtendI32U();
-                } else {
-                    w_.I64Load(RegisterOffset(value.data), 3);
                 }
                 break;
             case Value::Kind::Local:
@@ -101,8 +138,8 @@ class BlockEmitter {
                 w_.I32ConstU(value.data);
                 break;
             case Value::Kind::Register:
-                w_.LocalGet(Cpu);
-                w_.I32Load(RegisterOffset(value.data), 2);
+                w_.LocalGet(ReadRegister(value.data));
+                w_.I32WrapI64();
                 break;
             case Value::Kind::Local:
                 w_.LocalGet(value.data);
@@ -149,7 +186,8 @@ class BlockEmitter {
         w_.LocalGet(Nzcv);
     }
 
-    void Replay(const DecodedOp* op) {
+    void Replay(const DecodedOp* op, uint32_t dirty) {
+        FlushRegisters(dirty);
         const auto offset = reinterpret_cast<uintptr_t>(op) - reinterpret_cast<uintptr_t>(block_.FirstOp());
         if (offset) {
             w_.LocalGet(Slot);
@@ -159,6 +197,7 @@ class BlockEmitter {
         }
         // The caller precharged the whole block. The interpreter's handler
         // refunds the unretired suffix on a fault using the original ordinal.
+        // NZCV travels in the handler ABI. No Wasm locals survive the replay.
         TailArgs();
         w_.LocalGet(Slot);
         w_.I32Load(offsetof(DecodedOp, handler), 2);
@@ -166,6 +205,9 @@ class BlockEmitter {
     }
 
     void Transfer(uint64_t target, unsigned refund, unsigned nested_ifs) {
+        // The loop header runs first-touch loads again. On an early exit in a
+        // later iteration, registers untouched in that iteration are in State.
+        FlushRegisters(dirty_);
         if (refund) ChangeLimit(refund);
         if (self_loop_ && target == block_.start_pc()) {
             // This is the same test used by threaded block links. An exact
@@ -189,7 +231,7 @@ class BlockEmitter {
     // ARM carry is the absence of a borrow for subtraction. The operands and
     // result are zero-extended for W operations, so the unsigned 64-bit
     // compares also implement the 32-bit carry tests.
-    void PackArithmeticFlags(Value left, Value right, Value result, unsigned width, bool subtract) {
+    Value PackArithmeticFlags(Value left, Value right, Value result, unsigned width, bool subtract) {
         const auto push_flag = [&](unsigned bit) {
             w_.I32ConstU(bit);
             w_.I32Shl();
@@ -227,35 +269,36 @@ class BlockEmitter {
         w_.I32WrapI64();
         push_flag(28);
         w_.I32Or();
-        w_.LocalSet(Nzcv);
+        w_.I64ExtendI32U();
+        return Save64(true);
     }
 
-    void TestCondition(unsigned condition) {
+    void TestCondition(Value flags, unsigned condition) {
         constexpr std::array masks{aarch64::detail::Zero, Carry, Negative, Overflow};
         const auto group = condition >> 1;
         bool invert = (condition & 1) != 0;
         if (group < masks.size()) {
-            w_.LocalGet(Nzcv);
+            Push32(flags);
             w_.I32ConstU(masks[group]);
             w_.I32And();
             w_.I32Eqz();
             invert = !invert;
         } else if (group == 4) {
-            w_.LocalGet(Nzcv);
+            Push32(flags);
             w_.I32ConstU(Carry | aarch64::detail::Zero);
             w_.I32And();
             w_.I32ConstU(Carry);
             w_.I32Eq();
         } else {
-            w_.LocalGet(Nzcv);
-            w_.LocalGet(Nzcv);
+            Push32(flags);
+            Push32(flags);
             w_.I32Const(3);
             w_.I32ShrU();
             w_.I32Xor();
             w_.I32ConstU(Overflow);
             w_.I32And();
             if (group == 6) {
-                w_.LocalGet(Nzcv);
+                Push32(flags);
                 w_.I32ConstU(aarch64::detail::Zero);
                 w_.I32And();
                 w_.I32Or();
@@ -265,17 +308,82 @@ class BlockEmitter {
         if (invert) w_.I32Eqz();
     }
 
-    bool Memory(const DecodedInstruction& op, const DecodedOp* slot) {
-        if ((op.word & (1u << 26)) || op.mode != Offset || op.operation > LoadSigned32 || !slot->Has(RetainsPage))
-            return false;
+    static Value Gpr(unsigned reg, bool sp = false) {
+        return reg == 31 && !sp ? Constant(0) : Value{Value::Kind::Register, reg};
+    }
+
+    static bool CanEmitMemory(const DecodedInstruction& op) {
+        if ((op.word & (1u << 26)) || op.operation > LoadSigned32) return false;
+        switch (op.kind) {
+            case Kind::LoadStoreRegister:
+                return true;
+            case Kind::LoadStorePair:
+                return op.mode == 2;  // Pair offset (no base writeback).
+            default:
+                return op.mode == Offset;
+        }
+    }
+
+    void MemoryTransfer(const DecodedInstruction& op, unsigned reg, unsigned offset) {
         auto& w = w_;
+        const unsigned bytes = op.width / 8;
+        w.LocalGet(memory_address_);
+        if (op.operation == Store) {
+            if (bytes == 8) {
+                Push64(Gpr(reg));
+                w.I64Store(offset);
+            } else {
+                Push32(Gpr(reg));
+                if (bytes == 1)
+                    w.I32Store8(offset);
+                else if (bytes == 2)
+                    w.I32Store16(offset);
+                else
+                    w.I32Store(offset);
+            }
+            return;
+        }
+
+        const bool sign = op.operation >= LoadSigned64;
+        if (bytes == 1) {
+            if (sign)
+                w.I32Load8S(offset);
+            else
+                w.I32Load8U(offset);
+        } else if (bytes == 2) {
+            if (sign)
+                w.I32Load16S(offset);
+            else
+                w.I32Load16U(offset);
+        } else if (bytes == 4) {
+            w.I32Load(offset);
+        } else {
+            w.I64Load(offset);
+        }
+        if (reg == 31) {
+            w.Drop();
+        } else {
+            if (op.operation == LoadSigned64)
+                w.I64ExtendI32S();
+            else if (bytes != 8)
+                w.I64ExtendI32U();
+            WriteRegister(reg);
+        }
+    }
+
+    template <Kind kind>
+    void Memory(const DecodedInstruction& op, const DecodedOp* slot) {
+        constexpr bool pair = kind == Kind::LoadStorePair;
+        const auto replay_dirty = dirty_;
+        auto& w = w_;
+        if (!memory_address_) memory_address_ = w.AddLocal(ValType::I32);
         w.Block();  // Completed access continues at the next decoded operation.
         w.Block();  // All failed checks reach one interpreter replay.
 
         const bool write = op.operation == Store;
-        const bool sign = op.operation >= LoadSigned64;
         const unsigned bytes = op.width / 8;
-        const Value base{Value::Kind::Register, op.rn};
+        const unsigned span = pair ? bytes * 2 : bytes;
+        const auto base = Gpr(op.rn, true);
         if (op.rn == 31) {
             Push32(base);
             w.I32Const(15);
@@ -288,10 +396,25 @@ class BlockEmitter {
             w.BrIf(0);
         }
 
-        // The flat TLB only covers low guest addresses. Check the whole
-        // transfer and the write permission before touching guest memory.
+        // Probe the whole span before either element of a pair becomes visible.
         Push64(base);
-        if (op.immediate) {
+        if constexpr (kind == Kind::LoadStoreRegister) {
+            const auto index = Gpr(op.rm);
+            if ((op.mode & 3) == 3) {
+                Push64(index);
+            } else {
+                Push32(index);
+                if (op.mode & 4)
+                    w.I64ExtendI32S();
+                else
+                    w.I64ExtendI32U();
+            }
+            if (op.shift) {
+                w.I64ConstU(op.shift);
+                w.I64Shl();
+            }
+            w.I64Add();
+        } else if (op.immediate) {
             w.I64ConstU(op.immediate);
             w.I64Add();
         }
@@ -300,23 +423,21 @@ class BlockEmitter {
         w.I64ConstU(UINT32_MAX);
         w.I64GtU();
         w.BrIf(0);
-        if (bytes > 1) {
+        if (span > 1) {
             Push32(guest);
             w.I32ConstU(PageMask);
             w.I32And();
-            w.I32ConstU(PageBytes - bytes);
+            w.I32ConstU(PageBytes - span);
             w.I32GtU();
             w.BrIf(0);
         }
 
         w.LocalGet(Cpu);
         w.I32Load(offsetof(State, arm_flat_tlb), 2);
-        w.I64ExtendI32U();
-        const auto table = Save64();
-        Push32(table);
+        w.LocalTee(memory_address_);
         w.I32Eqz();
         w.BrIf(0);
-        Push32(table);
+        w.LocalGet(memory_address_);
         Push32(guest);
         w.I32Const(mem::PAGE_SHIFT);
         w.I32ShrU();
@@ -325,61 +446,20 @@ class BlockEmitter {
         w.I32Add();
         constexpr auto WriteTableOffset = mem::ArmFlatTlb::PageCount * sizeof(uint32_t);
         w.I32Load(write ? WriteTableOffset : 0, 2);
-        w.I64ExtendI32U();
-        const auto addend = Save64();
-        Push32(addend);
+        w.LocalTee(memory_address_);
         w.I32Eqz();
         w.BrIf(0);
-
-        if (!write && op.rd != 31) w.LocalGet(Cpu);
-        Push32(addend);
+        w.LocalGet(memory_address_);
         Push32(guest);
         w.I32Add();
-        if (write) {
-            const auto source = op.rd == 31 ? Constant(0) : Value{Value::Kind::Register, op.rd};
-            if (bytes == 8) {
-                Push64(source);
-                w.I64Store();
-            } else {
-                Push32(source);
-                if (bytes == 1)
-                    w.I32Store8();
-                else if (bytes == 2)
-                    w.I32Store16();
-                else
-                    w.I32Store();
-            }
-        } else {
-            if (bytes == 1) {
-                if (sign)
-                    w.I32Load8S();
-                else
-                    w.I32Load8U();
-            } else if (bytes == 2) {
-                if (sign)
-                    w.I32Load16S();
-                else
-                    w.I32Load16U();
-            } else if (bytes == 4) {
-                w.I32Load();
-            } else {
-                w.I64Load();
-            }
-            if (op.rd == 31) {
-                w.Drop();
-            } else {
-                if (op.operation == LoadSigned64)
-                    w.I64ExtendI32S();
-                else if (bytes != 8)
-                    w.I64ExtendI32U();
-                w.I64Store(RegisterOffset(op.rd), 3);
-            }
-        }
+        w.LocalSet(memory_address_);
+        MemoryTransfer(op, op.rd, 0);
+        if constexpr (pair) MemoryTransfer(op, op.ra, bytes);
+
         w.Br(1);
         w.End();
-        Replay(slot);
+        Replay(slot, replay_dirty);
         w.End();
-        return true;
     }
 
     struct Builder {
@@ -387,6 +467,7 @@ class BlockEmitter {
         const DecodedOp* slot;
         const DecodedInstruction& op;
         bool terminal = false;
+        Value flags{Value::Kind::Flags};
 
         static Value constant(uint64_t value) { return Constant(value); }
 
@@ -418,30 +499,29 @@ class BlockEmitter {
             __builtin_unreachable();
         }
 
-        static Value read_gpr(Value reg, Value sp) {
-            if (reg.Immediate() == 31 && !sp.Immediate()) return constant(0);
-            return {Value::Kind::Register, reg.Immediate()};
-        }
+        static Value read_gpr(Value reg, Value sp) { return Gpr(reg.Immediate(), sp.Immediate()); }
 
         void write_gpr(Value reg, Value sp, Value value) {
             if (reg.Immediate() == 31 && !sp.Immediate()) return;
             if (value.kind == Value::Kind::Register && value.data == reg.Immediate() && !value.narrow) return;
-            auto& w = e.w_;
-            w.LocalGet(Cpu);
             e.Push64(value);
-            w.I64Store(RegisterOffset(reg.Immediate()), 3);
+            e.WriteRegister(reg.Immediate());
         }
 
-        static Value read_nzcv() { return {Value::Kind::Flags}; }
-        void write_nzcv(Value value) {
-            if (value.kind == Value::Kind::Flags) return;
-            e.Push32(value);
+        // Keep the incoming flags available while CCMP selects between the
+        // arithmetic flags and its immediate based on the old condition.
+        Value read_nzcv() const { return flags; }
+        void write_nzcv(Value value) { flags = value; }
+
+        void CommitFlags() {
+            if (flags.kind == Value::Kind::Flags) return;
+            e.Push32(flags);
             e.w_.LocalSet(Nzcv);
         }
 
-        Value test_condition(Value, Value condition) {
+        Value test_condition(Value flags, Value condition) {
             if (condition.Immediate() >= 14) return constant(1);
-            e.TestCondition(condition.Immediate());
+            e.TestCondition(flags, condition.Immediate());
             e.w_.I64ExtendI32U();
             return e.Save64(true);
         }
@@ -469,15 +549,6 @@ class BlockEmitter {
             auto& w = e.w_;
             const auto bits = unsigned(width.Immediate());
             const bool sub = subtract.Immediate();
-            const bool update = live_flags && set_flags.Immediate();
-            if (update && left.kind != Value::Kind::Constant) {
-                e.Push64(left);
-                left = e.Save64();
-            }
-            if (update && right.kind != Value::Kind::Constant && right.kind != Value::Kind::Local) {
-                e.Push64(right);
-                right = e.Save64();
-            }
             if (bits == 32) {
                 e.Push32(left);
                 e.Push32(right);
@@ -495,7 +566,9 @@ class BlockEmitter {
                     w.I64Add();
             }
             const auto result = e.Save64(bits == 32);
-            if (update) e.PackArithmeticFlags(left, right, result, bits, sub);
+            if constexpr (live_flags) {
+                if (set_flags.Immediate()) write_nzcv(e.PackArithmeticFlags(left, right, result, bits, sub));
+            }
             return result;
         }
 
@@ -523,6 +596,9 @@ class BlockEmitter {
 
         Value eq(Value a, Value b) { return e.BinaryCompare(a, b, true); }
         Value ne(Value a, Value b) { return e.BinaryCompare(a, b, false); }
+        Value ule(Value a, Value b) {
+            return e.Compare<&WasmCodeEmitter::I64LeU>(a, b, [](auto x, auto y) { return x <= y; });
+        }
         Value add(Value a, Value b) {
             return e.Binary<&WasmCodeEmitter::I64Add>(a, b, [](auto x, auto y) { return x + y; });
         }
@@ -557,6 +633,85 @@ class BlockEmitter {
         }
         Value bit_not(Value value) { return bit_xor(value, constant(UINT64_MAX)); }
 
+        Value clz(Value value) {
+            if (value.kind == Value::Kind::Constant) return constant(std::countl_zero(value.data));
+            e.Push64(value);
+            e.w_.I64Clz();
+            return e.Save64(true);
+        }
+
+        Value mul(Value a, Value b) {
+            return e.Binary<&WasmCodeEmitter::I64Mul>(a, b, [](auto x, auto y) { return x * y; });
+        }
+
+        Value umulh(Value a, Value b) {
+            if (a.kind == Value::Kind::Constant && b.kind == Value::Kind::Constant)
+                return constant(BuilderUMulHigh(a.data, b.data));
+            const auto half = constant(32);
+            const auto mask = constant(UINT32_MAX);
+            const auto alo = bit_and(a, mask), ahi = lsr(a, half);
+            const auto blo = bit_and(b, mask), bhi = lsr(b, half);
+            const auto low = mul(alo, blo);
+            const auto mid_left = add(mul(ahi, blo), lsr(low, half));
+            const auto mid_right = add(mul(alo, bhi), bit_and(mid_left, mask));
+            return add(add(mul(ahi, bhi), lsr(mid_left, half)), lsr(mid_right, half));
+        }
+
+        Value smulh(Value a, Value b) {
+            if (a.kind == Value::Kind::Constant && b.kind == Value::Kind::Constant)
+                return constant(BuilderSMulHigh(a.data, b.data));
+            const auto high = umulh(a, b);
+            const auto borrow_a = bit_and(asr(a, constant(63)), b);
+            const auto borrow_b = bit_and(asr(b, constant(63)), a);
+            return sub(sub(high, borrow_a), borrow_b);
+        }
+
+        Value data_two_source(Value left, Value right, Value operation, Value width) {
+            const auto which = operation.Immediate();
+            if (which >= 8) return shift(left, constant(which - 8), right, width);
+
+            // Wasm division traps on zero and signed overflow. For a signed
+            // divisor of -1, wrapping negation also handles INT64_MIN.
+            const bool is_signed = which == 3;
+            if (is_signed && width.Immediate() == 32) {
+                e.Push32(left);
+                e.w_.I64ExtendI32S();
+                left = e.Save64();
+                e.Push32(right);
+                e.w_.I64ExtendI32S();
+                right = e.Save64();
+            }
+            // A zero divisor can skip the actual division, but later
+            // instructions still use the same register cache.
+            if (left.kind == Value::Kind::Register) e.ReadRegister(left.data);
+            auto& w = e.w_;
+            e.Push64(right);
+            w.I64Eqz();
+            w.If(ValType::I64);
+            w.I64Const(0);
+            w.Else();
+            if (is_signed) {
+                e.Push64(right);
+                w.I64Const(-1);
+                w.I64Eq();
+                w.If(ValType::I64);
+                w.I64Const(0);
+                e.Push64(left);
+                w.I64Sub();
+                w.Else();
+            }
+            e.Push64(left);
+            e.Push64(right);
+            if (is_signed) {
+                w.I64DivS();
+                w.End();
+            } else {
+                w.I64DivU();
+            }
+            w.End();
+            return e.Save64();
+        }
+
         Value select(Value predicate, Value yes, Value no) {
             if (predicate.kind == Value::Kind::Constant) return predicate.data ? yes : no;
             e.Push64(yes);
@@ -567,9 +722,8 @@ class BlockEmitter {
         }
 
         template <Kind kind>
-        bool memory() {
-            static_assert(kind == Kind::LoadStoreImmediate);
-            return e.Memory(op, slot);
+        void memory() {
+            e.Memory<kind>(op, slot);
         }
     };
 
@@ -578,62 +732,118 @@ class BlockEmitter {
         return Compare<&WasmCodeEmitter::I64Ne>(a, b, [](auto x, auto y) { return x != y; });
     }
 
-    bool EmitBody() {
-        bool emitted = false;
-        for (auto* slot = block_.FirstOp(); slot != block_.Sentinel(); slot = slot->NextOp()) {
+    using EmitFn = void (*)(Builder&, bool);
+
+    template <Kind kind>
+    static void Emit(Builder& b, bool dead_flags) {
+        if constexpr (HasBuilderControl(kind)) {
+            BuildControl<kind>(b);
+        } else if constexpr (HasBuilderMemory(kind)) {
+            BuildMemory<kind>(b);
+        } else if constexpr (kind == Kind::AddSubImmediate || kind == Kind::AddSubShifted ||
+                             kind == Kind::AddSubExtended || kind == Kind::LogicalImmediate ||
+                             kind == Kind::LogicalShifted || kind == Kind::ConditionalCompare) {
+            if (dead_flags)
+                BuildInteger<kind, true>(b);
+            else
+                BuildInteger<kind, false>(b);
+        } else {
+            BuildInteger<kind, false>(b);
+        }
+    }
+
+    static EmitFn FindEmitter(const DecodedInstruction& op) {
+        switch (op.kind) {
+            case Kind::Address:
+                return &Emit<Kind::Address>;
+            case Kind::AddSubImmediate:
+                return &Emit<Kind::AddSubImmediate>;
+            case Kind::AddSubShifted:
+                return &Emit<Kind::AddSubShifted>;
+            case Kind::AddSubExtended:
+                return &Emit<Kind::AddSubExtended>;
+            case Kind::LogicalImmediate:
+                return &Emit<Kind::LogicalImmediate>;
+            case Kind::LogicalShifted:
+                return &Emit<Kind::LogicalShifted>;
+            case Kind::MoveWide:
+                return &Emit<Kind::MoveWide>;
+            case Kind::Bitfield:
+                return &Emit<Kind::Bitfield>;
+            case Kind::Extract:
+                return &Emit<Kind::Extract>;
+            case Kind::DataOneSource:
+                return &Emit<Kind::DataOneSource>;
+            case Kind::DataTwoSource:
+                return op.operation < 16 ? &Emit<Kind::DataTwoSource> : nullptr;  // No CRC yet.
+            case Kind::Multiply:
+                return &Emit<Kind::Multiply>;
+            case Kind::ConditionalSelect:
+                return &Emit<Kind::ConditionalSelect>;
+            case Kind::ConditionalCompare:
+                return &Emit<Kind::ConditionalCompare>;
+            case Kind::BranchImmediate:
+                return &Emit<Kind::BranchImmediate>;
+            case Kind::BranchCondition:
+                return &Emit<Kind::BranchCondition>;
+            case Kind::CompareBranch:
+                return &Emit<Kind::CompareBranch>;
+            case Kind::TestBranch:
+                return &Emit<Kind::TestBranch>;
+            case Kind::LoadStoreImmediate:
+                return CanEmitMemory(op) ? &Emit<Kind::LoadStoreImmediate> : nullptr;
+            case Kind::LoadStoreRegister:
+                return CanEmitMemory(op) ? &Emit<Kind::LoadStoreRegister> : nullptr;
+            case Kind::LoadStorePair:
+                return CanEmitMemory(op) ? &Emit<Kind::LoadStorePair> : nullptr;
+            default:
+                return nullptr;
+        }
+    }
+
+    bool EmitBody(ArmWasmCompileStats& stats) {
+        struct Instruction {
+            const DecodedOp* slot;
+            DecodedInstruction op;
+            EmitFn emit;
+        };
+        std::array<Instruction, BlockMax> prefix;
+        unsigned count = 0;
+        auto* slot = block_.FirstOp();
+        for (; slot != block_.Sentinel(); slot = slot->NextOp()) {
             const auto word = block_.Word(slot->GuestIndex());
             if (word == NopWord) continue;
+            if (!slot->Has(RetainsPage)) break;
             auto op = DecodeFields(word);
+            const auto emit = FindEmitter(op);
+            if (!emit) break;
             BindBlockOperands(op, block_.start_pc() + 4 * slot->GuestIndex());
+            prefix[count++] = {slot, op, emit};
+        }
+
+        uint32_t dead = 0;
+#if !defined(FIBERCPU_AARCH64_DFE) || FIBERCPU_AARCH64_DFE
+        // The interpreter observes the full flags at the end of the prefix.
+        // NZCVEffects also treats memory and taken branch edges as observers.
+        uint32_t live = FlagMask;
+        for (unsigned i = count; i-- > 0;) {
+            if (OmitNZCV(prefix[i].op, live)) dead |= uint32_t{1} << i;
+        }
+#endif
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& [current, op, emit] = prefix[i];
+            const auto bit = uint32_t{1} << current->GuestIndex();
+            const bool dead_flags = (dead >> i) & 1;
             used_ = 0;
-            Builder b{*this, slot, op};
-            bool handled = slot->Has(RetainsPage);
-            if (handled) {
-                switch (op.kind) {
-                    case Kind::Address:
-                        BuildAddress(b);
-                        break;
-                    case Kind::AddSubImmediate:
-                        BuildInteger<Kind::AddSubImmediate, false>(b);
-                        break;
-                    case Kind::AddSubShifted:
-                        BuildInteger<Kind::AddSubShifted, false>(b);
-                        break;
-                    case Kind::AddSubExtended:
-                        BuildInteger<Kind::AddSubExtended, false>(b);
-                        break;
-                    case Kind::MoveWide:
-                        BuildInteger<Kind::MoveWide, false>(b);
-                        break;
-                    case Kind::BranchImmediate:
-                        BuildControl<Kind::BranchImmediate>(b);
-                        break;
-                    case Kind::BranchCondition:
-                        BuildControl<Kind::BranchCondition>(b);
-                        break;
-                    case Kind::CompareBranch:
-                        BuildControl<Kind::CompareBranch>(b);
-                        break;
-                    case Kind::TestBranch:
-                        BuildControl<Kind::TestBranch>(b);
-                        break;
-                    case Kind::LoadStoreImmediate:
-                        handled = BuildMemory<Kind::LoadStoreImmediate>(b);
-                        break;
-                    default:
-                        handled = false;
-                        break;
-                }
-            }
-            if (!handled) {
-                if (emitted) Replay(slot);
-                return emitted;
-            }
-            emitted = true;
+            Builder b{*this, current, op};
+            emit(b, dead_flags);
+            b.CommitFlags();
+            stats.emitted_mask |= bit;
+            if (dead_flags) stats.dead_nzcv_mask |= bit;
             if (b.terminal) return true;
         }
-        if (!emitted || !block_.HasSentinel()) return false;
-        Replay(block_.Sentinel());
+        if (!count || (slot == block_.Sentinel() && !block_.HasSentinel())) return false;
+        Replay(slot, dirty_);
         return true;
     }
 
@@ -641,10 +851,12 @@ public:
     BlockEmitter(const BasicBlock& block, HandlerFunc leave, bool allow_self_loop)
         : block_(block), leave_(leave), self_loop_(allow_self_loop && HasSelfLoop(block)) {}
 
-    std::vector<uint8_t> Compile(std::string_view debug_name) {
+    std::vector<uint8_t> Compile(std::string_view debug_name, ArmWasmCompileStats* stats) {
         w_.ResetAll(kArmHandlerParamCount);
         if (self_loop_) w_.Loop();
-        if (!EmitBody()) return {};
+        ArmWasmCompileStats emitted;
+        if (!EmitBody(emitted)) return {};
+        if (stats) *stats = emitted;
         if (self_loop_) {
             w_.End();
             w_.Unreachable();
@@ -656,10 +868,11 @@ public:
 }  // namespace
 
 std::vector<uint8_t> CompileArmWasmBlock(const aarch64::detail::BasicBlock& block, aarch64::detail::HandlerFunc leave,
-                                         std::string_view debug_name, bool allow_self_loop) {
+                                         std::string_view debug_name, bool allow_self_loop,
+                                         ArmWasmCompileStats* stats) {
     static_assert(FIBERCPU_AARCH64_PIN_COUNT == 0 && !FIBERCPU_AARCH64_MICRO_TLB);
     static_assert(sizeof(uintptr_t) == 4);
-    return BlockEmitter(block, leave, allow_self_loop).Compile(debug_name);
+    return BlockEmitter(block, leave, allow_self_loop).Compile(debug_name, stats);
 }
 
 }  // namespace fiberish::arm_jit
