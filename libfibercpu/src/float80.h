@@ -104,10 +104,11 @@ void f80_set_rounding_mode(enum f80_rounding_mode mode);
 void f80_sync_to_soft(uint16_t cw, uint16_t sw);
 void f80_sync_from_soft(uint16_t* cw, uint16_t* sw);
 // Preserve all library TLS around guest execution (also supports nested calls).
-// Bytes: rounding mode, exception flags, tininess detection, ext80 precision.
-// The fallback backend uses only the rounding-mode byte.
-uint32_t f80_save_environment(void);
-void f80_restore_environment(uint32_t environment);
+// The low word holds the x87 backend's rounding mode and, with SoftFloat, its
+// flags, tininess detection and precision. ARM-only SoftFloat uses the high word.
+uint64_t f80_save_environment(void);
+void f80_restore_environment(uint64_t environment);
+void f80_reset_environment(void);
 
 #define F80_NAN ((float80){.signif = 0xc000000000000000, .signExp = 0x7fff})
 #define F80_INF ((float80){.signif = 0x8000000000000000, .signExp = 0x7fff})

@@ -108,7 +108,8 @@ void GuestSmp_RequestServiceStop(GuestSmp_RoundStop* stop) {
 // also preserves an outer engine when a callback executes another engine.
 class ScopedFloatEnvironment {
 public:
-    explicit ScopedFloatEnvironment(EmuState* state) : state_(state), soft_environment_(f80_save_environment()) {
+    explicit ScopedFloatEnvironment(EmuState* x87_state = nullptr)
+        : x87_state_(x87_state), soft_environment_(f80_save_environment()) {
 #if defined(FIBERCPU_HOST_SSE)
         host_mxcsr_ = _mm_getcsr();
 #endif
@@ -119,11 +120,14 @@ public:
         // nor deliver the host's unmasked floating-point exceptions.
         _mm_setcsr(0x1F80);
 #endif
-        f80_sync_to_soft(state_->ctx.fpu_cw, state_->ctx.fpu_sw);
+        if (x87_state_)
+            f80_sync_to_soft(x87_state_->ctx.fpu_cw, x87_state_->ctx.fpu_sw);
+        else
+            f80_reset_environment();
     }
 
     ~ScopedFloatEnvironment() {
-        f80_sync_from_soft(&state_->ctx.fpu_cw, &state_->ctx.fpu_sw);
+        if (x87_state_) f80_sync_from_soft(&x87_state_->ctx.fpu_cw, &x87_state_->ctx.fpu_sw);
         f80_restore_environment(soft_environment_);
         if (host_environment_saved_) std::fesetenv(&host_environment_);
 #if defined(FIBERCPU_HOST_SSE)
@@ -136,8 +140,8 @@ public:
     ScopedFloatEnvironment& operator=(const ScopedFloatEnvironment&) = delete;
 
 private:
-    EmuState* state_;
-    uint32_t soft_environment_;
+    EmuState* x87_state_;
+    uint64_t soft_environment_;
     std::fenv_t host_environment_{};
     bool host_environment_saved_ = false;
 #if defined(FIBERCPU_HOST_SSE)
@@ -421,6 +425,7 @@ EmuState* X86_Clone(EmuState* parent, int share_mem) {
     // Reuse parent's external handlers & userdata
     state->fault_handler = parent->fault_handler;
     state->fault_userdata = parent->fault_userdata;  // This might need care in Go!
+    state->extended_fault_callback = parent->extended_fault_callback;
     state->mem_hook = parent->mem_hook;
     state->mem_userdata = parent->mem_userdata;
 
@@ -1329,6 +1334,7 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
                   bool shared_memory = true, [[maybe_unused]] int lane = -1, [[maybe_unused]] int lane_count = 0,
                   [[maybe_unused]] bool mixed_owner = false, [[maybe_unused]] AArch64_RoundStop* round_stop = nullptr) {
     if (!state || g_native_execution_active || state->native_execution_active) return step ? -1 : 0;
+    ScopedFloatEnvironment float_environment;
     if (!state->mmu.has_arm_address_space()) [[unlikely]]
         state->mmu.enable_arm_address_space();
 #if FIBERCPU_AARCH64_SMP
@@ -1790,7 +1796,7 @@ int32_t X86_GetFaultVector(EmuState* state) {
 uint32_t X86_GetFaultAddress(EmuState* state) { return state ? state->fault_addr : 0; }
 
 uint64_t X86_DebugGetFloatEnvironment(void) {
-    uint64_t environment = f80_save_environment();
+    uint64_t environment = static_cast<uint32_t>(f80_save_environment());
 #if defined(FIBERCPU_HOST_SSE)
     environment |= static_cast<uint64_t>(_mm_getcsr()) << 32;
 #endif
@@ -1798,7 +1804,8 @@ uint64_t X86_DebugGetFloatEnvironment(void) {
 }
 
 void X86_DebugSetFloatEnvironment(uint64_t environment) {
-    f80_restore_environment(static_cast<uint32_t>(environment));
+    const auto arm_environment = f80_save_environment() & 0xFFFFFFFF00000000ull;
+    f80_restore_environment(arm_environment | static_cast<uint32_t>(environment));
 #if defined(FIBERCPU_HOST_SSE)
     _mm_setcsr(static_cast<uint32_t>(environment >> 32));
 #endif

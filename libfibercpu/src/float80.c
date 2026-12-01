@@ -2,7 +2,7 @@
 #include <math.h>
 #include <string.h>
 
-#ifdef X86EMU_USE_SOFTFLOAT
+#if defined(X86EMU_USE_SOFTFLOAT) || FIBERCPU_AARCH64_SOFTFLOAT
 /**
  * Encapsulate SoftFloat 3 internals.
  * We rename the types to avoid naming collisions with system headers (e.g. float32_t on ARM).
@@ -29,27 +29,56 @@
 #undef float32_t
 #undef float64_t
 #undef extFloat80_t
-#else
+#endif
+
+#ifndef X86EMU_USE_SOFTFLOAT
 static THREAD_LOCAL int g_RoundingMode = 0;  // round_to_nearest
 #endif
 
-uint32_t f80_save_environment(void) {
-#ifdef X86EMU_USE_SOFTFLOAT
+#if defined(X86EMU_USE_SOFTFLOAT) || FIBERCPU_AARCH64_SOFTFLOAT
+static uint32_t save_softfloat_environment(void) {
     return (uint32_t)softfloat_roundingMode | ((uint32_t)softfloat_exceptionFlags << 8) |
            ((uint32_t)softfloat_detectTininess << 16) | ((uint32_t)extF80_roundingPrecision << 24);
+}
+
+static void restore_softfloat_environment(uint32_t environment) {
+    softfloat_roundingMode = (uint8_t)environment;
+    softfloat_exceptionFlags = (uint8_t)(environment >> 8);
+    softfloat_detectTininess = (uint8_t)(environment >> 16);
+    extF80_roundingPrecision = (uint8_t)(environment >> 24);
+}
+#endif
+
+uint64_t f80_save_environment(void) {
+#ifdef X86EMU_USE_SOFTFLOAT
+    return save_softfloat_environment();
+#elif FIBERCPU_AARCH64_SOFTFLOAT
+    return (uint32_t)g_RoundingMode | ((uint64_t)save_softfloat_environment() << 32);
 #else
     return (uint32_t)g_RoundingMode;
 #endif
 }
 
-void f80_restore_environment(uint32_t environment) {
+void f80_restore_environment(uint64_t environment) {
 #ifdef X86EMU_USE_SOFTFLOAT
-    softfloat_roundingMode = (uint8_t)environment;
-    softfloat_exceptionFlags = (uint8_t)(environment >> 8);
-    softfloat_detectTininess = (uint8_t)(environment >> 16);
-    extF80_roundingPrecision = (uint8_t)(environment >> 24);
+    restore_softfloat_environment((uint32_t)environment);
 #else
     g_RoundingMode = (int)(environment & 0xFF);
+#if FIBERCPU_AARCH64_SOFTFLOAT
+    restore_softfloat_environment((uint32_t)(environment >> 32));
+#endif
+#endif
+}
+
+void f80_reset_environment(void) {
+#ifndef X86EMU_USE_SOFTFLOAT
+    g_RoundingMode = round_to_nearest;
+#endif
+#if defined(X86EMU_USE_SOFTFLOAT) || FIBERCPU_AARCH64_SOFTFLOAT
+    softfloat_roundingMode = softfloat_round_near_even;
+    softfloat_exceptionFlags = 0;
+    softfloat_detectTininess = softfloat_tininess_afterRounding;
+    extF80_roundingPrecision = 80;
 #endif
 }
 

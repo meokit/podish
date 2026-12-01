@@ -639,6 +639,38 @@ static bool CheckPageLocalBlockCache() {
     return true;
 }
 
+static bool CheckClonedExtendedFaultCallback() {
+    constexpr uint32_t unmapped = 0x10000;
+    struct Fault {
+        EmuState* state = nullptr;
+        uint32_t address = 0;
+        int access = 0;
+    } fault;
+    using Cpu = std::unique_ptr<EmuState, decltype(&X86_Destroy)>;
+    Cpu parent{X86_Create(), X86_Destroy};
+    if (!parent)
+        return false;
+    X86_SetExtendedFaultCallback(
+        parent.get(),
+        [](EmuState* state, uint32_t address, int access, void* userdata) {
+            *static_cast<Fault*>(userdata) = {state, address, access};
+            return 0;
+        },
+        &fault);
+    for (const int share_mem : {0, 1}) {
+        Cpu child{X86_Clone(parent.get(), share_mem), X86_Destroy};
+        if (!child)
+            return false;
+        X86_SetEIP(child.get(), unmapped);
+        X86_Run(child.get(), 0, 1);
+        // An unmapped instruction fetch reports both execute and replayable.
+        if (fault.state != child.get() || fault.address != unmapped || fault.access != (2 | 4))
+            return false;
+        fault = {};
+    }
+    return true;
+}
+
 int main() {
     constexpr uint32_t address = 0x1000;
     TestPageBacking pages;
@@ -665,6 +697,10 @@ int main() {
     }
     if (!CheckPageLocalBlockCache()) {
         std::fprintf(stderr, "Page-local block cache check failed\n");
+        ok = false;
+    }
+    if (!CheckClonedExtendedFaultCallback()) {
+        std::fprintf(stderr, "Cloned extended fault callback lost execute or replay flags\n");
         ok = false;
     }
     // Invalid 15-byte prefix sequence at the last available decoded-op slot.

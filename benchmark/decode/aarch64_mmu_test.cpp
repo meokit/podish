@@ -4,6 +4,7 @@
 #undef NDEBUG
 #include <array>
 #include <cassert>
+#include <cfenv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -59,6 +60,62 @@ void run(EmuState* state, uint64_t pc, uint64_t budget) {
     AArch64_RegWrite(state, 32, pc);
     assert(AArch64_Run(state, 0, budget, 0));
 }
+
+#if !defined(__EMSCRIPTEN__)
+void floating_environment_isolation() {
+    auto* state = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    assert(state);
+    AArch64_Reset(state);
+    constexpr std::array instructions{
+        0x9e670000u, // fmov d0, x0
+        0x9e670021u, // fmov d1, x1
+        0x1e612802u, // fadd d2, d0, d1
+        0x9e660043u, // fmov x3, d2
+        0xd53b4424u, // mrs x4, fpsr
+        0xf94000c5u, // ldr x5, [x6]
+    };
+    alignas(PageSize) std::array<uint8_t, PageSize> code{};
+    std::memcpy(code.data(), instructions.data(), sizeof(instructions));
+    assert(AArch64_MemMapHostPage(state, HighPc, code.data(), 5));
+    AArch64_RegWrite(state, 0, 0x3ff0000000000000ull); // 1.0
+    AArch64_RegWrite(state, 1, 0x3ca0000000000000ull); // 2^-53
+    AArch64_RegWrite(state, 6, HighData);
+    AArch64_SetExtendedFaultCallback(
+        state,
+        [](EmuState*, uint64_t address, int, void*) {
+            assert(address == HighData);
+            assert(std::fegetround() == FE_TONEAREST);
+            assert(std::fetestexcept(FE_DIVBYZERO) == 0);
+            const auto environment = X86_DebugGetFloatEnvironment();
+            assert((environment & 0xff) == 0);
+            X86_DebugSetFloatEnvironment(environment | 2);
+            assert(std::fesetround(FE_DOWNWARD) == 0);
+            assert(std::feraiseexcept(FE_INVALID) == 0);
+            return 0;
+        },
+        nullptr);
+
+    std::fenv_t saved_host{};
+    assert(std::fegetenv(&saved_host) == 0);
+    const auto saved_float = X86_DebugGetFloatEnvironment();
+    assert(std::fesetenv(FE_DFL_ENV) == 0);
+    assert(std::fesetround(FE_UPWARD) == 0);
+    assert(std::feraiseexcept(FE_DIVBYZERO) == 0);
+    const auto sentinel = (X86_DebugGetFloatEnvironment() & ~uint64_t{0xff}) | 3;
+    X86_DebugSetFloatEnvironment(sentinel);
+    const auto host_flags = std::fetestexcept(FE_ALL_EXCEPT);
+    run(state, HighPc, instructions.size());
+    assert(std::fegetround() == FE_UPWARD && std::fetestexcept(FE_ALL_EXCEPT) == host_flags);
+    assert(X86_DebugGetFloatEnvironment() == sentinel);
+    assert(std::fesetenv(&saved_host) == 0);
+    X86_DebugSetFloatEnvironment(saved_float);
+
+    assert(AArch64_RegRead(state, 3) == 0x3ff0000000000000ull);
+    assert(AArch64_RegRead(state, 4) == (1u << 4)); // inexact
+    assert(X86_GetFaultVector(state) == 14 && AArch64_GetFaultAddress(state) == HighData);
+    X86_Destroy(state);
+}
+#endif
 
 #if defined(__unix__) || defined(__APPLE__)
 void fault_unmaps_executable_backing() {
@@ -290,6 +347,9 @@ void concurrent_sibling_code_cache() {
 } // namespace
 
 int main() {
+#if !defined(__EMSCRIPTEN__)
+    floating_environment_isolation();
+#endif
     self_modifying_condition_loop();
     profile_block_boundaries();
 #if FIBERCPU_AARCH64_SMP
