@@ -1,13 +1,17 @@
 #undef NDEBUG
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
+#include <span>
 #include <string_view>
 
 #include "aarch64/block.h"
 #include "aarch64/integer.h"
 #include "bindings.h"
 #include "jit/arm_direct_jit.h"
+#include "jit/arm_wasm_builder.h"
 #include "state.h"
 
 namespace {
@@ -20,6 +24,8 @@ constexpr uint64_t Pc = 0x35'0040'0000;
 constexpr uint64_t Data = 0x20000;
 constexpr uint64_t HighData = 0x12'0002'0000;
 constexpr auto Exact = "JitMode=exact\0JitHotThreshold=1\0"sv;
+constexpr auto Off = "JitMode=off\0"sv;
+constexpr uint32_t Brk = 0xd4200000;
 
 struct Machine {
     X86_RunContext* run;
@@ -61,9 +67,133 @@ struct Machine {
 
 void Compare(const Machine& jit, const Machine& ref) {
     assert(jit.cpu->arm->x == ref.cpu->arm->x);
+    assert(jit.cpu->arm->sp == ref.cpu->arm->sp);
     assert(jit.cpu->arm->pc == ref.cpu->arm->pc && jit.cpu->arm->nzcv == ref.cpu->arm->nzcv);
+    assert(jit.cpu->arm->exclusive_size == ref.cpu->arm->exclusive_size);
     assert(X86_GetFaultVector(jit.cpu) == X86_GetFaultVector(ref.cpu));
     assert(AArch64_GetFaultAddress(jit.cpu) == AArch64_GetFaultAddress(ref.cpu));
+}
+
+void CheckEmitted(const ArmBlock& block, unsigned instructions, uint32_t dead = 0, bool loop = false) {
+    fiberish::arm_jit::ArmWasmCompileStats stats;
+    const auto bytes = fiberish::arm_jit::CompileArmWasmBlock(block, nullptr, {}, loop, &stats);
+    assert(!bytes.empty());
+    assert(stats.emitted_mask == (uint64_t{1} << instructions) - 1);
+#if !defined(FIBERCPU_AARCH64_DFE) || FIBERCPU_AARCH64_DFE
+    assert(stats.dead_nzcv_mask == dead);
+#else
+    assert(stats.dead_nzcv_mask == 0);
+#endif
+}
+
+void CheckIntegerSequence(std::span<const uint32_t> words, uint32_t dead) {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{};
+    std::copy(words.begin(), words.end(), code.begin());
+    code[words.size()] = Brk;
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+
+    constexpr uint64_t min64 = uint64_t{1} << 63;
+    constexpr std::array<uint64_t, 4> inputs[] = {
+        {min64, UINT64_MAX, 0x1234567887654321, 0x75974},
+        {min64, 0, 64, 0xa5a5a5a5},
+        {0x80000000, UINT32_MAX, 329, 0x9654f3a5},
+        {UINT64_MAX, 13, 31, 0xbef},
+        {0x7fffffffffffffff, 0x80000001, 63, UINT64_MAX},
+        {0xfedcba9876543210, 0xfedcba9876543211, UINT32_MAX, 0xdeadcafe},
+        {0x141, 0x80, 0xff, 0xcafef00d},
+    };
+    // The first run installs the handler. Repeat all inputs through the JIT.
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (const auto& input : inputs) {
+            for (auto* m : {&ref, &jit}) {
+                for (unsigned r = 0; r < 31; ++r)
+                    AArch64_RegWrite(m->cpu, r, r < input.size() ? input[r] : (UINT64_MAX - r * 257));
+                AArch64_RegWrite(m->cpu, 31, Data);
+                m->cpu->arm->nzcv = Carry | Negative;
+                m->Run(Pc, 48);
+                assert(X86_GetFaultVector(m->cpu) == 3);
+            }
+            Compare(jit, ref);
+        }
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), words.size(), dead);
+}
+
+void CheckIntegerSequence(std::initializer_list<uint32_t> words, uint32_t dead = 0) {
+    CheckIntegerSequence(std::span{words.begin(), words.size()}, dead);
+}
+
+void CheckIntegerInstructions() {
+    CheckIntegerSequence({
+        0x9100801f, // ADD SP, X0, #32
+        0x927c1c3f, // AND SP, X1, #0xff0
+        0x92401c04, // AND X4, X0, #0xff
+        0xaa020c85, // ORR X5, X4, X2, LSL #3
+        0x4ac314a6, // EOR W6, W5, W3, ROR #5
+        0x8aa208a7, // BIC X7, X5, X2, ASR #2
+        0xf27900e8, // ANDS X8, X7, #0x80
+        0x9a871109, // CSEL X9, X8, X7, NE
+        0x6a631cca, // BICS W10, W6, W3, LSR #7
+        0xb2781feb, // ORR X11, XZR, #0xff00
+    });
+    CheckIntegerSequence({
+        0xd37c3c04, // UBFM X4, X0, #60, #15
+        0x13073c25, // SBFM W5, W1, #7, #15
+        0xb3796486, // BFM X6, X4, #57, #25
+        0x93c15c07, // EXTR X7, X0, X1, #23
+        0x13810008, // EXTR W8, W0, W1, #0
+        0xdac000e9, // RBIT X9, X7
+        0x5ac004aa, // REV16 W10, W5
+        0xdac008eb, // REV32 X11, X7
+        0xdac00cec, // REV X12, X7
+        0x5ac0102d, // CLZ W13, W1
+        0xdac0142e, // CLS X14, X1
+        0x1ac220af, // LSLV W15, W5, W2
+        0x9ac224f0, // LSRV X16, X7, X2
+        0x9ac22831, // ASRV X17, X1, X2
+        0x1ac22cd2, // RORV W18, W6, W2
+    });
+    CheckIntegerSequence({
+        0x9ac10804, // UDIV X4, X0, X1
+        0x9ac10c05, // SDIV X5, X0, X1
+        0x1ac10806, // UDIV W6, W0, W1
+        0x1ac10c07, // SDIV W7, W0, W1
+        0x91001408, // ADD X8, X0, #5
+        0x9b027ca9, // MUL X9, X5, X2
+        0x1b020c0a, // MADD W10, W0, W2, W3
+        0x9b028c0b, // MSUB X11, X0, X2, X3
+        0x9b220c0c, // SMADDL X12, W0, W2, X3
+        0x9ba20c0d, // UMADDL X13, W0, W2, X3
+        0x9b427c0e, // SMULH X14, X0, X2
+        0x9bc27c0f, // UMULH X15, X0, X2
+    });
+}
+
+void CheckFlagLiveness() {
+    CheckIntegerSequence(
+        {
+            0xb1000404, // ADDS X4, X0, #1 (flags overwritten)
+            0x6a020025, // ANDS W5, W1, W2 (read by CCMP)
+            0xfa410006, // CCMP X0, X1, #6, EQ
+            0x9a852086, // CSEL X6, X4, X5, CS
+            0x3a41b848, // CCMN W2, #1, #8, LT
+            0x1a8344c7, // CSINC W7, W6, W3, MI
+            0x9a8760c8, // CSEL X8, X6, X7, VS
+            0x6a631cca, // BICS W10, W6, W3, LSR #7 (flags overwritten)
+            0xfa41e006, // CCMP X0, X1, #6, AL (flags overwritten)
+            0xb1000400, // ADDS X0, X0, #1 (live on exit)
+        },
+        (1u << 0) | (1u << 7) | (1u << 8));
+
+    // The last flag write survives a full decoded block and its sentinel.
+    std::array<uint32_t, fiberish::BlockMax> full_block;
+    full_block.fill(0x91000484);     // ADD X4, X4, #1
+    full_block.front() = 0xb1000404; // ADDS X4, X0, #1
+    full_block.back() = 0xb1000400;  // ADDS X0, X0, #1
+    CheckIntegerSequence(full_block, 1);
 }
 
 void CheckConditions() {
@@ -130,6 +260,216 @@ void CheckBudgetAndInvalidation() {
     jit.Run(Pc, 24);
     assert(jit.Compiled(Pc, code.data()).header.entry == slot);
     assert(AArch64_RegRead(jit.cpu, 1) == 6 && X86_GetFaultVector(jit.cpu) == 3);
+}
+
+void CheckCachedSelfLoop() {
+    Machine jit{"JitMode=region\0JitHotThreshold=1\0"sv};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0xb40000a0, // CBZ X0, +20
+        0x8b060021, // ADD X1, X1, X6
+        0x910043ff, // ADD SP, SP, #16
+        0xf1000400, // SUBS X0, X0, #1
+        0x17fffffc, // B -16
+        0x910003e7, // MOV X7, SP
+        Brk,
+    };
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+    for (const auto count : {3, 0, 1, 9}) {
+        for (auto* m : {&ref, &jit}) {
+            AArch64_RegWrite(m->cpu, 0, count);
+            AArch64_RegWrite(m->cpu, 1, 200);
+            AArch64_RegWrite(m->cpu, 6, 9);
+            AArch64_RegWrite(m->cpu, 31, Data);
+            m->cpu->arm->nzcv = Negative;
+            m->Run(Pc, 64);
+        }
+        Compare(jit, ref);
+        assert(AArch64_RegRead(jit.cpu, 1) == unsigned(200 + count * 9));
+        assert(AArch64_RegRead(jit.cpu, 7) == Data + count * 16);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), 5, 0, true);
+}
+
+void CheckUnsupportedReplay() {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0xb1000421, // ADDS X1, X1, #1
+        0x9a1f0025, // ADC X5, X1, XZR (interpreter)
+        0xf1000400, // SUBS X0, X0, #1
+        0x910004c6, // ADD X6, X6, #1
+        Brk,
+    };
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+    for (const auto input : {UINT64_MAX, uint64_t{5}, UINT64_MAX}) {
+        for (auto* m : {&ref, &jit}) {
+            AArch64_RegWrite(m->cpu, 1, input);
+            m->cpu->arm->nzcv = Negative;
+            m->Run(Pc, 16);
+            assert(AArch64_RegRead(m->cpu, 5) == (input == UINT64_MAX ? 1 : 6));
+        }
+        Compare(jit, ref);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), 1);
+}
+
+void CheckMemoryReplay() {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0xb1000421, // ADDS X1, X1, #1
+        0x9100005f, // MOV SP, X2
+        0x91000484, // ADD X4, X4, #1
+        0xf863d844, // LDR X4, [X2, W3, SXTW #3]
+        0x9a844025, // CSEL X5, X1, X4, MI
+        0xf1000400, // SUBS X0, X0, #1
+        Brk,
+    };
+    alignas(PageBytes) std::array<uint64_t, PageBytes / 8> jit_data{73}, ref_data = jit_data;
+    const auto run = [](const Machine& m) {
+        AArch64_RegWrite(m.cpu, 0, 5);
+        AArch64_RegWrite(m.cpu, 1, UINT64_MAX);
+        AArch64_RegWrite(m.cpu, 2, Data + 8);
+        AArch64_RegWrite(m.cpu, 3, UINT32_MAX);
+        AArch64_RegWrite(m.cpu, 4, 99);
+        AArch64_RegWrite(m.cpu, 5, 99);
+        m.cpu->arm->nzcv = Negative;
+        m.Run(Pc, 16);
+    };
+    jit.Map(Data, jit_data.data(), 3);
+    ref.Map(Data, ref_data.data(), 3);
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+    for (unsigned warm = 0; warm < 2; ++warm) {
+        run(ref);
+        run(jit);
+        Compare(jit, ref);
+        assert(jit.cpu->arm->x[4] == 73 && jit.cpu->arm->x[5] == 73);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), 6);
+
+    for (const auto* m : {&ref, &jit}) {
+        AArch64_MemUnmap(m->cpu, Data, PageBytes);
+        run(*m);
+        assert(X86_GetFaultVector(m->cpu) == 14 && AArch64_GetFaultAddress(m->cpu) == Data);
+        assert(m->cpu->arm->pc == Pc + 12 && m->cpu->arm->nzcv == (Carry | Zero));
+        assert(m->cpu->arm->x[1] == 0 && m->cpu->arm->x[4] == 100 && m->cpu->arm->x[5] == 99);
+        assert(m->cpu->arm->sp == Data + 8);
+    }
+    Compare(jit, ref);
+
+    struct FaultPage {
+        void* backing;
+        unsigned calls = 0;
+    } jit_page{jit_data.data()}, ref_page{ref_data.data()};
+    const auto resolve = +[](EmuState* cpu, uint64_t address, int, void* opaque) -> int {
+        auto& page = *static_cast<FaultPage*>(opaque);
+        ++page.calls;
+        assert(address == Data && cpu->arm->pc == Pc + 12);
+        assert(cpu->arm->x[1] == 0 && cpu->arm->x[4] == 100 && cpu->arm->sp == Data + 8);
+        assert(cpu->arm->nzcv == (Carry | Zero));
+        cpu->arm->x[1] = 41;
+        cpu->arm->nzcv = Carry | Negative;
+        return AArch64_MemMapHostPage(cpu, Data, page.backing, 3);
+    };
+    AArch64_SetExtendedFaultCallback(jit.cpu, resolve, &jit_page);
+    AArch64_SetExtendedFaultCallback(ref.cpu, resolve, &ref_page);
+    run(ref);
+    run(jit);
+    Compare(jit, ref);
+    assert(jit_page.calls == 1 && ref_page.calls == 1);
+    assert(jit.cpu->arm->x[4] == 73 && jit.cpu->arm->x[5] == 41);
+    assert(X86_GetFaultVector(jit.cpu) == 3);
+}
+
+void CheckIndexedAndPairMemory() {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0xb1000421, // ADDS X1, X1, #1
+        0xf8237841, // STR X1, [X2, X3, LSL #3]
+        0xf8635846, // LDR X6, [X2, W3, UXTW #3]
+        0xb8a3f847, // LDRSW X7, [X2, X3, SXTX #2]
+        0x387f6848, // LDRB W8, [X2, XZR]
+        0xa9011844, // STP X4, X6, [X2, #16]
+        0xa9412849, // LDP X9, X10, [X2, #16]
+        0x697f304b, // LDPSW X11, X12, [X2, #-8]
+        Brk,
+    };
+    alignas(PageBytes) std::array<uint64_t, PageBytes / 8> jit_data{}, ref_data{};
+    jit.Map(Data, jit_data.data(), 3);
+    ref.Map(Data, ref_data.data(), 3);
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+    for (const auto exclusive : {false, false, true}) {
+        jit_data[0] = ref_data[0] = 0x80000000ffff8000;
+        jit_data[1] = ref_data[1] = 0x81000000000000a5;
+        for (auto* m : {&ref, &jit}) {
+            AArch64_RegWrite(m->cpu, 1, 49);
+            AArch64_RegWrite(m->cpu, 2, Data + 8);
+            AArch64_RegWrite(m->cpu, 3, 1);
+            AArch64_RegWrite(m->cpu, 4, UINT64_MAX);
+            m->cpu->arm->exclusive_address = Data + 16;
+            m->cpu->arm->exclusive_size = exclusive ? 8 : 0;
+            m->Run(Pc, 24);
+        }
+        Compare(jit, ref);
+        assert(jit_data == ref_data && jit_data[2] == 50 && jit_data[3] == UINT64_MAX && jit_data[4] == 50);
+        assert(jit.cpu->arm->x[8] == 0xa5 && jit.cpu->arm->x[12] == 0xffffffff80000000);
+        assert(jit.cpu->arm->exclusive_size == 0 && X86_GetFaultVector(jit.cpu) == 3);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), 8);
+}
+
+void CheckMemoryGuards() {
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0xb1000421, // ADDS X1, X1, #1
+        0xa9001441, // STP X1, X5, [X2]
+        Brk,
+        0xb1000421, // ADDS X1, X1, #1
+        0xa9401444, // LDP X4, X5, [X2]
+        Brk,
+        0xb1000421, // ADDS X1, X1, #1
+        0x9100005f, // MOV SP, X2
+        0xf87f6be4, // LDR X4, [SP, XZR]
+        Brk,
+    };
+    alignas(PageBytes) std::array<uint64_t, PageBytes / 8> jit_data{}, ref_data{};
+    Machine jit{Exact};
+    Machine ref{Off};
+    jit.Map(Data, jit_data.data(), 3);
+    ref.Map(Data, ref_data.data(), 3);
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+    for (const auto start : {0, 3, 6}) {
+        const auto pc = Pc + 4 * start;
+        for (const auto address : {Data, Data, Data + PageBytes - 8}) {
+            jit_data.back() = ref_data.back() = 101;
+            for (auto* m : {&ref, &jit}) {
+                AArch64_RegWrite(m->cpu, 1, UINT64_MAX);
+                AArch64_RegWrite(m->cpu, 2, address);
+                AArch64_RegWrite(m->cpu, 4, 21);
+                AArch64_RegWrite(m->cpu, 5, 31);
+                m->Run(pc, 16);
+            }
+            Compare(jit, ref);
+            assert(jit_data == ref_data);
+            assert(jit.cpu->arm->x[1] == 0 && jit.cpu->arm->nzcv == (Carry | Zero));
+            if (address != Data) {
+                assert(jit.cpu->arm->pc == pc + (start == 6 ? 8 : 4));
+                if (start == 6) {
+                    assert(jit.cpu->arm->sp == address && X86_GetFaultVector(jit.cpu) != 3);
+                } else {
+                    assert(X86_GetFaultVector(jit.cpu) == 14);
+                }
+                assert(jit.cpu->arm->x[4] == 21 && jit.cpu->arm->x[5] == 31);
+            }
+        }
+        CheckEmitted(jit.Compiled(pc, code.data()), start == 6 ? 3 : 2);
+    }
 }
 
 void CheckMemory() {
@@ -221,7 +561,14 @@ void CheckEvictionThreshold() {
 
 int main() {
     CheckConditions();
+    CheckIntegerInstructions();
+    CheckFlagLiveness();
     CheckBudgetAndInvalidation();
+    CheckCachedSelfLoop();
+    CheckUnsupportedReplay();
+    CheckMemoryReplay();
+    CheckIndexedAndPairMemory();
+    CheckMemoryGuards();
     CheckMemory();
     CheckSignedLoads();
     CheckEvictionThreshold();
