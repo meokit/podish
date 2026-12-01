@@ -1,4 +1,6 @@
 #include "decoder.h"
+#include "jit/i386_native_jit.h"
+#include "state.h"
 #include "test_page_backing.h"
 
 #include <array>
@@ -64,6 +66,27 @@ bool Check(Machine& interpreter, Machine& jit, std::span<const uint8_t> code, ui
     return true;
 }
 
+bool CheckPendingFlush(std::span<const uint8_t> code) {
+    using namespace std::literals;
+    Machine jit{"JitMode=exact\0JitHotThreshold=2\0"sv};
+    if (!jit.cpu || !jit.Start(code, 7, 10, 0x202) || jit.HasNativeEntry())
+        return false;
+    auto& state = *jit.cpu;
+    auto* block = state.mmu.lookup_cached_block(Code);
+    if (!block || !block->is_valid() || !block->chain.has_native_jit_context)
+        return false;
+
+    block->chain.llvm_hot_count = 0; // The block already reached its threshold.
+    auto& cache = state.mmu.code_cache();
+    cache.pending_flush = true;
+    fiberish::CompileHotI386NativeBlock(state, *block);
+    const bool rearmed = block->chain.llvm_hot_count == 1 && !jit.HasNativeEntry();
+    cache.pending_flush = false;
+
+    X86_SetEIP(&state, Code);
+    return rearmed && X86_Run(&state, Code + code.size(), 32) && jit.HasNativeEntry();
+}
+
 } // namespace
 
 int main() {
@@ -91,6 +114,10 @@ int main() {
 
     // Native prefix followed by an interpreted carry-consuming ADC.
     constexpr uint8_t mixed[] = {0xbb, 0x78, 0x56, 0x34, 0x12, 0x83, 0xc0, 0xff, 0x83, 0xd2, 1};
+    if (!CheckPendingFlush(mixed)) {
+        std::fputs("pending cache flush lost native JIT eligibility\n", stderr);
+        return 1;
+    }
     if (!Check(interpreter, jit, mixed, 7, 10, true)) {
         std::fputs("native prefix or scalar continuation mismatch\n", stderr);
         return 1;

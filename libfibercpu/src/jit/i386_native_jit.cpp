@@ -302,7 +302,12 @@ uint16_t I386NativeJitHotThreshold(const EmuState& state) {
 }
 
 void CompileHotI386NativeBlock(EmuState& state, BasicBlock& block) {
-    if (!block.chain.has_native_jit_context || !block_recipe::CanPromoteBlock(state, block)) return;
+    if (!block.chain.has_native_jit_context || !block.is_valid()) return;
+    if (state.mmu.code_cache_flush_pending()) {
+        block.chain.llvm_hot_count = 1;
+        return;
+    }
+    if (!block_recipe::CanPromoteBlock(state, block)) return;
     auto& cache = state.mmu.code_cache();
     const auto generation = cache.generation;
     const auto revision = block.invalidation_revision;

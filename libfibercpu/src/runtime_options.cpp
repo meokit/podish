@@ -167,7 +167,7 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
         return fail("WeightedProfilePath requires a native IA-32 build with block cache profiling");
 #endif
     }
-#if !FIBERCPU_AARCH64_JIT && !FIBERCPU_I386_NATIVE_JIT
+#if !FIBERCPU_AARCH64_JIT && !FIBERCPU_I386_NATIVE_JIT && !FIBERCPU_WASM_JIT
     if (!options->profile &&
         (options->hot_threshold || options->jit_mode == JitMode::Exact || options->jit_mode == JitMode::Region))
         return fail("Requested JIT options require a JIT-enabled build");

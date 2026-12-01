@@ -26,6 +26,7 @@
 #include "ops/builder_data.h"
 #include "ops/builder_multiply.h"
 #include "ops/builder_vector.h"
+#include "runtime_options.h"
 #include "state.h"
 
 namespace fiberish {
@@ -2723,15 +2724,20 @@ void SetWasmJitStatsEnabled(bool enabled) {
     g_rt.stats_enabled = enabled;
 }
 
-uint16_t WasmJitHotThreshold(const EmuState&) {
+uint16_t WasmJitHotThreshold(const EmuState& state) {
     g_rt.EnsureInit();
-    return g_rt.enabled ? g_rt.hot_threshold : 0;
+    const auto& options = state.mmu.code_cache().run_options;
+    const bool enabled = options && options->jit_mode ? options->jit_mode != JitMode::Off : g_rt.enabled;
+    if (!enabled) return 0;
+    return options ? options->hot_threshold.value_or(g_rt.hot_threshold) : g_rt.hot_threshold;
 }
 
 void CompileHotWasmBlock(EmuState* state, BasicBlock* block) {
-    g_rt.EnsureInit();
-    if (!g_rt.enabled || !state || !block) return;
-    if (state->mmu.code_cache_flush_pending() || !block->is_valid()) return;
+    if (!state || !block || !block->is_valid() || !WasmJitHotThreshold(*state)) return;
+    if (state->mmu.code_cache_flush_pending()) {
+        block->chain.llvm_hot_count = 1;
+        return;
+    }
     if (block->inst_count() == 0) return;
 
     // Already compiled?

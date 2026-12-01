@@ -7,6 +7,7 @@
 #include "aarch64/block.h"
 #include "aarch64/integer.h"
 #include "bindings.h"
+#include "jit/arm_direct_jit.h"
 #include "state.h"
 
 namespace {
@@ -184,6 +185,36 @@ void CheckSignedLoads() {
     assert(AArch64_RegRead(jit.cpu, 7) == 0xffffffffffff8080);
     assert(AArch64_RegRead(jit.cpu, 8) == 0xffffffff80008080);
 }
+
+void CheckEvictionThreshold() {
+    constexpr unsigned slots = 1024;
+    constexpr unsigned words_per_block = 2;
+    constexpr unsigned words_per_page = PageBytes / sizeof(uint32_t);
+    constexpr unsigned pages = slots * words_per_block / words_per_page + 1;
+    alignas(PageBytes) std::array<std::array<uint32_t, words_per_page>, pages> code{};
+    Machine jit{"JitMode=exact\0JitHotThreshold=96\0"sv};
+    for (unsigned page = 0; page < pages; ++page) {
+        for (unsigned word = 0; word < words_per_page; word += words_per_block) {
+            code[page][word] = 0x91000400;     // ADD X0, X0, #1
+            code[page][word + 1] = 0xd4200000; // BRK
+        }
+        jit.Map(Pc + page * PageBytes, code[page].data(), 5);
+    }
+    for (unsigned i = 0; i <= slots; ++i) {
+        const auto offset = i * words_per_block * sizeof(uint32_t);
+        const auto pc = Pc + offset;
+        const auto* backing = code[offset / PageBytes].data();
+        jit.Run(pc, 16);
+        auto* block = jit.cpu->mmu.lookup_arm_block(pc, reinterpret_cast<const uint8_t*>(backing));
+        assert(block && block->header.chain.jit_hot_count == 95);
+        fiberish::ObserveArmDirectHotBlock(*jit.cpu, *block);
+        jit.Compiled(pc, backing);
+    }
+    const auto* evicted = jit.cpu->mmu.lookup_arm_block(Pc, reinterpret_cast<const uint8_t*>(code[0].data()));
+    assert(evicted && !(evicted->flags & ArmBlock::FastJitFlag));
+    assert(evicted->header.entry == evicted->FirstOp()->handler);
+    assert(evicted->header.chain.jit_hot_count == 96);
+}
 } // namespace
 
 int main() {
@@ -191,4 +222,5 @@ int main() {
     CheckBudgetAndInvalidation();
     CheckMemory();
     CheckSignedLoads();
+    CheckEvictionThreshold();
 }

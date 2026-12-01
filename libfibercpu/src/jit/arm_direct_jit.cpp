@@ -111,7 +111,7 @@ public:
         for (const auto& entry : entries_) ArmTable().Release(entry.slot);
     }
 
-    HandlerFunc Compile(BasicBlock& block, bool region) {
+    HandlerFunc Compile(BasicBlock& block, bool region, uint16_t rearm_threshold) {
         const auto bytes = CompileArmWasmBlock(block, &aarch64::detail::FiberArmJitLeave, {}, region);
         if (bytes.empty()) return nullptr;
         int slot = ArmTable().Acquire();
@@ -131,7 +131,7 @@ public:
             auto& old = *victim->block;
             old.header.entry = old.FirstOp()->handler;
             old.flags &= ~BasicBlock::FastJitFlag;
-            old.header.chain.jit_hot_count = 64;
+            old.header.chain.jit_hot_count = rearm_threshold;
             *victim = {&block, slot};
         } else {
             entries_.push_back({&block, slot});
@@ -389,7 +389,10 @@ void ObserveArmDirectHotBlock(EmuState& engine, ArmBlock& block) {
     }
 #endif
     if (block.flags & ArmBlock::FastJitFlag) return;
-#if FIBERCPU_AARCH64_JIT_X64 || FIBERCPU_AARCH64_WASM_JIT
+#if FIBERCPU_AARCH64_WASM_JIT
+    const auto rearm_threshold = std::max<uint16_t>(HotThreshold(engine), 64);
+    const auto entry = jit->arena.Compile(block, region, rearm_threshold);
+#elif FIBERCPU_AARCH64_JIT_X64
     const auto entry = jit->arena.Compile(block, region);
 #else
     const auto entry = arm_jit::FastArmSharedCodeEnabled() ? arm_jit::SharedPrefixes().Find(block, region, true)
