@@ -141,7 +141,7 @@ template <VectorShuffle shape, class Builder>
 FORCE_INLINE auto BuildVectorShuffle(Builder& builder, uint8_t immediate) {
     auto source = builder.template ReadVectorSource<VectorForm::Bits, true>();
     if (!source) return builder.RestartVectorRead();
-    const auto left = [&]() FIBERCPU_BUILDER_INLINE {
+    const auto left = [&]() {
         if constexpr (shape == VectorShuffle::Float32 || shape == VectorShuffle::Float64)
             return builder.ReadVectorReg(builder.VectorReg());
         else
@@ -244,7 +244,7 @@ FORCE_INLINE auto BuildVectorConvert(Builder& builder) {
         return builder.WriteVectorReg(builder.VectorReg(),
                                       builder.template ConvertVectorScalar<conversion>(destination, *source));
     } else {
-        const auto source = [&]() FIBERCPU_BUILDER_INLINE {
+        const auto source = [&]() {
             if constexpr (conversion == VectorConversion::PackedDoubleToSingle)
                 return builder.template ReadVectorSource<VectorForm::PackedF64, true>();
             else

@@ -64,14 +64,14 @@ FORCE_INLINE bool CountBlockEntryFast(EmuState* state, BasicBlock* block, BasicB
         return true;
 #endif
 #if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
-    const auto count = chain.llvm_hot_count;
+    const auto count = chain.jit_hot_count;
     if (!count) [[likely]]
         return false;
     if (count > 1) {
-        block->chain.llvm_hot_count = count - 1;
-    } else if (!state->llvm_hot_block) {
-        block->chain.llvm_hot_count = 0;
-        state->llvm_hot_block = block;
+        block->chain.jit_hot_count = count - 1;
+    } else if (!state->jit_hot_block) {
+        block->chain.jit_hot_count = 0;
+        state->jit_hot_block = block;
     }
 #else
     (void)state;
@@ -82,10 +82,10 @@ FORCE_INLINE bool CountBlockEntryFast(EmuState* state, BasicBlock* block, BasicB
 }
 
 #if FIBERCPU_BLOCK_CACHE_PROFILE
-[[gnu::cold, gnu::noinline]] void CountBlockCacheProfileEntry(EmuState* state, BasicBlock* block,
-                                                              BasicBlockChainPrefix chain);
+FIBERCPU_COLD_NOINLINE void CountBlockCacheProfileEntry(EmuState* state, BasicBlock* block,
+                                                        BasicBlockChainPrefix chain);
 // Keep the threaded ABI so the fast chain needs neither a call nor a frame.
-extern "C" [[gnu::cold, gnu::noinline]] ATTR_PRESERVE_NONE int64_t FiberX86ProfiledChain(
+extern "C" FIBERCPU_COLD_NOINLINE ATTR_PRESERVE_NONE int64_t FiberX86ProfiledChain(
     EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
     mem::MicroTlbAbiWord utlb_addend, uint32_t branch, uint64_t flags_cache FIBERCPU_PIN_PARAMS);
 #endif
@@ -113,7 +113,7 @@ FORCE_INLINE ATTR_PRESERVE_NONE int64_t ReturnFromBlock(EmuState* RESTRICT state
 
 enum class IntraBlockDirection : uint8_t { Forward, Backward };
 
-[[gnu::cold, gnu::noinline]] ATTR_PRESERVE_NONE int64_t ExitIntraBlockBranch(
+FIBERCPU_COLD_NOINLINE ATTR_PRESERVE_NONE int64_t ExitIntraBlockBranch(
     EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
     mem::MicroTlbAbiWord utlb_addend, uint32_t branch, uint64_t flags_cache FIBERCPU_PIN_PARAMS);
 

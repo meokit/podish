@@ -14,6 +14,7 @@
 #include <vector>
 #include "../common.h"
 #include "../decoder.h"
+#include "../indirect_branch_cache.h"
 #include "block_page_hash_index.h"
 #if FIBERCPU_GUEST_AARCH64
 #include "../aarch64/indirect_branch_cache.h"
@@ -372,14 +373,8 @@ struct CodeCacheState {
     using PageRegionEntry = PageRegions::Entry;
 
 #if FIBERCPU_GUEST_I386
-    // As with decoded links, the block header supplies the full EIP tag and
-    // validity. The block pool keeps stale targets allocated until hard reset.
-    struct IndirectBranchCache {
-        BasicBlock*& Slot(uint32_t eip) { return targets[(eip ^ (eip >> PAGE_SHIFT)) & (targets.size() - 1)]; }
-
-    private:
-        std::array<BasicBlock*, 256> targets{};
-    };
+    using IndirectBranchCache =
+        fiberish::IndirectBranchCache<BasicBlock, uint32_t, [](uint32_t eip) { return eip ^ (eip >> 12); }, nullptr>;
 #endif
 
 #if FIBERCPU_GUEST_AARCH64

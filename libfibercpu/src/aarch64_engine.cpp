@@ -1,4 +1,5 @@
 #include "aarch64_engine.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include "aarch64/baked.h"
 #include "aarch64/dispatch.h"
 #include "bindings.h"
+#include "guest_round_stop.h"
 #include "mem/mmu_impl.h"
 #include "runtime_options.h"
 #include "state.h"
@@ -373,13 +375,13 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     uint64_t remaining = budget ? budget : UINT64_MAX;
 #if FIBERCPU_AARCH64_SMP
     uint64_t remaining_round = remaining;
-    unsigned stop_mask = kArmRoundUrgentIngress;
+    unsigned stop_mask = kGuestRoundUrgentIngress;
     if constexpr (Cooperative) {
         // Keep the solo memory mode and dispatcher budget. Only a shared round
         // has periodic outer checkpoints for code publication and peers.
         if (shared_memory) remaining = std::min(remaining_round, kArmRoundCheckpoint);
-        if (!mixed_owner && (stop->load(std::memory_order_relaxed) & kArmRoundServiceStop) == 0)
-            stop_mask |= kArmRoundServiceStop;
+        if (!mixed_owner && (stop->load(std::memory_order_relaxed) & kGuestRoundServiceStop) == 0)
+            stop_mask |= kGuestRoundServiceStop;
     }
     ArmRoundPoll round_poll{engine, stop, stop_mask};
     const auto poll_interval = shared_memory ? kArmRoundPollInterval : kArmSoloUrgentPollInterval;
@@ -467,7 +469,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                     if (!remaining_round || initial_lanes->load(std::memory_order_relaxed) == 0) break;
                     round_poll.continuing = initial_lanes;
                 }
-                round_poll.stop_mask |= kArmRoundServiceStop;
+                round_poll.stop_mask |= kGuestRoundServiceStop;
                 if (capture) capture->FlushBlock();
                 remaining = std::min(remaining_round, kArmRoundCheckpoint);
             }

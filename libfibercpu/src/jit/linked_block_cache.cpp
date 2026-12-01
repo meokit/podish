@@ -67,7 +67,7 @@ bool TryLinkedPageRegion(EmuState& state, BasicBlock& root, block_recipe::BlockK
         if (!matching || !mmu.publish_page_region(*stamp, entries)) continue;
         for (size_t i = 0; i < entries.size(); ++i) {
             block_recipe::InstallBlockHandler(*entries[i].block, plans[i].ReplayHandlers(), entries[i].handler);
-            entries[i].block->chain.llvm_hot_count = 0;
+            entries[i].block->chain.jit_hot_count = 0;
         }
         linked_hits.fetch_add(entries.size(), std::memory_order_relaxed);
         linked_page_hits.fetch_add(1, std::memory_order_relaxed);

@@ -12,17 +12,10 @@
 #include "block_handler_storage.h"
 #include "block_limits.h"
 #include "common.h"
+#include "compiler.h"
 #include "handler_abi.h"
 #include "mem/tlb.h"
 #include "musttail.h"
-
-#if defined(_MSC_VER)
-#define FORCE_INLINE __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-#define FORCE_INLINE __attribute__((always_inline)) inline
-#else
-#define FORCE_INLINE inline
-#endif
 
 #if defined(_MSC_VER)
 #define RESTRICT __restrict
@@ -41,10 +34,11 @@ struct DecodedInstruction;
 // Index into the generated scalar binding table.
 enum class ScalarBindingIndex : BlockHandlerIndex { Unknown };
 
-// Handler Function (Preserve None ABI, functionality + dispatch)
-using HandlerFunc = int64_t(ATTR_PRESERVE_NONE*)(EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit,
-                                                 mem::MicroTlbAbiWord utlb_tags, mem::MicroTlbAbiWord utlb_addend,
-                                                 uint32_t branch, uint64_t flags_cache FIBERCPU_PIN_PARAMS);
+// Threaded handler (execution and dispatch).
+using HandlerFunc = int64_t(FIBERCPU_HANDLER_ABI*)(EmuState* RESTRICT state, DecodedOp* RESTRICT op,
+                                                   int64_t instr_limit, mem::MicroTlbAbiWord utlb_tags,
+                                                   mem::MicroTlbAbiWord utlb_addend, uint32_t branch,
+                                                   uint64_t flags_cache FIBERCPU_PIN_PARAMS);
 
 enum class LogicFlow : uint8_t {
     Continue = 0,
@@ -490,7 +484,7 @@ struct BasicBlockChainPrefix {
     uint64_t has_region_context : 1;
     uint64_t has_exec_count : 1;
     uint64_t reserved_tail : 3;
-    uint64_t llvm_hot_count : 16;
+    uint64_t jit_hot_count : 16;
 };
 
 struct alignas(16) BasicBlock {

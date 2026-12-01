@@ -1088,7 +1088,7 @@ finalize:
     block->end_eip = end_eip;
     block->set_inst_count(inst_count);
     block->set_terminal_kind(terminal_kind);
-    block->chain.llvm_hot_count = hot_count;
+    block->chain.jit_hot_count = hot_count;
     block->chain.weighted_profile = weighted_profile;
     block->unfused_storage = unfused;
     block->chain.has_region_context = retain_region_context;

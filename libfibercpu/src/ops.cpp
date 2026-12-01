@@ -125,11 +125,7 @@ static inline bool PerformMemOp(EmuState* state, mem::MicroTLB& utlb, uint32_t a
 // Keep the two tail-call entries for the interpreter and the JIT. Both
 // enter the same replay routine, with the pending operation carrying the
 // data and the entry selecting where execution resumes.
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-[[gnu::noinline]]
-#endif
+FIBERCPU_COLD_NOINLINE
 static bool ReplayPendingMemory(EmuState* state, const DecodedOp* op, mem::MicroTLB& utlb, bool restart) {
     // Alignment faults have already published their fault state.
     if (state->status != EmuStatus::Running) return false;

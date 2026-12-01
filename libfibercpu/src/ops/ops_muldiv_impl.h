@@ -15,7 +15,7 @@ template <typename T, ImulSource Source, AddrModeSpec Form, FlagsSpec Flags>
 FORCE_INLINE LogicFlow OpImul_T(LogicFuncParams) {
     using Signed = std::make_signed_t<T>;
     const uint8_t reg = (operand_modrm >> 3) & 7;
-    const Signed lhs = [&]() FIBERCPU_BUILDER_INLINE -> Signed {
+    const Signed lhs = [&]() -> Signed {
         if constexpr (Source == ImulSource::Register) return static_cast<Signed>(gpr.GetReg(state, reg));
         if constexpr (Source == ImulSource::SignedByteImmediate) return static_cast<int8_t>(imm);
         return static_cast<Signed>(imm);

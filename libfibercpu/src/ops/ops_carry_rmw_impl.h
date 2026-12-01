@@ -22,8 +22,8 @@ FORCE_INLINE T CalculateCarryRmw(EmuState* state, uint64_t& flags_cache, T dest,
 // Only a write-TLB miss needs transactional flags. A rejected store must leave
 // the instruction's input flags intact for either an SMC rerun or a real fault.
 template <CarryRmwKind Kind, typename T, bool UpdateFlags>
-__attribute__((noinline, cold)) LogicFlow CarryRmwSlow(EmuState* state, DecodedOp* op, uint32_t addr, T dest, T src,
-                                                       uint64_t input_flags) {
+FIBERCPU_COLD_NOINLINE LogicFlow CarryRmwSlow(EmuState* state, DecodedOp* op, uint32_t addr, T dest, T src,
+                                              uint64_t input_flags) {
     state->sync_eip_to_op_start(op);
     state->clear_pending_mem_op();
     // Also make flags from earlier instructions visible to fault callbacks.

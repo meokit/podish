@@ -3,14 +3,6 @@
 #include "floating.h"
 #include "vector_simde.h"
 
-#if defined(_MSC_VER)
-#define A64_VECTOR_INLINE __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-#define A64_VECTOR_INLINE inline __attribute__((always_inline))
-#else
-#define A64_VECTOR_INLINE inline
-#endif
-
 namespace fiberish::aarch64::detail {
 
 A64_FORCE_INLINE uint64_t Element(Vector128 v, unsigned width, unsigned index) {
@@ -87,8 +79,8 @@ A64_FORCE_INLINE uint64_t VectorLogical(uint64_t old, uint64_t a, uint64_t b, un
 }
 
 template <bool floating>
-A64_VECTOR_INLINE bool VectorThree(State& state, const DecodedInstruction& op, bool q, bool u, bool scalar,
-                                   unsigned size) {
+FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& op, bool q, bool u, bool scalar,
+                                       unsigned size) {
     const auto old = state.v[op.rd];
     const auto left = state.v[op.rn];
     const auto right = state.v[op.rm];
@@ -279,7 +271,7 @@ A64_VECTOR_INLINE bool VectorThree(State& state, const DecodedInstruction& op, b
     return true;
 }
 
-A64_VECTOR_INLINE bool VectorWiden(State& state, const DecodedInstruction& op, bool q, bool u, unsigned size) {
+FIBERCPU_FORCE_INLINE bool VectorWiden(State& state, const DecodedInstruction& op, bool q, bool u, unsigned size) {
     const unsigned opcode = Field(op.word, 12, 4);
     if (size == 3 || opcode >= 14 || (u && (opcode == 9 || opcode == 11 || opcode == 13))) return false;
     if (size == 0 && (opcode == 9 || opcode == 11 || opcode == 13)) return false;
@@ -371,8 +363,8 @@ A64_VECTOR_INLINE bool VectorWiden(State& state, const DecodedInstruction& op, b
 }
 
 template <bool floating>
-A64_VECTOR_INLINE bool VectorMisc(State& state, const DecodedInstruction& op, bool q, bool u, bool scalar,
-                                  unsigned size) {
+FIBERCPU_FORCE_INLINE bool VectorMisc(State& state, const DecodedInstruction& op, bool q, bool u, bool scalar,
+                                      unsigned size) {
     const unsigned operation = Field(op.word, 12, 5);
     const auto source = state.v[op.rn];
     unsigned width = 8u << size;
@@ -520,7 +512,7 @@ A64_VECTOR_INLINE bool VectorMisc(State& state, const DecodedInstruction& op, bo
     return true;
 }
 
-A64_VECTOR_INLINE bool VectorReduction(State& state, const DecodedInstruction& op, bool q, bool u, unsigned size) {
+FIBERCPU_FORCE_INLINE bool VectorReduction(State& state, const DecodedInstruction& op, bool q, bool u, unsigned size) {
     const unsigned width = 8u << size;
     const auto operation = Field(op.word, 12, 5);
     if (size == 3 || (size == 2 && !q)) return false;
@@ -556,7 +548,7 @@ A64_VECTOR_INLINE bool VectorReduction(State& state, const DecodedInstruction& o
     return true;
 }
 
-A64_VECTOR_INLINE bool VectorModifiedImmediate(State& state, const DecodedInstruction& op, bool q, bool u) {
+FIBERCPU_FORCE_INLINE bool VectorModifiedImmediate(State& state, const DecodedInstruction& op, bool q, bool u) {
     if (Field(op.word, 11, 1)) return false;
     const auto cmode = Field(op.word, 12, 4);
     uint64_t bits = (Field(op.word, 16, 3) << 5) | Field(op.word, 5, 5);
@@ -597,7 +589,8 @@ A64_VECTOR_INLINE bool VectorModifiedImmediate(State& state, const DecodedInstru
     return true;
 }
 
-A64_VECTOR_INLINE bool VectorShiftImmediate(State& state, const DecodedInstruction& op, bool q, bool u, bool scalar) {
+FIBERCPU_FORCE_INLINE bool VectorShiftImmediate(State& state, const DecodedInstruction& op, bool q, bool u,
+                                                bool scalar) {
     const auto imm = Field(op.word, 16, 7);
     const auto width = std::bit_floor(imm);
     const auto operation = Field(op.word, 11, 5);
@@ -672,8 +665,8 @@ A64_VECTOR_INLINE bool VectorShiftImmediate(State& state, const DecodedInstructi
 }
 
 template <class Registers>
-A64_VECTOR_INLINE bool VectorCopy(State& state, const DecodedInstruction& op, bool q, bool u, bool scalar,
-                                  const Registers& registers) {
+FIBERCPU_FORCE_INLINE bool VectorCopy(State& state, const DecodedInstruction& op, bool q, bool u, bool scalar,
+                                      const Registers& registers) {
     const auto imm5 = Field(op.word, 16, 5);
     const auto imm4 = Field(op.word, 11, 4);
     if (!imm5 || !(imm5 & 15)) return false;
@@ -716,7 +709,7 @@ A64_VECTOR_INLINE bool VectorCopy(State& state, const DecodedInstruction& op, bo
     return true;
 }
 
-A64_VECTOR_INLINE bool VectorPermute(State& state, const DecodedInstruction& op, bool q, unsigned size) {
+FIBERCPU_FORCE_INLINE bool VectorPermute(State& state, const DecodedInstruction& op, bool q, unsigned size) {
     const unsigned width = 8u << size;
     const unsigned lanes = (q ? 128 : 64) / width;
     const unsigned opcode = Field(op.word, 12, 3);
@@ -758,7 +751,7 @@ A64_VECTOR_INLINE bool VectorPermute(State& state, const DecodedInstruction& op,
     return true;
 }
 
-A64_VECTOR_INLINE bool VectorExtract(State& state, const DecodedInstruction& op, bool q) {
+FIBERCPU_FORCE_INLINE bool VectorExtract(State& state, const DecodedInstruction& op, bool q) {
     const auto first = state.v[op.rn], second = state.v[op.rm];
     const unsigned bytes = q ? 16 : 8;
     const unsigned index = Field(op.word, 11, 4);
@@ -778,7 +771,7 @@ A64_VECTOR_INLINE bool VectorExtract(State& state, const DecodedInstruction& op,
     return true;
 }
 
-A64_VECTOR_INLINE void VectorTable(State& state, const DecodedInstruction& op, bool q) {
+FIBERCPU_FORCE_INLINE void VectorTable(State& state, const DecodedInstruction& op, bool q) {
     const auto indexes = state.v[op.rm];
     const unsigned length = 1 + Field(op.word, 13, 2);
     const bool keep = Field(op.word, 12, 1);
@@ -998,5 +991,3 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
 }
 
 }  // namespace fiberish::aarch64::detail
-
-#undef A64_VECTOR_INLINE

@@ -69,81 +69,58 @@ namespace {
 using aarch64::detail::BasicBlock;
 using aarch64::detail::HandlerFunc;
 
-struct ArmWasmTable {
-    std::array<int, 1024> free_slots;
-    size_t free_count = 0;
-    bool initialized = false;
+constexpr uint32_t kArmWasmTableCapacity = 1024;
 
-    int Acquire() {
-        if (!initialized) {
-            initialized = true;
-            const auto count = int(free_slots.size());
-            const int base = fiber_wasm_table_pool_grow(count);
-            if (base >= 0) {
-                for (int i = 0; i < count; ++i) free_slots[i] = base + count - i - 1;
-                free_count = free_slots.size();
-            }
-        }
-        return free_count ? free_slots[--free_count] : -1;
-    }
+WasmTablePool& ArmTable() {
+    // Match the lifetime of the Wasm table, including code cache destruction.
+    static auto* const table = new WasmTablePool;
+    return *table;
+}
 
-    void Release(int slot) {
-        fiber_wasm_table_clear_slot(slot);
-        free_slots[free_count++] = slot;
-    }
-};
-
-ArmWasmTable& ArmTable() {
-    static ArmWasmTable table{};
-    return table;
+void DetachWasmBlock(BasicBlock& block, uint16_t rearm_threshold) {
+    block.header.entry = block.FirstOp()->handler;
+    block.flags &= ~BasicBlock::FastJitFlag;
+    block.header.chain.jit_hot_count = rearm_threshold;
 }
 
 class ArmWasmArena {
-    struct Entry {
-        BasicBlock* block;
-        int slot;
-    };
-    std::vector<Entry> entries_;
-    size_t next_victim_ = 0;
-
 public:
-    ~ArmWasmArena() {
-        for (const auto& entry : entries_) ArmTable().Release(entry.slot);
-    }
+    ~ArmWasmArena() { ArmTable().ReleaseArena(this); }
 
     HandlerFunc Compile(BasicBlock& block, bool region, uint16_t rearm_threshold) {
         const auto bytes = CompileArmWasmBlock(block, &aarch64::detail::FiberArmJitLeave, {}, region);
         if (bytes.empty()) return nullptr;
-        int slot = ArmTable().Acquire();
-        auto victim = entries_.end();
-        if (slot < 0) {
-            if (entries_.empty()) return nullptr;
-            victim = std::ranges::find_if(entries_, [](const Entry& entry) { return !entry.block->IsValid(); });
-            if (victim == entries_.end()) victim = entries_.begin() + (next_victim_++ % entries_.size());
-            slot = victim->slot;
+
+        auto& table = ArmTable();
+        int slot = table.Acquire(kArmWasmTableCapacity, &block, this);
+        const bool evicting = slot < 0;
+        if (evicting) {
+            slot = table.NextVictim(this);
+            if (slot < 0) return nullptr;
         }
         if (!fiber_wasm_compile_and_install(slot, bytes.data(), int(bytes.size()))) {
-            if (victim == entries_.end()) ArmTable().Release(slot);
+            if (!evicting) table.Release(slot, &block);
             return nullptr;
         }
         // Publication takes place after the threaded invocation returns.
-        if (victim != entries_.end()) {
-            auto& old = *victim->block;
-            old.header.entry = old.FirstOp()->handler;
-            old.flags &= ~BasicBlock::FastJitFlag;
-            old.header.chain.jit_hot_count = rearm_threshold;
-            *victim = {&block, slot};
-        } else {
-            entries_.push_back({&block, slot});
+        if (evicting) {
+            auto* old = static_cast<BasicBlock*>(table.ReplaceOwner(slot, &block));
+            DetachWasmBlock(*old, rearm_threshold);
         }
         TraceFastCode(block.start_pc(), uintptr_t(slot), bytes.size(), 1);
         return reinterpret_cast<HandlerFunc>(uintptr_t(slot));
     }
 };
-
 }  // namespace
 #endif
 }  // namespace arm_jit
+
+#if FIBERCPU_AARCH64_WASM_JIT
+void ArmWasmJitOnBlockInvalidate(aarch64::detail::BasicBlock& block) {
+    const int slot = static_cast<int>(reinterpret_cast<uintptr_t>(block.header.entry));
+    if (arm_jit::ArmTable().Release(slot, &block)) arm_jit::DetachWasmBlock(block, 0);
+}
+#endif
 
 struct ArmDirectJit {
 #if FIBERCPU_AARCH64_WASM_JIT

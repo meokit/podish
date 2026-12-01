@@ -76,11 +76,11 @@ bool CheckPendingFlush(std::span<const uint8_t> code) {
     if (!block || !block->is_valid() || !block->chain.has_native_jit_context)
         return false;
 
-    block->chain.llvm_hot_count = 0; // The block already reached its threshold.
+    block->chain.jit_hot_count = 0; // The block already reached its threshold.
     auto& cache = state.mmu.code_cache();
     cache.pending_flush = true;
     fiberish::CompileHotI386NativeBlock(state, *block);
-    const bool rearmed = block->chain.llvm_hot_count == 1 && !jit.HasNativeEntry();
+    const bool rearmed = block->chain.jit_hot_count == 1 && !jit.HasNativeEntry();
     cache.pending_flush = false;
 
     X86_SetEIP(&state, Code);

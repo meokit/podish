@@ -54,13 +54,13 @@ void CheckOptionsAndPendingFlush() {
     run();
     auto* block = exact->mmu.lookup_cached_block(Code);
     assert(block && block->is_valid() && block->entry == block->FirstOp()->handler);
-    assert(block->chain.llvm_hot_count == 1);
+    assert(block->chain.jit_hot_count == 1);
 
-    block->chain.llvm_hot_count = 0;
+    block->chain.jit_hot_count = 0;
     auto& cache = exact->mmu.code_cache();
     cache.pending_flush = true;
     CompileHotWasmBlock(exact.get(), block);
-    assert(block->chain.llvm_hot_count == 1 && block->entry == block->FirstOp()->handler);
+    assert(block->chain.jit_hot_count == 1 && block->entry == block->FirstOp()->handler);
     cache.pending_flush = false;
     run();
     assert(block->entry != block->FirstOp()->handler);

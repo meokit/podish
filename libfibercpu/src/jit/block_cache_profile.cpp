@@ -45,11 +45,11 @@ std::string CollectRecipe(EmuState& state, BasicBlock& block) {
 
 void CountBlockCacheProfileEntry(EmuState* state, BasicBlock* block, BasicBlockChainPrefix chain) {
     std::atomic_ref(block->ExecCountStorage()).fetch_add(1, std::memory_order_relaxed);
-    if (chain.llvm_hot_count > 1) {
-        block->chain.llvm_hot_count = chain.llvm_hot_count - 1;
-    } else if (chain.llvm_hot_count == 1 && !state->llvm_hot_block) {
-        block->chain.llvm_hot_count = 0;
-        state->llvm_hot_block = block;
+    if (chain.jit_hot_count > 1) {
+        block->chain.jit_hot_count = chain.jit_hot_count - 1;
+    } else if (chain.jit_hot_count == 1 && !state->jit_hot_block) {
+        block->chain.jit_hot_count = 0;
+        state->jit_hot_block = block;
     }
 }
 

@@ -41,7 +41,7 @@ FORCE_INLINE LogicFlow OpGroup2_T_Internal(LogicFuncParams) {
 
     constexpr bool update_flags = Flags != FlagsSpec::Dead;
     using namespace i386::builder;
-    return SelectShift(GroupOperation<SubOp>(operand_modrm), [&]<Shift operation>() FIBERCPU_BUILDER_INLINE {
+    return SelectShift(GroupOperation<SubOp>(operand_modrm), [&]<Shift operation>() {
         if constexpr (operation == Shift::Rcl || operation == Shift::Rcr) {
             constexpr auto kind = operation == Shift::Rcl ? CarryRmwKind::Rcl : CarryRmwKind::Rcr;
             return ExecuteCarryRmw<kind, T, update_flags>(state, gpr, op, operand, *dest, count, utlb, flags_cache);
