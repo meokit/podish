@@ -1,0 +1,362 @@
+{
+  "capture": "release",
+  "jit_mode": "default",
+  "host": {
+    "cpu": "Apple M5 Max",
+    "os": {
+      "ProductName": "macOS",
+      "ProductVersion": "27.2.1",
+      "BuildVersion": "26B131"
+    },
+    "power": "Now drawing from 'AC Power'"
+  },
+  "fixture_sha256": {
+    "node-16": "d09c34f17626ab66c8906508a831ea91dab4e5982b20c4d7a567ceaed42121bb",
+    "shared-node": "1261925aa415c5d06f0ae386556a811fb610abef3172eebec7895fe75876f51f",
+    "coremark": "a1e25354dca775e84b0c358325104a8ac9e6413eaef7bf39ffc8f2bbe553e88f",
+    "cc1": "c06cd58cc8b785ed1741862df5ea47b6cf10f55a452795143cb0d09bcc2eabe3",
+    "deflate.i": "c39752f7224289931821063c09a0c87d68c3234e33e709d5c6f1a38bd17dba0b"
+  },
+  "package_sha256": {
+    "control": {
+      "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+      "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+      "libfibercpu.dylib": "e65db9b44674c48183e1d476a96df0c423df2f7e3e4f6e8684ed74e96ac9c86e"
+    },
+    "candidate": {
+      "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+      "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+      "libfibercpu.dylib": "81be6c13a788d73080487ce94bdceff90fe5852cdb9865bf972caa2d740064f6"
+    }
+  },
+  "workloads": {
+    "workers": {
+      "pairs": [
+        {
+          "trial": 0,
+          "order": [
+            "control",
+            "candidate"
+          ],
+          "observations": {
+            "control": {
+              "arm": "podish",
+              "workload": "workers",
+              "capture": "wall",
+              "vcpus": 4,
+              "repeats": 1,
+              "check": "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]",
+              "turbo_fan_queued": 3,
+              "turbo_fan_completed": 2,
+              "work_ns": [
+                4588367875
+              ],
+              "process_user_s": 22.970608,
+              "process_system_s": 0.5152869999999999,
+              "launch_wall_s": 6.988226083980408,
+              "work_s": 4.588367875
+            },
+            "candidate": {
+              "arm": "podish",
+              "workload": "workers",
+              "capture": "wall",
+              "vcpus": 4,
+              "repeats": 1,
+              "check": "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]",
+              "turbo_fan_queued": 4,
+              "turbo_fan_completed": 1,
+              "work_ns": [
+                3404377834
+              ],
+              "process_user_s": 20.0727,
+              "process_system_s": 0.496714,
+              "launch_wall_s": 5.480318333022296,
+              "work_s": 3.404377834
+            }
+          }
+        },
+        {
+          "trial": 1,
+          "order": [
+            "candidate",
+            "control"
+          ],
+          "observations": {
+            "candidate": {
+              "arm": "podish",
+              "workload": "workers",
+              "capture": "wall",
+              "vcpus": 4,
+              "repeats": 1,
+              "check": "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]",
+              "turbo_fan_queued": 5,
+              "turbo_fan_completed": 4,
+              "work_ns": [
+                3456854959
+              ],
+              "process_user_s": 20.61648,
+              "process_system_s": 0.500216,
+              "launch_wall_s": 5.571164791006595,
+              "work_s": 3.456854959
+            },
+            "control": {
+              "arm": "podish",
+              "workload": "workers",
+              "capture": "wall",
+              "vcpus": 4,
+              "repeats": 1,
+              "check": "smp-node-check=[[2201625062,6977854],[2537115533,6977971],[1438398318,6977913],[930389162,6977971]]",
+              "turbo_fan_queued": 5,
+              "turbo_fan_completed": 2,
+              "work_ns": [
+                3481727292
+              ],
+              "process_user_s": 20.558884,
+              "process_system_s": 0.49354899999999996,
+              "launch_wall_s": 5.628720249980688,
+              "work_s": 3.481727292
+            }
+          }
+        }
+      ],
+      "summary": {
+        "launch_wall_s": {
+          "control_median": 6.308473166980548,
+          "candidate_median": 5.525741562014446,
+          "paired_ratios": [
+            0.7842216704444076,
+            0.9897746812031935
+          ],
+          "paired_ratio_median": 0.8869981758238006,
+          "paired_ratio_range": [
+            0.7842216704444076,
+            0.9897746812031935
+          ]
+        },
+        "work_s": {
+          "control_median": 4.0350475835,
+          "candidate_median": 3.4306163965,
+          "paired_ratios": [
+            0.7419583448286609,
+            0.9928563236250153
+          ],
+          "paired_ratio_median": 0.867407334226838,
+          "paired_ratio_range": [
+            0.7419583448286609,
+            0.9928563236250153
+          ]
+        },
+        "process_user_s": {
+          "control_median": 21.764746,
+          "candidate_median": 20.34459,
+          "paired_ratios": [
+            0.8738427820456474,
+            1.0028015139343167
+          ],
+          "paired_ratio_median": 0.938322147989982,
+          "paired_ratio_range": [
+            0.8738427820456474,
+            1.0028015139343167
+          ]
+        },
+        "process_system_s": {
+          "control_median": 0.5044179999999999,
+          "candidate_median": 0.498465,
+          "paired_ratios": [
+            0.9639560089814027,
+            1.0135082838786018
+          ],
+          "paired_ratio_median": 0.9887321464300023,
+          "paired_ratio_range": [
+            0.9639560089814027,
+            1.0135082838786018
+          ]
+        }
+      }
+    },
+    "coremark": {
+      "pairs": [
+        {
+          "trial": 0,
+          "order": [
+            "control",
+            "candidate"
+          ],
+          "observations": {
+            "control": {
+              "launch_wall_s": 10.396843374997843,
+              "work_s": 9.925,
+              "check": {
+                "seedcrc": "0xe9f5",
+                "[0]crclist": "0xe714",
+                "[0]crcmatrix": "0x1fd7",
+                "[0]crcstate": "0x8e3a",
+                "[0]crcfinal": "0x4983"
+              },
+              "duration_valid": false,
+              "compiler": "GCC13.5.0",
+              "flags": "13.5.0"
+            },
+            "candidate": {
+              "launch_wall_s": 10.913874874997418,
+              "work_s": 10.444,
+              "check": {
+                "seedcrc": "0xe9f5",
+                "[0]crclist": "0xe714",
+                "[0]crcmatrix": "0x1fd7",
+                "[0]crcstate": "0x8e3a",
+                "[0]crcfinal": "0x4983"
+              },
+              "duration_valid": true,
+              "compiler": "GCC13.5.0",
+              "flags": "13.5.0"
+            }
+          }
+        },
+        {
+          "trial": 1,
+          "order": [
+            "candidate",
+            "control"
+          ],
+          "observations": {
+            "candidate": {
+              "launch_wall_s": 10.672945500002243,
+              "work_s": 10.198,
+              "check": {
+                "seedcrc": "0xe9f5",
+                "[0]crclist": "0xe714",
+                "[0]crcmatrix": "0x1fd7",
+                "[0]crcstate": "0x8e3a",
+                "[0]crcfinal": "0x4983"
+              },
+              "duration_valid": true,
+              "compiler": "GCC13.5.0",
+              "flags": "13.5.0"
+            },
+            "control": {
+              "launch_wall_s": 10.253581334021874,
+              "work_s": 9.785,
+              "check": {
+                "seedcrc": "0xe9f5",
+                "[0]crclist": "0xe714",
+                "[0]crcmatrix": "0x1fd7",
+                "[0]crcstate": "0x8e3a",
+                "[0]crcfinal": "0x4983"
+              },
+              "duration_valid": false,
+              "compiler": "GCC13.5.0",
+              "flags": "13.5.0"
+            }
+          }
+        }
+      ],
+      "summary": {
+        "launch_wall_s": {
+          "control_median": 10.325212354509858,
+          "candidate_median": 10.79341018749983,
+          "paired_ratios": [
+            1.0497296613357592,
+            1.0408992870216867
+          ],
+          "paired_ratio_median": 1.0453144741787228,
+          "paired_ratio_range": [
+            1.0408992870216867,
+            1.0497296613357592
+          ]
+        },
+        "work_s": {
+          "control_median": 9.855,
+          "candidate_median": 10.321000000000002,
+          "paired_ratios": [
+            1.0522921914357684,
+            1.0422074603985694
+          ],
+          "paired_ratio_median": 1.0472498259171688,
+          "paired_ratio_range": [
+            1.0422074603985694,
+            1.0522921914357684
+          ]
+        }
+      }
+    },
+    "cc1": {
+      "pairs": [
+        {
+          "trial": 0,
+          "order": [
+            "control",
+            "candidate"
+          ],
+          "observations": {
+            "control": {
+              "work_s": 6.12,
+              "launch_wall_s": 6.944627124990802,
+              "cc1_user_s": 6.109,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            },
+            "candidate": {
+              "work_s": 6.156,
+              "launch_wall_s": 6.986211708979681,
+              "cc1_user_s": 6.145,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            }
+          }
+        },
+        {
+          "trial": 1,
+          "order": [
+            "candidate",
+            "control"
+          ],
+          "observations": {
+            "candidate": {
+              "work_s": 6.211,
+              "launch_wall_s": 7.035920166992582,
+              "cc1_user_s": 6.2,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            },
+            "control": {
+              "work_s": 6.088,
+              "launch_wall_s": 6.916658665984869,
+              "cc1_user_s": 6.077,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            }
+          }
+        }
+      ],
+      "summary": {
+        "launch_wall_s": {
+          "control_median": 6.930642895487836,
+          "candidate_median": 7.011065937986132,
+          "paired_ratios": [
+            1.0059880225734847,
+            1.0172426465967193
+          ],
+          "paired_ratio_median": 1.011615334585102,
+          "paired_ratio_range": [
+            1.0059880225734847,
+            1.0172426465967193
+          ]
+        },
+        "work_s": {
+          "control_median": 6.104,
+          "candidate_median": 6.1835,
+          "paired_ratios": [
+            1.0058823529411764,
+            1.020203679369251
+          ],
+          "paired_ratio_median": 1.0130430161552137,
+          "paired_ratio_range": [
+            1.0058823529411764,
+            1.020203679369251
+          ]
+        }
+      }
+    }
+  }
+}

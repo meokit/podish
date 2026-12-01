@@ -1,0 +1,328 @@
+{
+  "settings": {
+    "default": {
+      "FIBERCPU_LLVM_JIT_WORKERS": "2",
+      "FIBERCPU_STRATEGY_BUDGET_PERCENT": "100",
+      "FIBERCPU_STRATEGY_FIFO_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_PENDING_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_RECENT_VISITS": "0"
+    },
+    "moreworkers": {
+      "FIBERCPU_LLVM_JIT_WORKERS": "4",
+      "FIBERCPU_STRATEGY_BUDGET_PERCENT": "100",
+      "FIBERCPU_STRATEGY_FIFO_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_PENDING_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_RECENT_VISITS": "0"
+    },
+    "morebudget": {
+      "FIBERCPU_LLVM_JIT_WORKERS": "2",
+      "FIBERCPU_STRATEGY_BUDGET_PERCENT": "200",
+      "FIBERCPU_STRATEGY_FIFO_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_PENDING_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_RECENT_VISITS": "0"
+    },
+    "both": {
+      "FIBERCPU_LLVM_JIT_WORKERS": "4",
+      "FIBERCPU_STRATEGY_BUDGET_PERCENT": "200",
+      "FIBERCPU_STRATEGY_FIFO_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_PENDING_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_RECENT_VISITS": "0"
+    },
+    "stock4": {
+      "FIBERCPU_LLVM_JIT_WORKERS": "4",
+      "FIBERCPU_STRATEGY_BUDGET_PERCENT": "200",
+      "FIBERCPU_STRATEGY_FIFO_CAP": "4",
+      "FIBERCPU_STRATEGY_ARM_PENDING_CAP": "4",
+      "FIBERCPU_STRATEGY_ARM_RECENT_VISITS": "0"
+    },
+    "recent8": {
+      "FIBERCPU_LLVM_JIT_WORKERS": "2",
+      "FIBERCPU_STRATEGY_BUDGET_PERCENT": "100",
+      "FIBERCPU_STRATEGY_FIFO_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_PENDING_CAP": "2",
+      "FIBERCPU_STRATEGY_ARM_RECENT_VISITS": "8"
+    }
+  },
+  "package_sha256": {
+    "Podish.Cli.dll": "ef9542e9227ffedf4031d8b3aef8cdb423758f3cdcce05468a46799d7054a546",
+    "Fiberish.Core.dll": "82752711aa31a2fddeac4c8fb955201c6368fdc034abff32897dc3a6ade0dd52",
+    "libfibercpu.dylib": "171c8b1e9146c32966351732df0d8e488c2dd0feadda8c3a9ffec9608d366ff5"
+  },
+  "profiled": true,
+  "workloads": {
+    "cc1": {
+      "pairs": [
+        {
+          "trial": 0,
+          "order": [
+            "default",
+            "moreworkers",
+            "morebudget",
+            "both",
+            "stock4",
+            "recent8"
+          ],
+          "observations": {
+            "default": {
+              "work_s": 5.758,
+              "launch_wall_s": 6.744582916027866,
+              "cc1_user_s": 5.748,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            },
+            "moreworkers": {
+              "work_s": 5.725,
+              "launch_wall_s": 6.459710166032892,
+              "cc1_user_s": 5.716,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            },
+            "morebudget": {
+              "work_s": 5.496,
+              "launch_wall_s": 6.232882833050098,
+              "cc1_user_s": 5.486,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            },
+            "both": {
+              "work_s": 5.605,
+              "launch_wall_s": 6.348272500035819,
+              "cc1_user_s": 5.595,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            },
+            "stock4": {
+              "work_s": 5.508,
+              "launch_wall_s": 6.247440292034298,
+              "cc1_user_s": 5.498,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            },
+            "recent8": {
+              "work_s": 5.89,
+              "launch_wall_s": 6.627656417025719,
+              "cc1_user_s": 5.88,
+              "cc1_system_s": 0.0,
+              "assembly_sha256": "2c84254f7c04026567dc614742fdeeac42a787c9c7b5065a250841628b81f1e9"
+            }
+          }
+        }
+      ],
+      "summary": {
+        "work_s": {
+          "default": {
+            "median": 5.758,
+            "paired_ratios_to_default": [
+              1.0
+            ]
+          },
+          "moreworkers": {
+            "median": 5.725,
+            "paired_ratios_to_default": [
+              0.9942688433483848
+            ]
+          },
+          "morebudget": {
+            "median": 5.496,
+            "paired_ratios_to_default": [
+              0.9544980896144495
+            ]
+          },
+          "both": {
+            "median": 5.605,
+            "paired_ratios_to_default": [
+              0.973428273706148
+            ]
+          },
+          "stock4": {
+            "median": 5.508,
+            "paired_ratios_to_default": [
+              0.9565821465786731
+            ]
+          },
+          "recent8": {
+            "median": 5.89,
+            "paired_ratios_to_default": [
+              1.0229246266064604
+            ]
+          }
+        },
+        "launch_wall_s": {
+          "default": {
+            "median": 6.744582916027866,
+            "paired_ratios_to_default": [
+              1.0
+            ]
+          },
+          "moreworkers": {
+            "median": 6.459710166032892,
+            "paired_ratios_to_default": [
+              0.9577627329159226
+            ]
+          },
+          "morebudget": {
+            "median": 6.232882833050098,
+            "paired_ratios_to_default": [
+              0.9241316936349376
+            ]
+          },
+          "both": {
+            "median": 6.348272500035819,
+            "paired_ratios_to_default": [
+              0.941240189211663
+            ]
+          },
+          "stock4": {
+            "median": 6.247440292034298,
+            "paired_ratios_to_default": [
+              0.9262900864022066
+            ]
+          },
+          "recent8": {
+            "median": 6.627656417025719,
+            "paired_ratios_to_default": [
+              0.982663642739971
+            ]
+          }
+        }
+      }
+    },
+    "zlib-j4": {
+      "pairs": [
+        {
+          "trial": 0,
+          "order": [
+            "default",
+            "moreworkers",
+            "morebudget",
+            "both",
+            "stock4",
+            "recent8"
+          ],
+          "observations": {
+            "default": {
+              "launch_wall_s": 16.531168917019386,
+              "work_s": 9.522,
+              "make_user_s": 31.064,
+              "make_system_s": 0.0,
+              "check": "5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d"
+            },
+            "moreworkers": {
+              "launch_wall_s": 16.58537195797544,
+              "work_s": 9.59,
+              "make_user_s": 31.31,
+              "make_system_s": 0.0,
+              "check": "5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d"
+            },
+            "morebudget": {
+              "launch_wall_s": 16.738706167030614,
+              "work_s": 9.748,
+              "make_user_s": 31.735,
+              "make_system_s": 0.0,
+              "check": "5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d"
+            },
+            "both": {
+              "launch_wall_s": 17.305531000019982,
+              "work_s": 10.295,
+              "make_user_s": 33.644,
+              "make_system_s": 0.0,
+              "check": "5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d"
+            },
+            "stock4": {
+              "launch_wall_s": 17.404612625017762,
+              "work_s": 10.341,
+              "make_user_s": 33.963,
+              "make_system_s": 0.0,
+              "check": "5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d"
+            },
+            "recent8": {
+              "launch_wall_s": 16.59789033397101,
+              "work_s": 9.552,
+              "make_user_s": 31.093,
+              "make_system_s": 0.0,
+              "check": "5667f830a5b2c3827ee0393f736a8dac4f93ca22ba00a4f2782fe964d18f118d"
+            }
+          }
+        }
+      ],
+      "summary": {
+        "work_s": {
+          "default": {
+            "median": 9.522,
+            "paired_ratios_to_default": [
+              1.0
+            ]
+          },
+          "moreworkers": {
+            "median": 9.59,
+            "paired_ratios_to_default": [
+              1.007141356857803
+            ]
+          },
+          "morebudget": {
+            "median": 9.748,
+            "paired_ratios_to_default": [
+              1.0237345095568158
+            ]
+          },
+          "both": {
+            "median": 10.295,
+            "paired_ratios_to_default": [
+              1.0811804242806133
+            ]
+          },
+          "stock4": {
+            "median": 10.341,
+            "paired_ratios_to_default": [
+              1.0860113421550093
+            ]
+          },
+          "recent8": {
+            "median": 9.552,
+            "paired_ratios_to_default": [
+              1.0031505986137366
+            ]
+          }
+        },
+        "launch_wall_s": {
+          "default": {
+            "median": 16.531168917019386,
+            "paired_ratios_to_default": [
+              1.0
+            ]
+          },
+          "moreworkers": {
+            "median": 16.58537195797544,
+            "paired_ratios_to_default": [
+              1.0032788389755216
+            ]
+          },
+          "morebudget": {
+            "median": 16.738706167030614,
+            "paired_ratios_to_default": [
+              1.0125542997626478
+            ]
+          },
+          "both": {
+            "median": 17.305531000019982,
+            "paired_ratios_to_default": [
+              1.0468425485752169
+            ]
+          },
+          "stock4": {
+            "median": 17.404612625017762,
+            "paired_ratios_to_default": [
+              1.052836173435935
+            ]
+          },
+          "recent8": {
+            "median": 16.59789033397101,
+            "paired_ratios_to_default": [
+              1.0040360979484597
+            ]
+          }
+        }
+      }
+    }
+  }
+}

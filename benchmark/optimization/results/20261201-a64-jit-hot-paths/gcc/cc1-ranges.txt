@@ -1,0 +1,8 @@
+# Start/end guest PCs, end exclusive. GCC 13.5 cc1 ET_EXEC.
+0x83b5f0 0x83b920 # bitmap_set_bit
+0xc11540 0xc11eec # constrain_operands
+0x8302a0 0x830a50 # ggc_internal_alloc
+0xceb670 0xced688 # get_ref_base_and_extent
+0xced690 0xced72c # get_ref_base_and_extent_hwi
+0xeff670 0xeff714 # tree_strip_nop_conversions
+0xf61e00 0xf61f40 # wi::force_to_size

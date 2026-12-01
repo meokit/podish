@@ -1,0 +1,68 @@
+diff --git a/libfibercpu/src/aarch64/memory.h b/libfibercpu/src/aarch64/memory.h
+index d716bc31..f17d3556 100644
+--- a/libfibercpu/src/aarch64/memory.h
++++ b/libfibercpu/src/aarch64/memory.h
+@@ -220,7 +220,7 @@ A64_MEMORY_INLINE void LoadRegister(State& state, const uint8_t* data, unsigned
+     }
+ }
+ 
+-enum class TransferMode { Direct, SharedFast, SharedReplay };
++enum class TransferMode { Direct, SharedFast, SharedReplay, SoloWithSharedLoads };
+ 
+ #if FIBERCPU_AARCH64_SMP
+ template <bool pair, bool touches_pin>
+@@ -318,7 +318,20 @@ A64_MEMORY_INLINE StepResult LoadStoreTransfer(State& state, const DecodedInstru
+         const bool hit = operation == Store
+                              ? ProbeDataTlb<true, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data)
+                              : ProbeDataTlb<false, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data);
+-        if (!hit) [[unlikely]] return {Stop::Replay};
++        if (!hit) [[unlikely]] {
++#if FIBERCPU_AARCH64_SMP
++            if constexpr (transfer == TransferMode::SoloWithSharedLoads && !pair) {
++                if (operation != Store && !vector &&
++                    ProbeDataTlb<false, full_tlb_tag, TlbAccess::SharedNativeScalar>(
++                        state, address, size, data_tlb A64_UTLB_ARGS, data)) {
++                    LoadRegister<touches_pin, true>(state, data, op.rd, width, false, operation, pinned);
++                    if (update_base) WriteTransferRegister<touches_pin>(state, op.rn, 64, writeback, true, pinned);
++                    return {};
++                }
++            }
++#endif
++            return {Stop::Replay};
++        }
+ #if FIBERCPU_AARCH64_SMP
+         if constexpr (atomic && pair) {
+             if (address & (bytes - 1)) [[unlikely]] return {Stop::Replay};
+diff --git a/libfibercpu/src/jit/llvm_arm_ir.cpp b/libfibercpu/src/jit/llvm_arm_ir.cpp
+index c3a83d02..b7198aaa 100644
+--- a/libfibercpu/src/jit/llvm_arm_ir.cpp
++++ b/libfibercpu/src/jit/llvm_arm_ir.cpp
+@@ -903,8 +903,8 @@ std::unique_ptr<llvm::Module> Prepare(std::span<const Member> members, llvm::Str
+     if (should_cancel && should_cancel()) return {};
+     auto module = KernelModule().Clone(source, kernels.getArrayRef());
+ #if FIBERCPU_AARCH64_SMP
+-    // Select the transfer kernel before inlining. The solo kernel checks the
+-    // whole TLB tag and replays if a shared mapping appears later.
++    // Select the transfer kernel before inlining. The solo kernel probes for
++    // direct backing first and can read ordinary scalars from native shared backing.
+     if (auto* selector = module->getFunction("FiberArmJitUseSharedTransfers")) {
+         auto* shared = llvm::ConstantInt::getBool(module->getContext(), memory == MemoryMode::Shared);
+         while (!selector->use_empty()) {
+diff --git a/libfibercpu/src/jit/llvm_arm_kernel.cpp b/libfibercpu/src/jit/llvm_arm_kernel.cpp
+index 4a3323ce..f2ae829a 100644
+--- a/libfibercpu/src/jit/llvm_arm_kernel.cpp
++++ b/libfibercpu/src/jit/llvm_arm_kernel.cpp
+@@ -89,8 +89,12 @@ template <Kind kind>
+                    state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)
+                    ? OperationFlow::Continue
+                    : OperationFlow::Replay;
++    constexpr auto solo = TransferMode::SoloWithSharedLoads;
++#else
++    constexpr auto solo = TransferMode::Direct;
+ #endif
+-    return ProbeLoadStore<kind, 0, -1, -1, -1, -1, true, true>(state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)
++    return ProbeLoadStore<kind, 0, -1, -1, -1, -1, true, true, solo>(
++               state, op, address, tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)
+                ? OperationFlow::Continue
+                : OperationFlow::Replay;
+ }

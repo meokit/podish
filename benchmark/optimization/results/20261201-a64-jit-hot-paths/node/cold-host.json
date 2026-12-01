@@ -1,0 +1,82 @@
+{
+  "active_leaf_samples": 4128,
+  "arena": [
+    "0x16f2b0000",
+    "0x1772b0000"
+  ],
+  "arena_leaf_samples": 57,
+  "matched_object_samples": {
+    "FiberArmJitPage_12.entries.csv": 9,
+    "FiberArmJitPage_20.entries.csv": 4,
+    "FiberArmJitPage_10.entries.csv": 4,
+    "FiberArmJitPage_14.entries.csv": 2,
+    "FiberArmJitPage_19.entries.csv": 1,
+    "FiberArmJitBlock_21.entries.csv": 1,
+    "FiberArmJitPage_28.entries.csv": 1
+  },
+  "mapped_objects": {
+    "FiberArmJitBlock_21.entries.csv": [
+      "0x16f2c9530",
+      "0x16f2c9710"
+    ],
+    "FiberArmJitPage_10.entries.csv": [
+      "0x16f2bb770",
+      "0x16f2bd2bc"
+    ],
+    "FiberArmJitPage_12.entries.csv": [
+      "0x16f2bee10",
+      "0x16f2c00e8"
+    ],
+    "FiberArmJitPage_14.entries.csv": [
+      "0x16f2c14a0",
+      "0x16f2c27ac"
+    ],
+    "FiberArmJitPage_16.entries.csv": [
+      "0x16f2c3d40",
+      "0x16f2c4dfc"
+    ],
+    "FiberArmJitPage_19.entries.csv": [
+      "0x16f2c7e90",
+      "0x16f2c94e8"
+    ],
+    "FiberArmJitPage_20.entries.csv": [
+      "0x16f2c9740",
+      "0x16f2cb104"
+    ],
+    "FiberArmJitPage_22.entries.csv": [
+      "0x16f2cb140",
+      "0x16f2cb694"
+    ],
+    "FiberArmJitPage_28.entries.csv": [
+      "0x16f2ce8d0",
+      "0x16f2cefa8"
+    ]
+  },
+  "unresolved_objects": {},
+  "ambiguous_samples": 0,
+  "samples_without_debug_line": 6,
+  "ranges": {
+    "Scanner::Next": 10,
+    "UTF-16 identifier scan": 4
+  },
+  "windows": {
+    "Token class lookup and range check": 1,
+    "Token switch table dispatch": 1,
+    "First UTF-16 dependent access chain": 0,
+    "Second UTF-16 dependent access chain": 0
+  },
+  "selected_pcs": {
+    "0xfa7000": 1,
+    "0xfa7054": 2,
+    "0xfa7188": 1,
+    "0xfb21ec": 1,
+    "0xfb21f0": 2,
+    "0xfb21f8": 1,
+    "0xfb221c": 1,
+    "0xfb2238": 1,
+    "0xfb23d0": 1,
+    "0xfb2880": 1,
+    "0xfb28fc": 1,
+    "0xfb2b30": 1
+  }
+}

@@ -1,0 +1,129 @@
+Apple M5 Max, macOS arm64, Release, Homebrew LLVM 21.1.8 and Ninja.
+The 3m baking preset, both guest architectures, LLVM JIT and i386 SMP were enabled.
+Each configuration used cmake --build and ctest --output-on-failure in its own build directory.
+
+Final candidate with AArch64 SMP enabled and the micro-TLB disabled
+Internal ctest changing into directory: /tmp/podish-solo-shared-loads.HYu4vb/build
+Test project /tmp/podish-solo-shared-loads.HYu4vb/build
+      Start  1: aarch64_instructions
+ 1/15 Test  #1: aarch64_instructions ................   Passed    2.12 sec
+      Start  2: aarch64_mmu
+ 2/15 Test  #2: aarch64_mmu .........................   Passed    0.87 sec
+      Start  3: aarch64_smp_memory
+ 3/15 Test  #3: aarch64_smp_memory ..................   Passed    0.52 sec
+      Start  4: aarch64_shared_file_fault_exact
+ 4/15 Test  #4: aarch64_shared_file_fault_exact .....   Passed    0.13 sec
+      Start  5: aarch64_shared_file_fault_region
+ 5/15 Test  #5: aarch64_shared_file_fault_region ....   Passed    0.13 sec
+      Start  6: aarch64_indirect_interpreter
+ 6/15 Test  #6: aarch64_indirect_interpreter ........   Passed    0.46 sec
+      Start  7: aarch64_jit_exact
+ 7/15 Test  #7: aarch64_jit_exact ...................   Passed    0.55 sec
+      Start  8: aarch64_jit_region_default
+ 8/15 Test  #8: aarch64_jit_region_default ..........   Passed    1.10 sec
+      Start  9: aarch64_jit_region_0
+ 9/15 Test  #9: aarch64_jit_region_0 ................   Passed    0.80 sec
+      Start 10: aarch64_jit_region_2
+10/15 Test #10: aarch64_jit_region_2 ................   Passed    1.09 sec
+      Start 11: aarch64_jit_hardware_differential
+11/15 Test #11: aarch64_jit_hardware_differential ...   Passed    1.28 sec
+      Start 12: i386_smp_atomics
+12/15 Test #12: i386_smp_atomics ....................   Passed    0.31 sec
+      Start 13: i386_smp_memory
+13/15 Test #13: i386_smp_memory .....................   Passed    0.82 sec
+      Start 14: i386_smp_memory_exact
+14/15 Test #14: i386_smp_memory_exact ...............   Passed    0.26 sec
+      Start 15: i386_smp_memory_region
+15/15 Test #15: i386_smp_memory_region ..............   Passed    0.26 sec
+
+100% tests passed, 0 tests failed out of 15
+
+Total Test time (real) =  10.72 sec
+
+Final candidate with AArch64 SMP and the micro-TLB enabled
+Internal ctest changing into directory: /tmp/podish-solo-shared-loads.HYu4vb/build-micro
+Test project /tmp/podish-solo-shared-loads.HYu4vb/build-micro
+      Start  1: aarch64_instructions
+ 1/15 Test  #1: aarch64_instructions ................   Passed    0.42 sec
+      Start  2: aarch64_mmu
+ 2/15 Test  #2: aarch64_mmu .........................   Passed    0.93 sec
+      Start  3: aarch64_smp_memory
+ 3/15 Test  #3: aarch64_smp_memory ..................   Passed    0.67 sec
+      Start  4: aarch64_shared_file_fault_exact
+ 4/15 Test  #4: aarch64_shared_file_fault_exact .....   Passed    0.12 sec
+      Start  5: aarch64_shared_file_fault_region
+ 5/15 Test  #5: aarch64_shared_file_fault_region ....   Passed    0.13 sec
+      Start  6: aarch64_indirect_interpreter
+ 6/15 Test  #6: aarch64_indirect_interpreter ........   Passed    0.34 sec
+      Start  7: aarch64_jit_exact
+ 7/15 Test  #7: aarch64_jit_exact ...................   Passed    0.56 sec
+      Start  8: aarch64_jit_region_default
+ 8/15 Test  #8: aarch64_jit_region_default ..........   Passed    1.13 sec
+      Start  9: aarch64_jit_region_0
+ 9/15 Test  #9: aarch64_jit_region_0 ................   Passed    0.85 sec
+      Start 10: aarch64_jit_region_2
+10/15 Test #10: aarch64_jit_region_2 ................   Passed    1.14 sec
+      Start 11: aarch64_jit_hardware_differential
+11/15 Test #11: aarch64_jit_hardware_differential ...   Passed    1.30 sec
+      Start 12: i386_smp_atomics
+12/15 Test #12: i386_smp_atomics ....................   Passed    0.69 sec
+      Start 13: i386_smp_memory
+13/15 Test #13: i386_smp_memory .....................   Passed    0.48 sec
+      Start 14: i386_smp_memory_exact
+14/15 Test #14: i386_smp_memory_exact ...............   Passed    0.26 sec
+      Start 15: i386_smp_memory_region
+15/15 Test #15: i386_smp_memory_region ..............   Passed    0.26 sec
+
+100% tests passed, 0 tests failed out of 15
+
+Total Test time (real) =   9.30 sec
+
+Final candidate with AArch64 SMP and the micro-TLB disabled
+Internal ctest changing into directory: /tmp/podish-solo-shared-loads.HYu4vb/build-nosmp
+Test project /tmp/podish-solo-shared-loads.HYu4vb/build-nosmp
+      Start  1: aarch64_instructions
+ 1/12 Test  #1: aarch64_instructions ................   Passed    0.33 sec
+      Start  2: aarch64_mmu
+ 2/12 Test  #2: aarch64_mmu .........................   Passed    0.73 sec
+      Start  3: aarch64_indirect_interpreter
+ 3/12 Test  #3: aarch64_indirect_interpreter ........   Passed    0.31 sec
+      Start  4: aarch64_jit_exact
+ 4/12 Test  #4: aarch64_jit_exact ...................   Passed    0.49 sec
+      Start  5: aarch64_jit_region_default
+ 5/12 Test  #5: aarch64_jit_region_default ..........   Passed    0.98 sec
+      Start  6: aarch64_jit_region_0
+ 6/12 Test  #6: aarch64_jit_region_0 ................   Passed    0.69 sec
+      Start  7: aarch64_jit_region_2
+ 7/12 Test  #7: aarch64_jit_region_2 ................   Passed    0.98 sec
+      Start  8: aarch64_jit_hardware_differential
+ 8/12 Test  #8: aarch64_jit_hardware_differential ...   Passed    1.27 sec
+      Start  9: i386_smp_atomics
+ 9/12 Test  #9: i386_smp_atomics ....................   Passed    1.21 sec
+      Start 10: i386_smp_memory
+10/12 Test #10: i386_smp_memory .....................   Passed    0.53 sec
+      Start 11: i386_smp_memory_exact
+11/12 Test #11: i386_smp_memory_exact ...............   Passed    0.26 sec
+      Start 12: i386_smp_memory_region
+12/12 Test #12: i386_smp_memory_region ..............   Passed    0.26 sec
+
+100% tests passed, 0 tests failed out of 12
+
+Total Test time (real) =   8.06 sec
+
+The new exact-mode test detects the old replay when linked to the same-tree control.
+Assertion failed: (run_load(i, native_page) == 0), function CheckSoloSharedScalarLoads, file aarch64_jit_test.cpp, line 1213.
+
+AArch64 SMP-off same-source-directory and same-build-directory comparison
+Raw bitcode and library digests in candidate, control order.
+8b18704bbf10ad36bac2ac0939ec58531f923b8677223d35f04610e1e1d24d47  /private/tmp/podish-solo-shared-loads.HYu4vb/nosmp-candidate-arm-kernel.bc
+e91c2446409f4e9a602a2d9c1a9d9b4ba01ed021fd717dfd1341f78b24908c25  /private/tmp/podish-solo-shared-loads.HYu4vb/build-nosmp/CMakeFiles/fibercpu_arm_block_ir.dir/src/jit/llvm_arm_kernel.cpp.o
+50b3a20cc45c17dbfa3e5edb1b88b449a3fa74189dca90b2941a44bd58e1884b  /private/tmp/podish-solo-shared-loads.HYu4vb/nosmp-candidate.dylib
+f544e4a71a6df0d4e2e34a11d21afab9f1739c7729f1310574a8c1cf76df95b5  /private/tmp/podish-solo-shared-loads.HYu4vb/build-nosmp/libfibercpu.dylib
+Mach-O __TEXT,__text listing bytes from otool -s __TEXT __text, without the two header lines, in candidate, control order.
+8879492b035bc9e14c3279f2654dcd162d2626c20d1beac626aa09959fc452ed  -
+8879492b035bc9e14c3279f2654dcd162d2626c20d1beac626aa09959fc452ed  -
+llvm-dis text with ModuleID and six inline-assembly !srcloc metadata values removed, in candidate, control order.
+1c7c856bd6c9e4f754e849c242ca93ee34f170eb1d957798f98aa35cb51d0d8a  -
+1c7c856bd6c9e4f754e849c242ca93ee34f170eb1d957798f98aa35cb51d0d8a  -
+Final test source used by the macOS candidate builds.
+371b17e7fad017b863a8c4f7d821263713df10d310bf9da1f69f3b8b9c25fd80  /private/tmp/podish-solo-shared-loads.HYu4vb/src/benchmark/decode/aarch64_jit_test.cpp
