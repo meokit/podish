@@ -17,7 +17,7 @@ inline constexpr unsigned kOpcodePrefixShift = 24;
 enum class Opcode : uint32_t {
 #define WABT_OPCODE(result, arg1, arg2, arg3, width, prefix, code, name, text, decomp) \
     name = (uint32_t{prefix} << kOpcodePrefixShift) | uint32_t{code},
-#include "../../3rdparty/wabt/opcode.def"
+#include "3rdparty/wabt/opcode.def"
 #undef WABT_OPCODE
 };
 

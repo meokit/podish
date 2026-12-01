@@ -1,4 +1,4 @@
-#include "decoder.h"
+#include "i386/decoder.h"
 
 #include <bit>
 #include <cstdio>

@@ -7,7 +7,7 @@
 // Use SIMDe for cross-platform intrinsics (Arm64 -> x86 SSE/AVX emulation).
 #include <simde/x86/sse2.h>
 #include <thread>
-#include "float80.h"
+#include "i386/float80.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>

@@ -19,7 +19,7 @@ bindings.
 | --- | --- |
 | [Sequence manifest](../libfibercpu/presets/3m/recipes.json) | Orders candidates by their numeric, catalog-assigned operation IDs. |
 | [Fusion operand plan](../libfibercpu/presets/3m/fusion-operands.json) | Lists the exact operand shapes to compile for those sequences. |
-| [Instruction catalog](../libfibercpu/src/instruction_catalog.json) | Defines instruction identities, kernel bindings, and eligible family aliases. |
+| [Instruction catalog](../libfibercpu/src/i386/instruction_catalog.json) | Defines instruction identities, kernel bindings, and eligible family aliases. |
 
 `Podish.PerfTools gen-superopcodes` reads the version 3 manifest and emits
 C++ handlers and lookup code. CMake includes the selected generated source and
@@ -43,7 +43,7 @@ instruction in the decoded array, so another entry can also start a fusion.
 The compiled handler advances by the baked slot widths, including the data slot
 for any two-slot instruction. An entry with no matching operand clone uses the
 scalar binding. See
-[superopcodes.cpp](../libfibercpu/src/superopcodes.cpp),
+[superopcodes.cpp](../libfibercpu/src/i386/superopcodes.cpp),
 [the sequence generator](../Podish.PerfTools/Program.SuperopcodeSequences.cs)
 and [bindings.cpp](../libfibercpu/src/bindings.cpp).
 
@@ -62,7 +62,7 @@ the sequence. For selected CMP, TEST and register SHR shapes followed by JZ
 or JNZ, the generator passes the producer's zero result to the branch and
 packs the flags for the exit.
 See [the operand clone generator](../scripts/gen_operand_specializations.py)
-and [the flow dispatch macros](../libfibercpu/src/superopcodes.h).
+and [the flow dispatch macros](../libfibercpu/src/i386/superopcodes.h).
 
 Each constituent checks its `LogicFlow`. `RestartMemoryOp` and
 `RetryMemoryOp` use the faulting constituent's slot to enter the corresponding

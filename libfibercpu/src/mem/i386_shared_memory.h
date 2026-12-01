@@ -5,13 +5,13 @@
 #include <cstdint>
 #include <cstring>
 
-#include "../decoder.h"
-#include "types.h"
+#include "i386/decoder.h"
+#include "mem/types.h"
 
 namespace fiberish::mem {
 
 extern "C" bool FiberI386SharedUnalignedLoad(GuestAddr address, void* host, void* buffer, unsigned width,
-                                            bool can_host_rmw);
+                                             bool can_host_rmw);
 extern "C" bool FiberI386SharedUnalignedStore(GuestAddr address, void* host, const void* buffer, unsigned width);
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
@@ -56,18 +56,35 @@ FORCE_INLINE void I386SharedTransferParts(void* guest, void* buffer, size_t byte
             bytes -= sizeof(T);
         };
         const auto bits = reinterpret_cast<uintptr_t>(addr);
-        if (bytes >= 8 && (bits & 7) == 0) transfer.template operator()<uint64_t>();
-        else if (bytes >= 4 && (bits & 3) == 0) transfer.template operator()<uint32_t>();
-        else if (bytes >= 2 && (bits & 1) == 0) transfer.template operator()<uint16_t>();
-        else transfer.template operator()<uint8_t>();
+        if (bytes >= 8 && (bits & 7) == 0)
+            transfer.template operator()<uint64_t>();
+        else if (bytes >= 4 && (bits & 3) == 0)
+            transfer.template operator()<uint32_t>();
+        else if (bytes >= 2 && (bits & 1) == 0)
+            transfer.template operator()<uint16_t>();
+        else
+            transfer.template operator()<uint8_t>();
     }
 }
 
-template <size_t Bytes> struct I386Word;
-template <> struct I386Word<1> { using Type = uint8_t; };
-template <> struct I386Word<2> { using Type = uint16_t; };
-template <> struct I386Word<4> { using Type = uint32_t; };
-template <> struct I386Word<8> { using Type = uint64_t; };
+template <size_t Bytes>
+struct I386Word;
+template <>
+struct I386Word<1> {
+    using Type = uint8_t;
+};
+template <>
+struct I386Word<2> {
+    using Type = uint16_t;
+};
+template <>
+struct I386Word<4> {
+    using Type = uint32_t;
+};
+template <>
+struct I386Word<8> {
+    using Type = uint64_t;
+};
 
 template <bool Store, bool HandleUnaligned = true, typename T>
 FORCE_INLINE bool TryI386SharedTransfer(GuestAddr address, void* guest, T& value, bool can_host_rmw = false) {
@@ -89,9 +106,12 @@ FORCE_INLINE bool TryI386SharedTransfer(GuestAddr address, void* guest, T& value
             }
             return true;
         }
-        if constexpr (!HandleUnaligned) return false;
-        else if constexpr (Store) return FiberI386SharedUnalignedStore(address, guest, &value, width);
-        else return FiberI386SharedUnalignedLoad(address, guest, &value, width, can_host_rmw);
+        if constexpr (!HandleUnaligned)
+            return false;
+        else if constexpr (Store)
+            return FiberI386SharedUnalignedStore(address, guest, &value, width);
+        else
+            return FiberI386SharedUnalignedLoad(address, guest, &value, width, can_host_rmw);
     }
 }
 

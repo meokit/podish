@@ -1,4 +1,4 @@
-#include "arm_shared_memory.h"
+#include "mem/arm_shared_memory.h"
 
 #if FIBERCPU_AARCH64_SMP
 #include <algorithm>
@@ -37,8 +37,8 @@ bool NativeCompareExchange(void* host, void* expected, const void* desired) {
     T old_value, new_value;
     std::memcpy(&old_value, expected, sizeof(T));
     std::memcpy(&new_value, desired, sizeof(T));
-    const bool exchanged = std::atomic_ref<T>(*static_cast<T*>(host)).compare_exchange_strong(
-        old_value, new_value, std::memory_order_relaxed);
+    const bool exchanged = std::atomic_ref<T>(*static_cast<T*>(host))
+                               .compare_exchange_strong(old_value, new_value, std::memory_order_relaxed);
     std::memcpy(expected, &old_value, sizeof(T));
     return exchanged;
 }
@@ -49,8 +49,8 @@ bool NativeCompareExchangePair(void* host, void* expected, const void* desired) 
     long long new_value[2];
     std::memcpy(old_value, expected, 16);
     std::memcpy(new_value, desired, 16);
-    const bool exchanged = _InterlockedCompareExchange128(static_cast<long long*>(host), new_value[1],
-                                                          new_value[0], old_value) != 0;
+    const bool exchanged =
+        _InterlockedCompareExchange128(static_cast<long long*>(host), new_value[1], new_value[0], old_value) != 0;
     std::memcpy(expected, old_value, 16);
     return exchanged;
 #elif defined(__x86_64__) || defined(_M_X64)
@@ -59,9 +59,9 @@ bool NativeCompareExchangePair(void* host, void* expected, const void* desired) 
     std::memcpy(&new_value, desired, 16);
     unsigned char exchanged;
     __asm__ __volatile__("lock cmpxchg16b %1; sete %0"
-                        : "=q"(exchanged), "+m"(*static_cast<ArmPair*>(host)), "+a"(old_value.lo), "+d"(old_value.hi)
-                        : "b"(new_value.lo), "c"(new_value.hi)
-                        : "cc", "memory");
+                         : "=q"(exchanged), "+m"(*static_cast<ArmPair*>(host)), "+a"(old_value.lo), "+d"(old_value.hi)
+                         : "b"(new_value.lo), "c"(new_value.hi)
+                         : "cc", "memory");
     std::memcpy(expected, &old_value, 16);
     return exchanged != 0;
 #elif defined(__aarch64__)
@@ -69,8 +69,8 @@ bool NativeCompareExchangePair(void* host, void* expected, const void* desired) 
         unsigned __int128 old_value, new_value;
         std::memcpy(&old_value, expected, 16);
         std::memcpy(&new_value, desired, 16);
-        const bool exchanged = __atomic_compare_exchange_n(static_cast<unsigned __int128*>(host), &old_value,
-                                                            new_value, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        const bool exchanged = __atomic_compare_exchange_n(static_cast<unsigned __int128*>(host), &old_value, new_value,
+                                                           false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
         std::memcpy(expected, &old_value, 16);
         return exchanged;
     }
@@ -159,7 +159,7 @@ extern "C" void FiberArmSharedStoreSlow(void* dest, const void* source, size_t s
 }
 
 extern "C" bool FiberArmAtomicCompareExchange(void* host, void* expected, const void* desired, size_t size,
-                                               uint64_t address) {
+                                              uint64_t address) {
     if (ArmNativeMemory(host, address)) {
         switch (size) {
             case 1:

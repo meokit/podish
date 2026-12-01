@@ -1,12 +1,12 @@
 #if FIBERCPU_GUEST_AARCH64
-#include "arm_mmu.h"
+#include "mem/arm_mmu.h"
 
 #include <bitset>
 
-#include "mmu.h"
+#include "mem/mmu.h"
 
-#include "../logger.h"
-#include "../state.h"
+#include "logger.h"
+#include "state.h"
 
 namespace fiberish::mem {
 

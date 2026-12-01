@@ -1,5 +1,4 @@
-#ifndef EMU86_BINDINGS_H
-#define EMU86_BINDINGS_H
+#pragma once
 
 #ifdef __cplusplus
 #include <cstddef>
@@ -458,5 +457,3 @@ void* X86_GetLibAddress();
 #ifdef __cplusplus
 }
 #endif
-
-#endif  // EMU86_BINDINGS_H

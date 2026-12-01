@@ -1,7 +1,7 @@
 #pragma once
 
-#include "block.h"
-#include "integer.h"
+#include "aarch64/block.h"
+#include "aarch64/integer.h"
 
 namespace fiberish::aarch64::detail {
 

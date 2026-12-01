@@ -13,7 +13,7 @@ internal static partial class Program
 
     internal static string InstructionCatalogSourceHash()
     {
-        var sourceDir = Path.Combine(RepoRoot(), "libfibercpu", "src");
+        var sourceDir = Path.Combine(RepoRoot(), "libfibercpu", "src", "i386");
         using var catalog = JsonDocument.Parse(File.ReadAllText(Path.Combine(sourceDir, "instruction_catalog.json")));
         var inputs = InstructionCatalogInputs.AsEnumerable();
         if (catalog.RootElement.TryGetProperty("specialization_sources", out var fragments))

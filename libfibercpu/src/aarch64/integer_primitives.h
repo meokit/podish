@@ -2,8 +2,8 @@
 
 #include <bit>
 
-#include "builder_primitives.h"
-#include "decoder.h"
+#include "aarch64/builder_primitives.h"
+#include "aarch64/decoder.h"
 
 namespace fiberish::aarch64::detail {
 

@@ -1,7 +1,7 @@
 #pragma once
 
+#include "i386/ops/builder_shift.h"
 #include "jit/wasm_builder.h"
-#include "ops/builder_shift.h"
 
 namespace fiberish::wasm_jit {
 

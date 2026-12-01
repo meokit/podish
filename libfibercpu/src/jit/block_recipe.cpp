@@ -12,21 +12,21 @@
 #include "jit/linked_block_cache.h"
 #endif
 
-#include "ops.h"
-#include "ops/ops_alu_impl.h"
-#include "ops/ops_compare_impl.h"
-#include "ops/ops_control_impl.h"
-#include "ops/ops_data_mov_impl.h"
-#include "ops/ops_double_shift_impl.h"
-#include "ops/ops_fpu_impl.h"
-#include "ops/ops_groups_impl.h"
-#include "ops/ops_mmx_impl.h"
-#include "ops/ops_muldiv_impl.h"
-#include "ops/ops_shift_bit_impl.h"
-#include "ops/ops_sse_cvt_impl.h"
-#include "ops/ops_sse_fp_impl.h"
-#include "ops/ops_sse_int_impl.h"
-#include "ops/ops_sse_mov_impl.h"
+#include "i386/ops.h"
+#include "i386/ops/ops_alu_impl.h"
+#include "i386/ops/ops_compare_impl.h"
+#include "i386/ops/ops_control_impl.h"
+#include "i386/ops/ops_data_mov_impl.h"
+#include "i386/ops/ops_double_shift_impl.h"
+#include "i386/ops/ops_fpu_impl.h"
+#include "i386/ops/ops_groups_impl.h"
+#include "i386/ops/ops_mmx_impl.h"
+#include "i386/ops/ops_muldiv_impl.h"
+#include "i386/ops/ops_shift_bit_impl.h"
+#include "i386/ops/ops_sse_cvt_impl.h"
+#include "i386/ops/ops_sse_fp_impl.h"
+#include "i386/ops/ops_sse_int_impl.h"
+#include "i386/ops/ops_sse_mov_impl.h"
 
 namespace fiberish::block_recipe {
 namespace {
@@ -67,7 +67,7 @@ OpId FindOperation(const DecodedInstruction& op, const BoundScalarHandler& bindi
 }
 
 bool CanPromoteBlock(EmuState& state, BasicBlock& block) {
-    return !state.mmu.code_cache_flush_pending() && block.is_valid() && block.HasUnfusedHandlers() &&
+    return !state.mmu.code_cache_flush_pending() && block.IsValid() && block.HasUnfusedHandlers() &&
            block.entry == block.FirstOp()->handler && state.mmu.lookup_cached_block(block.start_eip()) == &block;
 }
 

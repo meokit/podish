@@ -7,8 +7,8 @@
 #include <memory>
 #include <variant>
 #include "common.h"
-#include "decoder.h"  // For BasicBlock definition
 #include "hooks.h"
+#include "i386/decoder.h"  // For BasicBlock definition
 #include "logger.h"
 #include "mem/mmu.h"
 

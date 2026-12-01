@@ -48,7 +48,8 @@ interpreter's 128-entry lookup cache.
 
 ## Specialization lookup equivalence
 
-To check the specialization index against the original ordered linear lookup:
+The [native specialization test](../../tests/native/specialization_test.cpp)
+checks the index against the original ordered linear lookup.
 
 ```sh
 cmake -S libfibercpu -B build/decode -DCMAKE_BUILD_TYPE=Release -DFIBERCPU_TEST_SPECIALIZATION_INDEX=ON

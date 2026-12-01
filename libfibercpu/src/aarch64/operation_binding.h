@@ -1,6 +1,6 @@
 #pragma once
 
-#include "block_operands.h"
+#include "aarch64/block_operands.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -11,7 +11,7 @@ enum class OperationId : uint8_t {
 #define ARM_BRANCH(Name, Form) Name,
 #define ARM_MEMORY(Name, FallbackWidth) Name,
 #define ARM_EXTRA(Name) Name,
-#include "operation_catalog.def"
+#include "aarch64/operation_catalog.def"
 #undef ARM_EXTRA
 #undef ARM_MEMORY
 #undef ARM_BRANCH
@@ -31,8 +31,8 @@ inline BoundOperation BindSystemOperation(const DecodedInstruction& op);
 
 }  // namespace fiberish::aarch64::detail
 
-#include "operation_registers.h"
-#include "operation_system.h"
+#include "aarch64/operation_registers.h"
+#include "aarch64/operation_system.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -49,7 +49,7 @@ inline BoundOperation BindOperation(const DecodedInstruction& op) {
     case Kind::Name:                    \
         return {OperationId::Name, BranchForm::None, true};
 #define ARM_EXTRA(Name)
-#include "operation_catalog.def"
+#include "aarch64/operation_catalog.def"
 #undef ARM_EXTRA
 #undef ARM_MEMORY
 #undef ARM_BRANCH

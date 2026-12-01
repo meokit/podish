@@ -1,7 +1,7 @@
 #pragma once
 
-#include "builder_memory.h"
-#include "memory.h"
+#include "aarch64/builder_memory.h"
+#include "aarch64/memory.h"
 
 namespace fiberish::aarch64::detail {
 

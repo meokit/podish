@@ -50,7 +50,7 @@ bool TryLinkedPageRegion(EmuState& state, BasicBlock& root, block_recipe::BlockK
         for (const auto& member : region.members) {
             const auto eip = page + member.offset;
             auto* block = mmu.lookup_cached_block(eip);
-            if (!block || !block->is_valid() || !block->chain.has_region_context || block->RegionContext()) break;
+            if (!block || !block->IsValid() || !block->chain.has_region_context || block->RegionContext()) break;
             entries.push_back({eip, block, block->invalidation_revision, member.handler});
         }
         if (entries.size() != region.members.size()) continue;

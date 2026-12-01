@@ -30,7 +30,7 @@ std::string CollectRecipe(EmuState& state, BasicBlock& block) {
     const auto revision = block.invalidation_revision;
     block_recipe::Plan plan;
     if (!block_recipe::PlanBlock(state, block, plan) || &state.mmu.code_cache() != &cache ||
-        cache.generation != generation || !block.is_valid() || block.invalidation_revision != revision ||
+        cache.generation != generation || !block.IsValid() || block.invalidation_revision != revision ||
         state.mmu.code_cache_flush_pending())
         return {};
 
@@ -73,7 +73,7 @@ void CollectHotBlockRecipe(EmuState& state, BasicBlock& block) {
         auto* member = entry.block;
         if (member && entry.cache_key.host_page_base == stamp->host_page && entry.host_pages.size() == 1 &&
             (member->start_eip() & ~uint32_t(mem::PAGE_MASK)) == guest_page && member->end_eip > member->start_eip() &&
-            member->end_eip - 1 - guest_page <= mem::PAGE_MASK && member->is_valid())
+            member->end_eip - 1 - guest_page <= mem::PAGE_MASK && member->IsValid())
             members.emplace_back(member, member->invalidation_revision);
     }
 

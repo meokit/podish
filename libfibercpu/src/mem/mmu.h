@@ -12,14 +12,14 @@
 #include <span>
 #include <type_traits>
 #include <vector>
-#include "../common.h"
-#include "../decoder.h"
-#include "../indirect_branch_cache.h"
-#include "block_page_hash_index.h"
+#include "common.h"
+#include "i386/decoder.h"
+#include "indirect_branch_cache.h"
+#include "mem/block_page_hash_index.h"
 #if FIBERCPU_GUEST_AARCH64
-#include "../aarch64/indirect_branch_cache.h"
-#include "arm_mmu.h"
-#include "arm_page_table.h"
+#include "aarch64/indirect_branch_cache.h"
+#include "mem/arm_mmu.h"
+#include "mem/arm_page_table.h"
 #endif
 #if FIBERCPU_AARCH64_SMP
 #include <bit>
@@ -27,9 +27,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #endif
-#include "page_region.h"
-#include "tlb.h"
-#include "types.h"
+#include "mem/page_region.h"
+#include "mem/tlb.h"
+#include "mem/types.h"
 
 namespace fiberish {
 namespace mem {
@@ -615,7 +615,7 @@ struct CodeCacheState {
                 entry.host_pages.front().host_page_base != host_page)
                 return false;
             const auto& block = *entry.block;
-            return block.is_valid() && block.start_eip() == member.address && block.entry &&
+            return block.IsValid() && block.start_eip() == member.address && block.entry &&
                    block.end_eip > member.address && ((block.end_eip - 1) & ~PAGE_MASK) == guest_page;
         });
     }
@@ -707,7 +707,7 @@ struct CodeCacheState {
         } else {
             auto& entry = block_entries[*index];
             BasicBlock* existing = entry.block;
-            if (existing != nullptr && existing->is_valid() && existing != block) {
+            if (existing != nullptr && existing->IsValid() && existing != block) {
                 if (affected_host_pages) {
                     for (uintptr_t host_page_base : host_page_bases) {
                         affected_host_pages->push_unique(host_page_base);
@@ -788,7 +788,7 @@ struct CodeCacheState {
             for (const auto* block : arm_blocks->entries) count += block->IsValid();
 #endif
         for (const auto& entry : block_entries) {
-            if (entry.block && entry.block->is_valid()) {
+            if (entry.block && entry.block->IsValid()) {
                 count++;
             }
         }

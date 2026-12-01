@@ -1,5 +1,5 @@
-#include "i386_atomic.h"
-#include "i386_shared_memory.h"
+#include "mem/i386_shared_memory.h"
+#include "mem/i386_atomic.h"
 
 namespace fiberish::mem {
 namespace {
@@ -13,8 +13,10 @@ bool TransferUnaligned(void* guest, T& value, [[maybe_unused]] bool can_host_rmw
                               (bits & (HostCacheLineBytes - 1)) + sizeof(T) <= HostCacheLineBytes;
     const bool amd_atomic = HostVendor == X86Vendor::Amd && (bits & 7) + sizeof(T) <= 8;
     if (intel_atomic || amd_atomic) {
-        if constexpr (Store) i386_atomic_detail::Store(address, value);
-        else value = Load<T>(address);
+        if constexpr (Store)
+            i386_atomic_detail::Store(address, value);
+        else
+            value = Load<T>(address);
         return true;
     }
     // AMD's ordinary MOV guarantee stops at the aligned 8-byte boundary.
@@ -22,8 +24,10 @@ bool TransferUnaligned(void* guest, T& value, [[maybe_unused]] bool can_host_rmw
     // also requires writable backing, even though it keeps the bytes.
     if ((Store || can_host_rmw) && HostVendor == X86Vendor::Amd && HostCacheLineBytes &&
         (bits & (HostCacheLineBytes - 1)) + sizeof(T) <= HostCacheLineBytes) {
-        if constexpr (Store) (void)DirectExchange<T, false>(address, value);
-        else value = DirectExchange<T, true>(address, 0);
+        if constexpr (Store)
+            (void)DirectExchange<T, false>(address, value);
+        else
+            value = DirectExchange<T, true>(address, 0);
         return true;
     }
 #endif
@@ -39,7 +43,8 @@ bool TransferUnaligned(void* guest, T& value, [[maybe_unused]] bool can_host_rmw
                 auto previous = word.load(std::memory_order_relaxed);
                 const auto replacement = uint64_t{value} << shift;
                 while (!word.compare_exchange_weak(previous, (previous & ~(mask << shift)) | replacement,
-                                                   std::memory_order_release, std::memory_order_relaxed)) {}
+                                                   std::memory_order_release, std::memory_order_relaxed)) {
+                }
             } else {
                 value = static_cast<T>((word.load(std::memory_order_acquire) >> shift) & mask);
             }
@@ -58,7 +63,8 @@ bool TransferUnaligned(void* guest, T& value, [[maybe_unused]] bool can_host_rmw
                 auto previous = __atomic_load_n(storage, __ATOMIC_RELAXED);
                 const auto replacement = Wide{value} << shift;
                 while (!__atomic_compare_exchange_n(storage, &previous, (previous & ~(mask << shift)) | replacement,
-                                                    true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+                                                    true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                }
             } else {
                 value = static_cast<T>((__atomic_load_n(storage, __ATOMIC_ACQUIRE) >> shift) & mask);
             }
@@ -90,16 +96,20 @@ bool Transfer(GuestAddr address, void* host, Buffer* buffer, unsigned width, boo
         return true;
     };
     switch (width) {
-        case 2: return copy.template operator()<uint16_t>();
-        case 4: return copy.template operator()<uint32_t>();
-        case 8: return copy.template operator()<uint64_t>();
-        default: return false;
+        case 2:
+            return copy.template operator()<uint16_t>();
+        case 4:
+            return copy.template operator()<uint32_t>();
+        case 8:
+            return copy.template operator()<uint64_t>();
+        default:
+            return false;
     }
 }
 }  // namespace
 
 extern "C" bool FiberI386SharedUnalignedLoad(GuestAddr address, void* host, void* buffer, unsigned width,
-                                            bool can_host_rmw) {
+                                             bool can_host_rmw) {
     return Transfer<false>(address, host, buffer, width, can_host_rmw);
 }
 

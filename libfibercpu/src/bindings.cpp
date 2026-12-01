@@ -15,9 +15,9 @@
 #include <limits>
 #include <mutex>
 #include <utility>
-#include "decoder.h"
-#include "dispatch.h"
 #include "guest_round_stop.h"
+#include "i386/decoder.h"
+#include "i386/dispatch.h"
 #if FIBERCPU_BLOCK_COMPILATION
 #include "jit/block_recipe.h"
 #endif
@@ -37,14 +37,14 @@
 #include "jit/linked_block_cache.h"
 #endif
 #include "hooks.h"
-#include "instruction_variants.h"
+#include "i386/instruction_variants.h"
+#include "i386/operand_specialization.h"
+#include "i386/ops.h"
+#include "i386/superopcodes.h"
 #include "logger.h"
 #include "mem/mmu.h"
-#include "operand_specialization.h"
-#include "ops.h"
 #include "runtime_options.h"
 #include "state.h"
-#include "superopcodes.h"
 #if FIBERCPU_GUEST_AARCH64
 #include "aarch64/aarch64.h"
 #include "aarch64_engine.h"
@@ -151,7 +151,7 @@ private:
 static thread_local bool g_native_execution_active = false;
 
 void BasicBlock::Invalidate() {
-    if (!is_valid()) return;
+    if (!IsValid()) return;
 #if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
     WasmJitOnBlockInvalidate(*this);
 #endif
@@ -1139,9 +1139,9 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
         bool use_single_step = false;
 #ifdef ENABLE_TLB_STATS
         auto& dispatch_stats = state->mmu.dispatch_stats;
-        ++(block_ptr && block_ptr->is_valid() ? dispatch_stats.block_lookup_hits : dispatch_stats.block_lookup_misses);
+        ++(block_ptr && block_ptr->IsValid() ? dispatch_stats.block_lookup_hits : dispatch_stats.block_lookup_misses);
 #endif
-        if (!block_ptr || !block_ptr->is_valid()) {
+        if (!block_ptr || !block_ptr->IsValid()) {
             block_ptr = ResolveBlockForRunSlow(state, eip, end_eip, block_ptr, &use_single_step);
         }
         if (!block_ptr) {
@@ -1536,7 +1536,7 @@ void X86_GetBlockExecStats(EmuState* state, X86_BlockExecStats* stats) {
     const BasicBlock* invalid_block = state->mmu.invalid_code_block();
     for (const auto& entry : state->mmu.code_cache().block_entries) {
         const BasicBlock* block = entry.block;
-        if (!block || block == invalid_block || !block->is_valid() || block->inst_count() == 0) continue;
+        if (!block || block == invalid_block || !block->IsValid() || block->inst_count() == 0) continue;
         const auto exec_count = block->ExecCount();
         stats->executed_block_entries += exec_count;
         stats->executed_inst_total += exec_count * block->inst_count();

@@ -2,13 +2,13 @@
 
 #include <chrono>
 
-#include "memory.h"
+#include "aarch64/memory.h"
 
 namespace fiberish::aarch64::detail {
 
 enum class SystemOp {
 #define ARM_SYSTEM(Name) Name,
-#include "system_operations.def"
+#include "aarch64/system_operations.def"
 #undef ARM_SYSTEM
     Undefined,
 };
@@ -164,7 +164,7 @@ inline HandlerBinding LowerSystem(uint32_t word) {
 #define ARM_SYSTEM(Name) \
     case SystemOp::Name: \
         return BindSystemHandler<SystemOp::Name>();
-#include "system_operations.def"
+#include "aarch64/system_operations.def"
 #undef ARM_SYSTEM
         case SystemOp::Undefined:
             return {};

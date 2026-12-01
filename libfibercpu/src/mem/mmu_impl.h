@@ -1,13 +1,13 @@
 #pragma once
 #include <cstring>
 #include <limits>
-#include "../logger.h"
-#include "../state.h"  // Ensure EmuState is defined
-#include "arm_shared_memory.h"
+#include "logger.h"
+#include "mem/arm_shared_memory.h"
+#include "state.h"  // Ensure EmuState is defined
 #if FIBERCPU_I386_SMP
-#include "i386_shared_memory.h"
+#include "mem/i386_shared_memory.h"
 #endif
-#include "mmu.h"
+#include "mem/mmu.h"
 
 namespace fiberish::mem {
 

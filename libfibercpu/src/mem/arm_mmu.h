@@ -1,6 +1,6 @@
 #pragma once
 
-#include "tlb.h"
+#include "mem/tlb.h"
 
 namespace fiberish {
 struct EmuState;

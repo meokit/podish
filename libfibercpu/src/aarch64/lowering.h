@@ -2,13 +2,13 @@
 
 #include <utility>
 
-#include "atomic_handlers.h"
-#include "block_operands.h"
-#include "builder_memory_native.h"
-#include "dispatch.h"
-#include "pin_touch.h"
-#include "register_handlers.h"
-#include "system_handlers.h"
+#include "aarch64/atomic_handlers.h"
+#include "aarch64/block_operands.h"
+#include "aarch64/builder_memory_native.h"
+#include "aarch64/dispatch.h"
+#include "aarch64/pin_touch.h"
+#include "aarch64/register_handlers.h"
+#include "aarch64/system_handlers.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -116,7 +116,7 @@ constexpr auto Handlers = [] {
 #define ARM_BRANCH(Name, Form) ARM_INTEGER(Name)
 #define ARM_MEMORY(Name, FallbackWidth) handlers[size_t(Kind::Name)] = BindMemoryHandler<Kind::Name, FallbackWidth>();
 #define ARM_EXTRA(Name)
-#include "operation_catalog.def"
+#include "aarch64/operation_catalog.def"
 #undef ARM_EXTRA
 #undef ARM_MEMORY
 #undef ARM_BRANCH

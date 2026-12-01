@@ -82,8 +82,8 @@ def generate(source, plan, catalog, budget, pin_mode, pin_mask):
     fusion_plan = {**plan, "entries": [row for row in plan["entries"] if row["kind"] == "fused"]}
     rows = resolve_training_plan(fusion_plan, catalog, fusions)
     keep_for = pin_keep(catalog, pin_mode, pin_mask)
-    code = ['// Generated fusion operand lowering.', '#include "operand_specialization.h"',
-            '#include "baked_operand_kernels.h"', 'namespace fiberish {']
+    code = ['// Generated fusion operand lowering.', '#include "i386/operand_specialization.h"',
+            '#include "i386/baked_operand_kernels.h"', 'namespace fiberish {']
     entries = []
     for index, row in enumerate(rows[:budget]):
         original = row["original"]

@@ -13,19 +13,19 @@
 #include <string>
 #include <vector>
 
-#include "decoder.h"
-#include "dfe_lut.h"
-#include "dispatch.h"
-#include "exec_utils.h"
+#include "i386/decoder.h"
+#include "i386/dfe_lut.h"
+#include "i386/dispatch.h"
+#include "i386/exec_utils.h"
+#include "i386/ops.h"
+#include "i386/ops/builder_alu.h"
+#include "i386/ops/builder_data.h"
+#include "i386/ops/builder_multiply.h"
+#include "i386/ops/builder_vector.h"
 #include "jit/wasm_builder.h"
 #include "jit/wasm_runtime.h"
 #include "jit/wasm_scalar_builder.h"
 #include "mem/mmu.h"
-#include "ops.h"
-#include "ops/builder_alu.h"
-#include "ops/builder_data.h"
-#include "ops/builder_multiply.h"
-#include "ops/builder_vector.h"
 #include "runtime_options.h"
 #include "state.h"
 
@@ -2674,7 +2674,7 @@ uint16_t WasmJitHotThreshold(const EmuState& state) {
 }
 
 void CompileHotWasmBlock(EmuState* state, BasicBlock* block) {
-    if (!state || !block || !block->is_valid() || !WasmJitHotThreshold(*state)) return;
+    if (!state || !block || !block->IsValid() || !WasmJitHotThreshold(*state)) return;
     if (state->mmu.code_cache_flush_pending()) {
         block->chain.jit_hot_count = 1;
         return;

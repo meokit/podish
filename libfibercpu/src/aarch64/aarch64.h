@@ -4,8 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "../compiler.h"
-#include "../musttail.h"
+#include "compiler.h"
+#include "musttail.h"
 
 #ifndef FIBERCPU_AARCH64_UNMANAGED_CACHE
 #define FIBERCPU_AARCH64_UNMANAGED_CACHE 0

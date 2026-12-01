@@ -137,7 +137,7 @@ OPSIZE_PREFIX = 1 << 6
 
 @cache
 def compact_immediates():
-    source = (Path(__file__).resolve().parents[1] / "libfibercpu/src/decoder.h").read_text()
+    source = (Path(__file__).resolve().parents[1] / "libfibercpu/src/i386/decoder.h").read_text()
     mask = re.search(r"constexpr uint8_t kCodeMask = (\w+);", source)
     last = re.search(r"constexpr uint8_t kLastLiteral = (\w+);", source)
     constants = re.search(r"kConstants\{([^}]+)\};", source)

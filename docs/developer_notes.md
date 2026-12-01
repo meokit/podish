@@ -8,7 +8,7 @@ to jump to the next handler on `LogicFlow::Continue`. Native builds use
 `ATTR_PRESERVE_NONE` where the compiler supports it. On an exception or other
 exit, the wrapper can reconstruct the current or next guest EIP from the
 block's instruction metadata.
-[Dispatch and exit paths](../libfibercpu/src/dispatch.h)
+[Dispatch and exit paths](../libfibercpu/src/i386/dispatch.h)
 
 For a direct relative branch, the decoder adds the encoded displacement to
 the instruction's end EIP. A 16-bit near branch wraps to 16 bits. The
@@ -19,7 +19,7 @@ JMP, taken Jcc, CALL, and RET can tail-call the next block through
 cached block is valid and starts at the requested EIP. The slow path looks
 up the target in the block cache. On a cache miss, it returns to `X86_Run`,
 which decodes the target.
-[Decoder](../libfibercpu/src/decoder.cpp) · [Branch semantics](../libfibercpu/src/ops/ops_control_impl.h)
+[Decoder](../libfibercpu/src/i386/decoder.cpp) · [Branch semantics](../libfibercpu/src/i386/ops/ops_control_impl.h)
 
 ## Flags
 
@@ -39,7 +39,7 @@ bytes in a 32-bit code segment. Otherwise the decoder reads four bytes.
 Short Jcc (`70` through `7F`) and short JMP (`EB`) use type 5 and read
 one byte. The decoder sign-extends relative branch displacements when
 it computes the target.
-[Immediate table](../libfibercpu/src/decoder_lut.h) · [Decoder](../libfibercpu/src/decoder.cpp)
+[Immediate table](../libfibercpu/src/i386/decoder_lut.h) · [Decoder](../libfibercpu/src/i386/decoder.cpp)
 
 ## Guest pointers
 

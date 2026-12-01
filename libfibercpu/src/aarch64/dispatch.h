@@ -2,10 +2,10 @@
 
 #include <bit>
 
-#include "../mem/tlb.h"
-#include "../musttail.h"
-#include "block.h"
-#include "indirect_branch_cache.h"
+#include "aarch64/block.h"
+#include "aarch64/indirect_branch_cache.h"
+#include "mem/tlb.h"
+#include "musttail.h"
 
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
 #include <cstring>

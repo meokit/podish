@@ -16,7 +16,11 @@ for i in range(lib.X86_GetHandlerCount()):
  s=lib.X86_GetHandlerSymbolById(cid).decode();m=re.search(r'(SuperOpcode_([234])_\w+)\(',s)
  ids[i]=(m[1],int(m[2]),'fused') if m else (names.get(cid,s),1,'wrapper')
 # Handwritten entries have widths in the native registration callback, not their names.
-src=(repo/'libfibercpu/src/superopcodes.cpp').read_text()
+source_dir = repo / 'libfibercpu/src'
+superopcodes = source_dir / 'i386/superopcodes.cpp'
+if not superopcodes.is_file():
+    superopcodes = source_dir / 'superopcodes.cpp'
+src = superopcodes.read_text()
 hw={m[1]:int(m[2]) for m in re.finditer(r'handwritten_superopcodes::(HandWrittenSuperOpcode_\w+),\s*([234])\);',src)}
 for i,(name,width,kind) in list(ids.items()):
  for key,w in hw.items():

@@ -1,4 +1,4 @@
-#include "aarch64.h"
+#include "aarch64/aarch64.h"
 
 #include <array>
 #include <cassert>
@@ -12,13 +12,13 @@
 #include <unordered_map>
 #endif
 
-#include "compare_branch.h"
-#include "flag_liveness.h"
-#include "indirect_branch_cache.h"
-#include "lowering.h"
+#include "aarch64/compare_branch.h"
+#include "aarch64/flag_liveness.h"
+#include "aarch64/indirect_branch_cache.h"
+#include "aarch64/lowering.h"
 
 #if FIBERCPU_AARCH64_WASM_JIT
-#include "../jit/arm_direct_jit.h"
+#include "jit/arm_direct_jit.h"
 #endif
 
 namespace fiberish::aarch64 {

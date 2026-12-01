@@ -1,9 +1,9 @@
 #pragma once
 
-#include "baking_fields.h"
-#include "builder_memory_native.h"
-#include "compare_branch.h"
-#include "flag_liveness.h"
+#include "aarch64/baking_fields.h"
+#include "aarch64/builder_memory_native.h"
+#include "aarch64/compare_branch.h"
+#include "aarch64/flag_liveness.h"
 
 namespace fiberish::aarch64 {
 

@@ -2,7 +2,7 @@
 
 #include <bit>
 
-#include "decoder.h"
+#include "aarch64/decoder.h"
 
 #ifndef FIBERCPU_AARCH64_SIMDE
 #if defined(__aarch64__) || defined(__arm__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(_M_ARM)

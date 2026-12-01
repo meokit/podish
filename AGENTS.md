@@ -6,3 +6,4 @@
 - [Same-page block linking experiment](docs/same-page-block-link-experiment.md)
 - [SuperOpcode design](docs/superopcode-design.md)
 - [AArch64 Linux guests and conformance tests](docs/aarch64-guests.md)
+- [i386 Linux guests](docs/i386-guests.md)

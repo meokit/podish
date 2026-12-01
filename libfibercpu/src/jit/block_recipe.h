@@ -1,7 +1,7 @@
 #pragma once
 
 #include "block_cache_op_ids.h"
-#include "instruction_variants.h"
+#include "i386/instruction_variants.h"
 
 #include <algorithm>
 #include <array>

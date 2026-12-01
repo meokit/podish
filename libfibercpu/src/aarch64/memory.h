@@ -4,10 +4,10 @@
 #include <atomic>
 #include <cstring>
 
-#include "../mem/arm_shared_memory.h"
-#include "../mem/tlb.h"
-#include "dispatch.h"
-#include "integer.h"
+#include "aarch64/dispatch.h"
+#include "aarch64/integer.h"
+#include "mem/arm_shared_memory.h"
+#include "mem/tlb.h"
 
 namespace fiberish::aarch64::detail {
 

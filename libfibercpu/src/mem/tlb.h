@@ -7,9 +7,9 @@
 #include <functional>
 #include <limits>
 #if FIBERCPU_AARCH64_SMP
-#include "arm_shared_memory.h"
+#include "mem/arm_shared_memory.h"
 #endif
-#include "types.h"
+#include "mem/types.h"
 
 namespace fiberish::mem {
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "register_decoder.h"
+#include "aarch64/register_decoder.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -13,7 +13,7 @@ inline BoundOperation BindRegisterOperation(const DecodedInstruction& op) {
 #define ARM_BindVector(Name)
 #define ARM_BindByteVector(Name)
 #define ARM_REGISTER(Category, Name) ARM_Bind##Category(Name)
-#include "operation_registers.def"
+#include "aarch64/operation_registers.def"
 #undef ARM_REGISTER
 #undef ARM_BindByteVector
 #undef ARM_BindVector
@@ -31,7 +31,7 @@ inline BoundOperation BindRegisterOperation(const DecodedInstruction& op) {
     case ByteVectorOp::Name:     \
         return {OperationId::ByteVector##Name, BranchForm::None, false};
 #define ARM_REGISTER(Category, Name) ARM_Bind##Category(Name)
-#include "operation_registers.def"
+#include "aarch64/operation_registers.def"
 #undef ARM_REGISTER
 #undef ARM_BindByteVector
 #undef ARM_BindVector
@@ -46,7 +46,7 @@ inline BoundOperation BindRegisterOperation(const DecodedInstruction& op) {
         return {OperationId::Vector##Name, BranchForm::None, true};
 #define ARM_BindByteVector(Name)
 #define ARM_REGISTER(Category, Name) ARM_Bind##Category(Name)
-#include "operation_registers.def"
+#include "aarch64/operation_registers.def"
 #undef ARM_REGISTER
 #undef ARM_BindByteVector
 #undef ARM_BindVector

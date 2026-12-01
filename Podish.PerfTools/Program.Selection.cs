@@ -57,7 +57,7 @@ internal static partial class Program
                      "Fiberish.X86.Tests/Isolation/SequenceProfileTests.cs", "Podish.PerfTools.Tests/TrainingTests.cs",
                      "benchmark/superopcode/sequence-probes.json",
                      "Fiberish.Core/Core/KernelRuntime.cs", "Podish.Core/ContainerRuntimeService.cs", "libfibercpu/CMakeLists.txt",
-                     "libfibercpu/src/state.h", "libfibercpu/src/dispatch.h", "libfibercpu/src/bindings.h", "libfibercpu/src/bindings.cpp",
+                     "libfibercpu/src/state.h", "libfibercpu/src/i386/dispatch.h", "libfibercpu/src/bindings.h", "libfibercpu/src/bindings.cpp",
                      "libfibercpu/src/generated/superopcodes.generated.cpp" })
         {
             var current = Path.Combine(root, relative);

@@ -17,13 +17,13 @@
 #include <asmjit/a64.h>
 #endif
 
-#include "dispatch.h"
+#include "i386/dispatch.h"
+#include "i386/ops/builder_alu.h"
+#include "i386/ops/builder_data.h"
+#include "i386/ops/builder_multiply.h"
+#include "i386/ops/builder_shift.h"
 #include "jit/block_recipe.h"
 #include "jit/executable_arena.h"
-#include "ops/builder_alu.h"
-#include "ops/builder_data.h"
-#include "ops/builder_multiply.h"
-#include "ops/builder_shift.h"
 #include "runtime_options.h"
 
 namespace fiberish {
@@ -1027,7 +1027,7 @@ uint16_t I386NativeJitHotThreshold(const EmuState& state) {
 }
 
 void CompileHotI386NativeBlock(EmuState& state, BasicBlock& block) {
-    if (!block.chain.has_native_jit_context || !block.is_valid()) return;
+    if (!block.chain.has_native_jit_context || !block.IsValid()) return;
     if (state.mmu.code_cache_flush_pending()) {
         block.chain.jit_hot_count = 1;
         return;

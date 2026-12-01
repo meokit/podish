@@ -1,7 +1,7 @@
 #pragma once
 
-#include "floating.h"
-#include "vector_simde.h"
+#include "aarch64/floating.h"
+#include "aarch64/vector_simde.h"
 
 namespace fiberish::aarch64::detail {
 
