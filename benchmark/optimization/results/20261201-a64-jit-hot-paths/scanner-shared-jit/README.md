@@ -117,7 +117,7 @@ run --control "$CONTROL" --candidate "$CANDIDATE" --workloads cc1 coremark worke
   --pairs 3 --first candidate --output "$OUT/guards"
 ```
 
-For Scanner counters, use the same `arm-path-probe.patch` on each build. `build-probe.sh` applies the collector to an existing Release source and build directory, stages a separate CLI, and reverses the collector overlay. Use fresh invocations for counts and for dump-only object collection. [Collector build](../gcc/build-probe.sh) · [Dump-only capture](../node/capture.sh)
+For Scanner counters, use the same `arm-path-probe.patch` on each build. `build-probe.sh` applies the collector to an existing Release source and build directory, stages a separate CLI, and reverses the collector overlay. Use fresh invocations for counts and for dump-only object collection. [Collector build](build-probe.sh) · [Dump-only capture](../node/capture.sh)
 
 ```sh
 bash build-probe.sh "$SOURCE" "$BUILD" "$(dirname "$CANDIDATE")" \

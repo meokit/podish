@@ -77,15 +77,18 @@ The probe preserves the integrated decoder and baked handlers and counts selecte
 
 Counting added about 25% to the direct region work window and 63% to the interpreter window relative to the clean medians. It also changes when LLVM can publish a region. Use these counts for in-run retirements and conditional rates, and the integrated package's elapsed windows for throughput. The dump-only run took 6.555 s and inserted DWARF guest line mappings without IR counters. The preserved objects describe code shape under that capture's region selection. No fast-path cycle measurements were taken. [Collector patch](arm-path-probe.patch) · [Timed captures](matched-paths.json)
 
-The scripts assume the existing staged Mac and OrbStack fixtures listed in the prior GCC report. Keep counters and dumps in separate CLI processes. Each line in the range file is an absolute aligned guest start and exclusive end. The dump's mapping CSV supplies the member, guest word and byte offset. DWARF line `n` maps to the guest page plus `4 × (n − 1)`. `host-excerpts.py` records the specific recipes and offsets used for the checked-in assembly excerpts. New cold runs may select different recipe IDs or region members. [Previous fixture staging](../../20261201-a64-native-profiles/gcc/README.md#reproduction) · [Host assembly extractor](host-excerpts.py)
+Use the staged Mac and OrbStack fixtures listed in the prior GCC report. `INTEGRATION` contains the integrated `src`, `approved.patch`, and uninstrumented `candidate-cli`. `RUNTIME` contains `sdk11`, `store`, and the CMake dependencies under `native-smp/_deps`. `VM` names the OrbStack guest and `VM_ROOT` is the fixture path inside that guest containing the `gcc` rootfs. Keep counters and dumps in separate CLI processes. Each line in the range file is an absolute aligned guest start and exclusive end. The dump's mapping CSV supplies the member, guest word and byte offset. DWARF line `n` maps to the guest page plus `4 × (n − 1)`. `host-excerpts.py` records the specific recipes and offsets used for the checked-in assembly excerpts. New cold runs may select different recipe IDs or region members. [Previous fixture staging](../../20261201-a64-native-profiles/gcc/README.md#reproduction) · [Host assembly extractor](host-excerpts.py)
 
 ```sh
-bash build-probe.sh
-bash run-calibration.sh
-python3 run-gcc.py . baseline cc1 --pairs 2
-python3 run-gcc.py . counts cc1 zlib-j4
-python3 run-gcc.py . dump cc1 --modes default
-python3 run-gcc.py . baseline zlib-j4
-bash capture-static.sh
+bash build-probe.sh "$INTEGRATION" "$RUNTIME"
+bash run-calibration.sh "$RUNTIME" "$VM"
+run_gcc() {
+    python3 run-gcc.py . --integration-dir "$INTEGRATION" --runtime-dir "$RUNTIME" "$@"
+}
+run_gcc baseline cc1 --pairs 2
+run_gcc counts cc1 zlib-j4
+run_gcc dump cc1 --modes default
+run_gcc baseline zlib-j4
+bash capture-static.sh "$INTEGRATION" "$VM" "$VM_ROOT"
 python3 summarize.py captures cc1-ranges.txt matched-paths.json --sites cc1-sites.txt
 ```

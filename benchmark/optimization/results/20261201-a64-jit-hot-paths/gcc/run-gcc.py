@@ -10,6 +10,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("probe_root", type=Path)
 parser.add_argument("phase", choices=("baseline", "counts", "dump"))
 parser.add_argument("workloads", nargs="+", choices=("cc1", "zlib-j4"))
+parser.add_argument("--integration-dir", type=Path, required=True)
+parser.add_argument("--runtime-dir", type=Path, required=True)
 parser.add_argument("--pairs", type=int, default=1)
 parser.add_argument("--ranges", type=Path)
 parser.add_argument("--repeat", type=int, default=1)
@@ -17,10 +19,11 @@ parser.add_argument("--modes", nargs="+", default=["default", "off"], choices=("
 args = parser.parse_args()
 
 probe = args.probe_root.resolve()
-prior_native = Path("/private/tmp/podish-arm64-native-gap.9qkwpxuT")
-prior_profile = Path("/tmp/podish-gcc-native-profile")
-runtime = Path("/private/tmp/podish-aarch64-smp.h3tBaM3i")
-baseline = Path("/private/tmp/a64-perl-profile.MLsNLIxO/integration/candidate-cli")
+script = Path(__file__).resolve()
+repo = script.parents[5]
+prior_profile = script.parents[2] / "20261201-a64-native-profiles/gcc"
+runtime = args.runtime_dir.resolve()
+baseline = args.integration_dir.resolve() / "candidate-cli"
 run_config = SimpleNamespace(
     cli=(baseline if args.phase == "baseline" else probe / "cli") / "Podish.Cli.dll",
     dotnet=runtime / "sdk11/dotnet",
@@ -30,7 +33,7 @@ run_config = SimpleNamespace(
     candidate_cli=None,
 )
 legacy = runpy.run_path(str(prior_profile / "run-pipeline.py"))
-apps = runpy.run_path(str(prior_native / "src/tests/aarch64/native-gap-apps.py"))
+apps = runpy.run_path(str(repo / "tests/aarch64/native-gap-apps.py"))
 out = probe / "captures" / args.phase
 out.mkdir(parents=True, exist_ok=True)
 results = []

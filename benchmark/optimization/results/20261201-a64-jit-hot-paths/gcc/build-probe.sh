@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
-D=$(cd "$(dirname "$0")" && pwd)
-I=/private/tmp/a64-perl-profile.MLsNLIxO/integration
-R=/private/tmp/podish-aarch64-smp.h3tBaM3i
+D=$(cd "$(dirname "$0")" && pwd -P)
+if [[ $# -ne 2 ]]; then
+    echo "Usage: bash $0 INTEGRATION_DIR RUNTIME_DIR" >&2
+    exit 2
+fi
+I=$(cd "$1" && pwd)
+R=$(cd "$2" && pwd)
 export PATH="/opt/homebrew/opt/llvm@21/bin:/opt/homebrew/bin:$R/sdk11:$HOME/.orbstack/bin:$PATH"
 if [[ ! -d "$D/src" ]]; then
     cp -cR "$I/src" "$D/src"
-    (cd "$D/src" && git apply --check "$D/arm-path-probe.patch" && git apply "$D/arm-path-probe.patch")
+fi
+if ! GIT_CEILING_DIRECTORIES="$D" git -C "$D/src" apply --reverse --check "$D/arm-path-probe.patch" 2>/dev/null; then
+    GIT_CEILING_DIRECTORIES="$D" git -C "$D/src" apply "$D/arm-path-probe.patch"
 fi
 cmake -S "$D/src/libfibercpu" -B "$D/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm@21/bin/clang \

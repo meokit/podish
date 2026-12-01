@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
-R=/private/tmp/podish-aarch64-smp.h3tBaM3i
+if [[ $# -ne 2 ]]; then
+    echo "Usage: bash $0 RUNTIME_DIR VM_NAME" >&2
+    exit 2
+fi
+R=$(cd "$1" && pwd)
 export PATH="/opt/homebrew/opt/llvm@21/bin:/opt/homebrew/bin:$R/sdk11:$HOME/.orbstack/bin:$PATH"
 export PODISH_SKIP_BLOCKS_EXPORT=1 DOTNET_TieredCompilation=0 LC_ALL=C
 mkdir -p "$D/calibration-root" "$D/calibration-out"
@@ -11,7 +15,7 @@ llvm-nm -n "$D/calibration-root/calibration" > "$D/calibration-out/guest.symbols
 llvm-objdump -d "$D/calibration-root/calibration" > "$D/calibration-out/guest-disassembly.txt"
 awk '/cal_first/{printf "0x%s ",$1} /cal_last/{printf "0x%s\n",$1}' "$D/calibration-out/guest.symbols" \
     > "$D/calibration-out/ranges"
-orb -m fibercpu-coremark "/mnt/mac$D/calibration-root/calibration" </dev/null
+orb -m "$2" "/mnt/mac$D/calibration-root/calibration" </dev/null
 cd "$R/store"
 for mode in off exact region; do
     FIBERCPU_ARM_PATH_RANGES="$D/calibration-out/ranges" FIBERCPU_ARM_PATH_COUNTS="$D/calibration-out/$mode.csv" \
