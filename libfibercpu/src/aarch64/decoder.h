@@ -2,7 +2,7 @@
 
 #include <bit>
 
-#include "aarch64.h"
+#include "baking_fields.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -143,6 +143,7 @@ constexpr EncodingRule EncodingRules[] = {
     {0x3b200000, 0x38000000, Encoding::LoadStoreImmediate},
     {0x3b200c00, 0x38200800, Encoding::LoadStoreRegister},
     {0x3a000000, 0x28000000, Encoding::LoadStorePair},
+    {0xff000000, 0xdc000000, Encoding::Unallocated},  // Reserved SIMD literal (opc == 3).
     {0x3b000000, 0x18000000, Encoding::LoadLiteral},
     {0x3f000000, 0x08000000, Encoding::Exclusive},
     {0x3f200c00, 0x38200000, Encoding::Atomic},
@@ -392,7 +393,6 @@ constexpr DecodedInstruction DecodeFields(uint32_t word) {
         case Encoding::LoadLiteral: {
             const auto size = Field(word, 30, 2);
             const bool vector = Field(word, 26, 1);
-            if (vector && size == 3) return op;
             op.operation = vector || size <= 1 ? Load : (size == 2 ? LoadSigned64 : Prefetch);
             op.width = vector ? 32 << size : (size == 1 ? 64 : 32);
             op.immediate = SignExtend(Field(word, 5, 19), 19) << 2;
@@ -460,24 +460,6 @@ constexpr DecodedInstruction DecodeFields(uint32_t word) {
             return op;
     }
     return op;
-}
-
-// Keep in sync with canonicalize_baked_word in scripts/aarch64_baked_words.py.
-constexpr uint32_t BakedPcRelativeMask(Kind kind) {
-    switch (kind) {
-        case Kind::BranchImmediate:
-            return 0x03ffffff;
-        case Kind::BranchCondition:
-        case Kind::CompareBranch:
-        case Kind::LoadLiteral:
-            return 0x00ffffe0;
-        case Kind::TestBranch:
-            return 0x0007ffe0;
-        case Kind::Address:
-            return 0x60ffffe0;
-        default:
-            return 0;
-    }
 }
 
 constexpr bool HasBlockTarget(Kind kind) { return BakedPcRelativeMask(kind) != 0; }

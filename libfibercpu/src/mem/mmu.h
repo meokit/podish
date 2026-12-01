@@ -17,6 +17,7 @@
 #include "block_page_hash_index.h"
 #if FIBERCPU_GUEST_AARCH64
 #include "../aarch64/indirect_branch_cache.h"
+#include "arm_mmu.h"
 #include "arm_page_table.h"
 #endif
 #if FIBERCPU_AARCH64_SMP
@@ -1012,31 +1013,6 @@ struct MmuCore {
 #endif
 };
 
-#if FIBERCPU_GUEST_AARCH64
-using ArmFaultHandler = int (*)(EmuState*, uint64_t, int, void*);
-using ArmMemHook = void (*)(EmuState*, uint64_t, uint32_t, int, uint64_t, void*);
-
-// Keep i386's inline MMU and EmuState member offsets intact.
-struct ArmMmuRuntime {
-    SoftTlb tlb;
-#if FIBERCPU_AARCH64_JIT
-    ArmFlatTlb flat_tlb;
-#endif
-    uintptr_t identity = 0;
-    uint64_t tlb_read_seq = 0;
-    ArmFaultHandler fault_handler = nullptr;
-    void* fault_userdata = nullptr;
-    ArmMemHook mem_hook = nullptr;
-    void* mem_userdata = nullptr;
-#if FIBERCPU_AARCH64_SMP
-    Property callback_fault_permission = Property::None;
-    bool shared_memory = true;
-#else
-    static constexpr bool shared_memory = true;
-#endif
-};
-#endif
-
 class Mmu {
 public:
 #if defined(__clang__) || defined(__GNUC__)
@@ -1396,6 +1372,8 @@ private:
     ArmMmuRuntime& arm_runtime();
     void sync_arm_tlb_shootdowns(ArmMmuRuntime& runtime);
     void invalidate_arm_tlb_page(uint64_t address);
+    void invalidate_arm_tlb_range(uint64_t address, uint64_t size);
+    void invalidate_arm_tlb_pages(uint32_t first, uint32_t count);
 #if FIBERCPU_AARCH64_SMP
     bool can_publish_arm_fault_mapping(uint64_t address, bool shared);
     bool stage_arm_fault_page(uint64_t address, HostAddr page, Property perms, bool resident_file) noexcept;

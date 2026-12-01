@@ -1,35 +1,19 @@
-"""Immediate fields used by AArch64 plans, mirroring PartialImmediateMask in baked.h."""
+"""Partial-immediate and pair keys used by AArch64 baking plans."""
 
 from collections import Counter
 from functools import lru_cache
 
-from aarch64_baked_words import canonicalize_baked_word
+from aarch64_baked_words import BAKING_FIELDS, canonicalize_baked_word, encoding_for
 
 
-# The flags, registers, size, addressing mode, and immediate shift stay baked.
-SCALAR_FIELDS = (
-    (0x1f800000, 0x11000000, 0xfff << 10),
-    (0x3b000000, 0x39000000, 0xfff << 10),
-    (0x3a000000, 0x28000000, 0x7f << 15),
-    (0x3b200400, 0x38000400, 0x1ff << 12),
-    (0x1f800000, 0x12800000, 0xffff << 5),
-    (0x1f800000, 0x12000000, 0x1fff << 10),
-)
-
-BRANCH_FIELDS = (
-    (0x7c000000, 0x14000000),
-    (0xff000010, 0x54000000),
-    (0x7e000000, 0x34000000),
-    (0x7e000000, 0x36000000),
-)
-BRANCH_REGISTER = (0xd61f0000, 0xd63f0000, 0xd65f0000)
+BRANCH_ENCODINGS = {"BranchImmediate", "BranchCondition", "CompareBranch", "TestBranch", "BranchRegister"}
 
 
 @lru_cache(maxsize=65536)
 def partial_shape(word):
-    for mask, value, immediate in SCALAR_FIELDS:
+    for kind, mask, value, immediate in BAKING_FIELDS["PARTIAL"].get(encoding_for(word), ()):
         if word & mask == value:
-            if value == 0x12000000:
+            if kind == "LogicalImmediate":
                 n = (word >> 22) & 1
                 pattern = (n << 6) | (~(word >> 10) & 63)
                 # A reserved logical immediate can otherwise share a key
@@ -41,8 +25,7 @@ def partial_shape(word):
 
 
 def is_branch(word):
-    return (word & 0xfffffc1f) in BRANCH_REGISTER or any(
-        word & mask == value for mask, value in BRANCH_FIELDS)
+    return encoding_for(word) in BRANCH_ENCODINGS
 
 
 def pair_key(row):

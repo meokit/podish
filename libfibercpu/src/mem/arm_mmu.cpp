@@ -1,4 +1,8 @@
 #if FIBERCPU_GUEST_AARCH64
+#include "arm_mmu.h"
+
+#include <bitset>
+
 #include "mmu.h"
 
 #include "../logger.h"
@@ -292,14 +296,46 @@ void Mmu::sync_arm_tlb_shootdowns(ArmMmuRuntime& runtime) {
     runtime.tlb_read_seq = write_seq;
 }
 
-void Mmu::invalidate_arm_tlb_page(uint64_t address) {
+void Mmu::invalidate_arm_tlb_page(uint64_t address) { invalidate_arm_tlb_pages(ArmPageTag(address), 1); }
+
+void Mmu::invalidate_arm_tlb_range(uint64_t address, uint64_t size) {
+    // VisitMapped clamps the last page to the same address-space boundary.
+    const auto first = ArmPageTag(address);
+    const auto last = ArmPageTag(address + std::min(size, ArmTaskSize - address) - 1);
+    invalidate_arm_tlb_pages(first, last - first + 1);
+}
+
+void Mmu::invalidate_arm_tlb_pages(uint32_t first, uint32_t count) {
+    constexpr auto capacity = MmuCore::RuntimeTlbShootdownRing::kCapacity;
+    if (count > capacity) {
+        invalidate_arm_tlb_all();
+        return;
+    }
+
     auto& runtime = arm_runtime();
     sync_arm_tlb_shootdowns(runtime);
-    const auto tag = ArmPageTag(address);
-    runtime.tlb.flush_arm_page(tag);
+    if (count == 1)
+        runtime.tlb.flush_arm_page(first);
+    else
+        runtime.tlb.flush();
+
     auto& ring = core_->runtime_tlb_shootdown_ring;
-    ring.guest_pages[ring.write_seq % ring.guest_pages.size()] = tag;
-    runtime.tlb_read_seq = ++ring.write_seq;
+    auto write_seq = ring.write_seq;
+    std::bitset<capacity> already_published;
+    if (runtime_tlb_publish_batch_depth != 0) {
+        // Alias permission updates can publish tags in this range before we
+        // get here. Scan the retained part of the batch only once.
+        const auto ring_begin = write_seq > capacity ? write_seq - capacity : 0;
+        const auto begin = std::max(runtime_tlb_publish_begin_seq, ring_begin);
+        for (auto seq = begin; seq < write_seq; ++seq) {
+            const auto tag = ring.guest_pages[seq % capacity];
+            if (tag >= first && tag - first < count) already_published[tag - first] = true;
+        }
+    }
+    for (uint32_t index = 0; index < count; ++index)
+        if (!already_published[index]) ring.guest_pages[write_seq++ % capacity] = first + index;
+    ring.write_seq = write_seq;
+    runtime.tlb_read_seq = write_seq;
 }
 
 void Mmu::invalidate_arm_tlb_all() {
@@ -307,6 +343,9 @@ void Mmu::invalidate_arm_tlb_all() {
     runtime.tlb.flush();
     auto& ring = core_->runtime_tlb_shootdown_ring;
     ring.write_seq += ring.guest_pages.size() + 1;
+    // The gap forces a flush on every reader. Deduplication must ignore the
+    // old ring contents when publishing new entries in the same batch.
+    runtime_tlb_publish_begin_seq = ring.write_seq;
     runtime.identity = core_->identity;
     runtime.tlb_read_seq = ring.write_seq;
 }
@@ -749,7 +788,9 @@ void Mmu::commit_staged_arm_fault_pages() noexcept {
 #endif
 
 void Mmu::protect_arm_mapped_range(uint64_t address, uint64_t size, uint8_t requested) {
-    if (!has_arm_address_space() || !size) return;
+    if (!has_arm_address_space() || !size || address >= ArmTaskSize) return;
+    auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
+    bool changed = false;
     const auto permission = static_cast<Property>(requested) & Property::RWX;
     core_->arm_pages->VisitMapped(address, size, [&](uint64_t page, ArmPageTable::Entry& entry) {
         const auto previous = entry.permissions;
@@ -762,13 +803,16 @@ void Mmu::protect_arm_mapped_range(uint64_t address, uint64_t size, uint8_t requ
         invalidate_code_before_permission_change(entry.page, previous, next);
         entry.permissions = next;
         update_host_page_alias(ArmPageTag(page), entry.page, previous, entry.page, next);
-        invalidate_arm_tlb_page(page);
+        changed = true;
         return true;
     });
+    if (changed) invalidate_arm_tlb_range(address, size);
 }
 
 void Mmu::unmap_arm_range(uint64_t address, uint64_t size) {
-    if (!has_arm_address_space() || !size) return;
+    if (!has_arm_address_space() || !size || address >= ArmTaskSize) return;
+    auto runtime_tlb_batch = scoped_runtime_tlb_publish_batch();
+    bool changed = false;
     core_->arm_pages->VisitMapped(
         address, size,
         [&](uint64_t page, ArmPageTable::Entry& entry) {
@@ -778,10 +822,11 @@ void Mmu::unmap_arm_range(uint64_t address, uint64_t size) {
             entry = {};
             remove_host_page_alias(ArmPageTag(page), backing, previous);
             refresh_smc_armed_for_host_page(backing);
-            invalidate_arm_tlb_page(page);
+            changed = true;
             return true;
         },
         true);
+    if (changed) invalidate_arm_tlb_range(address, size);
 }
 
 void Mmu::invalidate_arm_code_cache_range(uint64_t address, uint64_t size) {

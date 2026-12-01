@@ -3,9 +3,10 @@
 
 import argparse
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
-from aarch64_baked_words import canonicalize_baked_word
+from aarch64_baked_words import canonicalize_baked_word, is_baked_transfer
 from aarch64_baking import is_branch, pair_key, partial_shape, partial_words
 from gen_instruction_catalog import read_catalog, supports_exact_operands
 from operand_specialization_data import (
@@ -165,9 +166,20 @@ unsigned BakedFusionWidth(HandlerFunc handler) {
     return "\n".join(code)
 
 
-def generate_aarch64(plan, budget, pair_budget, sequence_budget, partial_budget=32):
+@dataclass(frozen=True)
+class ArmBinding:
+    declaration: str
+    definition: str
+    weight: int
+    shared: bool
+
+
+def generate_aarch64(plan, budget, pair_budget, sequence_budget, partial_budget=32,
+                     shard_count=8, header_name="aarch64_operands.h"):
     if plan.get("architecture") != "aarch64" or plan.get("version") not in (1, 2):
         raise ValueError("expected an AArch64 operand plan or execution profile")
+    if shard_count < 1:
+        raise ValueError("AArch64 shard count must be positive")
     counts = {}
     for row in plan["entries"]:
         word, count = row["word"], row["count"]
@@ -211,10 +223,33 @@ def generate_aarch64(plan, budget, pair_budget, sequence_budget, partial_budget=
         words_in_row = tuple(map(canonicalize_baked_word, words_in_row))
         sequences[words_in_row] = sequences.get(words_in_row, 0) + count
     ranked_sequences = sorted(sequences, key=lambda seq: (-sequences[seq] * (len(seq) - 1), seq))[:sequence_budget]
-    ordinary = render_aarch64_tables(words, partials, ranked, ranked_sequences)
-    # Trained transfers use the AArch64 load/store major opcode group.
-    def is_memory(word):
-        return (word & 0x0a000000) == 0x08000000
+    bindings = {}
+
+    def binding_ref(words, dynamic_mask, shared):
+        transfers = sum(map(is_baked_transfer, words))
+        shared = shared and transfers != 0
+        key = words, dynamic_mask, shared
+        if key not in bindings:
+            name = f"Binding_{len(bindings)}"
+            literals = ", ".join(f"0x{word:08x}u" for word in words)
+            if len(words) == 1:
+                binding_type = "ScalarVariants"
+                template = f"{literals}, {str(bool(dynamic_mask)).lower()}, {str(shared).lower()}"
+                initializer = (f"{{aarch64::BakedBinding<{template}>(false), "
+                               f"aarch64::BakedBinding<{template}>(true)}}")
+                weight = 2
+            else:
+                binding_type = "aarch64::BakedFusionBinding"
+                initializer = (f"aarch64::GetBakedFusion<{str(shared).lower()}, "
+                               f"{dynamic_mask}, {literals}>()")
+                weight = 3 * len(words)
+            bindings[key] = name, ArmBinding(
+                f"A64_BAKED_LOCAL extern const {binding_type} {name};",
+                f"constinit const {binding_type} {name} = {initializer};",
+                weight + transfers * 2, shared)
+        return "&baked_arm_bindings::" + bindings[key][0]
+
+    ordinary = render_aarch64_tables(words, partials, ranked, ranked_sequences, binding_ref)
 
     def select(items, contains_memory, memory_budget):
         selected = []
@@ -227,30 +262,63 @@ def generate_aarch64(plan, budget, pair_budget, sequence_budget, partial_budget=
         return selected
 
     shared = render_aarch64_tables(
-        select(words, is_memory, 512),
-        select(partials, is_memory, 256),
-        select(ranked, lambda pair: any(map(is_memory, pair[1:])), 256),
-        select(ranked_sequences, lambda sequence: any(map(is_memory, sequence)), 128),
-        shared=True,
+        select(words, is_baked_transfer, 512),
+        select(partials, is_baked_transfer, 256),
+        select(ranked, lambda pair: any(map(is_baked_transfer, pair[1:])), 256),
+        select(ranked_sequences, lambda sequence: any(map(is_baked_transfer, sequence)), 128),
+        binding_ref, shared=True,
     )
-    return ordinary + "\n#if FIBERCPU_AARCH64_SMP\n" + shared + "#endif\n"
+    index = (f'#include <algorithm>\n#include <array>\n#include "{header_name}"\n\n'
+             'namespace fiberish {\n' + ordinary
+             + '\n#if FIBERCPU_AARCH64_SMP\nnamespace baked_arm_shared {\n'
+             + shared + '}  // namespace baked_arm_shared\n#endif\n}  // namespace fiberish\n')
+
+    def render_bindings(items, field):
+        parts = []
+        for shared_mode in (False, True):
+            lines = [getattr(binding, field) for binding in items if binding.shared == shared_mode]
+            if shared_mode and lines:
+                lines = ["#if FIBERCPU_AARCH64_SMP", *lines, "#endif"]
+            parts.extend(lines)
+        parts.append("}  // namespace fiberish::baked_arm_bindings\n")
+        return "\n".join(parts)
+
+    entries = [binding for _, binding in bindings.values()]
+    header = ('#pragma once\n#include "aarch64/baked.h"\n\n'
+              '#if defined(__GNUC__) || defined(__clang__)\n'
+              '#define A64_BAKED_LOCAL [[gnu::visibility("hidden")]]\n'
+              '#else\n#define A64_BAKED_LOCAL\n#endif\n\n'
+              'namespace fiberish::baked_arm_bindings {\n'
+              'struct ScalarVariants {\n'
+              '    aarch64::detail::HandlerFunc normal;\n'
+              '    aarch64::detail::HandlerFunc omit_nzcv;\n'
+              '};\n\n' + render_bindings(entries, "declaration") + '\n#undef A64_BAKED_LOCAL\n')
+
+    # Distribute the largest instantiations first. Balance ordinary handlers
+    # independently so compiling with SMP disabled still uses all shards.
+    shards = [[] for _ in range(shard_count)]
+    for shared_mode in (False, True):
+        weights = [sum(binding.weight for binding in shard) for shard in shards]
+        candidates = (binding for binding in entries if binding.shared == shared_mode)
+        for binding in sorted(candidates, key=lambda binding: -binding.weight):
+            shard = min(range(shard_count), key=weights.__getitem__)
+            shards[shard].append(binding)
+            weights[shard] += binding.weight
+    sources = [f'#include "{header_name}"\n\nnamespace fiberish::baked_arm_bindings {{\n'
+               + render_bindings(shard, "definition") for shard in shards]
+    return index, header, sources
 
 
-def render_aarch64_tables(words, partials, pairs, sequences, shared=False):
-    prefix = "Shared" if shared else ""
-    mode = ", true" if shared else ""
-    scope_open = "namespace baked_arm_shared {\n" if shared else ""
-    scope_close = "}\n" if shared else str()
+def render_aarch64_tables(words, partials, pairs, sequences, binding_ref, shared=False):
     def scalar_rows(words, dynamic=False):
         for word in sorted(words):
-            literal = f"0x{word:08x}u"
-            template = f"{literal}, true" if dynamic else literal
-            yield f"    {{{literal}, ScalarHandlers<{template}>}},"
+            handler = binding_ref((word,), int(dynamic), shared)
+            yield f"    {{0x{word:08x}u, {handler}}},"
 
     pair_rows = [[] for _ in range(4)]
     for mask, a, b in sorted(pairs):
-        fusion = f"{prefix}BakedFusion<" if not mask else f"{prefix}PartialBakedFusion<{mask}, "
-        pair_rows[mask].append(f"    {{0x{a:08x}{b:08x}ull, aarch64::{fusion}0x{a:08x}u, 0x{b:08x}u>}},")
+        handler = binding_ref((a, b), mask, shared)
+        pair_rows[mask].append(f"    {{0x{a:08x}{b:08x}ull, {handler}}},")
     names = ("BakedPairs", "BakedFirstDynamic", "BakedSecondDynamic", "BakedBothDynamic")
     pair_tables = "\n".join(
         f"constexpr std::array<PairBinding, {len(rows)}> {name} = {{{{\n"
@@ -261,33 +329,19 @@ def render_aarch64_tables(words, partials, pairs, sequences, shared=False):
     offset = 0
     sequence_rows = []
     for seq in sorted(sequences, key=lambda seq: (seq[0], -len(seq), seq)):
-        literals = ", ".join(f"0x{word:08x}u" for word in seq)
         tail = ", ".join(f"0x{word:08x}u" for word in seq[1:])
         word_pool.append(f"    {tail},")
-        sequence_rows.append(
-            f"    {{0x{seq[0]:08x}u, {offset}, {len(seq)}, aarch64::{prefix}BakedFusion<{literals}>}},")
+        handler = binding_ref(seq, 0, shared)
+        sequence_rows.append(f"    {{0x{seq[0]:08x}u, {offset}, {len(seq)}, {handler}}},")
         offset += len(seq) - 1
     newline = "\n"
-    return f'''#include <algorithm>
-#include <array>
-#include "aarch64/baked.h"
-
-namespace fiberish {{
-{scope_open}namespace {{
+    return f'''namespace {{
 
 using aarch64::detail::HandlerFunc;
 
-struct ScalarVariants {{
-    HandlerFunc normal;
-    HandlerFunc omit_nzcv;
-}};
-template <uint32_t Word, bool DynamicImmediate = false>
-constexpr ScalarVariants ScalarHandlers{{
-    aarch64::BakedBinding<Word, DynamicImmediate{mode}>(false), aarch64::BakedBinding<Word, DynamicImmediate{mode}>(true),
-}};
 struct ScalarBinding {{
     uint32_t word;
-    ScalarVariants handlers;
+    const baked_arm_bindings::ScalarVariants* handlers;
 }};
 constexpr std::array<ScalarBinding, {len(words)}> BakedExact = {{{{
 {newline.join(scalar_rows(words))}
@@ -298,7 +352,7 @@ constexpr std::array<ScalarBinding, {len(partials)}> BakedPartial = {{{{
 
 struct PairBinding {{
     uint64_t key;
-    aarch64::BakedFusionBinding handlers;
+    const aarch64::BakedFusionBinding* handlers;
 }};
 {pair_tables}
 
@@ -306,7 +360,7 @@ template <size_t N>
 HandlerFunc FindPair(const std::array<PairBinding, N>& entries, uint32_t a, uint32_t b, uint32_t dead) {{
     const uint64_t key = (uint64_t{{a}} << 32) | b;
     const auto pair = std::ranges::lower_bound(entries, key, {{}}, &PairBinding::key);
-    return pair != entries.end() && pair->key == key ? pair->handlers.Select(dead, 2) : nullptr;
+    return pair != entries.end() && pair->key == key ? pair->handlers->Select(dead, 2) : nullptr;
 }}
 
 HandlerFunc FindPartialPair(const aarch64::DecodedInstruction& a, const aarch64::DecodedInstruction& b,
@@ -328,7 +382,7 @@ struct SequenceBinding {{
     uint32_t first;
     uint32_t tail_offset;
     unsigned length;
-    aarch64::BakedFusionBinding handlers;
+    const aarch64::BakedFusionBinding* handlers;
 }};
 constexpr std::array<uint32_t, {offset}> BakedSequenceTails = {{{{
 {newline.join(word_pool)}
@@ -344,14 +398,14 @@ aarch64::detail::HandlerFunc FindBakedArmHandler(const aarch64::DecodedInstructi
     const auto word = aarch64::detail::CanonicalizeBakedWord(op);
     const auto exact = std::ranges::lower_bound(BakedExact, word, {{}}, &ScalarBinding::word);
     if (exact != BakedExact.end() && exact->word == word)
-        return omit_nzcv ? exact->handlers.omit_nzcv : exact->handlers.normal;
+        return omit_nzcv ? exact->handlers->omit_nzcv : exact->handlers->normal;
 
     const auto immediate = aarch64::PartialImmediateMask(op);
     if (!immediate) return nullptr;
     const uint32_t shape = op.word & ~immediate;
     const auto partial = std::ranges::lower_bound(BakedPartial, shape, {{}}, &ScalarBinding::word);
     if (partial != BakedPartial.end() && partial->word == shape)
-        return omit_nzcv ? partial->handlers.omit_nzcv : partial->handlers.normal;
+        return omit_nzcv ? partial->handlers->omit_nzcv : partial->handlers->normal;
     return nullptr;
 }}
 
@@ -373,17 +427,17 @@ aarch64::detail::HandlerFunc FindBakedArmSequence(const uint32_t* words, unsigne
         const auto* tail = BakedSequenceTails.data() + seq->tail_offset;
         if (count >= seq->length && std::equal(tail, tail + (seq->length - 1), words + 1)) {{
             *matched = seq->length;
-            return seq->handlers.Select(dead, seq->length);
+            return seq->handlers->Select(dead, seq->length);
         }}
     }}
     return nullptr;
 }}
-{scope_close}}}  // namespace fiberish
 '''
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shards", type=int, default=8)
     parser.add_argument("--sequence-budget", type=int, default=128)
     parser.add_argument("--partial-budget", type=int, default=32)
     parser.add_argument("--pair-budget", type=int, default=128)
@@ -401,7 +455,13 @@ def main():
         if args.guest == "aarch64":
             if min(args.budget, args.pair_budget, args.sequence_budget, args.partial_budget) < 0:
                 parser.error("AArch64 budgets must be nonnegative")
-            content = generate_aarch64(plan, args.budget, args.pair_budget, args.sequence_budget, args.partial_budget)
+            index, header, shards = generate_aarch64(
+                plan, args.budget, args.pair_budget, args.sequence_budget, args.partial_budget,
+                args.shards, args.output.with_suffix(".h").name)
+            args.output.write_text(index)
+            args.output.with_suffix(".h").write_text(header)
+            for number, shard in enumerate(shards):
+                args.output.with_name(f"{args.output.stem}_{number}.cpp").write_text(shard)
         else:
             if not 0 <= args.budget <= 1024:
                 parser.error("i386 budget must be in 0..1024")
@@ -409,7 +469,7 @@ def main():
                 parser.error("i386 generation requires --source and --catalog")
             content = generate(args.source.read_text(), plan, read_catalog(args.catalog),
                                args.budget, args.pin_specialization, args.pin_mask)
-        args.output.write_text(content)
+            args.output.write_text(content)
     except (ValueError, OSError) as error:
         parser.error(str(error))
 

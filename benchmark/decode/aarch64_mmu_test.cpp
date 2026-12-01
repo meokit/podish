@@ -61,6 +61,50 @@ void run(EmuState* state, uint64_t pc, uint64_t budget) {
     assert(AArch64_Run(state, 0, budget, 0));
 }
 
+void range_shootdowns_reach_sibling() {
+    auto* state = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
+    assert(state);
+    AArch64_Reset(state);
+    alignas(PageSize) std::array<uint8_t, PageSize> code{}, first{}, second{};
+    put(code.data(), 0xf9400041u); // ldr x1, [x2]
+    put(first.data(), uint64_t{17});
+    put(second.data(), uint64_t{29});
+    constexpr uint64_t earlier = HighData - PageSize;
+    assert(AArch64_MemMapHostPage(state, HighPc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, earlier, first.data(), 3));
+    assert(AArch64_MemMapHostPage(state, HighData, second.data(), 3));
+    auto* sibling = X86_Clone(state, 1);
+    assert(sibling);
+    const auto load = [&](uint64_t address) {
+        AArch64_RegWrite(sibling, 2, address);
+        run(sibling, HighPc, 1);
+    };
+    const auto expect_fault = [&](uint64_t address) {
+        load(address);
+        assert(X86_GetFaultVector(sibling) == 14 && AArch64_GetFaultAddress(sibling) == address);
+    };
+    load(earlier);
+    assert(AArch64_RegRead(sibling, 1) == 17);
+    load(HighData);
+    assert(AArch64_RegRead(sibling, 1) == 29);
+
+    AArch64_MemProtect(state, earlier + 1, PageSize, 0);
+    expect_fault(earlier);
+    expect_fault(HighData);
+    AArch64_MemProtect(state, earlier, PageSize * 2, 3);
+    load(earlier);
+    assert(AArch64_RegRead(sibling, 1) == 17);
+    load(HighData);
+    assert(AArch64_RegRead(sibling, 1) == 29);
+
+    // Overrun the ring's page capacity and clamp an oversized range at Top.
+    AArch64_MemUnmap(state, Top - (uint64_t{2048} * PageSize), UINT64_MAX);
+    expect_fault(earlier);
+    expect_fault(HighData);
+    X86_Destroy(sibling);
+    X86_Destroy(state);
+}
+
 #if !defined(__EMSCRIPTEN__)
 void floating_environment_isolation() {
     auto* state = X86_CreateWithOptions(X86_CREATE_NO_FATAL_SIGNAL_HANDLERS);
@@ -352,6 +396,7 @@ int main() {
 #endif
     self_modifying_condition_loop();
     profile_block_boundaries();
+    range_shootdowns_reach_sibling();
 #if FIBERCPU_AARCH64_SMP
     concurrent_sibling_code_cache();
 #endif

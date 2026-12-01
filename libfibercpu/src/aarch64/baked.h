@@ -1,5 +1,6 @@
 #pragma once
 
+#include "baking_fields.h"
 #include "compare_branch.h"
 #include "flag_liveness.h"
 #include "memory.h"
@@ -8,16 +9,12 @@ namespace fiberish::aarch64 {
 
 constexpr bool CanBake(uint32_t word) {
     const auto kind = detail::DecodeFields(word).kind;
-    return (kind >= Kind::Address && kind <= Kind::TestBranch) ||
-           (kind >= Kind::LoadStoreImmediate && kind <= Kind::LoadLiteral);
+    return (kind >= Kind::Address && kind <= Kind::TestBranch) || IsBakedTransfer(kind);
 }
-
-constexpr bool IsBakedTransfer(Kind kind) { return kind >= Kind::LoadStoreImmediate && kind <= Kind::LoadLiteral; }
 
 constexpr bool CanFollowInBakedSequence(uint32_t word) {
     const auto op = detail::DecodeFields(word);
-    return (op.kind >= Kind::Address && op.kind <= Kind::Multiply) ||
-           (op.kind >= Kind::LoadStoreImmediate && op.kind <= Kind::LoadLiteral);
+    return (op.kind >= Kind::Address && op.kind <= Kind::Multiply) || IsBakedTransfer(op.kind);
 }
 
 template <uint32_t... Words>
@@ -26,26 +23,6 @@ constexpr bool CanBakeSequence() {
     for (size_t i = 0; i + 1 < words.size(); ++i)
         if (!CanFollowInBakedSequence(words[i])) return false;
     return CanBake(words.back());
-}
-
-// Plan keys clear only scalar immediate fields that the runtime operand slots carry.
-// PC-relative targets are canonicalized separately by CanonicalizeBakedWord.
-constexpr uint32_t PartialImmediateMask(const DecodedInstruction& op) {
-    switch (op.kind) {
-        case Kind::AddSubImmediate:
-            return 0xfffu << 10;
-        case Kind::LoadStoreImmediate:
-            if (detail::Field(op.word, 24, 1)) return 0xfffu << 10;
-            return detail::Field(op.word, 10, 1) ? 0x1ffu << 12 : 0;
-        case Kind::LoadStorePair:
-            return 0x7fu << 15;
-        case Kind::MoveWide:
-            return 0xffffu << 5;
-        case Kind::LogicalImmediate:
-            return 0x1fffu << 10;
-        default:
-            return 0;
-    }
 }
 
 namespace detail {

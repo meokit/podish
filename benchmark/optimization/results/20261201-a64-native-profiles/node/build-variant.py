@@ -16,7 +16,6 @@ OBJECT = 'CMakeFiles/fibercpu_core.dir/src/aarch64_engine.cpp.o'
 LIBRARY = 'libfibercpu.dylib'
 GENERATOR = Path('scripts/gen_operand_specializations.py')
 GENERATED = 'generated/aarch64_operands.cpp'
-GENERATED_OBJECT = f'CMakeFiles/fibercpu_core.dir/{GENERATED}.o'
 
 
 def ninja_command(build, target):
@@ -67,9 +66,12 @@ def main():
         generation[generation.index('--output') + 1] = str(generated)
         subprocess.run(generation, cwd=args.build, check=True,
                        env=dict(os.environ, PYTHONPATH=str((args.source / 'scripts').resolve())))
-        generated_object = output / f'{generated.name}.o'
-        compile_unit(args.build, generated, GENERATED_OBJECT, generated_object)
-        link_args[link_args.index(GENERATED_OBJECT)] = str(generated_object)
+        shards = sorted(output.glob(f'{generated.stem}_*.cpp'))
+        for unit in [generated, *shards]:
+            target = f'CMakeFiles/fibercpu_core.dir/generated/{unit.name}.o'
+            generated_object = output / f'{unit.name}.o'
+            compile_unit(args.build, unit, target, generated_object)
+            link_args[link_args.index(target)] = str(generated_object)
     library = staged / LIBRARY
     next_library = library.with_suffix('.next.dylib')
     link_args[link_args.index('-o') + 1] = str(next_library)

@@ -641,43 +641,36 @@ if(NOT FIBERCPU_GUEST_I386)
     list(FILTER SOURCES EXCLUDE REGEX "(^src/(ops|instruction_variants|instruction_spec_checks|decoder|superopcodes)[.]cpp$|scalar_bindings_[0-9]+[.]cpp$)")
     list(FILTER _catalog_products EXCLUDE REGEX "[.]cpp$")
 endif()
+if(NOT FIBERCPU_AARCH64_SMP)
+    list(FILTER SOURCES EXCLUDE REGEX "^src/mem/arm_shared_memory[.]cpp$")
+endif()
 if(NOT FIBERCPU_I386_SMP)
     list(FILTER SOURCES EXCLUDE REGEX "^src/(mem/i386_shared_memory|ops/ops_locked)[.]cpp$")
 endif()
-set(FIBERCPU_AARCH64_OPERAND_PLAN_FILE "" CACHE FILEPATH "AArch64 instruction baking plan override")
-set(FIBERCPU_AARCH64_OPERAND_BUDGET 128 CACHE STRING "Maximum number of baked AArch64 instruction words")
-set(FIBERCPU_AARCH64_SEQUENCE_BUDGET 128 CACHE STRING "Maximum number of baked AArch64 instruction sequences")
-set(FIBERCPU_AARCH64_PARTIAL_BUDGET 32 CACHE STRING "Maximum number of AArch64 partial-immediate shapes")
-set(FIBERCPU_AARCH64_PAIR_BUDGET 128 CACHE STRING "Maximum number of baked AArch64 instruction pairs")
 if(FIBERCPU_GUEST_AARCH64 AND _aarch64_static_specialization)
-    set(_arm_plan "${FIBERCPU_AARCH64_OPERAND_PLAN_FILE}")
-    if(NOT _arm_plan)
-        if(FIBERCPU_BAKING_PRESET STREQUAL "custom")
-            set(_arm_plan "${CMAKE_CURRENT_SOURCE_DIR}/presets/aarch64/3m/scalar.json")
-        else()
-            set(_arm_plan "${CMAKE_CURRENT_SOURCE_DIR}/presets/aarch64/${FIBERCPU_BAKING_PRESET}/scalar.json")
-            file(READ "${_arm_plan}" _arm_plan_json)
-            string(JSON FIBERCPU_AARCH64_OPERAND_BUDGET LENGTH "${_arm_plan_json}" entries)
-            string(JSON FIBERCPU_AARCH64_PARTIAL_BUDGET LENGTH "${_arm_plan_json}" partials)
-            string(JSON FIBERCPU_AARCH64_PAIR_BUDGET LENGTH "${_arm_plan_json}" pairs)
-            string(JSON FIBERCPU_AARCH64_SEQUENCE_BUDGET LENGTH "${_arm_plan_json}" sequences)
-        endif()
-    endif()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_arm_plan}")
-    file(SHA256 "${_arm_plan}" _arm_plan_hash)
     string(APPEND FIBERCPU_OPTIMIZATION_CONFIG ";a64_plan=${_arm_plan_hash};a64_words=${FIBERCPU_AARCH64_OPERAND_BUDGET};a64_partials=${FIBERCPU_AARCH64_PARTIAL_BUDGET};a64_pairs=${FIBERCPU_AARCH64_PAIR_BUDGET};a64_sequences=${FIBERCPU_AARCH64_SEQUENCE_BUDGET}")
-    set(_arm_generated "${CMAKE_CURRENT_BINARY_DIR}/generated/aarch64_operands.cpp")
+    set(_arm_output "${CMAKE_CURRENT_BINARY_DIR}/generated/aarch64_operands")
+    set(_arm_generated "${_arm_output}.cpp" "${_arm_output}.h")
+    set(_arm_shard_count 8)
+    math(EXPR _arm_last_shard "${_arm_shard_count} - 1")
+    foreach(_shard RANGE ${_arm_last_shard})
+        list(APPEND _arm_generated "${_arm_output}_${_shard}.cpp")
+    endforeach()
     set(_arm_generator "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/gen_operand_specializations.py")
     set(_arm_options "${CMAKE_CURRENT_BINARY_DIR}/generated/aarch64-operand-options.txt")
     file(GENERATE OUTPUT "${_arm_options}" CONTENT
-        "${_arm_plan};${FIBERCPU_AARCH64_OPERAND_BUDGET};${FIBERCPU_AARCH64_PAIR_BUDGET};${FIBERCPU_AARCH64_PARTIAL_BUDGET};${FIBERCPU_AARCH64_SEQUENCE_BUDGET};${FIBERCPU_AARCH64_SMP}\n")
-    add_custom_command(OUTPUT "${_arm_generated}"
-        COMMAND "${Python3_EXECUTABLE}" "${_arm_generator}" --guest aarch64 --plan "${_arm_plan}"
+        "${FIBERCPU_AARCH64_OPERAND_PLAN};${FIBERCPU_AARCH64_OPERAND_BUDGET};${FIBERCPU_AARCH64_PAIR_BUDGET};${FIBERCPU_AARCH64_PARTIAL_BUDGET};${FIBERCPU_AARCH64_SEQUENCE_BUDGET};${FIBERCPU_AARCH64_SMP};${_arm_shard_count}\n")
+    add_custom_command(OUTPUT ${_arm_generated}
+        COMMAND "${Python3_EXECUTABLE}" "${_arm_generator}" --guest aarch64 --plan "${FIBERCPU_AARCH64_OPERAND_PLAN}"
             --budget "${FIBERCPU_AARCH64_OPERAND_BUDGET}" --pair-budget "${FIBERCPU_AARCH64_PAIR_BUDGET}"
-            --partial-budget "${FIBERCPU_AARCH64_PARTIAL_BUDGET}" --sequence-budget "${FIBERCPU_AARCH64_SEQUENCE_BUDGET}" --output "${_arm_generated}"
+            --partial-budget "${FIBERCPU_AARCH64_PARTIAL_BUDGET}" --sequence-budget "${FIBERCPU_AARCH64_SEQUENCE_BUDGET}"
+            --shards "${_arm_shard_count}" --output "${_arm_output}.cpp"
         DEPENDS "${_arm_generator}" "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/aarch64_baked_words.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/aarch64_baking.py" "${_arm_plan}" "${_arm_options}" VERBATIM)
-    list(APPEND SOURCES "${_arm_generated}")
+            "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/aarch64_baking.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/aarch64/baking_fields.def"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/aarch64/decoder.h"
+            "${FIBERCPU_AARCH64_OPERAND_PLAN}" "${_arm_options}" VERBATIM)
+    list(APPEND SOURCES ${_arm_generated})
     add_compile_definitions(FIBERCPU_AARCH64_BAKED=1)
 endif()
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/optimization_config.h"
@@ -1149,7 +1142,7 @@ if(FIBERCPU_GUEST_AARCH64 AND FIBERCPU_TEST_AARCH64)
         add_test(NAME aarch64_builder_semantics COMMAND fibercpu_aarch64_builder_test)
     endif()
     if(FIBERCPU_AARCH64_SMP)
-        target_sources(fibercpu_aarch64_test PRIVATE src/aarch64/shared_memory.cpp)
+        target_sources(fibercpu_aarch64_test PRIVATE src/mem/arm_shared_memory.cpp)
     endif()
     target_compile_definitions(fibercpu_aarch64_test PRIVATE FIBERCPU_AARCH64_UNMANAGED_CACHE=1)
     target_include_directories(fibercpu_aarch64_test PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")

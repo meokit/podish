@@ -1,10 +1,16 @@
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from aarch64_baked_words import canonicalize_baked_word
+from aarch64_baked_words import canonicalize_baked_word, is_baked_transfer
 from aarch64_baking import partial_pairs, partial_shape
 from baking_rank_cost import arm_symbol, binding
 from baking_replay import arm_layouts
@@ -12,6 +18,10 @@ from gen_operand_specializations import generate_aarch64
 from train_nested_presets import (
     ARM_CLASSES, arm_partial_pool, arm_plan, guest_configs, load_training_config, rank_arm_profiles,
 )
+
+
+ROOT = Path(__file__).resolve().parents[2]
+PRESETS = ROOT / "libfibercpu/presets/aarch64"
 
 
 class SharedWorkloadTests(unittest.TestCase):
@@ -81,9 +91,10 @@ class Imm12TrainingTests(unittest.TestCase):
         plan = arm_plan(pools, (1, 32, 0, 0))
         self.assertEqual([row["word"] for row in plan["entries"]], [add + (1 << 10)])
         self.assertEqual(plan["partials"], [load, add])
-        generated = generate_aarch64(plan, 1, 0, 0, partial_budget=1)
-        self.assertIn(f"ScalarHandlers<0x{load:08x}u, true>", generated)
-        self.assertNotIn(f"ScalarHandlers<0x{add:08x}u, true>", generated)
+        _, _, shards = generate_aarch64(plan, 1, 0, 0, partial_budget=1)
+        generated = "\n".join(shards)
+        self.assertIn(f"BakedBinding<0x{load:08x}u, true, false>", generated)
+        self.assertNotIn(f"BakedBinding<0x{add:08x}u, true, false>", generated)
         self.assertEqual(arm_partial_pool(pools["entries"], 1, 0), [])
 
     def test_explicit_shapes_require_canonical_unique_encodings(self):
@@ -122,9 +133,10 @@ class PartialImmediateTests(unittest.TestCase):
         partial = dict(first=adr, second=add, dynamic_mask=2, count=2)
         exact = dict(first=adr, second=add, count=1)
         plan = dict(version=1, architecture="aarch64", entries=[], pairs=[exact, partial])
-        generated = generate_aarch64(plan, 0, 2, 0)
-        self.assertIn("BakedFusion<0x90000000u, 0x91000000u>", generated)
-        self.assertIn("PartialBakedFusion<2, 0x90000000u, 0x91000000u>", generated)
+        _, _, shards = generate_aarch64(plan, 0, 2, 0)
+        generated = "\n".join(shards)
+        self.assertIn("GetBakedFusion<false, 0, 0x90000000u, 0x91000000u>", generated)
+        self.assertIn("GetBakedFusion<false, 2, 0x90000000u, 0x91000000u>", generated)
         for bad in (dict(partial, second=add + (1 << 10)), dict(partial, dynamic_mask=4),
                     dict(partial, first=0x14000000), dict(partial, dynamic_mask=True)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -145,17 +157,19 @@ class BakedLookupTests(unittest.TestCase):
                 {"words": [add + 1, add, add], "count": 1},
             ],
         }
-        generated = generate_aarch64(plan, 2, 2, 4)
+        generated, _, shards = generate_aarch64(plan, 2, 2, 4)
         self.assertIn("std::array<ScalarBinding, 2> BakedExact", generated)
         self.assertLess(generated.index("{0x91000402u,"), generated.index("{0x91000403u,"))
         self.assertNotIn("{0x91000404u,", generated)
         self.assertIn("std::array<PairBinding, 2> BakedPairs", generated)
         self.assertLess(generated.index("0x9100040191000400ull"), generated.index("0x9100040291000400ull"))
         sequence_rows = generated.split(" BakedSequences = ", 1)[1].splitlines()[1:5]
-        self.assertEqual([row.split("aarch64::", 1)[0].strip() for row in sequence_rows],
+        self.assertEqual([row.split("&baked_arm_bindings::", 1)[0].strip() for row in sequence_rows],
                          ["{0x91000400u, 0, 4,", "{0x91000400u, 3, 3,",
                           "{0x91000400u, 5, 3,", "{0x91000401u, 7, 3,"])
-        self.assertIn("0x91000400u, 0x91000400u, 0x91000401u>", sequence_rows[2])
+        third = re.search(r"Binding_\d+", sequence_rows[2])[0]
+        self.assertIn(f"{third} = aarch64::GetBakedFusion<false, 0, 0x91000400u, 0x91000400u, 0x91000401u>",
+                      "\n".join(shards))
 
     def test_pc_relative_keys_preserve_instruction_fields(self):
         for word, key in (
@@ -180,12 +194,13 @@ class BakedLookupTests(unittest.TestCase):
             "sequences": [dict(words=[add, add, w], count=n) for n, w in variants],
             "blocks": [{"words": [add, add, branch + 0x140], "count": 7}],
         }
-        generated = generate_aarch64(plan, 1, 1, 1)
+        generated, _, shards = generate_aarch64(plan, 1, 1, 1)
+        definitions = "\n".join(shards)
         self.assertIn("std::array<ScalarBinding, 1> BakedExact", generated)
-        self.assertIn("ScalarHandlers<0x54000001u>", generated)
-        self.assertNotIn("ScalarHandlers<0x54000002u>", generated)
+        self.assertIn("BakedBinding<0x54000001u, false, false>", definitions)
+        self.assertNotIn("BakedBinding<0x54000002u,", definitions)
         self.assertIn("0x9100040054000001ull", generated)
-        self.assertIn("BakedFusion<0x91000400u, 0x91000400u, 0x54000001u>", generated)
+        self.assertIn("GetBakedFusion<false, 0, 0x91000400u, 0x91000400u, 0x54000001u>", definitions)
 
         pools = rank_arm_profiles([plan]) | {"partials": []}
         self.assertEqual([row["word"] for row in pools["entries"]], [branch, branch + 1])
@@ -200,6 +215,92 @@ class BakedLookupTests(unittest.TestCase):
         key, feature = binding("entries", {"word": address})
         self.assertEqual((key, feature), ("entries/9000000a", ("entries", 1, 0x90)))
         self.assertEqual(arm_symbol(symbol), key)
+
+
+class ShardedBindingsTests(unittest.TestCase):
+    def test_stock_plan_emits_balanced_translation_units_with_and_without_smp(self):
+        plan_path = PRESETS / "3m/scalar.json"
+        plan = json.loads(plan_path.read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "aarch64_operands.cpp"
+            command = [sys.executable, str(ROOT / "scripts/gen_operand_specializations.py"),
+                       "--guest", "aarch64", "--plan", str(plan_path), "--output", str(output)]
+            for budget, rows in (("budget", "entries"), ("partial-budget", "partials"),
+                                 ("pair-budget", "pairs"), ("sequence-budget", "sequences")):
+                command.extend((f"--{budget}", str(len(plan[rows]))))
+            subprocess.run(command, check=True, capture_output=True, text=True)
+            files = sorted(output.parent.glob("aarch64_operands_*.cpp"))
+            self.assertEqual([file.stem for file in files], [f"aarch64_operands_{i}" for i in range(8)])
+            index, header = output.read_text(), output.with_suffix(".h").read_text()
+            shards = [file.read_text() for file in files]
+
+        self.assertNotIn("BakedBinding<", index)
+        self.assertNotIn("GetBakedFusion<", index)
+        self.assertIn("namespace baked_arm_shared {", index)
+        definitions = re.findall(r"\b(Binding_\d+) =", "\n".join(shards))
+        self.assertCountEqual(definitions, re.findall(r"\b(Binding_\d+);", header))
+        self.assertEqual(len(set(definitions)), len(definitions))
+        self.assertEqual(set(definitions), set(re.findall(r"&baked_arm_bindings::(Binding_\d+)", index)))
+
+        for smp in (False, True):
+            weights = []
+            for shard in shards:
+                if not smp:
+                    shard = shard.partition("#if FIBERCPU_AARCH64_SMP")[0]
+                rows = re.findall(r"= (?:\{aarch64::BakedBinding|aarch64::GetBakedFusion)<([^>]+)>", shard)
+                words = [re.findall(r"0x([0-9a-f]{8})u", row) for row in rows]
+                weights.append(sum((2 if len(row) == 1 else 3 * len(row))
+                                   + 2 * sum(is_baked_transfer(int(word, 16)) for word in row) for row in words))
+            with self.subTest(smp=smp, weights=weights):
+                self.assertGreater(min(weights), 0)
+                self.assertLessEqual(max(weights), min(weights) * 1.05)
+        self.assertGreater(sum(s.count("#if FIBERCPU_AARCH64_SMP") for s in shards), 0)
+
+
+class SharedBakingFieldsTests(unittest.TestCase):
+    def test_python_keys_match_native_decoder(self):
+        compiler = shlex.split(os.environ.get("CXX", "c++"))
+        if not compiler or not shutil.which(compiler[0]):
+            self.skipTest("requires a native C++ compiler")
+        words = {
+            0x54fffffd, 0xdcffffeb,   # unallocated conditional branch and SIMD literal
+            0x9240fc62, 0xf85f8060,   # reserved logical immediate and unscaled load
+            0xf85f8460, 0xf2b579a0, 0x92401c62, 0xa9bf0460,
+            0x17ffffff, 0x97ffffff, 0x54ffffed, 0xb5ffffe9, 0xb7ffffe9,
+            0x70ffffea, 0xf0ffffea, 0x9cffffeb, 0xd8ffffec,
+            0xc85f7c41, 0xf8210040,   # exclusive and atomic operations
+        }
+        for path in PRESETS.glob("*/scalar.json"):
+            plan = json.loads(path.read_text())
+            words.update(row["word"] for row in plan["entries"])
+            words.update(plan["partials"])
+            words.update(row[field] for row in plan["pairs"] for field in ("first", "second"))
+            words.update(word for row in plan["sequences"] for word in row["words"])
+        words = sorted(words)
+        program = """
+#include <iostream>
+#include "aarch64/decoder.h"
+
+int main() {
+    using namespace fiberish::aarch64;
+    uint32_t word;
+    while (std::cin >> word) {
+        const auto op = detail::DecodeFields(word);
+        std::cout << detail::CanonicalizeBakedWord(op) << ' ' << PartialImmediateMask(op)
+                  << ' ' << IsBakedTransfer(op.kind) << '\\n';
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "baking_fields"
+            subprocess.run([*compiler, "-std=c++20", "-I", str(ROOT / "libfibercpu/src"),
+                            "-x", "c++", "-", "-o", str(executable)], input=program, text=True, check=True)
+            result = subprocess.check_output([str(executable)], input="\n".join(map(str, words)), text=True)
+        for word, row in zip(words, result.splitlines(), strict=True):
+            canonical, immediate, transfer = map(int, row.split())
+            self.assertEqual(
+                (canonicalize_baked_word(word), partial_shape(word), is_baked_transfer(word)),
+                (canonical, word & ~immediate if immediate else None, bool(transfer)), hex(word))
 
 
 class GrowthBudgetTests(unittest.TestCase):

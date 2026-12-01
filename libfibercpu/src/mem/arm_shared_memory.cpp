@@ -1,4 +1,4 @@
-#include "../mem/arm_shared_memory.h"
+#include "arm_shared_memory.h"
 
 #if FIBERCPU_AARCH64_SMP
 #include <algorithm>
