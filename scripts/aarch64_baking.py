@@ -7,6 +7,7 @@ from aarch64_baked_words import BAKING_FIELDS, canonicalize_baked_word, encoding
 
 
 BRANCH_ENCODINGS = {"BranchImmediate", "BranchCondition", "CompareBranch", "TestBranch", "BranchRegister"}
+ARM_CLASSES = ("entries", "partials", "pairs", "sequences")
 
 
 @lru_cache(maxsize=65536)
@@ -31,6 +32,61 @@ def is_branch(word):
 def pair_key(row):
     return (row.get("dynamic_mask", 0), canonicalize_baked_word(row["first"]),
             canonicalize_baked_word(row["second"]))
+
+
+def binding_key(kind, row):
+    if kind == "entries":
+        return canonicalize_baked_word(row["word"])
+    if kind == "partials":
+        return row
+    if kind == "pairs":
+        return pair_key(row)
+    return tuple(map(canonicalize_baked_word, row["words"]))
+
+
+def merge_arm_pools(pools, incumbent, partial=True):
+    """Offer incumbent bindings once without reserving space in the ranking."""
+    if (incumbent.get("architecture") != "aarch64" or incumbent.get("version") != 1 or
+            any(not isinstance(incumbent.get(kind), list) for kind in ARM_CLASSES)):
+        raise ValueError("expected an AArch64 version 1 baking plan with four binding lists")
+    merged = {}
+    for kind in ARM_CLASSES:
+        if not partial and kind == "partials":
+            merged[kind] = []
+            continue
+        rows = {binding_key(kind, row): row for row in pools[kind]}
+        for row in incumbent[kind]:
+            if not partial and kind == "pairs" and row.get("dynamic_mask"):
+                continue
+            # Older plan counts use a different corpus and scale. Prefer
+            # the observed count wherever the new pool already has the key.
+            rows.setdefault(binding_key(kind, row), row if kind == "partials" else dict(row, count=1))
+        merged[kind] = list(rows.values())
+    return merged
+
+
+def uses_generic_compare_branch(first, second):
+    """Match LowerCompareBranch's unshifted CMP and ordinary B.cond."""
+    if second & 0xff000010 != 0x54000000 or second & 15 >= 14:
+        return False
+    if first & 0x7f80001f == 0x7100001f:
+        return True
+    # CMP (shifted register) requires shift 0 and a valid shift kind.
+    return first & 0x7f20fc1f == 0x6b00001f and (first >> 22) & 3 != 3
+
+
+def register_shape_group(kind, row):
+    """Identify equivalent AND-immediate/CMP-immediate register dataflow."""
+    if kind != "pairs":
+        return None
+    mask, first, second = pair_key(row)
+    if ((first ^ second) & 0x80000000 or first & 0x7f800000 != 0x12000000 or
+            second & 0x7f80001f != 0x7100001f):
+        return None
+    dst, src = first & 31, (first >> 5) & 31
+    if dst == 31 or src == 31 or (second >> 5) & 31 != dst:
+        return None
+    return mask, first & ~0x3ff, second & ~0x3e0, src == dst
 
 
 def pair_shapes(first, second):

@@ -232,6 +232,21 @@ python3 scripts/train_nested_presets.py --config training.json --guest aarch64 -
 ```
 
 The stock plans use the same GNU training workloads on both guests. Node and grep were held out.
+Use `--aarch64-incumbent-plan path/to/scalar.json` to include the installed
+plan in an AArch64 retraining run. Its bindings compete with discoveries in
+the same nested ranking. Matching discoveries retain the new corpus's counts.
+Replay credits the built-in unshifted `CMP + B.cond` fusion before considering
+scalar bindings. That dispatch saving belongs to the generic baseline.
+Close scores favor candidates with cross-family support and underrepresented
+`AND immediate + CMP immediate` register dataflow shapes. The trainer emits
+version 1 plans for the existing runtime resolver.
+
+Compare the new prefix against the installed library using the measured
+native text of both builds. Use `--reference-library` with the holdout
+evaluator and reserve whole families before ranking. When one Node workload
+is used for training, a different Node workload measures transfer within
+that family.
+
 Scalar partials keep the registers, operation, width, and addressing mode
 fixed. They read the decoded ADD/SUB immediate, unsigned or pre/post-indexed
 load/store offset, paired load/store offset, move-wide value, or logical

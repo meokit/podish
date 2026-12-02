@@ -42,6 +42,12 @@ class JointRankTests(unittest.TestCase):
         self.assertEqual(order(c)[0], 1)
         self.assertEqual(order(joint_rank(replay, [1, 1], [1], risk=0))[0], 0)
 
+    def test_near_tied_register_variants_favor_unrepresented_shapes(self):
+        replay = profile([2., 1., 1.], [{((0,),): 1., ((1,),): 1., ((2,),): 1.}])
+        replay.shape_groups = ["and/cmp", "and/cmp", "load/cmp"]
+        self.assertEqual(order(joint_rank(replay, [1, 1, 1], [2]))[:2], [0, 2])
+        self.assertEqual(order(joint_rank(replay, [1, 1, 1], [2], risk=0))[:2], [0, 1])
+
     def test_empirical_coverage_deduplicates_shared_contexts(self):
         hist = {((0, 2), (1, 2)): .5}
         replay = profile([1, 1, 1], [hist, hist], kinds=['exact', 'exact', 'partials'])

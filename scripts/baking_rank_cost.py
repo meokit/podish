@@ -165,7 +165,7 @@ def fingerprint(build):
 
 
 UINT = re.compile(r"Lj(\d+)E")
-BAKED_ARM = re.compile(r"10BakedLogicILj\d+EL(?:b([01])|j(\d+))EJ((?:Lj\d+E)+)")
+BAKED_ARM = re.compile(r"10BakedLogicI(?:Lb[01]E)?Lj\d+EL(?:b([01])|j(\d+))EJ((?:Lj\d+E)+)")
 PROFILE = re.compile(r"13baked_operand\d+(\w+?)INS_11OperandSpec(7Profile|14PartialProfile)IXtlNS_19DecodedOperandShapeE((?:Lj\d+E)+)EELj\d+E")
 MODRM = re.compile(r'ZNS_(?:2op)?\d+(Op\w+?)EP.*?9WithModRMI\w*?9SlotBoundILj(\d+)ELb[01]EEELh(\d+)E')
 CLONE = re.compile(r"OperandClone_(\d+)_(SuperOpcode_\w+?)EP")

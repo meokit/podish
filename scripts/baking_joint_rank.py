@@ -5,7 +5,7 @@ from collections import defaultdict, deque
 from heapq import heapify, heappop, heappush
 from math import fsum, isfinite, log2
 
-from baking_replay import SPECIFICITY
+from baking_replay import ARM_COMPARE_FALLBACK, SPECIFICITY
 
 
 def _robust(gains, risk):
@@ -25,6 +25,7 @@ class _Index:
         self.widths = replay.widths
         self.families = replay.families
         self.risk = risk
+        self.shape_groups = getattr(replay, "shape_groups", None)
         n = len(costs)
         kinds = [replay.classes[k] for k, _ in replay.rows]
         self.children = defaultdict(list)
@@ -40,6 +41,7 @@ class _Index:
                 layouts[layout].append((family, weight))
         self.lengths = []
         self.weights = []
+        self.fallbacks = []
         self.postings = [[] for _ in costs]
         contexts = [set() for _ in costs]
         operands = [set() for _ in costs]
@@ -49,10 +51,14 @@ class _Index:
             self.weights.append(weights)
             # Exact IDs are stable across families. Similar neighbouring encoded
             # instructions give one context even when several binaries hit libc.
-            signatures = [next((i for i in slot if exact[i]), -1) for slot in layout]
+            signatures = [next((i for i in slot if i >= 0 and exact[i]), -1) for slot in layout]
             changes = defaultdict(list)
+            fallbacks = []
             for pos, options in enumerate(layout):
                 for priority, i in enumerate(options):
+                    if i == ARM_COMPARE_FALLBACK:
+                        fallbacks.append((pos, priority))
+                        continue
                     changes[i].append((pos, priority))
                     if len(operands[i]) < 32 and signatures[pos] >= 0:
                         operands[i].add(signatures[pos])
@@ -63,6 +69,7 @@ class _Index:
                         contexts[i].add((left, right))
             for i, edits in changes.items():
                 self.postings[i].append((block, edits))
+            self.fallbacks.append(fallbacks)
 
         self.evidence = []
         self.credits = []
@@ -94,8 +101,27 @@ class _State:
         self.dispatch = [[-1] * n for n in index.lengths]
         self.priority = [[len(index.costs) + 1] * n for n in index.lengths]
         self.values = [0.] * len(index.lengths)
+        for block, fallbacks in enumerate(index.fallbacks):
+            self.values[block] = len(fallbacks)
+            for pos, priority in fallbacks:
+                self.dispatch[block][pos] = ARM_COMPARE_FALLBACK
+                self.priority[block][pos] = priority
+        self.admitted_shapes = set()
         self.calls = 0
         self.block_visits = 0
+
+    def density(self, candidate, gains, cost):
+        index = self.index
+        density = _robust(gains, index.risk) / cost
+        if density <= 0 or index.shape_groups is None or not index.risk:
+            return density
+        # Keep the byte-weighted marginal score dominant. A small adjustment
+        # favors similar scores with broader support and new register dataflow.
+        strongest = max(gains)
+        shared = sum(gain >= .05 * strongest for gain in gains) >= 2
+        shape = index.shape_groups[candidate]
+        new_shape = shape is not None and shape not in self.admitted_shapes
+        return density * (1 + .02 * index.risk * (shared + new_shape))
 
     def change(self, group, commit=False):
         idx = self.index
@@ -119,7 +145,10 @@ class _State:
             total = 0.
             while pos < len(slots):
                 i = slots[pos]
-                if i < 0:
+                if i == ARM_COMPARE_FALLBACK:
+                    total += 1
+                    pos += 2
+                elif i < 0:
                     pos += 1
                 else:
                     total += idx.credits[i]
@@ -136,6 +165,8 @@ class _State:
         if commit:
             for i in group:
                 self.chosen[i] = 1
+                if idx.shape_groups is not None and idx.shape_groups[i] is not None:
+                    self.admitted_shapes.add(idx.shape_groups[i])
         return gains
 
 
@@ -145,15 +176,16 @@ def _greedy(index, budgets, depth):
     # bounds. Refresh all remaining keys at the byte checkpoints below.
     state = _State(index)
     initial = []
-    group_values = []
+    scores = []
     n = len(index.costs)
     empty = state.chosen
     for i in range(n):
-        value = _robust(state.change((i,)), index.risk)
-        initial.append(value)
+        gains = state.change((i,))
+        initial.append(_robust(gains, index.risk))
         group = index.group(empty, i)
-        group_values.append(value if len(group) == 1 else _robust(state.change(group), index.risk))
-    scores = []
+        cost = sum(index.costs[j] for j in group)
+        scores.append(state.density(i, gains if len(group) == 1 else state.change(group), cost)
+                      if cost <= budgets[-1] else 0.)
     queue = []
 
     def price(i):
@@ -161,7 +193,7 @@ def _greedy(index, budgets, depth):
         cost = sum(index.costs[j] for j in group)
         if cost > budgets[-1]:
             return 0.
-        return _robust(state.change(group), index.risk) / cost
+        return state.density(i, state.change(group), cost)
 
     def refresh():
         queue.clear()
@@ -172,10 +204,7 @@ def _greedy(index, budgets, depth):
                 queue.append((-density, i, stamp))
         heapify(queue)
 
-    for i in range(n):
-        cost = sum(index.costs[j] for j in index.group(empty, i))
-        density = group_values[i] / cost if cost <= budgets[-1] else 0.
-        scores.append(density)
+    for i, density in enumerate(scores):
         queue.append((-density, i, 0))
     heapify(queue)
     stamp = 0

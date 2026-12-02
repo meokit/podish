@@ -19,7 +19,7 @@ from baking_rank_builds import materialize
 from baking_rank_cost import PRIORS, rank_costs
 from baking_replay import Replay
 from check_native_text_budget import native_text_size
-from aarch64_baking import pair_key, partial_pairs, partial_words
+from aarch64_baking import ARM_CLASSES, merge_arm_pools, pair_key, partial_pairs, partial_words
 from nested_baking_candidates import PARTIAL_FIELDS, build_pools, modrm_key, write_plans
 from nested_baking_workloads import (
     benchmark_lock, digest, file_digest, read_json, run_workloads, split_families, stage_cli, write_json,
@@ -31,7 +31,6 @@ REPO = Path(__file__).resolve().parents[1]
 MIB = 1 << 20
 TIERS = (1.5, 3, 10)
 CLASSES = ("modrm", "policies", "exact", "fusion")
-ARM_CLASSES = ("entries", "partials", "pairs", "sequences")
 
 
 def command(argv, path, timeout=600):
@@ -432,6 +431,8 @@ def train_aarch64(cfg, root, jobs, max_builds, partial, config_hash):
         # Keep one ranking of residual shapes so larger tiers can retain the smaller prefixes.
         pools["partials"] = arm_partial_pool(pools["entries"], 128, partial_budget)
         pools["pairs"].extend(partial_pairs(profiles.values(), families, pair_budget))
+        if incumbent := cfg.get("arm_incumbent"):
+            pools = merge_arm_pools(pools, incumbent, partial)
         write_json(pool_file, pools)
     write_json(meta_file, provenance)
     ranked_presets(cfg, root, jobs, max_builds, read_json(pool_file), provenance, profiles, aarch64=True)
@@ -464,7 +465,8 @@ def ranked_presets(cfg, root, jobs, max_builds, pools, provenance, source, aarch
     reference = cfg.pop("_capture_baseline", None) or setup_build(cfg, root, jobs, "baseline")
     base_text = text_size(cfg, reference)
     classes = ARM_CLASSES if aarch64 else (*CLASSES, *(k for k in PARTIAL_FIELDS if k in pools))
-    replay = Replay(classes, pools, cfg["workloads"], source, aarch64)
+    replay = Replay(classes, pools, cfg["workloads"], source, aarch64,
+                    model_arm_fallbacks=aarch64 and "arm_incumbent" in cfg)
     rank_path = root / "ranking.json"
     pools_sha = file_digest(root / "pools.json")
     if rank_path.exists():
@@ -584,6 +586,8 @@ def main():
     parser.add_argument("--holdout-family", action="append", default=[],
                         help="Reserve a software family in addition to manifest holdouts (repeatable)")
     parser.add_argument("--capture-source", type=Path, help="Reuse verified captures from a prior trainer output")
+    parser.add_argument("--aarch64-incumbent-plan", type=Path,
+                        help="Re-rank an installed AArch64 plan alongside discoveries and account for built-in compare fusions")
     parser.add_argument("--partial-operands", action=argparse.BooleanOptionalAction, default=True,
                         help="Include scalar forms with dynamic displacement or immediate (default)")
     parser.add_argument("--jobs", type=int, default=14, help="Parallel compiler jobs per candidate")
@@ -597,6 +601,12 @@ def main():
         cfg, config_hash = load_training_config(args.config)
         configurations = guest_configs(cfg, args.guest)
         training, reserved = split_families(cfg["workloads"], args.holdout_family)
+        incumbent = None
+        if args.aarch64_incumbent_plan:
+            if not any(config["guest"] == "aarch64" for config in configurations):
+                raise ValueError("--aarch64-incumbent-plan requires an AArch64 training run")
+            incumbent = read_json(args.aarch64_incumbent_plan)
+            merge_arm_pools({kind: [] for kind in ARM_CLASSES}, incumbent, args.partial_operands)
         if type(cfg.get("final_repeats", 3)) is not int or cfg.get("final_repeats", 3) < 1:
             raise ValueError("final_repeats must be a positive integer")
     except (OSError, ValueError) as error:
@@ -613,6 +623,9 @@ def main():
         config["search"] = dict(algorithm=args.algorithm, depth=args.search_depth, guest=guest,
                                 risk=args.risk, min_family_ratio=args.min_family_ratio,
                                 train_cases=training, holdout_cases=reserved)
+        if guest == "aarch64" and incumbent is not None:
+            config["arm_incumbent"] = incumbent
+            config["search"]["aarch64_incumbent_sha256"] = digest(json.dumps(incumbent, sort_keys=True).encode())
         config["rank_only"] = args.rank_only
         if args.rank_cost_cache:
             cache = args.rank_cost_cache.resolve()

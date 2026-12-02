@@ -31,6 +31,11 @@ class StaticCostTests(unittest.TestCase):
             cost.arm_symbol("15DispatchWrapperIXadL_ZN7fiberish7aarch646detail10BakedLogicILj1ELj1EJLj13EEEE"),
             cost.binding("partials", 13)[0],
         )
+        for shared in (0, 1):
+            self.assertEqual(
+                cost.arm_symbol(f"15DispatchWrapperIXadL_ZN8fiberish7aarch646detail10BakedLogicILb{shared}ELj1ELj3EJLj5ELj7EEEE"),
+                cost.binding("pairs", {"first": 5, "second": 7, "dynamic_mask": 3})[0],
+            )
         self.assertIsNone(cost.arm_symbol("12BakedExact"))
         self.assertIsNone(cost.arm_symbol("RunBlock"))
         self.assertIsNone(cost.arm_symbol("10BakedLogicILj1ELb1EJLj13EEE"))

@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aarch64_baked_words import canonicalize_baked_word, is_baked_transfer
-from aarch64_baking import partial_pairs, partial_shape
+from aarch64_baking import merge_arm_pools, partial_pairs, partial_shape, register_shape_group
 from baking_rank_cost import arm_symbol, binding
 from baking_replay import arm_layouts
 from gen_operand_specializations import generate_aarch64
@@ -22,6 +22,34 @@ from train_nested_presets import (
 
 ROOT = Path(__file__).resolve().parents[2]
 PRESETS = ROOT / "libfibercpu/presets/aarch64"
+
+
+class UnifiedPoolTests(unittest.TestCase):
+    def test_incumbent_uses_canonical_identity_and_fresh_observation(self):
+        discovery = {kind: [] for kind in ARM_CLASSES}
+        discovery["entries"] = [{"word": 0x14000000, "count": 27}]
+        incumbent = {kind: [] for kind in ARM_CLASSES}
+        incumbent.update(version=1, architecture="aarch64")
+        incumbent["entries"] = [{"word": 0x14000001, "count": 999}, {"word": 0x91000400, "count": 999}]
+        incumbent["partials"] = [0x91000000]
+        incumbent["pairs"] = [{"first": 0x91000000, "second": 0x14000000, "dynamic_mask": 1, "count": 5}]
+
+        merged = merge_arm_pools(discovery, incumbent, partial=False)
+        self.assertEqual(merged["entries"], discovery["entries"] + [{"word": 0x91000400, "count": 1}])
+        self.assertEqual(merged["partials"], [])
+        self.assertEqual(merged["pairs"], [])
+
+    def test_register_shape_preserves_aliasing_and_zero_register(self):
+        def pair(dst, src, compared):
+            return {"first": 0x12000000 | (src << 5) | dst,
+                    "second": 0x7100001f | (compared << 5), "dynamic_mask": 3}
+
+        inplace = register_shape_group("pairs", pair(0, 0, 0))
+        self.assertIsNotNone(inplace)
+        self.assertEqual(inplace, register_shape_group("pairs", pair(2, 2, 2)))
+        self.assertNotEqual(inplace, register_shape_group("pairs", pair(2, 1, 2)))
+        self.assertIsNone(register_shape_group("pairs", pair(2, 2, 1)))
+        self.assertIsNone(register_shape_group("pairs", pair(2, 31, 2)))
 
 
 class SharedWorkloadTests(unittest.TestCase):

@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from baking_replay import Replay, arm_layouts
+from baking_joint_rank import joint_rank
+from baking_replay import ARM_COMPARE_FALLBACK, Replay, arm_layouts
 from gen_instruction_catalog import read_catalog
 from operand_specialization_data import Operand, training_handlers
 
@@ -80,6 +81,24 @@ class CrossGuestReplayTests(unittest.TestCase):
 
 
 class ArmPartialReplayTests(unittest.TestCase):
+    def test_builtin_compare_fusion_is_always_available_behind_baked_fusions(self):
+        add, cmp, bne = 0x91000400, 0xf100041f, 0x54000041
+        pools = {"entries": [{"word": cmp}], "partials": [],
+                 "pairs": [{"first": cmp, "second": bne}],
+                 "sequences": [{"words": [add, cmp, bne]}]}
+        cases = [{"id": "arm"}]
+        profiles = {"arm": {"version": 2, "blocks": [{"words": [add, cmp, bne], "count": 10}]}}
+        replay = Replay(tuple(pools), pools, cases, profiles, True, model_arm_fallbacks=True)
+        positions, = replay.layouts[0]
+        self.assertEqual(positions[1], (1, ARM_COMPARE_FALLBACK, 0))
+        for selected in (set(), {0}, {1}, {0, 1}):
+            self.assertAlmostEqual(replay.score(selected), 0)
+        self.assertAlmostEqual(replay.score({2}), 1 / 3)
+        ranking = joint_rank(replay, [1, 1, 1], [1, 3], risk=0)
+        self.assertEqual(ranking["cuts"], [1, 1])
+        self.assertEqual(ranking["entries"][0]["id"], 2)
+        self.assertAlmostEqual(ranking["stats"]["tier_values"][0], 1 / 3)
+
     def test_pair_masks_follow_exact_fusions_and_precede_scalar_bindings(self):
         first, second = 0x91000063, 0xb9400062  # add x3, x3, #imm; ldr w2, [x3, #imm]
         add, load = first | (1 << 10), second | (5 << 10)

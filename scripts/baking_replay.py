@@ -4,11 +4,14 @@ from collections import Counter, defaultdict
 from math import fsum
 
 from aarch64_baked_words import canonicalize_baked_word
-from aarch64_baking import pair_key, pair_shapes, partial_shape
+from aarch64_baking import pair_key, pair_shapes, partial_shape, register_shape_group, uses_generic_compare_branch
 from nested_baking_candidates import modrm_key
 
 
-def arm_layouts(pools, ids, cases, profiles):
+ARM_COMPARE_FALLBACK = -2
+
+
+def arm_layouts(pools, ids, cases, profiles, *, model_fallbacks=False):
     exact = {canonicalize_baked_word(row["word"]): i for row, i in zip(pools["entries"], ids["entries"], strict=True)}
     partial = dict(zip(pools["partials"], ids["partials"], strict=True))
     # The native resolver tries the longest sequence at each dispatch, then the pair.
@@ -49,6 +52,8 @@ def arm_layouts(pools, ids, cases, profiles):
                     for key in pair_shapes(word, words[start + 1]):
                         if key in masked_pairs:
                             matches.append(masked_pairs[key])
+                if model_fallbacks and start + 1 < len(words) and uses_generic_compare_branch(word, words[start + 1]):
+                    matches.append(ARM_COMPARE_FALLBACK)
                 if word in exact:
                     matches.append(exact[word])
                 shape = partial_shape(word)
@@ -66,7 +71,7 @@ SPECIFICITY = {"modrm": .0, "policies": .25, "exact": 1., "entries": 1.,
 
 
 class Replay:
-    def __init__(self, classes, pools, cases, source, aarch64):
+    def __init__(self, classes, pools, cases, source, aarch64, *, model_arm_fallbacks=False):
         self.classes = classes
         self.pools = pools
         self.ids = {}
@@ -74,6 +79,7 @@ class Replay:
         self.widths = []
         self.parents = []
         self.units = []
+        self.shape_groups = [] if aarch64 and model_arm_fallbacks else None
         parent_ids = {}
         for kind, name in enumerate(classes):
             ids = self.ids[name] = []
@@ -88,9 +94,11 @@ class Replay:
                          2 if name == "pairs" else row["width"] if name == "fusion" else 1)
                 self.widths.append(width)
                 self.units.append(SCALAR_CREDIT.get(name, width - 1))
+                if self.shape_groups is not None:
+                    self.shape_groups.append(register_shape_group(name, row))
 
         if aarch64:
-            stream = arm_layouts(pools, self.ids, cases, source)
+            stream = arm_layouts(pools, self.ids, cases, source, model_fallbacks=model_arm_fallbacks)
         else:
             from baking_replay_i386 import layouts
             stream = layouts(pools, self.ids, cases, source)
@@ -120,9 +128,15 @@ class Replay:
         for family, histogram in zip(self.families, self.layouts, strict=True):
             gain = 0.
             for positions, weight in histogram.items():
+                if self.shape_groups is not None:
+                    gain -= sum(ARM_COMPARE_FALLBACK in options for options in positions) * weight
                 cursor = 0
                 while cursor < len(positions):
                     for index in positions[cursor]:
+                        if index == ARM_COMPARE_FALLBACK:
+                            gain += weight
+                            cursor += 2
+                            break
                         if index in selected:
                             gain += self.units[index] * weight
                             cursor += self.widths[index]
