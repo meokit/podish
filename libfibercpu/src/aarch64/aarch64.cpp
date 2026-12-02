@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -194,22 +195,6 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
     CommitDispatchState(state, target_pc, flags_cache A64_HANDLER_PIN_ARGS);
     frame.exit = {};
     return instr_limit;
-}
-
-FIBERCPU_COLD_NOINLINE
-FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveIndirectBranchTarget(A64_HANDLER_PARAMS) {
-    auto& frame = *state.active_run;
-    const auto target_pc = frame.exit_target;
-    const BasicBlock* target;
-    if (const auto entry = TryChainBlock<ChainProbe::IndirectCache>(state, target, 0, target_pc, instr_limit)) {
-        ATTR_MUSTTAIL return entry(state, target->FirstOp(), instr_limit A64_UTLB_ARGS,
-                                   flags_cache A64_HANDLER_PIN_ARGS);
-    }
-
-    const auto& branch = GetExtraOperands(*current);
-    auto& link = target_pc == branch.primary + 4 ? current->NextOp<true>()->payload : branch.secondary;
-    frame.SetExitLink(&link, true);
-    ATTR_MUSTTAIL return ResolveBranchTargetSlow(A64_HANDLER_ARGS);
 }
 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitBlock(A64_HANDLER_PARAMS) {
@@ -528,7 +513,18 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
     unsigned slot_count = 0;
     constexpr unsigned fallthrough_limit = 3;
     unsigned continued_branches = 0;
+#if FIBERCPU_AARCH64_JIT
+    const bool retain_region_context = memory.retain_region_context;
+#else
+    constexpr bool retain_region_context = false;
+#endif
 #if FIBERCPU_AARCH64_TAIL_DISPATCH
+    const bool allow_compact =
+#if FIBERCPU_AARCH64_JIT
+        !retain_region_context && !memory.track_jit_entries;
+#else
+        true;
+#endif
     uint32_t bcond_mask = 0;
 #endif
     while (count < limit) {
@@ -547,7 +543,7 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
         BindBlockOperands(slot.op, pc + ordinal * 4);
         if (!slot.can_follow) {
 #if FIBERCPU_AARCH64_TAIL_DISPATCH
-            if (slot.op.kind == Kind::BranchCondition && slot.op.shift < ConditionalBranchCount)
+            if (allow_compact && slot.op.kind == Kind::BranchCondition && slot.op.shift < ConditionalBranchCount)
                 bcond_mask |= uint32_t{1} << (slot_count - 1);
 #endif
             if (!IsConditionalBranch(slot.op.kind) || continued_branches == fallthrough_limit) break;
@@ -557,10 +553,27 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
 
     uint32_t dead = 0;
 #if !defined(FIBERCPU_AARCH64_DFE) || FIBERCPU_AARCH64_DFE
-    uint32_t live = FlagMask;
-    for (unsigned i = slot_count; i-- > 0;) {
-        const auto& slot = decoded[i];
-        if (!slot.nop && OmitNZCV(slot.op, live)) dead |= uint32_t{1} << i;
+    bool analyze_flags = true;
+#if FIBERCPU_AARCH64_JIT
+    if (memory.track_jit_entries && !retain_region_context && !profile.resolve && !profile.resolve_pair &&
+        !profile.resolve_partial_pair && !profile.resolve_sequence) {
+        static const bool quick_decode = [] {
+            if (const auto* value = std::getenv("FIBERCPU_ARM_FAST_QUICK_DECODE")) return std::strcmp(value, "1") == 0;
+#if FIBERCPU_AARCH64_JIT_X64 || FIBERCPU_AARCH64_WASM_JIT
+            return false;
+#else
+            return true;
+#endif
+        }();
+        analyze_flags = !quick_decode;
+    }
+#endif
+    if (analyze_flags) {
+        uint32_t live = FlagMask;
+        for (unsigned i = slot_count; i-- > 0;) {
+            const auto& slot = decoded[i];
+            if (!slot.nop && OmitNZCV(slot.op, live)) dead |= uint32_t{1} << i;
+        }
     }
 #endif
     std::array<uint32_t, BlockMax> instructions;
@@ -617,11 +630,6 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
         units += 1 + slot.Has(HasDataSlot);
     }
 
-#if FIBERCPU_AARCH64_JIT
-    const bool retain_region_context = memory.retain_region_context;
-#else
-    const bool retain_region_context = false;
-#endif
     const bool has_sentinel = decoded[slot_count - 1].op.kind != Kind::BranchImmediate;
     const auto store = [&]<bool compact>(uint32_t selected = 0) -> const BasicBlock* {
         const unsigned stored_units = units - (compact ? std::popcount(selected) : 0);
@@ -668,11 +676,7 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
 
 #if FIBERCPU_AARCH64_TAIL_DISPATCH
     // The emitter uses the wide branch layout and observes entries via links.
-    if (bcond_mask
-#if FIBERCPU_AARCH64_JIT
-        && !retain_region_context && !memory.track_jit_entries
-#endif
-    ) {
+    if (bcond_mask) {
         if (const auto selected = SelectIntraBlockConditions(bcond_mask, decoded.data(), slot_count, pc, count))
             return store.template operator()<true>(selected);
     }

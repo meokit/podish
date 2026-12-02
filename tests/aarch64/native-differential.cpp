@@ -217,7 +217,7 @@ public:
             detail::WriteLittle(page_.data() + i * 12 + 8, 0x17fffffeu); // b to the instruction under test
         }
         using namespace std::string_view_literals;
-        constexpr auto options = "JitMode=exact\0JitHotThreshold=1\0"sv;
+        constexpr auto options = "JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0"sv;
         char error[256]{};
         run_.reset(X86_CreateRun(options.data(), options.size(), error, sizeof(error)));
         if (!run_) {

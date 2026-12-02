@@ -15,6 +15,7 @@
 
 #if FIBERCPU_I386_NATIVE_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
 #include "jit/executable_arena.h"
+#include "jit/native_jit_pool.h"
 #endif
 
 using namespace fiberish;
@@ -80,9 +81,10 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
 
     // Keep only the final value of each key before validating values. This is
     // also how a start-time value overrides an option saved by run.
-    enum Key { BlockSize, ArenaSize, Mode, Threshold, ProfilePath, ProfileSamePage, ArmProfilePath, Count };
+    enum Key { BlockSize, ArenaSize, Mode, Threshold, Workers, ProfilePath, ProfileSamePage, ArmProfilePath, Count };
     constexpr std::string_view names[] = {
-        "BlockCacheSize",          "JitArenaSize",       "JitMode", "JitHotThreshold", "WeightedProfilePath",
+        "BlockCacheSize",          "JitArenaSize",       "JitMode",
+        "JitHotThreshold",         "JitWorkers",         "WeightedProfilePath",
         "WeightedProfileSamePage", "AArch64ProfilePath",
     };
     static_assert(std::size(names) == Count);
@@ -175,11 +177,28 @@ X86_RunContext* X86_CreateRun(const char* args, size_t size, char* error, size_t
 #if FIBERCPU_I386_NATIVE_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
     if (arena_bytes && !ExecutableArena::Shared(arena_bytes))
         return fail("JitArenaSize conflicts with the existing arena or could not be allocated");
+    unsigned workers = 2;
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_JIT_X64 && !FIBERCPU_AARCH64_WASM_JIT
+    if (options->jit_mode == JitMode::Exact) workers = 1;
+#endif
+    if (values[Workers] && (!ReadNumber(*values[Workers], workers) || workers > 16))
+        return fail("JitWorkers requires an integer in 0..16");
+    if (workers && (options->jit_mode == JitMode::Exact || options->jit_mode == JitMode::Region)) {
+        constexpr size_t default_budget = 64 * 1024 * 1024;
+        options->native_jit = NativeJitPool::Create(workers, arena_bytes ? arena_bytes : default_budget);
+        if (!options->native_jit) return fail("Could not create native JIT workers");
+    }
 #else
     if (arena_bytes) return fail("JitArenaSize requires an executable arena in this build");
+    if (values[Workers]) return fail("JitWorkers requires a native JIT build");
 #endif
     run->options = std::move(options);
     return run.release();
 }
 
-void X86_DestroyRun(X86_RunContext* run) { delete run; }
+void X86_DestroyRun(X86_RunContext* run) {
+#if FIBERCPU_I386_NATIVE_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
+    if (run && run->options->native_jit) run->options->native_jit->Stop();
+#endif
+    delete run;
+}

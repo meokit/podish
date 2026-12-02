@@ -168,7 +168,7 @@ struct alignas(16) BasicBlock {
     static constexpr size_t MaxRegionMembers = 24;
     static const BasicBlock Invalid;
 
-    enum : uint8_t { HasSentinelFlag = 1, HasInlineWordsFlag = 2, FastJitFlag = 4 };
+    enum : uint8_t { HasSentinelFlag = 1, HasInlineWordsFlag = 2, FastJitFlag = 4, NativeJitEligibleFlag = 8 };
 
     BasicBlockHeader header;
     const uint8_t* executable_page = nullptr;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include "aarch64/aarch64.h"
@@ -14,6 +15,9 @@
 #include "state.h"
 #if FIBERCPU_AARCH64_JIT
 #include "jit/arm_direct_jit.h"
+#if !FIBERCPU_AARCH64_WASM_JIT
+#include "jit/native_jit_pool.h"
+#endif
 #endif
 
 namespace fiberish {
@@ -251,12 +255,20 @@ struct ArmRoundPoll {
     const std::atomic<unsigned>* stop;
     unsigned stop_mask;
     const std::atomic<unsigned>* continuing = nullptr;
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+    const NativeJitPool* jit = nullptr;
+#endif
 
     [[nodiscard]] bool InitialPeersFinished() const {
         return continuing && continuing->load(std::memory_order_relaxed) == 0;
     }
 
-    [[nodiscard]] bool StopRequested() const { return (stop->load(std::memory_order_relaxed) & stop_mask) != 0; }
+    [[nodiscard]] bool StopRequested() const {
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+        if (jit && jit->FlushRequested()) return true;
+#endif
+        return (stop->load(std::memory_order_relaxed) & stop_mask) != 0;
+    }
 
     static aarch64::Stop Check(void* context) {
         const auto& poll = *static_cast<ArmRoundPoll*>(context);
@@ -341,6 +353,9 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     profile.resolve_sequence = FindBakedArmSequence;
 #endif
     const auto& options = engine.mmu.code_cache().run_options;
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+    const auto* jit = options ? options->native_jit.get() : nullptr;
+#endif
     std::optional<ArmCapture> capture;
     if (options && options->arm_profile) {
         profile.context = &capture.emplace(options->arm_profile);
@@ -372,6 +387,31 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
         }
     }
 #endif
+#if FIBERCPU_AARCH64_JIT && FIBERCPU_AARCH64_BAKED
+    if (flat && options && options->jit_mode == JitMode::Exact && !options->arm_profile) {
+        enum class Baking { Full, NoSequences, NoFusions, None };
+        static const auto baking = [] {
+            const auto* value = std::getenv("FIBERCPU_ARM_FAST_BAKING");
+            if (!value) {
+#if FIBERCPU_AARCH64_JIT_X64 || FIBERCPU_AARCH64_WASM_JIT
+                return Baking::Full;
+#else
+                return Baking::None;
+#endif
+            }
+            if (std::strcmp(value, "no-sequences") == 0) return Baking::NoSequences;
+            if (std::strcmp(value, "no-fusions") == 0) return Baking::NoFusions;
+            if (std::strcmp(value, "none") == 0) return Baking::None;
+            return Baking::Full;
+        }();
+        if (baking >= Baking::NoSequences) profile.resolve_sequence = nullptr;
+        if (baking >= Baking::NoFusions) {
+            profile.resolve_pair = nullptr;
+            profile.resolve_partial_pair = nullptr;
+        }
+        if (baking == Baking::None) profile.resolve = nullptr;
+    }
+#endif
     uint64_t remaining = budget ? budget : UINT64_MAX;
 #if FIBERCPU_AARCH64_SMP
     uint64_t remaining_round = remaining;
@@ -384,10 +424,20 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
             stop_mask |= kGuestRoundServiceStop;
     }
     ArmRoundPoll round_poll{engine, stop, stop_mask};
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+    round_poll.jit = jit;
+#endif
     const auto poll_interval = shared_memory ? kArmRoundPollInterval : kArmSoloUrgentPollInterval;
     const aarch64::CooperativePoll stop_poll{poll_interval, &round_poll, ArmRoundPoll::Check};
 #endif
     while (engine.status == EmuStatus::Running && remaining && (!end_pc || cpu.pc != end_pc)) {
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+        if (jit) {
+            if (!step && jit->FlushRequested()) break;
+            engine.mmu.sync_native_jit_generation(jit->Generation());
+            if (flat) PublishArmDirectBlocks(engine);
+        }
+#endif
         if (engine.mmu.code_cache_flush_pending()) {
             engine.status = EmuStatus::CachePressure;
             break;
@@ -405,7 +455,13 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #if FIBERCPU_AARCH64_SMP
             if constexpr (Cooperative) return aarch64::RunCooperative(cpu, memory, remaining, profile, stop_poll);
 #endif
-            return aarch64::Run(cpu, memory, end_pc ? 1 : remaining, profile, mode);
+            auto slice = end_pc ? 1 : remaining;
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+            // Keep the ordinary interactive slice intact. The cap also
+            // gives unbounded API calls a chance to leave for a JIT flush.
+            if (jit) slice = std::min<uint64_t>(slice, 250000);
+#endif
+            return aarch64::Run(cpu, memory, slice, profile, mode);
         }();
         remaining -= std::min(remaining, result.executed);
 #if FIBERCPU_AARCH64_SMP

@@ -14,6 +14,7 @@ namespace fiberish {
 
 enum class JitMode { Off, Exact, Region, Profile };
 struct BlockCacheProfile;
+class NativeJitPool;
 
 struct ArmInstructionProfile {
     std::mutex mutex;
@@ -30,6 +31,7 @@ struct CpuRunOptions {
     std::optional<JitMode> jit_mode;
     std::optional<uint16_t> hot_threshold;
     std::shared_ptr<BlockCacheProfile> profile;
+    std::shared_ptr<NativeJitPool> native_jit;
 };
 
 }  // namespace fiberish

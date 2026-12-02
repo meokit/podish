@@ -24,6 +24,7 @@
 #include "i386/ops/builder_shift.h"
 #include "jit/block_recipe.h"
 #include "jit/executable_arena.h"
+#include "jit/native_jit_pool.h"
 #include "runtime_options.h"
 
 namespace fiberish {
@@ -975,6 +976,47 @@ struct NativeBlock {
     DecodedOp* continuation;
 };
 
+template <class Decode, class Install>
+NativeJitCode EmitPrefix(size_t size, Decode decode, Install install) {
+    EmissionError error;
+    CodeHolder code;
+    if (code.init(Environment::host()) != Error::kOk) return {};
+    code.set_error_handler(&error);
+    HostAssembler host(code);
+    size_t count = 0;
+    for (; count < size; ++count) {
+        DecodedInstruction decoded;
+        uint16_t opcode;
+        if (!decode(count, decoded, opcode)) return {};
+        if (!PrefixBuilder(host, decoded).Emit(opcode)) break;
+    }
+    if (count < 2 || !host.Supported()) return {};
+    host.Return();
+    if (error.failed || code.has_unresolved_fixups() || code.has_reloc_entries()) return {};
+    const auto& buffer = code.text_section()->buffer();
+    const auto entry = install(std::span<const uint8_t>{buffer.data(), buffer.size()});
+    return entry ? NativeJitCode{{reinterpret_cast<uintptr_t>(entry)}, {}, count} : NativeJitCode{};
+}
+
+struct PrefixInput {
+    struct Slot {
+        DecodedInstruction published;
+        size_t offset;
+    };
+    std::vector<Slot> slots;
+    std::vector<uint8_t> bytes;
+
+    std::string Key() const {
+        std::string key(1, 'x');
+        for (const auto& slot : slots) {
+            key.push_back(char(slot.published.len));
+            key.push_back(char(slot.published.meta.flags.no_flags));
+            key.append(reinterpret_cast<const char*>(bytes.data() + slot.offset), slot.published.len);
+        }
+        return key;
+    }
+};
+
 ATTR_PRESERVE_NONE int64_t EnterNativeBlock(EmuState* RESTRICT state, DecodedOp* RESTRICT op, int64_t instr_limit,
                                             mem::MicroTlbAbiWord utlb_tags, mem::MicroTlbAbiWord utlb_addend,
                                             uint32_t branch, uint64_t flags_cache FIBERCPU_PIN_PARAMS) {
@@ -988,14 +1030,23 @@ ATTR_PRESERVE_NONE int64_t EnterNativeBlock(EmuState* RESTRICT state, DecodedOp*
 
 }  // namespace
 
+constexpr uint16_t kI386NativeJitHotThreshold = 8;
+
 struct I386NativeJit {
+    struct Pending {
+        BasicBlock* block;
+        uint16_t revision;
+        std::shared_ptr<const NativeJitTicket> ticket;
+    };
+
     std::deque<NativeBlock> entries;
+    std::shared_ptr<NativeJitMailbox> mailbox;
+    std::vector<Pending> pending;
     std::unique_ptr<ExecutableArena::Region> slab;
     std::vector<std::unique_ptr<ExecutableArena::Region>> full_slabs;
     size_t used = 0;
 
-    NativeBody Install(const CodeHolder& code) {
-        const auto& buffer = code.text_section()->buffer();
+    uint8_t* Install(std::span<const uint8_t> buffer) {
         constexpr size_t slab_bytes = 64 * 1024;
         const size_t size = buffer.size();
         if (!size || size > slab_bytes) return nullptr;
@@ -1016,14 +1067,22 @@ struct I386NativeJit {
         }
         FlushJitInstructions(writable, executable, size);
         used += (size + 15) & ~size_t{15};
-        return reinterpret_cast<NativeBody>(executable);
+        return executable;
+    }
+
+    void Publish(BasicBlock& block, const NativeJitCode& code) {
+        auto body = reinterpret_cast<NativeBody>(code.entries.front());
+        const auto& entry = entries.emplace_back(body, block.LogicalOp(code.prefix_instructions));
+        block.SetNativeJitContext(&entry);
+        // Keep the decoded slots for the interpreter suffix and revalidation.
+        block.EntryHandler() = &EnterNativeBlock;
     }
 };
 
 uint16_t I386NativeJitHotThreshold(const EmuState& state) {
     const auto& options = state.mmu.code_cache().run_options;
     if (!options || (options->jit_mode != JitMode::Exact && options->jit_mode != JitMode::Region)) return 0;
-    return options->hot_threshold.value_or(8);
+    return options->hot_threshold.value_or(kI386NativeJitHotThreshold);
 }
 
 void CompileHotI386NativeBlock(EmuState& state, BasicBlock& block) {
@@ -1034,38 +1093,95 @@ void CompileHotI386NativeBlock(EmuState& state, BasicBlock& block) {
     }
     if (!block_recipe::CanPromoteBlock(state, block)) return;
     auto& cache = state.mmu.code_cache();
-    const auto generation = cache.generation;
     const auto revision = block.invalidation_revision;
-
-    EmissionError error;
-    CodeHolder code;
-    if (code.init(Environment::host()) != Error::kOk) return;
-    code.set_error_handler(&error);
-    HostAssembler host(code);
-
-    size_t count = 0;
-    for (; count < block.inst_count(); ++count) {
-        if (!block.UnfusedTrainingId(count)) break;
-        DecodedInstruction decoded;
-        uint16_t opcode;
-        if (!RedecodeGenericInstruction(&state, block.ReadOp(count), decoded, &opcode)) return;
-        if (!PrefixBuilder(host, decoded).Emit(opcode)) break;
-    }
-    if (count < 2 || !host.Supported() || &state.mmu.code_cache() != &cache || cache.generation != generation ||
-        block.invalidation_revision != revision || !block_recipe::CanPromoteBlock(state, block))
-        return;
-    host.Return();
-    if (error.failed || code.has_unresolved_fixups() || code.has_reloc_entries()) return;
+    const auto generation = cache.generation;
+    size_t size = 0;
+    while (size < block.inst_count() && block.UnfusedTrainingId(size)) ++size;
+    if (size < 2) return;
 
     auto& jit = cache.i386_native_jit;
     if (!jit) jit = std::make_shared<I386NativeJit>();
-    const auto body = jit->Install(code);
-    if (!body) return;
-    const auto& entry = jit->entries.emplace_back(body, block.LogicalOp(count));
-    block.SetNativeJitContext(&entry);
-    // This prefix has no replay exits. Keep the published slots available to
-    // interpreter dispatch and decoded block revalidation.
-    block.EntryHandler() = &EnterNativeBlock;
+    if (const auto& options = cache.run_options; options && options->native_jit) {
+        constexpr uint16_t retry_hot_count = 64;
+        if (!options->native_jit->CanSubmit() || jit->pending.size() >= 128) {
+            block.chain.jit_hot_count = retry_hot_count;
+            return;
+        }
+        auto input = std::make_shared<PrefixInput>();
+        input->slots.reserve(size);
+        for (size_t i = 0; i < size; ++i) {
+            const auto op = block.ReadOp(i);
+            const auto offset = input->bytes.size();
+            input->bytes.resize(offset + op.len);
+            if (!CopyDecodedInstructionBytes(&state, op, std::span(input->bytes).subspan(offset))) return;
+            input->slots.push_back({op, offset});
+        }
+        if (&state.mmu.code_cache() != &cache || cache.generation != generation ||
+            revision != block.invalidation_revision || !block_recipe::CanPromoteBlock(state, block))
+            return;
+        if (!jit->mailbox) jit->mailbox = std::make_shared<NativeJitMailbox>();
+        auto ticket = options->native_jit->Submit(
+            [input] {
+                return NativeJitPlan{input->Key(), [input](NativeJitCodeWriter& writer) {
+                                         return EmitPrefix(
+                                             input->slots.size(),
+                                             [&](size_t i, DecodedInstruction& decoded, uint16_t& opcode) {
+                                                 const auto& slot = input->slots[i];
+                                                 return RedecodeGenericInstruction(
+                                                     std::span(input->bytes).subspan(slot.offset, slot.published.len),
+                                                     slot.published, decoded, &opcode);
+                                             },
+                                             [&](std::span<const uint8_t> bytes) { return writer.Install(bytes); });
+                                     }};
+            },
+            jit->mailbox);
+        if (ticket)
+            jit->pending.push_back({&block, revision, std::move(ticket)});
+        else
+            block.chain.jit_hot_count = retry_hot_count;
+        return;
+    }
+
+    const auto code = EmitPrefix(
+        size,
+        [&](size_t i, DecodedInstruction& decoded, uint16_t& opcode) {
+            return RedecodeGenericInstruction(&state, block.ReadOp(i), decoded, &opcode);
+        },
+        [&](std::span<const uint8_t> bytes) -> uint8_t* {
+            if (&state.mmu.code_cache() != &cache || cache.generation != generation ||
+                block.invalidation_revision != revision || !block_recipe::CanPromoteBlock(state, block))
+                return nullptr;
+            return jit->Install(bytes);
+        });
+    if (!code.entries.empty()) jit->Publish(block, code);
+}
+
+void RetireI386NativeJit(mem::CodeCacheState& cache) {
+    if (!cache.i386_native_jit) return;
+    const auto threshold = cache.run_options->hot_threshold.value_or(kI386NativeJitHotThreshold);
+    for (auto* block : cache.all_blocks) {
+        if (!block->chain.has_native_jit_context) continue;
+        if (block->NativeJitContext()) {
+            block->EntryHandler() = block->FirstOp()->handler;
+            block->SetNativeJitContext(nullptr);
+        }
+        if (block->IsValid() && block->entry == block->FirstOp()->handler) block->chain.jit_hot_count = threshold;
+    }
+    cache.i386_native_jit.reset();
+}
+
+void PublishI386NativeBlocks(EmuState& state) {
+    if (state.mmu.code_cache_flush_pending()) return;
+    const auto& jit = state.mmu.code_cache().i386_native_jit;
+    if (!jit || !jit->mailbox || !jit->mailbox->ready.exchange(false, std::memory_order_acq_rel)) return;
+    std::erase_if(jit->pending, [&](const auto& pending) {
+        const auto status = pending.ticket->GetStatus();
+        if (status == NativeJitTicket::Status::Pending) return false;
+        if (status == NativeJitTicket::Status::Ready && pending.block->invalidation_revision == pending.revision &&
+            block_recipe::CanPromoteBlock(state, *pending.block))
+            jit->Publish(*pending.block, pending.ticket->Code());
+        return true;
+    });
 }
 
 }  // namespace fiberish

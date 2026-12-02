@@ -26,6 +26,7 @@
 #endif
 #if FIBERCPU_I386_NATIVE_JIT || (FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT)
 #include "jit/executable_arena.h"
+#include "jit/native_jit_pool.h"
 #endif
 #if FIBERCPU_I386_NATIVE_JIT
 #include "jit/i386_native_jit.h"
@@ -934,6 +935,12 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
         state->mmu.enable_i386_address_space();
 #endif
     state->mmu.flush_pending_code_cache_before_run();
+#if FIBERCPU_I386_NATIVE_JIT
+    const auto& run_options = state->mmu.code_cache().run_options;
+    const NativeJitExecution jit_execution(run_options ? run_options->native_jit : nullptr);
+    const auto jit_generation = jit_execution.Generation();
+    state->mmu.sync_native_jit_generation(jit_generation);
+#endif
     ScopedNativeExecution execution(state);
 #ifdef FIBERCPU_ENABLE_SEQUENCE_PROFILE
     state->sequence_expected_op = nullptr;
@@ -963,6 +970,9 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
 #if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
     state->jit_hot_block = nullptr;
     const auto prepare_hot_block = [&] {
+#if FIBERCPU_I386_NATIVE_JIT
+        if (jit_generation) PublishI386NativeBlocks(*state);
+#endif
         auto* block = std::exchange(state->jit_hot_block, nullptr);
         if (!block) return;
 #if FIBERCPU_BLOCK_CACHE_PROFILE
@@ -990,6 +1000,13 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
     [[maybe_unused]] auto runtime_tlb_batch = state->mmu.scoped_runtime_tlb_publish_batch();
 
     while (state->status == EmuStatus::Running) {
+#if FIBERCPU_I386_NATIVE_JIT
+        if (jit_execution.FlushRequested()) {
+            state->status = EmuStatus::Stopped;
+            break;
+        }
+        state->mmu.sync_native_jit_generation(jit_generation);
+#endif
         uint32_t eip = state->ctx.eip;
         const bool smc_single_step = state->smc_write_to_exec;
 
@@ -1337,6 +1354,11 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
     state->mmu.select_arm_code_cache(shared_memory, lane, lane_count);
 #endif
     state->mmu.flush_pending_code_cache_before_run();
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+    const auto& run_options = state->mmu.code_cache().run_options;
+    const NativeJitExecution jit_execution(run_options ? run_options->native_jit : nullptr);
+    state->mmu.sync_native_jit_generation(jit_execution.Generation());
+#endif
     ScopedNativeExecution execution(state);
     if (!execution) return step ? -1 : 0;
 #if FIBERCPU_AARCH64_SMP

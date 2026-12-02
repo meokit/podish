@@ -910,8 +910,8 @@ void TestSharedResidentFileFaultInstall(std::string_view jit_mode = {}) {
 
     auto* jit_run = static_cast<X86_RunContext*>(nullptr);
     if (!jit_mode.empty()) {
-        const auto config =
-            jit_mode == "region"sv ? "JitMode=region\0JitHotThreshold=1\0"sv : "JitMode=exact\0JitHotThreshold=1\0"sv;
+        const auto config = jit_mode == "region"sv ? "JitMode=region\0JitHotThreshold=1\0JitWorkers=0\0"sv
+                                                   : "JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0"sv;
         char error[256]{};
         jit_run = X86_CreateRun(config.data(), config.size(), error, sizeof(error));
         if (!jit_run)

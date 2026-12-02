@@ -201,7 +201,12 @@ class X64Emitter {
             a.test(budget, budget);
             a.js(exhausted);
             a.lea(budget, x::ptr(budget, -int32_t(next->inst_count())));
-            a.mov(x::rax, imm(reinterpret_cast<uintptr_t>(next)));
+            if (blocks.size() == 1) {
+                a.lea(x::rax, x::ptr(slot, -int32_t(sizeof(BasicBlock))));
+            } else {
+                a.mov(x::rax, x::qword_ptr(slot, int32_t(exit.block->RegionContextOffset())));
+                a.mov(x::rax, x::qword_ptr(x::rax, int32_t(member * sizeof(void*))));
+            }
             a.mov(x::qword_ptr(state, offsetof(State, last_block)), x::rax);
             a.lea(slot, x::ptr(x::rax, sizeof(BasicBlock)));
             a.jmp(entries[member]);
@@ -485,7 +490,30 @@ public:
         return offsets;
     }
 };
+template <class Install>
+NativeJitCode CompileSnapshot(std::span<const BasicBlock* const> blocks, bool link_members, Install install) {
+    EmissionError error;
+    CodeHolder code;
+    if (code.init(Environment::host()) != Error::kOk) return {};
+    code.set_error_handler(&error);
+    x::Assembler assembler(&code);
+    const auto offsets = X64Emitter(assembler, blocks, link_members).Emit(code);
+    if (offsets.empty() || error.failed || code.has_unresolved_fixups()) return {};
+    const auto& buffer = code.section_by_id(0)->buffer();
+    auto* code_base = install(std::span<const uint8_t>{buffer.data(), buffer.size()});
+    if (!code_base) return {};
+    TraceFastCode(blocks.front()->start_pc(), reinterpret_cast<uintptr_t>(code_base), buffer.size(), blocks.size());
+    NativeJitCode result;
+    for (const auto offset : offsets) result.entries.push_back(reinterpret_cast<uintptr_t>(code_base + offset));
+    for (const auto* block : blocks) result.arm_page_offsets.push_back(uint16_t(block->start_pc() & PageMask));
+    return result;
+}
 }  // namespace
+
+NativeJitCode CompileX64ArmSnapshot(std::span<const BasicBlock* const> blocks, bool link_members,
+                                    NativeJitCodeWriter& writer) {
+    return CompileSnapshot(blocks, link_members, [&](auto bytes) { return writer.Install(bytes); });
+}
 
 uint8_t* X64ArmArena::Install(std::span<const uint8_t> code) {
     constexpr size_t slab_size = 64 * 1024;
@@ -522,20 +550,9 @@ std::vector<aarch64::detail::HandlerFunc> X64ArmArena::CompileRegion(std::span<c
 
 std::vector<aarch64::detail::HandlerFunc> X64ArmArena::CompileMembers(std::span<const BasicBlock* const> blocks,
                                                                       bool link_members) {
-    EmissionError error;
-    CodeHolder code;
-    if (code.init(Environment::host()) != Error::kOk) return {};
-    code.set_error_handler(&error);
-    x::Assembler assembler(&code);
-    const auto offsets = X64Emitter(assembler, blocks, link_members).Emit(code);
-    if (offsets.empty() || error.failed || code.has_unresolved_fixups()) return {};
-    const auto& buffer = code.section_by_id(0)->buffer();
-    auto* code_base = Install({buffer.data(), buffer.size()});
-    if (!code_base) return {};
-    TraceFastCode(blocks.front()->start_pc(), reinterpret_cast<uintptr_t>(code_base), buffer.size(), blocks.size());
     std::vector<HandlerFunc> entries;
-    entries.reserve(offsets.size());
-    for (const auto offset : offsets) entries.push_back(reinterpret_cast<HandlerFunc>(code_base + offset));
+    const auto code = CompileSnapshot(blocks, link_members, [&](auto bytes) { return Install(bytes); });
+    for (const auto entry : code.entries) entries.push_back(reinterpret_cast<HandlerFunc>(entry));
     return entries;
 }
 }  // namespace fiberish::arm_jit

@@ -146,7 +146,7 @@ void CheckLoop(EmuState* state, bool region) {
 
 void CheckMultiplePageRegions() {
     using namespace std::string_view_literals;
-    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0"sv;
+    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0JitWorkers=0\0"sv;
     char error[256]{};
     auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
     assert(run);
@@ -222,7 +222,7 @@ void CheckMultiplePageRegions() {
 
 void CheckRegionRejectedRoot() {
     using namespace std::string_view_literals;
-    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0"sv;
+    constexpr auto options = "JitMode=region\0JitHotThreshold=8\0JitWorkers=0\0"sv;
     char error[256]{};
     auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
     assert(run);
@@ -501,10 +501,12 @@ void CheckRegionExternalLink(EmuState* state, bool indirect) {
 }
 
 void CheckIndirectTargets(EmuState* state, bool jit) {
-    alignas(PageBytes) std::array<uint8_t, PageBytes> source{}, targets{}, replacement{};
+    alignas(PageBytes) std::array<uint8_t, PageBytes> source{}, targets{}, replacement{}, conflicting{};
     constexpr uint64_t dest = Pc + PageBytes;
     constexpr unsigned stride = 16;
-    constexpr unsigned collision = 1 + (256 * 4) / stride;
+    constexpr unsigned collision = 5;
+    constexpr auto conflicting_page = dest + std::max<size_t>(PageBytes, IndirectBranchCache::Capacity * 4);
+    const auto address = [=](unsigned i) { return i == collision ? conflicting_page + stride : dest + stride * i; };
     constexpr unsigned budget = BlockMax + 8;
     constexpr uint32_t add_x1 = 0x91000021u;
     constexpr uint32_t loop = 0x14000000u;
@@ -516,9 +518,10 @@ void CheckIndirectTargets(EmuState* state, bool jit) {
     Put(source.data() + 2 * stride, std::array{0xd4000001u});          // svc #0
     for (unsigned i = 1; i <= 4; ++i)
         Put(targets.data() + stride * i, std::array{add_x1 | (i << 10), loop});
-    Put(targets.data() + stride * collision, std::array{add_x1 | (7u << 10), loop});
+    Put(conflicting.data() + stride, std::array{add_x1 | (7u << 10), loop});
     assert(AArch64_MemMapHostPage(state, Pc, source.data(), 5));
     assert(AArch64_MemMapHostPage(state, dest, targets.data(), 5));
+    assert(AArch64_MemMapHostPage(state, conflicting_page, conflicting.data(), 5));
 #if FIBERCPU_AARCH64_SMP
     assert(AArch64_MemMapHostPage(state, Alias, targets.data(), 1));
 #else
@@ -526,7 +529,7 @@ void CheckIndirectTargets(EmuState* state, bool jit) {
 #endif
 
     const auto branch = [&](uint64_t site, unsigned i, unsigned value, bool fault = false) {
-        const auto pc = dest + stride * i;
+        const auto pc = address(i);
         AArch64_RegWrite(state, 1, 0);
         AArch64_RegWrite(state, site == blr ? 7 : 30, pc);
         Run(state, site - 4, budget);
@@ -540,7 +543,7 @@ void CheckIndirectTargets(EmuState* state, bool jit) {
     };
     for (unsigned i = 1; i <= 4; ++i)
         Run(state, dest + stride * i, 2);
-    Run(state, dest + stride * collision, 2);
+    Run(state, address(collision), 2);
     if (jit)
         CheckJitInstalled(state, dest + stride, 2, targets.data(), 1);
     const auto warm_source = [&](uint64_t site) {
@@ -552,7 +555,9 @@ void CheckIndirectTargets(EmuState* state, bool jit) {
     auto& blr_link = BranchLink(*Lookup(state, blr, source.data()));
     auto& ret_link = BranchLink(*Lookup(state, ret, source.data()));
 
-    const auto target = [&](unsigned i) { return Lookup(state, dest + stride * i, targets.data()); };
+    const auto target = [&](unsigned i) {
+        return Lookup(state, address(i), i == collision ? conflicting.data() : targets.data());
+    };
     auto* cache = state->mmu.code_cache().arm_indirect_targets.get();
     assert(cache);
     blr_link = ret_link = BlockLink(&InvalidLink);
@@ -630,6 +635,7 @@ void CheckIndirectTargets(EmuState* state, bool jit) {
     assert(state->mmu.code_cache().generation != generation && !state->mmu.code_cache().arm_indirect_targets);
     branch(blr, 1, 6);
     AArch64_MemUnmap(state, Alias, PageBytes);
+    AArch64_MemUnmap(state, conflicting_page, PageBytes);
     AArch64_MemUnmap(state, Pc, 2 * PageBytes);
 }
 
@@ -671,6 +677,73 @@ void CheckMemory(EmuState* state) {
 
     AArch64_MemUnmap(state, Data, PageBytes);
     AArch64_MemUnmap(state, Pc, 2 * PageBytes);
+}
+
+void CheckUnalignedJitMemory(EmuState* state) {
+    constexpr uint64_t code_page = 0x10000, data_page = 0x20000;
+    constexpr uint64_t high_page = (uint64_t{1} << 32) + data_page;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{}, data{}, next{}, high{};
+    Put(code.data(), std::array{0x91000421u, 0xf9400043u, 0xf9000083u, 0x14000000u});
+    assert(AArch64_MemMapHostPage(state, code_page, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, data_page, data.data(), 3));
+    assert(AArch64_MemMapHostPage(state, data_page + PageBytes, next.data(), 3));
+    assert(AArch64_MemMapHostPage(state, high_page, high.data(), 3));
+
+    const auto copy = [&](uint64_t from, uint64_t to) {
+        AArch64_RegWrite(state, 2, from);
+        AArch64_RegWrite(state, 4, to);
+        AArch64_RegWrite(state, 32, code_page);
+        assert(AArch64_RunSliceWithMemoryMode(state, 4, 0, 0));
+        assert(AArch64_RegRead(state, 32) == code_page + 12);
+    };
+    copy(data_page, data_page + 8);
+    const auto* block = Lookup(state, code_page, code.data());
+    assert(block && block->header.entry != block->FirstOp()->handler);
+
+    constexpr uint64_t magic = 0xc0ffeecafe123456;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&magic);
+    std::memcpy(data.data() + 17, bytes, sizeof(magic));
+    copy(data_page + 17, data_page + 33);
+    assert(std::memcmp(data.data() + 33, bytes, sizeof(magic)) == 0);
+    copy(data_page + 17, data_page + PageBytes - 3);
+    assert(std::memcmp(data.data() + PageBytes - 3, bytes, 3) == 0);
+    assert(std::memcmp(next.data(), bytes + 3, sizeof(magic) - 3) == 0);
+    copy(data_page + PageBytes - 3, data_page + 48);
+    assert(std::memcmp(data.data() + 48, bytes, sizeof(magic)) == 0);
+    std::memcpy(high.data(), bytes, sizeof(magic));
+    copy(high_page, data_page + 64);
+    assert(std::memcmp(data.data() + 64, bytes, sizeof(magic)) == 0);
+}
+
+void CheckJitStackAlignment(EmuState* state) {
+    constexpr uint64_t stack = 0x400'0000;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    alignas(PageBytes) std::array<uint64_t, PageBytes / 8> frame{};
+    constexpr std::array words{
+        0xa9bf0fe2u, // stp x2, x3, [sp, #-16]!
+        0xf94007e4u, // ldr x4, [sp, #8]
+        0x910043ffu, // add sp, sp, #16
+        0xf94007e5u, // ldr x5, [sp, #8]
+        0x910023ffu, // add sp, sp, #8
+        0xf94003e6u, // ldr x6, [sp]
+        0x14000000u, // b .
+    };
+    Put(code.data(), words);
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, stack, reinterpret_cast<uint8_t*>(frame.data()), 3));
+    frame[3] = 1234;
+    AArch64_RegWrite(state, 2, 56);
+    AArch64_RegWrite(state, 3, 78);
+    AArch64_RegWrite(state, 6, 99);
+    AArch64_RegWrite(state, 31, stack + 16);
+    CheckJitInstalled(state, Pc, words.size(), code.data(), 1);
+    AArch64_RegWrite(state, 31, stack + 16);
+    Run(state, Pc, words.size());
+    assert(AArch64_RegRead(state, 4) == 78 && AArch64_RegRead(state, 5) == 1234);
+    assert(AArch64_RegRead(state, 6) == 99 && AArch64_RegRead(state, 31) == stack + 24);
+    assert(X86_GetFaultVector(state) == 11 && AArch64_RegRead(state, 32) == Pc + 20);
+    AArch64_MemUnmap(state, stack, PageBytes);
+    AArch64_MemUnmap(state, Pc, PageBytes);
 }
 
 void CheckMemoryAddressBounds(EmuState* state) {
@@ -1034,6 +1107,108 @@ void CheckJitFlagConsumers(EmuState* state) {
     X86_DestroyRun(run);
 }
 
+void CheckJitIntegerPairs(EmuState* state) {
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    constexpr std::array words{
+        0x1b037c43u, // mul w3, w2, w3
+        0x0b040063u, // add w3, w3, w4
+        0x9b057c65u, // mul x5, x3, x5
+        0xcb0500c5u, // sub x5, x6, x5
+        0x937ffce7u, // asr x7, x7, #63
+        0xea070107u, // ands x7, x8, x7
+        0x531f7929u, // lsl w9, w9, #1
+        0x4b090149u, // sub w9, w10, w9
+        0xd350fd6bu, // lsr x11, x11, #16
+        0xca0c016bu, // eor x11, x11, x12
+        0x9b117e10u, // mul x16, x16, x17
+        0x8b100210u, // add x16, x16, x16, uses the product twice
+        0x14000000u, // b .
+    };
+    Put(code.data(), words);
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    CheckJitInstalled(state, Pc, words.size(), code.data(), 1);
+    constexpr uint64_t sign = uint64_t{1} << 63;
+    const auto setup = [&] {
+        constexpr std::array<uint64_t, 11> inputs{
+            5, 0x1'0000'0003, 7, 9, 100, sign, sign | 1, UINT32_MAX, 3, sign, 0x1234,
+        };
+        for (unsigned i = 0; i < inputs.size(); ++i)
+            AArch64_RegWrite(state, i + 2, inputs[i]);
+        AArch64_RegWrite(state, 16, 4);
+        AArch64_RegWrite(state, 17, 11);
+        state->arm->nzcv = Zero | Carry | Overflow;
+    };
+    setup();
+    Run(state, Pc, words.size());
+    assert(AArch64_RegRead(state, 3) == 22 && AArch64_RegRead(state, 5) == uint64_t{100} - 22 * 9);
+    assert(AArch64_RegRead(state, 7) == (sign | 1) && state->arm->nzcv == Negative);
+    assert(AArch64_RegRead(state, 9) == 5);
+    assert(AArch64_RegRead(state, 11) == ((sign >> 16) ^ 0x1234));
+    assert(AArch64_RegRead(state, 16) == 88);
+    setup();
+    Run(state, Pc, 1);
+    assert(AArch64_RegRead(state, 3) == 15 && AArch64_RegRead(state, 32) == Pc + 4);
+    CheckJitInstalled(state, Pc + 4, words.size() - 1, code.data(), 1);
+    setup();
+    Run(state, Pc + 4, words.size() - 1);
+    assert(AArch64_RegRead(state, 3) == 10 && AArch64_RegRead(state, 5) == 10);
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
+void CheckJitRegisterPressure(EmuState* state) {
+    constexpr uint64_t data_pc = 0x1200'0000;
+    constexpr unsigned taken = 0x200;
+    constexpr unsigned branch = 16;
+    constexpr unsigned load = 23;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    alignas(PageBytes) std::array<uint64_t, PageBytes / sizeof(uint64_t)> data{};
+    constexpr auto increment = [](unsigned reg) { return 0x91000400u | (reg << 5) | reg; };
+    std::array<uint32_t, 26> words{};
+    for (unsigned reg = 2; reg <= 17; ++reg)
+        words[reg - 2] = increment(reg);
+    words[branch] = 0x37000000u | ((taken / 4 - branch) << 5); // tbnz w0, #0, taken
+    for (unsigned reg = 18; reg <= 22; ++reg)
+        words[reg - 1] = increment(reg);
+    words[22] = 0x8b0202c2u;   // add x2, x22, x2
+    words[load] = 0xf9400037u; // ldr x23, [x1]
+    words[24] = increment(23);
+    words.back() = 0x14000000u; // b .
+    Put(code.data(), words);
+    Put(code.data() + taken, std::array{increment(24), 0x14000000u});
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, data_pc, reinterpret_cast<uint8_t*>(data.data()), 3));
+    data[0] = 1234;
+    AArch64_RegWrite(state, 1, data_pc);
+    CheckJitInstalled(state, Pc, words.size(), code.data(), 1);
+
+    const auto reset_inputs = [&](uint64_t flag, uint64_t address) {
+        AArch64_RegWrite(state, 0, flag);
+        AArch64_RegWrite(state, 1, address);
+        for (unsigned reg = 2; reg <= 24; ++reg)
+            AArch64_RegWrite(state, reg, 100 + reg);
+    };
+    reset_inputs(1, data_pc);
+    Run(state, Pc, words.size());
+    for (unsigned reg = 2; reg <= 23; ++reg)
+        assert(AArch64_RegRead(state, reg) == 100 + reg + (reg <= 17));
+    assert(AArch64_RegRead(state, 24) == 125 && AArch64_RegRead(state, 32) == Pc + taken + 4);
+
+    for (bool fault : {false, true}) {
+        reset_inputs(0, fault ? data_pc + PageBytes : data_pc);
+        Run(state, Pc, words.size());
+        assert(AArch64_RegRead(state, 2) == 226);
+        for (unsigned reg = 3; reg <= 22; ++reg)
+            assert(AArch64_RegRead(state, reg) == 101 + reg);
+        assert(AArch64_RegRead(state, 23) == (fault ? 123 : 1235));
+        assert(AArch64_RegRead(state, 24) == 124);
+        assert(X86_GetFaultVector(state) == (fault ? 14 : -1));
+        if (fault)
+            assert(AArch64_RegRead(state, 32) == Pc + load * 4);
+    }
+    AArch64_MemUnmap(state, data_pc, PageBytes);
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
 void CheckRegionNZCVJoin(EmuState* state) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
     Put(code.data(), std::array{0xb4000200u,                       // cbz x0, Pc + 0x40
@@ -1064,6 +1239,55 @@ void CheckRegionNZCVJoin(EmuState* state) {
 
     Run(state, Pc, 3);
     assert(state->arm->pc == Pc + 0x80 && state->arm->nzcv == Zero);
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
+void CheckRegionLocalRegisters(EmuState* state) {
+    constexpr uint64_t data_pc = 0x1300'0000;
+    constexpr unsigned second = 0x80;
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    alignas(PageBytes) std::array<uint64_t, PageBytes / sizeof(uint64_t)> data{};
+    Put(code.data(), std::array{0x91000442u,            // add x2, x2, #1
+                                0x91000673u,            // add x19, x19, #1
+                                0x91000694u,            // add x20, x20, #1
+                                0x1400001du});          // b second
+    Put(code.data() + second, std::array{0x91000842u,   // add x2, x2, #2
+                                         0x910006d6u,   // add x22, x22, #1
+                                         0xf9400037u,   // ldr x23, [x1]
+                                         0xf1000400u,   // subs x0, x0, #1
+                                         0x54fffb81u,   // b.ne start
+                                         0x14000000u}); // b .
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    assert(AArch64_MemMapHostPage(state, data_pc, reinterpret_cast<uint8_t*>(data.data()), 3));
+    data[0] = 4567;
+    AArch64_RegWrite(state, 1, data_pc);
+    CheckJitInstalled(state, Pc, 18, code.data(), 2);
+
+    const auto reset_inputs = [&](unsigned loops, uint64_t address) {
+        AArch64_RegWrite(state, 0, loops);
+        AArch64_RegWrite(state, 1, address);
+        for (unsigned reg : {2, 19, 20, 22, 23})
+            AArch64_RegWrite(state, reg, 100 + reg);
+    };
+    reset_inputs(2, data_pc);
+    Run(state, Pc, 18);
+    assert(AArch64_RegRead(state, 2) == 108);
+    assert(AArch64_RegRead(state, 19) == 121 && AArch64_RegRead(state, 20) == 122);
+    assert(AArch64_RegRead(state, 22) == 124 && AArch64_RegRead(state, 23) == 4567);
+
+    reset_inputs(1, data_pc);
+    Run(state, Pc + second, 5);
+    assert(AArch64_RegRead(state, 2) == 104);
+    assert(AArch64_RegRead(state, 19) == 119 && AArch64_RegRead(state, 20) == 120);
+    assert(AArch64_RegRead(state, 22) == 123 && AArch64_RegRead(state, 23) == 4567);
+
+    reset_inputs(2, data_pc + PageBytes);
+    Run(state, Pc, 18);
+    assert(X86_GetFaultVector(state) == 14 && AArch64_RegRead(state, 32) == Pc + second + 8);
+    assert(AArch64_RegRead(state, 0) == 2 && AArch64_RegRead(state, 2) == 105);
+    assert(AArch64_RegRead(state, 19) == 120 && AArch64_RegRead(state, 20) == 121);
+    assert(AArch64_RegRead(state, 22) == 123 && AArch64_RegRead(state, 23) == 123);
+    AArch64_MemUnmap(state, data_pc, PageBytes);
     AArch64_MemUnmap(state, Pc, PageBytes);
 }
 
@@ -1242,6 +1466,60 @@ void CheckDetachedPeerTeardown(X86_RunContext* run) {
     Run(peer, Pc, 64);
     X86_Destroy(peer);
 }
+
+void CheckAsyncForwardJoin(bool region) {
+    using namespace std::string_view_literals;
+    const auto options = region ? "JitMode=region\0JitHotThreshold=1\0JitWorkers=2\0"sv
+                                : "JitMode=exact\0JitHotThreshold=1\0JitWorkers=2\0"sv;
+    char error[256]{};
+    auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
+    assert(run);
+    auto* state = X86_CreateForRun(run);
+    assert(state);
+    AArch64_Reset(state);
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    constexpr std::array words{
+        0x91000484u, // add x4, x4, #1
+        0xb4000060u, // cbz x0, .+12
+        0xb1000463u, // adds x3, x3, #1
+        0xd37df042u, // lsl x2, x2, #3
+        0xca050042u, // eor x2, x2, x5 (join)
+        0x91000421u, // add x1, x1, #1
+        0x14000001u, // b .+4
+        0x910004c6u, // add x6, x6, #1
+        0x910004e7u, // add x7, x7, #1
+        0x14000000u, // b .
+    };
+    Put(code.data(), words);
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        AArch64_RegWrite(state, 0, 1);
+        Run(state, Pc, 7);
+        const auto* block = Lookup(state, Pc, code.data());
+        if (block && block->header.entry != block->FirstOp()->handler)
+            break;
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    for (const bool taken : {false, true}) {
+        const std::array<uint64_t, 8> regs{!taken, 0, 5, 3, 0, 1, 0, 0};
+        for (unsigned reg = 0; reg < regs.size(); ++reg)
+            AArch64_RegWrite(state, reg, regs[reg]);
+        state->arm->nzcv = Negative | Carry;
+        Run(state, Pc, 7);
+        assert(AArch64_RegRead(state, 1) == 1 && AArch64_RegRead(state, 4) == 1);
+        assert(AArch64_RegRead(state, 2) == (taken ? 4 : 41));
+        assert(AArch64_RegRead(state, 3) == (taken ? 3 : 4));
+        assert(state->arm->nzcv == (taken ? Negative | Carry : 0));
+        // The taken branch spends two saved instructions in the next block.
+        assert(AArch64_RegRead(state, 6) == taken && AArch64_RegRead(state, 7) == taken);
+        assert(AArch64_RegRead(state, 32) == Pc + (taken ? 36 : 28));
+    }
+    X86_Destroy(state);
+    X86_DestroyRun(run);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1249,8 +1527,8 @@ int main(int argc, char** argv) {
     const bool region = argc > 1 && argv[1] == "region"sv;
     const bool jit = argc == 1 || argv[1] != "off"sv;
     const auto options = !jit     ? "JitMode=off\0"sv
-                         : region ? "JitMode=region\0JitHotThreshold=1\0"sv
-                                  : "JitMode=exact\0JitHotThreshold=1\0"sv;
+                         : region ? "JitMode=region\0JitHotThreshold=1\0JitWorkers=0\0"sv
+                                  : "JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0"sv;
     char error[256]{};
     auto* run = X86_CreateRun(options.data(), options.size(), error, sizeof(error));
     if (!run)
@@ -1259,6 +1537,12 @@ int main(int argc, char** argv) {
     auto* state = X86_CreateForRun(run);
     assert(state);
     AArch64_Reset(state);
+    if (argc > 1 && argv[1] == "memory"sv) {
+        CheckUnalignedJitMemory(state);
+        X86_Destroy(state);
+        X86_DestroyRun(run);
+        return 0;
+    }
     CheckIndirectTargets(state, jit);
     if (!jit) {
         X86_Destroy(state);
@@ -1270,6 +1554,7 @@ int main(int argc, char** argv) {
     CheckConditionalFallthrough(state, region);
     CheckLocalConditionLayout(state);
     CheckMemory(state);
+    CheckJitStackAlignment(state);
     CheckMemoryAddressBounds(state);
     CheckCompactSlots(state);
     CheckRegisterAndRefetch(state);
@@ -1277,8 +1562,11 @@ int main(int argc, char** argv) {
     CheckVectorStructureFallback(state);
     CheckJitIntegerFlags(state);
     CheckJitFlagConsumers(state);
+    CheckJitIntegerPairs(state);
+    CheckAsyncForwardJoin(region);
     if (region) {
         CheckRegionNZCVJoin(state);
+        CheckRegionLocalRegisters(state);
         CheckMultiplePageRegions();
         CheckRegionRejectedRoot();
         CheckRegionReplay(state);
@@ -1289,6 +1577,7 @@ int main(int argc, char** argv) {
         CheckRegionExternalLink(state, true);
     } else {
         CheckStandaloneRelocation(state);
+        CheckJitRegisterPressure(state);
     }
 #if FIBERCPU_AARCH64_SMP
     CheckMemoryModeTransition(state);

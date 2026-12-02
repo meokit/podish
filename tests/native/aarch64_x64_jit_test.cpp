@@ -55,7 +55,7 @@ const Block& Compiled(const Machine& m, uint64_t pc, const void* backing) {
 void CheckConditions() {
     using namespace std::string_view_literals;
     Machine ref{"JitMode=off\0"sv};
-    Machine jit{"JitMode=exact\0JitHotThreshold=1\0JitArenaSize=2m\0"sv};
+    Machine jit{"JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0JitArenaSize=2m\0"sv};
 
     alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{};
     for (unsigned i = 0; i < 64; ++i) {
@@ -92,7 +92,7 @@ void CheckConditions() {
 void CheckShiftedArithmetic() {
     using namespace std::string_view_literals;
     Machine ref{"JitMode=off\0"sv};
-    Machine jit{"JitMode=exact\0JitHotThreshold=1\0"sv};
+    Machine jit{"JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0"sv};
     alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
         0x6b830420, // SUBS W0, W1, W3, ASR #1
         0x8b440425, // ADD X5, X1, X4, LSR #1 (preserves NZCV)
@@ -118,7 +118,7 @@ void CheckShiftedArithmetic() {
 
 void CheckAddressAndLink() {
     using namespace std::string_view_literals;
-    Machine jit{"JitMode=exact\0JitHotThreshold=1\0"sv};
+    Machine jit{"JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0"sv};
     alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
         0x10000045, // ADR X5, +8
         0xb0000006, // ADRP X6, next page
@@ -141,7 +141,7 @@ void CheckAddressAndLink() {
 
 void CheckRegion() {
     using namespace std::string_view_literals;
-    Machine jit{"JitMode=region\0JitHotThreshold=2\0"sv};
+    Machine jit{"JitMode=region\0JitHotThreshold=2\0JitWorkers=0\0"sv};
     alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
         0x91000421, // ADD X1, X1, #1
         0x14000001, // B +4
@@ -175,7 +175,7 @@ void CheckRegion() {
 
 void CheckMemory() {
     using namespace std::string_view_literals;
-    Machine jit{"JitMode=exact\0JitHotThreshold=1\0"sv};
+    Machine jit{"JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0"sv};
     alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
         0xf9400044, // LDR X4, [X2]
         0x91000484, // ADD X4, X4, #1

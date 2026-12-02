@@ -7,9 +7,9 @@
 
 namespace fiberish::aarch64::detail {
 
-struct IndirectBranchCache : fiberish::IndirectBranchCache<const BasicBlock, uint64_t,
-                                                           [](uint64_t pc) { return pc >> 2; }, &BasicBlock::Invalid> {
-};
+struct IndirectBranchCache
+    : fiberish::IndirectBranchCache<const BasicBlock, uint64_t, [](uint64_t pc) { return pc >> 2; },
+                                    &BasicBlock::Invalid, 11> {};
 
 // The native emitter indexes the array directly starting at the cache pointer.
 static_assert(std::is_standard_layout_v<IndirectBranchCache>);

@@ -70,7 +70,7 @@ struct Machine {
 
 struct Differential {
     Machine interpreter{"JitMode=off\0"sv};
-    Machine jit{"JitMode=exact\0JitHotThreshold=1\0JitArenaSize=4m\0"sv};
+    Machine jit{"JitMode=exact\0JitHotThreshold=1\0JitWorkers=0\0JitArenaSize=4m\0"sv};
 
     bool Load(std::span<const uint8_t> code, bool native = true) {
         interpreter.Load(code);
@@ -316,7 +316,7 @@ bool CheckMultiply(Differential& diff) {
 }
 
 bool CheckPendingFlush() {
-    Machine jit{"JitMode=exact\0JitHotThreshold=2\0"sv};
+    Machine jit{"JitMode=exact\0JitHotThreshold=2\0JitWorkers=0\0"sv};
     constexpr uint8_t code[] = {0x01, 0xd0, 0x11, 0xd0}; // add eax,edx; adc eax,edx
     if (!jit.cpu)
         return false;

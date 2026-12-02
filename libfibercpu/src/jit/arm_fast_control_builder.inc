@@ -57,11 +57,20 @@
                         const auto target = emitter.MemberAt(pc + op.immediate);
                         if (target != emitter.members_.size()) {
                             if (op.operation) emitter.RegionPc(emitter.Destination(30), (pc & PageMask) + 4);
-                            emitter.ToMember(target, current->GuestIndex() + 1);
+                            emitter.ToMember(target, current->GuestIndex() + 1, true);
                             return ControlResult::Terminal;
                         }
                     }
-                    return ControlResult::Unsupported;
+                    if (!link || !current->Has(HasBranchLink)) return ControlResult::Unsupported;
+                    unsigned target_reg = 32;
+                    if constexpr (kind == Kind::BranchRegister) target_reg = emitter.Register(op.rn, true);
+                    emitter.Check(offset, {});
+                    auto& exit = emitter.exits_.back();
+                    exit.link = true;
+                    exit.target = pc + op.immediate;
+                    exit.target_reg = target_reg;
+                    if (op.operation) exit.return_pc = pc + 4;
+                    return ControlResult::Terminal;
                 } else {
                     if (!link || !current->Has(HasBranchLink)) return ControlResult::Unsupported;
                     plan.terminal_link = true;
@@ -77,14 +86,25 @@
                 auto condition = emitter.Condition<kind>(op);
                 if (!condition) return ControlResult::Unsupported;
                 if constexpr (region) {
-                    const auto target = emitter.MemberAt(pc + op.immediate);
-                    if (target == emitter.members_.size()) {
+                    const auto target_pc = pc + op.immediate;
+                    const auto target = emitter.MemberAt(target_pc);
+                    const auto local = emitter.LocalForwardTarget(target_pc, current->GuestIndex());
+                    if (target == emitter.members_.size() && !local) {
                         emitter.Check(offset, *condition);
+                        if (link && current->Has(HasBranchLink)) {
+                            auto& exit = emitter.exits_.back();
+                            exit.link = true;
+                            exit.target = pc + op.immediate;
+                            exit.refund = current->BranchSuffix();
+                        }
                     } else {
                         if (condition->kind == ConditionBranch::Kind::Flags) condition->operand ^= 1;
                         else condition->nonzero = !condition->nonzero;
                         const auto fallthrough = emitter.Jump(*condition);
-                        emitter.ToMember(target, current->GuestIndex() + 1);
+                        if (local)
+                            emitter.ToLocalTarget(*local, current->GuestIndex());
+                        else
+                            emitter.ToMember(target, current->GuestIndex() + 1);
                         emitter.assembler_.bind(fallthrough);
                     }
                 } else {

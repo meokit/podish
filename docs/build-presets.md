@@ -100,6 +100,45 @@ immediates. Its interpreter handles the remaining suffix, including memory
 and control-flow instructions. The offline IA-32 block cache can also be
 linked into the native build.
 
+On ARM64 builds with the native AArch64 JIT, the default AArch64 hot threshold
+is 192 block entries. Set `-XX:JitHotThreshold` to override it. On those builds,
+`exact` uses one compiler worker by default. Other native JIT configurations
+default to two workers. Set `-XX:JitWorkers` to override the count or use
+`-XX:JitWorkers=0` for synchronous compilation. AArch64 and IA-32 submit
+recipes to the same bounded MPMC queue. Workers deduplicate recipes and share
+immutable machine code across the container's guest processes. Each address
+space installs completed entries at its own dispatch checkpoint.
+
+On ARM64 hosts, asynchronous AArch64 JIT code follows cached block links
+using the current address space's decoded blocks. Set `FIBERCPU_ARM_FAST_LINK=0`
+to disable generated block links for comparisons.
+
+In asynchronous AArch64 exact mode on ARM64, a newly decoded block can
+install a published matching prefix immediately. The compiler pool verifies
+sharing by the full recipe, and each address space keeps its own mutable
+links. Set `FIBERCPU_ARM_FAST_READY_PREFIX=0` to disable early installation.
+
+The native ARM64 AArch64 emitter enables shared-memory fast paths, short
+blocks, vector lowering, fixed-target links, single-block loops, shared
+exits, and precise register admission by default. Exact prefixes can spill
+registers and continue compilation when they reach register capacity.
+
+Native exact AArch64 JIT on ARM64 defaults to the generic decoded fallback
+and conservative NZCV updates. Set `FIBERCPU_ARM_FAST_BAKING` to `full`,
+`no-sequences`, or `no-fusions` to select pre-baked interpreter bindings.
+With `none`, set `FIBERCPU_ARM_FAST_QUICK_DECODE=0` to restore NZCV
+liveness analysis.
+
+When a worker cannot reserve more executable space in its arena generation,
+it requests a full flush. New submissions retry after the flush and queued
+requests for the old generation are canceled. Active vCPUs leave native
+execution at their next checkpoint. Once guest and compiler threads have
+left that generation, the pool releases all its executable slabs together.
+On resuming, each vCPU discards entry points from the old generation before
+dispatch and reuses its decoded blocks. The default per-container executable budget is 64 MiB.
+`-XX:JitArenaSize` sets the budget explicitly and also configures the native
+process's shared executable arena.
+
 Enable `FIBERCPU_TEST_I386_JIT` and `FIBERCPU_TEST_AARCH64` for the native
 JIT regressions. The AArch64 tests check installation and replay in block
 and region mode. The IA-32 test compares register results and EFLAGS against

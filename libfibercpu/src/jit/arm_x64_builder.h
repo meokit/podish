@@ -6,8 +6,12 @@
 
 #include "aarch64/aarch64.h"
 #include "jit/executable_arena.h"
+#include "jit/native_jit_pool.h"
 
 namespace fiberish::arm_jit {
+
+NativeJitCode CompileX64ArmSnapshot(std::span<const aarch64::detail::BasicBlock* const> blocks, bool link_members,
+                                    NativeJitCodeWriter& writer);
 
 class X64ArmArena {
     std::vector<std::unique_ptr<ExecutableArena::Region>> slabs_;

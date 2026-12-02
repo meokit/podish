@@ -13,6 +13,9 @@ bool ArmDirectRegionEnabled(const EmuState& state);
 bool ArmDirectSharedEnabled();
 void InitializeArmDirectBlock(EmuState& state, aarch64::detail::BasicBlock& block);
 void ObserveArmDirectHotBlock(EmuState& state, aarch64::detail::BasicBlock& block);
+#if !FIBERCPU_AARCH64_WASM_JIT
+void PublishArmDirectBlocks(EmuState& state);
+#endif
 #if FIBERCPU_AARCH64_WASM_JIT
 void ArmWasmJitOnBlockInvalidate(aarch64::detail::BasicBlock& block);
 #endif

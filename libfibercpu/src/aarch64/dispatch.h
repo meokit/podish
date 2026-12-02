@@ -122,7 +122,7 @@ A64_FORCE_INLINE void CountJitBlockEntry(State& state, const BasicBlock& block, 
 }
 #endif
 
-enum class ChainProbe { Link, LinkThenIndirectCache, IndirectCache };
+enum class ChainProbe { Link, FixedLink, LinkThenIndirectCache };
 
 template <ChainProbe probe = ChainProbe::Link>
 A64_FORCE_INLINE HandlerFunc TryChainBlock(State& state, const BasicBlock*& target, uint64_t link, uint64_t target_pc,
@@ -141,6 +141,11 @@ A64_FORCE_INLINE HandlerFunc TryChainBlock(State& state, const BasicBlock*& targ
         return std::bit_cast<BasicBlockHeader>(bits);
     };
     const auto matches = [target_pc](BasicBlockHeader header) {
+#if !defined(FIBERCPU_AARCH64_TRUST_IMMEDIATE_LINKS) || FIBERCPU_AARCH64_TRUST_IMMEDIATE_LINKS
+        // The decoder gives a direct branch or fallthrough its own link.
+        // Its destination PC is fixed, and invalidation never reuses a live block.
+        if constexpr (probe == ChainProbe::FixedLink) return header.IsValid();
+#endif
         return header.IsValid() && header.start_pc() == target_pc;
     };
     const auto load_indirect_header = [&] {
@@ -149,20 +154,14 @@ A64_FORCE_INLINE HandlerFunc TryChainBlock(State& state, const BasicBlock*& targ
         target = cache->Find(target_pc);
         return load_header(target);
     };
-    BasicBlockHeader header;
-    if constexpr (probe == ChainProbe::IndirectCache) {
-        header = load_indirect_header();
-        if (!matches(header)) return nullptr;
-    } else {
-        target = LoadBlockLink(link);
-        header = load_header(target);
-        if (!matches(header)) {
-            if constexpr (probe == ChainProbe::Link) {
-                return nullptr;
-            } else {
-                header = load_indirect_header();
-                if (!matches(header)) return nullptr;
-            }
+    target = LoadBlockLink(link);
+    auto header = load_header(target);
+    if (!matches(header)) {
+        if constexpr (probe == ChainProbe::LinkThenIndirectCache) {
+            header = load_indirect_header();
+            if (!matches(header)) return nullptr;
+        } else {
+            return nullptr;
         }
     }
 #ifdef ENABLE_TLB_STATS
@@ -192,7 +191,6 @@ A64_FORCE_INLINE HandlerFunc TryChainBlock(State& state, const BasicBlock*& targ
 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t MemoryOpGeneric(A64_HANDLER_PARAMS);
 FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS);
-FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveIndirectBranchTarget(A64_HANDLER_PARAMS);
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitBlock(A64_HANDLER_PARAMS);
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitSingleStep(A64_HANDLER_PARAMS);
 
@@ -205,19 +203,17 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitSingleStep(A64_HANDLER_PARAMS);
         auto& a64_link = (link);                                                                             \
         const auto a64_target_pc = (target_pc);                                                              \
         const ::fiberish::aarch64::detail::BasicBlock* a64_target_block;                                     \
-        if (const auto a64_entry = ::fiberish::aarch64::detail::TryChainBlock(                               \
+        constexpr auto a64_probe = indirect ? ::fiberish::aarch64::detail::ChainProbe::LinkThenIndirectCache \
+                                            : ::fiberish::aarch64::detail::ChainProbe::FixedLink;            \
+        if (const auto a64_entry = ::fiberish::aarch64::detail::TryChainBlock<a64_probe>(                    \
                 state, a64_target_block, a64_link, a64_target_pc, instr_limit)) [[likely]] {                 \
             ATTR_MUSTTAIL return a64_entry(state, a64_target_block->FirstOp(), instr_limit A64_UTLB_ARGS,    \
                                            flags_cache A64_HANDLER_PIN_ARGS);                                \
         }                                                                                                    \
         auto& a64_frame = *state.active_run;                                                                 \
         a64_frame.exit_target = a64_target_pc;                                                               \
-        if constexpr (indirect) {                                                                            \
-            ATTR_MUSTTAIL return ::fiberish::aarch64::detail::ResolveIndirectBranchTarget(A64_HANDLER_ARGS); \
-        } else {                                                                                             \
-            a64_frame.SetExitLink(&a64_link);                                                                \
-            ATTR_MUSTTAIL return ::fiberish::aarch64::detail::ResolveBranchTargetSlow(A64_HANDLER_ARGS);     \
-        }                                                                                                    \
+        a64_frame.SetExitLink(&a64_link, indirect);                                                          \
+        ATTR_MUSTTAIL return ::fiberish::aarch64::detail::ResolveBranchTargetSlow(A64_HANDLER_ARGS);         \
     } while (false)
 
 enum class DispatchBranch : uint8_t {

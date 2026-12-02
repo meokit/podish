@@ -44,27 +44,26 @@ inline constexpr bool kFastArmPrefixSupported =
 inline constexpr bool kFastArmPrefixSupported = false;
 #endif
 
+inline bool FastArmEnabledByDefault(const char* name) {
+    const auto* value = std::getenv(name);
+    return !value || std::strcmp(value, "1") == 0;
+}
+
 inline bool FastArmRegionEnabled() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("FIBERCPU_ARM_FAST_REGION");
-        return !value || std::strcmp(value, "1") == 0;
-    }();
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_REGION");
     return enabled;
 }
 
-inline bool FastArmLinksEnabled() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("FIBERCPU_ARM_FAST_LINK");
-        return value && std::strcmp(value, "1") == 0;
+inline bool FastArmLinksEnabled(bool default_enabled = false) {
+    static const auto setting = []() -> std::optional<bool> {
+        if (const auto* value = std::getenv("FIBERCPU_ARM_FAST_LINK")) return std::strcmp(value, "1") == 0;
+        return std::nullopt;
     }();
-    return enabled;
+    return setting.value_or(default_enabled);
 }
 
 inline bool FastArmSharedEnabled() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("FIBERCPU_ARM_FAST_SHARED");
-        return value && std::strcmp(value, "1") == 0;
-    }();
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_SHARED");
     return enabled;
 }
 
@@ -85,16 +84,18 @@ inline bool FastArmStackGroupsEnabled() {
 }
 
 inline bool FastArmBoundLinksEnabled() {
-    static const bool enabled = [] {
-        const auto* value = std::getenv("FIBERCPU_ARM_FAST_BOUND_LINK");
-        return value && std::strcmp(value, "1") == 0;
-    }();
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_BOUND_LINK");
     return enabled;
 }
 
 inline bool FastArmSelfLoopsEnabled() {
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_SELF_LOOP") && !FastArmRegLinksEnabled();
+    return enabled;
+}
+
+inline bool FastArmForwardBranchesEnabled() {
     static const bool enabled = [] {
-        const auto* value = std::getenv("FIBERCPU_ARM_FAST_SELF_LOOP");
+        const auto* value = std::getenv("FIBERCPU_ARM_FAST_INTRA_BLOCK");
         return value && std::strcmp(value, "1") == 0 && !FastArmRegLinksEnabled();
     }();
     return enabled;
@@ -111,7 +112,7 @@ inline bool FastArmKnownAddressesEnabled() {
 }
 
 inline bool FastArmShareExitsEnabled() {
-    static const bool enabled = std::getenv("FIBERCPU_ARM_FAST_SHARE_EXITS") != nullptr;
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_SHARE_EXITS");
     return enabled;
 }
 
@@ -136,12 +137,30 @@ inline bool FastArmAlignedMemoryEnabled() {
 }
 
 inline bool FastArmVectorEnabled() {
-    static const bool enabled = std::getenv("FIBERCPU_ARM_FAST_VECTOR") != nullptr;
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_VECTOR");
     return enabled;
 }
 
 inline bool FastArmShortBlocksEnabled() {
-    static const bool enabled = std::getenv("FIBERCPU_ARM_FAST_SHORT") != nullptr;
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_SHORT");
+    return enabled;
+}
+
+inline bool FastArmPreciseRegistersEnabled() {
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_PRECISE_REGS");
+    return enabled;
+}
+
+inline bool FastArmSpillRegistersEnabled() {
+    static const bool enabled = FastArmEnabledByDefault("FIBERCPU_ARM_FAST_SPILL_REGS");
+    return enabled;
+}
+
+inline bool FastArmRegionLocalRegistersEnabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("FIBERCPU_ARM_FAST_REGION_LOCAL_REGS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
     return enabled;
 }
 
@@ -175,6 +194,7 @@ class FastArmPrefix {
     static constexpr unsigned page = 19;
     static constexpr unsigned flat = FIBERCPU_AARCH64_PIN_COUNT == 2 ? 26 : 15;
     static constexpr unsigned available_gprs = 18 - FIBERCPU_AARCH64_PIN_COUNT;
+    static constexpr unsigned available_vectors = 16;
     static constexpr unsigned store_table = 27;
     static constexpr unsigned region_table = 28;
     static constexpr unsigned budget = 22;
@@ -197,17 +217,24 @@ class FastArmPrefix {
         uint64_t target = 0;
         unsigned refund = 0;
         const BasicBlock* bound = nullptr;
+        unsigned target_reg = 32;
+        uint64_t return_pc = 0;
 
         bool SharesTail(const Exit& other) const {
             return dirty == other.dirty && flags_live == other.flags_live && slot_offset == other.slot_offset &&
                    member == other.member && leave == other.leave && link == other.link && target == other.target &&
-                   refund == other.refund && bound == other.bound;
+                   refund == other.refund && bound == other.bound && target_reg == other.target_reg &&
+                   return_pc == other.return_pc;
         }
     };
 
     struct MemberCode {
         asmjit::Label check;
         asmjit::Label body;
+        uint32_t read_on_entry = 0;
+        uint32_t overwritten_on_entry = 0;
+        bool reads_entry_flags = false;
+        bool overwrites_entry_flags = false;
     };
 
     struct RegisterLoad {
@@ -216,9 +243,25 @@ class FastArmPrefix {
         unsigned host;
     };
 
-    std::array<uint8_t, 32> regs_{};
+    struct MemoryRangeCheck {
+        asmjit::Label slow;
+        asmjit::Label resume;
+        asmjit::Label miss;
+        unsigned source;
+        unsigned bytes;
+    };
+
+    using RegisterMap = std::array<uint8_t, 32>;
+    RegisterMap regs_{};
+    RegisterMap region_registers_{};
+    uint32_t region_register_mask_ = pin_mask;
+    unsigned region_gpr_count_ = 0;
+    uint64_t region_dirty_ = 0;
     std::array<uint8_t, 32> vectors_{};
     std::array<std::optional<uint64_t>, 32> known_{};
+    std::array<uint8_t, 32> last_gpr_use_{};
+    uint32_t vacant_hosts_ = 0;
+    uint8_t current_ordinal_ = 0;
     unsigned next_reg_ = 0;
     unsigned next_vector_ = 0;
     uint64_t written_ = 0;
@@ -229,9 +272,13 @@ class FastArmPrefix {
     bool checked_monitor_ = false;
     bool checked_sp_ = false;
     bool reglink_ = false;
+    bool spill_regs_ = false;
+    bool region_local_regs_ = false;
     bool uses_memory_ = false;
+    bool uses_store_table_ = false;
     bool uses_flags_ = false;
     bool updates_flags_ = false;
+    const bool bind_live_blocks_;
     std::optional<bool> translated_write_;
     struct EmissionError : asmjit::ErrorHandler {
         bool failed = false;
@@ -240,11 +287,17 @@ class FastArmPrefix {
     asmjit::CodeHolder code_;
     a64::Assembler assembler_;
     std::vector<Exit> exits_;
+    std::vector<RegisterMap> exit_registers_;
+    std::vector<MemoryRangeCheck> memory_range_checks_;
     std::span<const BasicBlock* const> members_;
     std::vector<MemberCode> member_code_;
+    std::array<asmjit::Label, aarch64::detail::BlockMax> local_labels_{};
+    uint32_t local_targets_ = 0;
     std::vector<std::pair<asmjit::Label, uintptr_t>> literals_;
     std::vector<DirectBranch> direct_branches_;
     size_t member_ = 0;
+    MemberCode* entry_initialization_ = nullptr;
+    uint32_t initializing_gprs_ = 0;
     const BasicBlock* prefix_ = nullptr;
     std::optional<RegisterLoad> last_register_load_;
 
@@ -304,11 +357,17 @@ class FastArmPrefix {
 
     unsigned Register(unsigned guest, bool read, bool sp = false) {
         if (guest == 31 && !sp) return zr;
+        if (read && entry_initialization_) {
+            const auto bit = uint32_t{1} << guest;
+            entry_initialization_->read_on_entry |= bit & ~entry_initialization_->overwritten_on_entry;
+        }
+        if (SpillRegisters()) last_gpr_use_[guest] = current_ordinal_;
         if (regs_[guest] < 32) return regs_[guest];
-        assert(next_reg_ < available_gprs);
-        const auto host = next_reg_++;
+        assert(vacant_hosts_ || next_reg_ < available_gprs);
+        const auto host = vacant_hosts_ ? unsigned(std::countr_zero(vacant_hosts_)) : next_reg_++;
+        vacant_hosts_ &= ~(uint32_t{1} << host);
         regs_[guest] = uint8_t(host);
-        if (read && members_.empty()) LoadRegister(guest, host);
+        if (read && (members_.empty() || region_local_regs_)) LoadRegister(guest, host);
         return host;
     }
 
@@ -316,13 +375,14 @@ class FastArmPrefix {
         known_[guest].reset();
         if (guest == 31 && sp) checked_sp_ = false;
         if (guest < 31 || sp) written_ |= uint32_t{1} << guest;
+        if (entry_initialization_ && (guest < 31 || sp)) initializing_gprs_ |= uint32_t{1} << guest;
         return Register(guest, read, sp);
     }
 
     unsigned VectorRegister(unsigned guest, bool read, bool write = false) {
         if (write) written_ |= uint64_t{1} << (32 + guest);
         if (vectors_[guest] < 32) return vectors_[guest];
-        assert(next_vector_ < 16);
+        assert(next_vector_ < available_vectors);
         const auto host = next_vector_ < 8 ? next_vector_ : next_vector_ + 8;
         ++next_vector_;
         vectors_[guest] = uint8_t(host);
@@ -335,7 +395,107 @@ class FastArmPrefix {
         return host;
     }
 
+    bool HasRegisterHeadroom() const {
+        return next_reg_ <= available_gprs - 4 && next_vector_ <= available_vectors - 4;
+    }
+
+    bool SpillRegisters() const { return spill_regs_ || region_local_regs_; }
+
+    static uint32_t GprBit(unsigned guest, bool sp = false) { return guest == 31 && !sp ? 0 : uint32_t{1} << guest; }
+
+    bool ReserveRegisters(uint32_t gprs, uint32_t vectors = 0) {
+        unsigned vector_count = next_vector_;
+        for (; vectors; vectors &= vectors - 1) vector_count += vectors_[std::countr_zero(vectors)] == 32;
+        if (vector_count > available_vectors) return false;
+        unsigned gpr_count = next_reg_ - std::popcount(vacant_hosts_);
+        for (auto remaining = gprs; remaining; remaining &= remaining - 1)
+            gpr_count += regs_[std::countr_zero(remaining)] == 32;
+        if (!SpillRegisters()) return gpr_count <= available_gprs;
+
+        // Reserve all operands before emitting the guest instruction. Any
+        // evicted dirty value belongs to an earlier, already executed op.
+        while (gpr_count > available_gprs) {
+            unsigned victim = 32;
+            const auto rank = [&](unsigned guest) {
+                return std::pair{bool(written_ & GprBit(guest, true)), last_gpr_use_[guest]};
+            };
+            for (unsigned guest = 0; guest < regs_.size(); ++guest) {
+                if (regs_[guest] >= available_gprs || ((gprs | region_register_mask_) & GprBit(guest, true))) continue;
+                if (victim == 32 || rank(guest) < rank(victim)) victim = guest;
+            }
+            if (victim == 32) return false;
+            const auto bit = GprBit(victim, true);
+            const auto host = regs_[victim];
+            if (written_ & bit) StoreX(host, state, victim * sizeof(uint64_t));
+            written_ &= ~uint64_t(bit);
+            regs_[victim] = 32;
+            vacant_hosts_ |= uint32_t{1} << host;
+            last_register_load_.reset();
+            --gpr_count;
+        }
+        return true;
+    }
+
+    struct RegisterDemand {
+        uint32_t gprs = 0;
+        uint32_t vectors = 0;
+
+        void read_vector(unsigned, unsigned guest) { vectors |= uint32_t{1} << guest; }
+        void write_vector(unsigned guest, bool) { read_vector(0, guest); }
+        void read_gpr(unsigned, unsigned guest) { gprs |= GprBit(guest); }
+        void write_gpr(unsigned guest) { read_gpr(0, guest); }
+        void finish() {}
+    };
+
+    template <bool region>
+    static std::optional<RegisterDemand> DescribeNonInteger(const Instruction& op) {
+        using namespace aarch64::detail;
+        switch (op.kind) {
+            case Kind::Address:
+            case Kind::CompareBranch:
+            case Kind::TestBranch:
+                return RegisterDemand{GprBit(op.rd)};
+            case Kind::BranchImmediate:
+                return RegisterDemand{region && op.operation ? GprBit(30) : 0};
+            case Kind::BranchRegister:
+                return RegisterDemand{GprBit(op.rn)};
+            case Kind::BranchCondition:
+                return RegisterDemand{};
+            case Kind::LoadStoreImmediate:
+            case Kind::LoadStoreRegister:
+            case Kind::LoadStorePair:
+            case Kind::LoadLiteral: {
+                const bool literal = op.kind == Kind::LoadLiteral;
+                if (op.operation == Prefetch) return RegisterDemand{!literal && op.rn == 31 ? GprBit(31, true) : 0};
+                uint32_t gprs = literal ? 0 : GprBit(op.rn, true);
+                if (op.kind == Kind::LoadStoreRegister) gprs |= GprBit(op.rm);
+                const bool pair = op.kind == Kind::LoadStorePair;
+                if (op.word & (1u << 26)) {
+                    uint32_t vectors = uint32_t{1} << op.rd;
+                    if (pair) vectors |= uint32_t{1} << op.ra;
+                    return RegisterDemand{gprs, vectors};
+                }
+                gprs |= GprBit(op.rd);
+                if (pair) gprs |= GprBit(op.ra);
+                return RegisterDemand{gprs};
+            }
+            case Kind::Vector:
+            case Kind::ScalarFloat: {
+                if (!FastArmVectorEnabled()) return std::nullopt;
+                RegisterDemand demand;
+                const auto supported = op.kind == Kind::Vector ? BuildVector<Kind::Vector>(demand, op)
+                                                               : BuildVector<Kind::ScalarFloat>(demand, op);
+                if (!supported) return std::nullopt;
+                return demand;
+            }
+            default:
+                return std::nullopt;
+        }
+    }
+
     void PrepareFlags() {
+        if (entry_initialization_ && !entry_initialization_->overwrites_entry_flags)
+            entry_initialization_->reads_entry_flags = true;
         uses_flags_ = true;
         if (!flags_live_) assembler_.msr(asmjit::imm(a64::Predicate::SysReg::kNZCV), X(nzcv));
         flags_live_ = true;
@@ -414,10 +574,13 @@ class FastArmPrefix {
 #include "jit/arm_fast_control_builder.inc"
 #include "jit/arm_fast_integer_builder.inc"
 
-    void Check(unsigned offset, ConditionBranch condition) {
+    asmjit::Label Check(unsigned offset, ConditionBranch condition) {
+        entry_initialization_ = nullptr;
         const auto branch = assembler_.offset();
         const auto label = Jump(condition);
         exits_.push_back({written_, flags_dirty_, offset, branch, label, member_});
+        if (SpillRegisters()) exit_registers_.push_back(regs_);
+        return label;
     }
 
     void LowBits(unsigned dest, unsigned src, unsigned size) {
@@ -428,8 +591,8 @@ class FastArmPrefix {
 
     void PrepareMemory(unsigned offset, bool write) {
         uses_memory_ = true;
-        if (!flat_loaded_) {
-            if (members_.empty()) LoadX(flat, state, offsetof(aarch64::State, arm_flat_tlb));
+        if (members_.empty() && !flat_loaded_) {
+            LoadX(flat, state, offsetof(aarch64::State, arm_flat_tlb));
             Check(offset, Zero(flat));
             flat_loaded_ = true;
         }
@@ -448,25 +611,30 @@ class FastArmPrefix {
         }
     }
 
-    void ValidateLowAddress(unsigned offset, unsigned source, unsigned alignment) {
+    void MaskHighAndUnaligned(unsigned dest, unsigned source, unsigned alignment) {
         const auto low = std::countr_zero(alignment);
-        assembler_.and_(X(page), X(source), asmjit::imm(0xffffffff00000000ULL | ((uint64_t{1} << low) - 1)));
+        assembler_.and_(X(dest), X(source), asmjit::imm(0xffffffff00000000ULL | ((uint64_t{1} << low) - 1)));
+    }
+
+    void ValidateLowAddress(unsigned offset, unsigned source, unsigned alignment) {
+        MaskHighAndUnaligned(page, source, alignment);
         Check(offset, Zero(page, true));
     }
 
-    void Translate(unsigned offset, bool write, bool checked_range = false, unsigned source = address) {
+    asmjit::Label Translate(unsigned offset, bool write, bool checked_range = false, unsigned source = address) {
         if (!checked_range) {
             ShiftPage(temp, source, 32);
             Check(offset, Zero(temp, true));
         }
         ShiftPage(page, source, 12);
+        uses_store_table_ |= write;
         if (write && !store_table_loaded_) {
             AddX(store_table, flat, mem::ArmFlatTlb::PageCount * sizeof(uintptr_t));
             store_table_loaded_ = true;
         }
         const auto table = write ? store_table : flat;
         assembler_.ldr(X(temp), a64::ptr(X(table), X(page), a64::lsl(3)));
-        Check(offset, Zero(temp));
+        return Check(offset, Zero(temp));
     }
 
     void ValidateSpan(unsigned offset, unsigned bytes, unsigned source = address) {
@@ -474,6 +642,35 @@ class FastArmPrefix {
         LowBits(temp, source, 12);
         AddX(temp, temp, bytes - 1);
         Check(offset, Bit(temp, 12, true));
+    }
+
+    void TranslateTransfer(unsigned offset, bool write, bool checked_range, bool check_span, unsigned bytes,
+                           unsigned source) {
+        if (check_span && bytes > 1 && !checked_range) {
+            // A naturally aligned low address cannot cross a page. Other
+            // addresses use the full checks, including in-page unaligned access.
+            MaskHighAndUnaligned(temp, source, bytes);
+            const auto slow = Jump(Zero(temp, true));
+            const auto resume = assembler_.new_label();
+            assembler_.bind(resume);
+            const auto miss = Translate(offset, write, true, source);
+            memory_range_checks_.push_back({slow, resume, miss, source, bytes});
+            return;
+        }
+        if (check_span) ValidateSpan(offset, bytes, source);
+        Translate(offset, write, checked_range, source);
+    }
+
+    void EmitMemoryRangeChecks() {
+        for (const auto& check : memory_range_checks_) {
+            assembler_.bind(check.slow);
+            ShiftPage(temp, check.source, 32);
+            Branch(Zero(temp, true), check.miss);
+            LowBits(temp, check.source, 12);
+            AddX(temp, temp, check.bytes - 1);
+            Branch(Bit(temp, 12, true), check.miss);
+            assembler_.b(check.resume);
+        }
     }
 
     bool ReusePage() const { return members_.size() <= 1 && FastArmPageReuseEnabled(); }
@@ -515,16 +712,17 @@ class FastArmPrefix {
 #include "jit/arm_fast_memory_builder.inc"
 #include "jit/arm_fast_vector_builder.inc"
 
-    void Spill(uint64_t live, bool flags_live) {
+    void Spill(uint64_t live, bool flags_live, const RegisterMap* exit_gprs = nullptr) {
+        const auto& gprs = exit_gprs ? *exit_gprs : regs_;
         auto dirty = uint32_t(live) & ~pin_mask;
         while (dirty) {
             const unsigned guest = std::countr_zero(dirty);
             dirty &= dirty - 1;
             if (guest < 31 && (dirty & (uint32_t{1} << (guest + 1)))) {
-                assembler_.stp(X(regs_[guest]), X(regs_[guest + 1]), Mem(state, guest * 8));
+                assembler_.stp(X(gprs[guest]), X(gprs[guest + 1]), Mem(state, guest * 8));
                 dirty &= dirty - 1;
             } else {
-                StoreX(regs_[guest], state, guest * 8);
+                StoreX(gprs[guest], state, guest * 8);
             }
         }
         auto vectors = uint32_t(live >> 32);
@@ -538,8 +736,8 @@ class FastArmPrefix {
         if (flags_live) assembler_.mrs(X(nzcv), asmjit::imm(a64::Predicate::SysReg::kNZCV));
     }
 
-    void Tail(uint64_t dirty, bool flags_live, unsigned offset) {
-        Spill(dirty | (reglink_ ? linked_registers : 0), flags_live);
+    void Tail(uint64_t dirty, bool flags_live, unsigned offset, const RegisterMap* exit_gprs = nullptr) {
+        Spill(dirty | (reglink_ ? linked_registers : 0), flags_live, exit_gprs);
         if (FastArmDirectEdgesEnabled()) {
             AddX(address, slot, -int(sizeof(BasicBlock)));
             StoreX(address, state, offsetof(aarch64::State, last_block));
@@ -554,14 +752,18 @@ class FastArmPrefix {
         const bool share = FastArmShareExitsEnabled();
         size_t target = 0;
         const Exit* last = nullptr;
+        const RegisterMap* last_gprs = nullptr;
+        size_t layout = 0;
         for (const auto& exit : exits_) {
-            const bool reuse = share && last && exit.SharesTail(*last);
+            const auto* gprs = SpillRegisters() ? &exit_registers_[layout++] : nullptr;
+            const bool reuse = share && last && exit.SharesTail(*last) && (!gprs || *gprs == *last_gprs);
             if (!reuse) target = assembler_.offset();
             if (target - exit.branch >= (1 << 15)) return false;
             if (code_.bind_label(exit.label, code_.text_section()->section_id(), target) != asmjit::Error::kOk)
                 return false;
-            if (!reuse) emit_tail(exit);
+            if (!reuse) emit_tail(exit, gprs);
             last = &exit;
+            last_gprs = gprs;
         }
         return true;
     }
@@ -575,20 +777,36 @@ class FastArmPrefix {
         return {invalid, Jump(Zero(region_table, true))};
     }
 
-    void TailLinked(uint64_t dirty, bool flags_live, unsigned offset, uint64_t target, unsigned refund,
-                    unsigned target_reg = 32, uint64_t return_pc = 0, bool fallthrough = false) {
+    void LoadLinkedPc(unsigned dest, const BasicBlock& source, uint64_t pc) {
+        if (bind_live_blocks_) {
+            Constant(dest, pc);
+            return;
+        }
+        // The block header belongs to the current address space. The
+        // shared machine code carries only the offset from that block.
+        assembler_.ldur(X(dest), Mem(slot, -int(sizeof(BasicBlock))));
+        LowBits(dest, dest, 39);
+        AddX(dest, dest, int64_t(pc - source.start_pc()));
+    }
+
+    void TailLinked(const BasicBlock& source, uint64_t dirty, bool flags_live, unsigned offset, uint64_t target,
+                    unsigned refund, unsigned target_reg = 32, uint64_t return_pc = 0, bool fallthrough = false,
+                    const RegisterMap* exit_gprs = nullptr) {
         const auto available = refund ? page : budget;
         if (refund) AddX(available, budget, refund);
         const auto budget_miss = Jump(Bit(available, 63, true));
         LoadX(address, slot, offset + (fallthrough ? 0 : sizeof(DecodedOp)) + sizeof(uint64_t));
         const bool indirect = target_reg != 32;
         if (!indirect && !FastArmBoundLinksEnabled()) {
-            Constant(store_table, target);
+            if (bind_live_blocks_ || fallthrough)
+                LoadLinkedPc(store_table, source, target);
+            else
+                LoadX(store_table, slot, offset + sizeof(DecodedOp));
             target_reg = store_table;
         }
         auto [invalid, wrong_pc] = LoadLinkHeader(target_reg);
         auto no_cache = budget_miss;
-        if (indirect && (reglink_ || FastArmIndirectCacheEnabled())) {
+        if (indirect && (!bind_live_blocks_ || reglink_ || FastArmIndirectCacheEnabled())) {
             const auto hit = Jump({});
             assembler_.bind(invalid);
             if (wrong_pc != invalid) assembler_.bind(wrong_pc);
@@ -618,14 +836,14 @@ class FastArmPrefix {
             assembler_.ldrb(W(region_table), Mem(address, offsetof(BasicBlock, flags)));
             const auto ordinary = Jump(Bit(region_table, 2));
             Spill(dirty & ~uint64_t{linked_registers}, false);
-            if (return_pc) Constant(regs_[30], return_pc);
+            if (return_pc) LoadLinkedPc(regs_[30], source, return_pc);
             AddX(flat, flat, linked_prologue_bytes);
             live_edge = Jump({});
             assembler_.bind(ordinary);
         }
-        Spill(dirty | (reglink_ ? linked_registers : 0), flags_live);
+        Spill(dirty | (reglink_ ? linked_registers : 0), flags_live, exit_gprs);
         if (return_pc) {
-            Constant(store_table, return_pc);
+            LoadLinkedPc(store_table, source, return_pc);
             StoreX(store_table, state, 30 * sizeof(uint64_t));
         }
         if (live_edge) assembler_.bind(*live_edge);
@@ -637,12 +855,12 @@ class FastArmPrefix {
         for (const auto& miss : {budget_miss, invalid, hot_count}) assembler_.bind(miss);
         if (wrong_pc != invalid) assembler_.bind(wrong_pc);
         if (no_cache != budget_miss) assembler_.bind(no_cache);
-        Tail(dirty, flags_live, offset);
+        Tail(dirty, flags_live, offset, exit_gprs);
     }
 
     const BasicBlock* BoundTarget(const DecodedOp* current, uint64_t pc, bool fallthrough = false) const {
         using namespace aarch64::detail;
-        if (!FastArmDirectEdgesEnabled()) return nullptr;
+        if (!bind_live_blocks_ || !FastArmDirectEdgesEnabled()) return nullptr;
         const auto* bound = LoadBlockLink(fallthrough ? current->payload : GetExtraOperands(*current).secondary);
         if (!bound || !bound->IsValid() || bound->start_pc() != pc || !(bound->flags & BasicBlock::FastJitFlag) ||
             bound->header.chain.jit_hot_count)
@@ -651,7 +869,7 @@ class FastArmPrefix {
     }
 
     void TailBound(uint64_t dirty, bool flags_live, unsigned offset, unsigned refund, const BasicBlock& bound,
-                   uint64_t return_pc = 0) {
+                   uint64_t return_pc = 0, const RegisterMap* exit_gprs = nullptr) {
         using namespace aarch64::detail;
         const auto available = refund ? page : budget;
         if (refund) AddX(available, budget, refund);
@@ -667,7 +885,7 @@ class FastArmPrefix {
             assembler_.ldrb(W(temp), Mem(address, metadata));
             invalid = Jump(Bit(temp, 5));
         }
-        Spill(dirty, flags_live);
+        Spill(dirty, flags_live, exit_gprs);
         if (return_pc) {
             Constant(store_table, return_pc);
             StoreX(store_table, state, 30 * sizeof(uint64_t));
@@ -683,7 +901,7 @@ class FastArmPrefix {
         assembler_.br(X(temp));
         assembler_.bind(exhausted);
         if (invalid != exhausted) assembler_.bind(invalid);
-        Tail(dirty, flags_live, offset);
+        Tail(dirty, flags_live, offset, exit_gprs);
     }
 
     size_t MemberAt(uint64_t pc) const {
@@ -691,9 +909,28 @@ class FastArmPrefix {
         return size_t(at - members_.begin());
     }
 
-    void ToMember(size_t target, unsigned retired) {
+    std::optional<unsigned> LocalForwardTarget(uint64_t pc, unsigned from) const {
+        if (!local_targets_) return {};
+        const auto ordinal = (pc - members_.front()->start_pc()) / 4;
+        if (ordinal <= from + 1 || ordinal >= local_labels_.size() || !(local_targets_ & (uint32_t{1} << ordinal)))
+            return {};
+        return unsigned(ordinal);
+    }
+
+    void ToLocalTarget(unsigned target, unsigned from) {
+        // A singleton charges its whole block at the exit. Refund the
+        // skipped instructions before continuing with the destination slot.
+        AddX(budget, budget, target - from - 1);
+        assembler_.b(local_labels_[target]);
+    }
+
+    uint64_t RegionLocalDirty(uint64_t dirty) const { return uint32_t(dirty) & ~region_register_mask_; }
+
+    void ToMember(size_t target, unsigned retired, bool terminal = false) {
+        entry_initialization_ = nullptr;
+        if (region_local_regs_) Spill(RegionLocalDirty(written_), false);
         AddX(budget, budget, -int64_t(retired));
-        assembler_.b(member_code_[target].check);
+        if (!terminal || target != member_ + 1) assembler_.b(member_code_[target].check);
     }
 
     void RegionPc(unsigned dest, uint64_t offset) {
@@ -752,6 +989,10 @@ class FastArmPrefix {
     ControlResult LowerInstruction(const BasicBlock& block, const DecodedOp* current, const Instruction& op,
                                    uint64_t pc, unsigned offset, bool link, ControlPlan& plan) {
         using namespace aarch64::detail;
+        if (!HasRegisterHeadroom() && (!HasBuilderInteger(op.kind) || op.kind == Kind::Address)) {
+            const auto demand = DescribeNonInteger<region>(op);
+            if (!demand || !ReserveRegisters(demand->gprs, demand->vectors)) return ControlResult::Unsupported;
+        }
         const auto result = [](bool emitted) { return emitted ? ControlResult::Continue : ControlResult::Unsupported; };
         switch (op.kind) {
 #define ARM_INTEGER(name)                                            \
@@ -796,11 +1037,23 @@ class FastArmPrefix {
 
     unsigned EmitRegionMember(const BasicBlock& block, unsigned count) {
         using namespace aarch64::detail;
+        const bool link = !bind_live_blocks_ && FastArmLinksEnabled(true);
         auto& labels = member_code_[member_];
+        if (region_local_regs_) {
+            regs_ = region_registers_;
+            next_reg_ = region_gpr_count_;
+            written_ = 0;
+            vacant_hosts_ = 0;
+            last_gpr_use_.fill(0);
+            last_register_load_.reset();
+        }
         assembler_.bind(labels.check);
         Check(0, Bit(budget, 63, true));
         exits_.back().leave = true;
         assembler_.bind(labels.body);
+        // The wrapper can omit values replaced before their first read or
+        // any control-flow edge. Exits spill region-wide dirty registers.
+        entry_initialization_ = local_targets_ ? nullptr : &labels;
         flat_loaded_ = false;
         checked_monitor_ = false;
         checked_sp_ = false;
@@ -810,19 +1063,40 @@ class FastArmPrefix {
         unsigned emitted = 0;
         const auto* first = block.FirstOp();
         const auto* current = first;
-        for (; current != block.Sentinel() && next_reg_ <= available_gprs - 4 && next_vector_ <= 12 &&
+        const bool precise_registers = region_local_regs_ || FastArmPreciseRegistersEnabled();
+        for (; current != block.Sentinel() && (precise_registers || HasRegisterHeadroom()) &&
                current->GuestIndex() < count;
              current = current->NextOp()) {
             const auto ordinal = current->GuestIndex();
             const auto pc = block.start_pc() + 4 * ordinal;
             const auto offset = unsigned(reinterpret_cast<const char*>(current) - reinterpret_cast<const char*>(first));
+            if (local_targets_ & (uint32_t{1} << ordinal)) {
+                assembler_.bind(local_labels_[ordinal]);
+                // Other incoming paths may not have run the memory checks
+                // on this path or reached its most recent translation.
+                checked_monitor_ = false;
+                checked_sp_ = false;
+                translated_write_.reset();
+                known_.fill({});
+            }
             const auto raw = block.Word(ordinal);
             if (raw == NopWord) continue;
             const auto op = DecodeFields(raw);
+            current_ordinal_ = uint8_t(ordinal);
+            initializing_gprs_ = 0;
+            const bool next_is_target = local_targets_ && current->NextOp() != block.Sentinel() &&
+                                        (local_targets_ & (uint32_t{1} << current->NextOp()->GuestIndex()));
+            if (!next_is_target && FuseIntegerPair(block, current, op, count)) {
+                if (entry_initialization_) labels.overwritten_on_entry |= initializing_gprs_ & ~labels.read_on_entry;
+                emitted += 2;
+                current = current->NextOp();
+                continue;
+            }
             ControlPlan plan;
-            const auto control = LowerInstruction<true>(block, current, op, pc, offset, false, plan);
+            const auto control = LowerInstruction<true>(block, current, op, pc, offset, link, plan);
             if (control == ControlResult::Terminal) return emitted + 1;
             if (control == ControlResult::Continue) {
+                if (entry_initialization_) labels.overwritten_on_entry |= initializing_gprs_ & ~labels.read_on_entry;
                 ++emitted;
                 continue;
             }
@@ -831,19 +1105,20 @@ class FastArmPrefix {
         const auto ordinal = current == block.Sentinel() ? block.inst_count() : current->GuestIndex();
         const auto successor = MemberAt(block.start_pc() + 4 * count);
         if (ordinal >= count && successor != members_.size()) {
-            ToMember(successor, count);
+            ToMember(successor, count, true);
         } else {
             Check(unsigned(reinterpret_cast<const char*>(current) - reinterpret_cast<const char*>(first)), {});
         }
         return emitted;
     }
 
-    void EmitRegionExit(const Exit& exit) {
+    void EmitRegionExit(const Exit& exit, const RegisterMap* gprs) {
         const auto& block = *members_[exit.member];
+        const auto offset = exit.link ? 0 : exit.slot_offset;
         if (members_.size() > 1) {
             LoadX(slot, region_table, exit.member * sizeof(void*));
             StoreX(slot, state, offsetof(aarch64::State, last_block));
-            AddX(slot, slot, sizeof(BasicBlock) + exit.slot_offset);
+            AddX(slot, slot, sizeof(BasicBlock) + offset);
         } else if (FastArmDirectEdgesEnabled()) {
             AddX(address, slot, -int(sizeof(BasicBlock)));
             StoreX(address, state, offsetof(aarch64::State, last_block));
@@ -853,26 +1128,41 @@ class FastArmPrefix {
             StoreX(temp, state, offsetof(aarch64::State, pc));
             Constant(temp, reinterpret_cast<uintptr_t>(aarch64::detail::FiberArmJitLeave));
         } else {
-            if (members_.size() == 1) AddX(slot, slot, exit.slot_offset);
+            if (members_.size() == 1) AddX(slot, slot, offset);
             AddX(budget, budget, -int64_t(block.inst_count()));
-            LoadX(temp, slot, 0);
+            if (exit.link)
+                TailLinked(block, region_local_regs_ ? region_dirty_ | RegionLocalDirty(exit.dirty) : written_,
+                           updates_flags_, exit.slot_offset, exit.target, exit.refund, exit.target_reg, exit.return_pc,
+                           false, gprs);
+            else
+                LoadX(temp, slot, 0);
         }
+        if (region_local_regs_ && !exit.link) Spill(RegionLocalDirty(exit.dirty), false, gprs);
     }
 
     void EmitWrapper(size_t member) {
         const auto& block = *members_[member];
+        const auto& entry = member_code_[member];
         if (members_.size() > 1) LoadX(region_table, slot, block.RegionContextOffset());
         if (uses_memory_) {
             LoadX(flat, state, offsetof(aarch64::State, arm_flat_tlb));
-            AddX(store_table, flat, mem::ArmFlatTlb::PageCount * sizeof(uintptr_t));
+            // Internal edges keep the wrapper's TLB pointer until the region exits.
+            // With no flat TLB, resume the decoded slot with the entry budget intact.
+            const auto have_flat_tlb = Jump(Zero(flat, true));
+            LoadX(temp, slot, 0);
+            assembler_.br(X(temp));
+            assembler_.bind(have_flat_tlb);
+            if (uses_store_table_) AddX(store_table, flat, mem::ArmFlatTlb::PageCount * sizeof(uintptr_t));
         }
+        const auto& gprs = region_local_regs_ ? region_registers_ : regs_;
+        const auto skip = pin_mask | entry.overwritten_on_entry;
         for (unsigned guest = 0; guest <= 31; ++guest) {
-            if (regs_[guest] == 32 || ((pin_mask >> guest) & 1)) continue;
-            if (guest < 31 && regs_[guest + 1] < 32 && !((pin_mask >> (guest + 1)) & 1)) {
-                assembler_.ldp(X(regs_[guest]), X(regs_[guest + 1]), Mem(state, guest * 8));
+            if (gprs[guest] == 32 || ((skip >> guest) & 1)) continue;
+            if (guest < 31 && gprs[guest + 1] < 32 && !((skip >> (guest + 1)) & 1)) {
+                assembler_.ldp(X(gprs[guest]), X(gprs[guest + 1]), Mem(state, guest * 8));
                 ++guest;
             } else {
-                LoadX(regs_[guest], state, guest * 8);
+                LoadX(gprs[guest], state, guest * 8);
             }
         }
         if (next_vector_) {
@@ -884,13 +1174,66 @@ class FastArmPrefix {
                     assembler_.ldr(a64::q(vectors_[guest]), Mem(padding ? page : state, (base + guest) * 16));
             }
         }
-        if (uses_flags_ || updates_flags_) assembler_.msr(asmjit::imm(a64::Predicate::SysReg::kNZCV), X(nzcv));
+        if ((uses_flags_ || updates_flags_) && !entry.overwrites_entry_flags)
+            assembler_.msr(asmjit::imm(a64::Predicate::SysReg::kNZCV), X(nzcv));
         AddX(budget, budget, block.inst_count());
         assembler_.b(member_code_[member].body);
     }
 
+    unsigned RegionMemberCount(size_t member) const {
+        const auto& block = *members_[member];
+        auto count = block.inst_count();
+        if (member + 1 < members_.size())
+            count = std::min(count, unsigned(members_[member + 1]->start_pc() - block.start_pc()) / 4);
+        return count;
+    }
+
+    void SelectRegionRegisters() {
+        using namespace aarch64::detail;
+        std::array<unsigned, 32> member_count{};
+        std::array<unsigned, 32> uses{};
+        for (size_t i = 0; i < members_.size(); ++i) {
+            const auto& block = *members_[i];
+            const auto limit = RegionMemberCount(i);
+            uint32_t seen = 0;
+            for (auto* current = block.FirstOp(); current != block.Sentinel() && current->GuestIndex() < limit;
+                 current = current->NextOp()) {
+                const auto word = block.Word(current->GuestIndex());
+                if (word == NopWord) continue;
+                const auto op = DecodeFields(word);
+                uint32_t gprs;
+                if (HasBuilderInteger(op.kind) && op.kind != Kind::Address) {
+                    const auto operands = DescribeInteger(op);
+                    if (!operands.supported) break;
+                    gprs = operands.Gprs(op);
+                } else {
+                    const auto demand = DescribeNonInteger<true>(op);
+                    if (!demand) break;
+                    gprs = demand->gprs;
+                }
+                seen |= gprs;
+                for (; gprs; gprs &= gprs - 1) ++uses[std::countr_zero(gprs)];
+            }
+            for (; seen; seen &= seen - 1) ++member_count[std::countr_zero(seen)];
+        }
+        region_registers_ = regs_;
+        constexpr unsigned max_shared = 6;
+        for (; region_gpr_count_ < max_shared; ++region_gpr_count_) {
+            unsigned best = 32;
+            for (unsigned guest = 0; guest < region_registers_.size(); ++guest) {
+                if (member_count[guest] < 2 || region_registers_[guest] != 32) continue;
+                if (best == 32 ||
+                    std::pair{member_count[guest], uses[guest]} > std::pair{member_count[best], uses[best]})
+                    best = guest;
+            }
+            if (best == 32) break;
+            region_registers_[best] = uint8_t(region_gpr_count_);
+            region_register_mask_ |= GprBit(best, true);
+        }
+    }
+
 public:
-    FastArmPrefix() {
+    explicit FastArmPrefix(bool bind_live_blocks = true) : bind_live_blocks_(bind_live_blocks) {
         regs_.fill(32);
         vectors_.fill(32);
 #define A64_RAW_PIN_INIT(reg, slot) regs_[reg] = 24 + slot;
@@ -905,15 +1248,16 @@ public:
         exits_.reserve(32);
     }
 
-    std::span<const uint8_t> Compile(const BasicBlock& block) {
+    std::span<const uint8_t> Compile(const BasicBlock& block, bool allow_spill = true) {
         if (error_.failed) return {};
         using namespace aarch64::detail;
         prefix_ = &block;
         const auto* first = block.FirstOp();
         const auto* current = first;
         unsigned emitted = 0;
-        const bool link = FastArmLinksEnabled();
+        const bool link = FastArmLinksEnabled(!bind_live_blocks_);
         reglink_ = FastArmRegLinksEnabled();
+        spill_regs_ = allow_spill && !reglink_ && FastArmSpillRegistersEnabled();
         if (reglink_) {
             regs_[2] = 0;
             regs_[3] = 1;
@@ -927,7 +1271,8 @@ public:
             assert(error_.failed || assembler_.offset() == linked_prologue_bytes);
         }
         ControlPlan plan;
-        for (; current != block.Sentinel() && next_reg_ <= available_gprs - 4 && next_vector_ <= 12;) {
+        const bool precise_registers = spill_regs_ || FastArmPreciseRegistersEnabled();
+        for (; current != block.Sentinel() && (precise_registers || HasRegisterHeadroom());) {
             if (FastArmStackGroupsEnabled()) {
                 if (const auto count = MemoryGroup(block, current)) {
                     emitted += count;
@@ -941,6 +1286,12 @@ public:
                 continue;
             }
             const auto op = DecodeFields(raw);
+            current_ordinal_ = uint8_t(current->GuestIndex());
+            if (FuseIntegerPair(block, current, op, block.inst_count())) {
+                emitted += 2;
+                current = current->NextOp()->NextOp();
+                continue;
+            }
             const auto pc = block.start_pc() + current->GuestIndex() * 4;
             if (LowerInstruction<false>(block, current, op, pc, offset, link, plan) != ControlResult::Continue) break;
             ++emitted;
@@ -952,23 +1303,26 @@ public:
         if (plan.terminal_bound)
             TailBound(written_, flags_dirty_, offset, 0, *plan.terminal_bound, plan.return_pc);
         else if (plan.terminal_link)
-            TailLinked(written_, flags_dirty_, offset, plan.terminal_target, 0, plan.terminal_reg, plan.return_pc);
+            TailLinked(block, written_, flags_dirty_, offset, plan.terminal_target, 0, plan.terminal_reg,
+                       plan.return_pc);
         else if (link && current == block.Sentinel()) {
             if (const auto* bound = BoundTarget(current, block.end_pc(), true))
                 TailBound(written_, flags_dirty_, offset, 0, *bound);
             else
-                TailLinked(written_, flags_dirty_, offset, block.end_pc(), 0, 32, 0, true);
+                TailLinked(block, written_, flags_dirty_, offset, block.end_pc(), 0, 32, 0, true);
         } else
             Tail(written_, flags_dirty_, offset);
-        if (!EmitExits([&](const Exit& exit) {
+        if (!EmitExits([&](const Exit& exit, const RegisterMap* gprs) {
                 if (exit.bound)
-                    TailBound(exit.dirty, exit.flags_live, exit.slot_offset, exit.refund, *exit.bound);
+                    TailBound(exit.dirty, exit.flags_live, exit.slot_offset, exit.refund, *exit.bound, 0, gprs);
                 else if (exit.link)
-                    TailLinked(exit.dirty, exit.flags_live, exit.slot_offset, exit.target, exit.refund);
+                    TailLinked(block, exit.dirty, exit.flags_live, exit.slot_offset, exit.target, exit.refund, 32, 0,
+                               false, gprs);
                 else
-                    Tail(exit.dirty, exit.flags_live, exit.slot_offset);
+                    Tail(exit.dirty, exit.flags_live, exit.slot_offset, gprs);
             }))
             return {};
+        EmitMemoryRangeChecks();
         FinishLiterals();
         return Code();
     }
@@ -986,9 +1340,16 @@ public:
         return Code();
     }
 
-    std::span<const uint8_t> CompileRegion(std::span<const BasicBlock* const> members, std::vector<size_t>& wrappers) {
+    std::span<const uint8_t> CompileRegion(std::span<const BasicBlock* const> members, std::vector<size_t>& wrappers,
+                                           uint32_t local_targets = 0) {
         if (error_.failed) return {};
+        assert(!local_targets || members.size() == 1);
         members_ = members;
+        local_targets_ = local_targets;
+        for (auto bits = local_targets; bits; bits &= bits - 1)
+            local_labels_[std::countr_zero(bits)] = assembler_.new_label();
+        region_local_regs_ = members_.size() > 1 && FastArmRegionLocalRegistersEnabled();
+        if (region_local_regs_) SelectRegionRegisters();
         member_code_.reserve(members.size());
         for (size_t i = 0; i < members.size(); ++i)
             member_code_.push_back({assembler_.new_label(), assembler_.new_label()});
@@ -996,28 +1357,22 @@ public:
         unsigned emitted = 0;
         for (member_ = 0; member_ < members.size(); ++member_) {
             const auto& block = *members[member_];
-            auto count = block.inst_count();
-            if (member_ + 1 < members.size())
-                count = std::min(count, unsigned(members[member_ + 1]->start_pc() - block.start_pc()) / 4);
-            emitted += EmitRegionMember(block, count);
+            emitted += EmitRegionMember(block, RegionMemberCount(member_));
+            if (region_local_regs_) region_dirty_ |= written_ & ~RegionLocalDirty(written_);
         }
         if (emitted < 2 * members.size()) return {};
-        uint64_t live = 0;
-        for (unsigned guest = 2; guest <= 31; ++guest) {
-            if (regs_[guest] < 32) live |= uint32_t{1} << guest;
-        }
-        for (unsigned guest = 0; guest <= 31; ++guest) {
-            if (vectors_[guest] < 32) live |= uint64_t{1} << (32 + guest);
-        }
         const auto tail = assembler_.new_label();
         assembler_.bind(tail);
-        Spill(live, updates_flags_);
+        // Any member can share this exit. Registers never written by the region
+        // are still current in the guest state.
+        Spill(region_local_regs_ ? region_dirty_ : written_, updates_flags_);
         assembler_.br(X(temp));
-        if (!EmitExits([&](const Exit& exit) {
-                EmitRegionExit(exit);
-                assembler_.b(tail);
+        if (!EmitExits([&](const Exit& exit, const RegisterMap* gprs) {
+                EmitRegionExit(exit, gprs);
+                if (!exit.link) assembler_.b(tail);
             }))
             return {};
+        EmitMemoryRangeChecks();
         for (size_t member = 0; member < members.size(); ++member) {
             wrappers.push_back(assembler_.offset());
             EmitWrapper(member);
@@ -1025,6 +1380,34 @@ public:
         return Code();
     }
 };
+
+inline uint32_t FastArmForwardBranchTargets(const aarch64::detail::BasicBlock& block) {
+    using namespace aarch64::detail;
+    uint32_t slots = 0;
+    uint32_t targets = 0;
+    for (const auto* slot = block.FirstOp(); slot != block.Sentinel(); slot = slot->NextOp()) {
+        const auto ordinal = slot->GuestIndex();
+        slots |= uint32_t{1} << ordinal;
+        if (!slot->Has(HasBranchLink)) continue;
+        const auto op = DecodeFields(block.Word(ordinal));
+        if (!IsConditionalBranch(op.kind)) continue;
+        const auto pc = block.start_pc() + 4 * ordinal;
+        const auto target = pc + op.immediate;
+        if (target > pc + 4 && target < block.end_pc()) targets |= uint32_t{1} << ((target - block.start_pc()) / 4);
+    }
+    return targets & slots;
+}
+
+inline bool HasFastArmSelfLoop(const aarch64::detail::BasicBlock& block) {
+    using namespace aarch64::detail;
+    for (const auto* current = block.FirstOp(); current != block.Sentinel(); current = current->NextOp()) {
+        if (!current->Has(HasBranchLink)) continue;
+        const auto op = DecodeFields(block.Word(current->GuestIndex()));
+        const auto pc = block.start_pc() + 4 * current->GuestIndex();
+        if (op.kind != aarch64::Kind::BranchRegister && pc + op.immediate == block.start_pc()) return true;
+    }
+    return false;
+}
 
 class FastArmArena {
     std::vector<std::unique_ptr<ExecutableArena::Region>> slabs_;
@@ -1067,22 +1450,13 @@ public:
 
     aarch64::detail::HandlerFunc Compile(const aarch64::detail::BasicBlock& block, bool allow_self_loop = true) {
         if constexpr (!kFastArmPrefixSupported) return nullptr;
-        if (allow_self_loop && FastArmSelfLoopsEnabled()) {
-            using namespace aarch64::detail;
-            for (const auto* current = block.FirstOp(); current != block.Sentinel(); current = current->NextOp()) {
-                if (!current->Has(HasBranchLink)) continue;
-                const auto op = DecodeFields(block.Word(current->GuestIndex()));
-                const auto pc = block.start_pc() + 4 * current->GuestIndex();
-                if (op.kind != aarch64::Kind::BranchRegister && pc + op.immediate == block.start_pc()) {
-                    const std::array members{&block};
-                    auto entries = CompileRegion(members);
-                    if (!entries.empty()) return entries[0];
-                    break;
-                }
-            }
+        if (allow_self_loop && FastArmSelfLoopsEnabled() && HasFastArmSelfLoop(block)) {
+            const std::array members{&block};
+            auto entries = CompileRegion(members);
+            if (!entries.empty()) return entries[0];
         }
         FastArmPrefix compiler;
-        const auto machine_code = compiler.Compile(block);
+        const auto machine_code = compiler.Compile(block, !allow_self_loop);
         auto* code = Install(machine_code, &compiler);
         if (code) TraceFastCode(block.start_pc(), reinterpret_cast<uintptr_t>(code), machine_code.size(), 1);
         return reinterpret_cast<aarch64::detail::HandlerFunc>(code);

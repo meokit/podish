@@ -38,6 +38,12 @@ struct CodeCacheState;
 #if FIBERCPU_BLOCK_CACHE_PROFILE
 void RetireBlockCacheProfile(const mem::CodeCacheState& cache);
 #endif
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+void RetireArmNativeJit(mem::CodeCacheState& cache);
+#endif
+#if FIBERCPU_I386_NATIVE_JIT
+void RetireI386NativeJit(mem::CodeCacheState& cache);
+#endif
 
 struct ArmDirectJit;
 struct I386NativeJit;
@@ -501,6 +507,7 @@ struct CodeCacheState {
     uint64_t flush_count = 0;
     uint64_t generation = 0;
     uint64_t reset_request_epoch = 0;
+    uint64_t native_jit_generation = 0;
     bool pending_flush = false;
     bool pending_budget_flush = false;
     bool has_weighted_profile = false;
@@ -1956,6 +1963,23 @@ public:
         if (!cache.pending_flush) return;
         cache.HardResetReleaseAll(1, cache.pending_budget_flush ? 1 : 0);
         on_code_cache_hard_reset();
+    }
+
+    // Called by the owner before executing a selected cache, with a lease on
+    // the run's new executable generation. No old generation is still running.
+    void sync_native_jit_generation(uint64_t generation) {
+        if (!generation) return;
+        auto& cache = code_cache();
+        if (cache.native_jit_generation == generation) return;
+        if (cache.native_jit_generation) {
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
+            RetireArmNativeJit(cache);
+#endif
+#if FIBERCPU_I386_NATIVE_JIT
+            RetireI386NativeJit(cache);
+#endif
+        }
+        cache.native_jit_generation = generation;
     }
 
     void remember_allocated_block(BasicBlock* block) { code_cache().RememberAllocatedBlock(block); }

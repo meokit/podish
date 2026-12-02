@@ -551,7 +551,7 @@ int main(int argc, char** argv) {
     char error[256]{};
     if (recording) {
         std::string options = "WeightedProfilePath=" + std::string(argv[2]);
-        constexpr char Extra[] = "\0JitHotThreshold=2";
+        constexpr char Extra[] = "\0JitHotThreshold=2\0JitWorkers=0";
         options.append(Extra, sizeof(Extra));
         run.reset(X86_CreateRun(options.data(), options.size(), error, sizeof(error)));
         if (!run) {

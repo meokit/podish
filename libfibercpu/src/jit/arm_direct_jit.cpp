@@ -10,6 +10,7 @@
 #include <optional>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 #include "aarch64/decoder.h"
 #include "aarch64/dispatch.h"
@@ -19,6 +20,7 @@
 #include "jit/wasm_runtime.h"
 #else
 #include "jit/arm_fast_prefix.h"
+#include "jit/native_jit_pool.h"
 #if FIBERCPU_AARCH64_JIT_X64
 #include "jit/arm_x64_builder.h"
 #endif
@@ -132,11 +134,23 @@ struct ArmDirectJit {
 #endif
 #if !FIBERCPU_AARCH64_WASM_JIT
     std::unordered_map<uint64_t, unsigned> region_attempts;
+    struct Pending {
+        aarch64::detail::BasicBlock* root;
+        uint16_t revision;
+        bool region;
+        std::optional<mem::Mmu::ArmPageRegionStamp> stamp;
+        std::vector<mem::CodeCacheState::ArmBlocks::RegionEntry> sites;
+        std::shared_ptr<const NativeJitTicket> ticket;
+    };
+    std::shared_ptr<NativeJitMailbox> mailbox;
+    std::vector<Pending> pending;
 #endif
 };
 
 namespace {
 using ArmBlock = aarch64::detail::BasicBlock;
+using ArmSlot = aarch64::detail::DecodedOp;
+using ArmHandler = aarch64::detail::HandlerFunc;
 #if !FIBERCPU_AARCH64_WASM_JIT
 using ArmRegionStamp = mem::Mmu::ArmPageRegionStamp;
 using ArmRegionEntry = mem::CodeCacheState::ArmBlocks::RegionEntry;
@@ -144,7 +158,11 @@ using ArmRegionEntry = mem::CodeCacheState::ArmBlocks::RegionEntry;
 using namespace aarch64;
 using namespace aarch64::detail;
 
+#if FIBERCPU_AARCH64_WASM_JIT
 constexpr uint16_t kDefaultHotThreshold = 8;
+#else
+constexpr uint16_t kDefaultHotThreshold = arm_jit::kFastArmPrefixSupported ? 192 : 8;
+#endif
 
 uint16_t HotThreshold(const EmuState& engine) {
     const auto& options = engine.mmu.code_cache().run_options;
@@ -203,6 +221,103 @@ RegionCandidate RegionEdges(ArmBlock& block) {
     return candidate;
 }
 
+std::vector<ArmBlock*> SelectRegion(std::vector<RegionCandidate>& available, ArmBlock& root, bool cyclic_only) {
+    if (available.size() < 2) return {};
+    const auto address = [](const RegionCandidate& item) { return item.block->start_pc(); };
+    const auto has_edge = [](const RegionCandidate& source, const RegionCandidate& target) {
+        const auto pc = target.block->start_pc();
+        return (pc > source.block->start_pc() && pc < source.block->end_pc()) ||
+               std::ranges::find(source.targets, pc & PageMask) != source.targets.end();
+    };
+    // Sequential execution can enter a member partway through another member.
+    // Charge each guest instruction once, even when several member ranges overlap.
+    const auto add_instructions = [](const RegionCandidate& candidate, std::bitset<PageBytes / 4> words) {
+        const auto& block = *candidate.block;
+        const auto start = (block.start_pc() & PageMask) / 4;
+        for (unsigned i = 0; i < block.inst_count(); ++i) words.set(start + i);
+        return words;
+    };
+    std::ranges::sort(available, {}, address);
+    const auto entry = std::ranges::find(available, &root, &RegionCandidate::block);
+    if (entry == available.end()) return {};
+
+    // Index the page's edges once. The two reachability walks then visit
+    // only branch targets and entries overlapped by the source block.
+    constexpr size_t no_edge = SIZE_MAX;
+    struct Edge {
+        uint16_t from;
+        uint16_t to;
+        size_t previous_incoming;
+    };
+    std::array<int16_t, PageBytes / 4> by_offset;
+    by_offset.fill(-1);
+    for (size_t i = 0; i < available.size(); ++i)
+        by_offset[(address(available[i]) & PageMask) / 4] = static_cast<int16_t>(i);
+    std::vector<Edge> edges;
+    edges.reserve(available.size());
+    std::vector<size_t> outgoing(available.size() + 1);
+    std::vector<size_t> incoming(available.size(), no_edge);
+    for (size_t i = 0; i < available.size(); ++i) {
+        outgoing[i] = edges.size();
+        const auto add_edge = [&](size_t target) {
+            const auto previous = std::exchange(incoming[target], edges.size());
+            edges.push_back({static_cast<uint16_t>(i), static_cast<uint16_t>(target), previous});
+        };
+        for (auto offset : available[i].targets) {
+            if (const auto target = by_offset[offset / 4]; target >= 0) add_edge(target);
+        }
+        const auto end = available[i].block->end_pc();
+        for (size_t j = i + 1; j < available.size() && address(available[j]) < end; ++j) add_edge(j);
+    }
+    outgoing.back() = edges.size();
+
+    // Keep loops rooted at the hot entry together before adding their one-way
+    // predecessors or exits. Selection stays connected and emission is in PC order.
+    const auto reachable = [&](bool reverse) {
+        const auto start = size_t(entry - available.begin());
+        std::bitset<PageBytes / 4> visited;
+        visited.set(start);
+        std::array<uint16_t, PageBytes / 4> work;
+        size_t count = 0;
+        work[count++] = static_cast<uint16_t>(start);
+        const auto visit = [&](size_t block) {
+            if (visited.test(block)) return;
+            visited.set(block);
+            work[count++] = static_cast<uint16_t>(block);
+        };
+        for (size_t next = 0; next < count; ++next) {
+            const auto block = work[next];
+            if (reverse) {
+                for (auto edge = incoming[block]; edge != no_edge; edge = edges[edge].previous_incoming)
+                    visit(edges[edge].from);
+            } else {
+                for (auto edge = outgoing[block]; edge < outgoing[block + 1]; ++edge) visit(edges[edge].to);
+            }
+        }
+        return visited;
+    };
+    const auto cycle = reachable(false) & reachable(true);
+    if (cyclic_only && cycle.count() < 2) return {};
+    const auto rank = [&](const RegionCandidate* candidate) {
+        const auto pc = address(*candidate);
+        const auto start = root.start_pc();
+        return std::tuple{!cycle.test(candidate - available.data()), candidate->block->header.chain.jit_hot_count,
+                          pc < start ? start - pc : pc - start, pc};
+    };
+    const auto eligible_edge = [&](const RegionCandidate& source, const RegionCandidate& target) {
+        return (!cyclic_only || (cycle.test(&source - available.data()) && cycle.test(&target - available.data()))) &&
+               has_edge(source, target);
+    };
+    const auto selected = SelectPageRegion(std::span<const RegionCandidate>(available), root, eligible_edge,
+                                           add_instructions, [&](auto* a, auto* b) { return rank(a) < rank(b); });
+    if (selected.empty()) return {};
+
+    std::vector<ArmBlock*> result;
+    result.reserve(selected.size());
+    for (const auto* item : selected) result.push_back(item->block);
+    return result;
+}
+
 std::optional<CapturedRegion> CapturePage(const EmuState& engine, ArmBlock& root, bool cyclic_only) {
     if (!root.HasRegionContext() || root.RegionContext()) return std::nullopt;
     const auto page = root.start_pc() & ~PageMask;
@@ -220,74 +335,30 @@ std::optional<CapturedRegion> CapturePage(const EmuState& engine, ArmBlock& root
             !cache.regions.Overlaps(page, *block))
             available.push_back(RegionEdges(*block));
 
-    const auto address = [](const RegionCandidate& item) { return item.block->start_pc(); };
-    const auto has_edge = [](const RegionCandidate& source, const RegionCandidate& target) {
-        const auto pc = target.block->start_pc();
-        return (pc > source.block->start_pc() && pc < source.block->end_pc()) ||
-               std::ranges::find(source.targets, pc & PageMask) != source.targets.end();
-    };
-    // Sequential execution can enter a member partway through another member.
-    // Charge each guest instruction once, even when several member ranges overlap.
-    const auto add_instructions = [](const RegionCandidate& candidate, std::bitset<PageBytes / 4> words) {
-        const auto& block = *candidate.block;
-        const auto start = (block.start_pc() & PageMask) / 4;
-        for (unsigned i = 0; i < block.inst_count(); ++i) words.set(start + i);
-        return words;
-    };
-    std::ranges::sort(available, {}, address);
-    const auto entry = std::ranges::find(available, &root, &RegionCandidate::block);
-    if (entry == available.end()) return std::nullopt;
-
-    // Keep loops rooted at the hot entry together before adding their one-way
-    // predecessors or exits. Selection stays connected and emission is in PC order.
-    const auto reachable = [&](bool reverse) {
-        const auto start = size_t(entry - available.begin());
-        std::bitset<PageBytes / 4> visited;
-        visited.set(start);
-        std::vector<size_t> work{start};
-        for (size_t next = 0; next < work.size(); ++next) {
-            const auto& source = available[work[next]];
-            for (size_t i = 0; i < available.size(); ++i) {
-                if (visited.test(i)) continue;
-                const auto& target = available[i];
-                if (!(reverse ? has_edge(target, source) : has_edge(source, target))) continue;
-                visited.set(i);
-                work.push_back(i);
-            }
-        }
-        return visited;
-    };
-    const auto cycle = reachable(false) & reachable(true);
-    if (cyclic_only && cycle.count() < 2) return std::nullopt;
-    const auto rank = [&](const RegionCandidate* candidate) {
-        const auto pc = address(*candidate);
-        const auto start = root.start_pc();
-        return std::tuple{!cycle.test(candidate - available.data()), candidate->block->header.chain.jit_hot_count,
-                          pc < start ? start - pc : pc - start, pc};
-    };
-    const auto eligible_edge = [&](const RegionCandidate& source, const RegionCandidate& target) {
-        return (!cyclic_only || (cycle.test(&source - available.data()) && cycle.test(&target - available.data()))) &&
-               has_edge(source, target);
-    };
-    const auto selected = SelectPageRegion(std::span<const RegionCandidate>(available), root, eligible_edge,
-                                           add_instructions, [&](auto* a, auto* b) { return rank(a) < rank(b); });
+    const auto selected = SelectRegion(available, root, cyclic_only);
     if (selected.empty()) return std::nullopt;
-
     CapturedRegion region{*stamp, {}};
     region.entries.reserve(selected.size());
-    for (const auto* candidate : selected) {
-        auto* block = candidate->block;
+    for (auto* block : selected)
         region.entries.push_back({block->start_pc(), block, block->invalidation_revision, nullptr});
-    }
     return region;
 }
 
-bool TryFastRegion(ArmDirectJit& jit, EmuState& engine, ArmBlock& block) {
+bool CyclicRegionsOnly() {
     static const bool cyclic_only = std::getenv("FIBERCPU_ARM_FAST_CYCLIC_ONLY") != nullptr;
+    return cyclic_only;
+}
+
+size_t RegionMemberLimit() {
     static const size_t max_members = [] {
         const auto* text = std::getenv("FIBERCPU_ARM_FAST_REGION_LIMIT");
         return text ? size_t(std::strtoul(text, nullptr, 10)) : ArmBlock::MaxRegionMembers;
     }();
+    return max_members;
+}
+
+bool TryFastRegion(ArmDirectJit& jit, EmuState& engine, ArmBlock& block) {
+    const bool cyclic_only = CyclicRegionsOnly();
     const auto page = block.start_pc() & ~PageMask;
     if (cyclic_only) {
         bool backward = false;
@@ -305,7 +376,7 @@ bool TryFastRegion(ArmDirectJit& jit, EmuState& engine, ArmBlock& block) {
         ++attempts;
     }
     auto region = CapturePage(engine, block, cyclic_only);
-    if (!region || region->entries.size() > max_members) return false;
+    if (!region || region->entries.size() > RegionMemberLimit()) return false;
     std::vector<const ArmBlock*> blocks;
     auto& entries = region->entries;
     std::erase_if(entries, [](const auto& entry) {
@@ -324,6 +395,226 @@ bool TryFastRegion(ArmDirectJit& jit, EmuState& engine, ArmBlock& block) {
     if (auto* trace = arm_jit::DirectJitTrace())
         std::fprintf(trace, "arm_region_install,%llu,%zu\n", static_cast<unsigned long long>(page), code.size());
     return true;
+}
+
+// Rebuild the emitter's decoded layout from scalar values. Secondary link
+// slots and entry addresses belong to the live cache and are never captured.
+struct ArmSnapshot {
+    ArmBlock block{};
+    alignas(ArmSlot)
+        std::array<std::byte, ArmBlock::CalculateSize(2 * BlockMax, true, true, BlockMax) - sizeof(ArmBlock)> storage;
+
+    explicit ArmSnapshot(const ArmBlock& source) {
+        block.header.chain = source.header.chain;
+        block.sentinel_slot_index = source.sentinel_slot_index;
+        block.flags = (source.flags & ArmBlock::HasSentinelFlag) | ArmBlock::HasInlineWordsFlag;
+        size_t offset = 0;
+        for (const auto* op = source.FirstOp(); op != source.Sentinel(); op = op->NextOp()) {
+            if (op->Has(HasDataSlot)) {
+                const DecodedOpWithDataSlot slot{{.payload = op->payload}, GetExtraOperands(*op).primary, 0};
+                std::memcpy(storage.data() + offset, &slot, sizeof slot);
+                offset += sizeof slot;
+            } else {
+                const ArmSlot slot{.payload = op->payload};
+                std::memcpy(storage.data() + offset, &slot, sizeof slot);
+                offset += sizeof slot;
+            }
+        }
+        auto* footer = storage.data() + block.RegionContextOffset() + (block.HasRegionContext() ? sizeof(void*) : 0);
+        std::fill(storage.data() + offset, footer, std::byte{});
+        for (unsigned i = 0; i < source.inst_count(); ++i) {
+            auto word = source.Word(i);
+            if constexpr (std::endian::native == std::endian::big) word = std::byteswap(word);
+            std::memcpy(footer + i * sizeof word, &word, sizeof word);
+        }
+    }
+
+    template <class Visit>
+    static bool VisitKey(const ArmBlock& block, bool page_relative, const Visit& visit) {
+        const auto pc = page_relative ? block.start_pc() & PageMask : block.start_pc();
+        const char shape[]{char((block.flags & ArmBlock::HasSentinelFlag) | ArmBlock::HasInlineWordsFlag),
+                           char(block.inst_count()), char(block.HasRegionContext()), char(block.sentinel_slot_index)};
+        if (!visit(&pc, sizeof pc) || !visit(shape, sizeof shape)) return false;
+        for (const auto* op = block.FirstOp(); op != block.Sentinel(); op = op->NextOp()) {
+            // Operand values come from the words or the live decoded slots.
+            const auto layout = uint32_t(op->payload >> ArmSlot::BranchSuffixShift);
+            if (!visit(&layout, sizeof layout)) return false;
+        }
+        const auto* words = block.HasInlineWords()
+                                ? reinterpret_cast<const char*>(block.Words())
+                                : reinterpret_cast<const char*>(block.executable_page) + (pc & PageMask);
+        return visit(words, block.inst_count() * sizeof(uint32_t));
+    }
+
+    static void AppendKey(const ArmBlock& block, std::string& key, bool page_relative) {
+        VisitKey(block, page_relative, [&](const void* data, size_t size) {
+            key.append(static_cast<const char*>(data), size);
+            return true;
+        });
+    }
+
+    static bool MatchesExactKey(const ArmBlock& block, std::string_view key) {
+        if (key.empty() || key.front() != 'A') return false;
+        key.remove_prefix(1);
+        return VisitKey(block, !arm_jit::FastArmKnownAddressesEnabled(),
+                        [&](const void* data, size_t size) {
+                            if (key.size() < size || std::memcmp(key.data(), data, size)) return false;
+                            key.remove_prefix(size);
+                            return true;
+                        }) &&
+               key.empty();
+    }
+};
+
+static_assert(offsetof(ArmSnapshot, storage) == sizeof(ArmBlock));
+
+bool ReadyArmPrefixesEnabled() {
+#if FIBERCPU_AARCH64_JIT_X64
+    return false;
+#else
+    static const bool enabled = arm_jit::FastArmEnabledByDefault("FIBERCPU_ARM_FAST_READY_PREFIX");
+    return enabled;
+#endif
+}
+
+uint64_t ArmPrefixReuseHint(const ArmBlock& block) {
+    const auto page_pc = block.start_pc() & PageMask;
+    const auto count = block.inst_count();
+    const auto words = (uint64_t(block.Word(0)) << 32) | block.Word(count - 1);
+    const auto middle = uint64_t(block.Word(count / 2));
+    const auto hash = (words ^ (middle << 16) ^ (page_pc << 32) ^ count) * 0xd6e8feb86659fd93ULL;
+    return (hash ^ (hash >> 32)) | (uint64_t{1} << 63);
+}
+
+struct ArmInput {
+    ArmSnapshot root;
+    std::vector<ArmSnapshot> neighbours;
+    bool region;
+
+    ArmInput(const ArmBlock& block, bool region) : root(block), region(region) {}
+};
+
+NativeJitCode EmitArmSnapshot(std::span<const ArmBlock* const> blocks, bool region, NativeJitCodeWriter& writer) {
+#if FIBERCPU_AARCH64_JIT_X64
+    return arm_jit::CompileX64ArmSnapshot(blocks, region, writer);
+#else
+    const auto emit = [&](bool as_region, uint32_t local_targets = 0) -> NativeJitCode {
+        arm_jit::FastArmPrefix compiler(false);
+        std::vector<size_t> offsets;
+        const auto bytes = as_region ? compiler.CompileRegion(blocks, offsets, local_targets)
+                                     : compiler.Compile(*blocks.front(), !region);
+        if (bytes.empty()) return {};
+        auto* code = writer.Install(bytes);
+        if (!code) return {};
+        if (!as_region) offsets.push_back(0);
+        arm_jit::TraceFastCode(blocks.front()->start_pc(), reinterpret_cast<uintptr_t>(code), bytes.size(),
+                               blocks.size());
+        NativeJitCode result;
+        for (const auto offset : offsets) result.entries.push_back(reinterpret_cast<uintptr_t>(code + offset));
+        for (const auto* member : blocks) result.arm_page_offsets.push_back(uint16_t(member->start_pc() & PageMask));
+        return result;
+    };
+    if (blocks.size() > 1) return emit(true);
+    const auto& block = *blocks.front();
+    const auto local_targets =
+        arm_jit::FastArmForwardBranchesEnabled() ? arm_jit::FastArmForwardBranchTargets(block) : 0;
+    if (local_targets || (arm_jit::FastArmSelfLoopsEnabled() && arm_jit::HasFastArmSelfLoop(block))) {
+        auto singleton = emit(true, local_targets);
+        if (!singleton.entries.empty()) return singleton;
+    }
+    return emit(false);
+#endif
+}
+
+NativeJitPlan PlanArmSnapshot(std::shared_ptr<ArmInput> input) {
+    std::vector<const ArmBlock*> members;
+    if (!input->neighbours.empty()) {
+        std::vector<RegionCandidate> candidates;
+        candidates.reserve(input->neighbours.size() + 1);
+        candidates.push_back(RegionEdges(input->root.block));
+        for (auto& block : input->neighbours) candidates.push_back(RegionEdges(block.block));
+        auto selected = SelectRegion(candidates, input->root.block, CyclicRegionsOnly());
+        if (selected.size() <= RegionMemberLimit()) {
+            std::erase_if(selected, [](const auto* block) {
+                for (unsigned i = 0; i < block->inst_count(); ++i)
+                    if (!CanCompile(block->Word(i))) return true;
+                return false;
+            });
+            if (selected.size() >= 2 && std::ranges::find(selected, &input->root.block) != selected.end())
+                members.assign(selected.begin(), selected.end());
+        }
+    }
+
+    // Root identity is part of the key because a failed region can fall back
+    // to emitting its root prefix.
+    std::string key(1, input->region ? 'R' : 'A');
+#if FIBERCPU_AARCH64_JIT_X64
+    // The x64 emitter still embeds guest destinations in its external exits.
+    constexpr bool page_relative = false;
+#else
+    // Native links read branch targets from the live decoded blocks.
+    const bool page_relative = !arm_jit::FastArmKnownAddressesEnabled();
+#endif
+    ArmSnapshot::AppendKey(input->root.block, key, page_relative);
+    for (const auto* member : members) {
+        if (member == &input->root.block) continue;
+        ArmSnapshot::AppendKey(*member, key, page_relative);
+    }
+    const bool reuse = !input->region && ReadyArmPrefixesEnabled();
+    const auto reuse_hint = reuse ? ArmPrefixReuseHint(input->root.block) : 0;
+    return {std::move(key),
+            [input = std::move(input), members = std::move(members)](NativeJitCodeWriter& writer) {
+                if (!members.empty()) {
+                    auto code = EmitArmSnapshot(members, true, writer);
+                    if (!code.entries.empty()) return code;
+                }
+                const std::array prefix{static_cast<const ArmBlock*>(&input->root.block)};
+                return EmitArmSnapshot(prefix, input->region, writer);
+            },
+            reuse_hint};
+}
+
+void SubmitArmSnapshot(NativeJitPool& pool, ArmDirectJit& jit, EmuState& engine, ArmBlock& block, bool region) {
+    constexpr uint16_t retry_hot_count = 64;
+    const auto guest_page = block.start_pc() & ~PageMask;
+    if (!pool.CanSubmit() || jit.pending.size() >= 128 ||
+        (region && std::ranges::any_of(jit.pending, [guest_page](const auto& pending) {
+             return pending.stamp && pending.stamp->guest_page == guest_page;
+         }))) {
+        block.header.chain.jit_hot_count = retry_hot_count;
+        return;
+    }
+    auto input = std::make_shared<ArmInput>(block, region);
+    ArmDirectJit::Pending pending{&block, block.invalidation_revision, region, {}, {}, {}};
+    if (region && arm_jit::FastArmRegionEnabled() && block.HasRegionContext() && !block.RegionContext()) {
+        const auto stamp = engine.mmu.arm_page_region_stamp(guest_page);
+        const auto& cache = *engine.mmu.code_cache().arm_blocks;
+        const auto backing = reinterpret_cast<uintptr_t>(block.executable_page);
+        if (stamp && stamp->backing == backing && !cache.regions.Overlaps(guest_page, block)) {
+            if (const auto found = cache.pages.find(backing); found != cache.pages.end()) {
+                pending.stamp = stamp;
+                pending.sites.push_back({block.start_pc(), &block, block.invalidation_revision, nullptr});
+                for (auto* candidate : found->second) {
+                    if (candidate == &block || !candidate->IsValid() || !candidate->inst_count() ||
+                        !candidate->HasRegionContext() || candidate->RegionContext() ||
+                        (candidate->start_pc() & ~PageMask) != guest_page ||
+                        candidate->end_pc() > guest_page + PageBytes || cache.regions.Overlaps(guest_page, *candidate))
+                        continue;
+                    pending.sites.push_back(
+                        {candidate->start_pc(), candidate, candidate->invalidation_revision, nullptr});
+                }
+                input->neighbours.reserve(pending.sites.size() - 1);
+                for (const auto& site : std::span(pending.sites).subspan(1))
+                    input->neighbours.emplace_back(*site.block);
+            }
+        }
+    }
+    if (!jit.mailbox) jit.mailbox = std::make_shared<NativeJitMailbox>();
+    pending.ticket = pool.Submit([input = std::move(input)] { return PlanArmSnapshot(input); }, jit.mailbox);
+    if (pending.ticket)
+        jit.pending.push_back(std::move(pending));
+    else
+        block.header.chain.jit_hot_count = retry_hot_count;
 }
 #endif
 
@@ -360,6 +651,10 @@ void ObserveArmDirectHotBlock(EmuState& engine, ArmBlock& block) {
     if (!jit) jit = std::make_shared<ArmDirectJit>();
     const bool region = ArmDirectRegionEnabled(engine);
 #if !FIBERCPU_AARCH64_WASM_JIT
+    if (const auto& pool = engine.mmu.code_cache().run_options->native_jit) {
+        SubmitArmSnapshot(*pool, *jit, engine, block, region);
+        return;
+    }
     if (region && arm_jit::FastArmRegionEnabled() && TryFastRegion(*jit, engine, block)) {
         TraceInstall(engine);
         return;
@@ -382,15 +677,101 @@ void ObserveArmDirectHotBlock(EmuState& engine, ArmBlock& block) {
     }
 }
 
+#if !FIBERCPU_AARCH64_WASM_JIT
+void RetireArmNativeJit(mem::CodeCacheState& cache) {
+    // A process can install a published prefix without submitting a task or
+    // creating an ArmDirectJit mailbox of its own.
+    if (auto& blocks = cache.arm_blocks) {
+        blocks->regions.InvalidateAll();
+        const auto threshold = cache.run_options->hot_threshold.value_or(kDefaultHotThreshold);
+        for (auto* block : blocks->entries) {
+            if (block->flags & ArmBlock::FastJitFlag) {
+                block->header.entry = block->FirstOp()->handler;
+                block->flags &= ~ArmBlock::FastJitFlag;
+            }
+            if (block->IsValid() && (block->flags & ArmBlock::NativeJitEligibleFlag))
+                block->header.chain.jit_hot_count = threshold;
+        }
+    }
+    cache.arm_direct_jit.reset();
+}
+
+void PublishArmDirectBlocks(EmuState& engine) {
+    if (engine.mmu.code_cache_flush_pending()) return;
+    const auto& jit = engine.mmu.code_cache().arm_direct_jit;
+    if (!jit || !jit->mailbox || !jit->mailbox->ready.exchange(false, std::memory_order_acq_rel)) return;
+    std::erase_if(jit->pending, [&](const ArmDirectJit::Pending& pending) {
+        const auto status = pending.ticket->GetStatus();
+        if (status == NativeJitTicket::Status::Pending) return false;
+        auto& root = *pending.root;
+        if (status != NativeJitTicket::Status::Ready || !root.IsValid() ||
+            root.invalidation_revision != pending.revision ||
+            engine.mmu.lookup_arm_block(root.start_pc(), root.executable_page) != &root)
+            return true;
+        const auto& code = pending.ticket->Code();
+        if (code.entries.size() == 1) {
+            if (root.header.entry == root.FirstOp()->handler) {
+                root.header.entry = reinterpret_cast<ArmHandler>(code.entries[0]);
+                root.flags |= ArmBlock::FastJitFlag;
+                // The interpreter can discover more members while the first
+                // prefix compiles. Give a hot prefix one chance to promote.
+                if (pending.region && root.HasRegionContext() && !root.RegionContext())
+                    root.header.chain.jit_hot_count = 64;
+                TraceInstall(engine);
+            }
+            return true;
+        }
+        std::array<ArmRegionEntry, ArmBlock::MaxRegionMembers> live;
+        if (!pending.stamp) return true;
+        for (size_t i = 0; i < code.entries.size(); ++i) {
+            const auto guest_pc = pending.stamp->guest_page + code.arm_page_offsets[i];
+            const auto site = std::ranges::find(pending.sites, guest_pc, &ArmRegionEntry::address);
+            if (site == pending.sites.end()) return true;
+            live[i] = *site;
+            live[i].handler = reinterpret_cast<ArmHandler>(code.entries[i]);
+        }
+        if (engine.mmu.publish_arm_page_region(*pending.stamp, std::span(live).first(code.entries.size()))) {
+            if (auto* trace = arm_jit::DirectJitTrace())
+                std::fprintf(trace, "arm_region_install,%llu,%zu\n",
+                             static_cast<unsigned long long>(pending.stamp->guest_page), code.entries.size());
+            TraceInstall(engine);
+        } else if (!root.RegionContext()) {
+            root.header.chain.jit_hot_count = 8;
+        }
+        return true;
+    });
+}
+#endif
+
 void InitializeArmDirectBlock(EmuState& engine, ArmBlock& block) {
     if (!ArmDirectJitEnabled(engine) || !CanCompileMemory(engine)) return;
 #if FIBERCPU_AARCH64_SMP
     // Staged executable entries have no base radix mapping until publication.
     if (!engine.mmu.arm_block_can_compile(block.start_pc() & ~PageMask, block.executable_page)) return;
 #endif
-    if (CanCompile(block.Word(0))) block.header.chain.jit_hot_count = HotThreshold(engine);
+#if !FIBERCPU_AARCH64_WASM_JIT
+    const auto& pool = engine.mmu.code_cache().run_options->native_jit;
+    if (pool && ReadyArmPrefixesEnabled() && !ArmDirectRegionEnabled(engine)) {
+        if (const auto* entry = pool->FindReadyCode(ArmPrefixReuseHint(block));
+            entry && ArmSnapshot::MatchesExactKey(block, entry->key)) {
+            assert(entry->code && entry->code->entries.size() == 1);
+            block.header.entry = reinterpret_cast<ArmHandler>(entry->code->entries.front());
+            block.flags |= ArmBlock::FastJitFlag | ArmBlock::NativeJitEligibleFlag;
+            TraceInstall(engine);
+            if (auto* trace = arm_jit::DirectJitTrace())
+                std::fprintf(trace, "arm_prefix_reuse,%llu\n", static_cast<unsigned long long>(block.start_pc()));
+            return;
+        }
+    }
+#endif
+    if (CanCompile(block.Word(0))) {
+        block.header.chain.jit_hot_count = HotThreshold(engine);
+#if !FIBERCPU_AARCH64_WASM_JIT
+        if (engine.mmu.code_cache().run_options->native_jit) block.flags |= ArmBlock::NativeJitEligibleFlag;
+#endif
+    }
 #if !FIBERCPU_AARCH64_JIT_X64 && !FIBERCPU_AARCH64_WASM_JIT
-    if (arm_jit::FastArmSharedCodeEnabled()) {
+    if (!engine.mmu.code_cache().run_options->native_jit && arm_jit::FastArmSharedCodeEnabled()) {
         if (auto entry = arm_jit::SharedPrefixes().Find(block, ArmDirectRegionEnabled(engine), false)) {
             block.header.entry = entry;
             block.flags |= ArmBlock::FastJitFlag;

@@ -191,11 +191,11 @@
         const auto reused_page = ReusePage() ? TryRememberedPage(write, bytes, source) : std::optional<asmjit::Label>{};
         const bool aligned_only = FastArmAlignedMemoryEnabled() && bytes > 1 && (op.rn != 31 || !pair);
         const bool require_natural = FastArmSharedEnabled() && element_size > 1;
-        if (!aligned_only && require_natural && !alignment_proven(element_size)) {
-            LowBits(temp, source, std::countr_zero(element_size));
-            Check(offset, Zero(temp, true));
-        }
         bool checked_range = stack_and_range;
+        if (!aligned_only && require_natural && !alignment_proven(element_size)) {
+            ValidateLowAddress(offset, source, element_size);
+            checked_range = true;
+        }
         bool checked_page = false;
         if (!literal && !indexed && known_[op.rn]) {
             const auto specific = *known_[op.rn] + (post_index ? 0 : op.immediate);
@@ -205,10 +205,9 @@
         if (aligned_only && !alignment_proven(bytes)) {
             ValidateLowAddress(offset, source, bytes);
             checked_range = true;
-        } else if ((!require_natural || pair) && !alignment_proven(bytes) && !checked_page) {
-            ValidateSpan(offset, bytes, source);
         }
-        Translate(offset, write, checked_range, source);
+        const bool check_span = !aligned_only && (!require_natural || pair) && !alignment_proven(bytes) && !checked_page;
+        TranslateTransfer(offset, write, checked_range, check_span, bytes, source);
         RememberPage(write, keep_page, source);
         if (reused_page) assembler_.bind(*reused_page);
 
@@ -226,7 +225,9 @@
         }
         if (writeback) {
             const auto old = known_[op.rn];
+            const bool preserves_sp_alignment = stack_base && checked_sp_ && !(op.immediate & 15);
             AddX(Destination(op.rn, false, true), base, displacement);
+            checked_sp_ |= preserves_sp_alignment;
             if (old) known_[op.rn] = *old + op.immediate;
         }
         return true;
