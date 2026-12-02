@@ -33,7 +33,7 @@ DECODED_EA = {
 }
 
 def decoder_tables():
-    header = Path(__file__).resolve().parent.parent / "libfibercpu/src/decoder_lut.h"
+    header = Path(__file__).resolve().parent.parent / "libfibercpu/src/i386/decoder_lut.h"
     source = header.read_text()
     def read(table):
         contents = source.split(f"{table}[2][256] = ", 1)[1].split(";", 1)[0]

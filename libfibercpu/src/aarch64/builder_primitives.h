@@ -25,7 +25,12 @@ constexpr uint64_t BuilderUMulHigh(uint64_t a, uint64_t b) {
 }
 
 constexpr uint64_t BuilderSMulHigh(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+    const auto product = __int128_t(std::bit_cast<int64_t>(a)) * std::bit_cast<int64_t>(b);
+    return uint64_t(__uint128_t(product) >> 64);
+#else
     return BuilderUMulHigh(a, b) - ((a >> 63) ? b : 0) - ((b >> 63) ? a : 0);
+#endif
 }
 
 }  // namespace fiberish::aarch64::detail

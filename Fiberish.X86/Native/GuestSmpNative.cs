@@ -6,7 +6,6 @@ namespace Fiberish.Cpu.Native;
 
 internal static partial class GuestSmpNative
 {
-#if FIBER_I386_SMP
     [LibraryImport(X86Native.LibName, EntryPoint = "GuestSmp_CreateRoundStop")]
     internal static partial nint CreateRoundStop();
 
@@ -22,6 +21,7 @@ internal static partial class GuestSmpNative
     [LibraryImport(X86Native.LibName, EntryPoint = "GuestSmp_RequestServiceStop")]
     internal static partial void RequestServiceStop(nint stop);
 
+#if FIBER_I386_SMP
     [StructLayout(LayoutKind.Sequential)]
     internal struct I386MemoryStamp
     {
@@ -68,13 +68,6 @@ internal static partial class GuestSmpNative
 
     [LibraryImport(X86Native.LibName, EntryPoint = "X86_SetVirtualCpuTopology")]
     internal static partial void SetI386VirtualCpuTopology(nint state, uint index, uint count);
-#else
-    internal static nint CreateRoundStop() => AArch64Native.CreateRoundStop();
-    internal static void DestroyRoundStop(nint stop) => AArch64Native.DestroyRoundStop(stop);
-    internal static void BeginRound(nint stop, uint continuingLanes, ulong continuationLimit)
-        => AArch64Native.BeginBudgetRoundWithLimit(stop, continuingLanes, continuationLimit);
-    internal static void RequestUrgentStop(nint stop) => AArch64Native.RequestUrgentRoundStop(stop);
-    internal static void RequestServiceStop(nint stop) => AArch64Native.SetRoundStop(stop, 1);
 #endif
 }
 #endif

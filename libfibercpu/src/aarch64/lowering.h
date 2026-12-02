@@ -2,12 +2,13 @@
 
 #include <utility>
 
-#include "atomic_handlers.h"
-#include "block_operands.h"
-#include "dispatch.h"
-#include "pin_touch.h"
-#include "register_handlers.h"
-#include "system_handlers.h"
+#include "aarch64/atomic_handlers.h"
+#include "aarch64/block_operands.h"
+#include "aarch64/builder_memory_native.h"
+#include "aarch64/dispatch.h"
+#include "aarch64/pin_touch.h"
+#include "aarch64/register_handlers.h"
+#include "aarch64/system_handlers.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -47,24 +48,13 @@ A64_FORCE_INLINE StepResult NopLogic(State&, const DecodedOp*& A64_UTLB_REF_PARA
     return {};
 }
 
-#if FIBERCPU_AARCH64_BUILDER
-#include "aarch64_builder_memory.generated.h"
-#endif
-
 template <Kind kind, unsigned width, int operation, int mode, int shift, int vector, bool TouchesPin,
           TransferMode transfer = TransferMode::Direct>
 A64_FORCE_INLINE StepResult LoadStoreLogic(State& state, const DecodedOp*& current A64_UTLB_REF_PARAMS,
                                            uint32_t& A64_HOT_PIN_REF) {
     const auto op = GetOpOperands<kind>(*current);
-#if FIBERCPU_AARCH64_BUILDER
-    return GeneratedArmMemoryHandler<kind>::template Run<width, operation, mode, shift, vector, TouchesPin, transfer>(
-        state, op A64_UTLB_ARGS A64_HANDLER_PIN_ARGS);
-#else
-    if (!ProbeLoadStore<kind, width, operation, mode, shift, vector, TouchesPin, false, transfer>(
-            state, op, BlockTarget<kind>(op), state.data_tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)) [[unlikely]]
-        return {Stop::Replay};
-    return {};
-#endif
+    return BuildNativeMemory<kind, width, operation, mode, shift, vector, TouchesPin, transfer>(
+        state, op, BlockTarget<kind>(op) A64_UTLB_ARGS A64_HANDLER_PIN_ARGS);
 }
 
 template <Kind kind, unsigned width = 0, int operation = -1, int mode = -1, int shift = -1, int vector = -1,
@@ -83,6 +73,7 @@ constexpr GenericHandlerBinding BindMemoryHandler() {
 template <Kind kind, unsigned width, int operation, int shift, bool write_nzcv, IntegerForm form, bool TouchesPin>
 A64_FORCE_INLINE StepResult IntegerLogic(State& state, const DecodedOp*& current A64_UTLB_REF_PARAMS,
                                          uint32_t& flags_cache A64_HOT_PIN_REF) {
+    // Both logical-immediate forms pass a fully decoded mask to the builder.
     const auto op = GetOpOperands<kind, width, form == IntegerForm::InlineLogical64>(*current);
     uint64_t pc = 0;
     if constexpr (kind == Kind::BranchImmediate) {
@@ -125,7 +116,7 @@ constexpr auto Handlers = [] {
 #define ARM_BRANCH(Name, Form) ARM_INTEGER(Name)
 #define ARM_MEMORY(Name, FallbackWidth) handlers[size_t(Kind::Name)] = BindMemoryHandler<Kind::Name, FallbackWidth>();
 #define ARM_EXTRA(Name)
-#include "operation_catalog.def"
+#include "aarch64/operation_catalog.def"
 #undef ARM_EXTRA
 #undef ARM_MEMORY
 #undef ARM_BRANCH

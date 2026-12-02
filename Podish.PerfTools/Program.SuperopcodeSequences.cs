@@ -29,9 +29,9 @@ internal static partial class Program
         builder.AppendLine("// generated_pattern_count=" + patterns.Count);
         builder.AppendLine("// clang-format off");
         builder.AppendLine("#include <ankerl/unordered_dense.h>\n#include <atomic>\n#include <array>\n#include <cstdint>\n#include <vector>");
-        builder.AppendLine("#include \"superopcodes.h\"\n#include \"ops.h\"\n#include \"operand_specialization.h\"");
-        foreach (var file in Directory.EnumerateFiles(Path.Combine(RepoRoot(), "libfibercpu", "src", "ops"), "*_impl.h").Order(StringComparer.Ordinal))
-            builder.AppendLine($"#include \"ops/{Path.GetFileName(file)}\"");
+        builder.AppendLine("#include \"i386/superopcodes.h\"\n#include \"i386/ops.h\"\n#include \"i386/operand_specialization.h\"");
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(RepoRoot(), "libfibercpu", "src", "i386", "ops"), "*_impl.h").Order(StringComparer.Ordinal))
+            builder.AppendLine($"#include \"i386/ops/{Path.GetFileName(file)}\"");
         builder.AppendLine("""
             namespace fiberish {
             namespace {

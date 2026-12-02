@@ -1,4 +1,4 @@
-#include "aarch64.h"
+#include "aarch64/aarch64.h"
 
 #include <array>
 #include <cassert>
@@ -12,17 +12,28 @@
 #include <unordered_map>
 #endif
 
-#include "compare_branch.h"
-#include "flag_liveness.h"
-#include "indirect_branch_cache.h"
-#include "lowering.h"
+#include "aarch64/compare_branch.h"
+#include "aarch64/flag_liveness.h"
+#include "aarch64/indirect_branch_cache.h"
+#include "aarch64/lowering.h"
+
+#if FIBERCPU_AARCH64_WASM_JIT
+#include "jit/arm_direct_jit.h"
+#endif
 
 namespace fiberish::aarch64 {
 const detail::BasicBlock detail::BasicBlock::Invalid{};
 
 namespace detail {
 
-void IndirectBranchCache::Clear() { targets_.fill(&BasicBlock::Invalid); }
+void BasicBlock::Invalidate() {
+    if (!IsValid()) return;
+    header.chain.metadata &= ~BasicBlockChainPrefix::Valid;
+    ++invalidation_revision;
+#if FIBERCPU_AARCH64_WASM_JIT
+    if (flags & FastJitFlag) ArmWasmJitOnBlockInvalidate(*this);
+#endif
+}
 
 void DisableIndirectBranchCache(State& state) {
     if (state.active_run) state.active_run->indirect_targets = nullptr;
@@ -64,11 +75,7 @@ A64_FORCE_INLINE bool TrySharedMemoryTransfer(State& state, uint32_t word, uint6
 }
 #endif
 
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-[[gnu::cold, gnu::noinline]]
-#endif
+FIBERCPU_COLD_NOINLINE
 StepResult ExecuteMemorySlow(State& state, const Memory& memory, uint32_t word) {
     const auto op = DecodeFields(word);
     switch (op.kind) {
@@ -102,11 +109,7 @@ StepResult ExecuteMemorySlow(State& state, const Memory& memory, uint32_t word) 
 
 // Memory replay publishes all architectural state before any callback and
 // reloads it afterward. Only a callback-free access resumes the span.
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-[[gnu::cold, gnu::noinline]]
-#endif
+FIBERCPU_COLD_NOINLINE
 FIBERCPU_AARCH64_HANDLER_ABI int64_t MemoryOpGeneric(A64_HANDLER_PARAMS) {
     const auto pc = current->GetStartPc(state);
     // A slow access can unmap the executable page before reporting a fault.
@@ -140,11 +143,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t MemoryOpGeneric(A64_HANDLER_PARAMS) {
     A64_DISPATCH_NEXT(current->NextOp());
 }
 
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-[[gnu::cold, gnu::noinline]]
-#endif
+FIBERCPU_COLD_NOINLINE
 FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS) {
     (void)current;
     auto& frame = *state.active_run;
@@ -197,11 +196,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
     return instr_limit;
 }
 
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-[[gnu::noinline]]
-#endif
+FIBERCPU_COLD_NOINLINE
 FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveIndirectBranchTarget(A64_HANDLER_PARAMS) {
     auto& frame = *state.active_run;
     const auto target_pc = frame.exit_target;
@@ -237,11 +232,7 @@ namespace {
 using namespace detail;
 
 #if FIBERCPU_AARCH64_TAIL_DISPATCH
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-[[gnu::cold, gnu::noinline]]
-#endif
+FIBERCPU_COLD_NOINLINE
 FIBERCPU_AARCH64_HANDLER_ABI int64_t ExitIntraBlockBranch(A64_HANDLER_PARAMS) {
     CommitDispatchState(state, state.last_block->start_pc() + uint64_t{current->IntraBlockTarget()} * 4,
                         flags_cache A64_HANDLER_PIN_ARGS);

@@ -1,0 +1,27 @@
+// Shared by baking_fields.h and scripts/aarch64_baked_words.py.
+// Partial rows name the decoder's encoding family, decoded kind, selector
+// mask/value within that family, and the immediate bits cleared from the key.
+#ifdef A64_BAKED_PARTIAL
+A64_BAKED_PARTIAL(AddSubImmediate, AddSubImmediate, 0x00800000, 0x00000000, 0x003ffc00)
+A64_BAKED_PARTIAL(LoadStoreImmediate, LoadStoreImmediate, 0x01000000, 0x01000000, 0x003ffc00)
+A64_BAKED_PARTIAL(LoadStoreImmediate, LoadStoreImmediate, 0x01000400, 0x00000400, 0x001ff000)
+A64_BAKED_PARTIAL(LoadStorePair, LoadStorePair, 0x00000000, 0x00000000, 0x003f8000)
+A64_BAKED_PARTIAL(LogicalOrMoveWide, MoveWide, 0x00800000, 0x00800000, 0x001fffe0)
+A64_BAKED_PARTIAL(LogicalOrMoveWide, LogicalImmediate, 0x00800000, 0x00000000, 0x007ffc00)
+#endif
+
+#ifdef A64_BAKED_PC_RELATIVE
+A64_BAKED_PC_RELATIVE(BranchImmediate, 0x03ffffff)
+A64_BAKED_PC_RELATIVE(BranchCondition, 0x00ffffe0)
+A64_BAKED_PC_RELATIVE(CompareBranch, 0x00ffffe0)
+A64_BAKED_PC_RELATIVE(LoadLiteral, 0x00ffffe0)
+A64_BAKED_PC_RELATIVE(TestBranch, 0x0007ffe0)
+A64_BAKED_PC_RELATIVE(Address, 0x60ffffe0)
+#endif
+
+#ifdef A64_BAKED_TRANSFER
+A64_BAKED_TRANSFER(LoadStoreImmediate)
+A64_BAKED_TRANSFER(LoadStoreRegister)
+A64_BAKED_TRANSFER(LoadStorePair)
+A64_BAKED_TRANSFER(LoadLiteral)
+#endif

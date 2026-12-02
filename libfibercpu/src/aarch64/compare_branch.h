@@ -4,9 +4,9 @@
 #include <type_traits>
 #include <utility>
 
-#include "block_operands.h"
-#include "dispatch.h"
-#include "pin_touch.h"
+#include "aarch64/block_operands.h"
+#include "aarch64/dispatch.h"
+#include "aarch64/pin_touch.h"
 
 namespace fiberish::aarch64::detail {
 

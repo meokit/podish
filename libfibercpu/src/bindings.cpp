@@ -15,8 +15,9 @@
 #include <limits>
 #include <mutex>
 #include <utility>
-#include "decoder.h"
-#include "dispatch.h"
+#include "guest_round_stop.h"
+#include "i386/decoder.h"
+#include "i386/dispatch.h"
 #if FIBERCPU_BLOCK_COMPILATION
 #include "jit/block_recipe.h"
 #endif
@@ -36,14 +37,14 @@
 #include "jit/linked_block_cache.h"
 #endif
 #include "hooks.h"
-#include "instruction_variants.h"
+#include "i386/instruction_variants.h"
+#include "i386/operand_specialization.h"
+#include "i386/ops.h"
+#include "i386/superopcodes.h"
 #include "logger.h"
 #include "mem/mmu.h"
-#include "operand_specialization.h"
-#include "ops.h"
 #include "runtime_options.h"
 #include "state.h"
-#include "superopcodes.h"
 #if FIBERCPU_GUEST_AARCH64
 #include "aarch64/aarch64.h"
 #include "aarch64_engine.h"
@@ -78,10 +79,6 @@ struct AArch64_RoundStop {
     std::atomic<unsigned> initial_lanes{0};
     std::atomic<uint64_t> continuation_limit{0};
 };
-#endif
-#if FIBERCPU_I386_SMP
-static constexpr unsigned kGuestRoundServiceStop = 1;
-static constexpr unsigned kGuestRoundUrgentIngress = 2;
 
 GuestSmp_RoundStop* GuestSmp_CreateRoundStop() { return new (std::nothrow) GuestSmp_RoundStop; }
 
@@ -108,7 +105,8 @@ void GuestSmp_RequestServiceStop(GuestSmp_RoundStop* stop) {
 // also preserves an outer engine when a callback executes another engine.
 class ScopedFloatEnvironment {
 public:
-    explicit ScopedFloatEnvironment(EmuState* state) : state_(state), soft_environment_(f80_save_environment()) {
+    explicit ScopedFloatEnvironment(EmuState* x87_state = nullptr)
+        : x87_state_(x87_state), soft_environment_(f80_save_environment()) {
 #if defined(FIBERCPU_HOST_SSE)
         host_mxcsr_ = _mm_getcsr();
 #endif
@@ -119,11 +117,14 @@ public:
         // nor deliver the host's unmasked floating-point exceptions.
         _mm_setcsr(0x1F80);
 #endif
-        f80_sync_to_soft(state_->ctx.fpu_cw, state_->ctx.fpu_sw);
+        if (x87_state_)
+            f80_sync_to_soft(x87_state_->ctx.fpu_cw, x87_state_->ctx.fpu_sw);
+        else
+            f80_reset_environment();
     }
 
     ~ScopedFloatEnvironment() {
-        f80_sync_from_soft(&state_->ctx.fpu_cw, &state_->ctx.fpu_sw);
+        if (x87_state_) f80_sync_from_soft(&x87_state_->ctx.fpu_cw, &x87_state_->ctx.fpu_sw);
         f80_restore_environment(soft_environment_);
         if (host_environment_saved_) std::fesetenv(&host_environment_);
 #if defined(FIBERCPU_HOST_SSE)
@@ -136,8 +137,8 @@ public:
     ScopedFloatEnvironment& operator=(const ScopedFloatEnvironment&) = delete;
 
 private:
-    EmuState* state_;
-    uint32_t soft_environment_;
+    EmuState* x87_state_;
+    uint64_t soft_environment_;
     std::fenv_t host_environment_{};
     bool host_environment_saved_ = false;
 #if defined(FIBERCPU_HOST_SSE)
@@ -150,7 +151,7 @@ private:
 static thread_local bool g_native_execution_active = false;
 
 void BasicBlock::Invalidate() {
-    if (!is_valid()) return;
+    if (!IsValid()) return;
 #if FIBERCPU_WASM_JIT && FIBERCPU_GUEST_I386
     WasmJitOnBlockInvalidate(*this);
 #endif
@@ -288,9 +289,8 @@ static void InternalSmcBridge(void* opaque, uint32_t addr) {
 }
 
 #if FIBERCPU_GUEST_I386
-static __attribute__((noinline, cold))
-BasicBlock* ResolveBlockForRunSlow(EmuState* state, uint32_t eip, uint32_t end_eip, BasicBlock* cached_block,
-                                   bool* use_single_step) {
+static FIBERCPU_COLD_NOINLINE BasicBlock* ResolveBlockForRunSlow(EmuState* state, uint32_t eip, uint32_t end_eip,
+                                                                 BasicBlock* cached_block, bool* use_single_step) {
     BasicBlock* new_block = DecodeBlock(state, eip, end_eip, 0, cached_block, use_single_step);
 
     if (!new_block) {
@@ -421,6 +421,7 @@ EmuState* X86_Clone(EmuState* parent, int share_mem) {
     // Reuse parent's external handlers & userdata
     state->fault_handler = parent->fault_handler;
     state->fault_userdata = parent->fault_userdata;  // This might need care in Go!
+    state->extended_fault_callback = parent->extended_fault_callback;
     state->mem_hook = parent->mem_hook;
     state->mem_userdata = parent->mem_userdata;
 
@@ -960,9 +961,9 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
     // Reset chaining state for this run
     state->last_block = state->mmu.invalid_code_block();
 #if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
-    state->llvm_hot_block = nullptr;
+    state->jit_hot_block = nullptr;
     const auto prepare_hot_block = [&] {
-        auto* block = std::exchange(state->llvm_hot_block, nullptr);
+        auto* block = std::exchange(state->jit_hot_block, nullptr);
         if (!block) return;
 #if FIBERCPU_BLOCK_CACHE_PROFILE
         if (block->chain.weighted_profile) {
@@ -1138,9 +1139,9 @@ int X86_Run(EmuState* state, uint32_t end_eip, uint64_t max_insts) {
         bool use_single_step = false;
 #ifdef ENABLE_TLB_STATS
         auto& dispatch_stats = state->mmu.dispatch_stats;
-        ++(block_ptr && block_ptr->is_valid() ? dispatch_stats.block_lookup_hits : dispatch_stats.block_lookup_misses);
+        ++(block_ptr && block_ptr->IsValid() ? dispatch_stats.block_lookup_hits : dispatch_stats.block_lookup_misses);
 #endif
-        if (!block_ptr || !block_ptr->is_valid()) {
+        if (!block_ptr || !block_ptr->IsValid()) {
             block_ptr = ResolveBlockForRunSlow(state, eip, end_eip, block_ptr, &use_single_step);
         }
         if (!block_ptr) {
@@ -1329,6 +1330,7 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
                   bool shared_memory = true, [[maybe_unused]] int lane = -1, [[maybe_unused]] int lane_count = 0,
                   [[maybe_unused]] bool mixed_owner = false, [[maybe_unused]] AArch64_RoundStop* round_stop = nullptr) {
     if (!state || g_native_execution_active || state->native_execution_active) return step ? -1 : 0;
+    ScopedFloatEnvironment float_environment;
     if (!state->mmu.has_arm_address_space()) [[unlikely]]
         state->mmu.enable_arm_address_space();
 #if FIBERCPU_AARCH64_SMP
@@ -1346,7 +1348,7 @@ static int RunArm(EmuState* state, uint64_t end_pc, uint64_t budget, bool step, 
                                  : RunCooperativeArmRound(*state, budget, shared_memory, round_stop->requested,
                                                           mixed_owner, continuation, extra_limit);
         if (state->status != EmuStatus::Running && state->status != EmuStatus::Stopped)
-            round_stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
+            round_stop->requested.fetch_or(kGuestRoundServiceStop, std::memory_order_relaxed);
         return result;
     }
 #endif
@@ -1374,31 +1376,26 @@ int AArch64_RunSliceOnVirtualCpu(EmuState* state, uint64_t budget, int step, int
     return RunArm(state, 0, budget, exact_step, !exact_step, true, lane, lane_count, mixed_owner != 0);
 }
 
-AArch64_RoundStop* AArch64_CreateRoundStop() { return new (std::nothrow) AArch64_RoundStop; }
+AArch64_RoundStop* AArch64_CreateRoundStop() { return GuestSmp_CreateRoundStop(); }
 
-void AArch64_DestroyRoundStop(AArch64_RoundStop* stop) { delete stop; }
+void AArch64_DestroyRoundStop(AArch64_RoundStop* stop) { GuestSmp_DestroyRoundStop(stop); }
 
 void AArch64_BeginBudgetRoundWithLimit(AArch64_RoundStop* stop, unsigned participating_lanes, uint64_t extra_limit) {
-    if (!stop) return;
-    stop->continuation_limit.store(extra_limit, std::memory_order_relaxed);
-    stop->initial_lanes.store(participating_lanes, std::memory_order_relaxed);
-    stop->requested.store(0, std::memory_order_relaxed);
+    GuestSmp_BeginRound(stop, participating_lanes, extra_limit);
 }
 
 void AArch64_BeginBudgetRound(AArch64_RoundStop* stop, unsigned participating_lanes) {
-    AArch64_BeginBudgetRoundWithLimit(stop, participating_lanes, 0);
+    GuestSmp_BeginRound(stop, participating_lanes, 0);
 }
 
 void AArch64_SetRoundStop(AArch64_RoundStop* stop, int requested) {
-    if (!requested)
-        AArch64_BeginBudgetRound(stop, 0);
-    else if (stop)
-        stop->requested.fetch_or(kArmRoundServiceStop, std::memory_order_relaxed);
+    if (requested)
+        GuestSmp_RequestServiceStop(stop);
+    else
+        GuestSmp_BeginRound(stop, 0, 0);
 }
 
-void AArch64_RequestUrgentRoundStop(AArch64_RoundStop* stop) {
-    if (stop) stop->requested.fetch_or(kArmRoundUrgentIngress, std::memory_order_relaxed);
-}
+void AArch64_RequestUrgentRoundStop(AArch64_RoundStop* stop) { GuestSmp_RequestUrgentStop(stop); }
 
 int AArch64_RunInterruptibleSoloSlice(EmuState* state, uint64_t budget, AArch64_RoundStop* stop) {
     if (!stop || !budget) return 0;
@@ -1539,7 +1536,7 @@ void X86_GetBlockExecStats(EmuState* state, X86_BlockExecStats* stats) {
     const BasicBlock* invalid_block = state->mmu.invalid_code_block();
     for (const auto& entry : state->mmu.code_cache().block_entries) {
         const BasicBlock* block = entry.block;
-        if (!block || block == invalid_block || !block->is_valid() || block->inst_count() == 0) continue;
+        if (!block || block == invalid_block || !block->IsValid() || block->inst_count() == 0) continue;
         const auto exec_count = block->ExecCount();
         stats->executed_block_entries += exec_count;
         stats->executed_inst_total += exec_count * block->inst_count();
@@ -1790,7 +1787,7 @@ int32_t X86_GetFaultVector(EmuState* state) {
 uint32_t X86_GetFaultAddress(EmuState* state) { return state ? state->fault_addr : 0; }
 
 uint64_t X86_DebugGetFloatEnvironment(void) {
-    uint64_t environment = f80_save_environment();
+    uint64_t environment = static_cast<uint32_t>(f80_save_environment());
 #if defined(FIBERCPU_HOST_SSE)
     environment |= static_cast<uint64_t>(_mm_getcsr()) << 32;
 #endif
@@ -1798,7 +1795,8 @@ uint64_t X86_DebugGetFloatEnvironment(void) {
 }
 
 void X86_DebugSetFloatEnvironment(uint64_t environment) {
-    f80_restore_environment(static_cast<uint32_t>(environment));
+    const auto arm_environment = f80_save_environment() & 0xFFFFFFFF00000000ull;
+    f80_restore_environment(arm_environment | static_cast<uint32_t>(environment));
 #if defined(FIBERCPU_HOST_SSE)
     _mm_setcsr(static_cast<uint32_t>(environment >> 32));
 #endif

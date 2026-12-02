@@ -3,13 +3,26 @@
 #include <bit>
 #include <type_traits>
 
-#include "memory.h"
+#include "aarch64/memory.h"
 
 namespace fiberish::aarch64::detail {
 
 enum class NativeAtomic : uint8_t {
-    Add, Clear, Xor, Set, SignedMax, SignedMin, UnsignedMax, UnsignedMin, Swap,
-    CompareSwap, ExclusiveLoad, ExclusiveStore, Load, Store, Generic
+    Add,
+    Clear,
+    Xor,
+    Set,
+    SignedMax,
+    SignedMin,
+    UnsignedMax,
+    UnsignedMin,
+    Swap,
+    CompareSwap,
+    ExclusiveLoad,
+    ExclusiveStore,
+    Load,
+    Store,
+    Generic
 };
 
 #if FIBERCPU_AARCH64_SMP
@@ -31,8 +44,8 @@ constexpr AtomicBinding NativeAtomicBinding(const DecodedInstruction& op) {
         case CompareSwap:
             return {NativeAtomic::CompareSwap, bytes, order(Field(op.word, 22, 1), Field(op.word, 15, 1))};
         case Exclusive:
-            return {load ? NativeAtomic::ExclusiveLoad : NativeAtomic::ExclusiveStore,
-                    bytes, order(load && ordered, !load && ordered)};
+            return {load ? NativeAtomic::ExclusiveLoad : NativeAtomic::ExclusiveStore, bytes,
+                    order(load && ordered, !load && ordered)};
         case Ordered:
         case Acquire:
             return {load ? NativeAtomic::Load : NativeAtomic::Store, bytes, order(load && ordered, !load && ordered)};
@@ -42,8 +55,8 @@ constexpr AtomicBinding NativeAtomicBinding(const DecodedInstruction& op) {
 }
 
 constexpr std::memory_order NativeOrder(unsigned order) {
-    constexpr std::array orders{std::memory_order_relaxed, std::memory_order_release,
-                                std::memory_order_acquire, std::memory_order_acq_rel};
+    constexpr std::array orders{std::memory_order_relaxed, std::memory_order_release, std::memory_order_acquire,
+                                std::memory_order_acq_rel};
     return orders[order];
 }
 
@@ -55,8 +68,7 @@ inline StepResult ExecuteNativeAtomic(State& state, const DecodedInstruction& op
     constexpr auto release = NativeOrder(order & 1);
     constexpr auto ordering = NativeOrder(order);
     if constexpr (action == NativeAtomic::ExclusiveStore) {
-        if ((op.rm != 31 && op.rm == op.rd) || (op.rn != 31 && op.rm == op.rn))
-            return Undefined(state.pc);
+        if ((op.rm != 31 && op.rm == op.rd) || (op.rn != 31 && op.rm == op.rn)) return Undefined(state.pc);
         const bool match = state.exclusive_size == sizeof(T) && state.exclusive_address == address;
         state.ClearExclusive();
         if (!match) {
@@ -133,20 +145,28 @@ inline StepResult ExecuteNativeAtomic(State& state, const DecodedInstruction& op
 template <NativeAtomic action, class T, class Select>
 constexpr auto SelectAtomicOrder(unsigned order, const Select& select) {
     switch (order) {
-        case 1: return select.template operator()<action, T, 1>();
-        case 2: return select.template operator()<action, T, 2>();
-        case 3: return select.template operator()<action, T, 3>();
-        default: return select.template operator()<action, T, 0>();
+        case 1:
+            return select.template operator()<action, T, 1>();
+        case 2:
+            return select.template operator()<action, T, 2>();
+        case 3:
+            return select.template operator()<action, T, 3>();
+        default:
+            return select.template operator()<action, T, 0>();
     }
 }
 
 template <NativeAtomic action, class Select>
 constexpr auto SelectAtomicWidth(AtomicBinding binding, const Select& select) {
     switch (binding.bytes) {
-        case 1: return SelectAtomicOrder<action, uint8_t>(binding.order, select);
-        case 2: return SelectAtomicOrder<action, uint16_t>(binding.order, select);
-        case 4: return SelectAtomicOrder<action, uint32_t>(binding.order, select);
-        default: return SelectAtomicOrder<action, uint64_t>(binding.order, select);
+        case 1:
+            return SelectAtomicOrder<action, uint8_t>(binding.order, select);
+        case 2:
+            return SelectAtomicOrder<action, uint16_t>(binding.order, select);
+        case 4:
+            return SelectAtomicOrder<action, uint32_t>(binding.order, select);
+        default:
+            return SelectAtomicOrder<action, uint64_t>(binding.order, select);
     }
 }
 
@@ -154,25 +174,41 @@ template <Kind kind, class Select>
 constexpr auto SelectAtomic(AtomicBinding binding, const Select& select) {
     if constexpr (kind == Kind::LoadStoreAtomic) {
         switch (binding.action) {
-            case NativeAtomic::Add: return SelectAtomicWidth<NativeAtomic::Add>(binding, select);
-            case NativeAtomic::Clear: return SelectAtomicWidth<NativeAtomic::Clear>(binding, select);
-            case NativeAtomic::Xor: return SelectAtomicWidth<NativeAtomic::Xor>(binding, select);
-            case NativeAtomic::Set: return SelectAtomicWidth<NativeAtomic::Set>(binding, select);
-            case NativeAtomic::SignedMax: return SelectAtomicWidth<NativeAtomic::SignedMax>(binding, select);
-            case NativeAtomic::SignedMin: return SelectAtomicWidth<NativeAtomic::SignedMin>(binding, select);
-            case NativeAtomic::UnsignedMax: return SelectAtomicWidth<NativeAtomic::UnsignedMax>(binding, select);
-            case NativeAtomic::UnsignedMin: return SelectAtomicWidth<NativeAtomic::UnsignedMin>(binding, select);
-            case NativeAtomic::Swap: return SelectAtomicWidth<NativeAtomic::Swap>(binding, select);
-            default: break;
+            case NativeAtomic::Add:
+                return SelectAtomicWidth<NativeAtomic::Add>(binding, select);
+            case NativeAtomic::Clear:
+                return SelectAtomicWidth<NativeAtomic::Clear>(binding, select);
+            case NativeAtomic::Xor:
+                return SelectAtomicWidth<NativeAtomic::Xor>(binding, select);
+            case NativeAtomic::Set:
+                return SelectAtomicWidth<NativeAtomic::Set>(binding, select);
+            case NativeAtomic::SignedMax:
+                return SelectAtomicWidth<NativeAtomic::SignedMax>(binding, select);
+            case NativeAtomic::SignedMin:
+                return SelectAtomicWidth<NativeAtomic::SignedMin>(binding, select);
+            case NativeAtomic::UnsignedMax:
+                return SelectAtomicWidth<NativeAtomic::UnsignedMax>(binding, select);
+            case NativeAtomic::UnsignedMin:
+                return SelectAtomicWidth<NativeAtomic::UnsignedMin>(binding, select);
+            case NativeAtomic::Swap:
+                return SelectAtomicWidth<NativeAtomic::Swap>(binding, select);
+            default:
+                break;
         }
     } else {
         switch (binding.action) {
-            case NativeAtomic::CompareSwap: return SelectAtomicWidth<NativeAtomic::CompareSwap>(binding, select);
-            case NativeAtomic::ExclusiveLoad: return SelectAtomicWidth<NativeAtomic::ExclusiveLoad>(binding, select);
-            case NativeAtomic::ExclusiveStore: return SelectAtomicWidth<NativeAtomic::ExclusiveStore>(binding, select);
-            case NativeAtomic::Load: return SelectAtomicWidth<NativeAtomic::Load>(binding, select);
-            case NativeAtomic::Store: return SelectAtomicWidth<NativeAtomic::Store>(binding, select);
-            default: break;
+            case NativeAtomic::CompareSwap:
+                return SelectAtomicWidth<NativeAtomic::CompareSwap>(binding, select);
+            case NativeAtomic::ExclusiveLoad:
+                return SelectAtomicWidth<NativeAtomic::ExclusiveLoad>(binding, select);
+            case NativeAtomic::ExclusiveStore:
+                return SelectAtomicWidth<NativeAtomic::ExclusiveStore>(binding, select);
+            case NativeAtomic::Load:
+                return SelectAtomicWidth<NativeAtomic::Load>(binding, select);
+            case NativeAtomic::Store:
+                return SelectAtomicWidth<NativeAtomic::Store>(binding, select);
+            default:
+                break;
         }
     }
     return select.template operator()<NativeAtomic::Generic, void, 0>();

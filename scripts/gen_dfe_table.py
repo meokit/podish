@@ -154,7 +154,7 @@ set_range(256 + 0xBC, 256 + 0xBD, OpInfo(DFE_TYPE_REGISTER_FLAGS, 0, ZF_MASK))
 set_range(256 + 0xC8, 256 + 0xCF, OpInfo(DFE_TYPE_SIMPLE, 0, 0))
 
 # Generate Header
-header_path = Path(__file__).resolve().parents[1] / "libfibercpu/src/dfe_lut.h"
+header_path = Path(__file__).resolve().parents[1] / "libfibercpu/src/i386/dfe_lut.h"
 with open(header_path, "w") as f:
     f.write("#pragma once\n")
     f.write("#include <cstdint>\n\n")

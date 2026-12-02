@@ -1,7 +1,7 @@
 #pragma once
 
-#include "block.h"
-#include "integer.h"
+#include "aarch64/block.h"
+#include "aarch64/integer.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -91,14 +91,8 @@ inline uint64_t PackOpOperands(const DecodedInstruction& op) {
     return packed;
 }
 
-#if defined(_MSC_VER)
-#define A64_OPERANDS_INLINE __forceinline
-#else
-#define A64_OPERANDS_INLINE inline __attribute__((always_inline))
-#endif
-
 template <Kind kind>
-A64_OPERANDS_INLINE uint64_t GetBoundTarget(const DecodedOp& slot) {
+FIBERCPU_FORCE_INLINE uint64_t GetBoundTarget(const DecodedOp& slot) {
     if constexpr (kind == Kind::Address) {
         return SignExtend((slot.payload >> AddressTargetShift) & Ones(AddressTargetBits), AddressTargetBits);
     } else if constexpr (kind == Kind::LoadLiteral) {
@@ -109,12 +103,12 @@ A64_OPERANDS_INLINE uint64_t GetBoundTarget(const DecodedOp& slot) {
     return 0;
 }
 
-A64_OPERANDS_INLINE uint64_t GetInlineLogical64(const DecodedOp& slot) {
+FIBERCPU_FORCE_INLINE uint64_t GetInlineLogical64(const DecodedOp& slot) {
     return SignExtend(slot.Operands() >> LogicalImmediateShift, LogicalImmediateBits);
 }
 
 template <Kind kind, unsigned width = 0, bool inline_logical64 = false>
-A64_OPERANDS_INLINE DecodedInstruction GetOpOperands(const DecodedOp& slot) {
+FIBERCPU_FORCE_INLINE DecodedInstruction GetOpOperands(const DecodedOp& slot) {
     const auto bits = slot.Operands();
     DecodedInstruction op;
     op.kind = kind;
@@ -202,7 +196,5 @@ A64_OPERANDS_INLINE DecodedInstruction GetOpOperands(const DecodedOp& slot) {
     }
     return op;
 }
-
-#undef A64_OPERANDS_INLINE
 
 }  // namespace fiberish::aarch64::detail

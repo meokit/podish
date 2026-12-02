@@ -30,7 +30,7 @@ std::string CollectRecipe(EmuState& state, BasicBlock& block) {
     const auto revision = block.invalidation_revision;
     block_recipe::Plan plan;
     if (!block_recipe::PlanBlock(state, block, plan) || &state.mmu.code_cache() != &cache ||
-        cache.generation != generation || !block.is_valid() || block.invalidation_revision != revision ||
+        cache.generation != generation || !block.IsValid() || block.invalidation_revision != revision ||
         state.mmu.code_cache_flush_pending())
         return {};
 
@@ -45,11 +45,11 @@ std::string CollectRecipe(EmuState& state, BasicBlock& block) {
 
 void CountBlockCacheProfileEntry(EmuState* state, BasicBlock* block, BasicBlockChainPrefix chain) {
     std::atomic_ref(block->ExecCountStorage()).fetch_add(1, std::memory_order_relaxed);
-    if (chain.llvm_hot_count > 1) {
-        block->chain.llvm_hot_count = chain.llvm_hot_count - 1;
-    } else if (chain.llvm_hot_count == 1 && !state->llvm_hot_block) {
-        block->chain.llvm_hot_count = 0;
-        state->llvm_hot_block = block;
+    if (chain.jit_hot_count > 1) {
+        block->chain.jit_hot_count = chain.jit_hot_count - 1;
+    } else if (chain.jit_hot_count == 1 && !state->jit_hot_block) {
+        block->chain.jit_hot_count = 0;
+        state->jit_hot_block = block;
     }
 }
 
@@ -73,7 +73,7 @@ void CollectHotBlockRecipe(EmuState& state, BasicBlock& block) {
         auto* member = entry.block;
         if (member && entry.cache_key.host_page_base == stamp->host_page && entry.host_pages.size() == 1 &&
             (member->start_eip() & ~uint32_t(mem::PAGE_MASK)) == guest_page && member->end_eip > member->start_eip() &&
-            member->end_eip - 1 - guest_page <= mem::PAGE_MASK && member->is_valid())
+            member->end_eip - 1 - guest_page <= mem::PAGE_MASK && member->IsValid())
             members.emplace_back(member, member->invalidation_revision);
     }
 

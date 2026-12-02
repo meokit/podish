@@ -1,8 +1,8 @@
 #pragma once
 
-#include "block_operands.h"
-#include "memory.h"
-#include "native_atomic.h"
+#include "aarch64/block_operands.h"
+#include "aarch64/memory.h"
+#include "aarch64/native_atomic.h"
 
 namespace fiberish::aarch64::detail {
 

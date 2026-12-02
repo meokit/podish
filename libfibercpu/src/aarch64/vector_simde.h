@@ -1,13 +1,13 @@
 #pragma once
 
-#include "register_decoder.h"
+#include "aarch64/register_decoder.h"
 
 #if FIBERCPU_AARCH64_SIMDE
 #include <bit>
 
 #include <simde/arm/neon.h>
 
-#include "aarch64.h"
+#include "aarch64/aarch64.h"
 
 namespace fiberish::aarch64::detail {
 

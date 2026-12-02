@@ -3,12 +3,12 @@
 #include <cmath>
 #include <initializer_list>
 
-#include "memory.h"
-#include "register_decoder.h"
+#include "aarch64/memory.h"
+#include "aarch64/register_decoder.h"
 
 #if FIBERCPU_AARCH64_SOFTFLOAT
 extern "C" {
-#include "../../3rdparty/softfloat/softfloat.h"
+#include "3rdparty/softfloat/softfloat.h"
 }
 #else
 #include <cfenv>

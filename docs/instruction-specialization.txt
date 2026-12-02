@@ -1,11 +1,11 @@
 Instruction specialization declarations
 ======================================
 
-libfibercpu/src/instruction_catalog.json defines decoder fallbacks,
+libfibercpu/src/i386/instruction_catalog.json defines decoder fallbacks,
 specialization selectors, named kernel bindings and the operations available
 to the offline block cache. The catalog imports block_cache_kernel_policies.json
 for typed kernel policies. CMake runs scripts/gen_instruction_catalog.py to
-emit encoding traits, native registration, scalar bindings and block recipe IDs. The instruction kernels live in libfibercpu/src/ops/*_impl.h.
+emit encoding traits, native registration, scalar bindings and block recipe IDs. The instruction kernels live in libfibercpu/src/i386/ops/*_impl.h.
 
 Declaring a variant
 -------------------

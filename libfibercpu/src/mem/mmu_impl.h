@@ -1,13 +1,13 @@
 #pragma once
 #include <cstring>
 #include <limits>
-#include "../logger.h"
-#include "../state.h"  // Ensure EmuState is defined
-#include "arm_shared_memory.h"
+#include "logger.h"
+#include "mem/arm_shared_memory.h"
+#include "state.h"  // Ensure EmuState is defined
 #if FIBERCPU_I386_SMP
-#include "i386_shared_memory.h"
+#include "mem/i386_shared_memory.h"
 #endif
-#include "mmu.h"
+#include "mem/mmu.h"
 
 namespace fiberish::mem {
 
@@ -73,7 +73,7 @@ inline void Mmu::deselect_i386_parallel_cache() {
     auto* state = get_state();
     state->last_block = &core_->code_cache.dummy_invalid_block;
 #if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
-    state->llvm_hot_block = nullptr;
+    state->jit_hot_block = nullptr;
 #endif
     slot->owned.clear(std::memory_order_release);
 }
@@ -179,7 +179,7 @@ inline void Mmu::on_code_cache_hard_reset() {
     if (auto* state = get_state()) {
         state->last_block = invalid_code_block();
 #if FIBERCPU_BLOCK_COMPILATION || FIBERCPU_WASM_JIT
-        state->llvm_hot_block = nullptr;
+        state->jit_hot_block = nullptr;
 #endif
     }
 }

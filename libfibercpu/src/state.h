@@ -7,8 +7,8 @@
 #include <memory>
 #include <variant>
 #include "common.h"
-#include "decoder.h"  // For BasicBlock definition
 #include "hooks.h"
+#include "i386/decoder.h"  // For BasicBlock definition
 #include "logger.h"
 #include "mem/mmu.h"
 
@@ -165,7 +165,7 @@ struct EmuState {
     PendingMemOp mem_op_type = PendingMemOp::None;
     PendingMemoryAccess mem_op;
     alignas(16) std::array<uint8_t, 16> wasm_jit_scratch{};
-    BasicBlock* llvm_hot_block = nullptr;
+    BasicBlock* jit_hot_block = nullptr;
     std::shared_ptr<aarch64::State> arm;
     uint64_t arm_fault_address = 0;
 #if FIBERCPU_GUEST_AARCH64

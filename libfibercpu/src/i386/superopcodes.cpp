@@ -1,0 +1,82 @@
+#include "i386/superopcodes.h"
+#include "i386/instruction_variants.h"
+#include "i386/operand_specialization.h"
+
+#include <ankerl/unordered_dense.h>
+#include <algorithm>
+#include <vector>
+
+namespace fiberish {
+
+#if FIBERCPU_HAVE_GENERATED_SUPEROPCODES
+#define FIBERCPU_TRAINING_FUSION(name, id, width) extern const std::array<HandlerFunc, 1u << (width)> name##_handlers;
+#include "training_fusion_handlers.inc"
+#undef FIBERCPU_TRAINING_FUSION
+#endif
+
+uint32_t FindFusionTrainingId(HandlerFunc handler) {
+#if FIBERCPU_ENABLE_SUPEROPCODES
+    static const auto ids = [] {
+        ankerl::unordered_dense::map<HandlerFunc, uint32_t> result;
+#if FIBERCPU_HAVE_GENERATED_SUPEROPCODES
+#define FIBERCPU_TRAINING_FUSION(name, id, width) \
+    for (auto variant : name##_handlers)          \
+        if (variant) result.emplace(variant, id);
+#include "training_fusion_handlers.inc"
+#undef FIBERCPU_TRAINING_FUSION
+#endif
+        return result;
+    }();
+    const auto it = ids.find(handler);
+    return it == ids.end() ? 0 : it->second;
+#else
+    (void)handler;
+    return 0;
+#endif
+}
+
+HandlerFunc FindSuperOpcode(const DecodedInstruction* ops) {
+#if FIBERCPU_HAVE_GENERATED_SUPEROPCODES
+    return GeneratedFindSuperOpcode(ops);
+#else
+    (void)ops;
+    return nullptr;
+#endif
+}
+
+#if FIBERCPU_ENABLE_SUPEROPCODES
+static std::vector<DecodedInstruction> BuildFusionLookupView(const DecodedInstruction* ops, uint32_t count) {
+    // Normalize the entire view so the matcher also sees overlapping base fusions.
+    // Keep real slots intact for execution and memory-op replay.
+    std::vector<DecodedInstruction> view;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto fallback = CanonicalBoundHandler(ops[i].handler);
+        if (fallback == ops[i].handler) continue;
+        if (view.empty()) view.assign(ops, ops + count + 1);  // Include the block sentinel.
+        view[i].handler = fallback;
+    }
+    return view;
+}
+#endif
+
+void ApplySuperOpcodesToBlockOps(DecodedInstruction* ops, uint32_t op_count,
+                                 [[maybe_unused]] std::span<const ScalarBindingIndex> binding_indices) {
+    if (!ops) return;
+#if FIBERCPU_ENABLE_SUPEROPCODES
+    assert(binding_indices.empty() || binding_indices.size() == op_count);
+    // The generated indices identify canonical handlers selected during fresh decode.
+    const bool known_canonical =
+        !binding_indices.empty() &&
+        std::ranges::find(binding_indices, ScalarBindingIndex::Unknown) == binding_indices.end();
+    const auto view = known_canonical ? std::vector<DecodedInstruction>{} : BuildFusionLookupView(ops, op_count);
+    const auto* fusion_ops = view.empty() ? ops : view.data();
+    for (uint32_t i = 0; i + 1 < op_count; ++i) {
+        if (auto handler = FindSuperOpcode(&fusion_ops[i])) {
+            ops[i].handler = handler;
+            ops[i].meta.flags.operand_lowered = 1;
+        }
+    }
+#endif
+}
+
+}  // namespace fiberish

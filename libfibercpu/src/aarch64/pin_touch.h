@@ -1,6 +1,6 @@
 #pragma once
 
-#include "decoder.h"
+#include "aarch64/decoder.h"
 
 #ifndef FIBERCPU_AARCH64_PIN_TOUCH_SPLIT
 #define FIBERCPU_AARCH64_PIN_TOUCH_SPLIT 1

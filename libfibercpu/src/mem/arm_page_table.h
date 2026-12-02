@@ -9,7 +9,7 @@
 #include <memory>
 #include <utility>
 
-#include "types.h"
+#include "mem/types.h"
 
 namespace fiberish::mem {
 

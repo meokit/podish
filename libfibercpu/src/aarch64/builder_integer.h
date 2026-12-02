@@ -1,6 +1,6 @@
 #pragma once
 
-#include "builder_control.h"
+#include "aarch64/builder_control.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -28,12 +28,13 @@ constexpr bool HasBuilderInteger(Kind kind) {
 }
 
 template <class Builder>
-void BuildAddress(Builder& b) {
+FIBERCPU_FORCE_INLINE void BuildAddress(Builder& b) {
     b.write_gpr(b.operand(BuilderOperand::Rd), b.constant(0), b.bound_target());
 }
 
 template <bool UseCarry, bool DeadFlags, class Builder, class Value>
-auto BuildArithmetic(Builder& b, Value left, Value right, Value width, Value subtract, Value set_flags) {
+FIBERCPU_FORCE_INLINE auto BuildArithmetic(Builder& b, Value left, Value right, Value width, Value subtract,
+                                           Value set_flags) {
     if constexpr (requires { b.template add_sub<UseCarry, !DeadFlags>(left, right, width, subtract, set_flags); }) {
         return b.template add_sub<UseCarry, !DeadFlags>(left, right, width, subtract, set_flags);
     } else {
@@ -73,14 +74,27 @@ auto BuildArithmetic(Builder& b, Value left, Value right, Value width, Value sub
     }
 }
 
+// Emitters build both values. The native interpreter can defer register reads
+// and flag-setting instructions until it knows which value is needed.
+template <class Builder, class Value, class Yes, class No>
+FIBERCPU_FORCE_INLINE auto BuildSelectLazy(Builder& b, Value condition, const Yes& yes, const No& no) {
+    if constexpr (requires { b.select_lazy(condition, yes, no); }) {
+        return b.select_lazy(condition, yes, no);
+    } else {
+        const auto yes_value = yes();
+        const auto no_value = no();
+        return b.select(condition, yes_value, no_value);
+    }
+}
+
 template <Kind kind, bool DeadFlags, class Builder>
     requires(!DeadFlags && requires(Builder& b) { b.template native_integer<kind>(); })
-decltype(auto) BuildInteger(Builder& b) {
+FIBERCPU_FORCE_INLINE decltype(auto) BuildInteger(Builder& b) {
     return b.template native_integer<kind>();
 }
 
 template <Kind kind, bool DeadFlags, class Builder>
-void BuildInteger(Builder& b) {
+FIBERCPU_FORCE_INLINE void BuildInteger(Builder& b) {
     using O = BuilderOperand;
     const auto c = [&](uint64_t x) { return b.constant(x); };
     const auto op = [&](O x) { return b.operand(x); };
@@ -121,10 +135,14 @@ void BuildInteger(Builder& b) {
             right = read(rm);
             if constexpr (kind == Kind::AddSubShifted) right = shift_value(right, mode, shift);
             if constexpr (kind == Kind::AddSubExtended) {
-                const auto bits = b.shl(c(8), b.bit_and(mode, c(3)));
-                const auto amount = b.sub(c(64), bits);
-                const auto u = b.lsr(b.shl(right, amount), amount);
-                right = masked(b.shl(b.select(bit(mode, 2), sign_extend(right, bits), u), shift));
+                if constexpr (requires { b.extend(right, mode, shift, width); }) {
+                    right = b.extend(right, mode, shift, width);
+                } else {
+                    const auto bits = b.shl(c(8), b.bit_and(mode, c(3)));
+                    const auto amount = b.sub(c(64), bits);
+                    const auto u = b.lsr(b.shl(right, amount), amount);
+                    right = masked(b.shl(b.select(bit(mode, 2), sign_extend(right, bits), u), shift));
+                }
             }
         }
         const auto subtract = bit(operation, 1), flags = bit(operation, 0);
@@ -139,14 +157,21 @@ void BuildInteger(Builder& b) {
             right = b.select(bit(operation, 2), b.bit_xor(right, mask), right);
         }
         const auto logical = b.bit_and(operation, c(3));
-        const auto anded = b.bit_and(left, right);
-        const auto result = b.select(b.eq(logical, one), b.bit_or(left, right),
-                                     b.select(b.eq(logical, c(2)), b.bit_xor(left, right), anded));
-        if constexpr (!DeadFlags) {
-            const auto sign = b.sub(width, one);
-            const auto flags = b.bit_or(b.shl(b.lsr(result, sign), c(31)), b.shl(b.eq(result, zero), c(30)));
-            b.write_nzcv(b.select(b.eq(logical, c(3)), flags, b.read_nzcv()));
-        }
+        const auto result = [&] {
+            if constexpr (requires { b.template logical<!DeadFlags>(left, right, logical, width); }) {
+                return b.template logical<!DeadFlags>(left, right, logical, width);
+            } else {
+                const auto anded = b.bit_and(left, right);
+                const auto value = b.select(b.eq(logical, one), b.bit_or(left, right),
+                                            b.select(b.eq(logical, c(2)), b.bit_xor(left, right), anded));
+                if constexpr (!DeadFlags) {
+                    const auto sign = b.sub(width, one);
+                    const auto flags = b.bit_or(b.shl(b.lsr(value, sign), c(31)), b.shl(b.eq(value, zero), c(30)));
+                    b.write_nzcv(b.select(b.eq(logical, c(3)), flags, b.read_nzcv()));
+                }
+                return value;
+            }
+        }();
         write(rd, result, kind == Kind::LogicalImmediate ? b.ne(logical, c(3)) : zero);
     } else if constexpr (kind == Kind::MoveWide) {
         auto value = op(O::Immediate);
@@ -156,57 +181,76 @@ void BuildInteger(Builder& b) {
         write(rd, value, zero);
     } else if constexpr (kind == Kind::Bitfield) {
         const auto source = read(rn), imask = op(O::Immediate), tmask = op(O::Mask);
-        const auto rotated = shift_value(source, c(3), shift);
-        const auto bottom = b.bit_and(rotated, imask);
-        auto result = b.bit_and(bottom, tmask);
-        result = b.select(b.bit_and(b.eq(operation, zero), b.bit_and(b.lsr(source, rm), one)),
-                          b.bit_or(result, b.bit_not(tmask)), result);
-        const auto dest = read(rd);
-        const auto merged = b.bit_or(b.bit_and(dest, b.bit_not(tmask)),
-                                     b.bit_and(b.bit_or(b.bit_and(dest, b.bit_not(imask)), bottom), tmask));
-        result = b.select(b.eq(operation, one), merged, result);
-        write(rd, result, zero);
+        if constexpr (requires { b.bitfield_shifts(source, rd, imask); }) {
+            write(rd, b.bitfield_shifts(source, rd, imask), zero);
+        } else {
+            const auto rotated = shift_value(source, c(3), shift);
+            const auto bottom = b.bit_and(rotated, imask);
+            auto result = b.bit_and(bottom, tmask);
+            result = b.select(b.bit_and(b.eq(operation, zero), b.bit_and(b.lsr(source, rm), one)),
+                              b.bit_or(result, b.bit_not(tmask)), result);
+            const auto merged = [&] {
+                const auto dest = read(rd);
+                return b.bit_or(b.bit_and(dest, b.bit_not(tmask)),
+                                b.bit_and(b.bit_or(b.bit_and(dest, b.bit_not(imask)), bottom), tmask));
+            };
+            write(rd, BuildSelectLazy(b, b.eq(operation, one), merged, [&] { return result; }), zero);
+        }
     } else if constexpr (kind == Kind::Extract) {
-        const auto low = read(rm), high = read(rn);
-        const auto combined = b.bit_or(b.lsr(low, shift), b.shl(high, b.sub(width, shift)));
-        write(rd, b.select(b.eq(shift, zero), low, combined), zero);
+        const auto low = read(rm);
+        if constexpr (requires { b.rotate_extract(low, shift); }) {
+            write(rd, b.rotate_extract(low, shift), zero);
+        } else {
+            const auto combined = [&] { return b.bit_or(b.lsr(low, shift), b.shl(read(rn), b.sub(width, shift))); };
+            write(rd, BuildSelectLazy(b, b.ne(shift, zero), combined, [&] { return low; }), zero);
+        }
     } else if constexpr (kind == Kind::ConditionalSelect) {
-        const auto no = read(rm);
-        const auto inverted = b.select(bit(operation, 1), b.bit_not(no), no);
-        const auto result =
-            b.select(BuildCondition(b, b.read_nzcv(), shift), read(rn), b.add(inverted, bit(operation, 0)));
+        const auto otherwise = [&] {
+            const auto no = read(rm);
+            const auto inverted = b.select(bit(operation, 1), b.bit_not(no), no);
+            return b.add(inverted, bit(operation, 0));
+        };
+        const auto take = BuildCondition(b, b.read_nzcv(), shift);
+        const auto result = BuildSelectLazy(b, take, [&] { return read(rn); }, otherwise);
         write(rd, result, zero);
     } else if constexpr (kind == Kind::ConditionalCompare) {
         if constexpr (!DeadFlags) {
-            const auto old = b.read_nzcv();
-            const auto right = b.select(mode, rm, read(rm));
-            BuildArithmetic<false, DeadFlags>(b, read(rn), right, width, b.ne(operation, zero), one);
-            b.write_nzcv(b.select(BuildCondition(b, old, shift), b.read_nzcv(), b.shl(op(O::Immediate), c(28))));
+            const auto take = BuildCondition(b, b.read_nzcv(), shift);
+            const auto compare = [&] {
+                const auto right = BuildSelectLazy(b, mode, [&] { return rm; }, [&] { return read(rm); });
+                BuildArithmetic<false, DeadFlags>(b, read(rn), right, width, b.ne(operation, zero), one);
+                return b.read_nzcv();
+            };
+            b.write_nzcv(BuildSelectLazy(b, take, compare, [&] { return b.shl(op(O::Immediate), c(28)); }));
         }
     } else if constexpr (kind == Kind::DataOneSource) {
         const auto source = read(rn);
-        const auto swap = [&](auto value, uint64_t m, unsigned n) {
-            return b.bit_or(b.shl(b.bit_and(value, c(m)), c(n)), b.bit_and(b.lsr(value, c(n)), c(m)));
-        };
-        auto reverse = swap(source, 0x5555555555555555ULL, 1);
-        reverse = swap(reverse, 0x3333333333333333ULL, 2);
-        reverse = swap(reverse, 0x0f0f0f0f0f0f0f0fULL, 4);
-        const auto rev16 = swap(source, 0x00ff00ff00ff00ffULL, 8);
-        const auto rev32 = swap(rev16, 0x0000ffff0000ffffULL, 16);
-        const auto rev64 = swap(rev32, 0x00000000ffffffffULL, 32);
-        reverse =
-            swap(swap(swap(reverse, 0x00ff00ff00ff00ffULL, 8), 0x0000ffff0000ffffULL, 16), 0x00000000ffffffffULL, 32);
-        reverse = b.select(is32, b.lsr(reverse, c(32)), reverse);
-        const auto clz = b.sub(b.clz(source), b.select(is32, c(32), zero));
-        const auto signed_source =
-            b.select(b.bit_and(b.lsr(source, b.sub(width, one)), one), b.bit_xor(source, mask), source);
-        const auto cls = b.sub(b.sub(b.clz(signed_source), b.select(is32, c(32), zero)), one);
-        auto value = b.select(b.eq(operation, c(4)), clz, cls);
-        value = b.select(b.eq(operation, c(3)), rev64, value);
-        value = b.select(b.eq(operation, c(2)), rev32, value);
-        value = b.select(b.eq(operation, one), rev16, value);
-        value = b.select(b.eq(operation, zero), reverse, value);
-        write(rd, value, zero);
+        if constexpr (requires { b.data_one_source(source, operation, width); }) {
+            write(rd, b.data_one_source(source, operation, width), zero);
+        } else {
+            const auto swap = [&](auto value, uint64_t m, unsigned n) {
+                return b.bit_or(b.shl(b.bit_and(value, c(m)), c(n)), b.bit_and(b.lsr(value, c(n)), c(m)));
+            };
+            auto reverse = swap(source, 0x5555555555555555ULL, 1);
+            reverse = swap(reverse, 0x3333333333333333ULL, 2);
+            reverse = swap(reverse, 0x0f0f0f0f0f0f0f0fULL, 4);
+            const auto rev16 = swap(source, 0x00ff00ff00ff00ffULL, 8);
+            const auto rev32 = swap(rev16, 0x0000ffff0000ffffULL, 16);
+            const auto rev64 = swap(rev32, 0x00000000ffffffffULL, 32);
+            reverse = swap(swap(swap(reverse, 0x00ff00ff00ff00ffULL, 8), 0x0000ffff0000ffffULL, 16),
+                           0x00000000ffffffffULL, 32);
+            reverse = b.select(is32, b.lsr(reverse, c(32)), reverse);
+            const auto clz = b.sub(b.clz(source), b.select(is32, c(32), zero));
+            const auto signed_source =
+                b.select(b.bit_and(b.lsr(source, b.sub(width, one)), one), b.bit_xor(source, mask), source);
+            const auto cls = b.sub(b.sub(b.clz(signed_source), b.select(is32, c(32), zero)), one);
+            auto value = b.select(b.eq(operation, c(4)), clz, cls);
+            value = b.select(b.eq(operation, c(3)), rev64, value);
+            value = b.select(b.eq(operation, c(2)), rev32, value);
+            value = b.select(b.eq(operation, one), rev16, value);
+            value = b.select(b.eq(operation, zero), reverse, value);
+            write(rd, value, zero);
+        }
     } else if constexpr (kind == Kind::DataTwoSource) {
         const auto left = read(rn), right = read(rm);
         const auto result = [&] {
@@ -235,16 +279,20 @@ void BuildInteger(Builder& b) {
         b.write_gpr(rd, zero, b.bit_and(result, b.select(b.ule(c(16), operation), c(0xffffffff), mask)));
     } else if constexpr (kind == Kind::Multiply) {
         const auto left = read(rn), right = read(rm);
-        const auto sl = sign_extend(left, c(32)), sr = sign_extend(right, c(32));
-        auto product = b.mul(left, right);
-        product = b.select(b.eq(operation, one), b.mul(sl, sr), product);
-        product = b.select(b.eq(operation, c(5)),
-                           b.mul(b.bit_and(left, c(0xffffffff)), b.bit_and(right, c(0xffffffff))), product);
-        product = b.select(b.eq(operation, c(2)), b.smulh(left, right), product);
-        product = b.select(b.eq(operation, c(6)), b.umulh(left, right), product);
-        const auto accum = read(op(O::Ra));
-        const auto sum = b.select(mode, b.sub(accum, product), b.add(accum, product));
-        write(rd, b.select(b.bit_or(b.eq(operation, c(2)), b.eq(operation, c(6))), product, sum), zero);
+        if constexpr (requires { b.multiply(left, right, operation, mode, width); }) {
+            write(rd, b.multiply(left, right, operation, mode, width), zero);
+        } else {
+            const auto sl = sign_extend(left, c(32)), sr = sign_extend(right, c(32));
+            auto product = b.mul(left, right);
+            product = b.select(b.eq(operation, one), b.mul(sl, sr), product);
+            product = b.select(b.eq(operation, c(5)),
+                               b.mul(b.bit_and(left, c(0xffffffff)), b.bit_and(right, c(0xffffffff))), product);
+            product = b.select(b.eq(operation, c(2)), b.smulh(left, right), product);
+            product = b.select(b.eq(operation, c(6)), b.umulh(left, right), product);
+            const auto accum = read(op(O::Ra));
+            const auto sum = b.select(mode, b.sub(accum, product), b.add(accum, product));
+            write(rd, b.select(b.bit_or(b.eq(operation, c(2)), b.eq(operation, c(6))), product, sum), zero);
+        }
     }
 }
 

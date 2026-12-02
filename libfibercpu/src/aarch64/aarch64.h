@@ -4,35 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "../musttail.h"
+#include "compiler.h"
+#include "musttail.h"
 
 #ifndef FIBERCPU_AARCH64_UNMANAGED_CACHE
 #define FIBERCPU_AARCH64_UNMANAGED_CACHE 0
-#endif
-
-// Apple Clang's address sanitizer does not preserve its shadow-address
-// temporaries across preserve_none calls. Keep tail dispatch with the standard
-// ABI when compiling with address instrumentation.
-#if defined(__clang__) && !defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI)
-#if __has_feature(address_sanitizer)
-#define FIBERCPU_AARCH64_STANDARD_THREAD_ABI 1
-#endif
-#endif
-
-#if FIBERCPU_AARCH64_JIT_X64 && defined(_WIN32)
-#define FIBERCPU_AARCH64_HANDLER_ABI __attribute__((sysv_abi))
-#elif defined(FIBERCPU_AARCH64_STANDARD_THREAD_ABI) || FIBERCPU_AARCH64_JIT_X64
-#define FIBERCPU_AARCH64_HANDLER_ABI
-#else
-#define FIBERCPU_AARCH64_HANDLER_ABI ATTR_PRESERVE_NONE
-#endif
-
-#if defined(_MSC_VER)
-#define A64_FORCE_INLINE __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-#define A64_FORCE_INLINE inline __attribute__((always_inline))
-#else
-#define A64_FORCE_INLINE inline
 #endif
 
 #if __has_include("aarch64_gpr_pins.generated.h")

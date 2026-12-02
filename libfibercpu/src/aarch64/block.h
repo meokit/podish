@@ -5,9 +5,9 @@
 #include <cstring>
 #include <new>
 
-#include "../block_limits.h"
-#include "../mem/types.h"
-#include "aarch64.h"
+#include "aarch64/aarch64.h"
+#include "block_limits.h"
+#include "mem/types.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -180,11 +180,7 @@ struct alignas(16) BasicBlock {
     unsigned inst_count() const { return header.inst_count(); }
     uint64_t end_pc() const { return start_pc() + uint64_t{inst_count()} * 4; }
     bool IsValid() const { return header.IsValid(); }
-    void Invalidate() {
-        if (!IsValid()) return;
-        header.chain.metadata &= ~BasicBlockChainPrefix::Valid;
-        ++invalidation_revision;
-    }
+    void Invalidate();
 
     static constexpr size_t RegionContextOffset(unsigned units, bool has_sentinel) {
         return (units + has_sentinel) * sizeof(DecodedOp);

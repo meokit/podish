@@ -4,7 +4,7 @@ We reverted this November 2026 experiment after two full-length CoreMark runs. T
 
 ## Design
 
-The interpreter's `ResolveBranchTargetInline` loads a `BasicBlock*` from the link slot. It reads the first 16 bytes of the block header, checks validity and target EIP, deducts the target instruction count, and tail-calls `entry`. The baseline used the same path. We tried to remove the header load for same-page edges. See [dispatch.h](../libfibercpu/src/dispatch.h) and [decoder.h](../libfibercpu/src/decoder.h).
+The interpreter's `ResolveBranchTargetInline` loads a `BasicBlock*` from the link slot. It reads the first 16 bytes of the block header, checks validity and target EIP, deducts the target instruction count, and tail-calls `entry`. The baseline used the same path. We tried to remove the header load for same-page edges. See [dispatch.h](../libfibercpu/src/i386/dispatch.h) and [decoder.h](../libfibercpu/src/i386/decoder.h).
 
 The first prototype stored a signed offset from the current op, a cached guest EIP and a rounded charge in the link slot. The revised prototype stored the original block pointer and cached handler entry in a pair of 64-bit words for fixed-target edges. It generated page-local copies of eligible scalar and fused handlers and selected them when installing the link. Fallthrough exits received a second slot. Variable-target edges took the guarded path.
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "register_kernels.h"
+#include "aarch64/register_kernels.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -62,7 +62,7 @@ constexpr HandlerBinding BindVectorHandler([[maybe_unused]] uint32_t word) {
     case ByteVectorOp::Name:      \
         return {&DispatchWrapper<ByteVectorLogic<ByteVectorOp::Name>, byte_policy>};
 #define ARM_REGISTER(Category, Name) ARM_Lower##Category(Name)
-#include "operation_registers.def"
+#include "aarch64/operation_registers.def"
 #undef ARM_REGISTER
 #undef ARM_LowerByteVector
 #undef ARM_LowerVector
@@ -87,7 +87,7 @@ inline HandlerBinding LowerFloat(uint32_t word) {
 #define ARM_LowerVector(Name)
 #define ARM_LowerByteVector(Name)
 #define ARM_REGISTER(Category, Name) ARM_Lower##Category(Name)
-#include "operation_registers.def"
+#include "aarch64/operation_registers.def"
 #undef ARM_REGISTER
 #undef ARM_LowerByteVector
 #undef ARM_LowerVector
@@ -105,7 +105,7 @@ inline HandlerBinding LowerVector(uint32_t word) {
         return BindVectorHandler<VectorFamily::Name>(word);
 #define ARM_LowerByteVector(Name)
 #define ARM_REGISTER(Category, Name) ARM_Lower##Category(Name)
-#include "operation_registers.def"
+#include "aarch64/operation_registers.def"
 #undef ARM_REGISTER
 #undef ARM_LowerByteVector
 #undef ARM_LowerVector

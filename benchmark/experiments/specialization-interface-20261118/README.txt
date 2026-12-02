@@ -1,5 +1,5 @@
 Specialization declaration refactor verification (2026-11-18).
-The normal source and maintainer instructions are in libfibercpu/src/instruction_*
+The normal source and maintainer instructions are in libfibercpu/src/i386/instruction_*
 and docs/instruction-specialization.txt. These files archive measurement scripts,
 pre-refactor registry capture and validated results; binaries/rootfs/logs remain
 under artifacts/specialization-refactor-20261117/.

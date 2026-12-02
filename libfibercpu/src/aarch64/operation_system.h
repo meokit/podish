@@ -1,6 +1,6 @@
 #pragma once
 
-#include "system_handlers.h"
+#include "aarch64/system_handlers.h"
 
 namespace fiberish::aarch64::detail {
 
@@ -17,7 +17,7 @@ inline BoundOperation BindSystemOperation(const DecodedInstruction& op) {
         return {OperationId::System##Name, BranchForm::None,                                      \
                 SystemOp::Name == SystemOp::ZeroCacheLine || SystemOp::Name == SystemOp::Refetch, \
                 SystemOp::Name == SystemOp::Refetch};
-#include "system_operations.def"
+#include "aarch64/system_operations.def"
 #undef ARM_SYSTEM
                 case SystemOp::Undefined:
                     break;

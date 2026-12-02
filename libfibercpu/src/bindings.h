@@ -1,5 +1,4 @@
-#ifndef EMU86_BINDINGS_H
-#define EMU86_BINDINGS_H
+#pragma once
 
 #ifdef __cplusplus
 #include <cstddef>
@@ -62,13 +61,18 @@ EmuState* X86_CreateWithOptions(uint32_t options);
 EmuState* X86_Clone(EmuState* parent, int share_mem);
 int X86_Destroy(EmuState* state);
 
-#if FIBERCPU_I386_SMP
+#if FIBERCPU_AARCH64_SMP || FIBERCPU_I386_SMP
+// The scheduler joins all lanes before beginning another round or destroying the stop.
+// Stop requests may run concurrently with active lanes.
 typedef struct AArch64_RoundStop GuestSmp_RoundStop;
 GuestSmp_RoundStop* GuestSmp_CreateRoundStop(void);
 void GuestSmp_DestroyRoundStop(GuestSmp_RoundStop* stop);
 void GuestSmp_BeginRound(GuestSmp_RoundStop* stop, unsigned continuing_lanes, uint64_t continuation_limit);
 void GuestSmp_RequestUrgentStop(GuestSmp_RoundStop* stop);
 void GuestSmp_RequestServiceStop(GuestSmp_RoundStop* stop);
+#endif
+
+#if FIBERCPU_I386_SMP
 typedef struct {
     uint64_t first_identity;
     uint64_t first_mapping_sequence;
@@ -109,7 +113,7 @@ int AArch64_RunSliceWithMemoryMode(EmuState* state, uint64_t budget, int step, i
 // One host thread owns each lane. The scheduler joins all lanes before changing mappings.
 int AArch64_RunSliceOnVirtualCpu(EmuState* state, uint64_t budget, int step, int lane, int lane_count, int mixed_owner);
 // A scheduler owns one stop flag and joins every lane before resetting or destroying it.
-typedef struct AArch64_RoundStop AArch64_RoundStop;
+typedef GuestSmp_RoundStop AArch64_RoundStop;
 AArch64_RoundStop* AArch64_CreateRoundStop(void);
 void AArch64_DestroyRoundStop(AArch64_RoundStop* stop);
 void AArch64_SetRoundStop(AArch64_RoundStop* stop, int requested);
@@ -453,5 +457,3 @@ void* X86_GetLibAddress();
 #ifdef __cplusplus
 }
 #endif
-
-#endif  // EMU86_BINDINGS_H
