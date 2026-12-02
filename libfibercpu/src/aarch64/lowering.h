@@ -279,6 +279,10 @@ inline GenericHandlerBinding Lower(const DecodedInstruction& op) {
             return BindInteger<Kind::Bitfield, 3, -1, true, IntegerForm::BitfieldShifts>(op);
         case Kind::ConditionalSelect:
             return BindInteger<Kind::ConditionalSelect>(op);
+        case Kind::DataTwoSource:
+            return BindInteger<Kind::DataTwoSource, 24>(op);
+        case Kind::Multiply:
+            return BindInteger<Kind::Multiply, 7>(op);
         case Kind::BranchCondition: {
             // The last two condition encodings are both unconditional.
             constexpr auto variants = ConditionBranchVariants(std::make_index_sequence<14>{});

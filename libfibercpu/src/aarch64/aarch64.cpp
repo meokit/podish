@@ -198,8 +198,7 @@ FIBERCPU_AARCH64_HANDLER_ABI int64_t ResolveBranchTargetSlow(A64_HANDLER_PARAMS)
 }
 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitBlock(A64_HANDLER_PARAMS) {
-    const uint64_t target = state.last_block->end_pc();
-    A64_RESOLVE_BRANCH_TARGET_INLINE(current->payload, target, false);
+    A64_RESOLVE_BRANCH_TARGET_INLINE(current->payload, state.last_block->end_pc(), false);
 }
 
 FIBERCPU_AARCH64_HANDLER_ABI int64_t OpExitSingleStep(A64_HANDLER_PARAMS) {
@@ -275,7 +274,7 @@ struct CacheEntry {
 
 // The cache key is the word read from executable memory, so writes, remaps,
 // permission changes and different guest address spaces need no invalidation.
-constexpr unsigned CacheBits = 10;
+constexpr unsigned CacheBits = 12;
 thread_local std::array<CacheEntry, 1 << CacheBits> DecodeCache;
 
 bool IsInteger(Kind kind) { return kind > Kind::Undefined && kind <= Kind::Multiply; }

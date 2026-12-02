@@ -20,7 +20,8 @@ struct NativeMemoryBuilder {
 
     template <Kind kind>
     FIBERCPU_FORCE_INLINE StepResult memory() const {
-        if (!ProbeLoadStore<kind, width, operation, mode, shift, vector, TouchesPin, false, transfer>(
+        constexpr bool full_address_tag = transfer == TransferMode::Direct;
+        if (!ProbeLoadStore<kind, width, operation, mode, shift, vector, TouchesPin, full_address_tag, transfer>(
                 state, op, target, state.data_tlb A64_UTLB_ARGS A64_HANDLER_PIN_ARGS)) [[unlikely]]
             return {Stop::Replay};
         return {};

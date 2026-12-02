@@ -129,8 +129,7 @@ enum class TlbAccess { Any, Direct, SharedNative, SharedNativeScalar };
 template <bool write, bool full_tlb_tag = false, TlbAccess access = TlbAccess::Any>
 FIBERCPU_FORCE_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uint64_t address, unsigned size,
                                         const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS, uint8_t*& data,
-                                        [[maybe_unused]] bool* shared_memory = nullptr,
-                                        bool naturally_aligned = false) {
+                                        [[maybe_unused]] bool* shared_memory = nullptr) {
 #ifdef ENABLE_TLB_STATS
     auto* stats = state.active_run ? state.active_run->memory.stats : nullptr;
     if (stats) ++(write ? stats->total_writes : stats->total_reads);
@@ -143,8 +142,7 @@ FIBERCPU_FORCE_INLINE bool ProbeDataTlb([[maybe_unused]] const State& state, uin
             // bytes. With its power-of-two width, alignment prevents a page crossing.
             return (address & (~(mem::ArmTaskSize - 1) | (size - 1))) == 0;
         } else {
-            return (full_address_tag || address < mem::ArmTaskSize) &&
-                   (naturally_aligned || (address & PageMask) <= PageBytes - size);
+            return (full_address_tag || address < mem::ArmTaskSize) && (address & PageMask) <= PageBytes - size;
         }
     }();
     if (valid_address) [[likely]] {
@@ -301,17 +299,10 @@ FIBERCPU_FORCE_INLINE StepResult LoadStoreTransfer(State& state, const DecodedIn
     if constexpr (probe_only) {
         constexpr auto tlb_access =
             atomic ? (pair ? TlbAccess::SharedNative : TlbAccess::SharedNativeScalar) : TlbAccess::Direct;
-        // The SP check above proves 16-byte alignment. A displacement
-        // that preserves transfer-size alignment cannot cross a page.
-        bool naturally_aligned = false;
-        if constexpr (full_tlb_tag && !literal && kind != Kind::LoadStoreRegister) {
-            naturally_aligned = op.rn == 31 && size <= 16 && (mode == PostIndex || (op.immediate & (size - 1)) == 0);
-        }
-        const bool hit = operation == Store
-                             ? ProbeDataTlb<true, full_tlb_tag, tlb_access>(
-                                   state, address, size, data_tlb A64_UTLB_ARGS, data, nullptr, naturally_aligned)
-                             : ProbeDataTlb<false, full_tlb_tag, tlb_access>(
-                                   state, address, size, data_tlb A64_UTLB_ARGS, data, nullptr, naturally_aligned);
+        const bool hit =
+            operation == Store
+                ? ProbeDataTlb<true, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data)
+                : ProbeDataTlb<false, full_tlb_tag, tlb_access>(state, address, size, data_tlb A64_UTLB_ARGS, data);
         if (!hit) [[unlikely]]
             return {Stop::Replay};
 #if FIBERCPU_AARCH64_SMP

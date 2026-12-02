@@ -1,20 +1,32 @@
 #pragma once
 
+#include <cassert>
+#include <cstring>
+#include <span>
+
 #include "aarch64/builder_integer_native.h"
 
 namespace fiberish::aarch64::detail {
 
+static_assert(offsetof(State, sp) == offsetof(State, x) + 31 * sizeof(uint64_t));
+
 inline uint64_t ReadRegister(const State& state, unsigned reg, unsigned width, bool use_sp = false) {
-    const auto value = reg < 31 ? state.x[reg] : use_sp ? state.sp : 0;
+    assert(reg <= 31);
+    if (!use_sp && reg == 31) return 0;
+    // Index the state representation so X31 reaches SP without indexing
+    // past the end of the X0-X30 array.
+    const auto bytes = std::as_bytes(std::span{&state, 1});
+    uint64_t value;
+    std::memcpy(&value, bytes.data() + offsetof(State, x) + reg * sizeof(value), sizeof(value));
     return value & Ones(width);
 }
 
 inline void WriteRegister(State& state, unsigned reg, unsigned width, uint64_t value, bool use_sp = false) {
+    assert(reg <= 31);
+    if (!use_sp && reg == 31) return;
     value &= Ones(width);
-    if (reg < 31)
-        state.x[reg] = value;
-    else if (use_sp)
-        state.sp = value;
+    const auto bytes = std::as_writable_bytes(std::span{&state, 1});
+    std::memcpy(bytes.data() + offsetof(State, x) + reg * sizeof(value), &value, sizeof(value));
 }
 
 struct ScalarRegisters {

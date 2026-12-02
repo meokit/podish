@@ -575,7 +575,9 @@ bool Va39DataBounds() {
     if (fast.reason != Stop::Syscall || state.x[0] != ~Value || backing.observed_reads != 1)
         return false;
 
-    for (const auto address : {ArmTaskSize - 4, ArmTaskSize, UINT64_MAX - 3}) {
+    // An address can have the same low 32 VPN bits as the cached page.
+    constexpr uint64_t TruncatedTagAlias = (uint64_t{1} << (32 + fiberish::mem::PAGE_SHIFT)) | (ArmTaskSize - 8);
+    for (const auto address : {ArmTaskSize - 4, ArmTaskSize, TruncatedTagAlias, UINT64_MAX - 3}) {
         state.pc = Base;
         state.x[1] = address;
         const auto fault = Run(state, memory, 2);
@@ -782,9 +784,11 @@ bool Va39BlockLink() {
     state.active_run = &frame;
     const detail::BasicBlock* target = nullptr;
     int64_t budget = 10;
-    if (detail::TryChainBlock(state, target, detail::BlockLink(&block), Pc & UINT32_MAX, budget) || budget != 10)
+    const auto link = detail::BlockLink(&block);
+    if (detail::TryChainBlock(state, target, link, [] { return Pc & UINT32_MAX; }, budget) || budget != 10)
         return false;
-    if (detail::TryChainBlock(state, target, detail::BlockLink(&block), Pc, budget) != block.header.entry ||
+    if (detail::TryChainBlock(
+            state, target, link, [] { return Pc; }, budget) != block.header.entry ||
         target != &block || budget != 10 - Count || state.last_block != &block || block.sentinel_slot_index != 5)
         return false;
 #endif
