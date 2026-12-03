@@ -132,4 +132,21 @@ public sealed class ShaInstructionTests
             SimdTestSupport.Execute(cpu, [0x66, 0x0F, 0x3A, 0x0F, modrm, count], expected);
         }
     }
+
+    [Fact]
+    public void PalignrZeroResultStillReadsMemorySource()
+    {
+        using var cpu = SimdTestSupport.Create();
+        const uint missingPage = CpuSandbox.DataAddress + CpuSandbox.PageSize;
+        cpu[Reg.EAX] = missingPage;
+        byte[] destination = SimdTestSupport.Lanes(64, 0x1122334455667788, 0x99AABBCCDDEEFF00);
+        cpu.WriteXmm(0, destination);
+        cpu.WriteCode([0x66, 0x0F, 0x3A, 0x0F, 0x00, 32]); // PALIGNR xmm0, [eax], 32
+
+        Assert.Equal(EmuStatus.Fault, cpu.Step());
+        Assert.Equal(14, cpu.FaultVector);
+        Assert.Equal(missingPage, cpu.FaultAddress);
+        Assert.Equal(CpuSandbox.CodeAddress, cpu.Eip);
+        Assert.Equal(destination, cpu.ReadXmm(0));
+    }
 }

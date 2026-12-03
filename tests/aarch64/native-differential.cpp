@@ -108,6 +108,7 @@ constexpr InvalidCase InvalidCases[] = {
     {0x0a008000, NativeInvalid<0x0a008000>}, // AND W with shift #32
     {0x0bc00000, NativeInvalid<0x0bc00000>}, // ADD (shifted register) with ROR
     {0x13808000, NativeInvalid<0x13808000>}, // EXTR W with bit index #32
+    {0x2e024020, NativeInvalid<0x2e024020>}, // EXT.8B with byte index #8
     {0x1ea00800, NativeInvalid<0x1ea00800>}, // FMUL with reserved precision
     {0x0fc29000, NativeInvalid<0x0fc29000>}, // FMUL by element with reserved 1D arrangement
     {0x4fe29000, NativeInvalid<0x4fe29000>}, // FMUL double precision by element with L=1
