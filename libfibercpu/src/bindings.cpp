@@ -37,10 +37,12 @@
 #include "jit/linked_block_cache.h"
 #endif
 #include "hooks.h"
+#if FIBERCPU_GUEST_I386
 #include "i386/instruction_variants.h"
 #include "i386/operand_specialization.h"
 #include "i386/ops.h"
 #include "i386/superopcodes.h"
+#endif
 #include "logger.h"
 #include "mem/mmu.h"
 #include "runtime_options.h"
