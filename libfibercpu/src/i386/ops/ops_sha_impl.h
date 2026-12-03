@@ -13,6 +13,9 @@
 #include "i386/dispatch.h"
 #include "i386/exec_utils.h"
 #include "state.h"
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
+#include "vector_byte_window_simde.h"
+#endif
 
 namespace fiberish::op {
 
@@ -164,9 +167,7 @@ FORCE_INLINE LogicFlow OpPalignr_Sse(LogicFuncParams) {
         return LogicFlow::Continue;
     }
 #if defined(SIMDE_ARM_NEON_A64V8_NATIVE)
-    const uint8x16_t positions{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-    const uint8x16x2_t input{{std::bit_cast<uint8x16_t>(*src), std::bit_cast<uint8x16_t>(dst)}};
-    dst = std::bit_cast<simde__m128>(vqtbl2q_u8(input, vaddq_u8(positions, vdupq_n_u8(imm))));
+    dst = SimdeVectorByteWindow<16>(*src, dst, imm);
 #else
     std::array<std::byte, 48> bytes{};
     std::memcpy(bytes.data(), &*src, sizeof(dst));

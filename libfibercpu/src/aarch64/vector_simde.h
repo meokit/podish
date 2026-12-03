@@ -602,18 +602,6 @@ inline Vector128 SimdePermute(Vector128 a, Vector128 b, unsigned opcode, bool q)
     return SimdeActiveLanes(std::bit_cast<Vector128>(result), q);
 }
 
-inline Vector128 SimdeExtract(Vector128 left, Vector128 right, unsigned index, bool q) {
-    const auto start = simde_vdupq_n_u8(uint8_t(index));
-    const auto lanes = std::bit_cast<simde_uint8x16_t>(Vector128{0x0706050403020100ull, 0x0f0e0d0c0b0a0908ull});
-    const auto indices = simde_vaddq_u8(start, lanes);
-    if (q) {
-        const simde_uint8x16x2_t input{{std::bit_cast<simde_uint8x16_t>(left), std::bit_cast<simde_uint8x16_t>(right)}};
-        return std::bit_cast<Vector128>(simde_vqtbl2q_u8(input, indices));
-    }
-    const auto input = std::bit_cast<simde_uint8x16_t>(Vector128{left.lo, right.lo});
-    return {std::bit_cast<uint64_t>(simde_vqtbl1_u8(input, simde_vget_low_u8(indices))), 0};
-}
-
 inline Vector128 SimdeTable(const State& state, unsigned rd, unsigned rn, unsigned rm, unsigned length, bool q,
                             bool keep) {
     const auto at = [&](unsigned offset) { return std::bit_cast<simde_uint8x16_t>(state.v[(rn + offset) & 31]); };

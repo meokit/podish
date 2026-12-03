@@ -2,6 +2,9 @@
 
 #include "aarch64/floating.h"
 #include "aarch64/vector_simde.h"
+#if FIBERCPU_AARCH64_SIMDE
+#include "vector_byte_window_simde.h"
+#endif
 
 namespace fiberish::aarch64::detail {
 
@@ -758,7 +761,8 @@ FIBERCPU_FORCE_INLINE bool VectorExtract(State& state, const DecodedInstruction&
     if (index >= bytes) return false;
 #if FIBERCPU_AARCH64_SIMDE
     if constexpr (UseSimdeVectors) {
-        state.v[op.rd] = SimdeExtract(first, second, index, q);
+        state.v[op.rd] =
+            q ? SimdeVectorByteWindow<16>(first, second, index) : SimdeVectorByteWindow<8>(first, second, index);
         return true;
     }
 #endif
