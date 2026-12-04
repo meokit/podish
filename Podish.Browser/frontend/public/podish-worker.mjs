@@ -1,5 +1,5 @@
 import {attachQueue,} from './sab-ring.mjs';
-import {createAngleWebGpuProbe} from './angle-webgpu-probe.mjs';
+import {drawAngleWebGpuProbe, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus} from './angle-webgpu-probe.mjs';
 import {
     attachInterruptController,
     IRQ_INPUT_READY,
@@ -21,29 +21,21 @@ let interruptController = null;
 let timerControl = null;
 let httpRpc = null;
 let desktopFrameInFlight = null;
-let angleWebGpuProbe;
 
 const BROWSER_ASSEMBLY_NAME = 'Podish.Browser';
 const SAB_PACKET_BUFFER_SIZE = 64 * 1024;
 
-function drawAngleWebGpuProbe(foreground, background, outputAddress) {
-    if (typeof OffscreenCanvas === 'undefined')
-        return 1;
+function drawAngleWebGpuProbeIntoMemory(esMajor, foreground, background, outputAddress) {
     try {
-        if (angleWebGpuProbe === undefined) {
-            angleWebGpuProbe = createAngleWebGpuProbe();
-            if (angleWebGpuProbe)
-                console.info('ANGLE WebGPU probe renderer', angleWebGpuProbe.renderer);
-        }
-        if (!angleWebGpuProbe)
-            return 1;
-
-        const pixels = angleWebGpuProbe.draw(foreground, background);
-        runtimeInstance.Module.HEAPU8.set(pixels, outputAddress >>> 0);
-        return 0;
+        const address = outputAddress >>> 0;
+        const pixels = new Uint8Array(ProbePixelBytes);
+        const result = drawAngleWebGpuProbe(esMajor, foreground, background, pixels);
+        if (result === 0)
+            runtimeInstance.Module.HEAPU8.set(pixels, address);
+        return result;
     } catch (error) {
         console.warn('ANGLE WebGPU probe failed', error);
-        return 2;
+        return ProbeStatus.Failed;
     }
 }
 
@@ -276,7 +268,7 @@ async function getBrowserExports() {
         runtime.setModuleImports('podish-worker.mjs', {
             clearDesktop,
             drawDesktop,
-            drawAngleWebGpuProbe,
+            drawAngleWebGpuProbe: drawAngleWebGpuProbeIntoMemory,
             signalInterrupt,
             requestTimer,
             cancelTimer,
@@ -310,6 +302,13 @@ async function invoke(method, args) {
     const fn = browserExports[method];
     if (typeof fn !== 'function')
         throw new Error(`Unknown BrowserExports method: ${method}`);
+    if (method === 'StartAndroidDesktopWithAngleWebGpuProbe') {
+        try {
+            await prepareAngleWebGpuProbe();
+        } catch (error) {
+            console.warn('ANGLE WebGPU worker unavailable', error);
+        }
+    }
     return await fn(...args);
 }
 

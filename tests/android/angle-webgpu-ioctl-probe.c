@@ -7,7 +7,7 @@
 
 struct draw_triangle {
     uint32_t abi;
-    uint32_t reserved;
+    uint32_t es_major;
     uint32_t foreground;
     uint32_t background;
     uint32_t center;
@@ -39,19 +39,28 @@ int main(void) {
     }
     puts("ANGLE WebGPU ioctl ABI validation passed");
 
-    args.abi = 1;
-    args.foreground = 0xff0000ff;
-    args.background = 0xffff0000;
-    if (ioctl(fd, DRAW_TRIANGLE, &args) < 0) {
-        if (errno == EOPNOTSUPP) {
-            puts("ANGLE WebGPU renderer unavailable (EOPNOTSUPP)");
-            return 77;
+    const struct draw_triangle cases[] = {
+        {1, 0, 0xff0000ff, 0xffff0000, 0, 0},
+        {1, 2, 0xff40a80c, 0xff7020db, 0, 0},
+        {1, 3, 0xff0000ff, 0xffff0000, 0, 0},
+        {1, 3, 0xff40a80c, 0xff7020db, 0, 0},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        args = cases[i];
+        if (ioctl(fd, DRAW_TRIANGLE, &args) < 0) {
+            if (i == 0 && errno == EOPNOTSUPP) {
+                puts("ANGLE WebGPU renderer unavailable (EOPNOTSUPP)");
+                return 77;
+            }
+            perror("ANGLE WebGPU draw ioctl");
+            return 1;
         }
-        perror("ANGLE WebGPU draw ioctl");
-        return 1;
+        printf("ANGLE WebGPU ioctl GLES%u center=%08x corner=%08x\n", args.es_major ? args.es_major : 2, args.center,
+               args.corner);
+        if (args.center != args.foreground || args.corner != args.background)
+            return 1;
     }
     close(fd);
-
-    printf("ANGLE WebGPU ioctl center=%08x corner=%08x\n", args.center, args.corner);
-    return args.center == args.foreground && args.corner == args.background ? 0 : 1;
+    puts("ANGLE WebGPU ioctl GLES2/GLES3 readback passed");
+    return 0;
 }

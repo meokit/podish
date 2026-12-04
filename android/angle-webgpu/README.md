@@ -6,7 +6,7 @@ The native build pins ANGLE `3a08fe158c95b95504fc913b3f499951adf1f92a`, Dawn `0f
 bash android/build-angle-webgpu.sh "$build_root"
 ```
 
-The script builds `libEGL` and `libGLESv2`, then runs a GLES2 shader and triangle in a 16 × 16 offscreen framebuffer. The macOS arm64 build uses Dawn's Metal backend with SwiftShader disabled. It reported `GL_RENDERER=ANGLE (WebGPU, WebGPU, )`, read back red at the center and blue at the corner, and reported zero GL errors. ANGLE's current WebGPU EGL config reports a maximum pbuffer width of zero, so the probe uses a surfaceless context with a texture-backed framebuffer.
+The script builds `libEGL` and `libGLESv2`, then runs draw and readback probes in a 16 × 16 offscreen framebuffer. The macOS arm64 build uses Dawn's Metal backend with SwiftShader disabled. ANGLE's current WebGPU EGL config reports a maximum pbuffer width of zero, so the probe uses a surfaceless context with a texture-backed framebuffer.
 
 ## Build standalone browser ANGLE
 
@@ -17,23 +17,26 @@ bash android/build-angle-webgpu-wasm.sh "$build_root" "$build_root/browser-angle
 python3 scripts/serve_browserwasm.py --dir "$build_root/browser-angle" --port 8081
 ```
 
-Open `http://127.0.0.1:8081/probe.html` in a browser with WebGPU and Wasm JSPI. The module includes pinned ANGLE and uses Dawn's Emdawnwebgpu bindings built with Emscripten `5.0.6`. The Emscripten build reuses GN's offscreen ANGLE source graph and generated headers. The browser patch routes ANGLE's WebGPU backend to Emdawnwebgpu and excludes native handle imports. JSPI suspends the ANGLE call for adapter creation, device creation, and readback. Chrome 158 reported the Apple `metal-3` adapter and `ANGLE (WebGPU, WebGPU, )`, returned the expected red and blue pixels, and exited with status zero. [Dawn Emscripten bindings](https://dawn.googlesource.com/dawn/+/0fcc604ef839dc3681bc7e6d49c97856b739d99b/src/emdawnwebgpu/README.md)
+Open `http://127.0.0.1:8081/probe.html` in a browser with WebGPU and Wasm JSPI. The module includes pinned ANGLE and uses Dawn's Emdawnwebgpu bindings built with Emscripten `5.0.6`. The Emscripten build reuses GN's offscreen ANGLE source graph and generated headers. The browser patch routes ANGLE's WebGPU backend to Emdawnwebgpu and excludes native handle imports. JSPI suspends the ANGLE call for adapter creation, device creation, and readback. Chrome 158 reported the Apple `metal-3` adapter and `ANGLE (WebGPU, WebGPU, )`. Each GLES version rendered and read back two color pairs. The GLES 3.0 case uses `#version 300 es`, immutable texture storage, a vertex array object, and an instanced draw. [Dawn Emscripten bindings](https://dawn.googlesource.com/dawn/+/0fcc604ef839dc3681bc7e6d49c97856b739d99b/src/emdawnwebgpu/README.md)
 
 ## Browser Android ioctl
 
-Add `angleWebGpuProbe=1` to the browser Android boot URL to expose `/dev/podish-angle-webgpu` to guest root. The probe ioctl is `_IOWR('P', 0x48, struct draw_triangle)`. Its six little-endian 32-bit words carry the ABI version (`1`), a reserved word (`0`), foreground RGBA, background RGBA, center RGBA output, and corner RGBA output. The low byte of each color is red. The worker uses its own WebGL context, requires the renderer string to identify ANGLE WebGPU, and returns `EOPNOTSUPP` when that backend cannot be verified. This ioctl submits a fixed triangle for testing the host path.
+Add `angleWebGpuProbe=1` to the browser Android boot URL to expose `/dev/podish-angle-webgpu` to guest root. The probe ioctl is `_IOWR('P', 0x48, struct draw_triangle)`. Its six little-endian 32-bit words carry the ABI version (`1`), the GLES major version (`2` or `3`, with `0` also selecting GLES2), foreground RGBA, background RGBA, center RGBA output, and corner RGBA output. The low byte of each color is red.
+
+The browser starts a separate GPU worker before booting the guest. The worker keeps one EGL display and WebGPU device and creates one offscreen ANGLE context on first use of each GLES version. Each ioctl sends its own shared reply buffer. The caller waits for up to 10 seconds and discards the worker on timeout. The driver returns `EOPNOTSUPP` when browser WebGPU, JSPI, or the ANGLE module is unavailable.
 
 To run the ARM64 guest probe with the Android API 33 NDK and a published browser build, package it as `/init` and import it into an OCI store. Copy the image directory from `.fiberpod/oci/images` into the browser server's document root.
 
 ```sh
 mkdir -p "$build_root/probe-rootfs"
+bash android/build-angle-webgpu-wasm.sh "$build_root" "$wwwroot/angle-webgpu"
 "$ndk_clang" -static -O2 tests/android/angle-webgpu-ioctl-probe.c -o "$build_root/probe-rootfs/init"
 tar -C "$build_root/probe-rootfs" --format ustar -cf "$build_root/probe-rootfs.tar" init
-dotnet "$podish_cli" import "$build_root/probe-rootfs.tar" localhost/angle-webgpu-probe:dev
-cp -R .fiberpod/oci/images/localhost_angle-webgpu-probe_dev "$wwwroot/angle-probe"
+dotnet "$podish_cli" import "$build_root/probe-rootfs.tar" localhost/angle-webgpu-gles3:dev
+cp -R .fiberpod/oci/images/localhost_angle-webgpu-gles3_dev "$wwwroot/angle-probe"
 python3 scripts/serve_browserwasm.py --dir "$wwwroot" --port 8081
 ```
 
-Open `http://127.0.0.1:8081/?android=/angle-probe/image.json&angleWebGpuProbe=1`. The guest verifies `ENOTTY`, `EFAULT`, and `EINVAL` before submitting the triangle. In Chrome `158.0.8127.108` on macOS, the regular WebGL renderer reported ANGLE Metal and the guest received `EOPNOTSUPP`. Opening the same image without `angleWebGpuProbe=1` returned `ENOENT` when the guest tried to open the device.
+Open `http://127.0.0.1:8081/?android=/angle-probe/image.json&angleWebGpuProbe=1`. The guest verifies `ENOTTY`, `EFAULT`, and `EINVAL`, then submits two triangles per GLES version and compares the returned RGBA samples. On Chrome `158.0.8127.108` on macOS, all four returned the requested colors and the guest exited zero. With the experiment switched off, the guest receives `ENOENT` when it opens the device.
 
-The experimental Chromium `WebGLOnWebGPU` path timed out in Chrome 158, whose implementation lacks the runtime renderer query used for verification. The standalone browser module uses WebGPU through Emdawnwebgpu. Android EGL/GLES dispatch and HWC presentation remain open. [Chromium 158 WebGPU WebGL implementation](https://chromium.googlesource.com/chromium/src/+/refs/tags/158.0.8127.108/third_party/blink/renderer/modules/webgl/webgl_rendering_context_webgpu_base.cc)
+The experimental Chromium `WebGLOnWebGPU` path timed out in Chrome 158, whose implementation lacks the runtime renderer query used for verification. A separate standalone probe also exercised `samplerExternalOES` from an `EGLImage` in both GLES versions. Android `AHardwareBuffer` transport, general EGL/GLES command dispatch, and HWC presentation remain open. [Chromium 158 WebGPU WebGL implementation](https://chromium.googlesource.com/chromium/src/+/refs/tags/158.0.8127.108/third_party/blink/renderer/modules/webgl/webgl_rendering_context_webgpu_base.cc)

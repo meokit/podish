@@ -1,68 +1,59 @@
-export function createAngleWebGpuProbe() {
-    const gl = new OffscreenCanvas(16, 16).getContext('webgl', {
-        antialias: false,
-        premultipliedAlpha: false,
-    });
-    if (!gl)
-        return null;
+export const ProbeStatus = Object.freeze({ Unavailable: 1, Failed: 2, Complete: 3 });
+export const ProbePixelOffset = Int32Array.BYTES_PER_ELEMENT;
+export const ProbePixelBytes = 8;
 
-    const debug = gl.getExtension('WEBGL_debug_renderer_info');
-    const renderer = debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
-    if (!/(^|[^\w])ANGLE([^\w]|$)/i.test(renderer) || !/\bWebGPU\b/i.test(renderer)) {
-        gl.getExtension('WEBGL_lose_context')?.loseContext();
-        return null;
+let worker;
+
+export async function prepareAngleWebGpuProbe() {
+    if (worker || !self.crossOriginIsolated || typeof Worker !== 'function')
+        return;
+
+    // Let the parent worker run its event loop while the nested worker imports ANGLE.
+    const candidate = new Worker(new URL('./angle-webgpu-worker.mjs', import.meta.url), { type: 'module' });
+    let timer;
+    try {
+        const ready = await new Promise(resolve => {
+            candidate.onmessage = event => resolve(event.data.ready);
+            candidate.onerror = event => {
+                console.warn('ANGLE WebGPU worker failed to load', event.message);
+                resolve(false);
+            };
+            timer = setTimeout(() => {
+                console.warn('ANGLE WebGPU worker startup timed out');
+                resolve(false);
+            }, 10000);
+            candidate.postMessage({ prepare: true });
+        });
+        if (ready && !worker)
+            worker = candidate;
+    } finally {
+        clearTimeout(timer);
+        candidate.onmessage = null;
+        candidate.onerror = null;
+        if (worker !== candidate)
+            candidate.terminate();
+    }
+}
+
+export function drawAngleWebGpuProbe(esMajor, foreground, background, output) {
+    if (!worker)
+        return ProbeStatus.Unavailable;
+
+    // This buffer belongs to one ioctl. A late reply cannot affect the next request.
+    const response = new SharedArrayBuffer(ProbePixelOffset + ProbePixelBytes);
+    const state = new Int32Array(response, 0, 1);
+    worker.postMessage({ esMajor, foreground, background, response });
+    if (Atomics.wait(state, 0, 0, 10000) === 'timed-out') {
+        worker.terminate();
+        worker = null;
+        console.warn('ANGLE WebGPU ioctl timed out');
+        return ProbeStatus.Failed;
     }
 
-    function compile(type, source) {
-        const shader = gl.createShader(type);
-        gl.shaderSource(shader, source);
-        gl.compileShader(shader);
-        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
-            throw new Error(gl.getShaderInfoLog(shader));
-        return shader;
-    }
+    const status = Atomics.load(state, 0);
+    if (status !== ProbeStatus.Complete)
+        return status;
 
-    const vertex = compile(gl.VERTEX_SHADER, 'attribute vec2 xy; void main() { gl_Position = vec4(xy, 0., 1.); }');
-    const fragment = compile(gl.FRAGMENT_SHADER, 'precision mediump float; uniform vec4 color; void main() { gl_FragColor = color; }');
-    const program = gl.createProgram();
-    gl.attachShader(program, vertex);
-    gl.attachShader(program, fragment);
-    gl.bindAttribLocation(program, 0, 'xy');
-    gl.linkProgram(program);
-    gl.deleteShader(vertex);
-    gl.deleteShader(fragment);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS))
-        throw new Error(gl.getProgramInfoLog(program));
-
-    const color = gl.getUniformLocation(program, 'color');
-    const vertices = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 0, 1]), gl.STATIC_DRAW);
-    gl.useProgram(program);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    gl.viewport(0, 0, 16, 16);
-
-    function rgba(value) {
-        return [value & 255, (value >>> 8) & 255, (value >>> 16) & 255, value >>> 24].map(channel => channel / 255);
-    }
-
-    return {
-        renderer,
-        draw(foreground, background) {
-            if (gl.isContextLost())
-                throw new Error('ANGLE WebGPU probe lost its context');
-            gl.clearColor(...rgba(background));
-            gl.clear(gl.COLOR_BUFFER_BIT);
-            gl.uniform4f(color, ...rgba(foreground));
-            gl.drawArrays(gl.TRIANGLES, 0, 3);
-            const pixels = new Uint8Array(8);
-            gl.readPixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels.subarray(0, 4));
-            gl.readPixels(0, 15, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels.subarray(4));
-            const status = gl.getError();
-            if (status !== gl.NO_ERROR)
-                throw new Error(`ANGLE WebGPU draw failed (${status})`);
-            return pixels;
-        },
-    };
+    output.set(new Uint8Array(response, ProbePixelOffset, ProbePixelBytes));
+    return 0;
 }
