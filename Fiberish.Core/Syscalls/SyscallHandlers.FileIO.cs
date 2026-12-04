@@ -902,7 +902,7 @@ public partial class SyscallManager
     }
 
     private static async ValueTask<(Iovec[]? Iovs, int Error)> ReadFileIovecsAsync(Engine engine, ulong iovAddr,
-        int iovCnt)
+        int iovCnt, bool validateVectorAddresses = true)
     {
         if (iovCnt < 0 || iovCnt > 1024) return (null, -(int)Errno.EINVAL);
 
@@ -916,7 +916,7 @@ public partial class SyscallManager
                 engine.CopyUserIoAsync(iovAddr, iovecBytes.AsMemory(0, byteCount), write: false),
                 engine.Owner as FiberTask);
             if (error != 0) return (null, error);
-            return ParseFileIovecs(iovecBytes, iovCnt, wordSize, engine.UserAddressLimit);
+            return ParseFileIovecs(iovecBytes, iovCnt, wordSize, engine.UserAddressLimit, validateVectorAddresses);
         }
         finally
         {
@@ -925,7 +925,7 @@ public partial class SyscallManager
     }
 
     private static (Iovec[]? Iovs, int Error) ParseFileIovecs(byte[] iovecBytes, int iovCnt, int wordSize,
-        ulong addressLimit)
+        ulong addressLimit, bool validateVectorAddresses = true)
     {
         var iovs = ArrayPool<Iovec>.Shared.Rent(iovCnt);
         const uint MaxRwCount = 0x7FFFF000; // Linux's INT_MAX rounded down to a guest page.
@@ -942,7 +942,7 @@ public partial class SyscallManager
             }
 
             var count = (uint)Math.Min(length, MaxRwCount - total);
-            if (address >= addressLimit || count > addressLimit - address)
+            if (validateVectorAddresses && (address >= addressLimit || count > addressLimit - address))
             {
                 ArrayPool<Iovec>.Shared.Return(iovs);
                 return (null, -(int)Errno.EFAULT);
