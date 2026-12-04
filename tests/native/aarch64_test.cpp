@@ -420,6 +420,7 @@ bool VectorLaneBoundaries() {
         Vector128 right;
         uint64_t expected;
         uint32_t flags;
+        uint64_t expected_hi = 0;
     };
     constexpr Case cases[]{
         // A D-width pair uses the low halves of both sources, in operand order.
@@ -435,6 +436,19 @@ bool VectorLaneBoundaries() {
         {0x0e202820, {0x02fe0003017f80ff, 0}, {}, 0x000000030080ff7f, 0}, // saddlp v0.4h, v1.8b
         {0x2e202820, {0x02fe0003017f80ff, 0}, {}, 0x010000030080017f, 0}, // uaddlp v0.4h, v1.8b
         {0x2e206820, {0x02fe0003017f80ff, 0}, {}, 0xa8a6a5a7a422a31f, 0}, // uadalp v0.4h, v1.8b
+        // PMULL and PMULL2 multiply polynomials from opposite source halves.
+        {0x0e22e020,
+         {0x0303030303030303, 0x8080808080808080},
+         {0x0303030303030303, 0x8080808080808080},
+         0x0005000500050005,
+         0,
+         0x0005000500050005},
+        {0x4e22e020,
+         {0x0303030303030303, 0x8080808080808080},
+         {0x0303030303030303, 0x8080808080808080},
+         0x4000400040004000,
+         0,
+         0x4000400040004000},
         // TBX wraps the table registers from v31 to v0, also the destination.
         {0x0e0233e0, {}, {0x1403ff201f100f00, 0}, 0xa413a5a4e7a01f10, 0},
     };
@@ -449,8 +463,8 @@ bool VectorLaneBoundaries() {
         state.v[2] = test.right;
         state.v[31] = table;
         state.fpsr = 2; // DZC stays sticky.
-        if (Run(state, memory, 2).reason != Stop::Breakpoint || state.v[0].lo != test.expected || state.v[0].hi ||
-            state.fpsr != (2 | test.flags))
+        if (Run(state, memory, 2).reason != Stop::Breakpoint || state.v[0].lo != test.expected ||
+            state.v[0].hi != test.expected_hi || state.fpsr != (2 | test.flags))
             return false;
     }
     return true;

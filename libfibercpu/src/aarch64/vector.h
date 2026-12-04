@@ -276,7 +276,8 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
 
 FIBERCPU_FORCE_INLINE bool VectorWiden(State& state, const DecodedInstruction& op, bool q, bool u, unsigned size) {
     const unsigned opcode = Field(op.word, 12, 4);
-    if (size == 3 || opcode >= 14 || (u && (opcode == 9 || opcode == 11 || opcode == 13))) return false;
+    if (size == 3 || opcode == 15 || (u && (opcode == 9 || opcode == 11 || opcode == 13))) return false;
+    if (opcode == 14 && (size != 0 || u)) return false;
     if (size == 0 && (opcode == 9 || opcode == 11 || opcode == 13)) return false;
 
     const unsigned width = 8u << size;
@@ -346,6 +347,12 @@ FIBERCPU_FORCE_INLINE bool VectorWiden(State& state, const DecodedInstruction& o
                     break;
                 case 12:
                     value = uint64_t(aa * bb);
+                    break;
+                case 14:
+                    value = 0;
+                    for (unsigned bit = 0; bit < 8; ++bit) {
+                        if ((a >> bit) & 1) value ^= b << bit;
+                    }
                     break;
                 default: {
                     const auto product = Signed(Saturate(state, 2 * aa * bb, wide, false), wide);

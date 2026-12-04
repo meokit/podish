@@ -413,6 +413,12 @@ inline Vector128 SimdeWiden(State& state, Vector128 old, Vector128 left, Vector1
             if (operation == 5) result = W::add(accum, result);
             break;
         }
+        case 14:
+            if constexpr (width == 8) {
+                return std::bit_cast<Vector128>(
+                    simde_vmull_p8(simde_vreinterpret_p8_u8(a), simde_vreinterpret_p8_u8(b)));
+            }
+            return {};
         default: {
             result = u ? B::multiply_u(a, b) : std::bit_cast<WideU>(B::multiply_s(sa, sb));
             if (operation == 8)
