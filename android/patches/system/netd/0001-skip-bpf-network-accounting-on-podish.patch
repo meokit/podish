@@ -1,0 +1,40 @@
+diff --git a/server/main.cpp b/server/main.cpp
+index ed4dc49..50cd67c 100644
+--- a/server/main.cpp
++++ b/server/main.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include "log/log.h"
+ 
++#include <android-base/properties.h>
+ #include <binder/IPCThreadState.h>
+ #include <binder/IServiceManager.h>
+ #include <netdutils/Stopwatch.h>
+@@ -126,16 +127,19 @@ int main() {
+         gLog.info("setCloseOnExec(%s)", sock);
+     }
+ 
+-    std::string cg2_path;
+-    if (!CgroupGetControllerPath(CGROUPV2_CONTROLLER_NAME, &cg2_path)) {
+-        ALOGE("Failed to find cgroup v2 root %s", strerror(errno));
+-        exit(1);
+-    }
++    // Podish has no cgroup-attached BPF programs for network accounting.
++    if (!android::base::GetBoolProperty("ro.boot.podish", false)) {
++        std::string cg2_path;
++        if (!CgroupGetControllerPath(CGROUPV2_CONTROLLER_NAME, &cg2_path)) {
++            ALOGE("Failed to find cgroup v2 root %s", strerror(errno));
++            exit(1);
++        }
+ 
+-    if (libnetd_updatable_init(cg2_path.c_str())) {
+-        ALOGE("libnetd_updatable_init failed");
++        if (libnetd_updatable_init(cg2_path.c_str())) {
++            ALOGE("libnetd_updatable_init failed");
++        }
++        gLog.info("libnetd_updatable_init success");
+     }
+-    gLog.info("libnetd_updatable_init success");
+ 
+     NetlinkManager *nm = NetlinkManager::Instance();
+     if (nm == nullptr) {

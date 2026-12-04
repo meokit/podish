@@ -1,0 +1,14 @@
+diff --git a/redroid_arm64_only.mk b/redroid_arm64_only.mk
+--- a/redroid_arm64_only.mk
++++ b/redroid_arm64_only.mk
+@@ -26,5 +26,10 @@ PRODUCT_DEVICE := redroid_arm64_only
+ PRODUCT_BRAND := redroid
+ PRODUCT_MODEL := redroid13_arm64_only
+ 
++# Keep Android userspace logging without the kernel log and audit readers.
++PRODUCT_SYSTEM_PROPERTIES += \
++    ro.logd.kernel=false \
++    ro.logd.auditd=false
++
+ DEVICE_PACKAGE_OVERLAYS := $(LOCAL_PATH)/overlay
+ 
