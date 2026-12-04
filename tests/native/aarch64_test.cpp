@@ -470,6 +470,12 @@ bool VectorLaneBoundaries() {
         {0x6e218820, {0xc020000040200000, 0}, {}, 0xc040000040400000, 0},
         {0x6e219820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 16},
         {0x6ea19820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 0},
+        // Vector fixed-point conversions apply the binary scale separately to each lane.
+        {0x4f30fc20, {0xbf4000003fc00000, 0}, {}, 0xffff400000018000, 0},
+        {0x6f40fc20, {0x3fd0000000000000, 0xbfd0000000000000}, {}, 0x4000000000000000, 1},
+        {0x0f3fe420, {0xfffffffd00000003, UINT64_MAX}, {}, 0xbfc000003fc00000, 0},
+        {0x6f20e420, {0x4000000080000000, 0}, {}, 0x3e8000003f000000, 0},
+        {0x5f40fc20, {0xbfd0000000000000, UINT64_MAX}, {}, 0xc000000000000000, 0},
         // SHLL takes the low half; SHLL2 takes the high half.
         {0x2ea13820, {0x0123456789abcdef, UINT64_MAX}, {}, 0x89abcdef00000000, 0, 0x0123456700000000},
         {0x6e613820, {UINT64_MAX, 0x4444333322221111}, {}, 0x2222000011110000, 0, 0x4444000033330000},

@@ -658,6 +658,19 @@ FIBERCPU_FORCE_INLINE bool VectorShiftImmediate(State& state, const DecodedInstr
     const auto source = state.v[op.rn];
     Vector128 result{};
     if (width < 8) return false;
+    if (operation == 28 || operation == 31) {
+        if (width < 32 || (!q && (scalar || width == 64))) return false;
+        const unsigned scale = 2 * width - imm;
+        const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
+        for (unsigned i = 0; i < lanes; ++i) {
+            const auto value = Element(source, width, i);
+            const auto converted = operation == 28 ? IntToFP(state, width, value, width, u, scale)
+                                                   : FPToInt(state, width, value, width, u, scale, TowardZero);
+            SetElement(result, width, i, converted);
+        }
+        state.v[op.rd] = result;
+        return true;
+    }
 #if FIBERCPU_AARCH64_SIMDE
     if constexpr (UseSimdeVectors) {
         switch (width) {
