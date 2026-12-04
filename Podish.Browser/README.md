@@ -32,6 +32,13 @@ at `/vendor/lib64/hw/hwcomposer.podish.so`. The [HWC build instructions](../andr
 produce this library. Add it to the rootfs before importing the tar with
 `Podish.Cli import rootfs.tar localhost/podish-android13:browser`.
 
+For a smaller ReDroid 13 image for standalone games, run
+`python3 android/trim-browser-rootfs.py rootfs.tar rootfs-browser-lite.tar`
+from the Podish checkout and import the resulting tar. The profile enables
+Android's low-RAM setting, reduces the ART heap limits, and removes WebView,
+camera, Bluetooth and printing support along with bundled apps such as the
+browser and gallery. Use the full image for apps that require those features.
+
 ```sh
 dotnet publish Podish.Browser -c Release -p:FiberGuestI386=false -p:FibercpuBakingPreset=1.5m -p:WasmBlockJit=ON -o /tmp/podish-browser
 ln -s "$PWD/.fiberpod/oci/images/localhost_podish-android13_browser" /tmp/podish-browser/wwwroot/android
@@ -44,8 +51,10 @@ display. Android uses its guest software renderer and sends frames through the
 Wayland HWC bridge over `wl_shm`. Browser pointer and touch input are pending.
 The Android patches enable lazy Zygote preloading with `androidboot.podish_wasm=1`.
 The Wasm heap can grow to 4 GiB. Android's 1.5 GiB page budget includes the
-streamed root filesystem cache. Each Android address space has an 8 MiB decoded
-block cache budget.
+streamed root filesystem cache. Reclaim can discard clean file pages once they
+are unmapped and unpinned. Subsequent accesses reload them from the HTTP range
+cache or the source tar. Reclaim makes space reusable inside the Wasm heap.
+Each Android address space has an 8 MiB decoded block cache budget.
 
 ## Run in Node.js
 
