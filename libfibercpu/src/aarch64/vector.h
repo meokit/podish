@@ -386,6 +386,29 @@ FIBERCPU_FORCE_INLINE bool VectorMisc(State& state, const DecodedInstruction& op
         width = (size & 1) ? 64 : 32;
         if (width == 64 && !q && !scalar) return false;
         const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
+        if (operation >= 12 && operation <= 14) {
+            if (size < 2 || (operation == 14 && u)) return false;
+            const auto format = FPBits(width);
+            const bool equal = operation == 13 && !u;
+            for (unsigned i = 0; i < lanes; ++i) {
+                const auto value = FPInput(state, Element(source, width, i), format);
+                if (FPNaN(value, format)) {
+                    if (!equal || FPSignalingNaN(value, format)) state.fpsr |= FPInvalid;
+                    continue;
+                }
+                const auto cmp = FPCompare(value, 0, format);
+                bool matches;
+                if (operation == 12)
+                    matches = u ? cmp >= 0 : cmp > 0;
+                else if (operation == 13)
+                    matches = u ? cmp <= 0 : cmp == 0;
+                else
+                    matches = cmp < 0;
+                SetElement(result, width, i, matches ? UINT64_MAX : 0);
+            }
+            state.v[op.rd] = result;
+            return true;
+        }
         for (unsigned i = 0; i < lanes; ++i) {
             auto value = Element(source, width, i);
             if (operation == 15 && size >= 2 && !scalar) {

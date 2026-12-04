@@ -78,6 +78,9 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
     if ((word & 0x9f200c00) == 0x0e200000) return VectorFamily::Widen;
     if ((word & 0x8f3e0c00) == 0x0e200800) {
         switch (Field(word, 12, 5)) {
+            case 12:
+            case 13:
+            case 14:
             case 15:
             case 27:
             case 29:

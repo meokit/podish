@@ -453,6 +453,15 @@ bool VectorLaneBoundaries() {
         {0x7ea2d420, {0xffffffff3f800000, UINT64_MAX}, {0xffffffff40400000, UINT64_MAX}, 0x40000000, 0},
         {0x7ee2d420, {0x3ff0000000000000, UINT64_MAX}, {0x4008000000000000, UINT64_MAX}, 0x4000000000000000, 0},
         {0x2ea2d420, {0x404000003f800000, UINT64_MAX}, {0x3f80000040400000, UINT64_MAX}, 0x4000000040000000, 0},
+        // Floating-point compare with zero treats signed zeros equally; ordered comparisons signal on NaNs.
+        {0x4ea0c820, {0xbf8000003f800000, 0x7fc0000080000000}, {}, 0x00000000ffffffff, 1},
+        {0x6ea0c820, {0xbf8000003f800000, 0x7fc0000080000000}, {}, 0x00000000ffffffff, 1, 0x00000000ffffffff},
+        {0x4ea0d820, {0x0000000080000000, 0x7fc000007f800001}, {}, UINT64_MAX, 1},
+        {0x4ea0d820, {0x0000000080000000, 0x7fc000003f800000}, {}, UINT64_MAX, 0},
+        {0x6ea0d820, {0xbf8000003f800000, 0x7fc0000080000000}, {}, 0xffffffff00000000, 1, 0x00000000ffffffff},
+        {0x4ea0e820, {0xbf8000003f800000, 0x7fc0000080000000}, {}, 0xffffffff00000000, 1},
+        {0x4ee0e820, {0xbff0000000000000, 0x8000000000000000}, {}, UINT64_MAX, 0},
+        {0x7ea0c820, {0x7f80000180000000, UINT64_MAX}, {}, 0x00000000ffffffff, 0},
         // SHLL takes the low half; SHLL2 takes the high half.
         {0x2ea13820, {0x0123456789abcdef, UINT64_MAX}, {}, 0x89abcdef00000000, 0, 0x0123456700000000},
         {0x6e613820, {UINT64_MAX, 0x4444333322221111}, {}, 0x2222000011110000, 0, 0x4444000033330000},
