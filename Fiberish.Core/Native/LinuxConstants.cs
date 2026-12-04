@@ -624,6 +624,7 @@ public static class LinuxConstants
     public const int SO_SNDTIMEO = 21;
     public const int SO_SNDBUFFORCE = 32;
     public const int SO_RCVBUFFORCE = 33;
+    public const int SO_DOMAIN = 39;
     public const int MCAST_JOIN_GROUP = 42;
     public const int MCAST_LEAVE_GROUP = 45;
     public const uint F_SETPIPE_SZ = 1031;

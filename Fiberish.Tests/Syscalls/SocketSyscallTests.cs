@@ -719,6 +719,22 @@ public class SocketSyscallTests
     }
 
     [Fact]
+    public async Task GetSockOpt_SoDomain_OnUnixStream_ReturnsAfUnix()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x11000);
+        env.MapUserPage(0x12000);
+        env.WriteInt32(0x12000, 4);
+
+        var fd = await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0);
+        Assert.True(fd >= 0);
+        Assert.Equal(0, await CallSysGetSockOpt(env, (uint)fd, LinuxConstants.SOL_SOCKET,
+            LinuxConstants.SO_DOMAIN, 0x11000, 0x12000));
+        Assert.Equal(LinuxConstants.AF_UNIX, env.ReadInt32(0x11000));
+        Assert.Equal(4, env.ReadInt32(0x12000));
+    }
+
+    [Fact]
     public async Task GetSockOpt_SoType_OnRawSocket_ReturnsSockRaw()
     {
         using var env = new TestEnv();
@@ -1883,6 +1899,31 @@ public class SocketSyscallTests
         var rc = await CallSysSocketPair(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_STREAM, 0, 0xDEAD0000);
         Assert.Equal(-(int)Errno.EFAULT, rc);
         Assert.Empty(env.SyscallManager.FDs);
+    }
+
+    [Fact]
+    public async Task UnixDatagramClosingAClientLeavesTheReceiverAvailable()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x47000);
+        env.MapUserPage(0x48000);
+        var length = (uint)WriteSockaddrUn(env, 0x47000, "/datagram-log");
+
+        var receiver = (uint)await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_DGRAM, 0);
+        var first = (uint)await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_DGRAM, 0);
+        var second = (uint)await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_DGRAM, 0);
+        Assert.Equal(0, await CallSysBind(env, receiver, 0x47000, length));
+        Assert.Equal(0, await CallSysConnect(env, first, 0x47000, length));
+        Assert.Equal(0, await CallSysConnect(env, second, 0x47000, length));
+
+        Assert.Equal(0, await CallSysClose(env, first));
+        env.WriteBytes(0x48000, [0x42]);
+        Assert.Equal(1, await CallSysWrite(env, second, 0x48000, 1));
+        Assert.Equal(1, await CallSysRead(env, receiver, 0x48000, 1));
+
+        Assert.Equal(0, await CallSysClose(env, receiver));
+        Assert.Equal(-(int)Errno.ECONNREFUSED, await CallSysWrite(env, second, 0x48000, 1));
+        Assert.Equal(0UL, env.Task.PendingSignals & (1UL << ((int)Signal.SIGPIPE - 1)));
     }
 
     [Fact]

@@ -164,7 +164,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
     public async ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
     {
         var rc = await SendMessageAsync(file, task, buffer, null, flags, null);
-        if (rc == -(int)Errno.EPIPE && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
+        if (rc == -(int)Errno.EPIPE && UnixSocketType != SocketType.Dgram && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
             task.PostSignal((int)Signal.SIGPIPE);
         return rc;
     }
@@ -200,7 +200,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         }
 
         var rc = await SendMessageAsync(file, task, buffer, null, flags, explicitPeer);
-        if (rc == -(int)Errno.EPIPE && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
+        if (rc == -(int)Errno.EPIPE && UnixSocketType != SocketType.Dgram && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
             task.PostSignal((int)Signal.SIGPIPE);
         return rc;
     }
@@ -249,7 +249,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         }
 
         var rc = await SendMessageAsync(file, task, buffer, fds, flags, explicitPeer);
-        if (rc == -(int)Errno.EPIPE && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
+        if (rc == -(int)Errno.EPIPE && UnixSocketType != SocketType.Dgram && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
             task.PostSignal((int)Signal.SIGPIPE);
         return rc;
     }
@@ -455,6 +455,10 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
 
         switch (optname)
         {
+            case LinuxConstants.SO_DOMAIN:
+                if (optval.Length < 4) return -(int)Errno.EINVAL;
+                BinaryPrimitives.WriteInt32LittleEndian(optval, LinuxConstants.AF_UNIX);
+                return 0;
             case LinuxConstants.SO_TYPE:
                 if (optval.Length < 4) return -(int)Errno.EINVAL;
                 BinaryPrimitives.WriteInt32LittleEndian(optval, UnixSocketType switch
@@ -700,7 +704,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                 {
                     if (_shutDownWrite) return 0;
                     _shutDownWrite = true;
-                    peerToNotifyWriteClosed = _peer;
+                    if (UnixSocketType != SocketType.Dgram) peerToNotifyWriteClosed = _peer;
                 }
 
                 peerToNotifyWriteClosed?.NotifyPeerWriteClosed();
@@ -717,7 +721,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                     while (_receiveQueue.TryDequeue(out var dropped))
                         ReleaseQueuedFds(dropped.Fds);
                     _queuedBytes = 0;
-                    peerToNotifyWriteClosed = _peer;
+                    if (UnixSocketType != SocketType.Dgram) peerToNotifyWriteClosed = _peer;
                     UpdateWriteWaitQueueState();
                 }
 
@@ -1061,7 +1065,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         {
             using (peer.EnterStateScope())
             {
-                if (peer._shutDownRead) return -(int)Errno.EPIPE;
+                var peerError = GetPeerWriteError(peer);
+                if (peerError != 0) return peerError;
                 if (peer._queuedBytes < MaxSendBuffer)
                     break;
             }
@@ -1109,6 +1114,16 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         return await SendMessageAsync(file, task, data.AsMemory(), fds, flags, explicitPeer);
     }
 
+    private int GetPeerWriteError(UnixSocketInode peer)
+    {
+        if (UnixSocketType == SocketType.Dgram && peer._lifecycleClosed)
+        {
+            if (ReferenceEquals(_peer, peer)) DisconnectPeer();
+            return -(int)Errno.ECONNREFUSED;
+        }
+        return peer._shutDownRead ? -(int)Errno.EPIPE : 0;
+    }
+
     private void CloseLifecycleOnce()
     {
         Action<UnixSocketInode>? callback;
@@ -1119,7 +1134,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             _lifecycleClosed = true;
             callback = _releaseUnbindCallback;
             _releaseUnbindCallback = null;
-            peerToNotify = _peer;
+            peerToNotify = UnixSocketType == SocketType.Dgram ? null : _peer;
             _peer = null;
             _shutDownRead = true;
             _shutDownWrite = true;
@@ -1226,8 +1241,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         // Backpressure check for synchronous write
         using (peer.EnterStateScope())
         {
-            if (peer._shutDownRead)
-                return -(int)Errno.EPIPE;
+            var peerError = GetPeerWriteError(peer);
+            if (peerError != 0) return peerError;
             if (peer._queuedBytes >= MaxSendBuffer)
                 return -(int)Errno.EAGAIN;
         }
@@ -1373,11 +1388,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
 
                 var n = await SendAsync(file, task, payload, sendFlags);
 
-                if (n == -(int)Errno.EPIPE)
-                {
-                    task.PostSignal((int)Signal.SIGPIPE);
-                    return n;
-                }
+                if (n == -(int)Errno.EPIPE) return n;
 
                 if (n < 0)
                     return totalWritten > 0 ? totalWritten : n;
