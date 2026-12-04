@@ -127,6 +127,48 @@ public class CapabilityBoundingSetTests
         Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));
     }
 
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    public void AndroidZygote_CanGiveSystemServerKillCapability(bool androidServices, bool dropFromBoundingSet,
+        bool canSignal)
+    {
+        using var env = new SyscallTestEnv();
+        if (dropFromBoundingSet) env.Process.DropBoundingCapability(Process.CapabilityKill);
+        CredentialService.InitializeCredentials(env.Process, 0, 0, null, androidServices);
+
+        var executable = env.Sb.AllocInode();
+        executable.Type = InodeType.File;
+        executable.Mode = 0x1ED;
+        CredentialService.ApplyExecSetIdOnExec(env.Process, executable);
+        Assert.Equal(canSignal, env.Process.HasEffectiveCapability(Process.CapabilityKill));
+
+        var pid = env.Invoke("SysFork");
+        Assert.True(pid > 0);
+        var app = env.Scheduler.GetProcess(pid)!;
+        try
+        {
+            CredentialService.InitializeCredentials(app, 10046, 10046);
+            Assert.Equal(0, env.Invoke("SysPrctl", LinuxConstants.PR_SET_KEEPCAPS, 1));
+            Assert.Equal(0, env.Invoke("SysSetResUid", 1000, 1000, 1000));
+
+            Assert.Equal(-(int)Errno.EPERM, env.Invoke("SysKill", (uint)pid, (uint)Signal.SIGKILL));
+            Assert.Equal(0UL, app.PendingProcessSignals);
+
+            const uint kill = 1U << Process.CapabilityKill;
+            var expected = canSignal ? 0 : -(int)Errno.EPERM;
+            Assert.Equal(expected, SetCaps(env, kill, kill, 0));
+            Assert.Equal(expected, env.Invoke("SysKill", (uint)pid, (uint)Signal.SIGKILL));
+            Assert.Equal(canSignal ? 1UL << ((int)Signal.SIGKILL - 1) : 0UL, app.PendingProcessSignals);
+        }
+        finally
+        {
+            env.Scheduler.CleanupDeadProcess(app);
+            app.Syscalls.Close();
+        }
+    }
+
     private static int SetCaps(SyscallTestEnv env, uint effective, uint permitted, uint inheritable)
     {
         Span<byte> header = stackalloc byte[8];

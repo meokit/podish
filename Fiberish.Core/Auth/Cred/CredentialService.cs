@@ -53,6 +53,9 @@ public static class CredentialService
         if (androidServices && uid == 0)
         {
             process.UseLinuxCapabilityTransitions = true;
+            // Zygote can pass CAP_KILL to system_server only if it inherits the capability from init.
+            if (process.HasBoundingCapability(Process.CapabilityKill))
+                process.SetCapability(Process.CapabilityKill, true, true, false);
             if (process.HasBoundingCapability(Process.CapabilitySetPcap))
                 process.SetCapability(Process.CapabilitySetPcap, true, true, false);
             if (process.HasBoundingCapability(Process.CapabilityWakeAlarm))
