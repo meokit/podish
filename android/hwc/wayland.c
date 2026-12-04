@@ -42,7 +42,10 @@ static struct {
     int fence_device;
     uint64_t retry_after_ms;
     bool configured;
+    bool closing;
+    bool toplevel_closed;
     bool thread_started;
+    bool thread_exited;
     pthread_t thread;
     uint32_t next_id;
     uint32_t registry;
@@ -93,11 +96,24 @@ static bool send_request(uint32_t id, uint16_t opcode, const uint32_t* words, si
         rights->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(rights), &fd, sizeof(fd));
     }
-    ssize_t sent;
-    do {
-        sent = sendmsg(connection.fd, &header, MSG_NOSIGNAL);
-    } while (sent < 0 && errno == EINTR);
-    return sent == (ssize_t)bytes;
+    while (iov.iov_len) {
+        ssize_t sent = sendmsg(connection.fd, &header, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent <= 0) {
+            int error = sent == 0 ? EPIPE : errno;
+            // A failed write can leave an incomplete request on the stream.
+            shutdown(connection.fd, SHUT_RDWR);
+            connection.configured = false;
+            errno = error;
+            return false;
+        }
+        iov.iov_base = (char*)iov.iov_base + sent;
+        iov.iov_len -= (size_t)sent;
+        header.msg_control = NULL;
+        header.msg_controllen = 0;
+    }
+    return true;
 }
 
 static bool read_bytes(int fd, void* address, size_t size) {
@@ -123,10 +139,27 @@ static bool read_message(int fd, struct message* message) {
 
 static void signal_frame(struct frame* frame) {
     if (frame->signal_fd >= 0) {
-        ioctl(connection.fence_device, FENCE_SIGNAL, &frame->signal_fd);
+        if (ioctl(connection.fence_device, FENCE_SIGNAL, &frame->signal_fd) != 0)
+            __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "Could not signal Wayland release fence: %s",
+                                strerror(errno));
         close(frame->signal_fd);
         frame->signal_fd = -1;
     }
+}
+
+static void reset_connection(void) {
+    for (size_t i = 0; i < MAX_FRAMES; ++i) {
+        if (connection.frames[i].buffer)
+            signal_frame(&connection.frames[i]);
+        connection.frames[i] = (struct frame){.signal_fd = -1};
+    }
+    if (connection.fd >= 0)
+        close(connection.fd);
+    if (connection.fence_device >= 0)
+        close(connection.fence_device);
+    connection.fd = connection.fence_device = -1;
+    connection.configured = false;
+    connection.surface_sync = 0;
 }
 
 static bool event(const struct message* message) {
@@ -170,8 +203,10 @@ static bool event(const struct message* message) {
         connection.configured = send_request(id, 4, words, 1, -1);
         return connection.configured;
     }
-    if (id == connection.toplevel && opcode == 1)
+    if (id == connection.toplevel && opcode == 1) {
+        connection.toplevel_closed = true;
         return false;
+    }
     for (size_t i = 0; i < MAX_FRAMES; ++i) {
         struct frame* frame = &connection.frames[i];
         if (id == frame->release && opcode == 1) {
@@ -228,8 +263,10 @@ static void* read_events(void* arg) {
     pthread_mutex_lock(&connection.lock);
     if (connection.fd == fd) {
         shutdown(fd, SHUT_RDWR);
-        connection.configured = false;
-        __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "Wayland connection ended");
+        reset_connection();
+        connection.thread_exited = true;
+        if (!connection.closing)
+            __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "Wayland connection ended");
     }
     pthread_mutex_unlock(&connection.lock);
     return NULL;
@@ -240,8 +277,10 @@ static bool init(void) {
     if (!path || path[0] != '/')
         path = "/run/wayland-0";
     struct sockaddr_un address = {.sun_family = AF_UNIX};
-    if (strlen(path) >= sizeof(address.sun_path))
+    if (strlen(path) >= sizeof(address.sun_path)) {
+        errno = ENAMETOOLONG;
         return false;
+    }
     strcpy(address.sun_path, path);
     connection.fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (connection.fd < 0)
@@ -299,30 +338,31 @@ static bool init(void) {
     }
 
     int rc = pthread_create(&connection.thread, NULL, read_events, (void*)(intptr_t)connection.fd);
-    if (rc != 0)
+    if (rc != 0) {
+        errno = rc;
         return false;
+    }
     connection.thread_started = true;
     __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Wayland connected, dma-buf=%d", connection.surface_sync != 0);
     return true;
 }
 
 bool podish_wayland_ready(void) {
-    struct timespec now;
+    struct timespec now = {0};
     clock_gettime(CLOCK_MONOTONIC, &now);
     uint64_t now_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
     pthread_mutex_lock(&connection.lock);
-    if (connection.fd < 0 && now_ms >= connection.retry_after_ms) {
+    if (!connection.closing && connection.thread_exited) {
+        // The reader has released the lock for the last time.
+        pthread_join(connection.thread, NULL);
+        connection.thread_started = connection.thread_exited = false;
+    }
+    if (!connection.closing && !connection.toplevel_closed && connection.fd < 0 &&
+        now_ms >= connection.retry_after_ms) {
         if (!init()) {
             connection.retry_after_ms = now_ms + 500;
             __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "Wayland initialization failed: %s", strerror(errno));
-            if (connection.fd >= 0)
-                close(connection.fd);
-            if (connection.fence_device >= 0)
-                close(connection.fence_device);
-            connection.fd = -1;
-            connection.fence_device = -1;
-            connection.surface_sync = 0;
-            connection.configured = false;
+            reset_connection();
         }
     }
     bool ready = connection.configured;
@@ -416,6 +456,12 @@ int podish_wayland_present_dmabuf(int fd, uint32_t width, uint32_t height, uint3
 
 void podish_wayland_close(void) {
     pthread_mutex_lock(&connection.lock);
+    if (connection.closing) {
+        pthread_mutex_unlock(&connection.lock);
+        return;
+    }
+    connection.closing = true;
+    connection.configured = false;
     bool join = connection.thread_started;
     pthread_t thread = connection.thread;
     if (connection.fd >= 0)
@@ -425,17 +471,8 @@ void podish_wayland_close(void) {
         pthread_join(thread, NULL);
 
     pthread_mutex_lock(&connection.lock);
-    for (size_t i = 0; i < MAX_FRAMES; ++i) {
-        if (connection.frames[i].buffer)
-            signal_frame(&connection.frames[i]);
-        connection.frames[i] = (struct frame){.signal_fd = -1};
-    }
-    if (connection.fd >= 0)
-        close(connection.fd);
-    if (connection.fence_device >= 0)
-        close(connection.fence_device);
-    connection.fd = connection.fence_device = -1;
-    connection.configured = connection.thread_started = false;
-    connection.surface_sync = 0;
+    reset_connection();
+    connection.closing = connection.toplevel_closed = false;
+    connection.thread_started = connection.thread_exited = false;
     pthread_mutex_unlock(&connection.lock);
 }
