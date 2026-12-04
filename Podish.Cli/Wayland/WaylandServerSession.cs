@@ -23,7 +23,7 @@ internal sealed class WaylandServerSession
                 "Wayland send object={ObjectId} interface={Interface} opcode={Opcode} message={Message} size={Size} fds={FdCount}",
                 header.ObjectId, interfaceName, header.Opcode, messageName, header.Size, message.Fds?.Count ?? 0);
             return _connection.SendAsync(message);
-        });
+        }, connection.Task);
         _client.OnClosed += () =>
         {
             try

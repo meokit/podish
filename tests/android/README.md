@@ -37,3 +37,16 @@ python3 tests/android/boot-smoke.py --rootfs "$rootfs" -- dotnet "$cli"
 ```
 
 The upstream export places the flattened runtime package in `/system/apex`, while its `/system/bin/linker64` symlink points into `/apex`. Staging the runtime package makes the interpreter available. The linker configuration step can report missing APEX metadata and still generate the configuration used by this smoke test. The [image build instructions](../../android/README.md) cover the patched image and its normal init path.
+
+## Wayland fences on macOS
+
+Use the prepared ARM64 root filesystem and set `cc` to the NDK's `aarch64-linux-android33-clang`. This probe commits a DMA-BUF with a pending acquire fence, signals it after the commit, replaces the frame, and polls for the first buffer's release.
+
+```sh
+probe=$(mktemp -d)/wayland-fence-probe
+"$cc" -O2 -Wall -Wextra -Werror -I android/hwc \
+    tests/android/wayland-fence-probe.c android/hwc/wayland.c -llog -o "$probe"
+dotnet "$cli" run --rm --rootfs "$rootfs" --wayland-server \
+    --wayland-desktop-size 160x160 --venus-renderer "$renderer" \
+    --volume "$probe:/system/bin/wayland-fence-probe:ro" /system/bin/wayland-fence-probe
+```
