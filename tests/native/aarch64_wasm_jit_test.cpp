@@ -618,6 +618,154 @@ void CheckIndexedAndPairMemory() {
     CheckEmitted(jit.Compiled(Pc, code.data()), 8);
 }
 
+void CheckVectorMemory() {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0x3d400440, // LDR B0, [X2, #1]
+        0x7d400441, // LDR H1, [X2, #2]
+        0xbd400442, // LDR S2, [X2, #4]
+        0xfd400443, // LDR D3, [X2, #8]
+        0x3dc00444, // LDR Q4, [X2, #16]
+        0x3d010040, // STR B0, [X2, #64]
+        0x7d008441, // STR H1, [X2, #66]
+        0xbd004442, // STR S2, [X2, #68]
+        0xfd002443, // STR D3, [X2, #72]
+        0x3d801444, // STR Q4, [X2, #80]
+        0x3cdf8046, // LDUR Q6, [X2, #-8]
+        0x3c810c46, // STR Q6, [X2, #16]!
+        0x3cdf0445, // LDR Q5, [X2], #-16
+        0x3ce35851, // LDR Q17, [X2, W3, UXTW #4]
+        0xad839444, // STP Q4, Q5, [X2, #112]!
+        0xacfca047, // LDP Q7, Q8, [X2], #-112
+        0x6c0a0443, // STNP D3, D1, [X2, #160]
+        0x6c4a2849, // LDNP D9, D10, [X2, #160]
+        0xb80b0c50, // STR W16, [X2, #176]!
+        0xb8550452, // LDR W18, [X2], #-176
+        0xa98c4850, // STP X16, X18, [X2, #192]!
+        0xa8f45053, // LDP X19, X20, [X2], #-192
+        Brk,
+    };
+    alignas(PageBytes) std::array<uint8_t, PageBytes> jit_data{}, ref_data{};
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+    jit.Map(Data, jit_data.data(), 3);
+    ref.Map(Data, ref_data.data(), 3);
+    // Use both an aligned and an unaligned base while keeping all accesses on one page.
+    for (const unsigned offset : {16, 16, 19}) {
+        for (unsigned i = 0; i < jit_data.size(); ++i)
+            jit_data[i] = ref_data[i] = uint8_t(i * 13 + 7);
+        for (const auto* m : {&ref, &jit}) {
+            AArch64_RegWrite(m->cpu, 2, Data + offset);
+            AArch64_RegWrite(m->cpu, 3, 2);
+            AArch64_RegWrite(m->cpu, 16, 0xabcdef0197654321);
+            m->Run(Pc, 48);
+            assert(X86_GetFaultVector(m->cpu) == 3);
+        }
+        Compare(jit, ref);
+        assert(jit_data == ref_data && AArch64_RegRead(jit.cpu, 2) == Data + offset);
+        assert(jit.cpu->arm->x[18] == 0x97654321 && jit.cpu->arm->x[19] == 0xabcdef0197654321);
+        assert(jit.cpu->arm->v[0].hi == 0 && jit.cpu->arm->v[3].hi == 0 && jit.cpu->arm->v[10].hi == 0);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), 22);
+}
+
+void CheckVectorMemoryReplay() {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0x4ee185ef, // ADD V15.2D, V15.2D, V1.2D
+        0xacc1404f, // LDP Q15, Q16, [X2], #32
+        Brk,
+        0x4ee185ef, // ADD V15.2D, V15.2D, V1.2D
+        0xad81404f, // STP Q15, Q16, [X2, #32]!
+        Brk,
+        0x3cc107f3, // LDR Q19, [SP], #16
+        Brk,
+    };
+    alignas(PageBytes) std::array<uint8_t, PageBytes * 2> jit_data{}, ref_data{};
+    for (auto* m : {&ref, &jit}) {
+        m->Map(Pc, code.data(), 5);
+        auto& data = m == &jit ? jit_data : ref_data;
+        m->Map(Data, data.data(), 3);
+        m->Map(Data + PageBytes, data.data() + PageBytes, 3);
+    }
+    const auto run = [&](const Machine& m, unsigned instruction, uint64_t base) {
+        AArch64_RegWrite(m.cpu, 2, base);
+        AArch64_RegWrite(m.cpu, 31, base);
+        m.cpu->arm->v[1] = {3, 10};
+        m.cpu->arm->v[15] = {1, 2};
+        m.cpu->arm->v[16] = {17, 19};
+        m.cpu->arm->v[19] = {37, 38};
+        m.Run(Pc + 4 * instruction, 24);
+    };
+    for (const unsigned start : {0, 3, 6}) {
+        for (const unsigned offset : {0u, 16u, PageBytes - (start == 3 ? 40u : 8u)}) {
+            run(ref, start, Data + offset);
+            run(jit, start, Data + offset);
+            Compare(jit, ref);
+            assert(jit_data == ref_data);
+        }
+        const auto& block = jit.Compiled(Pc + start * 4, code.data());
+        CheckEmitted(block, start == 6 ? 1 : 2);
+    }
+    for (auto* m : {&ref, &jit})
+        AArch64_MemUnmap(m->cpu, Data + PageBytes, PageBytes);
+
+    for (const unsigned start : {0, 3, 6}) {
+        // The pair crosses into the unmapped page, or SP is misaligned.
+        const auto base = Data + PageBytes - (start == 3 ? 40 : 8);
+        run(ref, start, base);
+        run(jit, start, base);
+        Compare(jit, ref);
+        assert(jit_data == ref_data);
+        assert(AArch64_RegRead(jit.cpu, 2) == base && AArch64_RegRead(jit.cpu, 31) == base);
+        assert(AArch64_RegRead(jit.cpu, 32) == Pc + (start + (start == 6 ? 0 : 1)) * 4);
+        assert(jit.cpu->arm->v[16].lo == 17 && jit.cpu->arm->v[16].hi == 19);
+        assert(jit.cpu->arm->v[19].lo == 37 && jit.cpu->arm->v[19].hi == 38);
+        if (start != 6) {
+            assert(jit.cpu->arm->v[15].lo == 4 && jit.cpu->arm->v[15].hi == 12);
+            assert(X86_GetFaultVector(jit.cpu) == 14);
+        } else {
+            assert(X86_GetFaultVector(jit.cpu) != 3);
+        }
+    }
+}
+
+void CheckLiteralLoads() {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0x1800018e, // LDR W14, .+48
+        0x5800018f, // LDR X15, .+48
+        0x98000190, // LDRSW X16, .+48
+        0x1c000191, // LDR S17, .+48
+        0x5c000192, // LDR D18, .+48
+        0x9c000193, // LDR Q19, .+48
+        Brk,        0,          0,          0,          0,          0,          0x80000012, 0x80000013,
+        0x80000014, 0x80000015, 0x80000016, 0x80000017, 0x80000018, 0x80000019, 0x80000020,
+    };
+    for (auto* m : {&ref, &jit}) {
+        m->Map(Data, code.data(), 5);
+        m->Map(Pc, code.data(), 5);
+    }
+    for (const auto pc : {Data, Pc}) {
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            for (auto* m : {&ref, &jit}) {
+                for (unsigned r = 17; r < 20; ++r)
+                    m->cpu->arm->v[r] = {UINT64_MAX, UINT64_MAX};
+                m->Run(pc, 32);
+                assert(X86_GetFaultVector(m->cpu) == 3);
+            }
+            Compare(jit, ref);
+            assert(jit.cpu->arm->x[14] == 0x80000012 && jit.cpu->arm->x[16] == 0xffffffff80000014);
+            assert(jit.cpu->arm->v[17].lo == 0x80000015 && jit.cpu->arm->v[17].hi == 0);
+            assert(jit.cpu->arm->v[19].hi == 0x8000002080000019);
+        }
+        CheckEmitted(jit.Compiled(pc, code.data()), 6);
+    }
+}
+
 void CheckMemoryGuards() {
     alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
         0xb1000421, // ADDS X1, X1, #1
@@ -766,6 +914,9 @@ int main() {
     CheckUnsupportedReplay();
     CheckMemoryReplay();
     CheckIndexedAndPairMemory();
+    CheckVectorMemory();
+    CheckVectorMemoryReplay();
+    CheckLiteralLoads();
     CheckMemoryGuards();
     CheckMemory();
     CheckSignedLoads();

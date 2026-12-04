@@ -681,14 +681,53 @@ class BlockEmitter {
     }
 
     static bool CanEmitMemory(const DecodedInstruction& op) {
-        if ((op.word & (1u << 26)) || op.operation > LoadSigned32) return false;
-        switch (op.kind) {
-            case Kind::LoadStoreRegister:
-                return true;
-            case Kind::LoadStorePair:
-                return op.mode == 2;  // Pair offset (no base writeback).
-            default:
-                return op.mode == Offset;
+        // The reserved vector literal encoding wraps to zero in DecodedInstruction::width.
+        return op.width != 0 && op.operation <= LoadSigned32 &&
+               (op.kind != Kind::LoadStoreImmediate || op.mode != Unprivileged);
+    }
+
+    void VectorMemoryTransfer(const DecodedInstruction& op, unsigned reg, unsigned offset) {
+        auto& w = w_;
+        if (op.operation == Store) {
+            PushVector(reg);
+            switch (op.width) {
+                case 8:
+                    w.V128Store8Lane(0, offset);
+                    break;
+                case 16:
+                    w.V128Store16Lane(0, offset);
+                    break;
+                case 32:
+                    w.V128Store32Lane(0, offset);
+                    break;
+                case 64:
+                    w.V128Store64Lane(0, offset);
+                    break;
+                case 128:
+                    w.V128Store(offset);
+                    break;
+            }
+        } else {
+            switch (op.width) {
+                case 8:
+                    w.V128ConstZero();
+                    w.V128Load8Lane(0, offset);
+                    break;
+                case 16:
+                    w.V128ConstZero();
+                    w.V128Load16Lane(0, offset);
+                    break;
+                case 32:
+                    w.V128Load32Zero(offset);
+                    break;
+                case 64:
+                    w.V128Load64Zero(offset);
+                    break;
+                case 128:
+                    w.V128Load(offset);
+                    break;
+            }
+            WriteVector(reg);
         }
     }
 
@@ -696,6 +735,10 @@ class BlockEmitter {
         auto& w = w_;
         const unsigned bytes = op.width / 8;
         w.LocalGet(memory_address_);
+        if (Field(op.word, 26, 1)) {
+            VectorMemoryTransfer(op, reg, offset);
+            return;
+        }
         if (op.operation == Store) {
             if (bytes == 8) {
                 Push64(Gpr(reg));
@@ -743,6 +786,7 @@ class BlockEmitter {
     void Memory(const DecodedInstruction& op, const DecodedOp* slot) {
         constexpr bool pair = kind == Kind::LoadStorePair;
         const auto replay_dirty = dirty_;
+        const auto replay_dirty_vectors = dirty_vectors_;
         auto& w = w_;
         if (!memory_address_) {
             memory_address_ = w.AddLocal(ValType::I32);
@@ -754,42 +798,52 @@ class BlockEmitter {
         const bool write = op.operation == Store;
         const unsigned bytes = op.width / 8;
         const unsigned span = pair ? bytes * 2 : bytes;
-        const auto base = Gpr(op.rn, true);
-        if (op.rn == 31) {
-            Push32(base);
-            w.I32Const(15);
-            w.I32And();
-            w.BrIf(0);
-        }
         if (write) {
             w.LocalGet(Cpu);
             w.I32Load8U(offsetof(State, exclusive_size));
             w.BrIf(0);
         }
 
-        // Probe the whole span before either element of a pair becomes visible.
-        Push64(base);
-        if constexpr (kind == Kind::LoadStoreRegister) {
-            const auto index = Gpr(op.rm);
-            if ((op.mode & 3) == 3) {
-                Push64(index);
+        Value guest;
+        Value writeback;
+        bool update_base = false;
+        if constexpr (kind == Kind::LoadLiteral) {
+            guest = Constant(op.target_pc);
+        } else {
+            const auto base = Gpr(op.rn, true);
+            if (op.rn == 31) {
+                Push32(base);
+                w.I32Const(15);
+                w.I32And();
+                w.BrIf(0);
+            }
+            if constexpr (kind == Kind::LoadStoreRegister) {
+                Push64(base);
+                const auto index = Gpr(op.rm);
+                if ((op.mode & 3) == 3) {
+                    Push64(index);
+                } else {
+                    Push32(index);
+                    if (op.mode & 4)
+                        w.I64ExtendI32S();
+                    else
+                        w.I64ExtendI32U();
+                }
+                if (op.shift) {
+                    w.I64ConstU(op.shift);
+                    w.I64Shl();
+                }
+                w.I64Add();
+                guest = Save64();
             } else {
-                Push32(index);
-                if (op.mode & 4)
-                    w.I64ExtendI32S();
-                else
-                    w.I64ExtendI32U();
+                update_base = op.mode == PostIndex || op.mode == PreIndex;
+                writeback = op.immediate ? Binary<&WasmCodeEmitter::I64Add>(base, Constant(op.immediate),
+                                                                            [](auto a, auto b) { return a + b; })
+                                         : base;
+                guest = op.mode == PostIndex ? base : writeback;
             }
-            if (op.shift) {
-                w.I64ConstU(op.shift);
-                w.I64Shl();
-            }
-            w.I64Add();
-        } else if (op.immediate) {
-            w.I64ConstU(op.immediate);
-            w.I64Add();
         }
-        const auto guest = Save64();
+        // Probe the whole span before either element of a pair becomes visible.
         Push64(guest);
         w.I64ConstU(UINT32_MAX);
         w.I64GtU();
@@ -829,10 +883,14 @@ class BlockEmitter {
         w.LocalSet(memory_address_);
         MemoryTransfer(op, op.rd, 0);
         if constexpr (pair) MemoryTransfer(op, op.ra, bytes);
+        if (update_base && op.immediate) {
+            Push64(writeback);
+            WriteRegister(op.rn);
+        }
 
         w.Br(1);
         w.End();
-        Replay(slot, replay_dirty, dirty_vectors_);
+        Replay(slot, replay_dirty, replay_dirty_vectors);
         w.End();
     }
 
@@ -1203,6 +1261,8 @@ class BlockEmitter {
                 return CanEmitMemory(op) ? &Emit<Kind::LoadStoreRegister> : nullptr;
             case Kind::LoadStorePair:
                 return CanEmitMemory(op) ? &Emit<Kind::LoadStorePair> : nullptr;
+            case Kind::LoadLiteral:
+                return CanEmitMemory(op) ? &Emit<Kind::LoadLiteral> : nullptr;
             default:
                 return nullptr;
         }

@@ -402,12 +402,28 @@ public:
     void V128Xor() { code_.Op(Opcode::V128Xor); }
     void V128Bitselect() { code_.Op(Opcode::V128BitSelect); }
 
+    void V128Load8Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
+        MemOp(Opcode::V128Load8Lane, align, offset);
+        code_.Byte(lane);
+    }
+    void V128Load16Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
+        MemOp(Opcode::V128Load16Lane, align, offset);
+        code_.Byte(lane);
+    }
     void V128Load32Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
         MemOp(Opcode::V128Load32Lane, align, offset);
         code_.Byte(lane);
     }
     void V128Load64Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
         MemOp(Opcode::V128Load64Lane, align, offset);
+        code_.Byte(lane);
+    }
+    void V128Store8Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
+        MemOp(Opcode::V128Store8Lane, align, offset);
+        code_.Byte(lane);
+    }
+    void V128Store16Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
+        MemOp(Opcode::V128Store16Lane, align, offset);
         code_.Byte(lane);
     }
     void V128Store32Lane(uint8_t lane, uint32_t offset = 0, uint32_t align = 0) {
