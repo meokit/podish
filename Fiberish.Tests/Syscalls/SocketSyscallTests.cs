@@ -2183,6 +2183,30 @@ public class SocketSyscallTests
     }
 
     [Fact]
+    public async Task SendMsg_EmptyScmRights_DeliversDataWithoutDescriptors()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x50000);
+        env.WriteBytes(0x50100, [0x41]);
+
+        Assert.Equal(0, await CallSysSocketPair(env, LinuxConstants.AF_UNIX,
+            LinuxConstants.SOCK_STREAM, 0, 0x50000));
+        var sender = (uint)env.ReadInt32(0x50000);
+        var receiver = (uint)env.ReadInt32(0x50004);
+
+        WriteIovec(env, 0x50200, 0x50100, 1);
+        var controlLen = WriteScmRightsCmsg(env, 0x50300, []);
+        WriteMsgHdr(env, 0x50400, 0x50200, 1, 0x50300, controlLen, 0, 0);
+        Assert.Equal(1, await CallSysSendMsg(env, sender, 0x50400, LinuxConstants.MSG_NOSIGNAL));
+
+        WriteIovec(env, 0x50500, 0x50600, 1);
+        WriteMsgHdr(env, 0x50700, 0x50500, 1, 0x50300, 32, 0, 0);
+        Assert.Equal(1, await CallSysRecvMsg(env, receiver, 0x50700, 0));
+        Assert.Equal(new byte[] { 0x41 }, env.ReadBytes(0x50600, 1));
+        Assert.Equal(0, env.ReadInt32(0x50700 + 20));
+    }
+
+    [Fact]
     public async Task SendMsg_InvalidCmsgPointer_ReturnsEfault()
     {
         using var env = new TestEnv();

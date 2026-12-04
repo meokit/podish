@@ -557,7 +557,7 @@ public partial class SyscallManager
         var msg = msgRes.Value;
 
         if (msg.msg_controllen < 0) return -(int)Errno.EINVAL;
-        if (msg.msg_controllen > 0 && msg.msg_controllen < MinControlLength(engine)) return -(int)Errno.EINVAL;
+        if (msg.msg_controllen > 0 && msg.msg_controllen < CmsgHeaderSize(engine)) return -(int)Errno.EINVAL;
         if (msg.msg_control == 0 && msg.msg_controllen != 0) return -(int)Errno.EINVAL;
 
         object? endpoint = null;
@@ -573,7 +573,7 @@ public partial class SyscallManager
         var buf = bufRes.Buffer;
 
         List<LinuxFile>? fds = null;
-        if (msg.msg_control != 0 && msg.msg_controllen >= MinControlLength(engine))
+        if (msg.msg_controllen > 0)
         {
             var res = ReadCmsgFds(engine, msg.msg_control, msg.msg_controllen);
             if (res.Error < 0) return res.Error;
@@ -977,13 +977,14 @@ public partial class SyscallManager
         return 0;
     }
 
-    private static int MinControlLength(Engine engine) => GuestWordSize(engine) + 12;
+    private static int CmsgHeaderSize(Engine engine) => GuestWordSize(engine) + 8;
+
+    private static int MinControlLength(Engine engine) => CmsgHeaderSize(engine) + sizeof(int);
 
     private (int Error, List<LinuxFile>? Fds) ReadCmsgFds(Engine engine, ulong controlPtr, int controlLen)
     {
-        if (controlLen < MinControlLength(engine) || controlPtr == 0) return (0, null);
         var wordSize = GuestWordSize(engine);
-        var headerSize = wordSize + 8;
+        var headerSize = CmsgHeaderSize(engine);
         var cmRaw = new byte[controlLen];
         if (!engine.CopyFromUser(controlPtr, cmRaw)) return (-(int)Errno.EFAULT, null);
 
@@ -994,7 +995,8 @@ public partial class SyscallManager
         {
             var header = cmRaw.AsSpan(cmsgOffset, headerSize);
             var length = ReadGuestWord(header, wordSize);
-            if (length < (uint)headerSize || length > (uint)(controlLen - cmsgOffset)) break;
+            if (length < (uint)headerSize || length > (uint)(controlLen - cmsgOffset))
+                return (-(int)Errno.EINVAL, null);
             var cmsgLen = (int)length;
             var cmsgLevel = BinaryPrimitives.ReadInt32LittleEndian(header[wordSize..]);
             var cmsgType = BinaryPrimitives.ReadInt32LittleEndian(header[(wordSize + 4)..]);
