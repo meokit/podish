@@ -29,7 +29,7 @@ A64_FORCE_INLINE StepResult ProbeAtomicOperation(State& state, const DecodedInst
                                                  const HotRegisters& registers,
                                                  const mem::SoftTlb* data_tlb A64_UTLB_REF_PARAMS) {
     constexpr bool lse = kind == Kind::LoadStoreAtomic;
-    const auto address = registers.Read(op.rn, 64, true);
+    const auto address = UntagDataAddress(registers.Read(op.rn, 64, true));
     constexpr bool specialized = action != NativeAtomic::Generic;
     const bool pair = !specialized && !lse && (op.mode == ExclusivePair || op.mode == CompareSwapPair);
     const bool cas = specialized ? action == NativeAtomic::CompareSwap

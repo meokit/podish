@@ -784,6 +784,12 @@ void CheckMemoryAddressBounds(EmuState* state) {
             assert(AArch64_RegRead(state, 32) == pc + 4);
         };
 
+        // Tagged accesses side-exit the compiled block and use normal memory replay.
+        std::fill_n(low.begin() + 16, width, 0);
+        run_once(2ULL << 56, (0xafULL << 56) | 16);
+        assert(AArch64_RegRead(state, 32) == pc + 16);
+        assert(std::equal(low.begin() + 16, low.begin() + 16 + width, low.begin()));
+
         // The tag would match an empty entry if it were zero-extended.
         check_fault(sentinel_address);
         check_fault(0xffff'ffff'ffff'f000);
