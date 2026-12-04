@@ -1,0 +1,77 @@
+# Android 13 arm64 image
+
+Podish uses ReDroid’s `redroid_arm64_only-userdebug` target on AOSP `android-13.0.0_r83`. ReDroid already provides a container root filesystem and compatibility code for a guest without kernel SELinux. The AOSP GSI target and Waydroid’s LineageOS targets would require additional work to reach the same starting point. [ReDroid build](https://github.com/remote-android/redroid-doc/tree/eba9a489990f3f558b7115f25fdc782d610ee8ad/android-builder-docker) · [AOSP GSI](https://source.android.com/docs/core/tests/vts/gsi) · [Waydroid build](https://docs.waydro.id/development/compile-waydroid-lineage-os-based-images)
+
+The AOSP tag supplies WebView. ReDroid supplies the Android userspace adaptations, including Binder service managers that work without SELinux transaction context. Podish’s patches enable flattened APEX packages, use one mount namespace, use the three virtual Binder device nodes, and omit the radio daemon, Bluetooth simulator, and binderfs allocator. The product retains the Android runtime, package installer, and the graphics and input framework needed for games. [ReDroid AOSP patches](https://github.com/remote-android/redroid-patches/tree/a5c70c0dd89c12b5027c902ab4182f31d38f3bb7)
+
+## Sync and patch the external checkout
+
+Run the following in Bash on an x86-64 Linux Android build host with `repo`, Git LFS, and Python 3. The same source can be compiled inside ReDroid’s builder container. Keep `build_root` outside the Podish repository. [Android build requirements](https://source.android.com/docs/setup/start/requirements) · [ReDroid builder](https://github.com/remote-android/redroid-doc/tree/eba9a489990f3f558b7115f25fdc782d610ee8ad/android-builder-docker)
+
+```bash
+podish=/absolute/path/to/x86emu-android13
+build_root=/absolute/path/to/android13-build
+mkdir -p "$build_root/source"
+cd "$build_root/source"
+repo init -u https://android.googlesource.com/platform/manifest \
+    -b refs/tags/android-13.0.0_r83 --depth=1 --git-lfs
+mkdir -p .repo/local_manifests
+cp "$podish/android/redroid.xml" .repo/local_manifests/redroid.xml
+repo sync -c
+
+git clone https://github.com/remote-android/redroid-patches.git "$build_root/redroid-patches"
+git -C "$build_root/redroid-patches" checkout --detach a5c70c0dd89c12b5027c902ab4182f31d38f3bb7
+
+python3 "$podish/android/apply-patches.py" --check "$build_root/source" "$build_root/redroid-patches"
+python3 "$podish/android/apply-patches.py" "$build_root/source" "$build_root/redroid-patches"
+```
+
+The patch tool verifies the pinned manifest and ReDroid commits, then checks the entire series in temporary Git indexes before changing source files. To apply the series a second time, start from a clean checkout at the pinned revisions.
+
+## Build and extract
+
+```bash
+cd "$build_root/source"
+source build/envsetup.sh
+lunch redroid_arm64_only-userdebug
+m systemimage vendorimage
+```
+
+The Linux export archives both ext4 images with numeric guest ownership and places the vendor partition at `/vendor`. Podish imports the tar into its OCI store and gives Android a writable guest overlay. [ReDroid root filesystem packaging](https://github.com/remote-android/redroid-doc/tree/eba9a489990f3f558b7115f25fdc782d610ee8ad/android-builder-docker)
+
+```bash
+(
+    set -e
+    product="$build_root/source/out/target/product/redroid_arm64_only"
+    mount_dir=$(mktemp -d)
+    cleanup() {
+        for part in vendor system; do
+            if mountpoint -q "$mount_dir/$part"; then
+                sudo umount "$mount_dir/$part"
+            fi
+        done
+        rmdir "$mount_dir/vendor" "$mount_dir/system" "$mount_dir"
+    }
+    trap cleanup EXIT
+    mkdir "$mount_dir/system" "$mount_dir/vendor"
+    sudo mount -o loop,ro "$product/system.img" "$mount_dir/system"
+    sudo mount -o loop,ro "$product/vendor.img" "$mount_dir/vendor"
+    sudo tar --numeric-owner --xattrs --exclude='./vendor' \
+        -C "$mount_dir/system" -cf - . > "$build_root/rootfs.tar"
+    sudo tar --numeric-owner --xattrs -C "$mount_dir" -rf "$build_root/rootfs.tar" vendor
+)
+```
+
+## Attempt a boot
+
+Run from the Podish checkout after building [`Podish.Cli` with AArch64 support](../docs/aarch64-guests.md). ReDroid imports startup properties from init’s command line. `androidboot.podish=1` selects the guest’s single mount namespace and `androidboot.use_memfd=1` selects memfd for Android shared memory.
+
+```bash
+cli=Podish.Cli/bin/Release/net11.0/Podish.Cli.dll
+image=localhost/podish-android13:dev
+dotnet "$cli" import "$build_root/rootfs.tar" "$image"
+dotnet "$cli" run --rm --android-binder --fs-backend overlay-tmpfs "$image" \
+    /init androidboot.hardware=redroid androidboot.podish=1 androidboot.use_memfd=1
+```
+
+The build and full Android boot still need end-to-end verification. The [Android guest smoke script](../tests/android/boot-smoke.py) exercises the runtime independently of the full image build. ReDroid’s pinned Bionic graphics packages already include the Mesa Venus `vulkan.virtio` HAL and GBM gralloc. The current image uses ReDroid’s default software graphics configuration. The [Android guest plan](../docs/android13-guests.md) tracks hardware rendering, presentation, and input. [ReDroid graphics package list](https://github.com/remote-android/device_redroid-prebuilts/blob/6248d6a71db7222d1b1c4545b90e3850dffca55f/prebuilts.mk)

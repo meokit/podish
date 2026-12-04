@@ -1,0 +1,12 @@
+diff --git a/vendor.mk b/vendor.mk
+index 3b38e0c..17288c5 100644
+--- a/vendor.mk
++++ b/vendor.mk
+@@ -2,7 +2,6 @@
+ PRODUCT_BROKEN_VERIFY_USES_LIBRARIES := true
+ 
+ PRODUCT_PACKAGES += \
+-	binder_alloc \
+ 	gralloc.redroid \
+ 	ipconfigstore \
+ 

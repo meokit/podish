@@ -1,0 +1,65 @@
+diff --git a/init/mount_namespace.cpp b/init/mount_namespace.cpp
+index bce1cc3..e91dcd5 100644
+--- a/init/mount_namespace.cpp
++++ b/init/mount_namespace.cpp
+@@ -82,6 +82,10 @@ static bool IsApexUpdatable() {
+     return updatable;
+ }
+ 
++static bool UsesPodishSingleMountNamespace() {
++    return android::base::GetBoolProperty("ro.boot.podish", false);
++}
++
+ // In case we have two sets of APEXes (non-updatable, updatable), we need two separate mount
+ // namespaces.
+ static bool NeedsTwoMountNamespaces() {
+@@ -101,22 +105,28 @@ static std::string default_ns_id;
+ }  // namespace
+ 
+ bool SetupMountNamespaces() {
++    const bool podish = UsesPodishSingleMountNamespace();
++    if (podish && IsApexUpdatable()) {
++        LOG(ERROR) << "Podish requires flattened APEX packages";
++        return false;
++    }
++
+     // Set the propagation type of / as shared so that any mounting event (e.g.
+     // /data) is by default visible to all processes. When private mounting is
+     // needed for /foo/bar, then we will make /foo/bar as a mount point (by
+     // bind-mounting by to itself) and set the propagation type of the mount
+     // point to private.
+-    if (!ChangeMount("/", MS_SHARED | MS_REC)) return false;
++    if (!podish && !ChangeMount("/", MS_SHARED | MS_REC)) return false;
+ 
+     // /apex is a private mountpoint to give different sets of APEXes for
+     // the bootstrap and default mount namespaces. The processes running with
+     // the bootstrap namespace get APEXes from the read-only partition.
+-    if (!(ChangeMount("/apex", MS_PRIVATE))) return false;
++    if (!podish && !ChangeMount("/apex", MS_PRIVATE)) return false;
+ 
+     // /linkerconfig is a private mountpoint to give a different linker configuration
+     // based on the mount namespace. Subdirectory will be bind-mounted based on current mount
+     // namespace
+-    if (!(ChangeMount("/linkerconfig", MS_PRIVATE))) return false;
++    if (!podish && !ChangeMount("/linkerconfig", MS_PRIVATE)) return false;
+ 
+     // The two mount namespaces present challenges for scoped storage, because
+     // vold, which is responsible for most of the mounting, lives in the
+@@ -149,6 +159,8 @@ bool SetupMountNamespaces() {
+     if (!mkdir_recursive("/mnt/androidwritable", 0755)) return false;
+     if (!(BindMount("/mnt/user", "/mnt/installer"))) return false;
+     if (!(BindMount("/mnt/user", "/mnt/androidwritable"))) return false;
++    if (podish) return true;
++
+     // First, make /mnt/installer and /mnt/androidwritable a slave bind mount
+     if (!(ChangeMount("/mnt/installer", MS_SLAVE))) return false;
+     if (!(ChangeMount("/mnt/androidwritable", MS_SLAVE))) return false;
+@@ -207,6 +219,8 @@ Result<void> SwitchToMountNamespaceIfNeeded(MountNamespace target_mount_namespac
+ }
+ 
+ base::Result<MountNamespace> GetCurrentMountNamespace() {
++    if (UsesPodishSingleMountNamespace()) return NS_DEFAULT;
++
+     std::string current_namespace_id = GetMountNamespaceId();
+     if (current_namespace_id == "") {
+         return Error() << "Failed to get current mount namespace ID";
