@@ -124,6 +124,48 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
     return VectorFamily::Undefined;
 }
 
+enum class VectorImmediateMode { Invalid, Move, Or, BitClear, Float };
+
+struct VectorImmediate {
+    uint64_t bits = 0;
+    unsigned width = 0;
+    VectorImmediateMode mode = VectorImmediateMode::Invalid;
+};
+
+constexpr VectorImmediate DecodeVectorImmediate(uint32_t word) {
+    const bool q = Field(word, 30, 1);
+    const bool u = Field(word, 29, 1);
+    if (Field(word, 11, 1)) return {};
+    const auto cmode = Field(word, 12, 4);
+    uint64_t bits = (Field(word, 16, 3) << 5) | Field(word, 5, 5);
+    unsigned width;
+    if (cmode < 8) {
+        width = 32;
+        bits <<= (cmode >> 1) * 8;
+    } else if (cmode < 12) {
+        width = 16;
+        bits <<= ((cmode >> 1) & 1) * 8;
+    } else if (cmode < 14) {
+        width = 32;
+        const unsigned shift = (cmode - 11) * 8;
+        bits = (bits << shift) | Ones(shift);
+    } else if (cmode == 14) {
+        width = u ? 64 : 8;
+        if (u) {
+            uint64_t expanded = 0;
+            for (unsigned i = 0; i < 8; ++i)
+                if ((bits >> i) & 1) expanded |= uint64_t{255} << (i * 8);
+            bits = expanded;
+        }
+    } else {
+        if (u && !q) return {};
+        return {bits, u ? 64u : 32u, VectorImmediateMode::Float};
+    }
+    if (cmode < 12 && (cmode & 1)) return {bits, width, u ? VectorImmediateMode::BitClear : VectorImmediateMode::Or};
+    if (u && cmode < 14) bits ^= Ones(width);
+    return {bits, width, VectorImmediateMode::Move};
+}
+
 enum class ByteVectorOp { PairMin, PairMax, Equal, EqualZero, None };
 
 constexpr ByteVectorOp DecodeByteVectorOp(uint32_t word, VectorFamily family) {

@@ -393,14 +393,33 @@ class BlockEmitter {
         }
     }
 
+    static bool CanEmitVectorCopy(uint32_t word, bool q, bool u, bool scalar) {
+        const auto imm5 = Field(word, 16, 5);
+        const auto imm4 = Field(word, 11, 4);
+        if (!(imm5 & 15)) return false;
+        const auto size = std::countr_zero(imm5);
+        if (scalar) return !u && !imm4;
+        if (u) return q && !(imm4 & Ones(size));
+        switch (imm4) {
+            case 0:
+                return q || size < 3;
+            case 1:
+                return (q || size < 3) && !(imm5 >> (size + 1));
+            case 3:
+                return q;
+            case 5:
+                return size < (q ? 3 : 2);
+            case 7:
+                return q == (size == 3);
+            default:
+                return false;
+        }
+    }
+
     void PushFloatBits(unsigned reg, unsigned width) {
         PushVector(reg);
-        if (width == 32) {
-            w_.I32x4ExtractLane(0);
-            w_.I64ExtendI32U();
-        } else {
-            w_.I64x2ExtractLane(0);
-        }
+        VectorLane(width == 32 ? 2 : 3, 0);
+        if (width == 32) w_.I64ExtendI32U();
     }
 
     void FloatBits(const DecodedInstruction& op) {
@@ -414,12 +433,14 @@ class BlockEmitter {
             }
             return;
         }
+        if (family == FloatFamily::Immediate) {
+            w_.V128Const(FPImmediate(width, Field(op.word, 13, 8)), 0);
+            WriteVector(op.rd);
+            return;
+        }
 
         w_.V128ConstZero();
         switch (family) {
-            case FloatFamily::Immediate:
-                w_.I64ConstU(FPImmediate(width, Field(op.word, 13, 8)));
-                break;
             case FloatFamily::MoveToVector:
                 if (width == 32) {
                     Push32(Gpr(op.rn));
@@ -445,6 +466,78 @@ class BlockEmitter {
         }
         w_.I64x2ReplaceLane(0);
         WriteVector(op.rd);
+    }
+
+    void VectorLane(unsigned size, unsigned lane, bool sign = false) {
+        using enum Opcode;
+        constexpr std::array extract_signed{I8X16ExtractLaneS, I16X8ExtractLaneS, I32X4ExtractLane, I64X2ExtractLane};
+        constexpr std::array extract_unsigned{I8X16ExtractLaneU, I16X8ExtractLaneU, I32X4ExtractLane, I64X2ExtractLane};
+        w_.SimdLaneOp((sign ? extract_signed : extract_unsigned)[size], lane);
+    }
+
+    void VectorCopy(const DecodedInstruction& op, bool q, bool u) {
+        using enum Opcode;
+        constexpr std::array replace{I8X16ReplaceLane, I16X8ReplaceLane, I32X4ReplaceLane, I64X2ReplaceLane};
+        constexpr std::array splat{I8X16Splat, I16X8Splat, I32X4Splat, I64X2Splat};
+        const auto imm5 = Field(op.word, 16, 5);
+        const auto imm4 = Field(op.word, 11, 4);
+        const auto size = std::countr_zero(imm5);
+        const auto index = imm5 >> (size + 1);
+        if (Field(op.word, 28, 1)) {
+            w_.V128ConstZero();
+            PushVector(op.rn);
+            VectorLane(size, index);
+            w_.SimdLaneOp(replace[size], 0);
+            WriteVector(op.rd);
+            return;
+        }
+        if (u) {
+            PushVector(op.rd);
+            PushVector(op.rn);
+            VectorLane(size, imm4 >> size);
+            w_.SimdLaneOp(replace[size], index);
+        } else if (imm4 == 0) {
+            PushVector(op.rn);
+            VectorLane(size, index);
+            w_.SimdOp(splat[size]);
+        } else if (imm4 == 1 || imm4 == 3) {
+            if (imm4 == 3) PushVector(op.rd);
+            if (size == 3)
+                Push64(Gpr(op.rn));
+            else
+                Push32(Gpr(op.rn));
+            if (imm4 == 1)
+                w_.SimdOp(splat[size]);
+            else
+                w_.SimdLaneOp(replace[size], index);
+        } else {
+            if (op.rd == 31) return;
+            const bool sign = imm4 == 5;
+            PushVector(op.rn);
+            VectorLane(size, index, sign);
+            if (sign && q)
+                w_.I64ExtendI32S();
+            else if (size != 3)
+                w_.I64ExtendI32U();
+            WriteRegister(op.rd);
+            return;
+        }
+        WriteVector(op.rd, q);
+    }
+
+    void VectorImmediate(const DecodedInstruction& op, bool q) {
+        const auto immediate = DecodeVectorImmediate(op.word);
+        const bool merge = immediate.mode == VectorImmediateMode::Or || immediate.mode == VectorImmediateMode::BitClear;
+        const auto bits = immediate.mode == VectorImmediateMode::Float ? FPImmediate(immediate.width, immediate.bits)
+                                                                       : immediate.bits;
+        const auto value = Replicate(bits, immediate.width, 64);
+        if (merge) PushVector(op.rd);
+        w_.V128Const(value, q ? value : 0);
+        if (immediate.mode == VectorImmediateMode::Or)
+            w_.V128Or();
+        else if (immediate.mode == VectorImmediateMode::BitClear)
+            w_.V128AndNot();
+        WriteVector(op.rd, q || !merge);
     }
 
     static bool CanEmitVector(const DecodedInstruction& op) {
@@ -476,6 +569,10 @@ class BlockEmitter {
                         return false;
                 }
             }
+            case VectorFamily::Copy:
+                return CanEmitVectorCopy(word, q, u, scalar);
+            case VectorFamily::ModifiedImmediate:
+                return DecodeVectorImmediate(word).mode != VectorImmediateMode::Invalid;
             case VectorFamily::Extract:
                 return Field(word, 11, 4) < (q ? 16u : 8u);
             case VectorFamily::Permute: {
@@ -651,6 +748,12 @@ class BlockEmitter {
         const unsigned size = Field(op.word, 22, 2);
         const unsigned bytes = q ? 16 : 8;
         switch (DecodeVectorFamily(op.word)) {
+            case VectorFamily::Copy:
+                VectorCopy(op, q, u);
+                return;
+            case VectorFamily::ModifiedImmediate:
+                VectorImmediate(op, q);
+                return;
             case VectorFamily::Three:
                 VectorThree(op, q, u, size);
                 break;

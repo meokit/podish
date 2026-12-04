@@ -362,14 +362,16 @@ public:
 
     // SIMD128
     void SimdOp(Opcode opcode) { code_.Op(opcode); }
+    void SimdLaneOp(Opcode opcode, uint8_t lane) { LaneOp(opcode, lane); }
     void V128Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load, align, offset); }
     void V128Load64Splat(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load64Splat, align, offset); }
     void V128Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Store, align, offset); }
-    void V128ConstZero() {
+    void V128Const(uint64_t lo, uint64_t hi) {
         code_.Op(Opcode::V128Const);
-        static constexpr uint8_t kZero[16] = {};
-        code_.Bytes(kZero, 16);
+        for (unsigned i = 0; i < 64; i += 8) code_.Byte(lo >> i);
+        for (unsigned i = 0; i < 64; i += 8) code_.Byte(hi >> i);
     }
+    void V128ConstZero() { V128Const(0, 0); }
     void I8x16Shuffle(const uint8_t lanes[16]) {
         code_.Op(Opcode::I8X16Shuffle);
         code_.Bytes(lanes, 16);

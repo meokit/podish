@@ -202,6 +202,8 @@ void CheckVectorSequence(std::initializer_list<uint32_t> words, unsigned emitted
             for (unsigned r = 0; r < 32; ++r) {
                 const auto p = UINT64_C(0xa7826bd1f1209713) * (r + seed + 1);
                 m->cpu->arm->v[r] = {p, std::rotl(~p, int(r + seed) % 64)};
+                if (r < 31)
+                    m->cpu->arm->x[r] = ~p;
             }
             // Hit the boundaries of each 16-byte table and the TBX fallback.
             m->cpu->arm->v[12] = {0x2f201f100f080100, 0x807f403f3e301100};
@@ -283,6 +285,48 @@ void CheckScalarFloatBits() {
             0x9e66013f, // FMOV XZR, D9
         },
         11);
+}
+
+void CheckVectorMoves() {
+    CheckVectorSequence(
+        {
+            0x4f07e7f5, // MOVI V21.16B, #255
+            0x0f04a416, // MOVI V22.4H, #128, LSL #8
+            0x4f016697, // MOVI V23.4S, #52, LSL #24
+            0x4f00d658, // MOVI V24.4S, #18, MSL #16
+            0x6f05e559, // MOVI V25.2D, #0xff00ff00ff00ff00
+            0x2f05e4da, // MOVI D26, #0xff00ff0000ffff00
+            0x2f03453b, // MVNI V27.2S, #105, LSL #16
+            0x0f02b41c, // ORR V28.4H, #64, LSL #8
+            0x6f04341d, // BIC V29.4S, #128, LSL #8
+            0x4f07f61e, // FMOV V30.4S, #-1.0
+            0x6f03f41f, // FMOV V31.2D, #0.5
+        },
+        11);
+    CheckVectorSequence(
+        {
+            0x0e1f0420, // DUP V0.8B, V1.B[15]
+            0x4e1e0441, // DUP V1.8H, V2.H[7]
+            0x0e0c0462, // DUP V2.2S, V3.S[1]
+            0x4e180483, // DUP V3.2D, V4.D[1]
+            0x5e1c04a4, // DUP S4, V5.S[3]
+            0x4e010cc5, // DUP V5.16B, W6
+            0x4e020ce6, // DUP V6.8H, W7
+            0x0e040d07, // DUP V7.2S, W8
+            0x4e080d28, // DUP V8.2D, X9
+            0x4e1f1d49, // INS V9.B[15], W10
+            0x6e1e054a, // INS V10.H[7], V10.H[0]
+            0x6e0c458b, // INS V11.S[1], V12.S[2]
+            0x4e181d6c, // INS V12.D[1], X11
+            0x0e1f3d2d, // UMOV W13, V9.B[15]
+            0x4e183d6e, // UMOV X14, V11.D[1]
+            0x0e1e2d4f, // SMOV W15, V10.H[7]
+            0x4e142d70, // SMOV X16, V11.S[2]
+            0x4e1f2d31, // SMOV X17, V9.B[15]
+            0x0e1f3d3f, // UMOV WZR, V9.B[15]
+            0x4e080fed, // DUP V13.2D, XZR
+        },
+        20);
 }
 
 void CheckVectorSelfLoop() {
@@ -908,6 +952,7 @@ int main() {
     CheckFlagLiveness();
     CheckVectorInstructions();
     CheckScalarFloatBits();
+    CheckVectorMoves();
     CheckVectorSelfLoop();
     CheckBudgetAndInvalidation();
     CheckCachedSelfLoop();

@@ -645,43 +645,26 @@ FIBERCPU_FORCE_INLINE bool VectorReduction(State& state, const DecodedInstructio
     return true;
 }
 
-FIBERCPU_FORCE_INLINE bool VectorModifiedImmediate(State& state, const DecodedInstruction& op, bool q, bool u) {
-    if (Field(op.word, 11, 1)) return false;
-    const auto cmode = Field(op.word, 12, 4);
-    uint64_t bits = (Field(op.word, 16, 3) << 5) | Field(op.word, 5, 5);
-    unsigned width;
-    if (cmode < 8) {
-        width = 32;
-        bits <<= (cmode >> 1) * 8;
-    } else if (cmode < 12) {
-        width = 16;
-        bits <<= ((cmode >> 1) & 1) * 8;
-    } else if (cmode < 14) {
-        width = 32;
-        const unsigned shift = (cmode - 11) * 8;
-        bits = (bits << shift) | Ones(shift);
-    } else if (cmode == 14) {
-        width = u ? 64 : 8;
-        if (u) {
-            uint64_t expanded = 0;
-            for (unsigned i = 0; i < 8; ++i)
-                if ((bits >> i) & 1) expanded |= uint64_t{255} << (i * 8);
-            bits = expanded;
+FIBERCPU_FORCE_INLINE bool VectorModifiedImmediate(State& state, const DecodedInstruction& op, bool q) {
+    const auto [bits, width, mode] = DecodeVectorImmediate(op.word);
+    switch (mode) {
+        case VectorImmediateMode::Invalid:
+            return false;
+        case VectorImmediateMode::Float:
+            state.v[op.rd] = Splat(FPImmediate(width, bits), width, q);
+            break;
+        case VectorImmediateMode::Move:
+            state.v[op.rd] = Splat(bits, width, q);
+            break;
+        case VectorImmediateMode::Or:
+        case VectorImmediateMode::BitClear: {
+            const auto mask = Splat(bits, width, q);
+            auto& dest = state.v[op.rd];
+            const bool clear = mode == VectorImmediateMode::BitClear;
+            dest.lo = clear ? dest.lo & ~mask.lo : dest.lo | mask.lo;
+            dest.hi = q ? (clear ? dest.hi & ~mask.hi : dest.hi | mask.hi) : 0;
+            break;
         }
-    } else {
-        width = u ? 64 : 32;
-        if (u && !q) return false;
-        bits = FPImmediate(width, bits);
-    }
-
-    if (cmode < 12 && (cmode & 1)) {
-        const auto mask = Splat(bits, width, q);
-        auto& dest = state.v[op.rd];
-        dest.lo = u ? dest.lo & ~mask.lo : dest.lo | mask.lo;
-        dest.hi = q ? (u ? dest.hi & ~mask.hi : dest.hi | mask.hi) : 0;
-    } else {
-        if (u && cmode < 14) bits ^= Ones(width);
-        state.v[op.rd] = Splat(bits, width, q);
     }
     return true;
 }
@@ -1120,7 +1103,7 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
         state.v[op.rd] = result;
         valid = true;
     } else if constexpr (family == VectorFamily::ModifiedImmediate) {
-        valid = VectorModifiedImmediate(state, op, q, u);
+        valid = VectorModifiedImmediate(state, op, q);
     } else if constexpr (family == VectorFamily::ShiftImmediate) {
         valid = VectorShiftImmediate(state, op, q, u, scalar);
     } else if constexpr (family == VectorFamily::Copy) {
