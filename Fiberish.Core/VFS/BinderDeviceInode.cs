@@ -17,7 +17,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         BcDecRefs = 0x40046307;
     private const uint BcRegisterLooper = 0x630b, BcEnterLooper = 0x630c, BcExitLooper = 0x630d;
     private const uint BrTransaction = 0x80407202, BrReply = 0x80407203, BrDeadReply = 0x7205,
-        BrTransactionComplete = 0x7206, BrFailedReply = 0x7211;
+        BrTransactionComplete = 0x7206, BrSpawnLooper = 0x720d, BrFailedReply = 0x7211;
     // Java Binder uses this bit end to end to request AppOps accounting in the callee.
     private const uint FlagCollectNotedAppOps = 0x02;
     private const uint TfRootObject = 0x04, TfStatusCode = 0x08, TfAcceptFds = 0x10, TfClearBuffer = 0x20;
@@ -158,7 +158,17 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                     break;
                 }
                 thread.Readable.Reset();
-                if (await thread.Readable.WaitInterruptiblyAsync(task) == AwaitResult.Interrupted)
+                AwaitResult readiness;
+                thread.WaitingForProcessWork = CanTakeIncoming(thread);
+                try
+                {
+                    readiness = await thread.Readable.WaitInterruptiblyAsync(task);
+                }
+                finally
+                {
+                    thread.WaitingForProcessWork = false;
+                }
+                if (readiness == AwaitResult.Interrupted)
                 {
                     result = -(int)Errno.EINTR;
                     break;
@@ -243,6 +253,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                 {
                     if (connection.RegisteredLoopers >= connection.MaxRegisteredLoopers)
                         return -(int)Errno.EINVAL;
+                    connection.LooperRequested = false;
                     connection.RegisteredLoopers++;
                     thread.Registered = true;
                 }
@@ -402,7 +413,8 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
     private static int ReadMessages(FiberTask task, Connection connection, BinderThread thread, ulong address, ulong size,
         ref ulong consumed)
     {
-        Span<byte> result = stackalloc byte[4 + TransactionSize];
+        const int transactionMessageSize = 4 + TransactionSize;
+        Span<byte> result = stackalloc byte[4 + transactionMessageSize];
         var initial = consumed;
         while (true)
         {
@@ -419,7 +431,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
 
             var length = message.Command switch
             {
-                BrTransaction or BrReply => result.Length,
+                BrTransaction or BrReply => transactionMessageSize,
                 BrIncRefs or BrAcquire or BrRelease or BrDecRefs => 20,
                 BrDeadBinder or BrClearDeathDone => 12,
                 _ => 4
@@ -427,11 +439,18 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             if (size - consumed < (ulong)length)
                 return consumed == initial ? -(int)Errno.ENOSPC : 0;
 
+            // Request a worker before dispatching the transaction, which could block this looper.
+            var requestLooper = consumed == initial && size - consumed >= (ulong)(length + 4) && thread.Looper &&
+                !connection.LooperRequested && connection.RegisteredLoopers < connection.MaxRegisteredLoopers &&
+                !connection.Threads.Values.Any(static waiter => waiter.WaitingForProcessWork);
+            var prefix = requestLooper ? 4 : 0;
             result.Clear();
-            Put32(result, 0, message.Command);
-            if (length == result.Length)
+            if (requestLooper) Put32(result, 0, BrSpawnLooper);
+            var payload = result.Slice(prefix, length);
+            Put32(payload, 0, message.Command);
+            if (length == transactionMessageSize)
             {
-                var transaction = result[4..];
+                var transaction = payload[4..];
                 Put64(transaction, 0, message.Pointer);
                 Put64(transaction, 8, message.Cookie);
                 Put32(transaction, 16, message.Code);
@@ -445,12 +464,12 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             }
             else if (length == 20)
             {
-                Put64(result, 4, message.Pointer);
-                Put64(result, 12, message.Cookie);
+                Put64(payload, 4, message.Pointer);
+                Put64(payload, 12, message.Cookie);
             }
             else if (length == 12)
-                Put64(result, 4, message.Cookie);
-            var delivery = connection.Deliver(task, message.Buffer, address + consumed, result[..length]);
+                Put64(payload, 4, message.Cookie);
+            var delivery = connection.Deliver(task, message.Buffer, address + consumed, result[..(prefix + length)]);
             if (delivery == -(int)Errno.EFAULT) return delivery;
 
             queue.Dequeue();
@@ -465,7 +484,8 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             if (message.ReleasedNode is { } released && released.References.Count == 0 && !released.WeakNotified)
                 connection.Nodes.Remove(released.Pointer);
             if (message.Buffer != 0) connection.MarkDelivered(message.Buffer);
-            consumed += (ulong)length;
+            if (requestLooper) connection.LooperRequested = true;
+            consumed += (ulong)(prefix + length);
             if (message.Pending != null) thread.PushFrame(message.Pending, outgoing: false);
             if (message.Completes != null) thread.CompleteOutgoing(message.Completes);
             if (message.Command is BrTransaction or BrReply or BrDeadBinder) return 0;
@@ -588,6 +608,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         internal int ArenaLength;
         internal uint MaxRegisteredLoopers;
         internal uint RegisteredLoopers;
+        internal bool LooperRequested;
         private readonly SortedDictionary<int, Allocation> _allocations = new();
 
         internal BinderThread GetThread(FiberTask task)
@@ -742,6 +763,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         internal bool Looper;
         internal bool Registered;
         internal bool Closed;
+        internal bool WaitingForProcessWork;
         internal readonly List<TransactionFrame> Frames = new();
 
         internal bool WaitingForReply => Frames.Count != 0 && Frames[^1].Outgoing;

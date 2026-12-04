@@ -83,6 +83,44 @@ public sealed class BinderSyscallTests
     }
 
     [Fact]
+    public async Task BinderRequestsOneWorkerBeforeDispatchingWhenNoLooperIsWaiting()
+    {
+        const uint setMaxThreads = 0x40046205, registerLooper = 0x630b, spawnLooper = 0x720d;
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Scheduler.RegisterProcess(env.Process);
+        env.Sm.MountStandardDev();
+        env.Sm.RegisterAndroidBinderDevices();
+
+        var manager = env.Task;
+        var first = await manager.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var second = await manager.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var managerFd = (uint)Open(manager, "/dev/binder");
+        var firstFd = (uint)Open(first, "/dev/binder");
+        var secondFd = (uint)Open(second, "/dev/binder");
+        MapArena(manager, managerFd, 0x30000);
+        MapArena(first, firstFd, 0x40000);
+        MapArena(second, secondFd, 0x50000);
+        Assert.Equal(0, Invoke(manager, 29, managerFd, SetContextManager, 0));
+        Assert.True(manager.CPU.CopyToUser(Data, [1, 0, 0, 0]));
+        Assert.Equal(0, Invoke(manager, 29, managerFd, setMaxThreads, Data));
+        Assert.Empty(WriteRead(manager, managerFd, Command(EnterLooper)));
+
+        Assert.Equal(Complete, U32(WriteRead(first, firstFd, MakeTransaction(first, Transaction, 1, ""), read: true)));
+        var incoming = WriteRead(manager, managerFd, [], read: true);
+        Assert.Equal(spawnLooper, U32(incoming));
+        Assert.Equal(BrTransaction, U32(incoming, 4));
+
+        var worker = await manager.Clone(0x10d00, 0, 0, 0, 0); // CLONE_THREAD | CLONE_SIGHAND | CLONE_FILES | CLONE_VM
+        Assert.Empty(WriteRead(worker, managerFd, Command(registerLooper)));
+        Assert.Equal(Complete, U32(WriteRead(second, secondFd, MakeTransaction(second, Transaction, 2, ""), read: true)));
+        Assert.Equal(BrTransaction, U32(WriteRead(worker, managerFd, [], read: true)));
+        Assert.Equal(Complete, U32(WriteRead(worker, managerFd, MakeTransaction(worker, Reply, 0, ""), read: true)));
+        Assert.Equal(BrReply, U32(WriteRead(second, secondFd, [], read: true)));
+        Assert.Equal(Complete, U32(WriteRead(manager, managerFd, MakeTransaction(manager, Reply, 0, ""), read: true)));
+        Assert.Equal(BrReply, U32(WriteRead(first, firstFd, [], read: true)));
+    }
+
+    [Fact]
     public async Task BinderObjectsCanBePublishedForwardedCalledAndWatched()
     {
         const uint typeBinder = 0x73622a85, typeHandle = 0x73682a85;
