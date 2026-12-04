@@ -55,6 +55,9 @@ streamed root filesystem cache. Reclaim can discard clean file pages once they
 are unmapped and unpinned. Subsequent accesses reload them from the HTTP range
 cache or the source tar. Reclaim makes space reusable inside the Wasm heap.
 Each Android address space has an 8 MiB decoded block cache budget.
+The AArch64 Wasm JIT uses the tagged software TLB that the interpreter already
+maintains. This avoids allocating an additional 8 MiB direct-index table for
+each guest thread.
 
 ## Run in Node.js
 

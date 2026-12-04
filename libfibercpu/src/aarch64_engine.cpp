@@ -319,7 +319,12 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #else
     constexpr bool can_jit_memory = true;
 #endif
-    const bool flat = can_jit_memory && ArmDirectJitEnabled(engine);
+    const bool jit_enabled = can_jit_memory && ArmDirectJitEnabled(engine);
+#if FIBERCPU_AARCH64_WASM_JIT
+    constexpr bool flat = false;
+#else
+    const bool flat = jit_enabled;
+#endif
 #else
     constexpr bool shared_flat = false;
     constexpr bool flat = false;
@@ -365,7 +370,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #if !FIBERCPU_AARCH64_WASM_JIT
     memory.retain_region_context = flat && ArmDirectRegionEnabled(engine);
 #endif
-    memory.track_jit_entries = flat;
+    memory.track_jit_entries = jit_enabled;
     if (memory.track_jit_entries) {
         memory.observe_hot_block = [](void* opaque, aarch64::detail::BasicBlock& block) {
             ObserveArmDirectHotBlock(*static_cast<EmuState*>(opaque), block);
@@ -388,7 +393,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     }
 #endif
 #if FIBERCPU_AARCH64_JIT && FIBERCPU_AARCH64_BAKED
-    if (flat && options && options->jit_mode == JitMode::Exact && !options->arm_profile) {
+    if (jit_enabled && options && options->jit_mode == JitMode::Exact && !options->arm_profile) {
         enum class Baking { Full, NoSequences, NoFusions, None };
         static const auto baking = [] {
             const auto* value = std::getenv("FIBERCPU_ARM_FAST_BAKING");

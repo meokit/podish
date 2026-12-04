@@ -47,6 +47,7 @@ class BlockEmitter {
     uint32_t initialized_ = 0;
     uint32_t dirty_ = 0;
     uint32_t memory_address_ = 0;
+    uint32_t memory_page_tag_ = 0;
     std::vector<uint32_t> temporaries_;
     unsigned used_ = 0;
 
@@ -376,7 +377,10 @@ class BlockEmitter {
         constexpr bool pair = kind == Kind::LoadStorePair;
         const auto replay_dirty = dirty_;
         auto& w = w_;
-        if (!memory_address_) memory_address_ = w.AddLocal(ValType::I32);
+        if (!memory_address_) {
+            memory_address_ = w.AddLocal(ValType::I32);
+            memory_page_tag_ = w.AddLocal(ValType::I32);
+        }
         w.Block();  // Completed access continues at the next decoded operation.
         w.Block();  // All failed checks reach one interpreter replay.
 
@@ -432,24 +436,27 @@ class BlockEmitter {
             w.BrIf(0);
         }
 
+        // Use the same tagged entries and permission checks as the interpreter's data TLB.
+        const auto table_offset = write ? offsetof(mem::SoftTlb, write_tlb) : offsetof(mem::SoftTlb, read_tlb);
+        const auto tag_offset = offsetof(mem::MicroTLB, tags) + (write ? sizeof(uint32_t) : 0);
         w.LocalGet(Cpu);
-        w.I32Load(offsetof(State, arm_flat_tlb), 2);
-        w.LocalTee(memory_address_);
-        w.I32Eqz();
-        w.BrIf(0);
-        w.LocalGet(memory_address_);
+        w.I32Load(offsetof(State, data_tlb), 2);
         Push32(guest);
         w.I32Const(mem::PAGE_SHIFT);
         w.I32ShrU();
-        w.I32Const(2);
-        w.I32Shl();
+        w.LocalTee(memory_page_tag_);
+        w.I32ConstU(mem::TLB_INDEX_MASK);
+        w.I32And();
+        w.I32ConstU(sizeof(mem::MicroTLB));
+        w.I32Mul();
         w.I32Add();
-        constexpr auto WriteTableOffset = mem::ArmFlatTlb::PageCount * sizeof(uint32_t);
-        w.I32Load(write ? WriteTableOffset : 0, 2);
         w.LocalTee(memory_address_);
-        w.I32Eqz();
+        w.I32Load(table_offset + tag_offset, 2);
+        w.LocalGet(memory_page_tag_);
+        w.I32Ne();
         w.BrIf(0);
         w.LocalGet(memory_address_);
+        w.I32Load(table_offset + offsetof(mem::MicroTLB, addend), 2);
         Push32(guest);
         w.I32Add();
         w.LocalSet(memory_address_);
