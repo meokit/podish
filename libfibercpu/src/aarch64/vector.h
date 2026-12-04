@@ -409,6 +409,21 @@ FIBERCPU_FORCE_INLINE bool VectorMisc(State& state, const DecodedInstruction& op
             state.v[op.rd] = result;
             return true;
         }
+        if (operation == 24 || operation == 25) {
+            if (scalar || (operation == 24 && u && size >= 2)) return false;
+            FPRound rounding;
+            if (operation == 24)
+                rounding = u ? NearestAway : size >= 2 ? PlusInf : Nearest;
+            else
+                rounding = u ? FPRounding(state) : size >= 2 ? TowardZero : MinusInf;
+            const bool exact = u && operation == 25 && size < 2;
+            for (unsigned i = 0; i < lanes; ++i) {
+                const auto value = Element(source, width, i);
+                SetElement(result, width, i, FPArithmetic(state, width, FPOp::Round, value, 0, 0, rounding, exact));
+            }
+            state.v[op.rd] = result;
+            return true;
+        }
         for (unsigned i = 0; i < lanes; ++i) {
             auto value = Element(source, width, i);
             if (operation == 15 && size >= 2 && !scalar) {

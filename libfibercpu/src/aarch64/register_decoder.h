@@ -82,6 +82,8 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
             case 13:
             case 14:
             case 15:
+            case 24:
+            case 25:
             case 27:
             case 29:
             case 31:
