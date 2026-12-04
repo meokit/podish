@@ -11,7 +11,7 @@
         <UseMonoRuntime>false</UseMonoRuntime>
         <WasmBuildNative>true</WasmBuildNative>
         <WasmInitialHeapSize>536870912</WasmInitialHeapSize>
-        <EmccMaximumHeapSize Condition="'$(EmccMaximumHeapSize)' == ''">3221225472</EmccMaximumHeapSize>
+        <EmccMaximumHeapSize Condition="'$(EmccMaximumHeapSize)' == ''">4294967296</EmccMaximumHeapSize>
         <EmccStackSize>8MB</EmccStackSize>
         <InvariantGlobalization>true</InvariantGlobalization>
         <PackageId>Podish.Browser</PackageId>

@@ -43,8 +43,9 @@ image, starts `/init` with Binder enabled, and shows boot output below the 540 Ã
 display. Android uses its guest software renderer and sends frames through the
 Wayland HWC bridge over `wl_shm`. Browser pointer and touch input are pending.
 The Android patches enable lazy Zygote preloading with `androidboot.podish_wasm=1`.
-The Wasm heap can grow to 3 GiB. Android's 1.5 GiB page budget includes the
-streamed root filesystem cache.
+The Wasm heap can grow to 4 GiB. Android's 1.5 GiB page budget includes the
+streamed root filesystem cache. Each Android address space has an 8 MiB decoded
+block cache budget.
 
 ## Run in Node.js
 

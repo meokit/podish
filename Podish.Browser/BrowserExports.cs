@@ -200,7 +200,7 @@ public static partial class BrowserExports
                     ] : [],
                     AndroidBinder = android,
                     MemoryQuotaBytes = android ? 1536L * 1024 * 1024 : null,
-                    CpuOptions = android ? ["JitMode=exact"] : [],
+                    CpuOptions = android ? ["JitMode=exact", "BlockCacheSize=8m"] : [],
                     WaylandServer = android,
                     WaylandDesktopWidth = BrowserAndroidDesktop.Width,
                     WaylandDesktopHeight = BrowserAndroidDesktop.Height,
