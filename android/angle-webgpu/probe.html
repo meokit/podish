@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ANGLE WebGPU probe</title>
+<pre id="output"></pre>
+<script type="module">
+    import createAngle from './angle-webgpu.mjs';
+
+    const output = document.querySelector('#output');
+    const log = line => output.textContent += `${line}\n`;
+    try {
+        const angle = await createAngle({ print: log, printErr: log });
+        const status = await angle._main();
+        log(`EXIT ${status}`);
+    } catch (error) {
+        log(`EXIT ${error}`);
+    }
+</script>

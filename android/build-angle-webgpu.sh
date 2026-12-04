@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+prepare_only=false
+if [[ ${1:-} == --prepare-only ]]; then
+    prepare_only=true
+    shift
+fi
 if [[ $# != 1 ]]; then
-    echo "Usage: $0 BUILD_ROOT" >&2
+    echo "Usage: $0 [--prepare-only] BUILD_ROOT" >&2
     exit 2
 fi
 
@@ -61,6 +66,9 @@ out_dir=out/podish-webgpu
 gn gen "$out_dir" --args='is_debug=false symbol_level=0 angle_enable_wgpu=true
 angle_enable_gl=false angle_enable_metal=false angle_enable_null=false angle_enable_vulkan=false
 dawn_maximal=false dawn_use_swiftshader=false dawn_enable_null=false'
+if [[ "$prepare_only" == true ]]; then
+    exit 0
+fi
 autoninja -C "$out_dir" libEGL libGLESv2
 
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I include \

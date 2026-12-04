@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 ]]; then
+    echo "Usage: $0 BUILD_ROOT OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+
+android_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+mkdir -p -- "$1" "$2"
+build_root="$(cd -- "$1" && pwd -P)"
+output="$(cd -- "$2" && pwd -P)"
+angle="$build_root/angle"
+emsdk="$build_root/emsdk"
+emsdk_revision=948c31acd3f369a5da276e33ab2ed57108c165e5
+emscripten_version=5.0.6
+
+bash "$android_dir/build-angle-webgpu.sh" --prepare-only "$build_root"
+
+patch="$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patch"
+if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
+    git -C "$angle" apply "$patch"
+fi
+
+if [[ ! -d "$emsdk" ]]; then
+    git init --quiet "$emsdk"
+    git -C "$emsdk" fetch --depth=1 https://github.com/emscripten-core/emsdk.git "$emsdk_revision"
+    git -C "$emsdk" checkout --detach FETCH_HEAD
+fi
+if [[ "$(git -C "$emsdk" rev-parse HEAD)" != "$emsdk_revision" ]]; then
+    echo "Expected emsdk revision $emsdk_revision in $emsdk" >&2
+    exit 1
+fi
+
+if [[ ! -x "$emsdk/upstream/emscripten/emcc" ]]; then
+    "$emsdk/emsdk" install "$emscripten_version"
+fi
+"$emsdk/emsdk" activate "$emscripten_version"
+# emsdk's env script probes unset variables.
+set +u
+source "$emsdk/emsdk_env.sh"
+set -u
+
+native_out="$angle/out/podish-webgpu"
+ninja -C "$native_out" gen/angle/ANGLEShaderProgramVersion.h gen/angle/angle_commit.h \
+    gen/third_party/dawn/include/dawn/dawn_proc_table.h
+
+emdawn_out="$build_root/emdawn-build"
+emcmake cmake -S "$angle/third_party/dawn" -B "$emdawn_out" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DDAWN_ENABLE_INSTALL=OFF \
+    -DDAWN_BUILD_TESTS=OFF -DDAWN_BUILD_SAMPLES=OFF -DDAWN_USE_GLFW=OFF \
+    -DTINT_BUILD_TESTS=OFF -DTINT_BUILD_CMD_TOOLS=OFF -DDAWN_BUILD_PROTOBUF=OFF \
+    "-DDAWN_ABSEIL_DIR=$angle/third_party/abseil-cpp" "-DDAWN_JINJA2_DIR=$angle/third_party/jinja2" \
+    "-DDAWN_MARKUPSAFE_DIR=$angle/third_party/markupsafe"
+cmake --build "$emdawn_out" --target emdawnwebgpu_c
+
+wasm_out="$build_root/wasm-angle"
+emdawn_gen="$emdawn_out/gen/src/emdawnwebgpu"
+"${EMSDK_PYTHON:-python3}" "$android_dir/angle-webgpu/build-wasm-graph.py" \
+    "$angle" "$native_out" "$emdawn_gen" "$wasm_out"
+ninja -C "$wasm_out"
+
+cd -- "$wasm_out"
+emcc -std=c11 -O1 -I "$angle/include" -DEGL_NO_X11 -c "$android_dir/angle-webgpu/host-probe.c" -o host-probe.o
+em++ -O1 -sJSPI=1 -sMODULARIZE=1 -sINVOKE_RUN=0 -sENVIRONMENT=web,worker -sUSE_ZLIB=1 \
+    '-sJSPI_EXPORTS=["main","podish_angle_webgpu_draw"]' \
+    '-sEXPORTED_FUNCTIONS=["_main","_podish_angle_webgpu_draw","_malloc","_free"]' \
+    '-sEXPORTED_RUNTIME_METHODS=["HEAPU8"]' \
+    host-probe.o @angle-objects.rsp "$emdawn_out/src/emdawnwebgpu/libemdawnwebgpu_c.a" \
+    --js-library="$emdawn_gen/library_webgpu_enum_tables.js" \
+    --js-library="$emdawn_gen/library_webgpu_generated_sig_info.js" \
+    --js-library="$emdawn_gen/library_webgpu_generated_struct_info.js" \
+    --js-library="$angle/third_party/dawn/third_party/emdawnwebgpu/pkg/webgpu/src/library_webgpu.js" \
+    -o "$output/angle-webgpu.mjs"
+cp -- "$android_dir/angle-webgpu/probe.html" "$output/probe.html"

@@ -4,6 +4,7 @@
 #include <GLES2/gl2.h>
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -23,7 +24,11 @@ static GLuint compile_shader(GLenum type, const char* source) {
     return 0;
 }
 
-static bool draw_triangle(void) {
+static GLfloat channel(uint32_t rgba, unsigned shift) {
+    return (GLfloat)((rgba >> shift) & 255) / 255.f;
+}
+
+static bool draw_triangle(uint32_t foreground, uint32_t background, uint8_t pixels[8]) {
     GLuint texture, framebuffer;
     glGenTextures(1, &texture);
     glBindTexture(GL_TEXTURE_2D, texture);
@@ -37,7 +42,7 @@ static bool draw_triangle(void) {
     }
 
     const char* vertex = "attribute vec2 xy; void main() { gl_Position = vec4(xy, 0., 1.); }";
-    const char* fragment = "precision mediump float; void main() { gl_FragColor = vec4(1., 0., 0., 1.); }";
+    const char* fragment = "precision mediump float; uniform vec4 color; void main() { gl_FragColor = color; }";
     GLuint vs = compile_shader(GL_VERTEX_SHADER, vertex);
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment);
     if (!vs || !fs)
@@ -63,26 +68,25 @@ static bool draw_triangle(void) {
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
     glUseProgram(program);
+    glUniform4f(glGetUniformLocation(program, "color"), channel(foreground, 0), channel(foreground, 8),
+                channel(foreground, 16), channel(foreground, 24));
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glViewport(0, 0, 16, 16);
-    glClearColor(0.f, 0.f, 1.f, 1.f);
+    glClearColor(channel(background, 0), channel(background, 8), channel(background, 16), channel(background, 24));
     glClear(GL_COLOR_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
-    GLubyte center[4] = {0}, corner[4] = {0};
-    glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, center);
-    glReadPixels(0, 15, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, corner);
+    memset(pixels, 0, 8);
+    glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glReadPixels(0, 15, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels + 4);
     GLenum error = glGetError();
-    printf("center=%u,%u,%u,%u corner=%u,%u,%u,%u gl_error=0x%x\n", center[0], center[1], center[2], center[3],
-           corner[0], corner[1], corner[2], corner[3], error);
-
-    static const GLubyte red[] = {255, 0, 0, 255};
-    static const GLubyte blue[] = {0, 0, 255, 255};
-    return error == GL_NO_ERROR && !memcmp(center, red, sizeof(red)) && !memcmp(corner, blue, sizeof(blue));
+    printf("center=%u,%u,%u,%u corner=%u,%u,%u,%u gl_error=0x%x\n", pixels[0], pixels[1], pixels[2], pixels[3],
+           pixels[4], pixels[5], pixels[6], pixels[7], error);
+    return error == GL_NO_ERROR;
 }
 
-int main(void) {
+int podish_angle_webgpu_draw(uint32_t foreground, uint32_t background, uint8_t pixels[8]) {
     const EGLAttrib display_attributes[] = {
         EGL_PLATFORM_ANGLE_TYPE_ANGLE,
         EGL_PLATFORM_ANGLE_TYPE_WEBGPU_ANGLE,
@@ -103,14 +107,15 @@ int main(void) {
         8,
         EGL_NONE,
     };
-    const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_CONTEXT_OPENGL_BACKWARDS_COMPATIBLE_ANGLE,
+                                         EGL_FALSE, EGL_NONE};
     EGLDisplay display = eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, NULL, display_attributes);
     if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL)) {
         fprintf(stderr, "ANGLE WebGPU display initialization failed: 0x%x\n", eglGetError());
         return 1;
     }
 
-    int result = 1;
+    int result = 2;
     EGLConfig config;
     EGLint configs;
     EGLContext context = EGL_NO_CONTEXT;
@@ -121,8 +126,11 @@ int main(void) {
         fprintf(stderr, "ANGLE WebGPU GLES2 surfaceless context setup failed: 0x%x\n", eglGetError());
     } else {
         const char* renderer = (const char*)glGetString(GL_RENDERER);
-        printf("GL_RENDERER=%s\n", renderer ? renderer : "(unavailable)");
-        if (renderer && strstr(renderer, "WebGPU") && draw_triangle())
+        const char* version = (const char*)glGetString(GL_VERSION);
+        printf("GL_RENDERER=%s\nGL_VERSION=%s\n", renderer ? renderer : "(unavailable)",
+               version ? version : "(unavailable)");
+        if (renderer && strstr(renderer, "WebGPU") && version && !strncmp(version, "OpenGL ES 2.0", 13) &&
+            draw_triangle(foreground, background, pixels))
             result = 0;
     }
 
@@ -131,4 +139,11 @@ int main(void) {
         eglDestroyContext(display, context);
     eglTerminate(display);
     return result;
+}
+
+int main(void) {
+    uint8_t pixels[8];
+    static const uint8_t expected[] = {255, 0, 0, 255, 0, 0, 255, 255};
+    int result = podish_angle_webgpu_draw(0xff0000ff, 0xffff0000, pixels);
+    return result ? result : (memcmp(pixels, expected, sizeof(expected)) != 0);
 }
