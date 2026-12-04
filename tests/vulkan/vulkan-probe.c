@@ -1,15 +1,17 @@
-#include <fcntl.h>
-#include <libdrm/virtgpu_drm.h>
-#include <linux/sync_file.h>
-#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vulkan/vulkan.h>
+
+#ifndef __ANDROID__
+#include <fcntl.h>
+#include <libdrm/virtgpu_drm.h>
+#include <linux/sync_file.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
-#include <vulkan/vulkan.h>
 #include <xf86drm.h>
 
 #define RENDER_NODE "/dev/dri/renderD129"
@@ -22,6 +24,7 @@ enum {
     VIRTGPU_QUERY_CONTEXT_INIT = 6,
     VIRTGPU_QUERY_SUPPORTED_CAPSETS = 7,
 };
+#endif
 
 static void require(bool ok, const char* message) {
     if (!ok) {
@@ -39,6 +42,7 @@ static void require(bool ok, const char* message) {
         }                                                                                                              \
     } while (0)
 
+#ifndef __ANDROID__
 static void check_render_node(void) {
     drmDevicePtr nodes[16];
     int count = drmGetDevices2(0, nodes, sizeof(nodes) / sizeof(nodes[0]));
@@ -79,6 +83,7 @@ static void check_render_node(void) {
     close(fd);
     puts("virtio_gpu render node and Venus capset discovered");
 }
+#endif
 
 static VkPhysicalDevice get_venus_device(VkInstance instance) {
     uint32_t count = 0;
@@ -124,18 +129,18 @@ static uint32_t graphics_queue_family(VkPhysicalDevice physical) {
     return family;
 }
 
-static uint32_t host_memory_type(VkPhysicalDevice physical, uint32_t types) {
+static uint32_t memory_type(VkPhysicalDevice physical, uint32_t types, VkMemoryPropertyFlags required) {
     VkPhysicalDeviceMemoryProperties mem;
     vkGetPhysicalDeviceMemoryProperties(physical, &mem);
-    const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     for (uint32_t i = 0; i < mem.memoryTypeCount; i++) {
         if ((types & (1u << i)) && (mem.memoryTypes[i].propertyFlags & required) == required)
             return i;
     }
-    require(false, "could not find a host-visible coherent Vulkan memory type");
+    require(false, "could not find a compatible Vulkan memory type");
     return 0;
 }
 
+#ifndef __ANDROID__
 static void check_sync_file(VkDevice device, VkSemaphore semaphore) {
     PFN_vkGetSemaphoreFdKHR get_fd = (PFN_vkGetSemaphoreFdKHR)vkGetDeviceProcAddr(device, "vkGetSemaphoreFdKHR");
     require(get_fd != NULL, "vkGetSemaphoreFdKHR is unavailable");
@@ -197,7 +202,8 @@ static void check_queue(VkPhysicalDevice physical) {
     VkMemoryAllocateInfo alloc_info = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size,
-        .memoryTypeIndex = host_memory_type(physical, req.memoryTypeBits),
+        .memoryTypeIndex = memory_type(physical, req.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
     };
     VkDeviceMemory memory;
     VK_CHECK(vkAllocateMemory(device, &alloc_info, NULL, &memory));
@@ -273,9 +279,175 @@ static void check_queue(VkPhysicalDevice physical) {
     vkFreeMemory(device, memory, NULL);
     vkDestroyDevice(device, NULL);
 }
+#else
+static VkDeviceMemory allocate_memory(VkPhysicalDevice physical, VkDevice device, const VkMemoryRequirements* req,
+                                      VkMemoryPropertyFlags flags) {
+    VkMemoryAllocateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req->size,
+        .memoryTypeIndex = memory_type(physical, req->memoryTypeBits, flags),
+    };
+    VkDeviceMemory memory;
+    VK_CHECK(vkAllocateMemory(device, &info, NULL, &memory));
+    return memory;
+}
+
+static void check_queue(VkPhysicalDevice physical) {
+    enum { WIDTH = 17, HEIGHT = 13, LAYERS = 2, PIXEL_SIZE = 4, BUFFER_SIZE = WIDTH * HEIGHT * LAYERS * PIXEL_SIZE };
+    const uint8_t expected[LAYERS][PIXEL_SIZE] = {{255, 0, 255, 255}, {0, 255, 0, 255}};
+    const uint32_t family = graphics_queue_family(physical);
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = family,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    VkDeviceCreateInfo device_info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue_info,
+    };
+    VkDevice device;
+    VK_CHECK(vkCreateDevice(physical, &device_info, NULL, &device));
+    VkQueue queue;
+    vkGetDeviceQueue(device, family, 0, &queue);
+
+    VkImageCreateInfo image_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {WIDTH, HEIGHT, 1},
+        .mipLevels = 1,
+        .arrayLayers = LAYERS,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    };
+    VkImage image;
+    VK_CHECK(vkCreateImage(device, &image_info, NULL, &image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(device, image, &req);
+    VkDeviceMemory image_memory = allocate_memory(physical, device, &req, 0);
+    VK_CHECK(vkBindImageMemory(device, image, image_memory, 0));
+
+    VkBufferCreateInfo buffer_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = BUFFER_SIZE,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    };
+    VkBuffer buffer;
+    VK_CHECK(vkCreateBuffer(device, &buffer_info, NULL, &buffer));
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    VkDeviceMemory buffer_memory = allocate_memory(
+        physical, device, &req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VK_CHECK(vkBindBufferMemory(device, buffer, buffer_memory, 0));
+    void* mapping;
+    VK_CHECK(vkMapMemory(device, buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapping));
+    memset(mapping, 0, BUFFER_SIZE);
+
+    VkCommandPoolCreateInfo pool_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = family,
+    };
+    VkCommandPool pool;
+    VK_CHECK(vkCreateCommandPool(device, &pool_info, NULL, &pool));
+    VkCommandBufferAllocateInfo cmd_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer cmd;
+    VK_CHECK(vkAllocateCommandBuffers(device, &cmd_info, &cmd));
+    VkCommandBufferBeginInfo begin = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vkBeginCommandBuffer(cmd, &begin));
+    VkImageMemoryBarrier image_barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = LAYERS},
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &image_barrier);
+    for (uint32_t layer = 0; layer < LAYERS; layer++) {
+        VkClearColorValue color;
+        for (uint32_t channel = 0; channel < PIXEL_SIZE; channel++)
+            color.float32[channel] = expected[layer][channel] / 255.0f;
+        VkImageSubresourceRange range = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .baseArrayLayer = layer,
+            .layerCount = 1,
+        };
+        vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+    }
+    image_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    image_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    image_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    image_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &image_barrier);
+    VkBufferImageCopy region = {
+        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = LAYERS},
+        .imageExtent = {WIDTH, HEIGHT, 1},
+    };
+    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+    VkMemoryBarrier readback = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &readback, 0, NULL, 0,
+                         NULL);
+    VK_CHECK(vkEndCommandBuffer(cmd));
+
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    VK_CHECK(vkCreateFence(device, &fence_info, NULL, &fence));
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+    VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ull));
+
+    const uint8_t* pixels = mapping;
+    for (uint32_t pixel = 0; pixel < WIDTH * HEIGHT * LAYERS; pixel++) {
+        const uint8_t* color = expected[pixel / (WIDTH * HEIGHT)];
+        const uint8_t* actual = pixels + (size_t)pixel * PIXEL_SIZE;
+        if (memcmp(actual, color, PIXEL_SIZE) != 0) {
+            fprintf(stderr, "offscreen pixel %u: got %02x%02x%02x%02x, expected %02x%02x%02x%02x\n", pixel, actual[0],
+                    actual[1], actual[2], actual[3], color[0], color[1], color[2], color[3]);
+            exit(1);
+        }
+    }
+    printf("Android Vulkan offscreen readback passed: %ux%u, %u layers, %u verified RGBA bytes\n", WIDTH, HEIGHT,
+           LAYERS, BUFFER_SIZE);
+
+    vkDestroyFence(device, fence, NULL);
+    vkDestroyCommandPool(device, pool, NULL);
+    vkUnmapMemory(device, buffer_memory);
+    vkDestroyBuffer(device, buffer, NULL);
+    vkFreeMemory(device, buffer_memory, NULL);
+    vkDestroyImage(device, image, NULL);
+    vkFreeMemory(device, image_memory, NULL);
+    vkDestroyDevice(device, NULL);
+}
+#endif
 
 int main(void) {
+#ifndef __ANDROID__
     check_render_node();
+#endif
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2};
     VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkInstance instance;
