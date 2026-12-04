@@ -267,6 +267,24 @@ void CheckVectorInstructions() {
         1);
 }
 
+void CheckScalarFloatBits() {
+    CheckVectorSequence(
+        {
+            0x1e260141, // FMOV W1, S10
+            0x9e660163, // FMOV X3, D11
+            0x1e270020, // FMOV S0, W1
+            0x9e670062, // FMOV D2, X3
+            0x1e204000, // FMOV S0, S0
+            0x1e604042, // FMOV D2, D2
+            0x1e20c046, // FABS S6, S2
+            0x1e614047, // FNEG D7, D2
+            0x1e3d1008, // FMOV S8, #-0.75
+            0x1e6e1009, // FMOV D9, #1.0
+            0x9e66013f, // FMOV XZR, D9
+        },
+        11);
+}
+
 void CheckVectorSelfLoop() {
     Machine jit{"JitMode=region\0JitHotThreshold=1\0"sv};
     Machine ref{Off};
@@ -741,6 +759,7 @@ int main() {
     CheckIntegerInstructions();
     CheckFlagLiveness();
     CheckVectorInstructions();
+    CheckScalarFloatBits();
     CheckVectorSelfLoop();
     CheckBudgetAndInvalidation();
     CheckCachedSelfLoop();

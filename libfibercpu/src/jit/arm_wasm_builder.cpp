@@ -12,6 +12,7 @@
 #include "aarch64/builder_primitives.h"
 #include "aarch64/decoder.h"
 #include "aarch64/flag_liveness.h"
+#include "aarch64/floating.h"
 #include "aarch64/register_decoder.h"
 #include "jit/arm_direct_jit.h"
 #include "jit/wasm_builder.h"
@@ -377,6 +378,73 @@ class BlockEmitter {
 
     static Value Gpr(unsigned reg, bool sp = false) {
         return reg == 31 && !sp ? Constant(0) : Value{Value::Kind::Register, reg};
+    }
+
+    static bool CanEmitFloatBits(const DecodedInstruction& op) {
+        switch (DecodeFloatFamily(op.word)) {
+            case FloatFamily::Immediate:
+            case FloatFamily::MoveFromVector:
+            case FloatFamily::MoveToVector:
+                return true;
+            case FloatFamily::Unary:
+                return Field(op.word, 15, 6) <= 2;
+            default:
+                return false;
+        }
+    }
+
+    void PushFloatBits(unsigned reg, unsigned width) {
+        PushVector(reg);
+        if (width == 32) {
+            w_.I32x4ExtractLane(0);
+            w_.I64ExtendI32U();
+        } else {
+            w_.I64x2ExtractLane(0);
+        }
+    }
+
+    void FloatBits(const DecodedInstruction& op) {
+        // FMOV, FABS and FNEG transform bits without consulting FPCR or FPSR.
+        const unsigned width = Field(op.word, 22, 2) == 0 ? 32 : 64;
+        const auto family = DecodeFloatFamily(op.word);
+        if (family == FloatFamily::MoveFromVector) {
+            if (op.rd != 31) {
+                PushFloatBits(op.rn, width);
+                WriteRegister(op.rd);
+            }
+            return;
+        }
+
+        w_.V128ConstZero();
+        switch (family) {
+            case FloatFamily::Immediate:
+                w_.I64ConstU(FPImmediate(width, Field(op.word, 13, 8)));
+                break;
+            case FloatFamily::MoveToVector:
+                if (width == 32) {
+                    Push32(Gpr(op.rn));
+                    w_.I64ExtendI32U();
+                } else {
+                    Push64(Gpr(op.rn));
+                }
+                break;
+            case FloatFamily::Unary: {
+                PushFloatBits(op.rn, width);
+                const auto operation = Field(op.word, 15, 6);
+                if (operation == 1) {
+                    w_.I64ConstU(~FPBits(width).sign);
+                    w_.I64And();
+                } else if (operation == 2) {
+                    w_.I64ConstU(FPBits(width).sign);
+                    w_.I64Xor();
+                }
+                break;
+            }
+            default:
+                __builtin_unreachable();
+        }
+        w_.I64x2ReplaceLane(0);
+        WriteVector(op.rd);
     }
 
     static bool CanEmitVector(const DecodedInstruction& op) {
@@ -1064,6 +1132,8 @@ class BlockEmitter {
     static void Emit(Builder& b, bool dead_flags) {
         if constexpr (kind == Kind::Vector) {
             b.e.Vector(b.op);
+        } else if constexpr (kind == Kind::ScalarFloat) {
+            b.e.FloatBits(b.op);
         } else if constexpr (HasBuilderControl(kind)) {
             BuildControl<kind>(b);
         } else if constexpr (HasBuilderMemory(kind)) {
@@ -1125,6 +1195,8 @@ class BlockEmitter {
                 return &Emit<Kind::TestBranch>;
             case Kind::Vector:
                 return CanEmitVector(op) ? &Emit<Kind::Vector> : nullptr;
+            case Kind::ScalarFloat:
+                return CanEmitFloatBits(op) ? &Emit<Kind::ScalarFloat> : nullptr;
             case Kind::LoadStoreImmediate:
                 return CanEmitMemory(op) ? &Emit<Kind::LoadStoreImmediate> : nullptr;
             case Kind::LoadStoreRegister:
