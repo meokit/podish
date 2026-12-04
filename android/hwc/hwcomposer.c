@@ -1,0 +1,301 @@
+/* Android 13 HWC1 display bridge for ReDroid's HWC2-on-1 service. */
+#define _GNU_SOURCE
+#include "wayland.h"
+
+#include <android/log.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <hardware/gralloc.h>
+#include <hardware/hwcomposer.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
+
+#define LOG_TAG "PodishWaylandHwc"
+#define PGR1 0x50475231
+#define DEFAULT_GRALLOC_MAGIC 0x3141592
+#define DRM_FOURCC(a, b, c, d) ((a) | ((b) << 8) | ((c) << 16) | ((d) << 24))
+
+struct target {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;
+    bool prime;
+    int fd;
+    uint32_t offset;
+    uint32_t mapped_size;
+};
+
+static void* stock_library;
+static hwc_composer_device_1_t* stock_device;
+static int (*stock_prepare)(hwc_composer_device_1_t*, size_t, hwc_display_contents_1_t**);
+static int (*stock_set)(hwc_composer_device_1_t*, size_t, hwc_display_contents_1_t**);
+static int (*stock_close)(hw_device_t*);
+static const gralloc_module_t* gralloc;
+static void* gralloc_library;
+static unsigned frame_count;
+
+static const gralloc_module_t* open_gralloc(void) {
+    if (gralloc)
+        return gralloc;
+    char name[PROP_VALUE_MAX] = "redroid";
+    __system_property_get("ro.hardware.gralloc", name);
+    char path[256];
+    snprintf(path, sizeof(path), "/vendor/lib64/hw/gralloc.%s.so", name);
+    gralloc_library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!gralloc_library) {
+        __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "Open %s: %s", path, dlerror());
+        return NULL;
+    }
+    gralloc = dlsym(gralloc_library, HAL_MODULE_INFO_SYM_AS_STR);
+    if (!gralloc || gralloc->common.tag != HARDWARE_MODULE_TAG || !gralloc->lock || !gralloc->unlock) {
+        dlclose(gralloc_library);
+        gralloc_library = NULL;
+        gralloc = NULL;
+    }
+    return gralloc;
+}
+
+static bool target_info(const hwc_layer_1_t* layer, struct target* target) {
+    const native_handle_t* handle = layer->handle;
+    int width = layer->displayFrame.right - layer->displayFrame.left;
+    int height = layer->displayFrame.bottom - layer->displayFrame.top;
+    if (!handle || width <= 0 || height <= 0 || width > 8192 || height > 8192)
+        return false;
+    *target = (struct target){.width = (uint32_t)width,
+                              .height = (uint32_t)height,
+                              .stride = ((uint32_t)width + 1) / 2 * 8,
+                              .format = HAL_PIXEL_FORMAT_RGBA_8888,
+                              .fd = -1};
+    if (handle->numFds == 1 && handle->numInts >= 8 && handle->data[1] == PGR1) {
+        if (handle->data[2] < width || handle->data[3] < height || handle->data[6] < width * 4 || handle->data[7] < 0 ||
+            handle->data[8] <= 0)
+            return false;
+        target->format = (uint32_t)handle->data[4];
+        target->stride = (uint32_t)handle->data[6];
+        target->offset = (uint32_t)handle->data[7];
+        target->fd = handle->data[0];
+        target->mapped_size = (uint32_t)handle->data[8];
+        target->prime = true;
+    } else if (handle->numFds == 1 && handle->numInts >= 4 && handle->data[1] == DEFAULT_GRALLOC_MAGIC &&
+               handle->data[3] > 0 && handle->data[4] >= 0) {
+        target->fd = handle->data[0];
+        target->mapped_size = (uint32_t)handle->data[3];
+        target->offset = (uint32_t)handle->data[4];
+    }
+    return true;
+}
+
+static uint32_t fourcc(uint32_t format) {
+    switch (format) {
+    case HAL_PIXEL_FORMAT_RGBA_8888:
+        return DRM_FOURCC('A', 'B', '2', '4');
+    case HAL_PIXEL_FORMAT_RGBX_8888:
+        return DRM_FOURCC('X', 'B', '2', '4');
+    case HAL_PIXEL_FORMAT_BGRA_8888:
+        return DRM_FOURCC('A', 'R', '2', '4');
+    default:
+        return 0;
+    }
+}
+
+static bool wait_acquire(int fd) {
+    if (fd < 0)
+        return true;
+    struct pollfd fence = {.fd = fd, .events = POLLIN};
+    int rc;
+    do {
+        rc = poll(&fence, 1, 3000);
+    } while (rc < 0 && errno == EINTR);
+    return rc > 0 && (fence.revents & POLLIN);
+}
+
+/* The SHM path detaches the Android buffer's lifetime by making a copy after
+ * its acquire fence. The Wayland buffer may then outlive this HWC set call. */
+static bool present_shm(const hwc_layer_1_t* layer, const struct target* target) {
+    if (!fourcc(target->format) || !wait_acquire(layer->acquireFenceFd))
+        return false;
+    const uint32_t width = target->width;
+    const uint32_t height = target->height;
+    uint32_t dst_stride = width * 4;
+    size_t size = (size_t)dst_stride * height;
+    int fd = memfd_create("podish-android-frame", MFD_CLOEXEC);
+    if (fd < 0)
+        return false;
+    bool ok = false;
+    if (ftruncate(fd, (off_t)size) != 0)
+        goto done;
+    void* dst = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (dst == MAP_FAILED)
+        goto done;
+
+    const void* src = NULL;
+    void* mapping = MAP_FAILED;
+    const gralloc_module_t* module = NULL;
+    if (target->fd >= 0) {
+        uint64_t end = (uint64_t)target->offset + (uint64_t)(height - 1) * target->stride + dst_stride;
+        if (end > target->mapped_size)
+            goto unmap;
+        mapping = mmap(NULL, target->mapped_size, PROT_READ, MAP_SHARED, target->fd, 0);
+        if (mapping != MAP_FAILED)
+            src = (const uint8_t*)mapping + target->offset;
+    } else if ((module = open_gralloc()) != NULL) {
+        void* locked = NULL;
+        int rc =
+            module->lock(module, layer->handle, GRALLOC_USAGE_SW_READ_OFTEN, 0, 0, (int)width, (int)height, &locked);
+        if (!rc)
+            src = locked;
+    }
+    if (!src) {
+        __android_log_print(ANDROID_LOG_WARN, LOG_TAG, "Could not map Android client target");
+        goto unmap;
+    }
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* from = (const uint8_t*)src + (size_t)y * target->stride;
+        uint8_t* to = (uint8_t*)dst + (size_t)y * dst_stride;
+        if (target->format == HAL_PIXEL_FORMAT_BGRA_8888) {
+            memcpy(to, from, dst_stride);
+            continue;
+        }
+        for (uint32_t x = 0; x < width; ++x) {
+            to[x * 4] = from[x * 4 + 2];
+            to[x * 4 + 1] = from[x * 4 + 1];
+            to[x * 4 + 2] = from[x * 4];
+            to[x * 4 + 3] = 0xff;
+        }
+    }
+    if (module)
+        module->unlock(module, layer->handle);
+    if (mapping != MAP_FAILED)
+        munmap(mapping, target->mapped_size);
+    ok = podish_wayland_present_shm(fd, width, height, dst_stride);
+
+unmap:
+    munmap(dst, size);
+done:
+    close(fd);
+    return ok;
+}
+
+static int prepare(hwc_composer_device_1_t* device, size_t count, hwc_display_contents_1_t** displays) {
+    int rc = stock_prepare(device, count, displays);
+    hwc_display_contents_1_t* display = count > 0 ? displays[HWC_DISPLAY_PRIMARY] : NULL;
+    if (!rc && display) {
+        for (size_t i = 0; i < display->numHwLayers; ++i) {
+            hwc_layer_1_t* layer = &display->hwLayers[i];
+            if (layer->compositionType != HWC_FRAMEBUFFER_TARGET)
+                layer->compositionType = HWC_FRAMEBUFFER;
+        }
+    }
+    return rc;
+}
+
+static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_contents_1_t** displays) {
+    hwc_display_contents_1_t* display = count > 0 ? displays[HWC_DISPLAY_PRIMARY] : NULL;
+    int release = -1;
+    bool submitted = false;
+    if (display && display->numHwLayers > 0) {
+        hwc_layer_1_t* target_layer = &display->hwLayers[display->numHwLayers - 1];
+        struct target target;
+        if (target_layer->compositionType == HWC_FRAMEBUFFER_TARGET && target_info(target_layer, &target) &&
+            podish_wayland_ready()) {
+            uint32_t format = fourcc(target.format);
+            if (target.prime && format && podish_wayland_has_dmabuf()) {
+                release = podish_wayland_present_dmabuf(target.fd, target.width, target.height, target.stride,
+                                                        target.offset, format, target_layer->acquireFenceFd);
+                if (release >= 0) {
+                    if (target_layer->acquireFenceFd >= 0)
+                        close(target_layer->acquireFenceFd);
+                    // The guest fd already went to the Wayland consumer.
+                    target_layer->acquireFenceFd = -1;
+                    submitted = true;
+                }
+            }
+            if (!submitted)
+                submitted = present_shm(target_layer, &target);
+            if (submitted && (++frame_count == 1 || frame_count % 120 == 0))
+                __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Presented Android frame %u via %s %ux%u", frame_count,
+                                    release >= 0 ? "dma-buf" : "wl_shm", target.width, target.height);
+        }
+    }
+    int rc = stock_set(device, count, displays);
+    if (release >= 0) {
+        if (display->retireFenceFd >= 0)
+            close(display->retireFenceFd);
+        // The stock HWC2-on-1 adapter uses the display retire fence for the client target.
+        display->retireFenceFd = release;
+    }
+    return rc;
+}
+
+static int device_close(hw_device_t* device) {
+    podish_wayland_close();
+    if (gralloc_library)
+        dlclose(gralloc_library);
+    gralloc_library = NULL;
+    gralloc = NULL;
+    int rc = stock_close(device);
+    stock_device = NULL;
+    if (stock_library)
+        dlclose(stock_library);
+    stock_library = NULL;
+    return rc;
+}
+
+static int device_open(const hw_module_t* module, const char* id, hw_device_t** device) {
+    (void)module;
+    if (stock_device)
+        return -EBUSY;
+    stock_library = dlopen("/vendor/lib64/hw/hwcomposer.redroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (!stock_library)
+        return -ENOENT;
+    const hw_module_t* stock_module = dlsym(stock_library, HAL_MODULE_INFO_SYM_AS_STR);
+    if (!stock_module || !stock_module->methods || !stock_module->methods->open) {
+        dlclose(stock_library);
+        stock_library = NULL;
+        return -EINVAL;
+    }
+    int rc = stock_module->methods->open(stock_module, id, device);
+    if (rc) {
+        dlclose(stock_library);
+        stock_library = NULL;
+        return rc;
+    }
+    uint32_t version = (*device)->version;
+    __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Opened ReDroid HWC version %#x", version);
+    if ((version >> 24) != 1 || ((version >> 16) & 0xff) < 1) {
+        (*device)->close(*device);
+        dlclose(stock_library);
+        stock_library = NULL;
+        return -ENOTSUP;
+    }
+    stock_device = (hwc_composer_device_1_t*)*device;
+    stock_prepare = stock_device->prepare;
+    stock_set = stock_device->set;
+    stock_close = stock_device->common.close;
+    stock_device->prepare = prepare;
+    stock_device->set = present;
+    stock_device->common.close = device_close;
+    return 0;
+}
+
+static hw_module_methods_t methods = {.open = device_open};
+
+__attribute__((visibility("default"))) hwc_module_t HAL_MODULE_INFO_SYM = {
+    .common =
+        {
+            .tag = HARDWARE_MODULE_TAG,
+            .module_api_version = HWC_MODULE_API_VERSION_0_1,
+            .hal_api_version = HARDWARE_HAL_API_VERSION,
+            .id = HWC_HARDWARE_MODULE_ID,
+            .name = "Podish Wayland Hardware Composer",
+            .author = "Podish",
+            .methods = &methods,
+        },
+};
