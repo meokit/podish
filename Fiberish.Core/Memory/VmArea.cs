@@ -159,25 +159,11 @@ public class VmArea
         return true;
     }
 
-    public VmArea Clone() => Clone(null);
-
-    internal VmArea Clone(Dictionary<AnonVma, AnonVma>? forkedAnons)
+    public VmArea Clone()
     {
         VmMapping?.AddRef();
         // Private pages are shared page-for-page across fork and split lazily on the next write.
-        AnonVma? privateObj = null;
-        if (VmAnonVma is { } originalAnon)
-        {
-            if (forkedAnons != null && forkedAnons.TryGetValue(originalAnon, out privateObj))
-            {
-                privateObj.AddRef();
-            }
-            else
-            {
-                privateObj = originalAnon.CloneForFork();
-                forkedAnons?.Add(originalAnon, privateObj);
-            }
-        }
+        var privateObj = VmAnonVma?.CloneForFork();
         var clonedFileMapping = FileMapping?.AddRef();
 
         return new VmArea

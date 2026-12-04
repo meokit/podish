@@ -1558,8 +1558,6 @@ public partial class VMAManager
         skippedDontForkRanges = [];
         var newMM = new VMAManager(MemoryContext);
         newMM.Layout = Layout?.Clone();
-        // Protection changes can split several VMAs from one anonymous mapping.
-        var forkedAnons = new Dictionary<AnonVma, AnonVma>();
         foreach (var vma in _vmas)
         {
             if (vma.DontFork)
@@ -1586,7 +1584,7 @@ public partial class VMAManager
                 continue;
             }
 
-            var cloned = vma.Clone(forkedAnons);
+            var cloned = vma.Clone();
             cloned.Flags &= ~MapFlags.Locked;
             cloned.LockOnFault = false;
             newMM._vmas.Add(cloned);

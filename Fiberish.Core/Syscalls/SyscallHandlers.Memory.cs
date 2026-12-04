@@ -861,7 +861,7 @@ public partial class SyscallManager
             var next = vmas[i];
             if (next.FileMapping != null || next.HasSyntheticZeroRange ||
                 !ReferenceEquals(previous.VmMapping, next.VmMapping) ||
-                !ReferenceEquals(previous.VmAnonVma, next.VmAnonVma) ||
+                !ReferenceEquals(previous.VmAnonVma?.ForkOrigin, next.VmAnonVma?.ForkOrigin) ||
                 previous.VmPgoff + previous.Length / LinuxConstants.PageSize != next.VmPgoff ||
                 previous.Perms != next.Perms || previous.Flags != next.Flags || previous.Name != next.Name ||
                 previous.DontFork != next.DontFork || previous.WipeOnFork != next.WipeOnFork ||

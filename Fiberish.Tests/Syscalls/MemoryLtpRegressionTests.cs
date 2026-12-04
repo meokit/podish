@@ -2,6 +2,7 @@ using System.Reflection;
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
+using Fiberish.Syscalls;
 using Fiberish.VFS;
 using Xunit;
 
@@ -352,16 +353,24 @@ public sealed partial class LtpRegressionTests
 
         using var childCpu = env.Engine.Clone(false);
         var childMemory = env.Vma.Clone();
+        var childSyscalls = new SyscallManager(childCpu, childMemory, 0);
         try
         {
-            var left = childMemory.FindVmArea(MemoryBase)!.VmAnonVma;
-            var right = childMemory.FindVmArea(MemoryBase + Page)!.VmAnonVma;
-            Assert.NotNull(left);
-            Assert.Same(left, right);
-            Assert.NotSame(env.Vma.FindVmArea(MemoryBase)!.VmAnonVma, left);
+            childMemory.RebuildPageBindingsFromNative(childCpu, childMemory.VMAs);
+            childCpu.PageFaultResolver = (fault, write) => childMemory.HandleFault(fault, write, childCpu);
+            var mremap = typeof(SyscallManager).GetMethod("SysMremap", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.Equal(MemoryTarget, (uint)await (ValueTask<int>)mremap.Invoke(childSyscalls,
+                [childCpu, MemoryBase, 2 * Page, 4 * Page, 3u, MemoryTarget, 0u])!);
+            var bytes = new byte[1];
+            Assert.True(childCpu.CopyFromUser(MemoryTarget, bytes));
+            Assert.Equal(0x41, bytes[0]);
+            Assert.True(childCpu.CopyFromUser(MemoryTarget + Page, bytes));
+            Assert.Equal(0x42, bytes[0]);
+            Assert.Null(childMemory.FindVmArea(MemoryBase));
         }
         finally
         {
+            childSyscalls.Close();
             childMemory.Clear(childCpu);
         }
 
