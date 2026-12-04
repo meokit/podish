@@ -65,6 +65,7 @@ public sealed class ContainerRunRequest
     public FramebufferDevice? Framebuffer { get; init; }
     public bool EnableGles { get; init; }
     public bool EnableKmsDrm { get; init; }
+    public bool UseGuestKmsLibraries { get; init; }
     public bool EnableAndroidBinder { get; init; }
     public string? VenusRendererPath { get; init; }
     public KmsEglWindow? KmsWindow { get; init; }
@@ -430,7 +431,7 @@ public sealed class ContainerRuntimeService
                 gles = ContainerGraphics.Mount(runtime.Syscalls, scheduler, request.Framebuffer, request.KmsInput,
                     request.EnableGles, request.EnableKmsDrm, request.KmsWindow, request.CompositorScanout,
                     request.CompositorTextures, _logger, request.AngleLibraryDirectory, request.GlesGuestLibraryDirectory,
-                    venus);
+                    venus, request.UseGuestKmsLibraries);
             }
 
             try
@@ -517,7 +518,7 @@ public sealed class ContainerRuntimeService
             if (request.KmsWindow != null || request.CompositorTextures != null)
                 autoEnvs.Add("PODISH_KMSDRM=1");
 
-            if (request.EnableGles || request.EnableKmsDrm)
+            if (request.EnableGles || (request.EnableKmsDrm && !request.UseGuestKmsLibraries))
             {
                 const string prefix = "LD_LIBRARY_PATH=";
                 var previous = request.GuestEnvs.LastOrDefault(env => env.StartsWith(prefix, StringComparison.Ordinal));

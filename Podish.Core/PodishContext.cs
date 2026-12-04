@@ -45,6 +45,7 @@ public sealed class PodishRunSpec
     public bool Fbdev { get; init; }
     public bool Gles { get; init; }
     public bool KmsDrm { get; init; }
+    public bool UseGuestKmsLibraries { get; init; }
     public bool AndroidBinder { get; init; }
     public string? VenusRendererPath { get; init; }
     public int FbdevWidth { get; init; } = 640;
@@ -541,6 +542,7 @@ public sealed class PodishContext : IDisposable
             Fbdev = spec.Fbdev,
             Gles = spec.Gles,
             KmsDrm = spec.KmsDrm,
+            UseGuestKmsLibraries = spec.UseGuestKmsLibraries,
             AndroidBinder = spec.AndroidBinder,
             VenusRendererPath = spec.VenusRendererPath,
             FbdevWidth = spec.FbdevWidth,
@@ -662,6 +664,7 @@ public sealed class PodishContext : IDisposable
             WaylandDesktopHeight = effectiveSpec.WaylandDesktopHeight,
             EnableGles = effectiveSpec.Gles,
             EnableKmsDrm = effectiveSpec.KmsDrm,
+            UseGuestKmsLibraries = effectiveSpec.UseGuestKmsLibraries,
             EnableAndroidBinder = effectiveSpec.AndroidBinder,
             VenusRendererPath = effectiveSpec.VenusRendererPath,
             Framebuffer = effectiveSpec.Fbdev ? new FramebufferDevice(effectiveSpec.FbdevWidth, effectiveSpec.FbdevHeight) : null,

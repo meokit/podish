@@ -40,7 +40,23 @@ struct probe_memory {
     uint8_t capset[256];
 };
 
-int main(void) {
+static int check_version(int fd, struct probe_memory* memory, const char* driver) {
+    memset(&memory->version, 0, sizeof(memory->version));
+    memset(memory->name, 0, sizeof(memory->name));
+    memory->version.name_length = sizeof(memory->name);
+    memory->version.name = memory->name;
+    if (ioctl(fd, _IOWR('d', 0, struct drm_version), &memory->version) < 0) {
+        perror("DRM_IOCTL_VERSION");
+        return 1;
+    }
+    if (memory->version.name_length != strlen(driver) || strcmp(memory->name, driver) != 0) {
+        fputs("unexpected DRM driver name\n", stderr);
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
 #if UINTPTR_MAX > UINT32_MAX
     // Place both the ioctl arguments and their embedded pointers above 4 GiB.
     struct probe_memory* memory = mmap((void*)0x100100000ULL, 4096, PROT_READ | PROT_WRITE,
@@ -60,16 +76,8 @@ int main(void) {
         return 1;
     }
 
-    memory->version.name_length = sizeof(memory->name);
-    memory->version.name = memory->name;
-    if (ioctl(fd, _IOWR('d', 0, struct drm_version), &memory->version) < 0) {
-        perror("DRM_IOCTL_VERSION");
+    if (check_version(fd, memory, "virtio_gpu") != 0)
         return 1;
-    }
-    if (memory->version.name_length != strlen("virtio_gpu") || strcmp(memory->name, "virtio_gpu") != 0) {
-        fputs("unexpected DRM driver name\n", stderr);
-        return 1;
-    }
 
     const uint32_t venus_capset = 4;
     memory->parameter.param = 7;
@@ -92,6 +100,16 @@ int main(void) {
     }
 
     close(fd);
+    if (argc == 2 && strcmp(argv[1], "--kms") == 0) {
+        fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            perror("open card0");
+            return 1;
+        }
+        if (check_version(fd, memory, "podish") != 0)
+            return 1;
+        close(fd);
+    }
 #if UINTPTR_MAX > UINT32_MAX
     munmap(memory, 4096);
 #endif

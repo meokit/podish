@@ -14,7 +14,7 @@ internal static class ContainerGraphics
         FramebufferDevice? framebuffer, VirtualConsoleInput? kmsInput, bool gles, bool kmsDrm,
         KmsEglWindow? kmsWindow, VirtualDrmScanout? compositorScanout, KmsEglOutput? compositorTextures, ILogger logger,
         string? angleDirectory = null, string? guestDirectory = null,
-        VenusRenderer? venus = null)
+        VenusRenderer? venus = null, bool useGuestKmsLibraries = false)
     {
         if (gles && OperatingSystem.IsBrowser())
             throw new ContainerConfigurationException("ANGLE GLES is not available in browser WebAssembly.");
@@ -31,8 +31,8 @@ internal static class ContainerGraphics
 
         try
         {
-            if (gles || kmsDrm)
-                MountGuestLibraries(syscalls, guest, gles, kmsDrm || compositorTextures != null);
+            if (gles || (kmsDrm && !useGuestKmsLibraries))
+                MountGuestLibraries(syscalls, guest, gles, !useGuestKmsLibraries && (kmsDrm || compositorTextures != null));
 
             var device = gles ? new AngleDevice(Path.GetFullPath(angle!), framebuffer, kmsWindow, logger, compositorTextures) : null;
             try
