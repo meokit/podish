@@ -1220,6 +1220,12 @@ file sealed class ProcSysRootInode : Inode
             created = CreateFile(dir, childName, _ => $"{state.MaxUserWatches}\n", 0x1A4,
                 (ctx, data, _) => HandleInotifySysctlWrite(ctx, data, v => state.MaxUserWatches = v, 1, int.MaxValue));
         }
+        else if (_kind == ProcSysKind.Kernel && name.SequenceEqual("kptr_restrict"u8))
+        {
+            var state = _sb.MemoryContext;
+            created = CreateFile(dir, childName, _ => $"{state.KptrRestrict}\n", 0x1A4,
+                (ctx, data, _) => HandleSysctlWrite(ctx, data, 0, 2, value => state.KptrRestrict = value));
+        }
         else if (_kind == ProcSysKind.Kernel && name.SequenceEqual("core_pattern"u8))
             created = CreateFile(dir, childName, _ => "core\n");
         else if (_kind == ProcSysKind.Root && name.SequenceEqual("net"u8))
@@ -1389,6 +1395,7 @@ file sealed class ProcSysRootInode : Inode
                 break;
             case ProcSysKind.Kernel:
                 entries.Add(new DirectoryEntry { Name = "core_pattern", Ino = 0, Type = InodeType.File });
+                entries.Add(new DirectoryEntry { Name = "kptr_restrict", Ino = 0, Type = InodeType.File });
                 entries.Add(new DirectoryEntry { Name = "hostname", Ino = 0, Type = InodeType.File });
                 entries.Add(new DirectoryEntry { Name = "osrelease", Ino = 0, Type = InodeType.File });
                 entries.Add(new DirectoryEntry { Name = "ostype", Ino = 0, Type = InodeType.File });

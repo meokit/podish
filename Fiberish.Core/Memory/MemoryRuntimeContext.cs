@@ -72,6 +72,7 @@ public sealed class MemoryRuntimeContext : IDisposable
 
     public ulong? DeterministicAslrSeed { get; set; }
     public int MaxMapCount { get; set; } = 65530;
+    internal int KptrRestrict { get; set; } = 2;
 
     public long MemoryQuotaBytes
     {
