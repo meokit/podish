@@ -204,6 +204,11 @@ internal static partial class BrowserAngleGles
                     if (payload == null)
                         return -(int)Errno.EFAULT;
                     break;
+                case 66: // glBindAttribLocation
+                    payload = ReadString(task, a[2], 4096);
+                    if (payload == null)
+                        return -(int)Errno.EFAULT;
+                    break;
                 case 76: // glBufferData
                     source = a[2];
                     size = source == 0 ? 0 : args[1];
@@ -212,11 +217,11 @@ internal static partial class BrowserAngleGles
                     source = a[3];
                     size = args[2];
                     break;
-                case 92: case 93: case 95: case 97: case 235: // glDelete*
+                case 92: case 93: case 95: case 97: case 235: case 286: // glDelete*
                     source = a[1];
                     size = (long)args[0] * 4;
                     break;
-                case 113: case 115: case 116: case 117: case 236: // glGen*
+                case 113: case 115: case 116: case 117: case 236: case 285: // glGen*
                     destination = a[1];
                     size = (long)args[0] * 4;
                     break;
@@ -270,6 +275,10 @@ internal static partial class BrowserAngleGles
                     break;
                 case 105: case 275: // glDrawElements, glDrawElementsInstanced
                     if (a[3] > uint.MaxValue)
+                        return -(int)Errno.EINVAL;
+                    break;
+                case 207: // glDrawRangeElements
+                    if (a[5] > uint.MaxValue)
                         return -(int)Errno.EINVAL;
                     break;
                 case 169: case 174: // glTexImage2D, glTexSubImage2D

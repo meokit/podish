@@ -6,9 +6,10 @@ import sys
 
 
 POINTER_CALLS = {
-    "glBufferData", "glBufferSubData", "glDeleteBuffers", "glDeleteFramebuffers",
-    "glDeleteRenderbuffers", "glDeleteTextures", "glDeleteVertexArrays", "glDrawElements", "glDrawElementsInstanced",
-    "glGenBuffers", "glGenFramebuffers", "glGenRenderbuffers", "glGenTextures", "glGenVertexArrays",
+    "glBindAttribLocation", "glBufferData", "glBufferSubData", "glDeleteBuffers", "glDeleteFramebuffers",
+    "glDeleteRenderbuffers", "glDeleteSamplers", "glDeleteTextures", "glDeleteVertexArrays",
+    "glDrawElements", "glDrawElementsInstanced", "glDrawRangeElements",
+    "glGenBuffers", "glGenFramebuffers", "glGenRenderbuffers", "glGenSamplers", "glGenTextures", "glGenVertexArrays",
     "glGetActiveAttrib", "glGetActiveUniform", "glGetAttribLocation", "glGetIntegerv", "glGetInternalformativ",
     "glGetProgramInfoLog", "glGetProgramiv", "glGetShaderInfoLog", "glGetShaderiv", "glGetShaderPrecisionFormat",
     "glGetString", "glGetStringi", "glGetUniformLocation", "glShaderSource", "glTexImage2D", "glTexSubImage2D",

@@ -56,6 +56,7 @@ export async function invokeGles(angle, commands, op, args, payload) {
         return 0;
     }
     if (!payload.length) {
+        const indexedDraw = name.startsWith('glDrawElements') || name === 'glDrawRangeElements';
         if (name === 'glShaderSource')
             return -22;
         if (name === 'glBufferData')
@@ -70,8 +71,8 @@ export async function invokeGles(angle, commands, op, args, payload) {
             values[values.length - 1] = 0;
         else if (name.startsWith('glGen') || name.startsWith('glDelete'))
             values[1] = 0;
-        else if (name.startsWith('glVertexAttrib') || name.startsWith('glDrawElements')) {
-            const bufferTarget = name.startsWith('glDrawElements') ? 0x8895 : 0x8894;
+        else if (name === 'glVertexAttribPointer' || name === 'glVertexAttribIPointer' || indexedDraw) {
+            const bufferTarget = indexedDraw ? 0x8895 : 0x8894;
             const address = angle._malloc(4);
             if (!address)
                 return -12;
@@ -124,6 +125,9 @@ export async function invokeGles(angle, commands, op, args, payload) {
             case 'glGetAttribLocation':
             case 'glGetUniformLocation':
                 return await gl(args[0], address);
+            case 'glBindAttribLocation':
+                await gl(args[0], args[1], address);
+                return 0;
             case 'glBufferData':
                 await gl(args[0], args[1], address, args[3]);
                 return 0;
