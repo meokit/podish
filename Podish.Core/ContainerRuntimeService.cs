@@ -386,6 +386,7 @@ public sealed class ContainerRuntimeService
             if (request.EnableAndroidBinder)
             {
                 runtime.Syscalls.RegisterAndroidBinderDevices();
+                runtime.Syscalls.RegisterAndroidDmaHeap();
                 runtime.Syscalls.RegisterGuestKmsg();
             }
 

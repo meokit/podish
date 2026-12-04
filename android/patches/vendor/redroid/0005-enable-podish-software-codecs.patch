@@ -1,0 +1,13 @@
+diff --git a/redroid.common.rc b/redroid.common.rc
+--- a/redroid.common.rc
++++ b/redroid.common.rc
+@@ -60,4 +60,9 @@
++on init && property:ro.boot.podish=1
++    # The Podish Android runtime provides the system DMA heap for Codec2.
++    setprop debug.stagefright.ccodec 4
++
++
+ on init
+     # lxcfs better
+     write /data/.empty 0
+     mount none /data/.empty /proc/vmallocinfo bind

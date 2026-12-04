@@ -512,6 +512,72 @@ public class AArch64SyscallTests
     }
 
     [Fact]
+    public void AndroidDmaHeapAllocatesFixedSizeSharedBuffers()
+    {
+        const uint allocate = 0xc0184800, sync = 0x40086200;
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Sm.MountStandardDev();
+        env.Sm.RegisterAndroidDmaHeap();
+        env.PutString(0x10000, "/dev/dma_heap/system");
+        var heapFd = Invoke(env, 56, AtFdcwd, 0x10000, 0); // openat O_RDONLY
+        Assert.True(heapFd >= 0);
+
+        var request = new byte[24];
+        BinaryPrimitives.WriteUInt64LittleEndian(request, 4097);
+        BinaryPrimitives.WriteUInt32LittleEndian(request.AsSpan(12), (uint)(FileFlags.O_RDWR | FileFlags.O_CLOEXEC));
+        Assert.True(env.Engine.CopyToUser(0x11000, request));
+        Assert.Equal(0, Invoke(env, 29, (ulong)heapFd, allocate, 0x11000));
+        var bufferFd = BinaryPrimitives.ReadUInt32LittleEndian(Read(env, 0x11008, 4));
+        Assert.Equal(1, Invoke(env, 25, bufferFd, 1)); // fcntl F_GETFD
+        Assert.Equal(8192, Invoke(env, 62, bufferFd, 0, 2)); // lseek SEEK_END
+        Assert.True(env.Engine.CopyToUser(0x11000, [1, 0, 0, 0, 0, 0, 0, 0]));
+        Assert.Equal(0, Invoke(env, 29, bufferFd, sync, 0x11000)); // DMA_BUF_SYNC_READ
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 222, 0, 12288, 3, 1, bufferFd, 0));
+
+        var first = Invoke(env, 222, 0, 8192, 3, 1, bufferFd, 0); // mmap MAP_SHARED
+        var second = Invoke(env, 222, 0, 4096, 3, 1, bufferFd, 4096);
+        Assert.True(first > 0 && second > 0);
+        Assert.Equal(0, Invoke(env, 57, bufferFd)); // close
+        Assert.True(env.Engine.CopyToUser((ulong)first + 4096, [31, 54]));
+        Assert.Equal(new byte[] { 31, 54 }, Read(env, (ulong)second, 2));
+        Assert.Equal(0, Invoke(env, 215, (ulong)first, 8192)); // munmap
+        Assert.Equal(0, Invoke(env, 215, (ulong)second, 4096));
+        Assert.Equal(0, Invoke(env, 57, (ulong)heapFd));
+    }
+
+    [Fact]
+    public void AndroidDmaHeapRejectsInvalidRequestsWithoutInstallingDescriptors()
+    {
+        const uint allocate = 0xc0184800;
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Sm.MountStandardDev();
+        env.Sm.RegisterAndroidDmaHeap();
+        env.PutString(0x10000, "/dev/dma_heap/system");
+        var heapFd = Invoke(env, 56, AtFdcwd, 0x10000, 0);
+        Assert.True(heapFd >= 0);
+
+        var request = new byte[24];
+        Assert.True(env.Engine.CopyToUser(0x11000, request));
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 29, (ulong)heapFd, allocate, 0x11000)); // zero length
+        BinaryPrimitives.WriteUInt64LittleEndian(request, 4096);
+        BinaryPrimitives.WriteUInt64LittleEndian(request.AsSpan(16), 1);
+        Assert.True(env.Engine.CopyToUser(0x11000, request));
+        Assert.Equal(-(long)Errno.EINVAL, Invoke(env, 29, (ulong)heapFd, allocate, 0x11000)); // heap flags
+
+        BinaryPrimitives.WriteUInt64LittleEndian(request.AsSpan(16), 0);
+        var readOnlyRequest = Invoke(env, 222, 0, 4096, 3, 0x22, ulong.MaxValue, 0); // anonymous mmap
+        Assert.True(readOnlyRequest > 0);
+        Assert.True(env.Engine.CopyToUser((ulong)readOnlyRequest, request));
+        Assert.Equal(0, Invoke(env, 226, (ulong)readOnlyRequest, 4096, 1)); // mprotect PROT_READ
+        Assert.Equal(-(long)Errno.EFAULT, Invoke(env, 29, (ulong)heapFd, allocate, (ulong)readOnlyRequest));
+        Assert.Null(env.Sm.GetFD((int)heapFd + 1));
+
+        Assert.True(env.Engine.CopyToUser(0x11000, request));
+        Assert.Equal(0, Invoke(env, 29, (ulong)heapFd, allocate, 0x11000));
+        Assert.Equal(heapFd + 1, BinaryPrimitives.ReadUInt32LittleEndian(Read(env, 0x11008, 4)));
+    }
+
+    [Fact]
     public void ProcCpuInfoDescribesTheReadingGuest()
     {
         using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);

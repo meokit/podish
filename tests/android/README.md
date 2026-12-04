@@ -38,6 +38,26 @@ python3 tests/android/boot-smoke.py --rootfs "$rootfs" -- dotnet "$cli"
 
 The upstream export places the flattened runtime package in `/system/apex`, while its `/system/bin/linker64` symlink points into `/apex`. Staging the runtime package makes the interpreter available. The linker configuration step can report missing APEX metadata and still generate the configuration used by this smoke test. The [image build instructions](../../android/README.md) cover the patched image and its normal init path.
 
+## Software Vorbis decoding
+
+Use the patched Android 13 image and set `cc` to the NDK's `aarch64-linux-android33-clang`. Generate a tone and compile the probe on the host.
+
+```sh
+probe_dir=$(mktemp -d)
+ffmpeg -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=1' \
+    -ac 2 -c:a vorbis -strict experimental "$probe_dir/tone.ogg"
+"$cc" -O2 -Wall -Wextra -Werror tests/android/vorbis-decode-probe.c -lmediandk -o "$probe_dir/vorbis-decode-probe"
+```
+
+Add these volumes before the image argument in the Android boot command.
+
+```sh
+--volume "$probe_dir/vorbis-decode-probe:/system/bin/vorbis-decode-probe:ro" \
+--volume "$probe_dir/tone.ogg:/system/etc/podish-vorbis.ogg:ro"
+```
+
+After the guest boots, run `/system/bin/vorbis-decode-probe /system/etc/podish-vorbis.ogg` in its shell. The probe checks that Android can open the software decoder by name and by MIME type, then decodes at least 4096 bytes of PCM containing nonzero samples.
+
 ## Wayland fences on macOS
 
 Use the prepared ARM64 root filesystem and set `cc` to the NDK's `aarch64-linux-android33-clang`. This probe checks fence merging through Android's `libsync`, then commits a DMA-BUF with a pending acquire fence, signals it, and checks that the first buffer is released after replacement.
