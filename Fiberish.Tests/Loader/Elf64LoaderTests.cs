@@ -1013,6 +1013,11 @@ public class Elf64LoaderTests
         Assert.Equal((ulong)loadBase + Elf64Image.EntryOffset, cpu.InstructionPointer);
 
         var stackPointer = checked((uint)cpu.StackPointer);
+        var stat = ProcFsManager.GenerateStat(task.Process);
+        var fieldsAfterComm = stat[(stat.LastIndexOf(')') + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal((ulong)stackPointer, ulong.Parse(fieldsAfterComm[28 - 3]));
+        Assert.NotNull(task.Process.Mem.FindVmArea(stackPointer));
+
         var stack = new byte[layout.InitialStackTop - stackPointer];
         Assert.True(cpu.CopyFromUser(stackPointer, stack));
         ulong Word(int index) => BinaryPrimitives.ReadUInt64LittleEndian(stack.AsSpan(index * 8));

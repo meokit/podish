@@ -245,6 +245,7 @@ public sealed class CompatAddressLayoutTests
         {
             var inheritedLayout = child.Process.Mem.Layout!;
             Assert.Equal(parentLayout.InitialStackTop, inheritedLayout.InitialStackTop);
+            Assert.Equal(parentLayout.InitialStackPointer, inheritedLayout.InitialStackPointer);
             Assert.Equal(parentLayout.MmapBase, inheritedLayout.MmapBase);
             Assert.Equal(parentLayout.AuxRandomBytes, inheritedLayout.AuxRandomBytes);
 
@@ -253,6 +254,7 @@ public sealed class CompatAddressLayoutTests
 
             var execLayout = child.Process.Mem.Layout!;
             Assert.NotEqual(parentLayout.InitialStackTop, execLayout.InitialStackTop);
+            Assert.NotEqual(parentLayout.InitialStackPointer, execLayout.InitialStackPointer);
             Assert.NotEqual(parentLayout.AuxRandomBytes, execLayout.AuxRandomBytes);
             Assert.Equal(execLayout.VdsoBaseHint, child.Process.Syscalls.SigReturnAddr);
         }

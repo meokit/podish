@@ -312,6 +312,7 @@ public class ElfLoader
         stackVma.GrowDownLimit = layout.StackLowerBound;
         stackVma.GrowDownGuardGap = layout.StackGuardGap;
         stackVma.VmPgoff = (stackVma.Start - layout.StackLowerBound) / LinuxConstants.PageSize;
+        layout.InitialStackPointer = finalSp;
 
         var res = new LoaderResult
         {
