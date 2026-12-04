@@ -307,7 +307,7 @@ public partial class SyscallManager
             if ((file.Flags & (FileFlags.O_WRONLY | FileFlags.O_RDWR)) == 0)
                 return -(int)Errno.EBADF;
 
-            if (file.OpenedInode is TmpfsInode { HasWriteSeal: true })
+            if (file.OpenedInode is TmpfsInode { BlocksNewWrites: true })
                 return -(int)Errno.EPERM;
 
             return file.OpenedInode.PunchHole(offset, length, CreateFileMutationContext(engine));

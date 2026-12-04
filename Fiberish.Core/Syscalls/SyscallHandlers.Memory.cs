@@ -179,7 +179,7 @@ public partial class SyscallManager
             }
             if (isShared && (prot & (int)Protection.Write) != 0)
             {
-                if (inode is TmpfsInode { HasWriteSeal: true }) return -(int)Errno.EPERM;
+                if (inode is TmpfsInode { BlocksNewWrites: true }) return -(int)Errno.EPERM;
                 var canWrite = (f.Flags & (FileFlags.O_WRONLY | FileFlags.O_RDWR)) != 0;
                 if (!canWrite) return -(int)Errno.EACCES;
             }
@@ -327,7 +327,8 @@ public partial class SyscallManager
             {
                 var vma = vmas[i];
                 if ((prot & Protection.Write) != 0 && (vma.Flags & MapFlags.Shared) != 0 && vma.File != null &&
-                    ((vma.File.Flags & FileFlags.O_RDWR) == 0 || vma.LogicalInode is TmpfsInode { HasWriteSeal: true }))
+                    ((vma.File.Flags & FileFlags.O_RDWR) == 0 || vma.LogicalInode is TmpfsInode { HasWriteSeal: true } ||
+                     vma.FileMapping is { SharedWriteSealed: true }))
                     return -(int)Errno.EACCES;
             }
         }
@@ -386,7 +387,7 @@ public partial class SyscallManager
                 var vma = vmas[i];
                 if ((vma.Perms & Protection.Write) == 0 || (vma.Flags & MapFlags.Shared) == 0 || vma.LogicalInode is not TmpfsInode)
                     return -(int)Errno.EINVAL;
-                if (vma.LogicalInode is TmpfsInode { HasWriteSeal: true })
+                if (vma.LogicalInode is TmpfsInode { BlocksNewWrites: true })
                     return -(int)Errno.EPERM;
             }
             return MadviseRemoveRange(engine, a1, end, startIndex, endIndexExclusive);
@@ -876,6 +877,8 @@ public partial class SyscallManager
             {
                 if (!sourceVma.IsFileBacked)
                     targetVma.VmPgoff = sourceVma.GetPageIndex(sourceAddr);
+                if (targetVma.FileMapping != null && sourceVma.FileMapping != null)
+                    targetVma.FileMapping.SharedWriteSealed = sourceVma.FileMapping.SharedWriteSealed;
                 targetVma.DontFork = sourceVma.DontFork;
                 targetVma.WipeOnFork = sourceVma.WipeOnFork;
                 targetVma.LockOnFault = sourceVma.LockOnFault;

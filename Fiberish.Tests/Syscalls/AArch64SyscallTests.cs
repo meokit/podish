@@ -150,6 +150,34 @@ public class AArch64SyscallTests
     }
 
     [Fact]
+    public void MemfdFutureWriteSealPreservesEarlierSharedMappings()
+    {
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.PutString(0x10000, "future-write");
+        var descriptor = Invoke(env, 279, 0x10000, 2); // memfd_create(MFD_ALLOW_SEALING)
+        Assert.True(descriptor >= 0);
+        var fd = (ulong)descriptor;
+        const uint page = LinuxConstants.PageSize;
+        const ulong earlier = 0x80000000, later = earlier + page;
+        const uint shared = (uint)(MapFlags.Shared | MapFlags.Fixed);
+        const uint read = (uint)Protection.Read;
+        const uint readWrite = (uint)(Protection.Read | Protection.Write);
+
+        Assert.Equal(0, Invoke(env, 46, fd, page)); // ftruncate
+        Assert.Equal((long)earlier, Invoke(env, 222, earlier, page, read, shared, fd, 0));
+        Assert.Equal(0, Invoke(env, 25, fd, 1033, 0x10)); // F_ADD_SEALS(F_SEAL_FUTURE_WRITE)
+        Assert.Equal(0x10, Invoke(env, 25, fd, 1034)); // F_GET_SEALS
+
+        Assert.Equal(0, Invoke(env, 226, earlier, page, readWrite)); // mprotect
+        Assert.True(env.Engine.CopyToUser(earlier, "a"u8));
+        Assert.Equal(-(long)Errno.EPERM, Invoke(env, 64, fd, earlier, 1)); // write
+        Assert.Equal(-(long)Errno.EPERM, Invoke(env, 222, later, page, readWrite, shared, fd, 0));
+        Assert.Equal((long)later, Invoke(env, 222, later, page, read, shared, fd, 0));
+        Assert.Equal("a"u8.ToArray(), Read(env, later, 1));
+        Assert.Equal(-(long)Errno.EACCES, Invoke(env, 226, later, page, readWrite));
+    }
+
+    [Fact]
     public void ClockAndSignalStateUseNativeWordSizes()
     {
         using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);

@@ -197,12 +197,15 @@ public sealed class VmaFileMapping
     {
         File = file;
         LogicalInode = logicalInode ?? file.OpenedInode;
+        SharedWriteSealed = LogicalInode is TmpfsInode { HasFutureWriteSeal: true };
         BackingInode = backingInode ?? ResolveInitialBackingInode(file);
     }
 
     public LinuxFile File { get; }
     public Inode? LogicalInode { get; }
     public MappingBackedInode? BackingInode { get; private set; }
+    // A future-write seal removes the ability to add PROT_WRITE to new MAP_SHARED mappings.
+    internal bool SharedWriteSealed { get; set; }
 
     public void SetBackingInode(MappingBackedInode? backingInode)
     {
