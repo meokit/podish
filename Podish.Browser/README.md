@@ -49,15 +49,23 @@ Open `http://127.0.0.1:8081/?android=/android/image.json`. The page streams the
 image, starts `/init` with Binder enabled, and shows boot output below the 540 × 320
 display. Android uses its guest software renderer and sends frames through the
 Wayland HWC bridge over `wl_shm`. Browser pointer and touch input are pending.
+
+The trimmed ReDroid 13 OCI image with the Android compatibility overlays reached
+a visible Launcher3 desktop in headless Chromium using guest ANGLE and
+SwiftShader at 540 × 320. On this cold boot, Android reported
+`sys.boot_completed=1` several minutes before Launcher3 drew the desktop.
+The first-run provisioning activity ran during that interval, and
+SurfaceFlinger logged EGL fence timeouts before the desktop appeared.
+
 The Android patches enable lazy Zygote preloading with `androidboot.podish_wasm=1`.
 The Wasm heap can grow to 4 GiB. Android's 1.5 GiB page budget includes the
 streamed root filesystem cache. Reclaim can discard clean file pages once they
 are unmapped and unpinned. Subsequent accesses reload them from the HTTP range
 cache or the source tar. Reclaim makes space reusable inside the Wasm heap.
 Each Android address space has an 8 MiB decoded block cache budget.
-The AArch64 Wasm JIT uses the tagged software TLB that the interpreter already
-maintains. This avoids allocating an additional 8 MiB direct-index table for
-each guest thread.
+The AArch64 Wasm build excludes the native direct-index TLB. The Wasm JIT
+uses the tagged software TLB that the interpreter already maintains, saving
+an additional 8 MiB allocation for each guest thread.
 
 ## Run in Node.js
 
