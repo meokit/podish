@@ -335,6 +335,33 @@ public sealed partial class LtpRegressionTests
     }
 
     [Fact]
+    public async Task Mremap_GrowsAnonymousMappingAfterRestoringProtectionOnASplit()
+    {
+        using var env = new TestEnv();
+        MapAnonymous(env, MemoryBase, 2 * Page);
+        MapAnonymous(env, MemoryBase + 2 * Page, Page);
+        Assert.True(env.Engine.CopyToUser(MemoryBase, new byte[] { 0x41 }));
+        Assert.True(env.Engine.CopyToUser(MemoryBase + Page, new byte[] { 0x42 }));
+
+        Assert.Equal(0, await env.Call("SysMprotect", MemoryBase + Page, Page, 1));
+        Assert.Equal(-(int)Errno.EFAULT,
+            await env.Call("SysMremap", MemoryBase, 2 * Page, 4 * Page, 1));
+        Assert.Equal(0, await env.Call("SysMprotect", MemoryBase, 2 * Page, 3));
+        Assert.Equal(-(int)Errno.EFAULT,
+            await env.Call("SysMremap", MemoryBase, 3 * Page, 4 * Page, 1));
+
+        // The neighboring mapping forces relocation, including migration of both split pages.
+        var address = await env.Call("SysMremap", MemoryBase, 2 * Page, 4 * Page, 1);
+        var remapped = unchecked((uint)address);
+        Assert.True(env.Vma.FindVmArea(remapped) != null, $"mremap returned {address}");
+        Assert.Null(env.Vma.FindVmArea(MemoryBase));
+        Assert.NotNull(env.Vma.FindVmArea(MemoryBase + 2 * Page));
+        Assert.Equal(0x41, env.Read(remapped, 1)[0]);
+        Assert.Equal(0x42, env.Read(remapped + Page, 1)[0]);
+        Assert.Equal(0, env.Read(remapped + 3 * Page, 1)[0]);
+    }
+
+    [Fact]
     public async Task Mremap_FileBackedMiddleSliceMovesWithCorrectOffset()
     {
         using var env = new TestEnv();

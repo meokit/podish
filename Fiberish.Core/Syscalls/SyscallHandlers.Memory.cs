@@ -710,8 +710,14 @@ public partial class SyscallManager
         if (oldVma == null) return -(int)Errno.EFAULT;
         if (oldLen == 0 && (oldVma.Flags & MapFlags.Shared) == 0) return -(int)Errno.EINVAL;
 
-        // Verify the old range is fully contained within the VMA
-        if (oldAddr + oldLenAligned > oldVma.End) return -(int)Errno.EFAULT;
+        var oldEnd = oldAddr + oldLenAligned;
+        List<VmArea>? sourceSlices = null;
+        if (oldEnd > oldVma.End)
+        {
+            sourceSlices = GetPrivateAnonymousRemapSlices(oldAddr, oldEnd);
+            if (sourceSlices == null) return -(int)Errno.EFAULT;
+        }
+        var lastSourceVma = sourceSlices?[^1] ?? oldVma;
 
         // Case 1: Shrinking
         if (!isFixed && newLenAligned < oldLenAligned)
@@ -744,21 +750,21 @@ public partial class SyscallManager
                     return -(int)Errno.ENOMEM;
             }
 
-            // If oldAddr is at VmArea start and the old region covers the whole VmArea, extend it
-            if (oldAddr == oldVma.Start && oldAddr + oldLenAligned == oldVma.End)
+            // Extend the trailing VMA when the old range contains all of it.
+            if (oldAddr <= lastSourceVma.Start && oldEnd == lastSourceVma.End)
             {
-                oldVma.End = oldAddr + newLenAligned;
-                Mem.ResetVmAreaAttachmentsAfterResize(oldVma);
-                if ((oldVma.Flags & MapFlags.Locked) != 0 && !oldVma.LockOnFault)
+                lastSourceVma.End = oldAddr + newLenAligned;
+                Mem.ResetVmAreaAttachmentsAfterResize(lastSourceVma);
+                if ((lastSourceVma.Flags & MapFlags.Locked) != 0 && !lastSourceVma.LockOnFault)
                 {
                     if (Mem.LockRange(growStart, growLen, false, engine) < 0)
-                        oldVma.Flags &= ~MapFlags.Locked;
+                        lastSourceVma.Flags &= ~MapFlags.Locked;
                 }
                 return (long)oldAddr;
             }
 
-            // For partial-range growth, map the appended slice with the same backing as oldVma.
-            var growRc = TryMapRemapSlice(this, engine, oldVma, growStart, growLen, growStart);
+            // For partial-range growth, map the appended slice with the same backing.
+            var growRc = TryMapRemapSlice(this, engine, lastSourceVma, growStart, growLen, growStart);
             if (growRc == 0)
                 return (long)oldAddr;
             if (growRc != -(int)Errno.ENOMEM)
@@ -808,7 +814,18 @@ public partial class SyscallManager
         var targetVma = Mem.FindVmArea(targetAddr);
         if (targetVma != null)
         {
-            Mem.MigrateVmaPages(oldVma, oldAddr, targetVma, targetAddr, copyLen, engine);
+            if (sourceSlices == null)
+                Mem.MigrateVmaPages(oldVma, oldAddr, targetVma, targetAddr, copyLen, engine);
+            else
+                foreach (var slice in sourceSlices)
+                {
+                    var sliceStart = Math.Max(oldAddr, slice.Start);
+                    var sliceEnd = Math.Min(oldAddr + copyLen, slice.End);
+                    if (sliceStart >= sliceEnd) break;
+                    Mem.MigrateVmaPages(slice, sliceStart, targetVma, targetAddr + (sliceStart - oldAddr),
+                        sliceEnd - sliceStart, engine);
+                }
+
             if ((targetVma.Flags & MapFlags.Locked) != 0 && !targetVma.LockOnFault && newLenAligned > copyLen)
             {
                 var tailStart = targetAddr + copyLen;
@@ -821,6 +838,42 @@ public partial class SyscallManager
         ProcessAddressSpaceSync.Munmap(Mem, engine, oldAddr, oldLenAligned);
 
         return (long)targetAddr;
+    }
+
+    private List<VmArea>? GetPrivateAnonymousRemapSlices(ulong start, ulong end)
+    {
+        if (!Mem.TryGetContiguousVmaWindow(start, end, out var first, out var endExclusive))
+            return null;
+
+        var vmas = Mem.VMAs;
+        var initial = vmas[first];
+        const MapFlags privateAnonymous = MapFlags.Private | MapFlags.Anonymous;
+        if ((initial.Flags & privateAnonymous) != privateAnonymous || initial.FileMapping != null ||
+            initial.HasSyntheticZeroRange)
+            return null;
+
+        // A partial mprotect may leave VMA boundaries after the original protection is restored.
+        // Only treat compatible slices of the same anonymous allocation as a remap source.
+        var slices = new List<VmArea>(endExclusive - first) { initial };
+        var previous = initial;
+        for (var i = first + 1; i < endExclusive; i++)
+        {
+            var next = vmas[i];
+            if (next.FileMapping != null || next.HasSyntheticZeroRange ||
+                !ReferenceEquals(previous.VmMapping, next.VmMapping) ||
+                !ReferenceEquals(previous.VmAnonVma, next.VmAnonVma) ||
+                previous.VmPgoff + previous.Length / LinuxConstants.PageSize != next.VmPgoff ||
+                previous.Perms != next.Perms || previous.Flags != next.Flags || previous.Name != next.Name ||
+                previous.DontFork != next.DontFork || previous.WipeOnFork != next.WipeOnFork ||
+                previous.LockOnFault != next.LockOnFault || previous.GrowDownLimit != next.GrowDownLimit ||
+                previous.GrowDownGuardGap != next.GrowDownGuardGap)
+                return null;
+
+            slices.Add(next);
+            previous = next;
+        }
+
+        return slices;
     }
 
     private async ValueTask<int> SysRemapFilePages(Engine engine, ulong a1, ulong a2, uint a3, ulong a4, uint a5, uint a6)
