@@ -7,10 +7,12 @@ import sys
 
 POINTER_CALLS = {
     "glBufferData", "glBufferSubData", "glDeleteBuffers", "glDeleteFramebuffers",
-    "glDeleteTextures", "glDeleteVertexArrays", "glGenBuffers", "glGenFramebuffers",
-    "glGenTextures", "glGenVertexArrays", "glGetAttribLocation", "glGetIntegerv",
+    "glDeleteRenderbuffers", "glDeleteTextures", "glDeleteVertexArrays", "glDrawElements", "glDrawElementsInstanced",
+    "glGenBuffers", "glGenFramebuffers", "glGenRenderbuffers", "glGenTextures", "glGenVertexArrays",
+    "glGetActiveAttrib", "glGetActiveUniform", "glGetAttribLocation", "glGetIntegerv",
     "glGetProgramInfoLog", "glGetProgramiv", "glGetShaderInfoLog", "glGetShaderiv",
-    "glGetString", "glGetUniformLocation", "glShaderSource", "glVertexAttribPointer",
+    "glGetString", "glGetStringi", "glGetUniformLocation", "glShaderSource", "glTexImage2D", "glTexSubImage2D",
+    "glVertexAttribIPointer", "glVertexAttribPointer",
 }
 
 
@@ -22,7 +24,8 @@ commands = {}
 for code, (result, name, arguments) in enumerate(declarations, 64):
     arguments = [] if arguments == "void" else arguments.split(", ")
     scalar = all("*" not in arg and "GLsync" not in arg and "GLuint64" not in arg for arg in arguments)
-    if name not in POINTER_CALLS and (not scalar or "*" in result or result == "GLsync"):
+    uniform_array = re.fullmatch(r"glUniform(?:[1-4][fiu]+|Matrix[2-4](?:x[2-4])?f)v", name)
+    if name not in POINTER_CALLS and not uniform_array and (not scalar or "*" in result or result == "GLsync"):
         continue
     commands[code] = [name, "".join("f" if arg.startswith("GLfloat ") else "i" for arg in arguments)]
 

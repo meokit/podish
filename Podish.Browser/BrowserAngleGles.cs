@@ -51,8 +51,9 @@ internal static partial class BrowserAngleGles
         }
     }
 
-    private sealed class Surface(int id)
+    private sealed class Surface(int id, bool isWindow)
     {
+        internal readonly bool IsWindow = isWindow;
         internal int BufferId = id;
         internal LinuxFile? BufferFile;
 
@@ -114,7 +115,7 @@ internal static partial class BrowserAngleGles
                     if (op == 4 && buffer <= 0)
                         return -0x3003;
                     var surfaceId = _nextId++;
-                    _surfaces.Add(surfaceId, new Surface(buffer));
+                    _surfaces.Add(surfaceId, new Surface(buffer, op == 18));
                     return surfaceId;
                 case 5:
                     if (!_surfaces.Remove(first, out var deleted))
@@ -142,7 +143,7 @@ internal static partial class BrowserAngleGles
                 case 19:
                     var file = task.Process.Syscalls.GetFD(second, task);
                     buffer = BrowserAngleWebGpuProbe.GetBufferId(file);
-                    if (buffer == 0 || !_surfaces.TryGetValue(first, out var window))
+                    if (buffer == 0 || !_surfaces.TryGetValue(first, out var window) || !window.IsWindow)
                         return -0x300d;
                     if (ReferenceEquals(window.BufferFile, file))
                         return 0;
@@ -211,11 +212,11 @@ internal static partial class BrowserAngleGles
                     source = a[3];
                     size = args[2];
                     break;
-                case 92: case 93: case 97: case 235: // glDelete*
+                case 92: case 93: case 95: case 97: case 235: // glDelete*
                     source = a[1];
                     size = (long)args[0] * 4;
                     break;
-                case 113: case 115: case 117: case 236: // glGen*
+                case 113: case 115: case 116: case 117: case 236: // glGen*
                     destination = a[1];
                     size = (long)args[0] * 4;
                     break;
@@ -240,13 +241,51 @@ internal static partial class BrowserAngleGles
                     lengthDestination = a[2];
                     size = (long)args[1] + 4;
                     break;
+                case 118: case 119: // glGetActiveAttrib, glGetActiveUniform
+                    size = (long)args[2] + 12;
+                    break;
                 case 135: // glGetString
                     destination = a[1];
                     size = args[2];
                     break;
+                case 266: // glGetStringi
+                    destination = a[2];
+                    size = args[3];
+                    break;
                 case 204: // glVertexAttribPointer supports buffer offsets.
                     if (a[5] > uint.MaxValue)
                         return -(int)Errno.EINVAL;
+                    break;
+                case 245: // glVertexAttribIPointer
+                    if (a[4] > uint.MaxValue)
+                        return -(int)Errno.EINVAL;
+                    break;
+                case 105: case 275: // glDrawElements, glDrawElementsInstanced
+                    if (a[3] > uint.MaxValue)
+                        return -(int)Errno.EINVAL;
+                    break;
+                case 169: case 174: // glTexImage2D, glTexSubImage2D
+                    if (GetInteger(current, 0x88ef) != 0) // GL_PIXEL_UNPACK_BUFFER_BINDING
+                    {
+                        if (a[8] > uint.MaxValue)
+                            return -(int)Errno.EINVAL;
+                        args[10] = 1;
+                        break;
+                    }
+                    source = a[8];
+                    if (source != 0)
+                        size = PixelBytes(current, (int)args[op == 169 ? 3 : 4],
+                            (int)args[op == 169 ? 4 : 5], args[6], args[7]);
+                    else if (op == 174 && args[4] != 0 && args[5] != 0)
+                        return -(int)Errno.EINVAL;
+                    break;
+                default:
+                    var components = UniformComponents(op);
+                    if (components != 0)
+                    {
+                        source = a[op is >= 191 and <= 193 or >= 223 and <= 228 ? 3 : 2];
+                        size = (long)args[1] * components * 4;
+                    }
                     break;
             }
 
@@ -259,6 +298,15 @@ internal static partial class BrowserAngleGles
                     return -(int)Errno.EFAULT;
             }
             var result = Call(op, current, args, payload);
+            if (result >= 0 && payload != null && op is 118 or 119)
+            {
+                for (int i = 3; i <= 6; ++i)
+                {
+                    if (a[i] != 0 && !task.CPU.CopyToUser(a[i],
+                            i == 6 ? payload.AsSpan(12) : payload.AsSpan(4 * (i - 3), 4)))
+                        return -(int)Errno.EFAULT;
+                }
+            }
             if (result < 0 || payload == null || destination == 0)
                 return result;
             if (op is 129 or 132)
@@ -268,6 +316,65 @@ internal static partial class BrowserAngleGles
                 return task.CPU.CopyToUser(destination, payload.AsSpan(4)) ? result : -(int)Errno.EFAULT;
             }
             return task.CPU.CopyToUser(destination, payload.AsSpan(0, (int)size)) ? result : -(int)Errno.EFAULT;
+        }
+
+        private static int UniformComponents(int op) => op switch
+        {
+            176 or 178 or 258 => 1,
+            180 or 182 or 259 => 2,
+            184 or 186 or 260 => 3,
+            188 or 190 or 191 or 261 => 4,
+            223 or 224 => 6,
+            225 or 226 => 8,
+            192 => 9,
+            227 or 228 => 12,
+            193 => 16,
+            _ => 0,
+        };
+
+        private long PixelBytes(Current current, int width, int height, uint format, uint type)
+        {
+            if (width <= 0 || height <= 0)
+                return 0;
+            var components = format switch
+            {
+                0x1903 or 0x1906 or 0x1909 => 1, // RED, ALPHA, LUMINANCE
+                0x8227 or 0x190a => 2, // RG, LUMINANCE_ALPHA
+                0x1907 => 3, // RGB
+                0x1908 or 0x80e1 => 4, // RGBA, BGRA
+                _ => 0,
+            };
+            var bytes = type switch
+            {
+                0x1401 => components,
+                0x140b or 0x8d61 => 2 * components,
+                0x1406 => 4 * components,
+                0x8363 or 0x8033 or 0x8034 => 2,
+                0x8368 => 4,
+                _ => 0,
+            };
+            if (bytes == 0 || width > 8192 || height > 8192)
+                return -1;
+            var alignment = GetInteger(current, 0x0cf5); // GL_UNPACK_ALIGNMENT
+            if (alignment is not (1 or 2 or 4 or 8))
+                alignment = 4;
+            var rowLength = GetInteger(current, 0x0cf2);
+            var skipRows = GetInteger(current, 0x0cf3);
+            var skipPixels = GetInteger(current, 0x0cf4);
+            var stride = ((long)(rowLength > 0 ? rowLength : width) * bytes + alignment - 1) & -alignment;
+            if (skipRows < 0 || skipPixels < 0 || stride > int.MaxValue)
+                return -1;
+            return ((long)height - 1 + skipRows) * stride + ((long)skipPixels + width) * bytes;
+        }
+
+        private int GetInteger(Current current, uint name)
+        {
+            Span<uint> args = stackalloc uint[11];
+            Span<byte> value = stackalloc byte[4];
+            args.Clear();
+            args[0] = name;
+            value.Clear();
+            return Call(127, current, args, value) == 0 ? BinaryPrimitives.ReadInt32LittleEndian(value) : 0;
         }
 
         private static byte[]? ReadString(FiberTask task, ulong address, int limit)
@@ -337,6 +444,7 @@ internal static partial class BrowserAngleGles
         internal void Dispose()
         {
             Span<uint> args = stackalloc uint[11];
+            args.Clear();
             Call(6, default, args);
             foreach (var image in _images.Values)
             {

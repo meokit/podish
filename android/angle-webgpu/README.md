@@ -39,7 +39,7 @@ python3 scripts/serve_browserwasm.py --dir "$wwwroot" --port 8081
 
 Open `http://127.0.0.1:8081/?android=/angle-probe/image.json&angleWebGpuProbe=1`. The guest verifies `ENOTTY`, `EFAULT`, and `EINVAL`, then submits two triangles per GLES version and compares the returned RGBA samples. On Chrome `158.0.8127.108` on macOS, all four returned the requested colors and the guest exited zero. With the experiment switched off, the guest receives `ENOENT` when it opens the device.
 
-The experimental Chromium `WebGLOnWebGPU` path timed out in Chrome 158, whose implementation lacks the runtime renderer query used for verification. A separate standalone probe also exercised `samplerExternalOES` from an `EGLImage` in both GLES versions. Android `AHardwareBuffer` transport, general EGL/GLES command dispatch, and HWC presentation remain open. [Chromium 158 WebGPU WebGL implementation](https://chromium.googlesource.com/chromium/src/+/refs/tags/158.0.8127.108/third_party/blink/renderer/modules/webgl/webgl_rendering_context_webgpu_base.cc)
+The experimental Chromium `WebGLOnWebGPU` path timed out in Chrome 158, whose implementation lacks the runtime renderer query used for verification. A separate standalone probe also exercised `samplerExternalOES` from an `EGLImage` in both GLES versions. [Chromium 158 WebGPU WebGL implementation](https://chromium.googlesource.com/chromium/src/+/refs/tags/158.0.8127.108/third_party/blink/renderer/modules/webgl/webgl_rendering_context_webgpu_base.cc)
 
 ## Android EGL window and hardware composer
 
@@ -53,5 +53,11 @@ bash android/build-wayland-hwc.sh "$ndk" "$aosp_source" "$build_root/vendor/hw"
 Install `egl/libGLES_podish_webgpu.so`, `hw/gralloc.podish_webgpu.so`, and `hw/hwcomposer.podish.so` under `/vendor/lib64`. The ReDroid patch selects them when `androidboot.podish_webgpu=1` and both virtual devices exist. The display path uses SkiaGL. Gralloc implements packed RGBA/RGBX hardware requests and exports one fd per WebGPU texture. CPU lock and protected allocations are unsupported.
 
 The EGL driver acquires a buffer from the Android window, honors its acquire fence, and sends the buffer fd to the host. The host waits for submitted rendering before the driver queues the buffer back to Android. Android's `eglGetNativeClientBufferANDROID` wrapper supplies an `ANativeWindowBuffer` for `eglCreateImageKHR`; the driver passes its fd to the same host. HWC submits its client target through the fd and can retire that target when host presentation completes. The fd owns the allocation across normal Binder duplication and release. [Android 13 EGL window wrappers](https://android.googlesource.com/platform/frameworks/native/+/refs/tags/android-13.0.0_r83/opengl/libs/EGL/egl_platform_entries.cpp)
+
+Build the browser ANGLE files into the published site's `angle-webgpu` directory. Open the Android image URL with `angleWebGpu=1`. The browser transfers the display canvas to the GPU worker. ANGLE renders into the gralloc backing texture. The GPU worker samples that same texture in the canvas render pass and waits for queue completion before reporting retirement. The display ioctl carries a buffer fd in the guest and a texture identifier in the browser worker. The display path has no pixel readback or Canvas 2D upload.
+
+```sh
+bash android/build-angle-webgpu-wasm.sh "$build_root" "$wwwroot/angle-webgpu"
+```
 
 The window smoke can serve as `/init` in a small ARM64 rootfs. It calls the guest driver through EGL and GLES 3.0 entry points, acquires two real gralloc descriptors using an `ANativeWindow` fixture, compiles a `gl_VertexID` shader, renders twice, and presents each buffer through its fd. The second frame has a red triangle over blue. This exercises the guest producer and compositor protocol. A full Android boot also needs the EGL image operations and the larger GLES command set used by SurfaceFlinger and HWUI.

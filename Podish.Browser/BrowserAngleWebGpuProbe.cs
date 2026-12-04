@@ -115,7 +115,9 @@ internal static partial class BrowserAngleWebGpuProbe
 
         if (buffer.Id == 0 || format != 0 || op is not (Present or RenderTest))
             return -(int)Errno.EINVAL;
-        if (task.Process.EUID is not (0 or 1003)) // AID_ROOT and AID_GRAPHICS
+        // Different Android HWC services use either the graphics UID or group.
+        if (task.Process.EUID is not (0 or 1003) && task.Process.EGID != 1003 &&
+            !task.Process.SupplementaryGroups.Contains(1003))
             return -(int)Errno.EPERM;
         if (op == Present && (first != 0 || second != 0))
             return -(int)Errno.EINVAL;

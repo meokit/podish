@@ -1,8 +1,10 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <EGL/eglext_angle.h>
-#include <GLES2/gl2ext.h>
+// clang-format off
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+// clang-format on
 
 #include <stdbool.h>
 #include <stdint.h>

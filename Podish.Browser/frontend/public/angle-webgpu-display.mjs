@@ -65,7 +65,7 @@ export async function createGpuDisplay(angle, canvas) {
                 entries: [{ binding: 0, resource: texture.createView() }, { binding: 1, resource: sampler }],
             });
             const id = nextId++;
-            buffers.set(id, { width, height, texture, handle, surface, source });
+            buffers.set(id, { width, height, handle, surface, source });
             return id;
         },
 
@@ -111,8 +111,8 @@ export async function createGpuDisplay(angle, canvas) {
             buffers.delete(id);
             const released = angle._podish_angle_webgpu_release_surface(buffer.surface) === 0;
             angle._wgpuTextureRelease(buffer.handle);
-            await device.queue.onSubmittedWorkDone();
-            buffer.texture.destroy();
+            // An EGLImage sibling may still refer to this texture after the
+            // guest closes its gralloc FD. Let ANGLE's references own it now.
             return released;
         },
 
