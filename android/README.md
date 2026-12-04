@@ -78,3 +78,13 @@ dotnet "$cli" run --rm --android-binder --network private \
 ```
 
 Boot diagnostics use the [upstream ReDroid OCI image](../tests/android/README.md#use-the-upstream-redroid-oci-image) with temporary overlays for its prebuilt binaries and init configuration. The diagnostic sets `dalvik.vm.usejit=false` and `ro.hw_timeout_multiplier=4` before Zygote starts. This checkout’s patched source image still needs a complete build and boot test. The [Android Binder smoke script](../tests/android/boot-smoke.py) exercises the runtime independently. The [Android guest plan](../docs/android13-guests.md) records the boot milestones and tracks hardware rendering, presentation, and input.
+
+### Opt in to host Vulkan
+
+Build the Android API 33 HAL outside the checkout using the Android NDK, the pinned Mesa 26.2.7 source archive, Meson, Ninja, and Python with Mako. The script prints the location of the built driver.
+
+```bash
+bash android/build-venus-hal.sh "$ndk" "$mesa_archive" "$build_root"
+```
+
+Add `--venus-renderer "$renderer"` and `--volume "$hal:/vendor/lib64/hw/vulkan.podish.so:ro"` to `podish run`, where `hal` points to the built driver. Add `androidboot.podish_vulkan=1` after `/init` and retain `androidboot.redroid_gpu_mode=guest`. The ReDroid patch selects Podish when the device and HAL are available. Its normal guest-mode Vulkan selection remains available for software boots. The direct Vulkan renderer can run offscreen with these options. [Direct transport and display status](../docs/android13-guests.md#podish-vulkan-transport)

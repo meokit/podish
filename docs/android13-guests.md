@@ -27,8 +27,14 @@ rootfs=$(mktemp -d)
 zig cc -target aarch64-linux-musl -static -O2 tests/vulkan/venus-uapi-probe.c -o "$rootfs/probe"
 renderer="$PWD/PodishApp/artifacts/venus/vulkan/macosx/PodishVenus.framework/PodishVenus"
 dotnet Podish.Cli/bin/Debug/net11.0/Podish.Cli.dll run --rm --rootfs "$rootfs" \
-    --venus-renderer "$renderer" --kmsdrm-devices-only /probe --kms
+    --venus-renderer "$renderer" --kmsdrm-devices-only /probe --kms --direct
 ```
+
+### Podish Vulkan transport
+
+`--venus-renderer` also creates `/dev/podish-vulkan`. The patched Android Mesa HAL selects this device before DRM enumeration and checks transport ABI version 1. The two render devices open independent sessions against the same in-process renderer. The direct endpoint sends Venus commands over private ioctls and maps renderer-owned shared blobs into the guest address space. Each submission can return a pollable sync file signaled by the native renderer.
+
+The raw transport probe negotiates the ABI, creates a Venus context, verifies shared blob mappings, and waits for a renderer fence. It works with an AArch64 Linux build and an Android API 33 Bionic build of the same probe. An Android Vulkan loader probe also selected Apple M5 Max through the rebuilt HAL, cleared two 17 × 13 image layers on the GPU, waited on a Vulkan fence, and verified all 1,768 RGBA bytes. [Build and select the Android HAL](../android/README.md#opt-in-to-host-vulkan)
 
 Use `--kmsdrm-devices-only` to expose the virtual KMS card alongside Venus while Android uses the graphics libraries from its image. For presentation, wire Android’s gralloc and composer HAL to that card. Verify whether the HAL can import an allocation from the Venus render node into the KMS card and honor its acquire and release fences. Both userspace HAL code and cross-device buffer ownership need verification. Start with one linear format, one primary plane, and one fixed display mode. Use Podish evdev for touch and keyboard. Android's Vulkan loader and SurfaceFlinger use the Android HALs. See [Mesa's Android build guide](https://docs.mesa3d.org/android.html) and the [Android composer HAL documentation](https://source.android.com/docs/core/graphics/aidl-hwc).
 

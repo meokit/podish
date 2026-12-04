@@ -1,0 +1,13 @@
+diff --git a/gpu_config.sh b/gpu_config.sh
+--- a/gpu_config.sh
++++ b/gpu_config.sh
+@@ -93,3 +93,8 @@
+     setprop ro.hardware.gralloc redroid
+-    setprop ro.hardware.vulkan pastel
++    if [ "$(getprop ro.boot.podish_vulkan 0)" = "1" ] &&
++       [ -c /dev/podish-vulkan ] && [ -f /vendor/lib64/hw/vulkan.podish.so ]; then
++        setprop ro.hardware.vulkan podish
++    else
++        setprop ro.hardware.vulkan pastel
++    fi
+ }
