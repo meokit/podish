@@ -1,0 +1,12 @@
+diff --git a/src/libANGLE/Display.cpp b/src/libANGLE/Display.cpp
+--- a/src/libANGLE/Display.cpp
++++ b/src/libANGLE/Display.cpp
+@@ -517,6 +517,8 @@ EGLAttrib GetPlatformTypeFromEnvironment()
+     return EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE;
+ #elif defined(ANGLE_ENABLE_NULL)
+     return EGL_PLATFORM_ANGLE_TYPE_NULL_ANGLE;
++#elif defined(ANGLE_ENABLE_WGPU)
++    return EGL_PLATFORM_ANGLE_TYPE_WEBGPU_ANGLE;
+ #else
+ #    error No default ANGLE platform type
+ #endif

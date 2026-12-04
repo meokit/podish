@@ -89,6 +89,10 @@ bash android/build-venus-hal.sh "$ndk" "$mesa_archive" "$build_root"
 
 Add `--venus-renderer "$renderer"` and `--volume "$hal:/vendor/lib64/hw/vulkan.podish.so:ro"` to `podish run`, where `hal` points to the built driver. Add `androidboot.podish_vulkan=1` after `/init` and retain `androidboot.redroid_gpu_mode=guest`. The ReDroid patch selects Podish when the device and HAL are available. Its normal guest-mode Vulkan selection remains available for software boots. The direct Vulkan renderer can run offscreen with these options. [Direct transport and display status](../docs/android13-guests.md#podish-vulkan-transport)
 
+### Probe host ANGLE over WebGPU
+
+The [ANGLE WebGPU experiment](angle-webgpu/README.md) builds pinned native host libraries and checks offscreen GLES draw and readback. It also provides a browser Android ioctl probe for a host that exposes the ANGLE WebGPU renderer.
+
 ### Present Android in the CLI window
 
 Build the HWC bridge with the Android API 33 NDK and the Android 13 HAL headers from the external AOSP checkout.

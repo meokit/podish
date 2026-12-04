@@ -1,4 +1,5 @@
 import {attachQueue,} from './sab-ring.mjs';
+import {createAngleWebGpuProbe} from './angle-webgpu-probe.mjs';
 import {
     attachInterruptController,
     IRQ_INPUT_READY,
@@ -20,9 +21,31 @@ let interruptController = null;
 let timerControl = null;
 let httpRpc = null;
 let desktopFrameInFlight = null;
+let angleWebGpuProbe;
 
 const BROWSER_ASSEMBLY_NAME = 'Podish.Browser';
 const SAB_PACKET_BUFFER_SIZE = 64 * 1024;
+
+function drawAngleWebGpuProbe(foreground, background, outputAddress) {
+    if (typeof OffscreenCanvas === 'undefined')
+        return 1;
+    try {
+        if (angleWebGpuProbe === undefined) {
+            angleWebGpuProbe = createAngleWebGpuProbe();
+            if (angleWebGpuProbe)
+                console.info('ANGLE WebGPU probe renderer', angleWebGpuProbe.renderer);
+        }
+        if (!angleWebGpuProbe)
+            return 1;
+
+        const pixels = angleWebGpuProbe.draw(foreground, background);
+        runtimeInstance.Module.HEAPU8.set(pixels, outputAddress >>> 0);
+        return 0;
+    } catch (error) {
+        console.warn('ANGLE WebGPU probe failed', error);
+        return 2;
+    }
+}
 
 function shouldUseRawWasm() {
     try {
@@ -253,6 +276,7 @@ async function getBrowserExports() {
         runtime.setModuleImports('podish-worker.mjs', {
             clearDesktop,
             drawDesktop,
+            drawAngleWebGpuProbe,
             signalInterrupt,
             requestTimer,
             cancelTimer,

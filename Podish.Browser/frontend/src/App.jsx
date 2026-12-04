@@ -180,6 +180,7 @@ export default function App() {
     const searchParams = useMemo(() => new URLSearchParams(globalThis.location?.search || ''), [])
     const importMode = searchParams.get('import') === '1'
     const androidImage = importMode ? null : searchParams.get('android')
+    const angleWebGpuProbe = Boolean(androidImage) && searchParams.get('angleWebGpuProbe') === '1'
     const isBusy = status === 'downloading' || status === 'booting'
 
     const focusTerminal = useCallback(() => {
@@ -249,7 +250,9 @@ export default function App() {
             logStartup('found OCI metadata, booting streamed rootfs', {imageJsonUrl, rows, cols})
             if (androidImage)
                 attachDesktop(desktopRef.current)
-            const method = androidImage ? 'StartAndroidDesktop' : 'StartStoredImageShell'
+            let method = 'StartStoredImageShell'
+            if (androidImage)
+                method = angleWebGpuProbe ? 'StartAndroidDesktopWithAngleWebGpuProbe' : 'StartAndroidDesktop'
             const result = JSON.parse(await callWorker(method, [imageJsonUrl, rows, cols]))
             if (!result.ok)
                 throw new Error(result.error || 'Boot failed')
@@ -264,7 +267,7 @@ export default function App() {
             setStatus('error')
             setSessionMessage(failureMessage)
         }
-    }, [androidImage, settleTerminalLayout, trackNetworkRequest])
+    }, [androidImage, angleWebGpuProbe, settleTerminalLayout, trackNetworkRequest])
 
     const openImportTab = useCallback(() => {
         const importUrl = new URL(globalThis.location.href)
@@ -319,18 +322,20 @@ export default function App() {
         terminal.loadAddon(fitAddon)
         terminal.open(terminalRef.current)
 
-        try {
-            webglAddon = new WebglAddon()
-            terminal.loadAddon(webglAddon)
-            webglAddon.onContextLoss(() => {
-                try {
-                    webglAddon?.dispose()
-                } catch {
-                }
-                webglAddon = null
-                fitAddon.fit()
-            })
-        } catch {
+        if (!angleWebGpuProbe) {
+            try {
+                webglAddon = new WebglAddon()
+                terminal.loadAddon(webglAddon)
+                webglAddon.onContextLoss(() => {
+                    try {
+                        webglAddon?.dispose()
+                    } catch {
+                    }
+                    webglAddon = null
+                    fitAddon.fit()
+                })
+            } catch {
+            }
         }
 
         fitAddon.fit()
@@ -437,7 +442,7 @@ export default function App() {
             xtermRef.current = null
             fitRef.current = null
         }
-    }, [androidImage, importMode])
+    }, [androidImage, angleWebGpuProbe, importMode])
 
     useEffect(() => {
         if (!workerReady || bootFlowStartedRef.current)

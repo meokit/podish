@@ -156,7 +156,12 @@ public static partial class BrowserExports
     public static Task<string> StartAndroidDesktop(string imageJsonUrl, int rows, int cols) =>
         StartStoredImage(imageJsonUrl, rows, cols, android: true);
 
-    private static async Task<string> StartStoredImage(string imageJsonUrl, int rows, int cols, bool android)
+    [JSExport]
+    public static Task<string> StartAndroidDesktopWithAngleWebGpuProbe(string imageJsonUrl, int rows, int cols) =>
+        StartStoredImage(imageJsonUrl, rows, cols, android: true, angleWebGpuProbe: true);
+
+    private static async Task<string> StartStoredImage(string imageJsonUrl, int rows, int cols, bool android,
+        bool angleWebGpuProbe = false)
     {
         if (string.IsNullOrWhiteSpace(imageJsonUrl))
             return Json(false, error: "imageJsonUrl is required");
@@ -204,7 +209,12 @@ public static partial class BrowserExports
                     WaylandServer = android,
                     WaylandDesktopWidth = BrowserAndroidDesktop.Width,
                     WaylandDesktopHeight = BrowserAndroidDesktop.Height,
-                    ConfigureVirtualDaemons = android ? BrowserAndroidDesktop.Register : null,
+                    ConfigureVirtualDaemons = android ? (runtime, scheduler, uts, ownerPid) =>
+                    {
+                        BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid);
+                        if (angleWebGpuProbe)
+                            BrowserAngleWebGpuProbe.Register(runtime);
+                    } : null,
                     Interactive = true,
                     Tty = true,
                     TerminalRows = (ushort)rows,
