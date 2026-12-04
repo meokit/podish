@@ -87,6 +87,7 @@ public class Process
     public const int CapabilitySysNice = 23;
     public const int CapabilitySysResource = 24;
     public const int CapabilityWakeAlarm = 35;
+    public const int CapabilityBlockSuspend = 36;
     public const int CapabilityLast = 40; // CAP_CHECKPOINT_RESTORE
     private static readonly byte[] EmptyCmdline = [];
     private static readonly ResourceLimit[] DefaultResourceLimits = CreateDefaultResourceLimits();

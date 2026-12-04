@@ -57,6 +57,8 @@ public static class CredentialService
                 process.SetCapability(Process.CapabilitySetPcap, true, true, false);
             if (process.HasBoundingCapability(Process.CapabilityWakeAlarm))
                 process.SetCapability(Process.CapabilityWakeAlarm, true, true, false);
+            if (process.HasBoundingCapability(Process.CapabilityBlockSuspend))
+                process.SetCapability(Process.CapabilityBlockSuspend, true, true, false);
         }
     }
 

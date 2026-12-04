@@ -121,6 +121,7 @@ public class CapabilityBoundingSetTests
         Assert.Equal(0, env.Invoke("SysSetGid", 1000));
         Assert.Equal(0, env.Invoke("SysPrctl", LinuxConstants.PR_CAPBSET_DROP, Process.CapabilitySetPcap));
         Assert.True(env.Process.HasEffectiveCapability(Process.CapabilitySetPcap));
+        Assert.True(env.Process.HasEffectiveCapability(Process.CapabilityBlockSuspend));
         Assert.Equal(0, env.Invoke("SysSetUid", 1000));
         Assert.All(env.Process.CapPermitted, word => Assert.Equal(0U, word));
         Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));
