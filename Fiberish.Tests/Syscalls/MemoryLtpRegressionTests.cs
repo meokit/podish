@@ -350,6 +350,21 @@ public sealed partial class LtpRegressionTests
         Assert.Equal(-(int)Errno.EFAULT,
             await env.Call("SysMremap", MemoryBase, 3 * Page, 4 * Page, 1));
 
+        using var childCpu = env.Engine.Clone(false);
+        var childMemory = env.Vma.Clone();
+        try
+        {
+            var left = childMemory.FindVmArea(MemoryBase)!.VmAnonVma;
+            var right = childMemory.FindVmArea(MemoryBase + Page)!.VmAnonVma;
+            Assert.NotNull(left);
+            Assert.Same(left, right);
+            Assert.NotSame(env.Vma.FindVmArea(MemoryBase)!.VmAnonVma, left);
+        }
+        finally
+        {
+            childMemory.Clear(childCpu);
+        }
+
         // The neighboring mapping forces relocation, including migration of both split pages.
         var address = await env.Call("SysMremap", MemoryBase, 2 * Page, 4 * Page, 1);
         var remapped = unchecked((uint)address);
