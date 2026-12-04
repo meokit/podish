@@ -181,6 +181,7 @@ export default function App() {
     const importMode = searchParams.get('import') === '1'
     const androidImage = importMode ? null : searchParams.get('android')
     const angleWebGpuProbe = Boolean(androidImage) && searchParams.get('angleWebGpuProbe') === '1'
+    const hardwareDisplay = Boolean(androidImage) && searchParams.get('angleWebGpu') === '1'
     const isBusy = status === 'downloading' || status === 'booting'
 
     const focusTerminal = useCallback(() => {
@@ -249,9 +250,11 @@ export default function App() {
             const {rows, cols} = await settleTerminalLayout()
             logStartup('found OCI metadata, booting streamed rootfs', {imageJsonUrl, rows, cols})
             if (androidImage)
-                attachDesktop(desktopRef.current)
+                attachDesktop(desktopRef.current, hardwareDisplay)
             let method = 'StartStoredImageShell'
-            if (androidImage)
+            if (hardwareDisplay)
+                method = 'StartAndroidDesktopWithWebGpu'
+            else if (androidImage)
                 method = angleWebGpuProbe ? 'StartAndroidDesktopWithAngleWebGpuProbe' : 'StartAndroidDesktop'
             const result = JSON.parse(await callWorker(method, [imageJsonUrl, rows, cols]))
             if (!result.ok)
@@ -267,7 +270,7 @@ export default function App() {
             setStatus('error')
             setSessionMessage(failureMessage)
         }
-    }, [androidImage, angleWebGpuProbe, settleTerminalLayout, trackNetworkRequest])
+    }, [androidImage, angleWebGpuProbe, hardwareDisplay, settleTerminalLayout, trackNetworkRequest])
 
     const openImportTab = useCallback(() => {
         const importUrl = new URL(globalThis.location.href)
@@ -322,7 +325,7 @@ export default function App() {
         terminal.loadAddon(fitAddon)
         terminal.open(terminalRef.current)
 
-        if (!angleWebGpuProbe) {
+        if (!angleWebGpuProbe && !hardwareDisplay) {
             try {
                 webglAddon = new WebglAddon()
                 terminal.loadAddon(webglAddon)
@@ -442,7 +445,7 @@ export default function App() {
             xtermRef.current = null
             fitRef.current = null
         }
-    }, [androidImage, angleWebGpuProbe, importMode])
+    }, [androidImage, angleWebGpuProbe, hardwareDisplay, importMode])
 
     useEffect(() => {
         if (!workerReady || bootFlowStartedRef.current)

@@ -17,10 +17,12 @@ emscripten_version=5.0.6
 
 bash "$android_dir/build-angle-webgpu.sh" --prepare-only "$build_root"
 
-patch="$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patch"
-if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
-    git -C "$angle" apply "$patch"
-fi
+for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patch" \
+             "$android_dir/angle-webgpu/0003-render-to-webgpu-texture-surfaces.patch"; do
+    if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
+        git -C "$angle" apply "$patch"
+    fi
+done
 
 if [[ ! -d "$emsdk" ]]; then
     git init --quiet "$emsdk"
@@ -62,10 +64,14 @@ ninja -C "$wasm_out"
 
 cd -- "$wasm_out"
 emcc -std=c11 -O1 -I "$angle/include" -DEGL_NO_X11 -c "$android_dir/angle-webgpu/host-probe.c" -o host-probe.o
+gl_exports="$("${EMSDK_PYTHON:-python3}" "$android_dir/angle-webgpu/gles-exports.py" \
+    "$android_dir/../graphics/guest/include/GLES3/gl3.h" "$output/gles-commands.mjs")"
+egl_exports='["_main","_podish_angle_webgpu_draw","_podish_angle_webgpu_device","_podish_angle_webgpu_surface","_podish_angle_webgpu_render_surface","_podish_angle_webgpu_release_surface","_podish_angle_webgpu_create_context","_podish_angle_webgpu_destroy_context","_podish_angle_webgpu_current","_podish_angle_webgpu_image","_podish_angle_webgpu_destroy_image","_podish_angle_webgpu_target_image","_wgpuTextureRelease","_malloc","_free"]'
+exports="$("${EMSDK_PYTHON:-python3}" -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]) + ["_" + n for n in json.loads(sys.argv[2])]))' "$egl_exports" "$gl_exports")"
+async_exports="$("${EMSDK_PYTHON:-python3}" -c 'import json,sys; print(json.dumps(["main","podish_angle_webgpu_draw","podish_angle_webgpu_device","podish_angle_webgpu_render_surface"] + json.loads(sys.argv[1])))' "$gl_exports")"
 em++ -O1 -sJSPI=1 -sMODULARIZE=1 -sINVOKE_RUN=0 -sENVIRONMENT=web,worker -sUSE_ZLIB=1 \
-    '-sJSPI_EXPORTS=["main","podish_angle_webgpu_draw"]' \
-    '-sEXPORTED_FUNCTIONS=["_main","_podish_angle_webgpu_draw","_malloc","_free"]' \
-    '-sEXPORTED_RUNTIME_METHODS=["HEAPU8"]' \
+    "-sJSPI_EXPORTS=$async_exports" "-sEXPORTED_FUNCTIONS=$exports" \
+    '-sEXPORTED_RUNTIME_METHODS=["HEAPU8","WebGPU","UTF8ToString"]' \
     host-probe.o @angle-objects.rsp "$emdawn_out/src/emdawnwebgpu/libemdawnwebgpu_c.a" \
     --js-library="$emdawn_gen/library_webgpu_enum_tables.js" \
     --js-library="$emdawn_gen/library_webgpu_generated_sig_info.js" \

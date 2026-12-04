@@ -11,25 +11,59 @@ namespace Podish.Browser;
 internal static partial class BrowserAngleWebGpuProbe
 {
     private const uint DrawTriangle = 0xc0185048;
+    private const uint DisplayBuffer = 0xc0185049;
     private const uint AbiVersion = 1;
+    private const int Create = 1, RenderTest = 2, Present = 3, Destroy = 4;
 
-    internal static void Register(KernelRuntime runtime) =>
-        runtime.Syscalls.RegisterVirtualCharacterDevice("podish-angle-webgpu", sb => new DeviceInode(sb));
+    internal static void Register(KernelRuntime runtime, bool hardwareDisplay = false) =>
+        runtime.Syscalls.RegisterVirtualCharacterDevice("podish-angle-webgpu", sb => new DeviceInode(sb, hardwareDisplay));
+
+    private sealed class Buffer
+    {
+        internal int Id;
+    }
+
+    internal static int GetBufferId(LinuxFile? file) => file?.PrivateData is Buffer buffer ? buffer.Id : 0;
+
+    internal static int CreateInternalBuffer(int width, int height) => CommandAngleWebGpuDisplay(Create, 0, width, height);
+
+    internal static void ReleaseInternalBuffer(int id) => CommandAngleWebGpuDisplay(Destroy, id, 0, 0);
 
     private sealed class DeviceInode : Inode
     {
-        internal DeviceInode(SuperBlock superBlock)
+        private readonly bool _hardwareDisplay;
+
+        internal DeviceInode(SuperBlock superBlock, bool hardwareDisplay)
         {
+            _hardwareDisplay = hardwareDisplay;
             SuperBlock = superBlock;
             Type = InodeType.CharDev;
             Ino = 0x5048;
-            Mode = 0x180; // 0600
+            Mode = hardwareDisplay ? 0x1b6 : 0x180;
             Rdev = 0xf001;
             SetInitialLinkCount(1, "ANGLE WebGPU probe registration");
         }
 
+        public override void Open(LinuxFile file)
+        {
+            base.Open(file);
+            if (_hardwareDisplay)
+                file.PrivateData = new Buffer();
+        }
+
+        public override void Release(LinuxFile file)
+        {
+            if (file.PrivateData is Buffer { Id: > 0 } buffer)
+                CommandAngleWebGpuDisplay(Destroy, buffer.Id, 0, 0);
+            base.Release(file);
+        }
+
         public override unsafe int Ioctl(LinuxFile file, FiberTask task, uint request, ulong address)
         {
+            if (_hardwareDisplay)
+                return request == DisplayBuffer && file.PrivateData is Buffer buffer
+                    ? DisplayIoctl(buffer, task, address)
+                    : -(int)Errno.ENOTTY;
             if (request != DrawTriangle)
                 return -(int)Errno.ENOTTY;
 
@@ -52,6 +86,47 @@ internal static partial class BrowserAngleWebGpuProbe
             return task.CPU.CopyToUser(address, packet) ? 0 : -(int)Errno.EFAULT;
         }
     }
+
+    private static int DisplayIoctl(Buffer buffer, FiberTask task, ulong address)
+    {
+        Span<byte> packet = stackalloc byte[24];
+        if (address == 0 || !task.CPU.CopyFromUser(address, packet))
+            return -(int)Errno.EFAULT;
+        if (BinaryPrimitives.ReadUInt32LittleEndian(packet) != AbiVersion ||
+            BinaryPrimitives.ReadUInt32LittleEndian(packet[8..]) != 0)
+            return -(int)Errno.EINVAL;
+
+        var op = BinaryPrimitives.ReadInt32LittleEndian(packet[4..]);
+        var first = BinaryPrimitives.ReadInt32LittleEndian(packet[12..]);
+        var second = BinaryPrimitives.ReadInt32LittleEndian(packet[16..]);
+        var format = BinaryPrimitives.ReadInt32LittleEndian(packet[20..]);
+        if (op == Create)
+        {
+            if (buffer.Id != 0 || first <= 0 || second <= 0 || format is not (1 or 2))
+                return -(int)Errno.EINVAL;
+            var id = CommandAngleWebGpuDisplay(Create, 0, first, second);
+            if (id <= 0)
+                return id == 0 ? -(int)Errno.EINVAL : DisplayError(id);
+            // The GPU resource belongs to the open file description. Android can pass
+            // duplicate FDs through Binder without exposing a compositor texture ID.
+            buffer.Id = id;
+            return 0;
+        }
+
+        if (buffer.Id == 0 || format != 0 || op is not (Present or RenderTest))
+            return -(int)Errno.EINVAL;
+        if (task.Process.EUID is not (0 or 1003)) // AID_ROOT and AID_GRAPHICS
+            return -(int)Errno.EPERM;
+        if (op == Present && (first != 0 || second != 0))
+            return -(int)Errno.EINVAL;
+        var result = CommandAngleWebGpuDisplay(op, buffer.Id, first, second);
+        return result == 0 ? 0 : DisplayError(result);
+    }
+
+    private static int DisplayError(int status) => status == -1 ? -(int)Errno.EOPNOTSUPP : -(int)Errno.EIO;
+
+    [JSImport("commandAngleWebGpuDisplay", "podish-worker.mjs")]
+    private static partial int CommandAngleWebGpuDisplay(int op, int id, int first, int second);
 
     [JSImport("drawAngleWebGpuProbe", "podish-worker.mjs")]
     internal static partial int DrawAngleWebGpuProbe(int esMajor, int foreground, int background, nint pixels);

@@ -160,8 +160,12 @@ public static partial class BrowserExports
     public static Task<string> StartAndroidDesktopWithAngleWebGpuProbe(string imageJsonUrl, int rows, int cols) =>
         StartStoredImage(imageJsonUrl, rows, cols, android: true, angleWebGpuProbe: true);
 
+    [JSExport]
+    public static Task<string> StartAndroidDesktopWithWebGpu(string imageJsonUrl, int rows, int cols) =>
+        StartStoredImage(imageJsonUrl, rows, cols, android: true, hardwareDisplay: true);
+
     private static async Task<string> StartStoredImage(string imageJsonUrl, int rows, int cols, bool android,
-        bool angleWebGpuProbe = false)
+        bool angleWebGpuProbe = false, bool hardwareDisplay = false)
     {
         if (string.IsNullOrWhiteSpace(imageJsonUrl))
             return Json(false, error: "imageJsonUrl is required");
@@ -199,6 +203,7 @@ public static partial class BrowserExports
                         "androidboot.hardware=redroid", "androidboot.podish=1", "androidboot.podish_wasm=1",
                         "androidboot.use_memfd=1",
                         "androidboot.redroid_gpu_mode=guest", "androidboot.podish_wayland=1",
+                        $"androidboot.podish_webgpu={(hardwareDisplay ? 1 : 0)}",
                         $"androidboot.redroid_width={BrowserAndroidDesktop.Width}",
                         $"androidboot.redroid_height={BrowserAndroidDesktop.Height}",
                         "androidboot.redroid_dpi=120", "androidboot.redroid_fps=30"
@@ -211,9 +216,12 @@ public static partial class BrowserExports
                     WaylandDesktopHeight = BrowserAndroidDesktop.Height,
                     ConfigureVirtualDaemons = android ? (runtime, scheduler, uts, ownerPid) =>
                     {
-                        BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid);
-                        if (angleWebGpuProbe)
-                            BrowserAngleWebGpuProbe.Register(runtime);
+                        if (!hardwareDisplay)
+                            BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid);
+                        if (angleWebGpuProbe || hardwareDisplay)
+                            BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay);
+                        if (hardwareDisplay)
+                            BrowserAngleGles.Register(runtime);
                     } : null,
                     Interactive = true,
                     Tty = true,

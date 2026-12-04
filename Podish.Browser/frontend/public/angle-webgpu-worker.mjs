@@ -1,6 +1,8 @@
-import { ProbeStatus, ProbePixelOffset, ProbePixelBytes } from './angle-webgpu-probe.mjs';
+import { GlesPayloadOffset, GlesWords, ProbeStatus, ProbePixelOffset, ProbePixelBytes } from './angle-webgpu-probe.mjs';
+import { createGpuDisplay } from './angle-webgpu-display.mjs';
 
 let modulePromise;
+let display;
 
 async function loadAngle() {
     if (!navigator.gpu || typeof WebAssembly.promising !== 'function') {
@@ -16,15 +18,56 @@ async function loadAngle() {
     }
 }
 
-self.onmessage = async ({ data: { prepare, esMajor, foreground, background, response } }) => {
+self.onmessage = async ({ data: { prepare, canvas, displayOp, id, first, second, glesOp, context, draw, read,
+                                  esMajor, foreground, background, response } }) => {
     if (prepare) {
-        self.postMessage({ ready: Boolean(await (modulePromise ??= loadAngle())) });
+        try {
+            const angle = await (modulePromise ??= loadAngle());
+            if (angle && canvas)
+                display = await createGpuDisplay(angle, canvas);
+            self.postMessage({ ready: Boolean(angle) });
+        } catch (error) {
+            console.warn('ANGLE GPU display initialization failed', error);
+            self.postMessage({ ready: false });
+        }
         return;
     }
 
     const state = new Int32Array(response, 0, 1);
     let status = ProbeStatus.Failed;
     try {
+        if (glesOp) {
+            if (!display)
+                return;
+            new Int32Array(response, 0, 2)[1] = await display.gles(
+                glesOp, context, draw, read, new Uint32Array(response, 8, GlesWords),
+                new Uint8Array(response, GlesPayloadOffset));
+            status = ProbeStatus.Complete;
+            return;
+        }
+        if (displayOp) {
+            if (!display)
+                return;
+            const reply = new Int32Array(response);
+            switch (displayOp) {
+                case 1:
+                    reply[1] = display.create(first, second);
+                    break;
+                case 2:
+                    reply[1] = await display.renderTest(id, first, second) ? 0 : -2;
+                    break;
+                case 3:
+                    reply[1] = await display.present(id) ? 0 : -2;
+                    break;
+                case 4:
+                    reply[1] = await display.destroy(id) ? 0 : -2;
+                    break;
+                default:
+                    return;
+            }
+            status = ProbeStatus.Complete;
+            return;
+        }
         const angle = await (modulePromise ??= loadAngle());
         if (!angle) {
             status = ProbeStatus.Unavailable;

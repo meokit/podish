@@ -1,6 +1,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <EGL/eglext_angle.h>
+#include <GLES2/gl2ext.h>
 #include <GLES3/gl3.h>
 
 #include <stdbool.h>
@@ -10,6 +11,7 @@
 
 struct probe_context {
     EGLContext handle;
+    GLuint framebuffer;
     GLint color;
 };
 
@@ -51,6 +53,7 @@ static bool create_scene(struct probe_context* probe, int es_major) {
         fprintf(stderr, "GLES offscreen framebuffer incomplete\n");
         return false;
     }
+    probe->framebuffer = framebuffer;
 
     const char* vertex = "attribute vec2 xy; void main() { gl_Position = vec4(xy, 0., 1.); }";
     const char* fragment = "precision mediump float; uniform vec4 color; void main() { gl_FragColor = color; }";
@@ -96,8 +99,7 @@ static bool create_scene(struct probe_context* probe, int es_major) {
     return glGetError() == GL_NO_ERROR;
 }
 
-static bool draw_triangle(const struct probe_context* probe, int es_major, uint32_t foreground, uint32_t background,
-                          uint8_t pixels[8]) {
+static void render_triangle(const struct probe_context* probe, int es_major, uint32_t foreground, uint32_t background) {
     glUniform4f(probe->color, channel(foreground, 0), channel(foreground, 8), channel(foreground, 16),
                 channel(foreground, 24));
     glClearColor(channel(background, 0), channel(background, 8), channel(background, 16), channel(background, 24));
@@ -106,7 +108,11 @@ static bool draw_triangle(const struct probe_context* probe, int es_major, uint3
         glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 1);
     else
         glDrawArrays(GL_TRIANGLES, 0, 3);
+}
 
+static bool draw_triangle(const struct probe_context* probe, int es_major, uint32_t foreground, uint32_t background,
+                          uint8_t pixels[8]) {
+    render_triangle(probe, es_major, foreground, background);
     memset(pixels, 0, 8);
     glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     glReadPixels(0, 15, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels + 4);
@@ -127,7 +133,7 @@ static bool create_display(void) {
     return true;
 }
 
-static bool create_context(struct probe_context* probe, int es_major) {
+static EGLConfig choose_config(int es_major) {
     const EGLint config_attributes[] = {
         EGL_SURFACE_TYPE,
         EGL_PBUFFER_BIT,
@@ -143,13 +149,19 @@ static bool create_context(struct probe_context* probe, int es_major) {
         8,
         EGL_NONE,
     };
-    const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, es_major,
-                                         EGL_CONTEXT_OPENGL_BACKWARDS_COMPATIBLE_ANGLE, EGL_FALSE, EGL_NONE};
     EGLConfig config;
     EGLint configs;
+    if (!eglChooseConfig(display, config_attributes, &config, 1, &configs) || configs != 1)
+        return NULL;
+    return config;
+}
+
+static bool create_context(struct probe_context* probe, int es_major) {
+    const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, es_major,
+                                         EGL_CONTEXT_OPENGL_BACKWARDS_COMPATIBLE_ANGLE, EGL_FALSE, EGL_NONE};
     EGLContext context = EGL_NO_CONTEXT;
-    if (eglBindAPI(EGL_OPENGL_ES_API) && eglChooseConfig(display, config_attributes, &config, 1, &configs) &&
-        configs == 1)
+    EGLConfig config = choose_config(es_major);
+    if (eglBindAPI(EGL_OPENGL_ES_API) && config)
         context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attributes);
     if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
         fprintf(stderr, "ANGLE WebGPU GLES%d surfaceless context setup failed: 0x%x\n", es_major, eglGetError());
@@ -184,6 +196,95 @@ int podish_angle_webgpu_draw(int es_major, uint32_t foreground, uint32_t backgro
                                         : !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, probe->handle))
         return 2;
     return draw_triangle(probe, es_major, foreground, background, pixels) ? 0 : 2;
+}
+
+uintptr_t podish_angle_webgpu_device(void) {
+    static EGLAttrib device;
+    if (device)
+        return (uintptr_t)device;
+    if (display == EGL_NO_DISPLAY && !create_display())
+        return 0;
+    PFNEGLQUERYDISPLAYATTRIBEXTPROC query_display =
+        (PFNEGLQUERYDISPLAYATTRIBEXTPROC)eglGetProcAddress("eglQueryDisplayAttribEXT");
+    PFNEGLQUERYDEVICEATTRIBEXTPROC query_device =
+        (PFNEGLQUERYDEVICEATTRIBEXTPROC)eglGetProcAddress("eglQueryDeviceAttribEXT");
+    EGLAttrib egl_device;
+    if (!query_display || !query_device || !query_display(display, EGL_DEVICE_EXT, &egl_device) ||
+        !query_device((EGLDeviceEXT)egl_device, EGL_WEBGPU_DEVICE_ANGLE, &device))
+        return 0;
+    return (uintptr_t)device;
+}
+
+uintptr_t podish_angle_webgpu_surface(uintptr_t texture) {
+    EGLConfig config = choose_config(3);
+    if (!config)
+        return 0;
+    const EGLint attributes[] = {EGL_NONE};
+    return (uintptr_t)eglCreatePbufferFromClientBuffer(display, EGL_WEBGPU_TEXTURE_ANGLE, (EGLClientBuffer)texture,
+                                                       config, attributes);
+}
+
+int podish_angle_webgpu_release_surface(uintptr_t surface) {
+    return eglDestroySurface(display, (EGLSurface)surface) ? 0 : 1;
+}
+
+uintptr_t podish_angle_webgpu_create_context(int version, uintptr_t share) {
+    const EGLint attributes[] = {EGL_CONTEXT_CLIENT_VERSION, version, EGL_CONTEXT_OPENGL_BACKWARDS_COMPATIBLE_ANGLE,
+                                 EGL_FALSE, EGL_NONE};
+    EGLConfig config = choose_config(version);
+    if (!config || !eglBindAPI(EGL_OPENGL_ES_API))
+        return 0;
+    return (uintptr_t)eglCreateContext(display, config, (EGLContext)share, attributes);
+}
+
+int podish_angle_webgpu_destroy_context(uintptr_t context) {
+    return eglDestroyContext(display, (EGLContext)context) ? 0 : 1;
+}
+
+int podish_angle_webgpu_current(uintptr_t context, uintptr_t draw, uintptr_t read) {
+    return eglMakeCurrent(display, (EGLSurface)draw, (EGLSurface)read, (EGLContext)context) ? 0 : 1;
+}
+
+uintptr_t podish_angle_webgpu_image(uintptr_t texture) {
+    const EGLAttrib attributes[] = {EGL_NONE};
+    return (uintptr_t)eglCreateImage(display, EGL_NO_CONTEXT, EGL_WEBGPU_TEXTURE_ANGLE, (EGLClientBuffer)texture,
+                                     attributes);
+}
+
+int podish_angle_webgpu_destroy_image(uintptr_t image) {
+    return eglDestroyImage(display, (EGLImage)image) ? 0 : 1;
+}
+
+void podish_angle_webgpu_target_image(int renderbuffer, GLenum target, uintptr_t image) {
+    if (renderbuffer) {
+        PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC bind_image =
+            (PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC)eglGetProcAddress("glEGLImageTargetRenderbufferStorageOES");
+        bind_image(target, (GLeglImageOES)image);
+    } else {
+        PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind_image =
+            (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+        bind_image(target, (GLeglImageOES)image);
+    }
+}
+
+int podish_angle_webgpu_render_surface(uintptr_t handle, int width, int height, uint32_t foreground,
+                                       uint32_t background) {
+    struct probe_context* probe = &contexts[1];
+    EGLSurface surface = (EGLSurface)handle;
+    if (probe->handle == EGL_NO_CONTEXT && !create_context(probe, 3))
+        return 1;
+    if (!eglMakeCurrent(display, surface, surface, probe->handle))
+        return 1;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, width, height);
+    render_triangle(probe, 3, foreground, background);
+    glFlush();
+    GLenum error = glGetError();
+    glBindFramebuffer(GL_FRAMEBUFFER, probe->framebuffer);
+    glViewport(0, 0, 16, 16);
+    // Release ANGLE's draw/read binding before WebGPU samples the texture.
+    EGLBoolean unbound = eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, probe->handle);
+    return unbound && error == GL_NO_ERROR ? 0 : 1;
 }
 
 int main(void) {

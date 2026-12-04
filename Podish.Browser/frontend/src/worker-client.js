@@ -556,7 +556,12 @@ function createPodishWorkerClient() {
     return {
         ready,
         invoke,
-        attachDesktop(canvas) {
+        attachDesktop(canvas, hardwareDisplay = false) {
+            if (hardwareDisplay) {
+                const target = canvas.transferControlToOffscreen()
+                worker.postMessage({type: 'attach-gpu-desktop', canvas: target}, [target])
+                return
+            }
             desktop = canvas.getContext('2d', {alpha: false})
             if (!desktop)
                 throw new Error('Android display requires a Canvas 2D context.')
@@ -590,8 +595,8 @@ function createPodishWorkerClient() {
 
 const podishWorker = createPodishWorkerClient()
 
-export function attachDesktop(canvas) {
-    podishWorker.attachDesktop(canvas)
+export function attachDesktop(canvas, hardwareDisplay) {
+    podishWorker.attachDesktop(canvas, hardwareDisplay)
 }
 
 export async function callWorker(method, args = [], transfer = []) {

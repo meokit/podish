@@ -1,5 +1,5 @@
 import {attachQueue,} from './sab-ring.mjs';
-import {drawAngleWebGpuProbe, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus} from './angle-webgpu-probe.mjs';
+import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus} from './angle-webgpu-probe.mjs';
 import {
     attachInterruptController,
     IRQ_INPUT_READY,
@@ -21,6 +21,7 @@ let interruptController = null;
 let timerControl = null;
 let httpRpc = null;
 let desktopFrameInFlight = null;
+let desktopGpuCanvas = null;
 
 const BROWSER_ASSEMBLY_NAME = 'Podish.Browser';
 const SAB_PACKET_BUFFER_SIZE = 64 * 1024;
@@ -269,6 +270,13 @@ async function getBrowserExports() {
             clearDesktop,
             drawDesktop,
             drawAngleWebGpuProbe: drawAngleWebGpuProbeIntoMemory,
+            commandAngleWebGpuDisplay,
+            commandAngleGles: (op, context, draw, read, args, payload, length) => {
+                const heap = runtimeInstance.Module.HEAPU8;
+                return commandAngleGles(op, context, draw, read,
+                    new Uint32Array(heap.buffer, args >>> 0, GlesWords),
+                    heap.subarray(payload >>> 0, (payload >>> 0) + length));
+            },
             signalInterrupt,
             requestTimer,
             cancelTimer,
@@ -302,7 +310,11 @@ async function invoke(method, args) {
     const fn = browserExports[method];
     if (typeof fn !== 'function')
         throw new Error(`Unknown BrowserExports method: ${method}`);
-    if (method === 'StartAndroidDesktopWithAngleWebGpuProbe') {
+    if (method === 'StartAndroidDesktopWithWebGpu') {
+        if (!desktopGpuCanvas || !await prepareAngleWebGpuProbe(desktopGpuCanvas))
+            throw new Error('Android WebGPU display initialization failed');
+        desktopGpuCanvas = null;
+    } else if (method === 'StartAndroidDesktopWithAngleWebGpuProbe') {
         try {
             await prepareAngleWebGpuProbe();
         } catch (error) {
@@ -322,6 +334,10 @@ function collectTransferables(result) {
 
 self.onmessage = async event => {
     const message = event.data;
+    if (message?.type === 'attach-gpu-desktop') {
+        desktopGpuCanvas = message.canvas;
+        return;
+    }
     if (message?.type === 'attach-desktop') {
         desktopFrameInFlight = new Int32Array(message.frameState);
         return;
