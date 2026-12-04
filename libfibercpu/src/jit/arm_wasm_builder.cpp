@@ -12,6 +12,7 @@
 #include "aarch64/builder_primitives.h"
 #include "aarch64/decoder.h"
 #include "aarch64/flag_liveness.h"
+#include "jit/arm_direct_jit.h"
 #include "jit/wasm_builder.h"
 #include "mem/tlb.h"
 
@@ -187,8 +188,7 @@ class BlockEmitter {
         w_.LocalGet(Nzcv);
     }
 
-    void Replay(const DecodedOp* op, uint32_t dirty) {
-        FlushRegisters(dirty);
+    void AdvanceSlot(const DecodedOp* op) {
         const auto offset = reinterpret_cast<uintptr_t>(op) - reinterpret_cast<uintptr_t>(block_.FirstOp());
         if (offset) {
             w_.LocalGet(Slot);
@@ -196,12 +196,30 @@ class BlockEmitter {
             w_.I32Add();
             w_.LocalSet(Slot);
         }
+    }
+
+    void Replay(const DecodedOp* op, uint32_t dirty) {
+        FlushRegisters(dirty);
+        AdvanceSlot(op);
         // The caller precharged the whole block. The interpreter's handler
         // refunds the unretired suffix on a fault using the original ordinal.
         // NZCV travels in the handler ABI. No Wasm locals survive the replay.
         TailArgs();
         w_.LocalGet(Slot);
         w_.I32Load(offsetof(DecodedOp, handler), 2);
+        w_.ReturnCallIndirect(kHandlerTypeIndex, kDispatchTableIndex);
+    }
+
+    void TransferIndirect(const DecodedOp* op, Value target) {
+        FlushRegisters(dirty_);
+        const auto refund = block_.inst_count() - op->GuestIndex() - 1;
+        if (refund) ChangeLimit(refund);
+        w_.LocalGet(Cpu);
+        Push64(target);
+        w_.I64Store(offsetof(State, pc), 3);
+        AdvanceSlot(op);
+        TailArgs();
+        w_.I32ConstU(reinterpret_cast<uintptr_t>(&ArmWasmJitBranchIndirect));
         w_.ReturnCallIndirect(kHandlerTypeIndex, kDispatchTableIndex);
     }
 
@@ -536,6 +554,22 @@ class BlockEmitter {
         Value pc() const { return constant(e.block_.start_pc() + slot->GuestIndex() * 4); }
         Value bound_target() const { return constant(op.target_pc); }
 
+        template <Kind kind>
+            requires(kind == Kind::BranchRegister)
+        void native_control() {
+            auto target = Gpr(op.rn);
+            if (op.operation) {
+                // BLR X30 targets the old link register.
+                if (op.rn == 30) {
+                    e.Push64(target);
+                    target = e.Save64();
+                }
+                write_gpr(constant(30), constant(0), constant(pc().Immediate() + 4));
+            }
+            e.TransferIndirect(slot, target);
+            terminal = true;
+        }
+
         void branch(Value predicate, Value target) {
             const auto refund = e.block_.inst_count() - slot->GuestIndex() - 1;
             if (predicate.kind == Value::Kind::Constant) {
@@ -791,6 +825,8 @@ class BlockEmitter {
                 return &Emit<Kind::ConditionalCompare>;
             case Kind::BranchImmediate:
                 return &Emit<Kind::BranchImmediate>;
+            case Kind::BranchRegister:
+                return &Emit<Kind::BranchRegister>;
             case Kind::BranchCondition:
                 return &Emit<Kind::BranchCondition>;
             case Kind::CompareBranch:

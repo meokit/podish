@@ -196,6 +196,59 @@ void CheckFlagLiveness() {
     CheckIntegerSequence(full_block, 1);
 }
 
+void CheckIndirectBranches() {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{};
+    code[0] = 0xb1000421; // ADDS X1, X1, #1
+    code[1] = 0xd63f03c0; // BLR X30
+    code[2] = 0x91000884; // ADD X4, X4, #2
+    code[3] = Brk;
+    code[16] = 0x91000484; // ADD X4, X4, #1
+    code[17] = 0xd65f03c0; // RET
+    code[32] = 0x91001084; // ADD X4, X4, #4
+    code[33] = 0xd61f02e0; // BR X23
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+
+    for (const auto word : {16u, 32u, 16u, 32u}) {
+        for (auto* m : {&ref, &jit}) {
+            AArch64_RegWrite(m->cpu, 1, UINT64_MAX);
+            AArch64_RegWrite(m->cpu, 4, 0);
+            AArch64_RegWrite(m->cpu, 23, Pc + 8);
+            AArch64_RegWrite(m->cpu, 30, Pc + 4 * word);
+            m->Run(Pc, 32);
+            assert(X86_GetFaultVector(m->cpu) == 3);
+        }
+        Compare(jit, ref);
+        assert(AArch64_RegRead(jit.cpu, 4) == (word == 16 ? 3 : 6));
+        assert(AArch64_RegRead(jit.cpu, 30) == Pc + 8);
+        CheckEmitted(jit.Compiled(Pc + 4 * word, code.data()), 2);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), 2);
+
+    for (const auto invalid : {Pc + PageBytes, Pc + 65}) {
+        for (auto* m : {&ref, &jit}) {
+            AArch64_RegWrite(m->cpu, 1, 0);
+            AArch64_RegWrite(m->cpu, 30, invalid);
+            m->Run(Pc, 32);
+            assert(X86_GetFaultVector(m->cpu) != 3);
+            assert(AArch64_RegRead(m->cpu, 30) == Pc + 8);
+        }
+        Compare(jit, ref);
+    }
+
+    for (const auto budget : {1, 2, 3, 4, 5}) {
+        for (auto* m : {&ref, &jit}) {
+            AArch64_RegWrite(m->cpu, 1, UINT64_MAX);
+            AArch64_RegWrite(m->cpu, 4, 0);
+            AArch64_RegWrite(m->cpu, 30, Pc + 64);
+            m->Run(Pc, budget);
+        }
+        Compare(jit, ref);
+    }
+}
+
 void CheckConditions() {
     Machine jit{Exact};
     Machine ref{"JitMode=off\0"sv};
@@ -561,6 +614,7 @@ void CheckEvictionThreshold() {
 
 int main() {
     CheckConditions();
+    CheckIndirectBranches();
     CheckIntegerInstructions();
     CheckFlagLiveness();
     CheckBudgetAndInvalidation();

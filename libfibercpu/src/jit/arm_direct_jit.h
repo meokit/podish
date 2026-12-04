@@ -4,7 +4,10 @@
 
 namespace fiberish::aarch64::detail {
 extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitLeave(A64_HANDLER_PARAMS);
-}
+#if FIBERCPU_AARCH64_WASM_JIT
+FIBERCPU_AARCH64_HANDLER_ABI int64_t ArmWasmJitBranchIndirect(A64_HANDLER_PARAMS);
+#endif
+}  // namespace fiberish::aarch64::detail
 
 namespace fiberish {
 struct EmuState;

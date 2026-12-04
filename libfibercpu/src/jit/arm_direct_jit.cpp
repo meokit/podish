@@ -40,6 +40,15 @@ extern "C" FIBERCPU_AARCH64_HANDLER_ABI int64_t FiberArmJitLeave(A64_HANDLER_PAR
     return instr_limit;
 }
 
+#if FIBERCPU_AARCH64_WASM_JIT
+FIBERCPU_AARCH64_HANDLER_ABI int64_t ArmWasmJitBranchIndirect(A64_HANDLER_PARAMS) {
+    const auto target = state.pc;
+    const auto& extra = GetExtraOperands(*current);
+    A64_RESOLVE_BRANCH_TARGET_INLINE(target == extra.primary + 4 ? current->NextOp<true>()->payload : extra.secondary,
+                                     target, true);
+}
+#endif
+
 }  // namespace fiberish::aarch64::detail
 
 namespace fiberish {
