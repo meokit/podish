@@ -73,6 +73,9 @@ public partial class SyscallManager
         else if (domain == LinuxConstants.AF_INET6) af = AddressFamily.InterNetworkV6;
         else return -(int)Errno.EAFNOSUPPORT;
 
+        // Browsers expose HTTP but cannot open the host .NET sockets used for these families.
+        if (OperatingSystem.IsBrowser()) return -(int)Errno.EAFNOSUPPORT;
+
         if (realType == LinuxConstants.SOCK_STREAM) sockType = SocketType.Stream;
         else if (realType == LinuxConstants.SOCK_DGRAM) sockType = SocketType.Dgram;
         else if (realType == LinuxConstants.SOCK_RAW) sockType = SocketType.Raw;

@@ -20,6 +20,20 @@ public partial class SyscallManager
         RegisterVirtualCharacterDevice("kmsg_debug", sb => new GuestKmsgInode(sb, Logger, debug: true));
     }
 
+    public void RegisterAndroidEntropyDevice()
+    {
+        // Android's prng_seeder expects a read-only entropy device owned by its service UID.
+        // RandomInode uses the host cryptographic random source, including Web Crypto in browsers.
+        RegisterVirtualCharacterDevice("hw_random", sb => new RandomInode(sb)
+        {
+            Ino = 0x0ab7,
+            Rdev = 0x0ab7,
+            Mode = 0x100,
+            Uid = 1092,
+            Gid = 1092
+        });
+    }
+
     internal LinuxFile? PinBinderTransferFile(FiberTask task, int fd)
     {
 #if FIBER_AARCH64_SMP

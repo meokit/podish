@@ -19,6 +19,7 @@ let sidecarQueues = null;
 let interruptController = null;
 let timerControl = null;
 let httpRpc = null;
+let desktopFrameInFlight = null;
 
 const BROWSER_ASSEMBLY_NAME = 'Podish.Browser';
 const SAB_PACKET_BUFFER_SIZE = 64 * 1024;
@@ -98,6 +99,30 @@ export function pollInterrupt(mask = 0xFFFFFFFF) {
     if (!interruptController)
         return 0;
     return interruptController.take(mask >>> 0);
+}
+
+function clearDesktop() {
+    if (desktopFrameInFlight)
+        self.postMessage({type: 'desktop-clear'});
+}
+
+function drawDesktop(address, width, height, stride) {
+    if (!desktopFrameInFlight || !runtimeInstance || Atomics.compareExchange(desktopFrameInFlight, 0, 0, 1) !== 0)
+        return;
+    const heap = runtimeInstance.Module.HEAPU8;
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    const base = address >>> 0;
+    for (let y = 0; y < height; y++) {
+        let source = base + y * stride;
+        let destination = y * width * 4;
+        for (let x = 0; x < width; x++, source += 4, destination += 4) {
+            pixels[destination] = heap[source + 2];
+            pixels[destination + 1] = heap[source + 1];
+            pixels[destination + 2] = heap[source];
+            pixels[destination + 3] = 255;
+        }
+    }
+    self.postMessage({type: 'desktop-frame', width, height, pixels}, [pixels.buffer]);
 }
 
 export async function waitForInterrupt(mask = 0xFFFFFFFF, timeoutMs = -1) {
@@ -226,6 +251,8 @@ async function getBrowserExports() {
         runtimeInstance = runtime;
 
         runtime.setModuleImports('podish-worker.mjs', {
+            clearDesktop,
+            drawDesktop,
             signalInterrupt,
             requestTimer,
             cancelTimer,
@@ -272,6 +299,10 @@ function collectTransferables(result) {
 
 self.onmessage = async event => {
     const message = event.data;
+    if (message?.type === 'attach-desktop') {
+        desktopFrameInFlight = new Int32Array(message.frameState);
+        return;
+    }
     if (message?.type === 'init-sab') {
         sidecarQueues = {
             input: attachQueue(message.inputBuffer, message.inputCapacity),

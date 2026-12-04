@@ -1,11 +1,10 @@
 using Fiberish.Core;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
-using Podish.Wayland;
 
-namespace Podish.Cli.Wayland;
+namespace Podish.Wayland;
 
-internal sealed class WaylandServerSession
+public sealed class WaylandServerSession
 {
     private readonly WaylandConnection _connection;
     private readonly WaylandClient _client;
@@ -39,7 +38,7 @@ internal sealed class WaylandServerSession
 
     public WaylandClient Client => _client;
 
-    public async Task RunAsync()
+    public async Task RunAsync(Func<ValueTask>? afterDispatch = null)
     {
         _connection.RawConnection.File.Flags &= ~FileFlags.O_NONBLOCK;
         _logger.LogDebug("Wayland session entering receive loop");
@@ -73,6 +72,8 @@ internal sealed class WaylandServerSession
             try
             {
                 await _client.ProcessMessageAsync(message);
+                if (afterDispatch != null)
+                    await afterDispatch();
                 _logger.LogDebug("Wayland dispatch completed object={ObjectId} interface={Interface} opcode={Opcode} message={Message}",
                     message.Header.ObjectId, interfaceName, message.Header.Opcode, messageName);
             }

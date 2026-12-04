@@ -47,6 +47,7 @@ public sealed class PodishRunSpec
     public bool KmsDrm { get; init; }
     public bool UseGuestKmsLibraries { get; init; }
     public bool AndroidBinder { get; init; }
+    internal Action<KernelRuntime, KernelScheduler, UTSNamespace?, int>? ConfigureVirtualDaemons { get; init; }
     public string? VenusRendererPath { get; init; }
     public int FbdevWidth { get; init; } = 640;
     public int FbdevHeight { get; init; } = 480;
@@ -660,6 +661,7 @@ public sealed class PodishContext : IDisposable
             CpuOptions = effectiveSpec.CpuOptions,
             EnablePulseServer = effectiveSpec.PulseServer,
             EnableWaylandServer = effectiveSpec.WaylandServer,
+            ConfigureVirtualDaemons = effectiveSpec.ConfigureVirtualDaemons,
             WaylandDesktopWidth = effectiveSpec.WaylandDesktopWidth,
             WaylandDesktopHeight = effectiveSpec.WaylandDesktopHeight,
             EnableGles = effectiveSpec.Gles,
@@ -686,10 +688,11 @@ public sealed class PodishContext : IDisposable
         return await StartInternalAsync(spec, true, containerIdOverride, specAlreadyResolved: true);
     }
 
-    private Task<int> RunInCurrentThreadAsync(ContainerRunRequest request)
+    private async Task<int> RunInCurrentThreadAsync(ContainerRunRequest request)
     {
+        using var _ = Logging.BeginScope(LoggerFactory);
         var service = new ContainerRuntimeService(_logger, LoggerFactory);
-        return service.RunAsync(request);
+        return await service.RunAsync(request);
     }
 
     private Task<int> RunInDedicatedRuntimeThreadAsync(ContainerRunRequest request)

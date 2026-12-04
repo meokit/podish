@@ -3,6 +3,7 @@ import {Terminal} from '@xterm/xterm'
 import {FitAddon} from '@xterm/addon-fit'
 import {WebglAddon} from '@xterm/addon-webgl'
 import {
+    attachDesktop,
     callWorker,
     decoder,
     encoder,
@@ -162,6 +163,7 @@ function ImportRootfsModal({open, busy, selectedFileName, onPickFile, onCancel, 
 
 export default function App() {
     const terminalRef = useRef(null)
+    const desktopRef = useRef(null)
     const xtermRef = useRef(null)
     const fitRef = useRef(null)
     const bootFlowStartedRef = useRef(false)
@@ -177,6 +179,7 @@ export default function App() {
 
     const searchParams = useMemo(() => new URLSearchParams(globalThis.location?.search || ''), [])
     const importMode = searchParams.get('import') === '1'
+    const androidImage = importMode ? null : searchParams.get('android')
     const isBusy = status === 'downloading' || status === 'booting'
 
     const focusTerminal = useCallback(() => {
@@ -231,20 +234,25 @@ export default function App() {
     const bootDefault = useCallback(async () => {
         setStatus('downloading')
         logStartup('preparing default browser rootfs')
+        let failureMessage = 'Download failed'
         try {
-            const imageJsonUrl = getDefaultImageJsonUrl()
+            const imageJsonUrl = androidImage
+                ? new URL(androidImage, globalThis.location.href).toString()
+                : getDefaultImageJsonUrl()
             const imageResp = await trackNetworkRequest(() => fetch(imageJsonUrl))
             if (!imageResp.ok)
                 throw new Error(`HTTP ${imageResp.status}: ${imageResp.statusText}`)
 
+            setStatus('booting')
+            failureMessage = 'Boot failed'
             const {rows, cols} = await settleTerminalLayout()
             logStartup('found OCI metadata, booting streamed rootfs', {imageJsonUrl, rows, cols})
-            const result = JSON.parse(await callWorker('StartStoredImageShell', [imageJsonUrl, rows, cols]))
-            if (!result.ok) {
-                setStatus('error')
-                setSessionMessage('Boot failed')
-                return
-            }
+            if (androidImage)
+                attachDesktop(desktopRef.current)
+            const method = androidImage ? 'StartAndroidDesktop' : 'StartStoredImageShell'
+            const result = JSON.parse(await callWorker(method, [imageJsonUrl, rows, cols]))
+            if (!result.ok)
+                throw new Error(result.error || 'Boot failed')
 
             setStatus('running')
             setSessionMessage(`Container started: ${result.containerId}`)
@@ -252,11 +260,11 @@ export default function App() {
             })
             startSessionRunLoop()
         } catch (error) {
-            xtermRef.current?.writeln(`\x1b[31m✗\x1b[0m Download failed: ${error}`)
+            xtermRef.current?.writeln(`\x1b[31m✗\x1b[0m ${failureMessage}: ${error}`)
             setStatus('error')
-            setSessionMessage('Download failed')
+            setSessionMessage(failureMessage)
         }
-    }, [settleTerminalLayout, trackNetworkRequest])
+    }, [androidImage, settleTerminalLayout, trackNetworkRequest])
 
     const openImportTab = useCallback(() => {
         const importUrl = new URL(globalThis.location.href)
@@ -334,7 +342,9 @@ export default function App() {
         terminal.writeln('\x1b[1;38;5;99m |  __/ (_) | (_| | \\__ \\ | | |\x1b[0m')
         terminal.writeln('\x1b[1;38;5;99m |_|   \\___/ \\__,_|_|___/_| |_|\x1b[0m')
         terminal.writeln('')
-        terminal.writeln('\x1b[38;5;244m x86 Linux in your browser — powered by WebAssembly\x1b[0m')
+        terminal.writeln(androidImage
+            ? '\x1b[38;5;244m Android 13 boot console\x1b[0m'
+            : '\x1b[38;5;244m x86 Linux in your browser — powered by WebAssembly\x1b[0m')
         terminal.writeln('\x1b[38;5;244m GitHub: https://github.com/meokit/podish\x1b[0m')
         terminal.writeln('\x1b[38;5;244m AltStore: https://github.com/meokit/podish-altstore\x1b[0m')
         terminal.writeln('')
@@ -427,7 +437,7 @@ export default function App() {
             xtermRef.current = null
             fitRef.current = null
         }
-    }, [importMode])
+    }, [androidImage, importMode])
 
     useEffect(() => {
         if (!workerReady || bootFlowStartedRef.current)
@@ -495,6 +505,10 @@ export default function App() {
             </header>
 
             <main className="flex min-h-0 flex-1 flex-col px-0 pb-0 pt-0 sm:px-4 sm:pb-4 sm:pt-3">
+                {androidImage && (
+                    <canvas ref={desktopRef} width={540} height={320} aria-label="Android desktop"
+                            className="mx-auto mb-3 max-h-[65dvh] max-w-full bg-black"/>
+                )}
                 <div
                     ref={terminalRef}
                     onClick={focusTerminal}

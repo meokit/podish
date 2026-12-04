@@ -91,6 +91,9 @@ function createPodishWorkerClient() {
     const readingHttpRequests = new Set()
     let networkActivityCount = 0
     let onNetworkActivityChange = null
+    let desktop = null
+    let desktopFrameInFlight = null
+    let desktopHasFrame = false
 
     function updateNetworkActivity(delta) {
         networkActivityCount = Math.max(0, networkActivityCount + delta)
@@ -513,6 +516,27 @@ function createPodishWorkerClient() {
             processHttpRpcKick()
             return
         }
+        if (message?.type === 'desktop-frame') {
+            try {
+                const {width, height, pixels} = message
+                if (desktop.canvas.width !== width || desktop.canvas.height !== height) {
+                    desktop.canvas.width = width
+                    desktop.canvas.height = height
+                }
+                desktop.putImageData(new ImageData(pixels, width, height), 0, 0)
+                if (!desktopHasFrame) {
+                    console.info(`[podish/android] first Wayland shm frame ${width}x${height}`)
+                    desktopHasFrame = true
+                }
+            } finally {
+                Atomics.store(desktopFrameInFlight, 0, 0)
+            }
+            return
+        }
+        if (message?.type === 'desktop-clear') {
+            desktop.clearRect(0, 0, desktop.canvas.width, desktop.canvas.height)
+            return
+        }
         if (message?.type !== 'response') return
         const entry = pending.get(message.id)
         if (!entry) return
@@ -532,6 +556,15 @@ function createPodishWorkerClient() {
     return {
         ready,
         invoke,
+        attachDesktop(canvas) {
+            desktop = canvas.getContext('2d', {alpha: false})
+            if (!desktop)
+                throw new Error('Android display requires a Canvas 2D context.')
+            // The emulator can block its worker while waiting for a guest event.
+            // Present on the page and allow at most one frame in transit.
+            desktopFrameInFlight = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+            worker.postMessage({type: 'attach-desktop', frameState: desktopFrameInFlight.buffer})
+        },
         writeInput,
         writeResize,
         stopSession,
@@ -556,6 +589,10 @@ function createPodishWorkerClient() {
 }
 
 const podishWorker = createPodishWorkerClient()
+
+export function attachDesktop(canvas) {
+    podishWorker.attachDesktop(canvas)
+}
 
 export async function callWorker(method, args = [], transfer = []) {
     return podishWorker.invoke(method, args, transfer)

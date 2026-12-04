@@ -387,6 +387,7 @@ public sealed class ContainerRuntimeService
             {
                 runtime.Syscalls.RegisterAndroidBinderDevices();
                 runtime.Syscalls.RegisterAndroidDmaHeap();
+                runtime.Syscalls.RegisterAndroidEntropyDevice();
                 runtime.Syscalls.RegisterGuestKmsg();
             }
 

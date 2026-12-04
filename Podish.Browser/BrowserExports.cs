@@ -149,7 +149,14 @@ public static partial class BrowserExports
     }
 
     [JSExport]
-    public static async Task<string> StartStoredImageShell(string imageJsonUrl, int rows = 24, int cols = 80)
+    public static Task<string> StartStoredImageShell(string imageJsonUrl, int rows = 24, int cols = 80) =>
+        StartStoredImage(imageJsonUrl, rows, cols, android: false);
+
+    [JSExport]
+    public static Task<string> StartAndroidDesktop(string imageJsonUrl, int rows, int cols) =>
+        StartStoredImage(imageJsonUrl, rows, cols, android: true);
+
+    private static async Task<string> StartStoredImage(string imageJsonUrl, int rows, int cols, bool android)
     {
         if (string.IsNullOrWhiteSpace(imageJsonUrl))
             return Json(false, error: "imageJsonUrl is required");
@@ -179,11 +186,23 @@ public static partial class BrowserExports
         {
             var session = await context.StartWithRootFileSystemAsync(new PodishRunSpec
                 {
-                    Name = "browser-layer-shell",
-                    Hostname = "browser-layer-shell",
+                    Name = android ? "browser-android" : "browser-layer-shell",
+                    Hostname = android ? "browser-android" : "browser-layer-shell",
                     Rootfs = imageJsonUrl,
-                    Exe = "/bin/sh",
-                    ExeArgs = [],
+                    Exe = android ? "/init" : "/bin/sh",
+                    ExeArgs = android ? [
+                        "androidboot.hardware=redroid", "androidboot.podish=1", "androidboot.use_memfd=1",
+                        "androidboot.redroid_gpu_mode=guest", "androidboot.podish_wayland=1",
+                        $"androidboot.redroid_width={BrowserAndroidDesktop.Width}",
+                        $"androidboot.redroid_height={BrowserAndroidDesktop.Height}",
+                        "androidboot.redroid_dpi=120", "androidboot.redroid_fps=30"
+                    ] : [],
+                    AndroidBinder = android,
+                    CpuOptions = android ? ["JitMode=exact"] : [],
+                    WaylandServer = android,
+                    WaylandDesktopWidth = BrowserAndroidDesktop.Width,
+                    WaylandDesktopHeight = BrowserAndroidDesktop.Height,
+                    ConfigureVirtualDaemons = android ? BrowserAndroidDesktop.Register : null,
                     Interactive = true,
                     Tty = true,
                     TerminalRows = (ushort)rows,

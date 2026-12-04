@@ -35,6 +35,7 @@
 
     <ItemGroup>
         <ProjectReference Include="../Podish.Core/Podish.Core.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
+        <ProjectReference Include="../Podish.Wayland/Podish.Wayland.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <ProjectReference Include="../Fiberish.Core/Fiberish.Core.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <ProjectReference Include="../Fiberish.X86/Fiberish.X86.csproj" AdditionalProperties="FiberishForceBrowserWasm=true"/>
         <NativeFileReference Include="$(FibercpuWasmNativeDir)/libfibercpu.a"/>

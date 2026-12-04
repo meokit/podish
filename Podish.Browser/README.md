@@ -25,6 +25,24 @@ Open `http://127.0.0.1:8081/?import=1` to upload a rootfs archive. To serve the
 default streamed rootfs, use `build-rootfs.sh` to prepare `image.json`,
 `indexes/`, and `blobs/` under `frontend/public/rootfs/` before publishing.
 
+## Boot an Android 13 image
+
+Use the [Android 13 arm64 image](../android/README.md) with `hwcomposer.podish.so`
+at `/vendor/lib64/hw/hwcomposer.podish.so`. The [HWC build instructions](../android/README.md#present-android-in-the-cli-window)
+produce this library. Add it to the rootfs before importing the tar with
+`Podish.Cli import rootfs.tar localhost/podish-android13:browser`.
+
+```sh
+dotnet publish Podish.Browser -c Release -p:FiberGuestI386=false -p:FibercpuBakingPreset=1.5m -p:WasmBlockJit=ON -o /tmp/podish-browser
+ln -s "$PWD/.fiberpod/oci/images/localhost_podish-android13_browser" /tmp/podish-browser/wwwroot/android
+python3 scripts/serve_browserwasm.py --dir /tmp/podish-browser/wwwroot
+```
+
+Open `http://127.0.0.1:8081/?android=/android/image.json`. The page streams the
+image, starts `/init` with Binder enabled, and shows boot output below the 540 × 320
+display. Android uses its guest software renderer and sends frames through the
+Wayland HWC bridge over `wl_shm`. Browser pointer and touch input are pending.
+
 ## Run in Node.js
 
 Run a noninteractive i386 guest command from an uncompressed rootfs tar. The
