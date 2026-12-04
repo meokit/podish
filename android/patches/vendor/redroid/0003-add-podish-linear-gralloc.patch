@@ -1,5 +1,5 @@
 diff --git a/gpu_config.sh b/gpu_config.sh
-index 092cf6b..427fde1 100644
+index 092cf6b..427fde1 100755
 --- a/gpu_config.sh
 +++ b/gpu_config.sh
 @@ -92,3 +92,3 @@ gpu_setup_guest() {

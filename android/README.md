@@ -64,7 +64,7 @@ The Linux export archives both ext4 images with numeric guest ownership and plac
 
 ## Attempt a boot
 
-Run from the Podish checkout after building [`Podish.Cli` with AArch64 support](../docs/aarch64-guests.md). ReDroid imports startup properties from init’s command line. `androidboot.podish=1` selects the guest’s single mount namespace and `androidboot.use_memfd=1` selects memfd for Android shared memory. The software-display diagnostic used a 320 × 540 display at 120 dpi and 8 fps.
+Run from the Podish checkout after building [`Podish.Cli` with AArch64 support](../docs/aarch64-guests.md). The command uses `JitMode=exact`, which requires building the CLI with `-p:AArch64Jit=ON`. ReDroid imports startup properties from init’s command line. `androidboot.podish=1` selects the guest’s single mount namespace and `androidboot.use_memfd=1` selects memfd for Android shared memory. The diagnostic uses a 320 × 540 display at 120 dpi and 8 fps.
 
 ```bash
 cli=Podish.Cli/bin/Release/net11.0/Podish.Cli.dll
@@ -88,3 +88,37 @@ bash android/build-venus-hal.sh "$ndk" "$mesa_archive" "$build_root"
 ```
 
 Add `--venus-renderer "$renderer"` and `--volume "$hal:/vendor/lib64/hw/vulkan.podish.so:ro"` to `podish run`, where `hal` points to the built driver. Add `androidboot.podish_vulkan=1` after `/init` and retain `androidboot.redroid_gpu_mode=guest`. The ReDroid patch selects Podish when the device and HAL are available. Its normal guest-mode Vulkan selection remains available for software boots. The direct Vulkan renderer can run offscreen with these options. [Direct transport and display status](../docs/android13-guests.md#podish-vulkan-transport)
+
+### Present Android in the CLI window
+
+Build the HWC bridge with the Android API 33 NDK and the Android 13 HAL headers from the external AOSP checkout.
+
+```bash
+bash android/build-wayland-hwc.sh "$ndk" "$build_root/source" "$build_root/wayland-hwc"
+```
+
+`androidboot.podish_wayland=1` selects the HWC bridge and grants the Android `graphics` group access to `/run/wayland-0`. Keep the Wayland and ReDroid display dimensions the same. [CLI Vulkan compositor](../docs/guest-vulkan-apple.md)
+
+For hardware rendering in the guest, rebuild the macOS framework from this branch with `bash scripts/apple/prepare-venus.sh macosx`. Build the gralloc HAL using the Mesa source directory extracted by `build-venus-hal.sh`, where `hal` is the Vulkan driver path printed by that script.
+
+```bash
+bash android/build-gralloc-hal.sh "$ndk" "${hal%/*}/mesa-26.2.7" "$build_root/wayland-hwc"
+```
+
+Run the imported image on macOS with the three guest HALs and the `PodishVenus.framework` executable.
+
+```bash
+renderer="$PWD/PodishApp/artifacts/venus/vulkan/macosx/PodishVenus.framework/PodishVenus"
+dotnet "$cli" run --rm --android-binder --network private \
+    --fs-backend overlay-tmpfs --cpu-opt JitMode=exact \
+    --wayland-server --wayland-desktop-size 320x540 --venus-renderer "$renderer" \
+    --volume "$hal:/vendor/lib64/hw/vulkan.podish.so:ro" \
+    --volume "$build_root/wayland-hwc/gralloc.podish.so:/vendor/lib64/hw/gralloc.podish.so:ro" \
+    --volume "$build_root/wayland-hwc/hwcomposer.podish.so:/vendor/lib64/hw/hwcomposer.podish.so:ro" \
+    "$image" /init androidboot.hardware=redroid androidboot.podish=1 androidboot.use_memfd=1 \
+    androidboot.redroid_gpu_mode=guest androidboot.podish_vulkan=1 androidboot.podish_wayland=1 \
+    androidboot.redroid_width=320 androidboot.redroid_height=540 \
+    androidboot.redroid_dpi=120 androidboot.redroid_fps=8
+```
+
+`androidboot.podish_vulkan=1` selects both Podish graphics HALs when present. SurfaceFlinger renders via ANGLE on the host GPU. The composer HAL imports the client target into Wayland as a linear DMA-BUF with explicit fences. Check `RenderEngine` for the host GPU name and `PodishWaylandHwc` for `via dma-buf` in Android's logcat.

@@ -40,12 +40,12 @@ The upstream export places the flattened runtime package in `/system/apex`, whil
 
 ## Wayland fences on macOS
 
-Use the prepared ARM64 root filesystem and set `cc` to the NDK's `aarch64-linux-android33-clang`. This probe commits a DMA-BUF with a pending acquire fence, signals it after the commit, replaces the frame, and polls for the first buffer's release.
+Use the prepared ARM64 root filesystem and set `cc` to the NDK's `aarch64-linux-android33-clang`. This probe checks fence merging through Android's `libsync`, then commits a DMA-BUF with a pending acquire fence, signals it, and checks that the first buffer is released after replacement.
 
 ```sh
 probe=$(mktemp -d)/wayland-fence-probe
 "$cc" -O2 -Wall -Wextra -Werror -I android/hwc \
-    tests/android/wayland-fence-probe.c android/hwc/wayland.c -llog -o "$probe"
+    tests/android/wayland-fence-probe.c android/hwc/wayland.c -ldl -llog -o "$probe"
 dotnet "$cli" run --rm --rootfs "$rootfs" --wayland-server \
     --wayland-desktop-size 160x160 --venus-renderer "$renderer" \
     --volume "$probe:/system/bin/wayland-fence-probe:ro" /system/bin/wayland-fence-probe

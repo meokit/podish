@@ -11,6 +11,8 @@ Vulkan builds require Metal 4 on Apple silicon macOS 26 or on a physical iOS 26 
 
 The Swift view supplies the `CAMetalLayer` and forwards Apple input to the built-in Wayland compositor in both builds. The compositor owns the scene, frame callbacks, and buffer release. Each package embeds its selected graphics frameworks and a matching rootfs.
 
+On macOS, `podish run --wayland-server --venus-renderer "$renderer"` uses the same DiligentCore Vulkan renderer in an SDL window. Set `renderer` to the executable inside `PodishVenus.framework`. The CLI enables linear Venus PRIME imports and Wayland explicit synchronization when using this renderer. `--wayland-desktop-size WIDTHxHEIGHT` sets the logical window size.
+
 ## Vulkan presentation
 
 The Debian Mesa WSI blits to a linear Venus PRIME buffer and commits it with an acquire `sync_file` using `zwp_linux_explicit_synchronization_v1`. Podish resolves the virtual fence and waits asynchronously before enqueueing the frame. Wayland hands the compositor the PRIME backing, plane offset, row pitch, dimensions, and DRM format.
