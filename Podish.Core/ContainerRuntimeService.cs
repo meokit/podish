@@ -118,7 +118,7 @@ public sealed class ContainerRuntimeService
     public async Task<int> RunAsync(ContainerRunRequest request)
     {
         await Task.CompletedTask;
-        using var memoryContext = new MemoryRuntimeContext();
+        using var memoryContext = new MemoryRuntimeContext { UseAndroidAddressLayout = request.EnableAndroidBinder };
 
         var scheduler = new KernelScheduler(request.AArch64VirtualCpuCount);
         scheduler.LoggerFactory = _loggerFactory;

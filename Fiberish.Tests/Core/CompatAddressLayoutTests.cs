@@ -58,6 +58,62 @@ public sealed class CompatAddressLayoutTests
             $"mapped=0x{mapped:x8} mmap_base=0x{layout.MmapBase:x8}");
     }
 
+#if FIBER_GUEST_AARCH64
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AArch64Mmap_LargeReservationAvoidsArtBootImageInAndroid(bool android)
+    {
+        using var context = new MemoryRuntimeContext { UseAndroidAddressLayout = android };
+        using var engine = new Engine(context);
+        engine.SelectArchitecture(GuestArchitecture.AArch64);
+        var mm = new VMAManager(context);
+        const MapFlags anonymous = MapFlags.Private | MapFlags.Anonymous;
+        const ulong occupiedStart = 0xed01c000;
+        const ulong largeSize = 0x7fff8000;
+        const ulong bootImage = 0x70000000;
+        const ulong bootImageSize = 0x6207000;
+        const ulong lowLimit = 1UL << 32;
+
+        mm.Mmap(occupiedStart, LinuxConstants.TaskSize32 - occupiedStart,
+            Protection.None, anonymous | MapFlags.Fixed, null, 0, "[existing mappings]", engine);
+        var large = mm.Mmap(0, largeSize, Protection.None, anonymous, null, 0, "[large reservation]", engine);
+        var image = mm.Mmap(bootImage, bootImageSize, Protection.None, anonymous, null, 0, "[ART boot image]", engine);
+
+        if (android)
+        {
+            Assert.True(large >= lowLimit);
+            Assert.Equal(bootImage, image);
+        }
+        else
+        {
+            Assert.Equal(occupiedStart - largeSize, large);
+            Assert.NotEqual(bootImage, image);
+        }
+    }
+
+    [Fact]
+    public void AndroidAArch64Mmap_PrefersSpaceBelow4GiBOnBothSidesOfArt()
+    {
+        using var context = new MemoryRuntimeContext { UseAndroidAddressLayout = true };
+        using var engine = new Engine(context);
+        engine.SelectArchitecture(GuestArchitecture.AArch64);
+        var mm = new VMAManager(context);
+        const MapFlags anonymous = MapFlags.Private | MapFlags.Anonymous;
+        const ulong aboveArt = 0x80000000;
+        const ulong belowArt = 0x6f000000;
+        const ulong page = LinuxConstants.PageSize;
+
+        var first = mm.Mmap(0, page, Protection.None, anonymous, null, 0, "[ordinary mmap]", engine);
+        Assert.InRange(first, aboveArt, LinuxConstants.TaskSize32 - page);
+
+        mm.Mmap(aboveArt, first - aboveArt, Protection.None, anonymous | MapFlags.Fixed, null, 0,
+            "[fill upper space]", engine);
+        var second = mm.Mmap(0, page, Protection.None, anonymous, null, 0, "[ordinary mmap]", engine);
+        Assert.Equal(belowArt - page, second);
+    }
+#endif
+
     [Fact]
     public void LoadExecutable_StackMapping_RespectsRlimitStack_AndGrowsDown()
     {

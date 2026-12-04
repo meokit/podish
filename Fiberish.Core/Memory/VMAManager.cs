@@ -2422,13 +2422,30 @@ public partial class VMAManager
         if (size == 0)
             return 0;
 
-        // Prefer high addresses for auto-selected mappings so brk growth and low-address
-        // reservations keep a larger contiguous window. Keep the existing layout
-        // for ordinary mmap calls and fall back above 4 GiB for oversized AArch64 maps.
         var taskSize = Layout?.TaskSize ?? defaultTaskSize;
         var lowBase = Layout?.MmapBase ?? Math.Min(taskSize, LinuxConstants.TaskSize32);
-        var candidate = FindFreeRegionBelow(lowBase, LinuxConstants.MinMmapAddr, size);
         const ulong highStart = 1UL << 32;
+        if (taskSize > highStart && MemoryContext.UseAndroidAddressLayout)
+        {
+            // Keep ordinary mappings away from Android 13's ART boot image at 0x70000000
+            // and the adjacent heap reservation. Large mappings that don't fit on
+            // either side can use AArch64's high address space.
+            const ulong artStart = 0x6f000000;
+            const ulong artEnd = 0x80000000;
+            var outsideArt = FindFreeRegionBelow(lowBase, artEnd, size);
+            if (outsideArt != 0) return outsideArt;
+
+            outsideArt = FindFreeRegionBelow(Math.Min(lowBase, artStart), LinuxConstants.MinMmapAddr, size);
+            if (outsideArt != 0) return outsideArt;
+
+            outsideArt = FindFreeRegionBelow(taskSize, highStart, size);
+            if (outsideArt != 0) return outsideArt;
+
+            return FindFreeRegionBelow(lowBase, LinuxConstants.MinMmapAddr, size);
+        }
+
+        // The ordinary guest layout prefers low addresses.
+        var candidate = FindFreeRegionBelow(lowBase, LinuxConstants.MinMmapAddr, size);
         return candidate != 0 || taskSize <= highStart
             ? candidate
             : FindFreeRegionBelow(taskSize, highStart, size);

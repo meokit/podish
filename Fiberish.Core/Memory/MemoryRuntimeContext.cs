@@ -71,6 +71,7 @@ public sealed class MemoryRuntimeContext : IDisposable
     public NetworkSysctlState NetworkSysctls { get; } = new();
 
     public ulong? DeterministicAslrSeed { get; set; }
+    public bool UseAndroidAddressLayout { get; init; }
     public int MaxMapCount { get; set; } = 65530;
     internal int KptrRestrict { get; set; } = 2;
 
