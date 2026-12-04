@@ -18,7 +18,9 @@ emscripten_version=5.0.6
 bash "$android_dir/build-angle-webgpu.sh" --prepare-only "$build_root"
 
 for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patch" \
-             "$android_dir/angle-webgpu/0003-render-to-webgpu-texture-surfaces.patch"; do
+             "$android_dir/angle-webgpu/0003-render-to-webgpu-texture-surfaces.patch" \
+             "$android_dir/angle-webgpu/0004-fix-wgsl-fragcoord-reference.patch" \
+             "$android_dir/angle-webgpu/0005-lower-wgsl-float-classification.patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi
