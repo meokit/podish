@@ -64,14 +64,17 @@ The Linux export archives both ext4 images with numeric guest ownership and plac
 
 ## Attempt a boot
 
-Run from the Podish checkout after building [`Podish.Cli` with AArch64 support](../docs/aarch64-guests.md). ReDroid imports startup properties from init’s command line. `androidboot.podish=1` selects the guest’s single mount namespace and `androidboot.use_memfd=1` selects memfd for Android shared memory.
+Run from the Podish checkout after building [`Podish.Cli` with AArch64 support](../docs/aarch64-guests.md). ReDroid imports startup properties from init’s command line. `androidboot.podish=1` selects the guest’s single mount namespace and `androidboot.use_memfd=1` selects memfd for Android shared memory. The software-display diagnostic used a 320 × 540 display at 120 dpi and 8 fps.
 
 ```bash
 cli=Podish.Cli/bin/Release/net11.0/Podish.Cli.dll
 image=localhost/podish-android13:dev
 dotnet "$cli" import "$build_root/rootfs.tar" "$image"
-dotnet "$cli" run --rm --android-binder --fs-backend overlay-tmpfs "$image" \
-    /init androidboot.hardware=redroid androidboot.podish=1 androidboot.use_memfd=1
+dotnet "$cli" run --rm --android-binder --network private \
+    --fs-backend overlay-tmpfs --cpu-opt JitMode=exact "$image" \
+    /init androidboot.hardware=redroid androidboot.podish=1 androidboot.use_memfd=1 \
+    androidboot.redroid_gpu_mode=guest androidboot.redroid_width=320 \
+    androidboot.redroid_height=540 androidboot.redroid_dpi=120 androidboot.redroid_fps=8
 ```
 
-The build and full Android boot still need end-to-end verification. The [Android guest smoke script](../tests/android/boot-smoke.py) exercises the runtime independently of the full image build. ReDroid’s pinned Bionic graphics packages already include the Mesa Venus `vulkan.virtio` HAL and GBM gralloc. The current image uses ReDroid’s default software graphics configuration. The [Android guest plan](../docs/android13-guests.md) tracks hardware rendering, presentation, and input. [ReDroid graphics package list](https://github.com/remote-android/device_redroid-prebuilts/blob/6248d6a71db7222d1b1c4545b90e3850dffca55f/prebuilts.mk)
+Boot diagnostics use the [upstream ReDroid OCI image](../tests/android/README.md#use-the-upstream-redroid-oci-image) with temporary overlays for its prebuilt binaries and init configuration. The diagnostic sets `dalvik.vm.usejit=false` and `ro.hw_timeout_multiplier=4` before Zygote starts. This checkout’s patched source image still needs a complete build and boot test. The [Android Binder smoke script](../tests/android/boot-smoke.py) exercises the runtime independently. The [Android guest plan](../docs/android13-guests.md) records the boot milestones and tracks hardware rendering, presentation, and input.
