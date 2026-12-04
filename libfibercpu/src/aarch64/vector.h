@@ -1071,7 +1071,9 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
         valid = true;
     } else if constexpr (family == VectorFamily::MulByElement || family == VectorFamily::WidenMulByElement) {
         constexpr bool widen = family == VectorFamily::WidenMulByElement;
-        const bool floating = !widen && Field(word, 12, 1);
+        const auto operation = Field(word, 12, 4);
+        const bool doubling_high = operation == 12 || operation == 13;
+        const bool floating = !widen && !doubling_high && (operation & 1);
         const unsigned width = floating ? ((size & 1) ? 64 : 32) : 8u << size;
         const auto h = Field(word, 11, 1);
         auto lane = width == 64 ? h : (h << 1) | Field(word, 21, 1);
@@ -1087,7 +1089,7 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
             const unsigned wide = width * 2;
             const unsigned lanes = 64 / width;
             const unsigned upper = q ? lanes : 0;
-            const bool accumulate = Field(word, 12, 4) == 2;
+            const bool accumulate = operation == 2;
             const auto accumulator = state.v[op.rd];
             for (unsigned i = 0; i < lanes; ++i) {
                 const auto value = Element(source, width, upper + i);
@@ -1095,16 +1097,23 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
                 SetElement(result, wide, i, product + (accumulate ? Element(accumulator, wide, i) : 0));
             }
         } else {
-            const auto operation = Field(word, 12, 4);
             const auto fp = operation == 9 ? FPOp::Mul : FPOp::Fused;
             const auto sign = operation == 5 ? FPBits(width).sign : 0;
             const auto accum = state.v[op.rd];
             const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
             for (unsigned i = 0; i < lanes; ++i) {
                 const auto value = Element(source, width, i);
-                const auto product = floating ? FPArithmetic(state, width, fp, value ^ sign, factor,
-                                                             Element(accum, width, i), Nearest, false)
-                                              : value * factor;
+                uint64_t product;
+                if (floating) {
+                    product =
+                        FPArithmetic(state, width, fp, value ^ sign, factor, Element(accum, width, i), Nearest, false);
+                } else if (doubling_high) {
+                    auto doubled = __int128_t{2} * Signed(value, width) * Signed(factor, width);
+                    if (operation == 13) doubled += __int128_t{1} << (width - 1);
+                    product = Saturate(state, doubled >> width, width, false);
+                } else {
+                    product = value * factor;
+                }
                 SetElement(result, width, i, product);
             }
         }

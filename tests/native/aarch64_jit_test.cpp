@@ -986,6 +986,33 @@ void CheckVectorStructureFallback(EmuState* state) {
     AArch64_MemUnmap(state, Pc, PageBytes);
 }
 
+void CheckIndexedSaturatingMultiplyFallback(EmuState* state) {
+    alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
+    Put(code.data(), std::array{0x910004c6u,   // add x6, x6, #1
+                                0x910004e7u,   // add x7, x7, #1
+                                0x4f81c042u,   // sqdmulh v2.4s, v2.4s, v1.s[0]
+                                0x4f80d084u,   // sqrdmulh v4.4s, v4.4s, v0.s[0]
+                                0x91000508u,   // add x8, x8, #1
+                                0x14000000u}); // b .
+    assert(AArch64_MemMapHostPage(state, Pc, code.data(), 5));
+    CheckJitInstalled(state, Pc, 6, code.data(), 1);
+    state->arm->v[0] = {0x40000000, 0};
+    state->arm->v[1] = {0x80000000, 0};
+    state->arm->v[2] = {0xffffffff80000000, 0x7fffffff00000001};
+    state->arm->v[4] = {0x00000003fffffffd, 0x00000001ffffffff};
+    state->arm->fpsr = 1u << 1;
+    AArch64_RegWrite(state, 6, 0);
+    AArch64_RegWrite(state, 7, 0);
+    AArch64_RegWrite(state, 8, 0);
+    Run(state, Pc, 6);
+    assert(AArch64_RegRead(state, 32) == Pc + 20);
+    assert(AArch64_RegRead(state, 6) == 1 && AArch64_RegRead(state, 7) == 1 && AArch64_RegRead(state, 8) == 1);
+    assert(state->arm->v[2].lo == 0x000000017fffffff && state->arm->v[2].hi == 0x80000001ffffffff);
+    assert(state->arm->v[4].lo == 0x00000002ffffffff && state->arm->v[4].hi == 0x0000000100000000);
+    assert(state->arm->fpsr == ((1u << 27) | (1u << 1)));
+    AArch64_MemUnmap(state, Pc, PageBytes);
+}
+
 void CheckJitIntegerFlags(EmuState* state) {
     alignas(PageBytes) std::array<uint8_t, PageBytes> code{};
     constexpr std::array words{0x2b020023u,  // adds w3, w1, w2
@@ -1566,6 +1593,7 @@ int main(int argc, char** argv) {
     CheckRegisterAndRefetch(state);
     CheckAtomicAndSystemFallback(state);
     CheckVectorStructureFallback(state);
+    CheckIndexedSaturatingMultiplyFallback(state);
     CheckJitIntegerFlags(state);
     CheckJitFlagConsumers(state);
     CheckJitIntegerPairs(state);

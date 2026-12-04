@@ -674,8 +674,8 @@ bool VectorMultiplyByElement() {
                 state.fpcr != test.fpcr || state.fpsr != (FPDivZero | test.fpsr))
                 return false;
         }
-        for (const uint32_t word :
-             {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x1f829000u, 0x5fe29000u, 0x6fc29000u, 0x0f202313u, 0x0fe02313u}) {
+        for (const uint32_t word : {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x1f829000u, 0x5fe29000u, 0x6fc29000u,
+                                    0x0f202313u, 0x0fe02313u, 0x4f01c042u, 0x4fc1d042u, 0x1f81c042u}) {
             backing.Code(Base, {word});
             State state{};
             state.pc = Base;
@@ -685,6 +685,95 @@ bool VectorMultiplyByElement() {
             if (run.reason != Stop::Undefined || run.executed || state.pc != Base || state.v[0].lo != Initial.lo ||
                 state.v[0].hi != Initial.hi || state.fpsr != FPDivZero)
                 return false;
+        }
+    }
+    return true;
+}
+
+bool VectorSaturatingDoublingMultiplyByElement() {
+    using namespace fiberish::aarch64::detail;
+    constexpr uint32_t CumulativeSaturation = 1u << 27;
+    constexpr Vector128 Halfwords{0x7fff0001ffff8000, 0x0002fffe0003fffd};
+    constexpr Vector128 HalfwordMinimumAtLane7{0, 0x8000000000000000};
+    constexpr Vector128 HalfAtLane3{0, 0x4000000000000000};
+    constexpr Vector128 Ties{0x00000003fffffffd, 0x00000001ffffffff};
+    struct Case {
+        uint32_t word;
+        Vector128 left;
+        Vector128 right;
+        Vector128 truncated;
+        Vector128 rounded;
+        uint32_t initial_fpsr;
+        uint32_t final_fpsr;
+    };
+    constexpr Case cases[] = {
+        // libhwui instructions, with destination equal to the first source.
+        {0x4f81c042,
+         {0xffffffff80000000, 0x7fffffff00000001},
+         {0x80000000, 0},
+         {0x000000017fffffff, 0x80000001ffffffff},
+         {0x000000017fffffff, 0x80000001ffffffff},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        {0x4f80c084,
+         Ties,
+         {0x40000000, 0},
+         {0x00000001fffffffe, 0x00000000ffffffff},
+         {0x00000002ffffffff, 0x0000000100000000},
+         FPDivZero,
+         FPDivZero},
+        {0x0fbfc820, Ties, HalfAtLane3, {0x00000001fffffffe, 0}, {0x00000002ffffffff, 0}, FPDivZero, FPDivZero},
+        {0x0f7fc820,
+         Halfwords,
+         HalfwordMinimumAtLane7,
+         {0x8001ffff00017fff, 0},
+         {0x8001ffff00017fff, 0},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        {0x4f7fc820,
+         Halfwords,
+         HalfwordMinimumAtLane7,
+         {0x8001ffff00017fff, 0xfffe0002fffd0003},
+         {0x8001ffff00017fff, 0xfffe0002fffd0003},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        {0x5f7fc820,
+         Halfwords,
+         HalfwordMinimumAtLane7,
+         {0x7fff, 0},
+         {0x7fff, 0},
+         FPDivZero,
+         FPDivZero | CumulativeSaturation},
+        {0x5fbfc820,
+         Ties,
+         HalfAtLane3,
+         {0xfffffffe, 0},
+         {0xffffffff, 0},
+         FPDivZero | CumulativeSaturation,
+         FPDivZero | CumulativeSaturation},
+    };
+    Backing backing;
+    for (bool cached : {false, true}) {
+        auto memory = backing.Callbacks();
+        if (!cached)
+            memory.executable_page = nullptr;
+        for (const auto& test : cases) {
+            for (bool round : {false, true}) {
+                const auto word = test.word | (round ? 0x1000 : 0);
+                backing.Code(Base, {word, 0xd4200000});
+                State state{};
+                state.pc = Base;
+                state.fpsr = test.initial_fpsr;
+                state.v.fill({UINT64_MAX, UINT64_MAX});
+                state.v[Field(word, 5, 5)] = test.left;
+                state.v[Field(word, 16, Field(word, 22, 2) == 1 ? 4 : 5)] = test.right;
+                const auto run = Run(state, memory, 2);
+                const auto result = state.v[Field(word, 0, 5)];
+                const auto expected = round ? test.rounded : test.truncated;
+                if (run.reason != Stop::Breakpoint || result.lo != expected.lo || result.hi != expected.hi ||
+                    state.fpsr != test.final_fpsr)
+                    return false;
+            }
         }
     }
     return true;
@@ -2886,6 +2975,8 @@ int main() {
         {"SIMD lane order, saturation, rounding and table index boundaries", VectorLaneBoundaries()},
         {"FP multiply and accumulate by element, overlap, exceptions and reserved encodings",
          VectorMultiplyByElement()},
+        {"indexed saturating doubling multiply high across vector and scalar shapes",
+         VectorSaturatingDoublingMultiplyByElement()},
         {"cached instructions after memory callbacks", CodeCoherence()},
         {"dispatch across many blocks and executable pages", DispatchAcrossPages()},
         {"direct branch links compare all 39 PC bits", Va39BlockLink()},
