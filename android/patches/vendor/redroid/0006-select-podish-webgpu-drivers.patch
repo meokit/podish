@@ -1,0 +1,21 @@
+diff --git a/gpu_config.sh b/gpu_config.sh
+index 5ca5c84..6fd0e17 100755
+--- a/gpu_config.sh
++++ b/gpu_config.sh
+@@ -76,4 +76,16 @@ gpu_setup_guest() {
+     echo "use GPU guest mode"
+
++    if [ "$(getprop ro.boot.podish_webgpu 0)" = "1" ] &&
++       [ -c /dev/podish-gles ] && [ -c /dev/podish-angle-webgpu ] &&
++       [ -f /vendor/lib64/egl/libGLES_podish_webgpu.so ] &&
++       [ -f /vendor/lib64/hw/gralloc.podish_webgpu.so ] &&
++       [ -f /vendor/lib64/hw/hwcomposer.podish.so ]; then
++        setprop ro.hardware.egl podish_webgpu
++        setprop ro.hardware.gralloc podish_webgpu
++        setprop ro.hardware.hwcomposer podish
++        setprop debug.renderengine.backend skiagl
++        return
++    fi
++
+     VENDOR_EGL_DIR=/vendor/lib64/egl
+     SYSTEM_EGL_DIR=/system/lib64

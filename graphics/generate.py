@@ -130,7 +130,7 @@ def generate():
         elif name == "glGetStringi":
             guest.append(f"PODISH_EXPORT const GLubyte *{name}({params}) {{ return pg_string_index({op}, name, index); }}")
         elif name == "glMapBufferRange":
-            guest.append(f"PODISH_EXPORT void *{name}({params}) {{ uint32_t address = 0; "
+            guest.append(f"PODISH_EXPORT void *{name}({params}) {{ pg_arg address = 0; "
                          f"return pg_gl({op}, target, offset, length, access, pg_ptr(&address)) == 0 "
                          "? (void *)(uintptr_t)address : NULL; }")
         else:
@@ -142,6 +142,8 @@ def generate():
                     encoded.append(f"pg_float({arg})")
                 elif "*" in t or t.strip() == "GLsync":
                     encoded.append(f"pg_ptr({arg})")
+                elif t.strip() in ("GLintptr", "GLsizeiptr"):
+                    encoded.append(f"(pg_arg){arg}")
                 else:
                     encoded.append(f"(uint32_t){arg}")
             assert len(encoded) <= 11

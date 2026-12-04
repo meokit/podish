@@ -1,5 +1,6 @@
 /* Android 13 HWC1 display bridge for ReDroid's HWC2-on-1 service. */
 #define _GNU_SOURCE
+#include "podish_webgpu_buffer.h"
 #include "wayland.h"
 
 #include <android/log.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
@@ -40,6 +42,7 @@ static int (*stock_close)(hw_device_t*);
 static const gralloc_module_t* gralloc;
 static void* gralloc_library;
 static unsigned frame_count;
+static bool use_webgpu;
 
 static const gralloc_module_t* open_gralloc(void) {
     if (gralloc)
@@ -196,7 +199,46 @@ static int prepare(hwc_composer_device_1_t* device, size_t count, hwc_display_co
     return rc;
 }
 
+static int present_webgpu(size_t count, hwc_display_contents_1_t** displays) {
+    hwc_display_contents_1_t* primary = count > HWC_DISPLAY_PRIMARY ? displays[HWC_DISPLAY_PRIMARY] : NULL;
+    int result = 0;
+    if (primary && primary->numHwLayers) {
+        const hwc_layer_1_t* target = &primary->hwLayers[primary->numHwLayers - 1];
+        if (target->compositionType != HWC_FRAMEBUFFER_TARGET || !podish_webgpu_is_buffer(target->handle))
+            result = -EINVAL;
+        else if (!wait_acquire(target->acquireFenceFd))
+            result = -ETIMEDOUT;
+        else {
+            struct podish_webgpu_buffer_request request = {.abi = PODISH_WEBGPU_BUFFER_ABI,
+                                                           .op = PODISH_WEBGPU_BUFFER_PRESENT};
+            const int fd = target->handle->data[PODISH_WEBGPU_BUFFER_FD];
+            if (ioctl(fd, PODISH_WEBGPU_BUFFER_IOCTL, &request) < 0)
+                result = -errno;
+            else if (++frame_count == 1 || frame_count % 120 == 0)
+                __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Presented Android frame %u via WebGPU", frame_count);
+        }
+    }
+
+    // Present waits for host queue completion, so Android may reuse the target now.
+    for (size_t i = 0; i < count; ++i) {
+        hwc_display_contents_1_t* display = displays[i];
+        if (!display)
+            continue;
+        display->retireFenceFd = -1;
+        for (size_t j = 0; j < display->numHwLayers; ++j) {
+            hwc_layer_1_t* layer = &display->hwLayers[j];
+            if (layer->acquireFenceFd >= 0)
+                close(layer->acquireFenceFd);
+            layer->acquireFenceFd = -1;
+            layer->releaseFenceFd = -1;
+        }
+    }
+    return result;
+}
+
 static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_contents_1_t** displays) {
+    if (use_webgpu)
+        return present_webgpu(count, displays);
     hwc_display_contents_1_t* display = count > 0 ? displays[HWC_DISPLAY_PRIMARY] : NULL;
     int release = -1;
     bool submitted = false;
@@ -276,6 +318,9 @@ static int device_open(const hw_module_t* module, const char* id, hw_device_t** 
         return -ENOTSUP;
     }
     stock_device = (hwc_composer_device_1_t*)*device;
+    char gralloc_name[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.hardware.gralloc", gralloc_name);
+    use_webgpu = strcmp(gralloc_name, "podish_webgpu") == 0;
     stock_prepare = stock_device->prepare;
     stock_set = stock_device->set;
     stock_close = stock_device->common.close;

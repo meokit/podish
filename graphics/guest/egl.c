@@ -1,10 +1,14 @@
 #define _GNU_SOURCE
+#if defined(PODISH_ANDROID_WINDOW)
+#include "android-window.h"
+#endif
 #include "gbm_egl.h"
 #include "transport.h"
 #include "wayland.h"
 #define EGLAPI PODISH_EXPORT
 #include <EGL/egl.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 
@@ -18,6 +22,9 @@
 #define PG_BAD_DEVICE 0x322B
 #define PG_DEVICE ((void*)(uintptr_t)1)
 #define PG_PLATFORM_SURFACELESS 0x31DD
+#define PG_PLATFORM_ANDROID 0x3141
+#define PG_NATIVE_BUFFER_ANDROID 0x3140
+#define PG_ANDROID_RGBA_8888 1
 #define PG_CONFIG ((EGLConfig)(uintptr_t)1)
 #define PG_MAX_SIZE 4096
 #define PG_LINUX_DMA_BUF 0x3270
@@ -31,7 +38,7 @@
 #define EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR 0x0001
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 
-enum surface_kind { PBUFFER, FBDEV, WAYLAND, FBDEV_PBUFFER, GBM };
+enum surface_kind { PBUFFER, FBDEV, WAYLAND, FBDEV_PBUFFER, GBM, ANDROID_WINDOW };
 struct context {
     uint32_t id;
     EGLint version;
@@ -44,6 +51,9 @@ struct surface {
     int references, deleted;
     struct pg_wayland* window;
     void* gbm_window;
+#if defined(PODISH_ANDROID_WINDOW)
+    struct pg_android_window* android_window;
+#endif
     struct surface* next;
 };
 struct image {
@@ -130,6 +140,26 @@ static int called(int result) {
     return fail(EGL_BAD_ACCESS);
 }
 
+static int narrow_attributes(const EGLAttrib* attrs, EGLint* output, size_t pairs) {
+    if (!attrs) {
+        output[0] = EGL_NONE;
+        return EGL_TRUE;
+    }
+    for (size_t i = 0; i < pairs; ++i) {
+        const EGLAttrib key = attrs[i * 2];
+        if (key == EGL_NONE) {
+            output[i * 2] = EGL_NONE;
+            return EGL_TRUE;
+        }
+        const EGLAttrib value = attrs[i * 2 + 1];
+        if (key < INT_MIN || key > INT_MAX || value < INT_MIN || value > INT_MAX)
+            return fail(EGL_BAD_ATTRIBUTE);
+        output[i * 2] = (EGLint)key;
+        output[i * 2 + 1] = (EGLint)value;
+    }
+    return fail(EGL_BAD_ATTRIBUTE);
+}
+
 static struct display* lookup(EGLDisplay handle, int needs_init) {
     for (struct display* d = displays; d; d = d->next) {
         if (d != handle)
@@ -172,6 +202,9 @@ static void collect_surface(struct display* d, struct surface* s) {
     pg_wayland_destroy(s->window);
     if (s->gbm_window)
         gbm.end(s->gbm_window);
+#if defined(PODISH_ANDROID_WINDOW)
+    pg_android_window_close(s->android_window);
+#endif
     free(s);
 }
 
@@ -216,9 +249,15 @@ static EGLDisplay get_display(EGLenum platform, void* native) {
 }
 
 EGLDisplay eglGetDisplay(EGLNativeDisplayType native) {
+#if defined(PODISH_ANDROID_WINDOW)
+    if (native != EGL_DEFAULT_DISPLAY)
+        return (fail(EGL_BAD_PARAMETER), EGL_NO_DISPLAY);
+    return get_display(PG_PLATFORM_ANDROID, NULL);
+#else
     if (native && getenv("PODISH_KMSDRM") && gbm_device(native))
         return get_display(PG_PLATFORM_GBM, native);
     return get_display(native ? PG_PLATFORM_WAYLAND : 0, native);
+#endif
 }
 
 EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native, const EGLAttrib* attribs) {
@@ -227,6 +266,12 @@ EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native, const EGLAttrib
         return EGL_NO_DISPLAY;
     }
     switch (platform) {
+#if defined(PODISH_ANDROID_WINDOW)
+    case PG_PLATFORM_ANDROID:
+        if (!native)
+            return get_display(platform, NULL);
+        break;
+#endif
     case PG_PLATFORM_GBM:
         if (gbm_device(native))
             return get_display(platform, native);
@@ -249,7 +294,9 @@ EGLDisplay eglGetPlatformDisplay(EGLenum platform, void* native, const EGLAttrib
 }
 
 PODISH_EXPORT EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void* native, const EGLint* attribs) {
-    return eglGetPlatformDisplay(platform, native, attribs);
+    if (attribs && attribs[0] != EGL_NONE)
+        return (fail(EGL_BAD_ATTRIBUTE), EGL_NO_DISPLAY);
+    return eglGetPlatformDisplay(platform, native, NULL);
 }
 
 PODISH_EXPORT EGLBoolean eglQueryDevicesEXT(EGLint max, void** devices, EGLint* count) {
@@ -345,9 +392,15 @@ const char* eglQueryString(EGLDisplay display, EGLint name) {
     "EGL_EXT_client_extensions EGL_EXT_platform_base EGL_EXT_platform_wayland "                                        \
     "EGL_KHR_platform_wayland EGL_MESA_platform_surfaceless EGL_EXT_device_base "                                      \
     "EGL_EXT_device_enumeration EGL_EXT_device_query EGL_EXT_platform_device"
-    if (display == EGL_NO_DISPLAY && name == EGL_EXTENSIONS)
+    if (display == EGL_NO_DISPLAY && name == EGL_EXTENSIONS) {
+#if defined(PODISH_ANDROID_WINDOW)
+        return "EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_platform_android "
+               "EGL_MESA_platform_surfaceless";
+#else
         return getenv("PODISH_KMSDRM") ? PG_CLIENT_EXTENSIONS " EGL_KHR_platform_gbm EGL_MESA_platform_gbm"
                                        : PG_CLIENT_EXTENSIONS;
+#endif
+    }
 #undef PG_CLIENT_EXTENSIONS
     WITH_LOCK;
     struct display* d = lookup(display, 1);
@@ -361,6 +414,11 @@ const char* eglQueryString(EGLDisplay display, EGLint name) {
     case EGL_CLIENT_APIS:
         return "OpenGL_ES";
     case EGL_EXTENSIONS:
+#if defined(PODISH_ANDROID_WINDOW)
+        if (d->platform == PG_PLATFORM_ANDROID)
+            return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context "
+                   "EGL_KHR_image_base EGL_ANDROID_image_native_buffer";
+#endif
         if (d->managed_gbm)
             return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context EGL_KHR_image_base "
                    "EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers";
@@ -391,6 +449,8 @@ static EGLint config_attribute(const struct display* display, EGLint attr) {
     case EGL_CONFORMANT:
         return display->renderable;
     case EGL_NATIVE_VISUAL_ID:
+        if (display->platform == PG_PLATFORM_ANDROID)
+            return PG_ANDROID_RGBA_8888;
         return display->platform == PG_PLATFORM_GBM ? PG_GBM_ARGB8888 : 0;
     case EGL_NATIVE_RENDERABLE:
         return EGL_FALSE;
@@ -516,7 +576,7 @@ EGLContext eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext sha
     struct display* d = lookup(display, 1);
     if (!d)
         return EGL_NO_CONTEXT;
-    int managed = config == NULL && d->managed_gbm;
+    int managed = config == NULL && (d->managed_gbm || d->platform == PG_PLATFORM_ANDROID);
     if (config != PG_CONFIG && !managed)
         return (fail(EGL_BAD_CONFIG), EGL_NO_CONTEXT);
     if (share && !lookup_context(d, share))
@@ -655,6 +715,34 @@ static EGLSurface make_gbm_surface(struct display* display, void* native) {
     return (EGLSurface)(uintptr_t)id;
 }
 
+#if defined(PODISH_ANDROID_WINDOW)
+static EGLSurface make_android_surface(struct display* display, void* native) {
+    int width, height;
+    struct pg_android_window* window = pg_android_window_open(native, &width, &height);
+    if (!window)
+        return (fail(EGL_BAD_NATIVE_WINDOW), EGL_NO_SURFACE);
+    struct surface* surface = calloc(1, sizeof(*surface));
+    if (!surface) {
+        pg_android_window_close(window);
+        return (fail(EGL_BAD_ALLOC), EGL_NO_SURFACE);
+    }
+    int id = pg_gl(PG_CREATE_ANDROID_WINDOW, width, height);
+    if (id <= 0) {
+        pg_android_window_close(window);
+        free(surface);
+        return (fail(EGL_BAD_ALLOC), EGL_NO_SURFACE);
+    }
+    *surface = (struct surface){.id = (uint32_t)id,
+                                .kind = ANDROID_WINDOW,
+                                .width = width,
+                                .height = height,
+                                .android_window = window,
+                                .next = display->surfaces};
+    display->surfaces = surface;
+    return (EGLSurface)(uintptr_t)id;
+}
+#endif
+
 EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativeWindowType native,
                                   const EGLint* attribs) {
     WITH_LOCK;
@@ -667,6 +755,10 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativ
         if (a[0] != EGL_RENDER_BUFFER || a[1] != EGL_BACK_BUFFER)
             return (fail(EGL_BAD_ATTRIBUTE), EGL_NO_SURFACE);
 
+#if defined(PODISH_ANDROID_WINDOW)
+    if (d->platform == PG_PLATFORM_ANDROID)
+        return make_android_surface(d, native);
+#endif
     if (d->platform == PG_PLATFORM_GBM)
         return make_gbm_surface(d, (void*)(uintptr_t)native);
     int width, height;
@@ -688,7 +780,10 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativ
 }
 
 EGLSurface eglCreatePlatformWindowSurface(EGLDisplay d, EGLConfig c, void* native, const EGLAttrib* a) {
-    return eglCreateWindowSurface(d, c, (EGLNativeWindowType)(uintptr_t)native, a);
+    EGLint attrs[33];
+    if (!narrow_attributes(a, attrs, sizeof(attrs) / sizeof(attrs[0]) / 2))
+        return EGL_NO_SURFACE;
+    return eglCreateWindowSurface(d, c, (EGLNativeWindowType)(uintptr_t)native, attrs);
 }
 
 PODISH_EXPORT EGLSurface eglCreatePlatformWindowSurfaceEXT(EGLDisplay d, EGLConfig c, void* native, const EGLint* a) {
@@ -744,7 +839,7 @@ EGLBoolean eglDestroySurface(EGLDisplay display, EGLSurface handle) {
 
 static int refresh_size(struct surface* s) {
     int width, height;
-    if (s->kind == PBUFFER || s->kind == FBDEV_PBUFFER || s->kind == GBM)
+    if (s->kind == PBUFFER || s->kind == FBDEV_PBUFFER || s->kind == GBM || s->kind == ANDROID_WINDOW)
         return EGL_TRUE;
     if (s->kind == WAYLAND) {
         if (pg_wayland_size(s->window, &width, &height) < 0)
@@ -828,6 +923,14 @@ EGLBoolean eglMakeCurrent(EGLDisplay display, EGLSurface draw_handle, EGLSurface
         if (!read)
             return EGL_FALSE;
     }
+#if defined(PODISH_ANDROID_WINDOW)
+    if (draw && draw->android_window &&
+        !called(pg_android_window_acquire(draw->android_window, draw->id, &draw->width, &draw->height)))
+        return EGL_FALSE;
+    if (read && read != draw && read->android_window &&
+        !called(pg_android_window_acquire(read->android_window, read->id, &read->width, &read->height)))
+        return EGL_FALSE;
+#endif
     if (!called(pg_gl(PG_MAKE_CURRENT, pg_ptr(context), pg_ptr(draw_handle), pg_ptr(read_handle))))
         return EGL_FALSE;
     replace_current(d, pg_ptr(context), draw, read);
@@ -862,6 +965,11 @@ EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface handle) {
         return EGL_FALSE;
     if (s != current_draw || d != current)
         return fail(EGL_BAD_SURFACE);
+#if defined(PODISH_ANDROID_WINDOW)
+    if (s->android_window)
+        return called(pg_android_window_enqueue(s->android_window, s->id)) &&
+               called(pg_android_window_acquire(s->android_window, s->id, &s->width, &s->height));
+#endif
     if (!refresh_size(s))
         return EGL_FALSE;
     if (s->kind == GBM) {
@@ -881,6 +989,10 @@ EGLBoolean eglSwapInterval(EGLDisplay display, EGLint interval) {
     (void)interval;
     if (!lookup(display, 1))
         return EGL_FALSE;
+#if defined(PODISH_ANDROID_WINDOW)
+    if (current == display && current_draw && current_draw->android_window)
+        return called(pg_android_window_swap_interval(current_draw->android_window, interval));
+#endif
     return current == display && current_draw ? EGL_TRUE : fail(EGL_BAD_SURFACE);
 }
 
@@ -950,12 +1062,36 @@ EGLSurface eglCreatePbufferFromClientBuffer(EGLDisplay d, EGLenum type, EGLClien
     return (fail(EGL_BAD_PARAMETER), EGL_NO_SURFACE);
 }
 
+static EGLImage track_image(struct display* display, int id) {
+    if (!called(id))
+        return EGL_NO_IMAGE;
+    struct image* image = malloc(sizeof(*image));
+    if (!image) {
+        pg_gl(PG_DESTROY_IMAGE, id);
+        return (fail(EGL_BAD_ALLOC), EGL_NO_IMAGE);
+    }
+    *image = (struct image){(uint32_t)id, display->images};
+    display->images = image;
+    return (EGLImage)(uintptr_t)id;
+}
+
 PODISH_EXPORT EGLImage eglCreateImageKHR(EGLDisplay display, EGLContext ctx, EGLenum target, EGLClientBuffer buffer,
                                          const EGLint* attrs) {
     WITH_LOCK;
     struct display* d = lookup(display, 1);
     if (!d)
         return EGL_NO_IMAGE;
+#if defined(PODISH_ANDROID_WINDOW)
+    if (d->platform == PG_PLATFORM_ANDROID && target == PG_NATIVE_BUFFER_ANDROID) {
+        if (ctx || !buffer)
+            return (fail(EGL_BAD_PARAMETER), EGL_NO_IMAGE);
+        for (const EGLint* a = attrs; a && a[0] != EGL_NONE; a += 2)
+            if (a[0] != PG_IMAGE_PRESERVED || (a[1] != EGL_TRUE && a[1] != EGL_FALSE))
+                return (fail(EGL_BAD_ATTRIBUTE), EGL_NO_IMAGE);
+        const int fd = pg_android_image_fd(buffer);
+        return fd < 0 ? (fail(EGL_BAD_PARAMETER), EGL_NO_IMAGE) : track_image(d, pg_gl(PG_IMPORT_ANDROID_BUFFER, fd));
+    }
+#endif
     if (ctx || buffer || !d->managed_gbm || target != PG_LINUX_DMA_BUF)
         return (fail(EGL_BAD_PARAMETER), EGL_NO_IMAGE);
 
@@ -996,17 +1132,7 @@ PODISH_EXPORT EGLImage eglCreateImageKHR(EGLDisplay display, EGLContext ctx, EGL
         (format != PG_GBM_XRGB8888 && format != PG_GBM_ARGB8888))
         return (fail(EGL_BAD_PARAMETER), EGL_NO_IMAGE);
 
-    struct image* image = malloc(sizeof(*image));
-    if (!image)
-        return (fail(EGL_BAD_ALLOC), EGL_NO_IMAGE);
-    int id = pg_gl(PG_IMPORT_IMAGE, fd, width, height, pitch, format);
-    if (!called(id)) {
-        free(image);
-        return EGL_NO_IMAGE;
-    }
-    *image = (struct image){(uint32_t)id, d->images};
-    d->images = image;
-    return (EGLImage)(uintptr_t)id;
+    return track_image(d, pg_gl(PG_IMPORT_IMAGE, fd, width, height, pitch, format));
 }
 
 PODISH_EXPORT EGLBoolean eglDestroyImageKHR(EGLDisplay display, EGLImage image) {
@@ -1063,8 +1189,10 @@ PODISH_EXPORT EGLBoolean eglQueryDmaBufModifiersEXT(EGLDisplay display, EGLint f
 
 EGLImage eglCreateImage(EGLDisplay display, EGLContext ctx, EGLenum target, EGLClientBuffer buffer,
                         const EGLAttrib* attrs) {
-    _Static_assert(sizeof(EGLAttrib) == sizeof(EGLint), "IA-32 EGL image attributes");
-    return eglCreateImageKHR(display, ctx, target, buffer, (const EGLint*)attrs);
+    EGLint converted[33];
+    if (!narrow_attributes(attrs, converted, sizeof(converted) / sizeof(converted[0]) / 2))
+        return EGL_NO_IMAGE;
+    return eglCreateImageKHR(display, ctx, target, buffer, converted);
 }
 
 EGLBoolean eglDestroyImage(EGLDisplay display, EGLImage image) {
