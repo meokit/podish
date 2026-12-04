@@ -224,6 +224,14 @@ internal static partial class BrowserAngleGles
                     destination = a[2];
                     size = 4;
                     break;
+                case 133: // glGetShaderPrecisionFormat
+                    destination = a[2];
+                    size = 12;
+                    break;
+                case 309: // glGetInternalformativ
+                    destination = a[4];
+                    size = (long)args[3] * 4;
+                    break;
                 case 127: // glGetIntegerv
                     destination = a[1];
                     size = args[0] switch
@@ -315,6 +323,9 @@ internal static partial class BrowserAngleGles
                     return -(int)Errno.EFAULT;
                 return task.CPU.CopyToUser(destination, payload.AsSpan(4)) ? result : -(int)Errno.EFAULT;
             }
+            if (op == 133)
+                return task.CPU.CopyToUser(destination, payload.AsSpan(0, 8)) &&
+                    task.CPU.CopyToUser(a[3], payload.AsSpan(8, 4)) ? result : -(int)Errno.EFAULT;
             return task.CPU.CopyToUser(destination, payload.AsSpan(0, (int)size)) ? result : -(int)Errno.EFAULT;
         }
 

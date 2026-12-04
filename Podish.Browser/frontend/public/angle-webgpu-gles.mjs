@@ -62,6 +62,8 @@ export async function invokeGles(angle, commands, op, args, payload) {
             values[2] = 0;
         else if (name === 'glBufferSubData')
             values[3] = 0;
+        else if (name === 'glGetInternalformativ')
+            values[4] = 0;
         else if ((name === 'glTexImage2D' || name === 'glTexSubImage2D') && !args[10])
             values[8] = 0;
         else if (name.startsWith('glUniform') && name.endsWith('v'))
@@ -112,6 +114,12 @@ export async function invokeGles(angle, commands, op, args, payload) {
             case 'glGetProgramiv':
             case 'glGetShaderiv':
                 await gl(args[0], args[1], address);
+                break;
+            case 'glGetShaderPrecisionFormat':
+                await gl(args[0], args[1], address, address + 8);
+                break;
+            case 'glGetInternalformativ':
+                await gl(args[0], args[1], args[2], args[3], address);
                 break;
             case 'glGetAttribLocation':
             case 'glGetUniformLocation':
