@@ -8,11 +8,14 @@ using Microsoft.Extensions.Logging;
 
 namespace Podish.Core.Graphics;
 
-/// <summary>Linux virtio-gpu render-node UAPI used by guest Mesa Venus and VirGL.</summary>
+/// <summary>Guest transports for the in-process Venus and VirGL renderers.</summary>
 internal sealed partial class VirtioGpuNode : Inode
 {
     internal const string Name = "renderD129";
     internal const int Minor = 129;
+    internal const string DirectName = "podish-vulkan";
+    private const uint IoctlTypeMask = 0xff00, DirectIoctlType = 0xb700, DrmIoctlType = 0x6400;
+    private const uint GetDirectVersion = 0x8004b700, DirectVersion = 1;
     private const uint Version = 0xc0246400, VersionAArch64 = 0xc0406400, GemClose = 0x40086409, GetCap = 0xc010640c;
     private const uint PrimeExport = 0xc00c642d, PrimeImport = 0xc00c642e;
     private const uint MapBlob = 0xc0106441, GetParam = 0xc0106443, ResourceInfo = 0xc0106445;
@@ -24,15 +27,17 @@ internal sealed partial class VirtioGpuNode : Inode
     private const uint Mappable = 1, Shareable = 2;
     private readonly VenusRenderer _renderer;
     private readonly ILogger _logger;
+    private readonly bool _direct;
 
-    internal VirtioGpuNode(SuperBlock superBlock, VenusRenderer renderer, ILogger logger)
+    internal VirtioGpuNode(SuperBlock superBlock, VenusRenderer renderer, ILogger logger, bool direct = false)
     {
         _renderer = renderer;
         _logger = logger;
+        _direct = direct;
         SuperBlock = superBlock;
         Type = InodeType.CharDev;
-        Ino = 0x22681;
-        Rdev = 0xe281;
+        Ino = direct ? 0x5048u : 0x22681u;
+        Rdev = direct ? 0xf001u : 0xe281u;
         Mode = 0x1b6;
         SetInitialLinkCount(1, "Virtual virtio-gpu render node registration");
     }
@@ -89,6 +94,21 @@ internal sealed partial class VirtioGpuNode : Inode
 
     public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg)
     {
+        var cpu = task.CPU;
+        if (_direct)
+        {
+            if (request == GetDirectVersion)
+            {
+                Span<byte> version = stackalloc byte[4];
+                Put(version, 0, DirectVersion);
+                return Write(cpu, arg, version) ? 0 : Fault;
+            }
+            if ((request & IoctlTypeMask) != DirectIoctlType) return -(int)Errno.ENOTTY;
+            request = (request & ~IoctlTypeMask) | DrmIoctlType;
+            if (request is Version or VersionAArch64 or Create3D or TransferFromHost or TransferToHost)
+                return -(int)Errno.ENOTTY;
+        }
+
         var size = (int)((request >> 16) & 0x3fff);
         if ((request == Version && task.CPU.IsAArch64) || (request == VersionAArch64 && !task.CPU.IsAArch64))
             return -(int)Errno.ENOTTY;
@@ -104,7 +124,6 @@ internal sealed partial class VirtioGpuNode : Inode
 
         Span<byte> data = stackalloc byte[64];
         data.Clear();
-        var cpu = task.CPU;
         if (!Read(cpu, arg, data[..size])) return Fault;
         var open = (OpenFile)file.PrivateData!;
         if (exec) return Execute(open, task, arg, data, size);
@@ -174,7 +193,7 @@ internal sealed partial class VirtioGpuNode : Inode
         {
             1 or 2 or 3 or 4 or 6 => 1u,
             5 => 0u,
-            7 => _renderer.CapsetMask,
+            7 => _direct ? 1u << (int)VenusRenderer.CapsetId : _renderer.CapsetMask,
             _ => uint.MaxValue
         };
         if (value == uint.MaxValue) return Invalid;
@@ -185,7 +204,9 @@ internal sealed partial class VirtioGpuNode : Inode
 
     private int GetCapset(Engine cpu, Span<byte> data)
     {
-        var caps = _renderer.GetCapset(U32(data, 0), U32(data, 4));
+        var capset = U32(data, 0);
+        if (_direct && capset != VenusRenderer.CapsetId) return Invalid;
+        var caps = _renderer.GetCapset(capset, U32(data, 4));
         if (caps.IsEmpty)
             return Invalid;
         var count = (int)Math.Min(U32(data, 16), (uint)caps.Length);
@@ -215,7 +236,8 @@ internal sealed partial class VirtioGpuNode : Inode
                 default: return Invalid;
             }
         }
-        if (capset >= 32 || (_renderer.CapsetMask & (1u << (int)capset)) == 0 ||
+        if ((_direct && capset != VenusRenderer.CapsetId) ||
+            capset >= 32 || (_renderer.CapsetMask & (1u << (int)capset)) == 0 ||
             (capset != VenusRenderer.CapsetId && rings != 1))
             return Invalid;
         ReadOnlySpan<byte> name = "Podish guest"u8;

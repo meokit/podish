@@ -50,7 +50,11 @@ internal static class ContainerGraphics
                     input?.RegisterEvdev(syscalls, scheduler);
                 }
                 if (venus != null)
+                {
                     syscalls.RegisterVirtualCharacterDevice("dri/" + VirtioGpuNode.Name, sb => new VirtioGpuNode(sb, venus, logger));
+                    syscalls.RegisterVirtualCharacterDevice(VirtioGpuNode.DirectName,
+                        sb => new VirtioGpuNode(sb, venus, logger, direct: true));
+                }
                 if (kmsDrm || compositorScanout != null || venus != null)
                     MountGraphicsSysfs(syscalls, kmsDrm || compositorScanout != null, venus != null,
                         (kmsDrm || compositorScanout != null) && (framebuffer?.Input ?? kmsInput) != null);
