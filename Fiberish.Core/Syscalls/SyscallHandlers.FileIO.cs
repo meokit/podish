@@ -575,6 +575,8 @@ public partial class SyscallManager
                 var createRc2 = parentDentry.Inode.Create(dentry, create.Mode, create.Uid, create.Gid);
                 if (createRc2 < 0)
                     return createRc2;
+                if (!dentry.IsHashed)
+                    parentDentry.CacheChild(dentry, "SysOpen.create");
                 createdHere = true;
                 mount = parentMount;
             }

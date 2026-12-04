@@ -317,6 +317,53 @@ public class ExecveErrorMappingTests
     }
 
     [Fact]
+    public async Task ProcFdReadlink_ReportsNewOverlayFileAsDeletedOnlyAfterUnlink()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var engine = runtime.CreateEngine();
+        var mm = runtime.CreateAddressSpace();
+        var sm = new SyscallManager(engine, mm, 0);
+        sm.MountRootOverlay(ResolveGuestRootForHelloStatic());
+        sm.MountStandardProc();
+
+        var scheduler = new KernelScheduler();
+        var process = new Process(9207, mm, sm);
+        scheduler.RegisterProcess(process);
+        engine.Owner = new FiberTask(process.TGID, process, engine, scheduler);
+
+        const uint fileAddr = 0x6100D000;
+        const uint procAddr = 0x6100E000;
+        const uint bufAddr = 0x6100F000;
+        const string filename = "/new-install.apk";
+        MapUserPage(mm, engine, fileAddr);
+        MapUserPage(mm, engine, procAddr);
+        MapUserPage(mm, engine, bufAddr);
+
+        try
+        {
+            WriteCString(engine, fileAddr, filename);
+            var fd = await Call(sm, "SysOpen", fileAddr, (uint)(FileFlags.O_WRONLY | FileFlags.O_CREAT), 0x180);
+            Assert.True(fd >= 0);
+            WriteCString(engine, procAddr, $"/proc/self/fd/{fd}");
+
+            var length = await Call(sm, "SysReadlink", procAddr, bufAddr, 256);
+            Assert.Equal(filename.Length, length);
+            Assert.Equal(filename, Encoding.UTF8.GetString(ReadBytes(engine, bufAddr, length)));
+            Assert.Equal(0, await Call(sm, "SysStat", fileAddr, bufAddr));
+
+            Assert.Equal(0, await Call(sm, "SysUnlink", fileAddr));
+            const string deletedPath = filename + " (deleted)";
+            length = await Call(sm, "SysReadlink", procAddr, bufAddr, 256);
+            Assert.Equal(deletedPath.Length, length);
+            Assert.Equal(deletedPath, Encoding.UTF8.GetString(ReadBytes(engine, bufAddr, length)));
+        }
+        finally
+        {
+            sm.Close();
+        }
+    }
+
+    [Fact]
     public async Task ProcFdReadlink_WhenMemfd_DoesNotAppendDeletedSuffix()
     {
         var runtime = new TestRuntimeFactory();
