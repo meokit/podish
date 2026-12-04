@@ -130,6 +130,26 @@ public class AArch64SyscallTests
     }
 
     [Fact]
+    public void MunmapRoundsLengthUpForSharedFileMapping()
+    {
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.PutString(0x10000, "/mapped");
+        var fd = OpenFile(env);
+        const ulong address = 0x9000_0000;
+        const uint page = LinuxConstants.PageSize;
+        const uint flags = (uint)(MapFlags.Shared | MapFlags.Fixed);
+        Assert.Equal(0, Invoke(env, 46, fd, 2 * page)); // ftruncate
+        Assert.Equal((long)address,
+            Invoke(env, 222, address, 2 * page, (uint)Protection.Read, flags, fd, 0)); // mmap
+
+        Assert.Equal(0, Invoke(env, 215, address, 1)); // munmap
+        Assert.Null(env.Mem.FindVmArea(address + page - 1));
+        var remaining = Assert.IsType<VmArea>(env.Mem.FindVmArea(address + page));
+        Assert.Equal(address + page, remaining.Start);
+        Assert.Equal((long)page, remaining.Offset);
+    }
+
+    [Fact]
     public void ClockAndSignalStateUseNativeWordSizes()
     {
         using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);

@@ -290,7 +290,7 @@ public partial class SyscallManager
         if (a2 > taskSize) return -(int)Errno.EINVAL;
         var roundedLength = (a2 + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
         if (a1 >= taskSize || roundedLength > taskSize - a1) return -(int)Errno.EINVAL;
-        var rc = ProcessAddressSpaceSync.Munmap(Mem, engine, a1, a2);
+        var rc = ProcessAddressSpaceSync.Munmap(Mem, engine, a1, roundedLength);
         return rc < 0 ? rc : 0;
     }
 
