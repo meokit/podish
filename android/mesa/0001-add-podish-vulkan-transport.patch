@@ -1,0 +1,100 @@
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -5,6 +5,7 @@
+
+ #include <errno.h>
+ #include <fcntl.h>
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -42,6 +43,10 @@
+ #define VIRTGPU_PCI_VENDOR_ID 0x1af4
+ #define VIRTGPU_PCI_DEVICE_ID 0x1050
+
++#define PODISH_VULKAN_IOCTL_TYPE 0xb7
++#define PODISH_VULKAN_ABI _IOR(PODISH_VULKAN_IOCTL_TYPE, 0, uint32_t)
++#define PODISH_VULKAN_ABI_VERSION 1
++
+ struct virtgpu_shmem {
+    struct vn_renderer_shmem base;
+    uint32_t gem_handle;
+@@ -59,6 +64,7 @@
+    struct vn_instance *instance;
+
+    int fd;
++   bool direct;
+
+    bool has_primary;
+    int primary_major;
+@@ -101,6 +107,14 @@
+ static inline int
+ virtgpu_ioctl(struct virtgpu *gpu, unsigned long request, void *args)
+ {
++   if (gpu->direct) {
++      /* The direct transport uses the same fixed-size payloads under its
++       * own ioctl type. Only this translation layer depends on their DRM
++       * definitions.
++       */
++      request = _IOC(_IOC_DIR(request), PODISH_VULKAN_IOCTL_TYPE,
++                     _IOC_NR(request), _IOC_SIZE(request));
++   }
+    return drmIoctl(gpu->fd, request, args);
+ }
+
+@@ -859,7 +873,7 @@
+    info->drm.props = (VkPhysicalDeviceDrmPropertiesEXT){
+       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+       .hasPrimary = gpu->has_primary,
+-      .hasRender = true,
++      .hasRender = !gpu->direct,
+       .primaryMajor = gpu->primary_major,
+       .primaryMinor = gpu->primary_minor,
+       .renderMajor = gpu->render_major,
+@@ -973,7 +987,7 @@
+     * simulated syncobj. Here we rely on util_sync_provider::timeline_signal
+     * being conditioned upon DRM_CAP_SYNCOBJ_TIMELINE.
+     */
+-   if (!VN_DEBUG(NO_DRM_SYNCOBJ)) {
++   if (!gpu->direct && !VN_DEBUG(NO_DRM_SYNCOBJ)) {
+       gpu->sync = util_sync_provider_drm(gpu->fd);
+       if (!gpu->sync->timeline_signal) {
+          gpu->sync->finalize(gpu->sync);
+@@ -1192,6 +1206,37 @@
+ static VkResult
+ virtgpu_open(struct virtgpu *gpu)
+ {
++#ifdef __ANDROID__
++   const char *direct_path = "/dev/podish-vulkan";
++   const int fd = open(direct_path, O_RDWR | O_CLOEXEC);
++   if (fd >= 0) {
++      uint32_t version = 0;
++      if (drmIoctl(fd, PODISH_VULKAN_ABI, &version)) {
++         vn_log(gpu->instance, "failed to query %s ABI: %s",
++                direct_path, strerror(errno));
++         close(fd);
++         return VK_ERROR_INITIALIZATION_FAILED;
++      }
++      if (version != PODISH_VULKAN_ABI_VERSION) {
++         vn_log(gpu->instance, "%s ABI %u is unsupported",
++                direct_path, version);
++         close(fd);
++         return VK_ERROR_INITIALIZATION_FAILED;
++      }
++
++      gpu->fd = fd;
++      gpu->direct = true;
++      if (VN_DEBUG(INIT))
++         vn_log(gpu->instance, "using %s ABI %u", direct_path, version);
++      return VK_SUCCESS;
++   }
++   if (errno != ENOENT && errno != ENODEV) {
++      vn_log(gpu->instance, "failed to open %s: %s",
++             direct_path, strerror(errno));
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++#endif
++
+    drmDevicePtr devs[8];
+    int count = drmGetDevices2(0, devs, ARRAY_SIZE(devs));
+    if (count < 0) {
