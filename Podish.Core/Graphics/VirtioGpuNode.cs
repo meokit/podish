@@ -13,7 +13,7 @@ internal sealed partial class VirtioGpuNode : Inode
 {
     internal const string Name = "renderD129";
     internal const int Minor = 129;
-    private const uint Version = 0xc0246400, GemClose = 0x40086409, GetCap = 0xc010640c;
+    private const uint Version = 0xc0246400, VersionAArch64 = 0xc0406400, GemClose = 0x40086409, GetCap = 0xc010640c;
     private const uint PrimeExport = 0xc00c642d, PrimeImport = 0xc00c642e;
     private const uint MapBlob = 0xc0106441, GetParam = 0xc0106443, ResourceInfo = 0xc0106445;
     private const uint WaitBlob = 0xc0086448, GetCaps = 0xc0186449, CreateBlob = 0xc030644a;
@@ -69,7 +69,7 @@ internal sealed partial class VirtioGpuNode : Inode
 
     public override bool SupportsMmap => true;
 
-    public override int ResolveMmapBacking(LinuxFile file, uint length, ref long offset, out LinuxFile backing)
+    public override int ResolveMmapBacking(LinuxFile file, ulong length, ref long offset, out LinuxFile backing)
     {
         backing = file;
         var open = (OpenFile)file.PrivateData!;
@@ -78,7 +78,7 @@ internal sealed partial class VirtioGpuNode : Inode
             if (handle.Offset == 0 || offset < handle.Offset || handle.Resource.Backing is not { } mapped)
                 continue;
             var relative = (ulong)(offset - handle.Offset);
-            if (relative + length > handle.Resource.MappedSize)
+            if (relative > handle.Resource.MappedSize || length > handle.Resource.MappedSize - relative)
                 continue;
             offset = (long)relative;
             backing = mapped;
@@ -87,12 +87,14 @@ internal sealed partial class VirtioGpuNode : Inode
         return Invalid;
     }
 
-    public override int Ioctl(LinuxFile file, FiberTask task, uint request, uint arg)
+    public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg)
     {
         var size = (int)((request >> 16) & 0x3fff);
+        if ((request == Version && task.CPU.IsAArch64) || (request == VersionAArch64 && !task.CPU.IsAArch64))
+            return -(int)Errno.ENOTTY;
         // Venus has used several append-only versions of EXECBUFFER.
         var exec = (request & 0xc000ffff) == 0xc0006442 && size is 32 or 40 or 64;
-        if (!exec && request is not (Version or GemClose or GetCap or PrimeExport or PrimeImport or
+        if (!exec && request is not (Version or VersionAArch64 or GemClose or GetCap or PrimeExport or PrimeImport or
                 MapBlob or GetParam or ResourceInfo or WaitBlob or GetCaps or CreateBlob or InitContext or
                 Create3D or TransferFromHost or TransferToHost))
         {
@@ -109,7 +111,7 @@ internal sealed partial class VirtioGpuNode : Inode
 
         return request switch
         {
-            Version => GetVersion(cpu, data) && Write(cpu, arg, data[..size]) ? 0 : Fault,
+            Version or VersionAArch64 => GetVersion(cpu, data) && Write(cpu, arg, data[..size]) ? 0 : Fault,
             GetCap => GetCapability(cpu, arg, data[..size]),
             GetParam => GetParameter(cpu, data),
             GetCaps => GetCapset(cpu, data),
@@ -133,20 +135,26 @@ internal sealed partial class VirtioGpuNode : Inode
         Put(data, 0, 0);
         Put(data, 4, 1);
         Put(data, 8, 0);
-        return CopyString(cpu, data[12..], "virtio_gpu"u8) &&
-               CopyString(cpu, data[20..], "0"u8) &&
-               CopyString(cpu, data[28..], "virtio GPU render node"u8);
+        var wordSize = cpu.IsAArch64 ? 8 : 4;
+        var offset = cpu.IsAArch64 ? 16 : 12;
+        return CopyString(cpu, data[offset..], wordSize, "virtio_gpu"u8) &&
+               CopyString(cpu, data[(offset + 2 * wordSize)..], wordSize, "0"u8) &&
+               CopyString(cpu, data[(offset + 4 * wordSize)..], wordSize, "virtio GPU render node"u8);
     }
 
-    private static bool CopyString(Engine cpu, Span<byte> field, ReadOnlySpan<byte> value)
+    private static bool CopyString(Engine cpu, Span<byte> field, int wordSize, ReadOnlySpan<byte> value)
     {
-        var count = (int)Math.Min(U32(field, 0), (uint)value.Length);
-        var address = U32(field, 4);
-        Put(field, 0, (uint)value.Length);
+        var length = wordSize == 8 ? U64(field, 0) : U32(field, 0);
+        var address = wordSize == 8 ? U64(field, wordSize) : U32(field, wordSize);
+        var count = (int)Math.Min(length, (ulong)value.Length);
+        if (wordSize == 8)
+            Put64(field, 0, (ulong)value.Length);
+        else
+            Put(field, 0, (uint)value.Length);
         return count == 0 || address == 0 || Write(cpu, address, value[..count]);
     }
 
-    private static int GetCapability(Engine cpu, uint arg, Span<byte> data)
+    private static int GetCapability(Engine cpu, ulong arg, Span<byte> data)
     {
         var value = U64(data, 0) switch
         {
@@ -213,7 +221,7 @@ internal sealed partial class VirtioGpuNode : Inode
         ReadOnlySpan<byte> name = "Podish guest"u8;
         if (nameAddress != 0)
         {
-            if (nameAddress > uint.MaxValue || cpu.ReadStringSafe((uint)nameAddress, 64) is not { } text)
+            if (cpu.ReadStringSafe(nameAddress, 64) is not { } text)
                 return Fault;
             name = Encoding.UTF8.GetBytes(text);
         }
@@ -235,7 +243,7 @@ internal sealed partial class VirtioGpuNode : Inode
         finally { ArrayPool<byte>.Shared.Return(bytes); }
     }
 
-    private int AllocateBlob(OpenFile open, FiberTask task, uint arg, Span<byte> data)
+    private int AllocateBlob(OpenFile open, FiberTask task, ulong arg, Span<byte> data)
     {
         var size = U64(data, 16);
         var flags = U32(data, 4);
@@ -288,7 +296,7 @@ internal sealed partial class VirtioGpuNode : Inode
         entry.Resource.Release();
     }
 
-    private static int GetResourceInfo(OpenFile open, Engine cpu, uint arg, Span<byte> data)
+    private static int GetResourceInfo(OpenFile open, Engine cpu, ulong arg, Span<byte> data)
     {
         if (!open.Handles.TryGetValue(U32(data, 0), out var entry)) return Missing;
         Put(data, 4, entry.Resource.Id);
@@ -297,7 +305,7 @@ internal sealed partial class VirtioGpuNode : Inode
         return Write(cpu, arg, data) ? 0 : Fault;
     }
 
-    private static int GetMapOffset(OpenFile open, Engine cpu, uint arg, Span<byte> data)
+    private static int GetMapOffset(OpenFile open, Engine cpu, ulong arg, Span<byte> data)
     {
         if (!open.Handles.TryGetValue(U32(data, 8), out var entry)) return Missing;
         if (entry.Resource.Backing == null) return Invalid;
@@ -322,12 +330,10 @@ internal sealed partial class VirtioGpuNode : Inode
     }
 
     private static bool Read(Engine cpu, ulong address, Span<byte> bytes) =>
-        address is > 0 and <= uint.MaxValue && address + (uint)bytes.Length <= 1UL << 32 &&
-        cpu.CopyFromUser((uint)address, bytes);
+        address != 0 && cpu.CopyFromUser(address, bytes);
 
     private static bool Write(Engine cpu, ulong address, ReadOnlySpan<byte> bytes) =>
-        address is > 0 and <= uint.MaxValue && address + (uint)bytes.Length <= 1UL << 32 &&
-        cpu.CopyToUser((uint)address, bytes);
+        address != 0 && cpu.CopyToUser(address, bytes);
 
     private static uint U32(ReadOnlySpan<byte> data, int offset) => BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);
     private static ulong U64(ReadOnlySpan<byte> data, int offset) => BinaryPrimitives.ReadUInt64LittleEndian(data[offset..]);

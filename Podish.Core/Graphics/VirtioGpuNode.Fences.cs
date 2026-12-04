@@ -106,7 +106,7 @@ internal sealed partial class VirtioGpuNode
         }
     }
 
-    private static int Execute(OpenFile open, FiberTask task, uint arg, Span<byte> data, int size)
+    private static int Execute(OpenFile open, FiberTask task, ulong arg, Span<byte> data, int size)
     {
         const uint fenceIn = 1, fenceOut = 2, ringIndex = 4;
         var flags = U32(data, 0);
@@ -152,7 +152,7 @@ internal sealed partial class VirtioGpuNode
         return syscalls.AllocFD(file, closeOnExec: true, task: task);
     }
 
-    private static int WriteFd(FiberTask task, uint arg, Span<byte> data, int offset, int fd)
+    private static int WriteFd(FiberTask task, ulong arg, Span<byte> data, int offset, int fd)
     {
         if (fd < 0) return fd;
         Put(data, offset, (uint)fd);
@@ -195,7 +195,7 @@ internal sealed partial class VirtioGpuNode
             Func<short, bool> notify, short interests, bool exclusive) =>
             Fence.Ready.SubscribePoll(dispatcher, notify, interests, exclusive);
 
-        public override int Ioctl(LinuxFile file, FiberTask task, uint request, uint arg)
+        public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg)
         {
             const uint syncFileInfo = 0xc0383e04;
             if (request != syncFileInfo) return -(int)Errno.ENOTTY;

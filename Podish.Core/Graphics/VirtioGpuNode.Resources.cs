@@ -146,7 +146,7 @@ internal sealed partial class VirtioGpuNode
     private static LinuxFile MakeFile(SyscallManager syscalls, Inode inode, string name, FileFlags flags) =>
         new(new Dentry(name, inode, null, inode.SuperBlock), flags, syscalls.AnonMount);
 
-    private static int ExportPrime(OpenFile open, FiberTask task, uint arg, Span<byte> data)
+    private static int ExportPrime(OpenFile open, FiberTask task, ulong arg, Span<byte> data)
     {
         var flags = U32(data, 4);
         const uint closeOnExec = 0x80000, readWrite = 2;
@@ -163,7 +163,7 @@ internal sealed partial class VirtioGpuNode
         return WriteFd(task, arg, data, 8, fd);
     }
 
-    private static int ImportPrime(OpenFile open, FiberTask task, uint arg, Span<byte> data)
+    private static int ImportPrime(OpenFile open, FiberTask task, ulong arg, Span<byte> data)
     {
         if (U32(data, 4) != 0) return Invalid;
         var file = task.Process.Syscalls.GetFD((int)U32(data, 8), task);
@@ -253,10 +253,13 @@ internal sealed partial class VirtioGpuNode
             AnonymousInodeLifecycle.CloseAliasesAndFinalize(this, "Venus PRIME close");
         }
 
-        public override int ResolveMmapBacking(LinuxFile file, uint length, ref long offset, out LinuxFile backing)
+        public override int ResolveMmapBacking(LinuxFile file, ulong length, ref long offset, out LinuxFile backing)
         {
             backing = Resource.Backing ?? file;
-            return Resource.Backing != null && offset >= 0 && (ulong)offset + length <= Resource.MappedSize ? 0 : Invalid;
+            var size = Resource.MappedSize;
+            if (Resource.Backing == null || offset < 0 || (ulong)offset > size || length > size - (ulong)offset)
+                return Invalid;
+            return 0;
         }
 
         public bool RegisterWait(LinuxFile file, FiberTask task, Action callback, short events) =>
@@ -271,7 +274,7 @@ internal sealed partial class VirtioGpuNode
         public override short Poll(LinuxFile file, short events) =>
             Resource.LastFence is { Signaled: false } ? (short)0 : (short)(events & (PollEvents.POLLIN | PollEvents.POLLOUT));
 
-        public override int Ioctl(LinuxFile file, FiberTask task, uint request, uint arg)
+        public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg)
         {
             if (request is not (0x40086200 or 0xc0086202 or 0x40086203)) return -(int)Errno.ENOTTY;
             Span<byte> data = stackalloc byte[8];

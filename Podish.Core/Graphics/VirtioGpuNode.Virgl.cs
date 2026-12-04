@@ -13,7 +13,7 @@ internal sealed partial class VirtioGpuNode
             LastLevel == 0 && Samples <= 1 && (Stride == 0 || Stride == pitch);
     }
 
-    private int AllocateVirglResource(OpenFile open, FiberTask task, uint arg, Span<byte> data)
+    private int AllocateVirglResource(OpenFile open, FiberTask task, ulong arg, Span<byte> data)
     {
         if (open.Context is not { IsVirgl: true } context) return -(int)Errno.EOPNOTSUPP;
         var shape = new VirglResourceShape(U32(data, 0), U32(data, 12), U32(data, 16), U32(data, 20),
