@@ -467,7 +467,7 @@ public sealed class PodishContext : IDisposable
     }
 
     internal async Task<PodishContainerSession> StartWithRootFileSystemAsync(PodishRunSpec spec,
-        Func<DeviceNumberManager, SuperBlock> rootFileSystemFactory,
+        Func<KernelRuntime, SuperBlock> rootFileSystemFactory,
         string? containerIdOverride = null,
         string? rootFileSystemSource = null)
     {
@@ -559,7 +559,7 @@ public sealed class PodishContext : IDisposable
             rootfsSpec,
             true,
             containerIdOverride,
-            devNumbers => RootfsArchiveLoader.LoadTmpfsFromTar(new MemoryStream(tarBytes, false), devNumbers,
+            runtime => RootfsArchiveLoader.LoadTmpfsFromTar(new MemoryStream(tarBytes, false), runtime.DeviceNumbers,
                 rootfsName),
             rootfsName);
     }
@@ -567,7 +567,7 @@ public sealed class PodishContext : IDisposable
 
     private async Task<PodishContainerSession> StartInternalAsync(PodishRunSpec spec, bool attachTerminalBridge,
         string? containerIdOverride = null,
-        Func<DeviceNumberManager, SuperBlock>? rootFileSystemFactory = null,
+        Func<KernelRuntime, SuperBlock>? rootFileSystemFactory = null,
         string? rootFileSystemSource = null,
         bool specAlreadyResolved = false)
     {
@@ -629,7 +629,7 @@ public sealed class PodishContext : IDisposable
         var request = new ContainerRunRequest
         {
             RootfsPath = rootfsPath,
-            RootFileSystemFactory = rootFileSystemFactory,
+            RuntimeRootFileSystemFactory = rootFileSystemFactory,
             RootfsMode = useRootfs,
             FileSystemBackend = ParseContainerFileSystemBackend(effectiveSpec.FileSystemBackend,
                 useRootfs || rootFileSystemFactory != null),

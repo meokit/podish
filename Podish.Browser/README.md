@@ -42,6 +42,9 @@ Open `http://127.0.0.1:8081/?android=/android/image.json`. The page streams the
 image, starts `/init` with Binder enabled, and shows boot output below the 540 × 320
 display. Android uses its guest software renderer and sends frames through the
 Wayland HWC bridge over `wl_shm`. Browser pointer and touch input are pending.
+The Android patches enable lazy Zygote preloading with `androidboot.podish_wasm=1`.
+The Wasm heap can grow to 3 GiB. Android's 1.5 GiB page budget includes the
+streamed root filesystem cache.
 
 ## Run in Node.js
 

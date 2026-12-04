@@ -29,6 +29,7 @@ public sealed class ContainerRunRequest
 
     public required string RootfsPath { get; init; }
     public Func<DeviceNumberManager, SuperBlock>? RootFileSystemFactory { get; init; }
+    internal Func<KernelRuntime, SuperBlock>? RuntimeRootFileSystemFactory { get; init; }
     public string Hostname { get; init; } = string.Empty;
     public string? ContainerName { get; init; }
     public NetworkMode NetworkMode { get; init; } = NetworkMode.Host;
@@ -244,7 +245,8 @@ public sealed class ContainerRuntimeService
         AngleDevice? gles = null;
         try
         {
-            if (request.RootFileSystemFactory == null && !Directory.Exists(request.RootfsPath))
+            var hasRootFileSystemFactory = request.RuntimeRootFileSystemFactory != null || request.RootFileSystemFactory != null;
+            if (!hasRootFileSystemFactory && !Directory.Exists(request.RootfsPath))
             {
                 Console.Error.WriteLine($"[Podish Error] RootFS path not found: {request.RootfsPath}");
                 request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit",
@@ -302,7 +304,7 @@ public sealed class ContainerRuntimeService
             }
 
             runtime.Syscalls.NetworkMode = effectiveNetworkMode;
-            var fsBackend = request.RootFileSystemFactory != null
+            var fsBackend = hasRootFileSystemFactory
                 ? ContainerFileSystemBackend.Hostfs
                 : request.FileSystemBackend == ContainerFileSystemBackend.Hostfs && request.UseOverlay
                     ? ContainerFileSystemBackend.OverlaySilkfs
@@ -349,9 +351,11 @@ public sealed class ContainerRuntimeService
                 string fsType;
                 string source;
 
-                if (request.RootFileSystemFactory != null)
+                if (hasRootFileSystemFactory)
                 {
-                    rootSb = request.RootFileSystemFactory(runtime.DeviceNumbers);
+                    rootSb = request.RuntimeRootFileSystemFactory != null
+                        ? request.RuntimeRootFileSystemFactory(runtime)
+                        : request.RootFileSystemFactory!(runtime.DeviceNumbers);
                     fsType = rootSb.Type?.Name ?? "tmpfs";
                     source = request.RootfsPath;
                 }

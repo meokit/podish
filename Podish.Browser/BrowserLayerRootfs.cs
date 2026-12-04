@@ -14,7 +14,7 @@ internal static class BrowserLayerRootfs
 {
     private const int MinimumReadAheadBytes = 128 * 1024;
 
-    public static Func<DeviceNumberManager, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1)
+    public static Func<KernelRuntime, SuperBlock> CreateRootFileSystemFactory(string imageJsonUrl, int timeoutMs = -1)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imageJsonUrl);
 
@@ -37,10 +37,12 @@ internal static class BrowserLayerRootfs
         }
 
         var mergedIndex = OciLayerIndexMerger.Merge(layerEntries);
-        return devNumbers =>
+        return runtime =>
         {
-            var lowerType = new FileSystemType { Name = "layerfs", Factory = static devMgr => new LayerFileSystem(devMgr) };
-            var lowerSuper = new LayerFileSystem(devNumbers).ReadSuper(
+            var devices = runtime.DeviceNumbers;
+            var memory = runtime.MemoryContext;
+            var lowerType = FileSystemRegistry.Get("layerfs")!;
+            var lowerSuper = lowerType.CreateFileSystem(devices, memory).ReadSuper(
                 lowerType,
                 0,
                 imageJsonUrl,
@@ -51,11 +53,12 @@ internal static class BrowserLayerRootfs
                     MinimumReadAheadBytes = MinimumReadAheadBytes
                 });
 
-            var upperType = new FileSystemType { Name = "tmpfs", Factory = static devMgr => new Tmpfs(devMgr) };
-            var upperSuper = new Tmpfs(devNumbers).ReadSuper(upperType, 0, "browser-upper-tmpfs", null);
+            var upperType = FileSystemRegistry.Get("tmpfs")!;
+            var upperSuper = upperType.CreateFileSystem(devices, memory)
+                .ReadSuper(upperType, 0, "browser-upper-tmpfs", null);
 
-            var overlayType = new FileSystemType { Name = "overlay", Factory = static devMgr => new OverlayFileSystem(devMgr) };
-            return new OverlayFileSystem(devNumbers).ReadSuper(
+            var overlayType = FileSystemRegistry.Get("overlay")!;
+            return overlayType.CreateFileSystem(devices, memory).ReadSuper(
                 overlayType,
                 0,
                 "browser-overlay-rootfs",

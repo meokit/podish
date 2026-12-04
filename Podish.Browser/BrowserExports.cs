@@ -191,13 +191,15 @@ public static partial class BrowserExports
                     Rootfs = imageJsonUrl,
                     Exe = android ? "/init" : "/bin/sh",
                     ExeArgs = android ? [
-                        "androidboot.hardware=redroid", "androidboot.podish=1", "androidboot.use_memfd=1",
+                        "androidboot.hardware=redroid", "androidboot.podish=1", "androidboot.podish_wasm=1",
+                        "androidboot.use_memfd=1",
                         "androidboot.redroid_gpu_mode=guest", "androidboot.podish_wayland=1",
                         $"androidboot.redroid_width={BrowserAndroidDesktop.Width}",
                         $"androidboot.redroid_height={BrowserAndroidDesktop.Height}",
                         "androidboot.redroid_dpi=120", "androidboot.redroid_fps=30"
                     ] : [],
                     AndroidBinder = android,
+                    MemoryQuotaBytes = android ? 1536L * 1024 * 1024 : null,
                     CpuOptions = android ? ["JitMode=exact"] : [],
                     WaylandServer = android,
                     WaylandDesktopWidth = BrowserAndroidDesktop.Width,
