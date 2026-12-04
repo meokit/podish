@@ -38,10 +38,14 @@ public partial class SyscallManager
     private async ValueTask<int> SysTimerFdCreate(Engine engine, uint clockId, uint flags, uint a3, uint a4,
         uint a5, uint a6)
     {
-        if (clockId != LinuxConstants.CLOCK_REALTIME && clockId != LinuxConstants.CLOCK_MONOTONIC)
+        if (clockId is not (LinuxConstants.CLOCK_REALTIME or LinuxConstants.CLOCK_MONOTONIC or
+            LinuxConstants.CLOCK_BOOTTIME or LinuxConstants.CLOCK_REALTIME_ALARM or LinuxConstants.CLOCK_BOOTTIME_ALARM))
             return -(int)Errno.EINVAL;
         if ((flags & ~(uint)(LinuxConstants.TFD_NONBLOCK | LinuxConstants.TFD_CLOEXEC)) != 0)
             return -(int)Errno.EINVAL;
+        if (TimerFdInode.IsAlarmClock((int)clockId) &&
+            (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapability(Process.CapabilityWakeAlarm)))
+            return -(int)Errno.EPERM;
 
         var eflags = FileFlags.O_RDWR;
         if ((flags & LinuxConstants.TFD_NONBLOCK) != 0) eflags |= FileFlags.O_NONBLOCK;
@@ -79,6 +83,8 @@ public partial class SyscallManager
         if (intervalSec < 0 || valueSec < 0 ||
             (uint)intervalNsec >= 1_000_000_000 || (uint)valueNsec >= 1_000_000_000)
             return -(int)Errno.EINVAL;
+        if (timerFd.IsAlarm && !task.Process.HasEffectiveCapability(Process.CapabilityWakeAlarm))
+            return -(int)Errno.EPERM;
 
         if (oldValuePtr != 0)
         {

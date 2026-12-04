@@ -55,6 +55,8 @@ public static class CredentialService
             process.UseLinuxCapabilityTransitions = true;
             if (process.HasBoundingCapability(Process.CapabilitySetPcap))
                 process.SetCapability(Process.CapabilitySetPcap, true, true, false);
+            if (process.HasBoundingCapability(Process.CapabilityWakeAlarm))
+                process.SetCapability(Process.CapabilityWakeAlarm, true, true, false);
         }
     }
 

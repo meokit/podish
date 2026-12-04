@@ -90,17 +90,21 @@ public class VirtualFDsTests
         Assert.InRange(value, 4_900L, 5_000L);
     }
 
-    [Fact]
-    public void TimerFd_AbsoluteDeadline_UsesMonotonicClock()
+    [Theory]
+    [InlineData(LinuxConstants.CLOCK_MONOTONIC, false)]
+    [InlineData(LinuxConstants.CLOCK_BOOTTIME, false)]
+    [InlineData(LinuxConstants.CLOCK_BOOTTIME_ALARM, false)]
+    [InlineData(LinuxConstants.CLOCK_REALTIME_ALARM, true)]
+    public void TimerFd_AbsoluteDeadline_UsesRequestedClock(int clockId, bool realtime)
     {
         using var env = new TestEnv();
-        var inode = new TimerFdInode(0, env.MemfdSuperBlock, LinuxConstants.CLOCK_MONOTONIC);
-        var targetMs = MonotonicClock.Milliseconds + 50;
+        var inode = new TimerFdInode(0, env.MemfdSuperBlock, clockId);
+        var targetMs = (realtime ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : MonotonicClock.Milliseconds) + 500;
 
         inode.SetTime(env.Task, 0, targetMs, isAbsolute: true);
         inode.GetTime(env.Task, out _, out var valueMs);
 
-        Assert.InRange(valueMs, 1, 60);
+        Assert.InRange(valueMs, 1, 500);
     }
 
     [Fact]

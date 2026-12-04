@@ -146,6 +146,22 @@ public sealed partial class LtpRegressionTests
     }
 
     [Theory]
+    [InlineData(LinuxConstants.CLOCK_REALTIME_ALARM)]
+    [InlineData(LinuxConstants.CLOCK_BOOTTIME_ALARM)]
+    public async Task TimerFd_AlarmClocksRequireWakeCapability(uint clockId)
+    {
+        using var env = new TestEnv();
+        Assert.Equal(-(int)Errno.EPERM, await env.Call("SysTimerFdCreate", clockId));
+        env.Process.SetCapability(Process.CapabilityWakeAlarm, true, true, false);
+        var fd = await env.Call("SysTimerFdCreate", clockId);
+        Assert.True(fd >= 0);
+        env.WriteInt(0x12008, 2);
+        Assert.Equal(0, await env.Call("SysTimerFdSetTime", (uint)fd, 0, 0x12000));
+        env.Process.SetCapability(Process.CapabilityWakeAlarm, false, true, false);
+        Assert.Equal(-(int)Errno.EPERM, await env.Call("SysTimerFdSetTime", (uint)fd, 0, 0x12000));
+    }
+
+    [Theory]
     [InlineData(-1, 0)]
     [InlineData(0, -1)]
     [InlineData(0, 1000000000)]
