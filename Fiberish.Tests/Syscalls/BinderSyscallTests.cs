@@ -163,6 +163,19 @@ public sealed class BinderSyscallTests
         Assert.Equal(binderCookie, U64(invoked, 12));
         Assert.Equal(77u, U32(invoked, 20));
         Assert.Equal("hello", Encoding.ASCII.GetString(Read(publisher, U64(invoked, 52), 5)));
+
+        // While serving the consumer, the publisher can call an independent third process.
+        Assert.Equal(Complete, U32(WriteRead(publisher, publisherFd,
+            MakeTransaction(publisher, Transaction, 3, ""), read: true)));
+        var nested = WriteRead(manager, managerFd, [], read: true);
+        Assert.Equal(BrTransaction, U32(nested));
+        Assert.Equal(3u, U32(nested, 20));
+        Assert.Equal(Complete, U32(WriteRead(manager, managerFd,
+            [.. Command(FreeBuffer, U64(nested, 52)), .. MakeTransaction(manager, Reply, 0, "")], read: true)));
+        var nestedReply = WriteRead(publisher, publisherFd, [], read: true);
+        Assert.Equal(BrReply, U32(nestedReply));
+        Assert.Empty(WriteRead(publisher, publisherFd, Command(FreeBuffer, U64(nestedReply, 52))));
+
         Assert.Equal(Complete, U32(WriteRead(publisher, publisherFd,
             [.. Command(FreeBuffer, U64(invoked, 52)), .. MakeTransaction(publisher, Reply, 0, "ok")], read: true)));
         Assert.Equal(BrReply, U32(WriteRead(consumer, consumerFd, [], read: true)));
@@ -247,6 +260,233 @@ public sealed class BinderSyscallTests
         Assert.Equal(failedReply, U32(WriteRead(client, clientFd, [], read: true)));
 
         Assert.Equal(0, Invoke(server, 57, zeroFd));
+        Assert.Equal(0, Invoke(server, 57, serverFd));
+        Assert.Equal(0, Invoke(client, 57, clientFd));
+    }
+
+    [Fact]
+    public async Task BinderCopiesScatterGatherPayloadAndRebasesEmbeddedPointers()
+    {
+        const uint transactionSg = 0x40486311, replySg = 0x40486312;
+        const uint typePtr = 0x70742a85, failedReply = 0x7211;
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Scheduler.RegisterProcess(env.Process);
+        env.Sm.MountStandardDev();
+        env.Sm.RegisterAndroidBinderDevices();
+        var server = env.Task;
+        var client = await server.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var serverFd = (uint)Open(server, "/dev/hwbinder");
+        var clientFd = (uint)Open(client, "/dev/hwbinder");
+        MapArena(server, serverFd, 0x30000);
+        MapArena(client, clientFd, 0x40000);
+        Assert.Equal(0, Invoke(server, 29, serverFd, SetContextManager, 0));
+        Assert.Empty(WriteRead(server, serverFd, Command(EnterLooper)));
+
+        byte[] payload = [1, 4, 7, 10, 13];
+        var request = MakeScatterGather(client, transactionSg, payload);
+        Assert.Equal(Complete, U32(WriteRead(client, clientFd, request, read: true)));
+        Assert.True(client.CPU.CopyToUser(Data + 112, new byte[payload.Length]));
+        var incoming = WriteRead(server, serverFd, [], read: true);
+        Assert.Equal(BrTransaction, U32(incoming));
+        var data = U64(incoming, 52);
+        var objects = Read(server, data, 80);
+        var parent = U64(objects, 8);
+        var child = U64(objects, 48);
+        Assert.Equal(typePtr, U32(objects));
+        Assert.Equal(data + 96, parent);
+        Assert.Equal(parent + 16, child);
+        Assert.Equal(child, U64(Read(server, parent, 16), 8));
+        Assert.Equal(payload, Read(server, child, payload.Length));
+
+        payload = [12, 9, 6];
+        var reply = MakeScatterGather(server, replySg, payload);
+        Assert.Equal(Complete, U32(WriteRead(server, serverFd,
+            [.. Command(FreeBuffer, data), .. reply], read: true)));
+        var response = WriteRead(client, clientFd, [], read: true);
+        Assert.Equal(BrReply, U32(response));
+        data = U64(response, 52);
+        objects = Read(client, data, 80);
+        parent = U64(objects, 8);
+        child = U64(objects, 48);
+        Assert.Equal(child, U64(Read(client, parent, 16), 8));
+        Assert.Equal(payload, Read(client, child, payload.Length));
+        Assert.Empty(WriteRead(client, clientFd, Command(FreeBuffer, data)));
+
+        request = MakeScatterGather(client, transactionSg, payload);
+        Put64(request, 68, 16); // The specified SG storage cannot hold both buffers.
+        Assert.Equal(failedReply, U32(WriteRead(client, clientFd, request, read: true)));
+        request = MakeScatterGather(client, transactionSg, payload, parentOffset: 16);
+        Assert.Equal(failedReply, U32(WriteRead(client, clientFd, request, read: true)));
+        Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(server, serverFd, [], read: true));
+        Assert.Equal(0, Invoke(server, 57, serverFd));
+        Assert.Equal(0, Invoke(client, 57, clientFd));
+    }
+
+    private static byte[] MakeScatterGather(FiberTask task, uint command, byte[] payload, ulong parentOffset = 8)
+    {
+        const uint typePtr = 0x70742a85;
+        var parcel = new byte[112 + payload.Length];
+        Put32(parcel, 0, typePtr);
+        Put64(parcel, 8, Data + 96);
+        Put64(parcel, 16, 16);
+        Put32(parcel, 40, typePtr);
+        Put32(parcel, 44, 1); // BINDER_BUFFER_FLAG_HAS_PARENT
+        Put64(parcel, 48, Data + 112);
+        Put64(parcel, 56, (ulong)payload.Length);
+        Put64(parcel, 72, parentOffset);
+        Put64(parcel, 88, 40); // The first offset is zero and the second is 40.
+        Put64(parcel, 104, Data + 112);
+        payload.CopyTo(parcel, 112);
+        Assert.True(task.CPU.CopyToUser(Data, parcel));
+
+        var transaction = new byte[76];
+        Put32(transaction, 0, command);
+        Put64(transaction, 36, 80);
+        Put64(transaction, 44, 16);
+        Put64(transaction, 52, Data);
+        Put64(transaction, 60, Data + 80);
+        Put64(transaction, 68, 16UL + (ulong)((payload.Length + 7) & ~7));
+        return transaction;
+    }
+
+    [Fact]
+    public async Task BinderFdArraysRebaseNativeHandleDescriptorsAndReleaseThemWithParcel()
+    {
+        const uint failedReply = 0x7211;
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Scheduler.RegisterProcess(env.Process);
+        env.Sm.MountStandardDev();
+        env.Sm.RegisterAndroidBinderDevices();
+        var server = env.Task;
+        var client = await server.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var serverFd = (uint)Open(server, "/dev/hwbinder");
+        var clientFd = (uint)Open(client, "/dev/hwbinder");
+        MapArena(server, serverFd, 0x30000);
+        MapArena(client, clientFd, 0x40000);
+        Assert.Equal(0, Invoke(server, 29, serverFd, SetContextManager, 0));
+        Assert.Empty(WriteRead(server, serverFd, Command(EnterLooper)));
+
+        var sourceZero = (uint)Open(server, "/dev/zero");
+        var sourceNull = (uint)Open(server, "/dev/null");
+        var request = MakeTransaction(client, Transaction, 1, "");
+        Put32(request, 24, 16); // TF_ACCEPT_FDS
+        Assert.Equal(Complete, U32(WriteRead(client, clientFd, request, read: true)));
+        var incoming = WriteRead(server, serverFd, [], read: true);
+        var reply = MakeNativeHandleReply(server, sourceZero, sourceNull);
+        Assert.Equal(Complete, U32(WriteRead(server, serverFd,
+            [.. Command(FreeBuffer, U64(incoming, 52)), .. reply], read: true)));
+
+        var response = WriteRead(client, clientFd, [], read: true);
+        Assert.Equal(BrReply, U32(response));
+        var buffer = U64(response, 52);
+        var handle = U64(Read(client, buffer, 40), 8);
+        var handleData = Read(client, handle, 24);
+        Assert.Equal(2u, U32(handleData, 4));
+        Assert.Equal(0x01234567u, U32(handleData, 20));
+        var receiverZero = U32(handleData, 12);
+        var receiverNull = U32(handleData, 16);
+        Assert.Equal(1, Invoke(client, 25, receiverZero, 1));
+        Assert.Equal(1, Invoke(client, 25, receiverNull, 1));
+        Assert.Equal(4, Invoke(client, 63, receiverZero, Data, 4));
+        Assert.Equal(0, Invoke(client, 63, receiverNull, Data, 4));
+        var duplicate = (uint)Invoke(client, 25, receiverZero, 1030, 0);
+
+        Assert.Empty(WriteRead(client, clientFd, Command(FreeBuffer, buffer)));
+        Assert.Equal(-(long)Errno.EBADF, Invoke(client, 25, receiverZero, 1));
+        Assert.Equal(-(long)Errno.EBADF, Invoke(client, 25, receiverNull, 1));
+        Assert.Equal(4, Invoke(client, 63, duplicate, Data, 4));
+        Assert.Equal(0, Invoke(client, 57, duplicate));
+
+        // With one free slot, the two-FD delivery fails and leaves the slot available.
+        Assert.Equal(Complete, U32(WriteRead(client, clientFd, request, read: true)));
+        incoming = WriteRead(server, serverFd, [], read: true);
+        Assert.Equal(Complete, U32(WriteRead(server, serverFd,
+            [.. Command(FreeBuffer, U64(incoming, 52)), .. reply], read: true)));
+        Assert.True(client.Process.TrySetResourceLimit(LinuxConstants.RLIMIT_NOFILE,
+            new ResourceLimit(receiverZero + 1UL, 1024)));
+        Assert.Equal(failedReply, U32(WriteRead(client, clientFd, [], read: true)));
+        Assert.Equal(receiverZero, (uint)Open(client, "/dev/null"));
+        Assert.Equal(0, Invoke(client, 57, receiverZero));
+        Assert.Equal(0, Invoke(server, 57, sourceZero));
+        Assert.Equal(0, Invoke(server, 57, sourceNull));
+        Assert.Equal(0, Invoke(server, 57, serverFd));
+        Assert.Equal(0, Invoke(client, 57, clientFd));
+    }
+
+    private static byte[] MakeNativeHandleReply(FiberTask task, uint firstFd, uint secondFd)
+    {
+        const uint typePtr = 0x70742a85, typeFdArray = 0x66646185;
+        var parcel = new byte[112];
+        Put32(parcel, 0, typePtr);
+        Put64(parcel, 8, Data + 88);
+        Put64(parcel, 16, 24);
+        Put32(parcel, 40, typeFdArray);
+        Put64(parcel, 48, 2);
+        Put64(parcel, 64, 12); // native_handle_t::data
+        Put64(parcel, 80, 40);
+        Put32(parcel, 88, 12); // native_handle_t header size
+        Put32(parcel, 92, 2);
+        Put32(parcel, 96, 1);
+        Put32(parcel, 100, firstFd);
+        Put32(parcel, 104, secondFd);
+        Put32(parcel, 108, 0x01234567);
+        Assert.True(task.CPU.CopyToUser(Data, parcel));
+
+        var transaction = new byte[76];
+        Put32(transaction, 0, 0x40486312); // BC_REPLY_SG
+        Put64(transaction, 36, 72);
+        Put64(transaction, 44, 16);
+        Put64(transaction, 52, Data);
+        Put64(transaction, 60, Data + 72);
+        Put64(transaction, 68, 24);
+        return transaction;
+    }
+
+    [Fact]
+    public async Task BinderNestedCallbackReachesCallingThreadWithoutRegisteredLooper()
+    {
+        const uint typeBinder = 0x73622a85;
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Scheduler.RegisterProcess(env.Process);
+        env.Sm.MountStandardDev();
+        env.Sm.RegisterAndroidBinderDevices();
+        var server = env.Task;
+        var client = await server.Clone((int)Signal.SIGCHLD, 0, 0, 0, 0);
+        var serverFd = (uint)Open(server, "/dev/hwbinder");
+        var clientFd = (uint)Open(client, "/dev/hwbinder");
+        MapArena(server, serverFd, 0x30000);
+        MapArena(client, clientFd, 0x40000);
+        Assert.Equal(0, Invoke(server, 29, serverFd, SetContextManager, 0));
+        Assert.Empty(WriteRead(server, serverFd, Command(EnterLooper)));
+
+        // Like HWC registerCallback, the first call carries an interface implemented by the caller.
+        var request = MakeObjectTransaction(client, Transaction, 10, typeBinder, 0x1234, 0x5678);
+        var sent = WriteRead(client, clientFd, request, read: true);
+        Assert.Equal(Complete, U32(sent, 40));
+        var incoming = WriteRead(server, serverFd, [], read: true);
+        var incomingBuffer = U64(incoming, 52);
+        var callbackHandle = U32(Read(server, incomingBuffer, 24), 8);
+
+        var nested = MakeTransaction(server, Transaction, 11, "hotplug");
+        Put32(nested, 4, callbackHandle);
+        Assert.Equal(Complete, U32(WriteRead(server, serverFd, nested, read: true)));
+        var callback = WriteRead(client, clientFd, [], read: true);
+        Assert.Equal(BrTransaction, U32(callback));
+        Assert.Equal(0x1234UL, U64(callback, 4));
+        Assert.Equal(11u, U32(callback, 20));
+        Assert.Equal("hotplug", Encoding.ASCII.GetString(Read(client, U64(callback, 52), 7)));
+        Assert.Equal(Complete, U32(WriteRead(client, clientFd,
+            [.. Command(FreeBuffer, U64(callback, 52)), .. MakeTransaction(client, Reply, 0, "ack")], read: true)));
+        var callbackReply = WriteRead(server, serverFd, [], read: true);
+        Assert.Equal(BrReply, U32(callbackReply));
+        Assert.Equal("ack", Encoding.ASCII.GetString(Read(server, U64(callbackReply, 52), 3)));
+
+        Assert.Equal(Complete, U32(WriteRead(server, serverFd,
+            [.. Command(FreeBuffer, U64(callbackReply, 52)), .. Command(FreeBuffer, incomingBuffer),
+                .. MakeTransaction(server, Reply, 0, "registered")], read: true)));
+        var response = WriteRead(client, clientFd, [], read: true);
+        Assert.Equal(BrReply, U32(response));
+        Assert.Equal("registered", Encoding.ASCII.GetString(Read(client, U64(response, 52), 10)));
         Assert.Equal(0, Invoke(server, 57, serverFd));
         Assert.Equal(0, Invoke(client, 57, clientFd));
     }

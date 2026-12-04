@@ -14,6 +14,12 @@ public partial class SyscallManager
         RegisterVirtualCharacterDevice("vndbinder", sb => new BinderDeviceInode(sb, 61));
     }
 
+    public void RegisterGuestKmsg()
+    {
+        RegisterVirtualCharacterDevice("kmsg", sb => new GuestKmsgInode(sb, Logger, debug: false));
+        RegisterVirtualCharacterDevice("kmsg_debug", sb => new GuestKmsgInode(sb, Logger, debug: true));
+    }
+
     internal LinuxFile? PinBinderTransferFile(FiberTask task, int fd)
     {
 #if FIBER_AARCH64_SMP
@@ -33,10 +39,12 @@ public partial class SyscallManager
     }
 
     internal int InstallBinderTransferFiles(FiberTask task, IReadOnlyList<LinuxFile> files,
-        Func<int[], bool> writeFixups)
+        bool[] parcelOwned, Func<int[], bool> writeFixups, out Action? releaseParcelFds)
     {
+        releaseParcelFds = null;
         var table = GetTaskFdTable(task);
-        var limit = task.Process.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var nofile)
+        var owner = task.Process;
+        var limit = owner.TryGetResourceLimit(LinuxConstants.RLIMIT_NOFILE, out var nofile)
             ? nofile.Soft : ulong.MaxValue;
         var fds = new int[files.Count];
         var reservations = 0;
@@ -68,11 +76,34 @@ public partial class SyscallManager
                 table.CloseOnExec.Add(fds[i]);
 #endif
             }
+            if (Array.IndexOf(parcelOwned, true) >= 0)
+                releaseParcelFds = () => ReleaseBinderParcelFds(table, owner, files, fds, parcelOwned);
             return 0;
         }
         finally
         {
             for (var i = 0; i < reservations; i++) table.Unreserve(fds[i]);
+        }
+    }
+
+    private static void ReleaseBinderParcelFds(SharedFdTable table, Process owner, IReadOnlyList<LinuxFile> files,
+        int[] fds, bool[] parcelOwned)
+    {
+        for (var i = 0; i < fds.Length; i++)
+        {
+            if (!parcelOwned[i]) continue;
+            var fd = fds[i];
+            var expected = files[i];
+            // An FD can already be closed or the receiving task can have retired.
+#if FIBER_AARCH64_SMP
+            if (!ReferenceEquals(table.GetFile(fd), expected)) continue;
+            _ = table.Remove(fd);
+#else
+            if (!table.Fds.TryGetValue(fd, out var current) || !ReferenceEquals(current, expected)) continue;
+            table.Fds.Remove(fd);
+            table.CloseOnExec.Remove(fd);
+#endif
+            CloseOwnedFile(expected, owner);
         }
     }
 }

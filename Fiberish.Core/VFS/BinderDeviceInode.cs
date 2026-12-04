@@ -12,13 +12,14 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
     private const uint WriteRead = 0xc0306201, SetMaxThreads = 0x40046205, SetContextManager = 0x40046207;
     private const uint ThreadExit = 0x40046208, Version = 0xc0046209, SetContextManagerExt = 0x4018620d;
     private const uint BcTransaction = 0x40406300, BcReply = 0x40406301, BcFreeBuffer = 0x40086303;
+    private const uint BcTransactionSg = 0x40486311, BcReplySg = 0x40486312;
     private const uint BcIncRefs = 0x40046304, BcAcquire = 0x40046305, BcRelease = 0x40046306,
         BcDecRefs = 0x40046307;
     private const uint BcRegisterLooper = 0x630b, BcEnterLooper = 0x630c, BcExitLooper = 0x630d;
     private const uint BrTransaction = 0x80407202, BrReply = 0x80407203, BrDeadReply = 0x7205,
         BrTransactionComplete = 0x7206, BrFailedReply = 0x7211;
     private const uint TfRootObject = 0x04, TfStatusCode = 0x08, TfAcceptFds = 0x10, TfClearBuffer = 0x20;
-    private const int WriteReadSize = 48, TransactionSize = 64;
+    private const int WriteReadSize = 48, TransactionSize = 64, ScatterGatherSize = 72;
     private const int MaxCommandBytes = 1024 * 1024, MaxMessages = 256;
     private const int MaxArenaSize = 4 * 1024 * 1024;
     private const short PollIn = 0x0001;
@@ -177,7 +178,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
     {
         var cpu = task.CPU;
         Span<byte> command = stackalloc byte[4];
-        Span<byte> transaction = stackalloc byte[TransactionSize];
+        Span<byte> transaction = stackalloc byte[ScatterGatherSize];
         while (consumed < size)
         {
             if (size - consumed < 4) return -(int)Errno.EINVAL;
@@ -186,6 +187,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             var bodySize = code switch
             {
                 BcTransaction or BcReply => TransactionSize,
+                BcTransactionSg or BcReplySg => ScatterGatherSize,
                 BcFreeBuffer or BcDeadBinderDone => 8,
                 BcIncRefs or BcAcquire or BcRelease or BcDecRefs => 4,
                 BcIncRefsDone or BcAcquireDone => 16,
@@ -211,8 +213,10 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         {
             case BcTransaction:
             case BcReply:
+            case BcTransactionSg:
+            case BcReplySg:
                 if (thread.Messages.Count >= MaxMessages) return -(int)Errno.EAGAIN;
-                SendTransaction(task, connection, thread, command == BcReply, body);
+                SendTransaction(task, connection, thread, command is BcReply or BcReplySg, body);
                 return 0;
             case BcFreeBuffer:
                 return connection.Free(U64(body, 0), requireDelivered: true) ? 0 : -(int)Errno.EINVAL;
@@ -261,8 +265,9 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         var target = reply ? pending?.Sender : node?.Owner;
         var flags = U32(body, 20);
         var oneWay = (flags & TfOneWay) != 0;
-        if ((reply && pending == null) || (!reply && ((!oneWay && (thread.Outgoing || pending != null))
-            || (handle == 0 && ReferenceEquals(target, connection)) || (handle != 0 && node == null))))
+        if ((reply && pending == null) ||
+            (!reply && ((!oneWay && thread.WaitingForReply) || ReferenceEquals(target, connection)
+                || (handle != 0 && node == null))))
         {
             connection.Enqueue(thread, new Message(BrFailedReply));
             return;
@@ -270,17 +275,21 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
 
         if (target == null || target.Closed || (reply && pending!.SenderThread.Closed))
         {
-            if (reply) thread.Active = null;
+            if (reply) thread.PopActive();
             connection.Enqueue(thread, new Message(BrDeadReply));
             return;
         }
 
         var dataSize = U64(body, 32);
         var offsetsSize = U64(body, 40);
+        var buffersSize = body.Length == ScatterGatherSize ? U64(body, TransactionSize) : 0;
         var dataAddress = U64(body, 48);
         var offsetsAddress = U64(body, 56);
-        var targetQueue = reply ? pending!.SenderThread.Messages : target.Incoming;
-        if (dataSize > MaxArenaSize || offsetsSize > MaxParcelObjects * 8 ||
+        var targetThread = reply ? pending!.SenderThread : oneWay ? null : FindCallingThread(target, pending);
+        var targetQueue = targetThread?.Messages ?? target.Incoming;
+        if (dataSize > MaxArenaSize || offsetsSize > MaxParcelObjects * 8 || (offsetsSize & 7) != 0 ||
+            buffersSize > MaxArenaSize || (buffersSize & 7) != 0 ||
+            (ulong)Align8((int)dataSize) + offsetsSize + buffersSize > MaxArenaSize ||
             (dataSize > 0 && !cpu.IsUserRange(dataAddress, dataSize)) ||
             (offsetsSize > 0 && !cpu.IsUserRange(offsetsAddress, offsetsSize)) ||
             (flags & ~(TfOneWay | TfRootObject | TfStatusCode | TfAcceptFds | TfClearBuffer)) != 0 ||
@@ -292,14 +301,16 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         }
 
         var offsetsStart = Align8((int)dataSize);
-        var parcel = new byte[offsetsStart + (int)offsetsSize];
+        var buffersStart = offsetsStart + (int)offsetsSize;
+        var parcel = new byte[buffersStart + (int)buffersSize];
         var data = parcel.AsSpan(0, (int)dataSize);
-        var offsets = parcel.AsSpan(offsetsStart);
+        var offsets = parcel.AsSpan(offsetsStart, (int)offsetsSize);
         var acceptsFds = reply ? pending!.AcceptsFds : node!.AcceptsFds;
         if ((!data.IsEmpty && !cpu.CopyFromUser(dataAddress, data)) ||
             (!offsets.IsEmpty && !cpu.CopyFromUser(offsetsAddress, offsets)) ||
-            !TryResolveObjectTransfers(connection, parcel, data.Length, offsets.Length, acceptsFds, out var objects,
-                out var fdObjects, out var newNodes) ||
+            !TryResolveObjectTransfers(cpu, connection, parcel, data.Length, offsets.Length, acceptsFds,
+                body.Length == ScatterGatherSize, out var objects, out var fdObjects, out var pointerFixups,
+                out var newNodes) ||
             (objects != null && target.HandlesByNode.Count + objects.Count > MaxReferences) ||
             !TryPinFileTransfers(task, fdObjects, out var fileTransfer))
         {
@@ -309,7 +320,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
 
         var heldReferences = RewriteObjectTransfers(target, parcel, objects);
         if (!target.TryAllocate(parcel, (flags & TfClearBuffer) != 0, oneWay ? node : null, heldReferences,
-                fileTransfer, out var buffer))
+                fileTransfer, pointerFixups, out var buffer))
         {
             fileTransfer?.Release();
             if (heldReferences != null)
@@ -324,15 +335,16 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             foreach (var held in heldReferences)
                 ChangeBufferReference(held, 1, ReferenceEquals(held.Reference.Node.Owner, connection) ? thread : null);
 
+        var transaction = reply || oneWay
+            ? null : new PendingTransaction(connection, thread, (flags & TfAcceptFds) != 0, pending);
         var message = new Message(reply ? BrReply : BrTransaction, U32(body, 16), flags,
             reply || oneWay ? 0 : connection.Owner.TGID, connection.Owner.EUID, buffer, data.Length,
-            reply || oneWay ? null : new PendingTransaction(connection, thread, (flags & TfAcceptFds) != 0), node?.Pointer ?? 0,
+            transaction, node?.Pointer ?? 0,
             node?.Cookie ?? 0, offsets.Length);
         if (reply)
         {
-            thread.Active = null;
-            pending!.SenderThread.Outgoing = false;
-            target.Enqueue(pending.SenderThread, message);
+            thread.PopActive();
+            target.Enqueue(targetThread!, message with { Completes = pending });
         }
         else if (oneWay && node!.OneWayInFlight)
         {
@@ -341,14 +353,25 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         else
         {
             if (oneWay) node!.OneWayInFlight = true;
-            else thread.Outgoing = true;
-            target.EnqueueIncoming(message);
+            else thread.PushFrame(transaction!, outgoing: true);
+            if (targetThread != null) target.Enqueue(targetThread, message);
+            else target.EnqueueIncoming(message);
         }
         connection.Enqueue(thread, new Message(BrTransactionComplete));
     }
 
     private static BinderNode? ResolveStrongHandle(Connection connection, uint handle) =>
         connection.Handles.TryGetValue(handle, out var reference) && reference.HasStrong ? reference.Node : null;
+
+    // A synchronous callback follows the original wait chain to the calling thread, even if
+    // that thread has no looper registered for ordinary process work.
+    private static BinderThread? FindCallingThread(Connection target, PendingTransaction? pending)
+    {
+        for (var caller = pending; caller != null; caller = caller.Parent)
+            if (ReferenceEquals(target, caller.Sender) && !caller.SenderThread.Closed)
+                return caller.SenderThread;
+        return null;
+    }
 
     private static void ChangeBufferReference(BufferReference held, int delta, BinderThread? originatingThread = null) =>
         ChangeBufferReference(held.Reference, held.Strong, delta, originatingThread);
@@ -358,7 +381,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         connection.Enqueue(thread, new Message(BrFailedReply));
         if (pending != null)
         {
-            thread.Active = null;
+            thread.PopActive();
             ReplyWithError(pending, BrFailedReply);
         }
     }
@@ -366,12 +389,10 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
     private static void ReplyWithError(PendingTransaction pending, uint command)
     {
         if (pending.Sender.Closed || pending.SenderThread.Closed) return;
-        pending.SenderThread.Outgoing = false;
-        pending.Sender.Enqueue(pending.SenderThread, new Message(command));
+        pending.Sender.Enqueue(pending.SenderThread, new Message(command, Completes: pending));
     }
 
-    private static bool CanTakeIncoming(BinderThread thread) => thread.Looper && thread.Active == null
-        && !thread.Outgoing;
+    private static bool CanTakeIncoming(BinderThread thread) => thread.Looper && thread.Frames.Count == 0;
 
     private static bool CanRead(Connection connection, BinderThread thread) => connection.Closed || thread.Closed
         || thread.Messages.Count != 0 || (CanTakeIncoming(thread) && connection.Incoming.Count != 0);
@@ -435,14 +456,16 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             {
                 connection.Free(message.Buffer);
                 if (message.Pending != null) ReplyWithError(message.Pending, BrFailedReply);
-                if (message.Command == BrReply) connection.Enqueue(thread, new Message(BrFailedReply));
+                if (message.Command == BrReply)
+                    connection.Enqueue(thread, new Message(BrFailedReply, Completes: message.Completes));
                 continue;
             }
             if (message.ReleasedNode is { } released && released.References.Count == 0 && !released.WeakNotified)
                 connection.Nodes.Remove(released.Pointer);
             if (message.Buffer != 0) connection.MarkDelivered(message.Buffer);
             consumed += (ulong)length;
-            if (message.Pending != null) thread.Active = message.Pending;
+            if (message.Pending != null) thread.PushFrame(message.Pending, outgoing: false);
+            if (message.Completes != null) thread.CompleteOutgoing(message.Completes);
             if (message.Command is BrTransaction or BrReply or BrDeadBinder) return 0;
         }
     }
@@ -461,10 +484,12 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         thread.Task.Retiring -= connection.OnTaskRetiring;
         thread.Closed = true;
         thread.Readable.Signal();
-        if (thread.Active != null) ReplyWithError(thread.Active, BrDeadReply);
+        foreach (var frame in thread.Frames)
+            if (!frame.Outgoing) ReplyWithError(frame.Transaction, BrDeadReply);
         foreach (var message in thread.Messages)
         {
             if (message.Buffer != 0) connection.Free(message.Buffer);
+            if (message.Pending != null) ReplyWithError(message.Pending, BrDeadReply);
             if (!connection.Closed && message.Command is (BrIncRefs or BrAcquire or BrRelease or BrDecRefs
                 or BrDeadBinder or BrClearDeathDone))
                 connection.EnqueueIncoming(message);
@@ -617,7 +642,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             && area.Length == (ulong)ArenaLength && (area.Perms & Protection.Read) != 0;
 
         internal bool TryAllocate(byte[] data, bool clear, BinderNode? oneWayNode, List<BufferReference>? references,
-            FdTransfer? fileTransfer, out ulong address)
+            FdTransfer? fileTransfer, List<PointerFixup>? pointerFixups, out ulong address)
         {
             address = 0;
             if (_allocations.Count >= MaxReferences || !IsArenaMapped()) return false;
@@ -629,11 +654,15 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                 if (start - offset >= allocationSize) break;
                 offset = start + allocation.Size;
             }
-            if (ArenaLength - offset < allocationSize ||
-                (data.Length != 0 && Arena!.OpenedInode!.WriteFromHost(null, Arena, data, offset) != data.Length))
+            if (ArenaLength - offset < allocationSize) return false;
+            var recipientAddress = ArenaStart + (ulong)offset;
+            if (pointerFixups != null)
+                foreach (var (destination, bufferOffset) in pointerFixups)
+                    Put64(data, destination, recipientAddress + (ulong)bufferOffset);
+            if (data.Length != 0 && Arena!.OpenedInode!.WriteFromHost(null, Arena, data, offset) != data.Length)
                 return false;
             _allocations.Add(offset, new Allocation(allocationSize, clear, oneWayNode, references) { FileTransfer = fileTransfer });
-            address = ArenaStart + (ulong)offset;
+            address = recipientAddress;
             return true;
         }
 
@@ -650,7 +679,8 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                 return cpu.CopyToUser(output, command) ? 0 : -(int)Errno.EFAULT;
 
             var userCommand = command.ToArray();
-            var result = task.Process.Syscalls.InstallBinderTransferFiles(task, transfer.Files, descriptors =>
+            var result = task.Process.Syscalls.InstallBinderTransferFiles(task, transfer.Files, transfer.ParcelOwned,
+                descriptors =>
             {
                 Span<byte> descriptor = stackalloc byte[4];
                 for (var i = 0; i < descriptors.Length; i++)
@@ -660,11 +690,12 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                         return false;
                 }
                 return cpu.CopyToUser(output, userCommand);
-            });
+            }, out var releaseParcelFds);
             if (result == 0)
             {
                 transfer.Release();
                 allocation.FileTransfer = null;
+                allocation.ReleaseParcelFds = releaseParcelFds;
             }
             return result;
         }
@@ -682,6 +713,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                 return false;
             _allocations.Remove(offset);
             allocation.FileTransfer?.Release();
+            allocation.ReleaseParcelFds?.Invoke();
             if (allocation.Clear)
                 Arena!.OpenedInode!.WriteFromHost(null, Arena, new byte[allocation.Size], offset);
             if (allocation.References != null)
@@ -708,18 +740,35 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
         internal bool Looper;
         internal bool Registered;
         internal bool Closed;
-        internal bool Outgoing;
-        internal PendingTransaction? Active;
+        internal readonly List<TransactionFrame> Frames = new();
+
+        internal bool WaitingForReply => Frames.Count != 0 && Frames[^1].Outgoing;
+        internal PendingTransaction? Active => Frames.Count != 0 && !Frames[^1].Outgoing
+            ? Frames[^1].Transaction : null;
+
+        internal void PushFrame(PendingTransaction transaction, bool outgoing) =>
+            Frames.Add(new TransactionFrame(transaction, outgoing));
+
+        internal void PopActive() => Frames.RemoveAt(Frames.Count - 1);
+
+        internal void CompleteOutgoing(PendingTransaction transaction)
+        {
+            var index = Frames.FindLastIndex(frame => frame.Outgoing && ReferenceEquals(frame.Transaction, transaction));
+            if (index >= 0) Frames.RemoveAt(index);
+        }
     }
 
-    private sealed record PendingTransaction(Connection Sender, BinderThread SenderThread, bool AcceptsFds);
+    private readonly record struct TransactionFrame(PendingTransaction Transaction, bool Outgoing);
+    private sealed record PendingTransaction(Connection Sender, BinderThread SenderThread, bool AcceptsFds,
+        PendingTransaction? Parent);
     private sealed record Message(uint Command, uint Code = 0, uint Flags = 0, int Pid = 0, int Uid = 0,
         ulong Buffer = 0, int DataSize = 0, PendingTransaction? Pending = null, ulong Pointer = 0,
-        ulong Cookie = 0, int OffsetsSize = 0, BinderNode? ReleasedNode = null);
+        ulong Cookie = 0, int OffsetsSize = 0, BinderNode? ReleasedNode = null, PendingTransaction? Completes = null);
 
     private sealed record Allocation(int Size, bool Clear, BinderNode? OneWayNode, List<BufferReference>? References)
     {
         internal bool Delivered;
         internal FdTransfer? FileTransfer;
+        internal Action? ReleaseParcelFds;
     }
 }

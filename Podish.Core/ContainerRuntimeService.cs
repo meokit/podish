@@ -384,7 +384,10 @@ public sealed class ContainerRuntimeService
             }
 
             if (request.EnableAndroidBinder)
+            {
                 runtime.Syscalls.RegisterAndroidBinderDevices();
+                runtime.Syscalls.RegisterGuestKmsg();
+            }
 
             foreach (var vol in request.Volumes)
             {

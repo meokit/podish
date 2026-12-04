@@ -11,9 +11,11 @@ internal sealed partial class BinderDeviceInode
         BrDecRefs = 0x8010720a;
     private const uint BrDeadBinder = 0x8008720f, BrClearDeathDone = 0x80087210;
     private const uint TypeBinder = 0x73622a85, TypeWeakBinder = 0x77622a85, TypeHandle = 0x73682a85,
-        TypeWeakHandle = 0x77682a85, TypeFd = 0x66642a85;
+        TypeWeakHandle = 0x77682a85, TypeFd = 0x66642a85, TypePtr = 0x70742a85, TypeFdArray = 0x66646185;
     private const uint FlatFlagAcceptsFds = 0x100, FlatFlagSecurityContext = 0x1000;
-    private const int ObjectSize = 24, MaxParcelObjects = 256, MaxReferences = 8192;
+    private const int ObjectSize = 24, BufferObjectSize = 40, FdArrayObjectSize = 32;
+    private const int MaxParcelObjects = 256, MaxParcelFds = 256, MaxReferences = 8192;
+    private const uint BufferHasParent = 1;
 
     private const uint TfOneWay = 1;
 
@@ -55,8 +57,14 @@ internal sealed partial class BinderDeviceInode
 
     private readonly record struct ObjectTransfer(int Offset, BinderNode Node, bool Strong);
     private readonly record struct BufferReference(HandleReference Reference, bool Strong);
-    private readonly record struct FdObject(int Offset, int Fd);
-    private sealed record FdTransfer(int[] Offsets, List<LinuxFile> Files)
+    private readonly record struct FdObject(int Offset, int Fd, bool CloseOnBufferFree = false);
+    private readonly record struct PointerFixup(int DestinationOffset, int BufferOffset);
+
+    private sealed record ParcelBuffer(int Offset, int Length)
+    {
+        internal int MinimumFixupOffset;
+    }
+    private sealed record FdTransfer(int[] Offsets, List<LinuxFile> Files, bool[] ParcelOwned)
     {
         internal void Release()
         {
@@ -212,26 +220,37 @@ internal sealed partial class BinderDeviceInode
         return -(int)Errno.EINVAL;
     }
 
-    private bool TryResolveObjectTransfers(Connection source, byte[] parcel, int dataSize, int offsetsSize,
-        bool acceptsFds, out List<ObjectTransfer>? objects, out List<FdObject>? fileDescriptors,
+    private bool TryResolveObjectTransfers(Engine cpu, Connection source, byte[] parcel, int dataSize,
+        int offsetsSize, bool acceptsFds, bool scatterGather, out List<ObjectTransfer>? objects,
+        out List<FdObject>? fileDescriptors, out List<PointerFixup>? pointerFixups,
         out Dictionary<ulong, BinderNode>? newNodes)
     {
         objects = null;
         newNodes = null;
         fileDescriptors = null;
+        pointerFixups = null;
         if (offsetsSize == 0) return true;
-        if (offsetsSize % 8 != 0 || offsetsSize / 8 > MaxParcelObjects) return false;
         var offsetsStart = Align8(dataSize);
+        var offsetsEnd = offsetsStart + offsetsSize;
+        var nextBufferOffset = offsetsEnd;
+        Dictionary<int, ParcelBuffer>? buffers = null;
         var minimumOffset = 0UL;
-        for (var index = offsetsStart; index < offsetsStart + offsetsSize; index += 8)
+        for (var index = offsetsStart; index < offsetsEnd; index += 8)
         {
             var offset = U64(parcel, index);
-            if ((offset & 3) != 0 || offset < minimumOffset || offset + ObjectSize < offset ||
-                offset + ObjectSize > (ulong)dataSize)
+            if ((offset & 3) != 0 || offset < minimumOffset || offset > (ulong)dataSize ||
+                (ulong)dataSize - offset < ObjectSize)
                 return false;
-            minimumOffset = offset + ObjectSize;
-            var obj = parcel.AsSpan((int)offset, ObjectSize);
-            var type = U32(obj, 0);
+            var type = U32(parcel, (int)offset);
+            var objectSize = type switch
+            {
+                TypePtr => BufferObjectSize,
+                TypeFdArray => FdArrayObjectSize,
+                _ => ObjectSize
+            };
+            if ((ulong)dataSize - offset < (ulong)objectSize) return false;
+            minimumOffset = offset + (ulong)objectSize;
+            var obj = parcel.AsSpan((int)offset, objectSize);
             BinderNode? node;
             switch (type)
             {
@@ -269,11 +288,25 @@ internal sealed partial class BinderDeviceInode
                 case TypeFd:
                     if (!acceptsFds) return false;
                     fileDescriptors ??= new();
+                    if (fileDescriptors.Count >= MaxParcelFds) return false;
                     fileDescriptors.Add(new FdObject((int)offset + 8, unchecked((int)U32(obj, 8))));
                     Put64(obj, 8, 0);
                     continue;
+                case TypePtr:
+                    if (!scatterGather) return false;
+                    buffers ??= new Dictionary<int, ParcelBuffer>();
+                    pointerFixups ??= new List<PointerFixup>();
+                    if (!CopyParcelBuffer(cpu, parcel, (int)offset, (index - offsetsStart) / 8, buffers,
+                            pointerFixups, ref nextBufferOffset))
+                        return false;
+                    continue;
+                case TypeFdArray:
+                    if (!acceptsFds || buffers == null) return false;
+                    fileDescriptors ??= new();
+                    if (!ReadParcelFdArray(obj, parcel, (index - offsetsStart) / 8, buffers, fileDescriptors))
+                        return false;
+                    continue;
                 default:
-                    // FD arrays and embedded data pointers require scatter-gather handling.
                     return false;
             }
 
@@ -283,11 +316,66 @@ internal sealed partial class BinderDeviceInode
         return true;
     }
 
+    private static bool ReadParcelFdArray(ReadOnlySpan<byte> obj, byte[] parcel, int objectIndex,
+        Dictionary<int, ParcelBuffer> buffers, List<FdObject> files)
+    {
+        var count = U64(obj, 8);
+        var parentIndex = U64(obj, 16);
+        var parentOffset = U64(obj, 24);
+        if (count > (ulong)(MaxParcelFds - files.Count) || parentIndex >= (ulong)objectIndex ||
+            !buffers.TryGetValue((int)parentIndex, out var parent) || (parentOffset & 3) != 0 ||
+            parentOffset < (ulong)parent.MinimumFixupOffset || parentOffset > (ulong)parent.Length ||
+            count * 4 > (ulong)parent.Length - parentOffset)
+            return false;
+
+        parent.MinimumFixupOffset = (int)(parentOffset + count * 4);
+        var start = parent.Offset + (int)parentOffset;
+        for (var i = 0; i < (int)count; i++)
+        {
+            var offset = start + i * 4;
+            files.Add(new FdObject(offset, unchecked((int)U32(parcel, offset)), CloseOnBufferFree: true));
+            Put32(parcel, offset, 0);
+        }
+        return true;
+    }
+
+    private static bool CopyParcelBuffer(Engine cpu, byte[] parcel, int objectOffset, int objectIndex,
+        Dictionary<int, ParcelBuffer> buffers, List<PointerFixup> fixups, ref int nextBufferOffset)
+    {
+        var obj = parcel.AsSpan(objectOffset, BufferObjectSize);
+        var flags = U32(obj, 4);
+        var sourceAddress = U64(obj, 8);
+        var length = U64(obj, 16);
+        if ((flags & ~BufferHasParent) != 0 || length > (ulong)(parcel.Length - nextBufferOffset) ||
+            Align8((int)length) > parcel.Length - nextBufferOffset)
+            return false;
+
+        if ((flags & BufferHasParent) != 0)
+        {
+            var parentIndex = U64(obj, 24);
+            var parentOffset = U64(obj, 32);
+            if (parentIndex >= (ulong)objectIndex || !buffers.TryGetValue((int)parentIndex, out var parent) ||
+                parentOffset < (ulong)parent.MinimumFixupOffset || parent.Length < 8 ||
+                parentOffset > (ulong)(parent.Length - 8))
+                return false;
+            parent.MinimumFixupOffset = (int)parentOffset + 8;
+            fixups.Add(new PointerFixup(parent.Offset + (int)parentOffset, nextBufferOffset));
+        }
+
+        if (length != 0 && !cpu.CopyFromUser(sourceAddress, parcel.AsSpan(nextBufferOffset, (int)length)))
+            return false;
+        fixups.Add(new PointerFixup(objectOffset + 8, nextBufferOffset));
+        buffers.Add(objectIndex, new ParcelBuffer(nextBufferOffset, (int)length));
+        nextBufferOffset += Align8((int)length);
+        return true;
+    }
+
     private static bool TryPinFileTransfers(FiberTask sender, List<FdObject>? objects, out FdTransfer? transfer)
     {
         transfer = null;
-        if (objects == null) return true;
+        if (objects == null || objects.Count == 0) return true;
         var offsets = new int[objects.Count];
+        var parcelOwned = new bool[objects.Count];
         var files = new List<LinuxFile>(objects.Count);
         for (var i = 0; i < objects.Count; i++)
         {
@@ -299,9 +387,10 @@ internal sealed partial class BinderDeviceInode
                 return false;
             }
             offsets[i] = obj.Offset;
+            parcelOwned[i] = obj.CloseOnBufferFree;
             files.Add(file);
         }
-        transfer = new FdTransfer(offsets, files);
+        transfer = new FdTransfer(offsets, files, parcelOwned);
         return true;
     }
 
