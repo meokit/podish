@@ -218,6 +218,8 @@ public static class ContainerLaunchSpecResolver
             Fbdev = spec.Fbdev,
             Gles = spec.Gles,
             KmsDrm = spec.KmsDrm,
+            AndroidBinder = spec.AndroidBinder,
+            VenusRendererPath = spec.VenusRendererPath,
             FbdevWidth = spec.FbdevWidth,
             FbdevHeight = spec.FbdevHeight,
             MemoryQuotaBytes = spec.MemoryQuotaBytes,

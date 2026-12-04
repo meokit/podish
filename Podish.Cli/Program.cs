@@ -175,6 +175,8 @@ internal class Program
             "Expose /dev/fb0 and display the guest framebuffer in an SDL window");
         var glesOption = new Option<bool>("--gles", "Expose ANGLE-backed EGL and OpenGL ES up to 3.0 to the IA-32 guest");
         var kmsDrmOption = new Option<bool>("--kmsdrm", "Expose virtual DRM and the guest libgbm. Combine with --gles for guest GPU output");
+        var venusRendererOption = new Option<string?>("--venus-renderer", "Path to the host PodishVenus framework executable");
+        var androidBinderOption = new Option<bool>("--android-binder", "Expose Android Binder devices inside the guest");
         var fbdevSizeOption = new Option<string>(
             "--fbdev-size",
             () => "640x480",
@@ -215,6 +217,8 @@ internal class Program
         runCommand.AddOption(fbdevOption);
         runCommand.AddOption(glesOption);
         runCommand.AddOption(kmsDrmOption);
+        runCommand.AddOption(androidBinderOption);
+        runCommand.AddOption(venusRendererOption);
         runCommand.AddOption(fbdevSizeOption);
         runCommand.AddArgument(runArgsArgument);
 
@@ -497,6 +501,10 @@ internal class Program
                 Fbdev = enableFbdev,
                 Gles = context.ParseResult.GetValueForOption(glesOption),
                 KmsDrm = context.ParseResult.GetValueForOption(kmsDrmOption),
+                AndroidBinder = context.ParseResult.GetValueForOption(androidBinderOption),
+                VenusRendererPath = context.ParseResult.GetValueForOption(venusRendererOption) is { } rendererPath
+                    ? Path.GetFullPath(rendererPath)
+                    : null,
                 FbdevWidth = fbdevSize.Width,
                 FbdevHeight = fbdevSize.Height,
                 MemoryQuotaBytes = memoryQuotaBytes,
@@ -573,7 +581,8 @@ internal class Program
                 spec.PulseServer,
                 spec.WaylandServer,
                 waylandDesktopOptions,
-                spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm));
+                spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm,
+                spec.AndroidBinder, spec.VenusRendererPath));
             metadata.State = "exited";
             metadata.Running = false;
             metadata.ExitCode = exitCode;
@@ -803,7 +812,8 @@ internal class Program
                 spec.PulseServer,
                 spec.WaylandServer,
                 waylandDesktopOptions,
-                spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm));
+                spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm,
+                spec.AndroidBinder, spec.VenusRendererPath));
             metadata.State = "exited";
             metadata.Running = false;
             metadata.ExitCode = exitCode;
@@ -1438,7 +1448,8 @@ internal class Program
             "--guest-stats-dir",
             "--wayland-desktop-size",
             "--wayland-theme",
-            "--fbdev-size"
+            "--fbdev-size",
+            "--venus-renderer"
         };
         var optionsNoValue = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -1456,7 +1467,8 @@ internal class Program
             "--virt-wayland",
             "--fbdev",
             "--gles",
-            "--kmsdrm"
+            "--kmsdrm",
+            "--android-binder"
         };
 
         var hasRootfs = false;
@@ -1753,7 +1765,7 @@ internal class Program
         ContainerEventStore eventStore, IReadOnlyList<PublishedPortSpec> publishedPorts, string? guestStatsExportDir,
         long? memoryQuotaBytes, int virtualCpuCount, string[] cpuOptions, bool enablePulseServer, bool enableWaylandServer,
         WaylandDesktopOptions waylandDesktopOptions, DisplaySize? fbdevSize, bool enableGles,
-        bool enableKmsDrm)
+        bool enableKmsDrm, bool enableAndroidBinder, string? venusRendererPath)
     {
         using var _logScope = Logging.BeginScope(ProgramLoggerFactory);
         using var runtimeThread = new ContainerRuntimeThread(Logger, ProgramLoggerFactory);
@@ -1837,6 +1849,8 @@ internal class Program
                 Framebuffer = framebuffer,
                 EnableGles = enableGles,
                 EnableKmsDrm = enableKmsDrm,
+                EnableAndroidBinder = enableAndroidBinder,
+                VenusRendererPath = venusRendererPath,
                 KmsWindow = kmsOutput?.KmsWindow,
                 KmsInput = kmsInput,
                 CompositorScanout = waylandDisplayState?.Scanout,

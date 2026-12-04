@@ -65,6 +65,8 @@ public sealed class ContainerRunRequest
     public FramebufferDevice? Framebuffer { get; init; }
     public bool EnableGles { get; init; }
     public bool EnableKmsDrm { get; init; }
+    public bool EnableAndroidBinder { get; init; }
+    public string? VenusRendererPath { get; init; }
     public KmsEglWindow? KmsWindow { get; init; }
     public VirtualConsoleInput? KmsInput { get; init; }
     public VirtualDrmScanout? CompositorScanout { get; init; }
@@ -380,6 +382,9 @@ public sealed class ContainerRuntimeService
                 runtime.Syscalls.MountStandardShm();
             }
 
+            if (request.EnableAndroidBinder)
+                runtime.Syscalls.RegisterAndroidBinderDevices();
+
             foreach (var vol in request.Volumes)
             {
                 var parts = vol.Split(':');
@@ -415,10 +420,13 @@ public sealed class ContainerRuntimeService
             if (request.MountRunTmpfs)
                 runtime.Syscalls.MountStandardRun(request.RunTmpfsUid, request.RunTmpfsGid, request.RunTmpfsMode);
 
+            startupPhase = "mount-graphics";
             var venus = request.GuestVulkan;
+            if (venus == null && request.VenusRendererPath is { } rendererPath)
+                venus = VenusRenderer.TryLoad(rendererPath, _logger)
+                    ?? throw new ContainerConfigurationException($"Could not load the Venus renderer at {rendererPath}.");
             if (request.EnableGles || request.EnableKmsDrm || request.CompositorScanout != null || venus != null)
             {
-                startupPhase = "mount-graphics";
                 gles = ContainerGraphics.Mount(runtime.Syscalls, scheduler, request.Framebuffer, request.KmsInput,
                     request.EnableGles, request.EnableKmsDrm, request.KmsWindow, request.CompositorScanout,
                     request.CompositorTextures, _logger, request.AngleLibraryDirectory, request.GlesGuestLibraryDirectory,
