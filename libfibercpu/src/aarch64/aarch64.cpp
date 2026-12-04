@@ -312,7 +312,14 @@ DecodedOpBinding BindDecodedOp(uint32_t word, const Profile& profile) {
 
     const bool branch = kind >= Kind::BranchImmediate && kind <= Kind::TestBranch;
     const bool arithmetic = kind == Kind::ScalarFloat || (kind == Kind::Vector && (word & 0xbe000000) != 0x0c000000);
-    slot.can_follow = !branch && (IsInteger(kind) || data_transfer || arithmetic || slot.nop || binding.can_follow);
+    const bool contiguous_vector =
+#if FIBERCPU_AARCH64_WASM_JIT
+        kind == Kind::Vector && ContiguousVectorRegisterCount(word);
+#else
+        false;
+#endif
+    slot.can_follow = !branch && (IsInteger(kind) || data_transfer || arithmetic || contiguous_vector || slot.nop ||
+                                  binding.can_follow);
     if (slot.can_follow || branch) slot.flags |= RetainsPage;
     if (branch) slot.flags |= HasBranchLink;
     if (HasExtraOperandSlot(slot.op)) slot.flags |= HasDataSlot;

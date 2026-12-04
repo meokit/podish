@@ -810,6 +810,76 @@ void CheckLiteralLoads() {
     }
 }
 
+void CheckStructureMemory() {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0x4c9f205e, // ST1 {V30.16B, V31.16B, V0.16B, V1.16B}, [X2], #64
+        0x4cc4207b, // LD1 {V27.16B, V28.16B, V29.16B, V30.16B}, [X3], X4
+        0x0c9fa05d, // ST1 {V29.8B, V30.8B}, [X2], #16
+        0x0c406c62, // LD1 {V2.1D, V3.1D, V4.1D}, [X3]
+        0x4cdf7445, // LD1 {V5.8H}, [X2], #16
+        0x0c847465, // ST1 {V5.4H}, [X3], X4
+        0x4c408466, // LD2 {V6.8H, V7.8H}, [X3] (interpreter)
+        Brk,
+        0x4ee185ef, // ADD V15.2D, V15.2D, V1.2D
+        0x4cc4204f, // LD1 {V15.16B, V16.16B, V17.16B, V18.16B}, [X2], X4
+        Brk,
+    };
+    alignas(PageBytes) std::array<uint8_t, PageBytes * 2> jit_data{}, ref_data{};
+    for (auto* m : {&ref, &jit}) {
+        m->Map(Pc, code.data(), 5);
+        auto& data = m == &jit ? jit_data : ref_data;
+        m->Map(Data, data.data(), 3);
+        m->Map(Data + PageBytes, data.data() + PageBytes, 3);
+    }
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        for (auto* m : {&ref, &jit}) {
+            for (unsigned r = 0; r < 32; ++r)
+                m->cpu->arm->v[r] = {100 + r, UINT64_MAX - r};
+            m->cpu->arm->x[2] = Data;
+            m->cpu->arm->x[3] = Data;
+            m->cpu->arm->x[4] = 64;
+            m->Run(Pc, 32);
+            assert(X86_GetFaultVector(m->cpu) == 3);
+        }
+        Compare(jit, ref);
+        assert(jit_data == ref_data);
+        assert(jit.cpu->arm->x[2] == Data + 96 && jit.cpu->arm->x[3] == Data + 128);
+        assert(jit.cpu->arm->v[27].lo == 130 && jit.cpu->arm->v[28].lo == 131);
+        assert(jit.cpu->arm->v[29].lo == 100 && jit.cpu->arm->v[30].lo == 101);
+        assert(jit.cpu->arm->v[2].lo == 100 && jit.cpu->arm->v[2].hi == 0);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), 6);
+
+    constexpr auto fault_pc = Pc + 8 * sizeof(uint32_t);
+    const auto run = [&](const Machine& m, uint64_t address) {
+        m.cpu->arm->x[2] = address;
+        m.cpu->arm->x[4] = 17;
+        m.cpu->arm->v[1] = {3, 10};
+        m.cpu->arm->v[15] = {1, 2};
+        m.cpu->arm->v[16] = {17, 19};
+        m.Run(fault_pc, 24);
+    };
+    constexpr auto cross_page = Data + PageBytes - 16;
+    for (const auto address : {Data + 16, Data + 16, cross_page}) {
+        run(ref, address);
+        run(jit, address);
+        Compare(jit, ref);
+        assert(jit.cpu->arm->x[2] == address + 17 && X86_GetFaultVector(jit.cpu) == 3);
+    }
+    CheckEmitted(jit.Compiled(fault_pc, code.data()), 2);
+    for (auto* m : {&ref, &jit})
+        AArch64_MemUnmap(m->cpu, Data + PageBytes, PageBytes);
+    run(ref, cross_page);
+    run(jit, cross_page);
+    Compare(jit, ref);
+    assert(X86_GetFaultVector(jit.cpu) == 14 && jit.cpu->arm->pc == fault_pc + 4);
+    assert(jit.cpu->arm->x[2] == cross_page);
+    assert(jit.cpu->arm->v[15].lo == 4 && jit.cpu->arm->v[15].hi == 12);
+    assert(jit.cpu->arm->v[16].lo == 17 && jit.cpu->arm->v[16].hi == 19);
+}
+
 void CheckMemoryGuards() {
     alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
         0xb1000421, // ADDS X1, X1, #1
@@ -962,6 +1032,7 @@ int main() {
     CheckVectorMemory();
     CheckVectorMemoryReplay();
     CheckLiteralLoads();
+    CheckStructureMemory();
     CheckMemoryGuards();
     CheckMemory();
     CheckSignedLoads();

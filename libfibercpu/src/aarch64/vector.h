@@ -927,30 +927,21 @@ inline StepResult VectorStructure(State& state, const Memory* memory, const Deco
                 break;
         }
     } else {
-        switch (Field(op.word, 12, 4)) {
-            case 0:
-                count = interleave = 4;
-                break;
-            case 2:
-                count = 4;
-                break;
-            case 4:
-                count = interleave = 3;
-                break;
-            case 6:
-                count = 3;
-                break;
-            case 7:
-                count = 1;
-                break;
-            case 8:
-                count = interleave = 2;
-                break;
-            case 10:
-                count = 2;
-                break;
-            default:
-                return Undefined(pc);
+        count = ContiguousVectorRegisterCount(op.word);
+        if (!count) {
+            switch (Field(op.word, 12, 4)) {
+                case 0:
+                    count = interleave = 4;
+                    break;
+                case 4:
+                    count = interleave = 3;
+                    break;
+                case 8:
+                    count = interleave = 2;
+                    break;
+                default:
+                    return Undefined(pc);
+            }
         }
         if (!q && width == 64 && interleave > 1) return Undefined(pc);
     }
@@ -1022,6 +1013,13 @@ inline StepResult VectorStructure(State& state, const Memory* memory, const Deco
         const auto offset = op.rm == 31 ? total : registers.Read(op.rm, 64);
         registers.Write(op.rn, 64, address + offset, true);
     }
+#if FIBERCPU_AARCH64_WASM_JIT
+    // A slow access can invoke a memory callback that changes the executable
+    // mapping. Refetch before continuing a contiguous Wasm block.
+    if constexpr (!hot) {
+        if (ContiguousVectorRegisterCount(op.word)) return {Stop::Refetch};
+    }
+#endif
     return {};
 }
 

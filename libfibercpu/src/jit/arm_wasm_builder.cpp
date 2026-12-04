@@ -569,6 +569,8 @@ class BlockEmitter {
                         return false;
                 }
             }
+            case VectorFamily::Structure:
+                return ContiguousVectorRegisterCount(word) != 0;
             case VectorFamily::Copy:
                 return CanEmitVectorCopy(word, q, u, scalar);
             case VectorFamily::ModifiedImmediate:
@@ -742,12 +744,19 @@ class BlockEmitter {
         }
     }
 
-    void Vector(const DecodedInstruction& op) {
+    void Vector(const DecodedInstruction& op, const DecodedOp* slot) {
         const bool q = Field(op.word, 30, 1);
         const bool u = Field(op.word, 29, 1);
         const unsigned size = Field(op.word, 22, 2);
         const unsigned bytes = q ? 16 : 8;
         switch (DecodeVectorFamily(op.word)) {
+            case VectorFamily::Structure: {
+                auto transfer = op;
+                transfer.operation = Field(op.word, 22, 1) ? Load : Store;
+                transfer.width = bytes * 8;
+                Memory<Kind::Vector>(transfer, slot, ContiguousVectorRegisterCount(op.word));
+                return;
+            }
             case VectorFamily::Copy:
                 VectorCopy(op, q, u);
                 return;
@@ -886,8 +895,8 @@ class BlockEmitter {
     }
 
     template <Kind kind>
-    void Memory(const DecodedInstruction& op, const DecodedOp* slot) {
-        constexpr bool pair = kind == Kind::LoadStorePair;
+    void Memory(const DecodedInstruction& op, const DecodedOp* slot,
+                unsigned count = kind == Kind::LoadStorePair ? 2 : 1) {
         const auto replay_dirty = dirty_;
         const auto replay_dirty_vectors = dirty_vectors_;
         auto& w = w_;
@@ -900,7 +909,7 @@ class BlockEmitter {
 
         const bool write = op.operation == Store;
         const unsigned bytes = op.width / 8;
-        const unsigned span = pair ? bytes * 2 : bytes;
+        const unsigned span = count * bytes;
         if (write) {
             w.LocalGet(Cpu);
             w.I32Load8U(offsetof(State, exclusive_size));
@@ -920,7 +929,14 @@ class BlockEmitter {
                 w.I32And();
                 w.BrIf(0);
             }
-            if constexpr (kind == Kind::LoadStoreRegister) {
+            if constexpr (kind == Kind::Vector) {
+                guest = base;
+                update_base = Field(op.word, 23, 1);
+                if (update_base) {
+                    const auto increment = op.rm == 31 ? Constant(span) : Gpr(op.rm);
+                    writeback = Binary<&WasmCodeEmitter::I64Add>(base, increment, [](auto a, auto b) { return a + b; });
+                }
+            } else if constexpr (kind == Kind::LoadStoreRegister) {
                 Push64(base);
                 const auto index = Gpr(op.rm);
                 if ((op.mode & 3) == 3) {
@@ -939,7 +955,7 @@ class BlockEmitter {
                 w.I64Add();
                 guest = Save64();
             } else {
-                update_base = op.mode == PostIndex || op.mode == PreIndex;
+                update_base = op.immediate && (op.mode == PostIndex || op.mode == PreIndex);
                 writeback = op.immediate ? Binary<&WasmCodeEmitter::I64Add>(base, Constant(op.immediate),
                                                                             [](auto a, auto b) { return a + b; })
                                          : base;
@@ -984,9 +1000,13 @@ class BlockEmitter {
         Push32(guest);
         w.I32Add();
         w.LocalSet(memory_address_);
-        MemoryTransfer(op, op.rd, 0);
-        if constexpr (pair) MemoryTransfer(op, op.ra, bytes);
-        if (update_base && op.immediate) {
+        if constexpr (kind == Kind::Vector) {
+            for (unsigned i = 0; i < count; ++i) MemoryTransfer(op, (op.rd + i) & 31, i * bytes);
+        } else {
+            MemoryTransfer(op, op.rd, 0);
+            if constexpr (kind == Kind::LoadStorePair) MemoryTransfer(op, op.ra, bytes);
+        }
+        if (update_base) {
             Push64(writeback);
             WriteRegister(op.rn);
         }
@@ -1292,7 +1312,7 @@ class BlockEmitter {
     template <Kind kind>
     static void Emit(Builder& b, bool dead_flags) {
         if constexpr (kind == Kind::Vector) {
-            b.e.Vector(b.op);
+            b.e.Vector(b.op, b.slot);
         } else if constexpr (kind == Kind::ScalarFloat) {
             b.e.FloatBits(b.op);
         } else if constexpr (HasBuilderControl(kind)) {

@@ -124,6 +124,24 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
     return VectorFamily::Undefined;
 }
 
+constexpr unsigned ContiguousVectorRegisterCount(uint32_t word) {
+    // LD1/ST1 whole registers. The single-lane, replicate and interleaved forms
+    // require different transfers.
+    if ((word & 0xbf200000) != 0x0c000000 || (!Field(word, 23, 1) && Field(word, 16, 5))) return 0;
+    switch (Field(word, 12, 4)) {
+        case 7:
+            return 1;
+        case 10:
+            return 2;
+        case 6:
+            return 3;
+        case 2:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
 enum class VectorImmediateMode { Invalid, Move, Or, BitClear, Float };
 
 struct VectorImmediate {
