@@ -1907,7 +1907,7 @@ public class SocketSyscallTests
         using var env = new TestEnv();
         env.MapUserPage(0x47000);
         env.MapUserPage(0x48000);
-        var length = (uint)WriteSockaddrUn(env, 0x47000, "/datagram-log");
+        var length = (uint)WriteSockaddrUn(env, 0x47000, $"/datagram-log-{Guid.NewGuid():N}");
 
         var receiver = (uint)await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_DGRAM, 0);
         var first = (uint)await CallSysSocket(env, LinuxConstants.AF_UNIX, LinuxConstants.SOCK_DGRAM, 0);
