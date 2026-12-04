@@ -62,8 +62,10 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
     private byte[]? _peerSunPathRaw;
     private bool _peerWriteClosed;
     private int _queuedBytes;
+    private long _receiveTimeoutMs = -1;
     private Action<UnixSocketInode>? _releaseUnbindCallback;
     private UnixCredentials? _sendCredentialsOverride;
+    private long _sendTimeoutMs = -1;
     private bool _shutDownRead;
     private bool _shutDownWrite;
 
@@ -161,9 +163,15 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         }
     }
 
-    public async ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
+    public ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags)
     {
-        var rc = await SendMessageAsync(file, task, buffer, null, flags, null);
+        return SendAsync(file, task, buffer, flags, GetDeadline(task, _sendTimeoutMs));
+    }
+
+    private async ValueTask<int> SendAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> buffer, int flags,
+        long? deadline)
+    {
+        var rc = await SendMessageAsync(file, task, buffer, null, flags, null, deadline);
         if (rc == -(int)Errno.EPIPE && UnixSocketType != SocketType.Dgram && (flags & LinuxConstants.MSG_NOSIGNAL) == 0)
             task.PostSignal((int)Signal.SIGPIPE);
         return rc;
@@ -435,6 +443,14 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                     return -(int)Errno.EINVAL;
                 _passCred = BinaryPrimitives.ReadInt32LittleEndian(optval) != 0;
                 return 0;
+            case LinuxConstants.SO_RCVTIMEO:
+            case LinuxConstants.SO_RCVTIMEO_NEW:
+                return SetTimeout(optval, task.CPU.IsAArch64 || optname == LinuxConstants.SO_RCVTIMEO_NEW,
+                    ref _receiveTimeoutMs);
+            case LinuxConstants.SO_SNDTIMEO:
+            case LinuxConstants.SO_SNDTIMEO_NEW:
+                return SetTimeout(optval, task.CPU.IsAArch64 || optname == LinuxConstants.SO_SNDTIMEO_NEW,
+                    ref _sendTimeoutMs);
             default:
                 _ = file;
                 _ = task;
@@ -482,6 +498,16 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                 if (optval.Length < 4) return -(int)Errno.EINVAL;
                 BinaryPrimitives.WriteInt32LittleEndian(optval, _passCred ? 1 : 0);
                 return 0;
+            case LinuxConstants.SO_RCVTIMEO:
+            case LinuxConstants.SO_RCVTIMEO_NEW:
+                written = GetTimeout(optval, task.CPU.IsAArch64 || optname == LinuxConstants.SO_RCVTIMEO_NEW,
+                    _receiveTimeoutMs);
+                return 0;
+            case LinuxConstants.SO_SNDTIMEO:
+            case LinuxConstants.SO_SNDTIMEO_NEW:
+                written = GetTimeout(optval, task.CPU.IsAArch64 || optname == LinuxConstants.SO_SNDTIMEO_NEW,
+                    _sendTimeoutMs);
+                return 0;
             case LinuxConstants.SO_PEERCRED:
             {
                 written = 12;
@@ -504,6 +530,51 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             default:
                 return -(int)Errno.ENOPROTOOPT;
         }
+    }
+
+    private static int SetTimeout(ReadOnlySpan<byte> value, bool guestTime64, ref long timeoutMs)
+    {
+        if (value.Length < (guestTime64 ? 16 : 8)) return -(int)Errno.EINVAL;
+
+        var seconds = guestTime64
+            ? BinaryPrimitives.ReadInt64LittleEndian(value)
+            : BinaryPrimitives.ReadInt32LittleEndian(value);
+        var microseconds = guestTime64
+            ? BinaryPrimitives.ReadInt64LittleEndian(value[8..])
+            : BinaryPrimitives.ReadInt32LittleEndian(value[4..]);
+        if (microseconds is < 0 or >= 1_000_000) return -(int)Errno.EDOM;
+
+        if (seconds < 0)
+            timeoutMs = 0;
+        else if ((seconds == 0 && microseconds == 0) || seconds >= long.MaxValue / 1000 - 1)
+            timeoutMs = -1;
+        else
+            timeoutMs = seconds * 1000 + (microseconds + 999) / 1000;
+
+        return 0;
+    }
+
+    private static int GetTimeout(Span<byte> destination, bool guestTime64, long timeoutMs)
+    {
+        Span<byte> value = stackalloc byte[16];
+        timeoutMs = Math.Max(0, timeoutMs);
+        var seconds = timeoutMs / 1000;
+        var microseconds = timeoutMs % 1000 * 1000;
+        if (guestTime64)
+        {
+            BinaryPrimitives.WriteInt64LittleEndian(value, seconds);
+            BinaryPrimitives.WriteInt64LittleEndian(value[8..], microseconds);
+        }
+        else
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(value, unchecked((int)seconds));
+            BinaryPrimitives.WriteInt32LittleEndian(value[4..], (int)microseconds);
+            value = value[..8];
+        }
+
+        var written = Math.Min(value.Length, destination.Length);
+        value[..written].CopyTo(destination);
+        return written;
     }
 
     public bool RegisterWait(LinuxFile file, FiberTask task, Action callback, short events)
@@ -652,6 +723,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if (!_listening) return (-(int)Errno.EINVAL, null);
         }
 
+        var deadline = GetDeadline(task, _receiveTimeoutMs);
         while (true)
         {
             using (EnterStateScope())
@@ -667,13 +739,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if ((file.Flags & FileFlags.O_NONBLOCK) != 0)
                 return (-(int)Errno.EAGAIN, null);
 
-            if (task.HasInterruptingPendingSignal())
-                return (-(int)Errno.ERESTARTSYS, null);
-
-            await _readWaitQueue.WaitInterruptiblyAsync(task);
-
-            if (task.HasInterruptingPendingSignal())
-                return (-(int)Errno.ERESTARTSYS, null);
+            var wait = await WaitForIoAsync(_readWaitQueue, task, deadline);
+            if (wait < 0) return (wait, null);
         }
     }
 
@@ -970,6 +1037,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         if (recvLen <= 0) return (0, null, null, null);
         var nonBlocking = (file.Flags & FileFlags.O_NONBLOCK) != 0 ||
                           (flags & LinuxConstants.MSG_DONTWAIT) != 0;
+        var deadline = GetDeadline(task, _receiveTimeoutMs);
         while (true)
         {
             using (EnterStateScope())
@@ -1031,11 +1099,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if (nonBlocking)
                 return (-(int)Errno.EAGAIN, null, null, null);
 
-            if (task.HasInterruptingPendingSignal()) return (-(int)Errno.ERESTARTSYS, null, null, null);
-
-            await _readWaitQueue.WaitInterruptiblyAsync(task);
-
-            if (task.HasInterruptingPendingSignal()) return (-(int)Errno.ERESTARTSYS, null, null, null);
+            var wait = await WaitForIoAsync(_readWaitQueue, task, deadline);
+            if (wait < 0) return (wait, null, null, null);
         }
     }
 
@@ -1045,8 +1110,14 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
         return await SendMessageAsync(file, task, data, fds, flags, null);
     }
 
-    public async ValueTask<int> SendMessageAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> data,
+    public ValueTask<int> SendMessageAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> data,
         List<LinuxFile>? fds, int flags, UnixSocketInode? explicitPeer)
+    {
+        return SendMessageAsync(file, task, data, fds, flags, explicitPeer, GetDeadline(task, _sendTimeoutMs));
+    }
+
+    private async ValueTask<int> SendMessageAsync(LinuxFile file, FiberTask task, ReadOnlyMemory<byte> data,
+        List<LinuxFile>? fds, int flags, UnixSocketInode? explicitPeer, long? deadline)
     {
         var nonBlocking = (file.Flags & FileFlags.O_NONBLOCK) != 0 ||
                           (flags & LinuxConstants.MSG_DONTWAIT) != 0;
@@ -1074,7 +1145,8 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             if (nonBlocking)
                 return -(int)Errno.EAGAIN;
 
-            await peer._writeWaitQueue.WaitAsync(task);
+            var wait = await WaitForIoAsync(peer._writeWaitQueue, task, deadline);
+            if (wait < 0) return wait;
 
             using (EnterStateScope())
             {
@@ -1105,6 +1177,29 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
 
         peer.EnqueueMessage(msg);
         return clonedData.Length;
+    }
+
+    private static long? GetDeadline(FiberTask task, long timeoutMs)
+    {
+        if (timeoutMs < 0) return null;
+
+        var now = task.CommonKernel.CurrentRealTick;
+        return now + Math.Min(timeoutMs, long.MaxValue - now);
+    }
+
+    private static async ValueTask<int> WaitForIoAsync(AsyncWaitQueue queue, FiberTask task, long? deadline)
+    {
+        var remaining = deadline - task.CommonKernel.CurrentRealTick;
+        if (remaining <= 0) return -(int)Errno.EAGAIN;
+
+        var interrupted = deadline.HasValue ? Errno.EINTR : Errno.ERESTARTSYS;
+        if (task.HasInterruptingPendingSignal()) return -(int)interrupted;
+
+        var result = remaining.HasValue
+            ? await queue.WaitInterruptiblyAsync(task, (int)Math.Min(remaining.Value, int.MaxValue))
+            : await queue.WaitInterruptiblyAsync(task);
+        if (result == AwaitResult.Interrupted || task.HasInterruptingPendingSignal()) return -(int)interrupted;
+        return 0;
     }
 
     public async ValueTask<int> SendMessageAsync(LinuxFile file, FiberTask task, byte[] data, List<LinuxFile>? fds,
@@ -1349,6 +1444,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
             var totalWritten = 0;
             var iovIndex = 0;
             var iovOffset = 0u;
+            var deadline = GetDeadline(task, _sendTimeoutMs);
 
             while (totalWritten < totalLen)
             {
@@ -1386,7 +1482,7 @@ public class UnixSocketInode : Inode, ITaskWaitSource, IDispatcherWaitSource, ID
                 if ((flags & 0x00000008) != 0 /* RWF_NOWAIT */)
                     sendFlags |= LinuxConstants.MSG_DONTWAIT;
 
-                var n = await SendAsync(file, task, payload, sendFlags);
+                var n = await SendAsync(file, task, payload, sendFlags, deadline);
 
                 if (n == -(int)Errno.EPIPE) return n;
 

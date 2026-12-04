@@ -107,6 +107,11 @@ public class AsyncWaitQueue
         return new WaitQueueAwaitable(this, currentTask, true);
     }
 
+    public WaitQueueAwaitable WaitInterruptiblyAsync(FiberTask currentTask, int timeoutMs)
+    {
+        return new WaitQueueAwaitable(this, currentTask, true, timeoutMs);
+    }
+
     // For compatibility with previous WaitHandle usage
     public void Set()
     {
@@ -273,17 +278,20 @@ public readonly struct WaitQueueAwaitable
     private readonly AsyncWaitQueue _queue;
     private readonly FiberTask _currentTask;
     private readonly bool _interruptOnSignals;
+    private readonly int? _timeoutMs;
 
-    public WaitQueueAwaitable(AsyncWaitQueue queue, FiberTask currentTask, bool interruptOnSignals)
+    public WaitQueueAwaitable(AsyncWaitQueue queue, FiberTask currentTask, bool interruptOnSignals,
+        int? timeoutMs = null)
     {
         _queue = queue;
         _currentTask = currentTask;
         _interruptOnSignals = interruptOnSignals;
+        _timeoutMs = timeoutMs;
     }
 
     public WaitQueueAwaiter GetAwaiter()
     {
-        return new WaitQueueAwaiter(_queue, _currentTask, _interruptOnSignals);
+        return new WaitQueueAwaiter(_queue, _currentTask, _interruptOnSignals, _timeoutMs);
     }
 }
 
@@ -292,13 +300,16 @@ public readonly struct WaitQueueAwaiter : INotifyCompletion
     private readonly AsyncWaitQueue _queue;
     private readonly FiberTask _currentTask;
     private readonly bool _interruptOnSignals;
+    private readonly int? _timeoutMs;
     private readonly FiberTask.WaitToken _token;
 
-    public WaitQueueAwaiter(AsyncWaitQueue queue, FiberTask currentTask, bool interruptOnSignals)
+    public WaitQueueAwaiter(AsyncWaitQueue queue, FiberTask currentTask, bool interruptOnSignals,
+        int? timeoutMs = null)
     {
         _queue = queue;
         _currentTask = currentTask;
         _interruptOnSignals = interruptOnSignals;
+        _timeoutMs = timeoutMs;
         _token = currentTask.BeginWaitToken();
     }
 
@@ -312,6 +323,8 @@ public readonly struct WaitQueueAwaiter : INotifyCompletion
 
         var state = new QueueWaitOperation(currentTask, continuation, operation);
         state.TryRegister(_queue.RegisterCancelable(state.OnQueueSignaled, currentTask, _token));
+        if (_timeoutMs is { } timeoutMs)
+            state.TryRegister(currentTask.CommonKernel.ScheduleTimer(timeoutMs, state.OnTimeout));
         if (_interruptOnSignals)
             currentTask.ArmInterruptingSignalSafetyNet(_token, state.OnSignal);
         else
@@ -322,6 +335,7 @@ public readonly struct WaitQueueAwaiter : INotifyCompletion
     {
         var task = _currentTask;
         var reason = task.CompleteWaitToken(_token);
+        if (reason == WakeReason.Timer) return AwaitResult.TimedOut;
         if (reason != WakeReason.Event && reason != WakeReason.None) return AwaitResult.Interrupted;
         return AwaitResult.Completed;
     }
@@ -336,7 +350,7 @@ public readonly struct WaitQueueAwaiter : INotifyCompletion
             _operation.TryInitialize(continuation);
         }
 
-        public void TryRegister(IDisposable? registration)
+        public void TryRegister(object? registration)
         {
             _operation.TryAddRegistration(TaskAsyncRegistration.From(registration));
         }
@@ -349,6 +363,11 @@ public readonly struct WaitQueueAwaiter : INotifyCompletion
         public void OnSignal()
         {
             _operation.TryComplete(WakeReason.Signal);
+        }
+
+        public void OnTimeout()
+        {
+            _operation.TryComplete(WakeReason.Timer);
         }
     }
 }

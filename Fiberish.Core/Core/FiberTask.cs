@@ -24,7 +24,8 @@ public enum FiberTaskStatus
 public enum AwaitResult
 {
     Completed,
-    Interrupted
+    Interrupted,
+    TimedOut
 }
 
 public enum TaskExecutionMode

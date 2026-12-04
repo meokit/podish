@@ -582,6 +582,43 @@ public class NetworkTests
         Assert.Equal(-(int)Errno.ERESTARTSYS, result.BytesRead);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnixSocketInode_BlockedStreamOperationHonorsSocketTimeout(bool send)
+    {
+        using var env = new TestEnv();
+        var result = await env.StartOnScheduler(async () =>
+        {
+            var socket = new UnixSocketInode(1, env.MemfdSuperBlock, SocketType.Stream, env.Scheduler);
+            var peer = new UnixSocketInode(2, env.MemfdSuperBlock, SocketType.Stream, env.Scheduler);
+            socket.ConnectPair(peer);
+            peer.ConnectPair(socket);
+            using var file = new LinuxFile(new Dentry("socket", socket, null, env.MemfdSuperBlock),
+                FileFlags.O_RDWR, null);
+            using var peerFile = new LinuxFile(new Dentry("peer", peer, null, env.MemfdSuperBlock),
+                FileFlags.O_RDWR, null);
+
+            var timeval = new byte[16];
+            BinaryPrimitives.WriteInt64LittleEndian(timeval.AsSpan(8), 20_000);
+            Assert.Equal(0, socket.SetSocketOption(file, env.Task, LinuxConstants.SOL_SOCKET,
+                send ? LinuxConstants.SO_SNDTIMEO_NEW : LinuxConstants.SO_RCVTIMEO_NEW, timeval));
+
+            if (send)
+                peer.EnqueueMessage(new UnixMessage { Data = new byte[262_144] });
+
+            var start = env.Scheduler.CurrentRealTick;
+            var buffer = new byte[1];
+            var rc = send
+                ? await socket.SendAsync(file, env.Task, buffer, 0)
+                : await socket.RecvAsync(file, env.Task, buffer, 0);
+            return (rc, elapsed: env.Scheduler.CurrentRealTick - start);
+        }).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(-(int)Errno.EAGAIN, result.rc);
+        Assert.True(result.elapsed >= 20, $"Socket timed out after {result.elapsed} ms");
+    }
+
     [Fact]
     public async Task EpollInode_UnixSocketReadableEvent_CanWakeRepeatedly()
     {
