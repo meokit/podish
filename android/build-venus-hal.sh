@@ -30,7 +30,9 @@ build_root="$(cd -- "$3" && pwd -P)"
 work_dir="$(mktemp -d "$build_root/mesa-android.XXXXXX")"
 tar -xf "$mesa_archive" -C "$work_dir"
 source_dir="$work_dir/mesa-26.2.7"
-git -C "$source_dir" apply "$android_dir/mesa/0001-add-podish-vulkan-transport.patch"
+git -C "$source_dir" apply \
+    "$android_dir/mesa/0001-add-podish-vulkan-transport.patch" \
+    "$android_dir/mesa/0002-podish-gralloc-layout.patch"
 
 python3 - "$tools_dir" "$work_dir/android-aarch64.ini" <<'PY'
 from pathlib import Path

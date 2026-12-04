@@ -1,0 +1,585 @@
+diff --git a/gpu_config.sh b/gpu_config.sh
+index 092cf6b..427fde1 100644
+--- a/gpu_config.sh
++++ b/gpu_config.sh
+@@ -92,3 +92,3 @@ gpu_setup_guest() {
+     setprop ro.hardware.egl $egl
+-    setprop ro.hardware.gralloc redroid
++    gralloc=redroid
+     if [ "$(getprop ro.boot.podish_vulkan 0)" = "1" ] &&
+@@ -96,2 +96,5 @@ gpu_setup_guest() {
+         setprop ro.hardware.vulkan podish
++        if [ -f /vendor/lib64/hw/gralloc.podish.so ]; then
++            gralloc=podish
++        fi
+     else
+@@ -99,2 +102,3 @@ gpu_setup_guest() {
+     fi
++    setprop ro.hardware.gralloc "$gralloc"
+ }
+diff --git a/gralloc-podish/Android.bp b/gralloc-podish/Android.bp
+new file mode 100644
+index 0000000..88f74d5
+--- /dev/null
++++ b/gralloc-podish/Android.bp
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: Apache-2.0
++cc_library_shared {
++    name: "gralloc.podish",
++    vendor: true,
++    compile_multilib: "64",
++    relative_install_path: "hw",
++    srcs: ["gralloc.c"],
++    header_libs: ["libhardware_headers"],
++    shared_libs: ["liblog", "libvulkan"],
++}
+diff --git a/gralloc-podish/gralloc.c b/gralloc-podish/gralloc.c
+new file mode 100644
+index 0000000..b0d2674
+--- /dev/null
++++ b/gralloc-podish/gralloc.c
+@@ -0,0 +1,510 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <android/log.h>
++#include <hardware/gralloc.h>
++#include <vulkan/vulkan.h>
++
++#include "podish_buffer.h"
++
++#define DEVICE "/dev/podish-vulkan"
++#define IOCTL_KIND 0xb7
++
++enum {
++    PODISH_ABI_VERSION = 1,
++    VENUS_CAPSET = 4,
++    CONTEXT_PARAM_CAPSET = 1,
++    PARAM_HOST_BLOB_ALIGNMENT = 9,
++    BLOB_MEMORY_HOST3D = 2,
++    BLOB_FLAG_MAPPABLE = 1,
++};
++
++#define LOG_ERROR(...) __android_log_print(ANDROID_LOG_ERROR, "podish-gralloc", __VA_ARGS__)
++
++struct parameter {
++    uint64_t key;
++    uint64_t value;
++};
++
++struct context_init {
++    uint32_t count;
++    uint32_t padding;
++    uint64_t parameters;
++};
++
++struct blob_create {
++    uint32_t memory;
++    uint32_t flags;
++    uint32_t handle;
++    uint32_t resource;
++    uint64_t size;
++    uint32_t padding;
++    uint32_t command_size;
++    uint64_t command;
++    uint64_t id;
++};
++
++struct prime_export {
++    uint32_t handle;
++    uint32_t flags;
++    int32_t fd;
++};
++
++#define IOCTL_VERSION _IOR(IOCTL_KIND, 0x00, uint32_t)
++#define IOCTL_PRIME_EXPORT _IOWR(IOCTL_KIND, 0x2d, struct prime_export)
++#define IOCTL_GET_PARAM _IOWR(IOCTL_KIND, 0x43, struct parameter)
++#define IOCTL_CREATE_BLOB _IOWR(IOCTL_KIND, 0x4a, struct blob_create)
++#define IOCTL_CONTEXT_INIT _IOWR(IOCTL_KIND, 0x4b, struct context_init)
++
++struct podish_device {
++    alloc_device_t base;
++    VkInstance instance;
++    VkDevice device;
++};
++
++struct mapping {
++    const native_handle_t *handle;
++    void *address;
++    unsigned references;
++    struct mapping *next;
++};
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static struct mapping *mappings;
++
++static VkFormat vk_format(int format)
++{
++    switch (format) {
++    case HAL_PIXEL_FORMAT_RGBA_8888:
++    case HAL_PIXEL_FORMAT_RGBX_8888:
++    case HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED:
++        return VK_FORMAT_R8G8B8A8_UNORM;
++    case HAL_PIXEL_FORMAT_BGRA_8888:
++        return VK_FORMAT_B8G8R8A8_UNORM;
++    default:
++        return VK_FORMAT_UNDEFINED;
++    }
++}
++
++static int validate_handle(buffer_handle_t handle)
++{
++    if (!handle || handle->version != sizeof(*handle) || handle->numFds != 1 ||
++        handle->numInts != PODISH_BUFFER_DATA_COUNT - 1 ||
++        handle->data[PODISH_BUFFER_SIGNATURE] != PODISH_BUFFER_MAGIC)
++        return -EINVAL;
++
++    const int *data = handle->data;
++    if (data[PODISH_BUFFER_FD] < 0 || data[PODISH_BUFFER_WIDTH] <= 0 ||
++        data[PODISH_BUFFER_HEIGHT] <= 0 || data[PODISH_BUFFER_WIDTH] > INT_MAX / 4 ||
++        data[PODISH_BUFFER_BYTE_STRIDE] < data[PODISH_BUFFER_WIDTH] * 4 ||
++        data[PODISH_BUFFER_BYTE_STRIDE] % 4 ||
++        data[PODISH_BUFFER_PIXEL_STRIDE] != data[PODISH_BUFFER_BYTE_STRIDE] / 4 ||
++        vk_format(data[PODISH_BUFFER_FORMAT]) == VK_FORMAT_UNDEFINED ||
++        data[PODISH_BUFFER_OFFSET] != 0 || data[PODISH_BUFFER_SIZE] <= 0 ||
++        (uint64_t)data[PODISH_BUFFER_OFFSET] +
++            (uint64_t)data[PODISH_BUFFER_BYTE_STRIDE] *
++            (data[PODISH_BUFFER_HEIGHT] - 1) + data[PODISH_BUFFER_WIDTH] * 4 >
++            (uint64_t)data[PODISH_BUFFER_SIZE])
++        return -EINVAL;
++
++    struct stat stat;
++    if (fstat(data[PODISH_BUFFER_FD], &stat) < 0)
++        return -errno;
++    return stat.st_size < data[PODISH_BUFFER_SIZE] ? -EINVAL : 0;
++}
++
++static int initialize_vulkan(struct podish_device *podish)
++{
++    if (podish->device)
++        return 0;
++
++    const VkApplicationInfo application = {
++        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
++        .pApplicationName = "Podish gralloc",
++        .apiVersion = VK_API_VERSION_1_1,
++    };
++    const VkInstanceCreateInfo instance = {
++        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
++        .pApplicationInfo = &application,
++    };
++    VkResult result = vkCreateInstance(&instance, NULL, &podish->instance);
++    if (result != VK_SUCCESS)
++        goto fail;
++
++    VkPhysicalDevice physical = VK_NULL_HANDLE;
++    uint32_t device_count = 1;
++    result = vkEnumeratePhysicalDevices(podish->instance, &device_count, &physical);
++    if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || device_count != 1)
++        goto fail;
++
++    uint32_t family_count = 0;
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, NULL);
++    if (family_count == 0 || family_count > 64)
++        goto fail;
++
++    VkQueueFamilyProperties families[64];
++    vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, families);
++    uint32_t family = 0;
++    while (family < family_count && !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
++        family++;
++    if (family == family_count)
++        goto fail;
++
++    const float priority = 1.0f;
++    const VkDeviceQueueCreateInfo queue = {
++        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++        .queueFamilyIndex = family,
++        .queueCount = 1,
++        .pQueuePriorities = &priority,
++    };
++    const VkDeviceCreateInfo device = {
++        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
++        .queueCreateInfoCount = 1,
++        .pQueueCreateInfos = &queue,
++    };
++    result = vkCreateDevice(physical, &device, NULL, &podish->device);
++    if (result == VK_SUCCESS)
++        return 0;
++
++fail:
++    LOG_ERROR("Vulkan layout device initialization failed (%d)", result);
++    if (podish->instance)
++        vkDestroyInstance(podish->instance, NULL);
++    podish->instance = VK_NULL_HANDLE;
++    podish->device = VK_NULL_HANDLE;
++    return -ENODEV;
++}
++
++static int image_layout(struct podish_device *podish, int width, int height,
++                        int format, VkSubresourceLayout *layout, VkDeviceSize *size)
++{
++    const VkImageCreateInfo create = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = vk_format(format),
++        .extent = {(uint32_t)width, (uint32_t)height, 1},
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .tiling = VK_IMAGE_TILING_LINEAR,
++        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++    };
++    VkImage image;
++    VkResult result = vkCreateImage(podish->device, &create, NULL, &image);
++    if (result != VK_SUCCESS) {
++        LOG_ERROR("linear Vulkan layout failed for %dx%d format=%d (%d)",
++                  width, height, format, result);
++        return -EINVAL;
++    }
++    const VkImageSubresource subresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
++    VkMemoryRequirements requirements;
++    vkGetImageSubresourceLayout(podish->device, image, &subresource, layout);
++    vkGetImageMemoryRequirements(podish->device, image, &requirements);
++    vkDestroyImage(podish->device, image, NULL);
++    *size = requirements.size;
++    return 0;
++}
++
++static int create_backing(VkDeviceSize size, int *allocation_size)
++{
++    int device = open(DEVICE, O_RDWR | O_CLOEXEC);
++    if (device < 0)
++        return -errno;
++
++    int result;
++    uint32_t version;
++    if (ioctl(device, IOCTL_VERSION, &version) < 0) {
++        result = -errno;
++        goto finish;
++    }
++    if (version != PODISH_ABI_VERSION) {
++        result = -EPROTONOSUPPORT;
++        goto finish;
++    }
++
++    uint32_t alignment;
++    const struct parameter capset = {CONTEXT_PARAM_CAPSET, VENUS_CAPSET};
++    const struct context_init context = {.count = 1, .parameters = (uintptr_t)&capset};
++    const struct parameter query = {PARAM_HOST_BLOB_ALIGNMENT, (uintptr_t)&alignment};
++    if (ioctl(device, IOCTL_CONTEXT_INIT, &context) < 0 ||
++        ioctl(device, IOCTL_GET_PARAM, &query) < 0) {
++        result = -errno;
++        goto finish;
++    }
++
++    if (!size || size > INT_MAX || !alignment || (alignment & (alignment - 1))) {
++        result = -EINVAL;
++        goto finish;
++    }
++    uint64_t padded_size = (size + alignment - 1) & ~((uint64_t)alignment - 1);
++    if (padded_size > INT_MAX) {
++        result = -EOVERFLOW;
++        goto finish;
++    }
++
++    /* A mappable HOST3D blob with id 0 requests independent shared backing. */
++    struct blob_create blob = {
++        .memory = BLOB_MEMORY_HOST3D,
++        .flags = BLOB_FLAG_MAPPABLE,
++        .size = padded_size,
++    };
++    if (ioctl(device, IOCTL_CREATE_BLOB, &blob) < 0) {
++        result = -errno;
++        goto finish;
++    }
++
++    struct prime_export prime = {.handle = blob.handle, .flags = O_CLOEXEC | O_RDWR};
++    if (ioctl(device, IOCTL_PRIME_EXPORT, &prime) < 0) {
++        result = -errno;
++        goto finish;
++    }
++
++    *allocation_size = (int)padded_size;
++    result = prime.fd;
++finish:
++    close(device);
++    return result;
++}
++
++static int allocate(alloc_device_t *device, int width, int height, int format,
++                    int usage, buffer_handle_t *out, int *stride)
++{
++    if (width <= 0 || height <= 0 || vk_format(format) == VK_FORMAT_UNDEFINED ||
++        (usage & GRALLOC_USAGE_PROTECTED))
++        return -EINVAL;
++
++    struct podish_device *podish = (struct podish_device *)device;
++    VkSubresourceLayout layout;
++    VkDeviceSize size;
++    pthread_mutex_lock(&lock);
++    int result = initialize_vulkan(podish);
++    if (!result)
++        result = image_layout(podish, width, height, format, &layout, &size);
++    pthread_mutex_unlock(&lock);
++    if (result)
++        return result;
++
++    if (layout.rowPitch < (uint64_t)width * 4 || layout.rowPitch > INT_MAX ||
++        layout.rowPitch % 4 || layout.offset != 0)
++        return -EINVAL;
++
++    int allocation_size;
++    int fd = create_backing(size, &allocation_size);
++    if (fd < 0) {
++        LOG_ERROR("cannot allocate shared Vulkan buffer for %dx%d, error=%d", width, height, fd);
++        return fd;
++    }
++
++    native_handle_t *handle = calloc(1, sizeof(*handle) + PODISH_BUFFER_DATA_COUNT * sizeof(int));
++    if (!handle) {
++        close(fd);
++        return -ENOMEM;
++    }
++
++    handle->version = sizeof(*handle);
++    handle->numFds = 1;
++    handle->numInts = PODISH_BUFFER_DATA_COUNT - 1;
++    handle->data[PODISH_BUFFER_FD] = fd;
++    handle->data[PODISH_BUFFER_SIGNATURE] = PODISH_BUFFER_MAGIC;
++    handle->data[PODISH_BUFFER_WIDTH] = width;
++    handle->data[PODISH_BUFFER_HEIGHT] = height;
++    handle->data[PODISH_BUFFER_FORMAT] = format;
++    handle->data[PODISH_BUFFER_PIXEL_STRIDE] = layout.rowPitch / 4;
++    handle->data[PODISH_BUFFER_BYTE_STRIDE] = layout.rowPitch;
++    handle->data[PODISH_BUFFER_OFFSET] = layout.offset;
++    handle->data[PODISH_BUFFER_SIZE] = allocation_size;
++    *out = handle;
++    *stride = handle->data[PODISH_BUFFER_PIXEL_STRIDE];
++    return 0;
++}
++
++static int free_buffer(alloc_device_t *device, buffer_handle_t handle)
++{
++    (void)device;
++    int result = validate_handle(handle);
++    if (result)
++        return result;
++    close(handle->data[PODISH_BUFFER_FD]);
++    free((void *)handle);
++    return 0;
++}
++
++static int register_buffer(const gralloc_module_t *module, buffer_handle_t handle)
++{
++    (void)module;
++    return validate_handle(handle);
++}
++
++static int unregister_buffer(const gralloc_module_t *module, buffer_handle_t handle)
++{
++    (void)module;
++    return validate_handle(handle);
++}
++
++static int lock_buffer(const gralloc_module_t *module, buffer_handle_t handle, int usage,
++                       int left, int top, int width, int height, void **address)
++{
++    (void)module;
++    (void)usage;
++    int result = validate_handle(handle);
++    if (result)
++        return result;
++    if (left < 0 || top < 0 || width < 0 || height < 0 ||
++        left > handle->data[PODISH_BUFFER_WIDTH] || width > handle->data[PODISH_BUFFER_WIDTH] - left ||
++        top > handle->data[PODISH_BUFFER_HEIGHT] || height > handle->data[PODISH_BUFFER_HEIGHT] - top)
++        return -EINVAL;
++
++    pthread_mutex_lock(&lock);
++    struct mapping *map = mappings;
++    while (map && map->handle != handle)
++        map = map->next;
++    if (!map) {
++        map = calloc(1, sizeof(*map));
++        if (!map) {
++            result = -ENOMEM;
++            goto finish;
++        }
++        map->address = mmap(NULL, handle->data[PODISH_BUFFER_SIZE], PROT_READ | PROT_WRITE,
++                            MAP_SHARED, handle->data[PODISH_BUFFER_FD], 0);
++        if (map->address == MAP_FAILED) {
++            result = -errno;
++            free(map);
++            goto finish;
++        }
++        map->handle = handle;
++        map->next = mappings;
++        mappings = map;
++    }
++    map->references++;
++    *address = (char *)map->address + handle->data[PODISH_BUFFER_OFFSET];
++finish:
++    pthread_mutex_unlock(&lock);
++    return result;
++}
++
++static int unlock_buffer(const gralloc_module_t *module, buffer_handle_t handle)
++{
++    (void)module;
++    pthread_mutex_lock(&lock);
++    struct mapping **entry = &mappings;
++    while (*entry && (*entry)->handle != handle)
++        entry = &(*entry)->next;
++    struct mapping *map = *entry;
++    if (!map) {
++        pthread_mutex_unlock(&lock);
++        return -EINVAL;
++    }
++    if (--map->references == 0) {
++        *entry = map->next;
++        munmap(map->address, handle->data[PODISH_BUFFER_SIZE]);
++        free(map);
++    }
++    pthread_mutex_unlock(&lock);
++    return 0;
++}
++
++static int lock_ycbcr(const gralloc_module_t *module, buffer_handle_t handle, int usage,
++                      int left, int top, int width, int height, struct android_ycbcr *ycbcr)
++{
++    (void)module;
++    (void)handle;
++    (void)usage;
++    (void)left;
++    (void)top;
++    (void)width;
++    (void)height;
++    (void)ycbcr;
++    return -EINVAL;
++}
++
++static int transport_size(const gralloc_module_t *module, buffer_handle_t handle,
++                          uint32_t *fds, uint32_t *ints)
++{
++    (void)module;
++    int result = validate_handle(handle);
++    if (result)
++        return result;
++    *fds = handle->numFds;
++    *ints = handle->numInts;
++    return 0;
++}
++
++static int validate_buffer_size(const gralloc_module_t *module, buffer_handle_t handle,
++                                uint32_t width, uint32_t height, int32_t format,
++                                int usage, uint32_t stride)
++{
++    (void)module;
++    (void)usage;
++    int result = validate_handle(handle);
++    if (result)
++        return result;
++    if (width > (unsigned)handle->data[PODISH_BUFFER_WIDTH] ||
++        height > (unsigned)handle->data[PODISH_BUFFER_HEIGHT] ||
++        stride > (unsigned)handle->data[PODISH_BUFFER_PIXEL_STRIDE] ||
++        vk_format(format) != vk_format(handle->data[PODISH_BUFFER_FORMAT]))
++        return -EINVAL;
++    return 0;
++}
++
++static int close_device(hw_device_t *device)
++{
++    struct podish_device *podish = (struct podish_device *)device;
++    pthread_mutex_lock(&lock);
++    if (podish->device)
++        vkDestroyDevice(podish->device, NULL);
++    if (podish->instance)
++        vkDestroyInstance(podish->instance, NULL);
++    pthread_mutex_unlock(&lock);
++    free(podish);
++    return 0;
++}
++
++static int open_device(const hw_module_t *module, const char *name, hw_device_t **device)
++{
++    if (strcmp(name, GRALLOC_HARDWARE_GPU0) != 0)
++        return -EINVAL;
++    struct podish_device *podish = calloc(1, sizeof(*podish));
++    if (!podish)
++        return -ENOMEM;
++    podish->base.common.tag = HARDWARE_DEVICE_TAG;
++    podish->base.common.version = GRALLOC_DEVICE_API_VERSION_0_1;
++    podish->base.common.module = (hw_module_t *)module;
++    podish->base.common.close = close_device;
++    podish->base.alloc = allocate;
++    podish->base.free = free_buffer;
++    *device = &podish->base.common;
++    return 0;
++}
++
++static struct hw_module_methods_t methods = {.open = open_device};
++
++gralloc_module_t HAL_MODULE_INFO_SYM = {
++    .common = {
++        .tag = HARDWARE_MODULE_TAG,
++        .module_api_version = GRALLOC_MODULE_API_VERSION_0_2,
++        .hal_api_version = HARDWARE_HAL_API_VERSION,
++        .id = GRALLOC_HARDWARE_MODULE_ID,
++        .name = "Podish linear Vulkan gralloc",
++        .author = "Podish",
++        .methods = &methods,
++    },
++    .registerBuffer = register_buffer,
++    .unregisterBuffer = unregister_buffer,
++    .lock = lock_buffer,
++    .unlock = unlock_buffer,
++    .lock_ycbcr = lock_ycbcr,
++    .getTransportSize = transport_size,
++    .validateBufferSize = validate_buffer_size,
++};
+diff --git a/gralloc-podish/podish_buffer.h b/gralloc-podish/podish_buffer.h
+new file mode 100644
+index 0000000..85d493d
+--- /dev/null
++++ b/gralloc-podish/podish_buffer.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#ifndef PODISH_ANDROID_BUFFER_H
++#define PODISH_ANDROID_BUFFER_H
++
++/* One PRIME fd followed by the transport metadata below. */
++enum {
++    PODISH_BUFFER_FD,
++    PODISH_BUFFER_SIGNATURE,
++    PODISH_BUFFER_WIDTH,
++    PODISH_BUFFER_HEIGHT,
++    PODISH_BUFFER_FORMAT,
++    PODISH_BUFFER_PIXEL_STRIDE,
++    PODISH_BUFFER_BYTE_STRIDE,
++    PODISH_BUFFER_OFFSET,
++    PODISH_BUFFER_SIZE,
++    PODISH_BUFFER_DATA_COUNT
++};
++#define PODISH_BUFFER_MAGIC 0x50475231
++
++#endif
+diff --git a/vendor.mk b/vendor.mk
+--- a/vendor.mk
++++ b/vendor.mk
+@@ -3,2 +3,4 @@ PRODUCT_BROKEN_VERIFY_USES_LIBRARIES := true
+
++PRODUCT_PACKAGES += gralloc.podish
++
+ PRODUCT_PACKAGES += \

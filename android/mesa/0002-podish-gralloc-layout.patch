@@ -1,0 +1,27 @@
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -111,2 +111,24 @@
+
++#ifdef __ANDROID__
++   /* Podish gralloc passes one shared buffer and the measured Vulkan layout. */
++   if (hnd->handle->numFds == 1 && hnd->handle->numInts == 8 &&
++       hnd->handle->data[1] == 0x50475231) {
++      const int *data = hnd->handle->data;
++      int format = get_fourcc_from_hal_format(data[4]);
++      if (format < 0 || data[0] < 0 || data[2] <= 0 || data[3] <= 0 ||
++          data[6] <= 0 || data[7] != 0 || data[8] <= 0 ||
++          (uint64_t)data[6] < (uint64_t)data[2] * 4 ||
++          (uint64_t)data[6] * (data[3] - 1) + (uint64_t)data[2] * 4 >
++             (uint64_t)data[8])
++         return -EINVAL;
++      out->drm_fourcc = format;
++      out->modifier = DRM_FORMAT_MOD_LINEAR;
++      out->num_planes = 1;
++      out->fds[0] = data[0];
++      out->strides[0] = data[6];
++      out->offsets[0] = data[7];
++      return 0;
++   }
++#endif
++
+    if (is_hal_format_yuv(hnd->hal_format)) {

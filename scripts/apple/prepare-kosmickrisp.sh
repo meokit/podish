@@ -21,7 +21,8 @@ mesa_patches=("${SCRIPT_DIR}/venus/kosmickrisp-ios-metal-wsi.patch"
     "${SCRIPT_DIR}/venus/kosmickrisp-metal-texture-capabilities.patch"
     "${SCRIPT_DIR}/venus/kosmickrisp-drawable-ownership.patch"
     "${SCRIPT_DIR}/venus/kosmickrisp-drawable-residency.patch"
-    "${SCRIPT_DIR}/venus/kosmickrisp-virgl-metal-texture.patch")
+    "${SCRIPT_DIR}/venus/kosmickrisp-virgl-metal-texture.patch"
+    "${SCRIPT_DIR}/venus/kosmickrisp-linear-buffer-texture.patch")
 
 prepare_mesa_source() (
     local destination="$1"
