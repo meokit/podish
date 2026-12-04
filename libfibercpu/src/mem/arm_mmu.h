@@ -13,7 +13,7 @@ using ArmMemHook = void (*)(EmuState*, uint64_t, uint32_t, int, uint64_t, void*)
 // Keep i386's inline MMU and EmuState member offsets intact.
 struct ArmMmuRuntime {
     SoftTlb tlb;
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     ArmFlatTlb flat_tlb;
 #endif
     uintptr_t identity = 0;

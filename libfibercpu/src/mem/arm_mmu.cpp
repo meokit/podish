@@ -384,7 +384,7 @@ const SoftTlb* Mmu::arm_data_tlb([[maybe_unused]] bool shared_memory, [[maybe_un
         runtime.tlb.flush();
     }
 #endif
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     if (!flat) runtime.tlb.arm_flat = nullptr;
     if (flat && !runtime.tlb.arm_flat) {
         runtime.flat_tlb.Enable();

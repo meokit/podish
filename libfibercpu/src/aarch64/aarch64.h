@@ -58,7 +58,7 @@ struct State {
     const detail::BasicBlock* last_block = nullptr;
     // The active threaded run supplies this pointer and restores it on exit.
     const mem::SoftTlb* data_tlb = nullptr;
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     const uintptr_t* arm_flat_tlb = nullptr;
 #endif
 

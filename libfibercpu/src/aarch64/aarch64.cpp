@@ -351,7 +351,7 @@ struct RunScope {
     detail::RunFrame* saved;
     const BasicBlock* saved_block;
     const mem::SoftTlb* saved_data_tlb;
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
     const uintptr_t* saved_flat_tlb;
 #endif
     const bool outer = !std::exchange(active, true);
@@ -362,7 +362,7 @@ struct RunScope {
           saved_block(std::exchange(state.last_block, nullptr)) {
         static const mem::SoftTlb empty_tlb;
         saved_data_tlb = std::exchange(state.data_tlb, frame.memory.data_tlb ? frame.memory.data_tlb : &empty_tlb);
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         saved_flat_tlb =
             std::exchange(state.arm_flat_tlb, state.data_tlb->arm_flat ? state.data_tlb->arm_flat->addends : nullptr);
 #endif
@@ -372,7 +372,7 @@ struct RunScope {
         state.active_run = saved;
         state.last_block = saved_block;
         state.data_tlb = saved_data_tlb;
-#if FIBERCPU_AARCH64_JIT
+#if FIBERCPU_AARCH64_JIT && !FIBERCPU_AARCH64_WASM_JIT
         state.arm_flat_tlb = saved_flat_tlb;
 #endif
         if (outer) active = false;
