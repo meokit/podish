@@ -555,6 +555,7 @@ bool VectorMultiplyByElement() {
         Vector128 result;
         uint32_t fpcr = 0;
         uint32_t fpsr = 0;
+        Vector128 accumulator{};
     };
     constexpr Case cases[] = {
         // GCC libtimevar call site, with destination equal to the first source.
@@ -592,6 +593,24 @@ bool VectorMultiplyByElement() {
          {0x3f8000013f800003, 0},
          1u << 22,
          FPInexact}, // Positive rounding mode for a product just above its nearest result.
+        {0x4f931031,
+         SingleInput,
+         {0x40400000, 0},
+         {0x41100000bf800000, 0xc000000000000000},
+         0,
+         0,
+         {0xc040000040a00000, 0x41b00000c0400000}}, // fmla v17.4s, v1.4s, v19.s[0] from libhwui.
+        {0x4f805020,
+         SingleInput,
+         {0x4040000040000000, 0x40a0000040800000},
+         {0xc0a0000040c00000, 0x41a8000040000000}}, // fmls v0.4s, v1.4s, v0.s[0].
+        {0x5f821820,
+         {0x3f800001, 0},
+         {0, 0x3f800001},
+         {0x28800000, 0},
+         0,
+         0,
+         {0xbf800002, UINT64_MAX}}, // Cancellation shows that the product is rounded only after accumulation.
     };
     constexpr Vector128 Initial{0x1111222233334444, 0x5555666677778888};
     Backing backing;
@@ -604,6 +623,7 @@ bool VectorMultiplyByElement() {
             State state{};
             state.pc = Base;
             state.v.fill(Initial);
+            state.v[Field(test.word, 0, 5)] = test.accumulator;
             state.v[Field(test.word, 5, 5)] = test.left;
             state.v[Field(test.word, 16, 5)] = test.right;
             state.fpcr = test.fpcr;
@@ -2823,7 +2843,8 @@ int main() {
 #endif
         {"scalar FP and SIMD structure transfers", FloatingAndVector()},
         {"SIMD lane order, saturation, rounding and table index boundaries", VectorLaneBoundaries()},
-        {"vector FMUL by element, overlap, FP exceptions and reserved encodings", VectorMultiplyByElement()},
+        {"FP multiply and accumulate by element, overlap, exceptions and reserved encodings",
+         VectorMultiplyByElement()},
         {"cached instructions after memory callbacks", CodeCoherence()},
         {"dispatch across many blocks and executable pages", DispatchAcrossPages()},
         {"direct branch links compare all 39 PC bits", Va39BlockLink()},

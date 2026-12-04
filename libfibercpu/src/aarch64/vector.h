@@ -1088,11 +1088,16 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
                 SetElement(result, width * 2, i, product);
             }
         } else {
+            const auto operation = Field(word, 12, 4);
+            const auto fp = operation == 9 ? FPOp::Mul : FPOp::Fused;
+            const auto sign = operation == 5 ? FPBits(width).sign : 0;
+            const auto accum = state.v[op.rd];
             const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
             for (unsigned i = 0; i < lanes; ++i) {
                 const auto value = Element(source, width, i);
-                const auto product =
-                    floating ? FPArithmetic(state, width, FPOp::Mul, value, factor, 0, Nearest, false) : value * factor;
+                const auto product = floating ? FPArithmetic(state, width, fp, value ^ sign, factor,
+                                                             Element(accum, width, i), Nearest, false)
+                                              : value * factor;
                 SetElement(result, width, i, product);
             }
         }
