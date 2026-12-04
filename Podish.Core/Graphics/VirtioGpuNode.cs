@@ -20,7 +20,7 @@ internal sealed partial class VirtioGpuNode : Inode
     private const uint PrimeExport = 0xc00c642d, PrimeImport = 0xc00c642e;
     private const uint MapBlob = 0xc0106441, GetParam = 0xc0106443, ResourceInfo = 0xc0106445;
     private const uint WaitBlob = 0xc0086448, GetCaps = 0xc0186449, CreateBlob = 0xc030644a;
-    private const uint InitContext = 0xc010644b;
+    private const uint InitContext = 0xc010644b, CreateBlobWithHints = 0xc038644a;
     private const uint Create3D = 0xc0386444, TransferFromHost = 0xc02c6446, TransferToHost = 0xc02c6447;
     private const int Invalid = -(int)Errno.EINVAL, Fault = -(int)Errno.EFAULT, Missing = -(int)Errno.ENOENT;
     private const uint Host3D = 2;
@@ -115,7 +115,7 @@ internal sealed partial class VirtioGpuNode : Inode
         // Venus has used several append-only versions of EXECBUFFER.
         var exec = (request & 0xc000ffff) == 0xc0006442 && size is 32 or 40 or 64;
         if (!exec && request is not (Version or VersionAArch64 or GemClose or GetCap or PrimeExport or PrimeImport or
-                MapBlob or GetParam or ResourceInfo or WaitBlob or GetCaps or CreateBlob or InitContext or
+                MapBlob or GetParam or ResourceInfo or WaitBlob or GetCaps or CreateBlob or CreateBlobWithHints or InitContext or
                 Create3D or TransferFromHost or TransferToHost))
         {
             _logger.LogDebug("Unsupported virtio-gpu ioctl 0x{Request:x8}", request);
@@ -135,7 +135,7 @@ internal sealed partial class VirtioGpuNode : Inode
             GetParam => GetParameter(cpu, data),
             GetCaps => GetCapset(cpu, data),
             InitContext => InitializeContext(open, cpu, data),
-            CreateBlob => AllocateBlob(open, task, arg, data[..size]),
+            CreateBlob or CreateBlobWithHints => AllocateBlob(open, task, arg, data[..size]),
             Create3D => AllocateVirglResource(open, task, arg, data[..size]),
             TransferFromHost => TransferVirglResource(open, task, data[..size], toHost: false),
             TransferToHost => TransferVirglResource(open, task, data[..size], toHost: true),
@@ -194,6 +194,7 @@ internal sealed partial class VirtioGpuNode : Inode
             1 or 2 or 3 or 4 or 6 => 1u,
             5 => 0u,
             7 => _direct ? 1u << (int)VenusRenderer.CapsetId : _renderer.CapsetMask,
+            9 => (uint)Environment.SystemPageSize, // VIRTGPU_PARAM_BLOB_ALIGNMENT for host-visible mappings.
             _ => uint.MaxValue
         };
         if (value == uint.MaxValue) return Invalid;
@@ -270,7 +271,8 @@ internal sealed partial class VirtioGpuNode : Inode
         var size = U64(data, 16);
         var flags = U32(data, 4);
         if (open.Context is not { } context || U32(data, 0) != Host3D || size is 0 or > uint.MaxValue ||
-            (size & LinuxConstants.PageOffsetMask) != 0 || (flags & ~(Mappable | Shareable)) != 0)
+            (size & LinuxConstants.PageOffsetMask) != 0 || (flags & ~(Mappable | Shareable)) != 0 ||
+            (data.Length == 56 && U64(data, 48) != 0))
             return Invalid;
         if (context.IsVirgl) return -(int)Errno.EOPNOTSUPP;
 

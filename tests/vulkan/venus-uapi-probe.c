@@ -45,6 +45,7 @@ struct resource_blob {
     uint64_t size;
     uint32_t padding, command_size;
     uint64_t command, blob_id;
+    uint32_t hints, padding2;
 };
 struct resource_map {
     uint64_t offset;
@@ -113,7 +114,15 @@ static int check_direct(struct probe_memory* memory) {
         perror("initialize Podish Vulkan context");
         return 1;
     }
-    struct resource_blob blob = {.memory = 2, .flags = 1, .size = 16384}; // Host3D shared memory with blob ID zero
+    uint32_t blob_alignment = 0;
+    struct virtgpu_getparam alignment = {9, (uintptr_t)&blob_alignment};
+    if (ioctl(fd, _IOWR(PODISH_VULKAN, 0x43, struct virtgpu_getparam), &alignment) != 0 || blob_alignment < 4096 ||
+        (blob_alignment & (blob_alignment - 1)) != 0) {
+        fputs("could not obtain the Podish Vulkan blob alignment\n", stderr);
+        return 1;
+    }
+    struct resource_blob blob = {
+        .memory = 2, .flags = 1, .size = blob_alignment}; // Host3D shared memory with blob ID zero
     if (ioctl(fd, _IOWR(PODISH_VULKAN, 0x4a, struct resource_blob), &blob) != 0) {
         perror("create Podish Vulkan shared blob");
         return 1;
