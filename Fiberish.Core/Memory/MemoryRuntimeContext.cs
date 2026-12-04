@@ -347,10 +347,10 @@ public sealed class MemoryRuntimeContext : IDisposable
             LinuxFile.ReferenceKind.Normal);
     }
 
-    internal LinuxFile CreateDmaHeapBackingFile(ulong length, int uid, int gid, Mount mount)
+    internal LinuxFile CreateDmaHeapBackingFile(ulong length, FileFlags flags, int uid, int gid, Mount mount)
     {
         var name = $".dmaheap.{Interlocked.Increment(ref _nextSharedAnonymousBackingId)}";
-        return CreateUnlinkedShmFile(name, length, 0x180, uid, gid, FileFlags.O_RDWR, mount,
+        return CreateUnlinkedShmFile(name, length, 0x180, uid, gid, flags & FileFlags.O_ACCMODE, mount,
             LinuxFile.ReferenceKind.Normal);
     }
 

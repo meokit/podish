@@ -31,6 +31,12 @@ public abstract class IndexedMemorySuperBlock : SuperBlock
         }
     }
 
+    internal ulong AllocateInodeNumber()
+    {
+        lock (Lock)
+            return _nextIno++;
+    }
+
     public override void WriteInode(Inode inode)
     {
     }

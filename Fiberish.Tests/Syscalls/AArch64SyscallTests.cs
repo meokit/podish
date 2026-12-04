@@ -537,11 +537,40 @@ public class AArch64SyscallTests
         var first = Invoke(env, 222, 0, 8192, 3, 1, bufferFd, 0); // mmap MAP_SHARED
         var second = Invoke(env, 222, 0, 4096, 3, 1, bufferFd, 4096);
         Assert.True(first > 0 && second > 0);
+        var publicInode = env.Sm.GetFD((int)bufferFd)!.OpenedInode!;
+        var backingInode = env.Mem.FindVmArea((ulong)first)!.LogicalInode!;
+        Assert.Same(publicInode.SuperBlock, backingInode.SuperBlock);
+        Assert.NotEqual(publicInode.Ino, backingInode.Ino);
         Assert.Equal(0, Invoke(env, 57, bufferFd)); // close
         Assert.True(env.Engine.CopyToUser((ulong)first + 4096, [31, 54]));
         Assert.Equal(new byte[] { 31, 54 }, Read(env, (ulong)second, 2));
         Assert.Equal(0, Invoke(env, 215, (ulong)first, 8192)); // munmap
         Assert.Equal(0, Invoke(env, 215, (ulong)second, 4096));
+        Assert.Equal(0, Invoke(env, 57, (ulong)heapFd));
+    }
+
+    [Fact]
+    public void AndroidDmaHeapKeepsSharedReadOnlyMappingsReadOnly()
+    {
+        using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
+        env.Sm.MountStandardDev();
+        env.Sm.RegisterAndroidDmaHeap();
+        env.PutString(0x10000, "/dev/dma_heap/system");
+        var heapFd = Invoke(env, 56, AtFdcwd, 0x10000, 0);
+        Assert.True(heapFd >= 0);
+        var request = new byte[24]; // fd_flags = O_RDONLY
+        BinaryPrimitives.WriteUInt64LittleEndian(request, 4096);
+        Assert.True(env.Engine.CopyToUser(0x11000, request));
+        Assert.Equal(0, Invoke(env, 29, (ulong)heapFd, 0xc0184800, 0x11000));
+        var bufferFd = BinaryPrimitives.ReadUInt32LittleEndian(Read(env, 0x11008, 4));
+
+        Assert.Equal(-(long)Errno.EACCES, Invoke(env, 222, 0, 4096, 3, 1, bufferFd, 0));
+        var mapping = Invoke(env, 222, 0, 4096, 1, 1, bufferFd, 0);
+        Assert.True(mapping > 0);
+        Assert.Equal(0, Invoke(env, 57, bufferFd));
+        Assert.Equal(-(long)Errno.EACCES, Invoke(env, 226, (ulong)mapping, 4096, 3));
+        Assert.Equal(0, Read(env, (ulong)mapping, 1)[0]);
+        Assert.Equal(0, Invoke(env, 215, (ulong)mapping, 4096));
         Assert.Equal(0, Invoke(env, 57, (ulong)heapFd));
     }
 

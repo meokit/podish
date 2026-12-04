@@ -29,7 +29,7 @@ public partial class SyscallManager
         LinuxFile? buffer = null;
         try
         {
-            using var backing = MemoryContext.CreateDmaHeapBackingFile(length, task.Process.EUID, task.Process.EGID,
+            using var backing = MemoryContext.CreateDmaHeapBackingFile(length, flags, task.Process.EUID, task.Process.EGID,
                 AnonMount);
             buffer = DmaHeapDeviceInode.CreateBufferFile(backing, flags);
 

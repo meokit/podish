@@ -53,7 +53,7 @@ internal sealed class DmaHeapDeviceInode : Inode
             _backing = backing;
             var inode = backing.OpenedInode!;
             SuperBlock = inode.SuperBlock;
-            Ino = inode.Ino;
+            Ino = ((TmpfsSuperBlock)SuperBlock).AllocateInodeNumber();
             Size = inode.Size;
             Mode = inode.Mode;
             Uid = inode.Uid;
