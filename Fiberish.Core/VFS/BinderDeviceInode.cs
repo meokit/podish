@@ -18,6 +18,8 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
     private const uint BcRegisterLooper = 0x630b, BcEnterLooper = 0x630c, BcExitLooper = 0x630d;
     private const uint BrTransaction = 0x80407202, BrReply = 0x80407203, BrDeadReply = 0x7205,
         BrTransactionComplete = 0x7206, BrFailedReply = 0x7211;
+    // Java Binder uses this bit end to end to request AppOps accounting in the callee.
+    private const uint FlagCollectNotedAppOps = 0x02;
     private const uint TfRootObject = 0x04, TfStatusCode = 0x08, TfAcceptFds = 0x10, TfClearBuffer = 0x20;
     private const int WriteReadSize = 48, TransactionSize = 64, ScatterGatherSize = 72;
     private const int MaxCommandBytes = 1024 * 1024, MaxMessages = 256;
@@ -292,7 +294,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             (ulong)Align8((int)dataSize) + offsetsSize + buffersSize > MaxArenaSize ||
             (dataSize > 0 && !cpu.IsUserRange(dataAddress, dataSize)) ||
             (offsetsSize > 0 && !cpu.IsUserRange(offsetsAddress, offsetsSize)) ||
-            (flags & ~(TfOneWay | TfRootObject | TfStatusCode | TfAcceptFds | TfClearBuffer)) != 0 ||
+            (flags & ~(TfOneWay | FlagCollectNotedAppOps | TfRootObject | TfStatusCode | TfAcceptFds | TfClearBuffer)) != 0 ||
             (reply && oneWay) || targetQueue.Count >= MaxMessages ||
             (!reply && oneWay && node!.Deferred.Count >= MaxMessages))
         {

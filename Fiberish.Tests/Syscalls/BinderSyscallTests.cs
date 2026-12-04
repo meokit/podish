@@ -51,12 +51,14 @@ public sealed class BinderSyscallTests
         Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(server, serverFd, [], read: true));
 
         var request = MakeTransaction(client, Transaction, code: 42, "request");
+        Put32(request, 24, 0x12); // FLAG_COLLECT_NOTED_APP_OPS | TF_ACCEPT_FDS
         Assert.Equal(Complete, U32(WriteRead(client, clientFd, request, read: true)));
         Assert.Equal(1, Invoke(server, 22, epoll, Events, 1, 0));
         Assert.Equal(0x1234UL, U64(Read(server, Events, 16), 8));
         var incoming = WriteRead(server, serverFd, [], read: true);
         Assert.Equal(BrTransaction, U32(incoming));
         Assert.Equal(42u, U32(incoming, 20));
+        Assert.Equal(0x12u, U32(incoming, 24));
         Assert.Equal((uint)client.Process.TGID, U32(incoming, 28));
         Assert.Equal(serverArena, U64(incoming, 52));
         Assert.Equal("request", Encoding.ASCII.GetString(Read(server, serverArena, 7)));
