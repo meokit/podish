@@ -12,6 +12,7 @@
 #include "aarch64/builder_primitives.h"
 #include "aarch64/decoder.h"
 #include "aarch64/flag_liveness.h"
+#include "aarch64/register_decoder.h"
 #include "jit/arm_direct_jit.h"
 #include "jit/wasm_builder.h"
 #include "mem/tlb.h"
@@ -47,6 +48,9 @@ class BlockEmitter {
     std::array<uint32_t, 32> registers_{};
     uint32_t initialized_ = 0;
     uint32_t dirty_ = 0;
+    std::array<uint32_t, 32> vectors_{};
+    uint32_t initialized_vectors_ = 0;
+    uint32_t dirty_vectors_ = 0;
     uint32_t memory_address_ = 0;
     uint32_t memory_page_tag_ = 0;
     std::vector<uint32_t> temporaries_;
@@ -98,6 +102,47 @@ class BlockEmitter {
             w_.LocalGet(Cpu);
             w_.LocalGet(registers_[reg]);
             w_.I64Store(RegisterOffset(reg), 3);
+        }
+    }
+
+    static uint32_t VectorOffset(unsigned reg) { return offsetof(State, v) + reg * sizeof(Vector128); }
+
+    uint32_t VectorLocal(unsigned reg) {
+        auto& local = vectors_[reg];
+        if (!local) local = w_.AddLocal(ValType::V128);
+        return local;
+    }
+
+    void PushVector(unsigned reg) {
+        const auto local = VectorLocal(reg);
+        const auto bit = uint32_t{1} << reg;
+        if (!(initialized_vectors_ & bit)) {
+            w_.LocalGet(Cpu);
+            w_.V128Load(VectorOffset(reg), 4);
+            w_.LocalTee(local);
+            initialized_vectors_ |= bit;
+        } else {
+            w_.LocalGet(local);
+        }
+    }
+
+    void WriteVector(unsigned reg, bool full_width = true) {
+        if (!full_width) {
+            w_.I64Const(0);
+            w_.I64x2ReplaceLane(1);
+        }
+        w_.LocalSet(VectorLocal(reg));
+        const auto bit = uint32_t{1} << reg;
+        initialized_vectors_ |= bit;
+        dirty_vectors_ |= bit;
+    }
+
+    void FlushVectors(uint32_t dirty) {
+        for (; dirty; dirty &= dirty - 1) {
+            const auto reg = std::countr_zero(dirty);
+            w_.LocalGet(Cpu);
+            w_.LocalGet(vectors_[reg]);
+            w_.V128Store(VectorOffset(reg), 4);
         }
     }
 
@@ -198,8 +243,9 @@ class BlockEmitter {
         }
     }
 
-    void Replay(const DecodedOp* op, uint32_t dirty) {
+    void Replay(const DecodedOp* op, uint32_t dirty, uint32_t dirty_vectors) {
         FlushRegisters(dirty);
+        FlushVectors(dirty_vectors);
         AdvanceSlot(op);
         // The caller precharged the whole block. The interpreter's handler
         // refunds the unretired suffix on a fault using the original ordinal.
@@ -212,6 +258,7 @@ class BlockEmitter {
 
     void TransferIndirect(const DecodedOp* op, Value target) {
         FlushRegisters(dirty_);
+        FlushVectors(dirty_vectors_);
         const auto refund = block_.inst_count() - op->GuestIndex() - 1;
         if (refund) ChangeLimit(refund);
         w_.LocalGet(Cpu);
@@ -227,6 +274,7 @@ class BlockEmitter {
         // The loop header runs first-touch loads again. On an early exit in a
         // later iteration, registers untouched in that iteration are in State.
         FlushRegisters(dirty_);
+        FlushVectors(dirty_vectors_);
         if (refund) ChangeLimit(refund);
         if (self_loop_ && target == block_.start_pc()) {
             // This is the same test used by threaded block links. An exact
@@ -329,6 +377,239 @@ class BlockEmitter {
 
     static Value Gpr(unsigned reg, bool sp = false) {
         return reg == 31 && !sp ? Constant(0) : Value{Value::Kind::Register, reg};
+    }
+
+    static bool CanEmitVector(const DecodedInstruction& op) {
+        const auto word = op.word;
+        const bool q = Field(word, 30, 1);
+        const bool u = Field(word, 29, 1);
+        const bool scalar = Field(word, 28, 1);
+        const unsigned size = Field(word, 22, 2);
+        switch (DecodeVectorFamily(word)) {
+            case VectorFamily::Three: {
+                const auto operation = Field(word, 11, 5);
+                if (scalar) return false;
+                if (operation == 3) return true;  // Here size selects a logical opcode, not the lane width.
+                if (size == 3 && !q) return false;
+                switch (operation) {
+                    case 6:
+                    case 7:
+                        return size < 3 || !u;
+                    case 12:
+                    case 13:
+                    case 18:
+                        return size < 3;
+                    case 16:
+                    case 17:
+                        return true;
+                    case 19:
+                        return size < 3 && !u;
+                    default:
+                        return false;
+                }
+            }
+            case VectorFamily::Extract:
+                return Field(word, 11, 4) < (q ? 16u : 8u);
+            case VectorFamily::Permute: {
+                const auto operation = Field(word, 12, 3);
+                return (q || size < 3) && (operation & 3);
+            }
+            case VectorFamily::Table:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    void VectorLogical(const DecodedInstruction& op, unsigned logic) {
+        if (logic == 6 || logic == 7) {
+            PushVector(logic == 6 ? op.rn : op.rd);
+            PushVector(logic == 6 ? op.rd : op.rn);
+            PushVector(op.rm);
+            w_.V128Bitselect();
+            return;
+        }
+        PushVector(op.rn);
+        PushVector(op.rm);
+        switch (logic) {
+            case 0:
+                w_.V128And();
+                break;
+            case 1:
+                w_.V128AndNot();
+                break;
+            case 2:
+                w_.V128Or();
+                break;
+            case 3:
+                w_.V128Not();
+                w_.V128Or();
+                break;
+            case 4:
+                w_.V128Xor();
+                break;
+            case 5:
+                PushVector(op.rd);
+                w_.V128Bitselect();
+                break;
+        }
+    }
+
+    void VectorMultiply(const DecodedInstruction& op, bool q, unsigned size) {
+        using enum Opcode;
+        PushVector(op.rn);
+        PushVector(op.rm);
+        if (size) {
+            w_.SimdOp(size == 1 ? I16X8Mul : I32X4Mul);
+            return;
+        }
+        // With no byte multiply in Wasm SIMD, take the low byte of each widened product.
+        w_.SimdOp(I16X8ExtmulLowI8X16U);
+        if (q) {
+            PushVector(op.rn);
+            PushVector(op.rm);
+            w_.SimdOp(I16X8ExtmulHighI8X16U);
+        } else {
+            w_.V128ConstZero();
+        }
+        static constexpr uint8_t low_bytes[] = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30};
+        w_.I8x16Shuffle(low_bytes);
+    }
+
+    void VectorThree(const DecodedInstruction& op, bool q, bool u, unsigned size) {
+        using enum Opcode;
+        constexpr std::array add{I8X16Add, I16X8Add, I32X4Add, I64X2Add};
+        constexpr std::array sub{I8X16Sub, I16X8Sub, I32X4Sub, I64X2Sub};
+        constexpr std::array equal{I8X16Eq, I16X8Eq, I32X4Eq, I64X2Eq};
+        const auto operation = Field(op.word, 11, 5);
+        if (operation == 3) {
+            VectorLogical(op, size | (u ? 4 : 0));
+        } else if (operation == 18 || operation == 19) {
+            if (operation == 18) PushVector(op.rd);
+            VectorMultiply(op, q, size);
+            if (operation == 18) w_.SimdOp((u ? sub : add)[size]);
+        } else {
+            PushVector(op.rn);
+            PushVector(op.rm);
+            switch (operation) {
+                case 6: {
+                    constexpr std::array gt_signed{I8X16GtS, I16X8GtS, I32X4GtS, I64X2GtS};
+                    constexpr std::array gt_unsigned{I8X16GtU, I16X8GtU, I32X4GtU};
+                    w_.SimdOp(u ? gt_unsigned[size] : gt_signed[size]);
+                    break;
+                }
+                case 7: {
+                    constexpr std::array ge_signed{I8X16GeS, I16X8GeS, I32X4GeS, I64X2GeS};
+                    constexpr std::array ge_unsigned{I8X16GeU, I16X8GeU, I32X4GeU};
+                    w_.SimdOp(u ? ge_unsigned[size] : ge_signed[size]);
+                    break;
+                }
+                case 12: {
+                    constexpr std::array max_signed{I8X16MaxS, I16X8MaxS, I32X4MaxS};
+                    constexpr std::array max_unsigned{I8X16MaxU, I16X8MaxU, I32X4MaxU};
+                    w_.SimdOp((u ? max_unsigned : max_signed)[size]);
+                    break;
+                }
+                case 13: {
+                    constexpr std::array min_signed{I8X16MinS, I16X8MinS, I32X4MinS};
+                    constexpr std::array min_unsigned{I8X16MinU, I16X8MinU, I32X4MinU};
+                    w_.SimdOp((u ? min_unsigned : min_signed)[size]);
+                    break;
+                }
+                case 16:
+                    w_.SimdOp((u ? sub : add)[size]);
+                    break;
+                case 17:
+                    if (!u) {
+                        w_.V128And();
+                        w_.V128ConstZero();
+                    }
+                    w_.SimdOp(equal[size]);
+                    if (!u) w_.V128Not();
+                    break;
+            }
+        }
+    }
+
+    void VectorPermute(const DecodedInstruction& op, unsigned bytes, unsigned size) {
+        const unsigned lane_bytes = 1u << size;
+        const unsigned lanes = bytes / lane_bytes;
+        const unsigned half = lanes / 2;
+        const unsigned opcode = Field(op.word, 12, 3);
+        const bool second = opcode & 4;
+        std::array<uint8_t, 16> shuffle{};
+        for (unsigned i = 0; i < half; ++i) {
+            const bool unzip = (opcode & 3) == 1;
+            const bool zip = (opcode & 3) == 3;
+            const unsigned source = zip ? i + second * half : i * 2 + second;
+            const unsigned a = unzip ? i : i * 2;
+            const unsigned b = unzip ? i + half : i * 2 + 1;
+            for (unsigned j = 0; j < lane_bytes; ++j) {
+                shuffle[a * lane_bytes + j] = source * lane_bytes + j;
+                shuffle[b * lane_bytes + j] = 16 + source * lane_bytes + j;
+            }
+        }
+        w_.I8x16Shuffle(shuffle.data());
+    }
+
+    void VectorTable(const DecodedInstruction& op) {
+        const unsigned length = 1 + Field(op.word, 13, 2);
+        const bool keep = Field(op.word, 12, 1);
+        for (unsigned i = 0; i < length; ++i) {
+            PushVector((op.rn + i) & 31);
+            PushVector(op.rm);
+            if (i) {
+                // Swizzle zeros out indexes outside [0, 15], including wrapped underflows.
+                w_.I32Const(16 * i);
+                w_.SimdOp(Opcode::I8X16Splat);
+                w_.I8x16Sub();
+            }
+            w_.SimdOp(Opcode::I8X16Swizzle);
+            if (i) w_.V128Or();
+        }
+        if (keep) {
+            PushVector(op.rd);
+            PushVector(op.rm);
+            w_.I32Const(16 * length);
+            w_.SimdOp(Opcode::I8X16Splat);
+            w_.SimdOp(Opcode::I8X16LtU);
+            w_.V128Bitselect();
+        }
+    }
+
+    void Vector(const DecodedInstruction& op) {
+        const bool q = Field(op.word, 30, 1);
+        const bool u = Field(op.word, 29, 1);
+        const unsigned size = Field(op.word, 22, 2);
+        const unsigned bytes = q ? 16 : 8;
+        switch (DecodeVectorFamily(op.word)) {
+            case VectorFamily::Three:
+                VectorThree(op, q, u, size);
+                break;
+            case VectorFamily::Table:
+                VectorTable(op);
+                break;
+            case VectorFamily::Extract: {
+                const auto index = Field(op.word, 11, 4);
+                std::array<uint8_t, 16> shuffle{};
+                for (unsigned i = 0; i < bytes; ++i) {
+                    const auto source = i + index;
+                    shuffle[i] = source < bytes ? source : 16 + source - bytes;
+                }
+                PushVector(op.rn);
+                PushVector(op.rm);
+                w_.I8x16Shuffle(shuffle.data());
+                break;
+            }
+            case VectorFamily::Permute:
+                PushVector(op.rn);
+                PushVector(op.rm);
+                VectorPermute(op, bytes, size);
+                break;
+            default:
+                __builtin_unreachable();
+        }
+        WriteVector(op.rd, q);
     }
 
     static bool CanEmitMemory(const DecodedInstruction& op) {
@@ -483,7 +764,7 @@ class BlockEmitter {
 
         w.Br(1);
         w.End();
-        Replay(slot, replay_dirty);
+        Replay(slot, replay_dirty, dirty_vectors_);
         w.End();
     }
 
@@ -585,8 +866,9 @@ class BlockEmitter {
         }
 
         template <bool use_carry, bool live_flags>
-        Value add_sub(Value left, Value right, Value width, Value subtract, Value set_flags) {
-            static_assert(!use_carry);
+        Value add_sub(Value left, Value right, Value width, Value subtract, Value set_flags)
+            requires(!use_carry)
+        {
             auto& w = e.w_;
             const auto bits = unsigned(width.Immediate());
             const bool sub = subtract.Immediate();
@@ -637,6 +919,9 @@ class BlockEmitter {
 
         Value eq(Value a, Value b) { return e.BinaryCompare(a, b, true); }
         Value ne(Value a, Value b) { return e.BinaryCompare(a, b, false); }
+        Value ult(Value a, Value b) {
+            return e.Compare<&WasmCodeEmitter::I64LtU>(a, b, [](auto x, auto y) { return x < y; });
+        }
         Value ule(Value a, Value b) {
             return e.Compare<&WasmCodeEmitter::I64LeU>(a, b, [](auto x, auto y) { return x <= y; });
         }
@@ -777,13 +1062,16 @@ class BlockEmitter {
 
     template <Kind kind>
     static void Emit(Builder& b, bool dead_flags) {
-        if constexpr (HasBuilderControl(kind)) {
+        if constexpr (kind == Kind::Vector) {
+            b.e.Vector(b.op);
+        } else if constexpr (HasBuilderControl(kind)) {
             BuildControl<kind>(b);
         } else if constexpr (HasBuilderMemory(kind)) {
             BuildMemory<kind>(b);
         } else if constexpr (kind == Kind::AddSubImmediate || kind == Kind::AddSubShifted ||
-                             kind == Kind::AddSubExtended || kind == Kind::LogicalImmediate ||
-                             kind == Kind::LogicalShifted || kind == Kind::ConditionalCompare) {
+                             kind == Kind::AddSubExtended || kind == Kind::AddSubCarry ||
+                             kind == Kind::LogicalImmediate || kind == Kind::LogicalShifted ||
+                             kind == Kind::ConditionalCompare) {
             if (dead_flags)
                 BuildInteger<kind, true>(b);
             else
@@ -803,6 +1091,8 @@ class BlockEmitter {
                 return &Emit<Kind::AddSubShifted>;
             case Kind::AddSubExtended:
                 return &Emit<Kind::AddSubExtended>;
+            case Kind::AddSubCarry:
+                return &Emit<Kind::AddSubCarry>;
             case Kind::LogicalImmediate:
                 return &Emit<Kind::LogicalImmediate>;
             case Kind::LogicalShifted:
@@ -833,6 +1123,8 @@ class BlockEmitter {
                 return &Emit<Kind::CompareBranch>;
             case Kind::TestBranch:
                 return &Emit<Kind::TestBranch>;
+            case Kind::Vector:
+                return CanEmitVector(op) ? &Emit<Kind::Vector> : nullptr;
             case Kind::LoadStoreImmediate:
                 return CanEmitMemory(op) ? &Emit<Kind::LoadStoreImmediate> : nullptr;
             case Kind::LoadStoreRegister:
@@ -886,7 +1178,7 @@ class BlockEmitter {
             if (b.terminal) return true;
         }
         if (!count || (slot == block_.Sentinel() && !block_.HasSentinel())) return false;
-        Replay(slot, dirty_);
+        Replay(slot, dirty_, dirty_vectors_);
         return true;
     }
 

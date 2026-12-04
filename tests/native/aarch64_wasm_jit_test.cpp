@@ -1,6 +1,7 @@
 #undef NDEBUG
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -69,6 +70,11 @@ void Compare(const Machine& jit, const Machine& ref) {
     assert(jit.cpu->arm->x == ref.cpu->arm->x);
     assert(jit.cpu->arm->sp == ref.cpu->arm->sp);
     assert(jit.cpu->arm->pc == ref.cpu->arm->pc && jit.cpu->arm->nzcv == ref.cpu->arm->nzcv);
+    for (unsigned r = 0; r < jit.cpu->arm->v.size(); ++r) {
+        assert(jit.cpu->arm->v[r].lo == ref.cpu->arm->v[r].lo);
+        assert(jit.cpu->arm->v[r].hi == ref.cpu->arm->v[r].hi);
+    }
+    assert(jit.cpu->arm->fpsr == ref.cpu->arm->fpsr);
     assert(jit.cpu->arm->exclusive_size == ref.cpu->arm->exclusive_size);
     assert(X86_GetFaultVector(jit.cpu) == X86_GetFaultVector(ref.cpu));
     assert(AArch64_GetFaultAddress(jit.cpu) == AArch64_GetFaultAddress(ref.cpu));
@@ -112,7 +118,7 @@ void CheckIntegerSequence(std::span<const uint32_t> words, uint32_t dead) {
                 for (unsigned r = 0; r < 31; ++r)
                     AArch64_RegWrite(m->cpu, r, r < input.size() ? input[r] : (UINT64_MAX - r * 257));
                 AArch64_RegWrite(m->cpu, 31, Data);
-                m->cpu->arm->nzcv = Carry | Negative;
+                m->cpu->arm->nzcv = Negative | (pass == 0 ? Carry : 0);
                 m->Run(Pc, 48);
                 assert(X86_GetFaultVector(m->cpu) == 3);
             }
@@ -127,6 +133,16 @@ void CheckIntegerSequence(std::initializer_list<uint32_t> words, uint32_t dead =
 }
 
 void CheckIntegerInstructions() {
+    CheckIntegerSequence({
+        0x3a010000, // ADCS W0, W0, W1
+        0x9a020022, // ADC X2, X1, X2
+        0xfa010063, // SBCS X3, X3, X1
+        0x5a0003e4, // SBC W4, WZR, W0
+        0xda070007, // SBC X7, X0, X7
+        0xba080028, // ADCS X8, X1, X8
+        0x3a1f007f, // ADCS WZR, W3, WZR
+        0xfa0303ff, // SBCS XZR, XZR, X3
+    });
     CheckIntegerSequence({
         0x9100801f, // ADD SP, X0, #32
         0x927c1c3f, // AND SP, X1, #0xff0
@@ -172,6 +188,108 @@ void CheckIntegerInstructions() {
     });
 }
 
+void CheckVectorSequence(std::initializer_list<uint32_t> words, unsigned emitted) {
+    Machine jit{Exact};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{};
+    std::copy(words.begin(), words.end(), code.begin());
+    code[words.size()] = Brk;
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+    for (const uint64_t seed : {0, 1, 2, 31, 89, 123}) {
+        for (auto* m : {&ref, &jit}) {
+            m->cpu->arm->fpsr = 1u << 27;
+            for (unsigned r = 0; r < 32; ++r) {
+                const auto p = UINT64_C(0xa7826bd1f1209713) * (r + seed + 1);
+                m->cpu->arm->v[r] = {p, std::rotl(~p, int(r + seed) % 64)};
+            }
+            // Hit the boundaries of each 16-byte table and the TBX fallback.
+            m->cpu->arm->v[12] = {0x2f201f100f080100, 0x807f403f3e301100};
+            m->Run(Pc, 48);
+            assert(X86_GetFaultVector(m->cpu) == 3);
+        }
+        Compare(jit, ref);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), emitted);
+}
+
+void CheckVectorInstructions() {
+    CheckVectorSequence(
+        {
+            0x4e218400, // ADD V0.16B, V0.16B, V1.16B
+            0x2e618401, // SUB V1.4H, V0.4H, V1.4H
+            0x4ea38442, // ADD V2.4S, V2.4S, V3.4S
+            0x4ee08463, // ADD V3.2D, V3.2D, V0.2D
+            0x0e229c84, // MUL V4.8B, V4.8B, V2.8B
+            0x4e229c85, // MUL V5.16B, V4.16B, V2.16B
+            0x4e659cc6, // MUL V6.8H, V6.8H, V5.8H
+            0x4ea194e7, // MLA V7.4S, V7.4S, V1.4S
+            0x6e289408, // MLS V8.16B, V0.16B, V8.16B
+            0x4e6864e9, // SMAX V9.8H, V7.8H, V8.8H
+            0x2eaa6d2a, // UMIN V10.2S, V9.2S, V10.2S
+            0x6eab8d4b, // CMEQ V11.4S, V10.4S, V11.4S
+            0x4eea8d6c, // CMTST V12.2D, V11.2D, V10.2D
+            0x4eea358d, // CMGT V13.2D, V12.2D, V10.2D
+            0x6e2a356e, // CMHI V14.16B, V11.16B, V10.16B
+            0x6e6b3d8f, // CMHS V15.8H, V12.8H, V11.8H
+            0x0eaa3d70, // CMGE V16.2S, V11.2S, V10.2S
+            0x0e2a1e11, // AND V17.8B, V16.8B, V10.8B
+            0x4e6c1e32, // BIC V18.16B, V17.16B, V12.16B
+            0x4eb21e53, // ORR V19.16B, V18.16B, V18.16B
+            0x0eec1e54, // ORN V20.8B, V18.8B, V12.8B
+            0x6e301e95, // EOR V21.16B, V20.16B, V16.16B
+            0x6e601c36, // BSL V22.16B, V1.16B, V0.16B
+            0x6eb61ef7, // BIT V23.16B, V23.16B, V22.16B
+            0x2ef61eb8, // BIF V24.8B, V21.8B, V22.8B
+        },
+        25);
+    CheckVectorSequence(
+        {
+            0x2e013800, // EXT V0.8B, V0.8B, V1.8B, #7
+            0x6e026823, // EXT V3.16B, V1.16B, V2.16B, #13
+            0x4e433884, // ZIP1 V4.8H, V4.8H, V3.8H
+            0x4ec478a5, // ZIP2 V5.2D, V5.2D, V4.2D
+            0x0e4318a6, // UZP1 V6.4H, V5.4H, V3.4H
+            0x4e8358a7, // UZP2 V7.4S, V5.4S, V3.4S
+            0x0e8628e8, // TRN1 V8.2S, V7.2S, V6.2S
+            0x4e076909, // TRN2 V9.16B, V8.16B, V7.16B
+            0x0e0c016a, // TBL V10.8B, {V11.16B}, V12.8B
+            0x4e0a43ea, // TBL V10.16B, {V31.16B, V0.16B, V1.16B}, V10.16B
+            0x4e0c73ff, // TBX V31.16B, {V31.16B, V0.16B, V1.16B, V2.16B}, V12.16B
+            0x0e0d314d, // TBX V13.8B, {V10.16B, V11.16B}, V13.8B
+        },
+        12);
+    CheckVectorSequence(
+        {
+            0x4ea28484, // ADD V4.4S, V4.4S, V2.4S
+            0x4e23cc44, // FMLA V4.4S, V2.4S, V3.4S (interpreter observes the cached destination)
+        },
+        1);
+}
+
+void CheckVectorSelfLoop() {
+    Machine jit{"JitMode=region\0JitHotThreshold=1\0"sv};
+    Machine ref{Off};
+    alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
+        0x4ea28484, // ADD V4.4S, V4.4S, V2.4S
+        0xf1000400, // SUBS X0, X0, #1
+        0x54ffffc1, // B.NE -8
+        Brk,
+    };
+    for (auto* m : {&ref, &jit})
+        m->Map(Pc, code.data(), 5);
+    for (const unsigned budget : {96, 39, 5, 2, 1}) {
+        for (auto* m : {&ref, &jit}) {
+            AArch64_RegWrite(m->cpu, 0, 100);
+            m->cpu->arm->v[4] = {UINT32_MAX, UINT64_MAX};
+            m->cpu->arm->v[2] = {0x100000011, 0x300000005};
+            m->Run(Pc, budget);
+        }
+        Compare(jit, ref);
+    }
+    CheckEmitted(jit.Compiled(Pc, code.data()), 3, 0, true);
+}
+
 void CheckFlagLiveness() {
     CheckIntegerSequence(
         {
@@ -201,9 +319,10 @@ void CheckIndirectBranches() {
     Machine ref{Off};
     alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{};
     code[0] = 0xb1000421; // ADDS X1, X1, #1
-    code[1] = 0xd63f03c0; // BLR X30
-    code[2] = 0x91000884; // ADD X4, X4, #2
-    code[3] = Brk;
+    code[1] = 0x6e221c20; // EOR V0.16B, V1.16B, V2.16B
+    code[2] = 0xd63f03c0; // BLR X30
+    code[3] = 0x91000884; // ADD X4, X4, #2
+    code[4] = Brk;
     code[16] = 0x91000484; // ADD X4, X4, #1
     code[17] = 0xd65f03c0; // RET
     code[32] = 0x91001084; // ADD X4, X4, #4
@@ -215,17 +334,21 @@ void CheckIndirectBranches() {
         for (auto* m : {&ref, &jit}) {
             AArch64_RegWrite(m->cpu, 1, UINT64_MAX);
             AArch64_RegWrite(m->cpu, 4, 0);
-            AArch64_RegWrite(m->cpu, 23, Pc + 8);
+            AArch64_RegWrite(m->cpu, 23, Pc + 12);
             AArch64_RegWrite(m->cpu, 30, Pc + 4 * word);
+            m->cpu->arm->v[0] = {};
+            m->cpu->arm->v[1] = {15, 10};
+            m->cpu->arm->v[2] = {3, 4};
             m->Run(Pc, 32);
             assert(X86_GetFaultVector(m->cpu) == 3);
         }
         Compare(jit, ref);
         assert(AArch64_RegRead(jit.cpu, 4) == (word == 16 ? 3 : 6));
-        assert(AArch64_RegRead(jit.cpu, 30) == Pc + 8);
+        assert(AArch64_RegRead(jit.cpu, 30) == Pc + 12);
+        assert(jit.cpu->arm->v[0].lo == 12 && jit.cpu->arm->v[0].hi == 14);
         CheckEmitted(jit.Compiled(Pc + 4 * word, code.data()), 2);
     }
-    CheckEmitted(jit.Compiled(Pc, code.data()), 2);
+    CheckEmitted(jit.Compiled(Pc, code.data()), 3);
 
     for (const auto invalid : {Pc + PageBytes, Pc + 65}) {
         for (auto* m : {&ref, &jit}) {
@@ -233,7 +356,7 @@ void CheckIndirectBranches() {
             AArch64_RegWrite(m->cpu, 30, invalid);
             m->Run(Pc, 32);
             assert(X86_GetFaultVector(m->cpu) != 3);
-            assert(AArch64_RegRead(m->cpu, 30) == Pc + 8);
+            assert(AArch64_RegRead(m->cpu, 30) == Pc + 12);
         }
         Compare(jit, ref);
     }
@@ -350,7 +473,7 @@ void CheckUnsupportedReplay() {
     Machine ref{Off};
     alignas(PageBytes) std::array<uint32_t, PageBytes / 4> code{
         0xb1000421, // ADDS X1, X1, #1
-        0x9a1f0025, // ADC X5, X1, XZR (interpreter)
+        0xd53b4205, // MRS X5, NZCV (interpreter)
         0xf1000400, // SUBS X0, X0, #1
         0x910004c6, // ADD X6, X6, #1
         Brk,
@@ -362,7 +485,7 @@ void CheckUnsupportedReplay() {
             AArch64_RegWrite(m->cpu, 1, input);
             m->cpu->arm->nzcv = Negative;
             m->Run(Pc, 16);
-            assert(AArch64_RegRead(m->cpu, 5) == (input == UINT64_MAX ? 1 : 6));
+            assert(AArch64_RegRead(m->cpu, 5) == (input == UINT64_MAX ? Carry | Zero : 0));
         }
         Compare(jit, ref);
     }
@@ -617,6 +740,8 @@ int main() {
     CheckIndirectBranches();
     CheckIntegerInstructions();
     CheckFlagLiveness();
+    CheckVectorInstructions();
+    CheckVectorSelfLoop();
     CheckBudgetAndInvalidation();
     CheckCachedSelfLoop();
     CheckUnsupportedReplay();

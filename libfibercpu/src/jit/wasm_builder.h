@@ -361,6 +361,7 @@ public:
     void I32TruncSatF64S() { code_.Op(Opcode::I32TruncSatF64S); }
 
     // SIMD128
+    void SimdOp(Opcode opcode) { code_.Op(opcode); }
     void V128Load(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load, align, offset); }
     void V128Load64Splat(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Load64Splat, align, offset); }
     void V128Store(uint32_t offset = 0, uint32_t align = 0) { MemOp(Opcode::V128Store, align, offset); }
