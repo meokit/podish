@@ -531,7 +531,12 @@ bool VectorMultiplyByElement() {
         {0x4f9f9820,
          SingleInput,
          {0, 0x000000003f000000},
-         {0x40000000bf800000, 0xc08000003f000000}}, // fmul v0.4s, v1.4s, v31.s[2]
+         {0x40000000bf800000, 0xc08000003f000000}},                          // fmul v0.4s, v1.4s, v31.s[2]
+        {0x5fa29820, SingleInput, {0, 0x4000000000000000}, {0xc0800000, 0}}, // fmul s0, s1, v2.s[3]
+        {0x5fc29820,
+         {0x4000000000000000, 0x4010000000000000},
+         {0, 0x3fe0000000000000},
+         {0x3ff0000000000000, 0}}, // fmul d0, d1, v2.d[1]
         {0x4f829020,
          SingleInput,
          {0x7f800001, 0},
@@ -566,7 +571,7 @@ bool VectorMultiplyByElement() {
                 state.fpcr != test.fpcr || state.fpsr != (FPDivZero | test.fpsr))
                 return false;
         }
-        for (const uint32_t word : {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x5fc29000u, 0x6fc29000u}) {
+        for (const uint32_t word : {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x1f829000u, 0x5fe29000u, 0x6fc29000u}) {
             backing.Code(Base, {word});
             State state{};
             state.pc = Base;

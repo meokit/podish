@@ -95,8 +95,10 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
     if ((word & 0x9f3e0c00) == 0x0e300800) return VectorFamily::Reduction;
     if ((word & 0xfffffc00) == 0x5ef1b800) return VectorFamily::PairAdd;
     if ((word & 0xffbffc00) == 0x7e30d800) return VectorFamily::PairFloatAdd;
-    // FMUL by element, vector single/double precision. Double precision requires Q=1 and L=0.
-    if ((word & 0xbf80f400) == 0x0f809000 && (!Field(word, 22, 1) || (Field(word, 30, 1) && !Field(word, 21, 1))))
+    // Indexed FMUL, single/double precision. Double precision requires Q=1 and L=0; scalar requires Q=1.
+    const bool q = Field(word, 30, 1);
+    if ((word & 0xaf80f400) == 0x0f809000 && (q || !Field(word, 28, 1)) &&
+        (!Field(word, 22, 1) || (q && !Field(word, 21, 1))))
         return VectorFamily::MulByElement;
     const auto element_size = Field(word, 22, 2);
     if ((word & 0xbf00f400) == 0x0f008000 && (element_size == 1 || element_size == 2))

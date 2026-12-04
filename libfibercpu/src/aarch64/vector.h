@@ -1032,7 +1032,7 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
         const auto factor = Element(state.v[rm], width, lane);
         const auto source = state.v[op.rn];
         Vector128 result{};
-        const unsigned lanes = (q ? 128 : 64) / width;
+        const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
         for (unsigned i = 0; i < lanes; ++i) {
             const auto value = Element(source, width, i);
             const auto product =
