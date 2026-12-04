@@ -1783,7 +1783,8 @@ internal class Program
         }
 
         var waylandDisplayState = enableWaylandServer
-            ? new WaylandDisplayServerState(ProgramLoggerFactory, waylandDesktopOptions, enableGles)
+            ? new WaylandDisplayServerState(ProgramLoggerFactory, waylandDesktopOptions, enableGles,
+                OperatingSystem.IsMacOS() ? venusRendererPath : null)
             : null;
         var waylandIngressBridge = enableWaylandServer ? new WaylandDisplayIngressBridge() : null;
         var framebuffer = fbdevSize is DisplaySize size ? new FramebufferDevice(size.Width, size.Height) : null;
@@ -1973,7 +1974,8 @@ internal class Program
                 waylandDisplayState != null,
                 waylandDesktopOptions,
                 enableGpuBuffers: waylandDisplayState?.GuestTextures != null,
-                scale120: waylandDisplayState?.Scale120 ?? 120);
+                scale120: waylandDisplayState?.Scale120 ?? 120,
+                enableVenusPrime: waylandDisplayState?.UsesVulkan == true);
             var waylandRuntime = registry.Spawn(waylandDaemon, parentPid: ownerPid, uts: uts);
             Logger.LogInformation("Registered Podish virtual Wayland daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
                 waylandRuntime.Process.TGID, ownerPid, waylandDaemon.UnixPath);

@@ -5,6 +5,7 @@ using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Podish.Cli.Display;
 using Podish.Core.Graphics;
+using Podish.Core.Native;
 using Podish.Display;
 using Podish.Wayland;
 using SkiaSharp;
@@ -19,13 +20,14 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     private readonly Dictionary<ulong, SurfaceTextureState> _surfaces = [];
     private readonly WaylandUiTheme _theme;
     private readonly bool _enableGles;
+    private readonly string? _venusRendererPath;
     private readonly List<ulong> _zOrder = [];
     private SdlDisplayBackend? _backend;
     private readonly Dictionary<(WaylandSceneHitKind Kind, WaylandColor Color, WaylandButtonBitmap? Bitmap), IDisplayTexture> _buttonIcons = [];
     private WaylandSceneHit _hoveredDecoration;
     private WaylandSceneHit _pressedDecoration;
     private SdlDisplayOutput? _output;
-    private AngleDisplayRenderer? _renderer;
+    private IWindowSceneRenderer? _renderer;
     private ulong _sceneFrameSequence;
     private ulong _scanoutFrameSequence;
     private SKTypeface? _titleTypeface;
@@ -34,19 +36,31 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     private DisplaySize _lastPreviewSizeRequest;
 
     public WaylandSdlDisplayHost(ILoggerFactory loggerFactory, WaylandDesktopOptions desktopOptions,
-        bool enableGles)
+        bool enableGles, string? venusRendererPath)
     {
         _loggerFactory = loggerFactory;
         _desktopOptions = desktopOptions;
         _enableGles = enableGles;
+        _venusRendererPath = venusRendererPath;
         _theme = desktopOptions.Theme;
         _logger = loggerFactory.CreateLogger<WaylandSdlDisplayHost>();
     }
 
     public bool IsClosed => _output?.IsClosed ?? false;
-    internal KmsEglOutput? GuestTextures => _renderer?.GuestTextures;
-    internal bool HasPendingGpuUploads => _renderer?.HasPendingUploads == true;
-    internal bool CanImportGpuBuffer(DrmScanoutBuffer buffer) => _renderer?.CanImport(buffer) == true;
+    internal bool UsesVulkan => _venusRendererPath != null;
+    internal KmsEglOutput? GuestTextures => (_renderer as AngleDisplayRenderer)?.GuestTextures;
+    internal bool HasPendingGpuUploads => _renderer switch
+    {
+        DesktopVulkanRenderer vulkan => vulkan.HasPendingUploads,
+        AngleDisplayRenderer angle => angle.HasPendingUploads,
+        _ => false
+    };
+    internal bool CanImportGpuBuffer(DrmScanoutBuffer buffer) => _renderer switch
+    {
+        DesktopVulkanRenderer => buffer is VenusScanoutBuffer,
+        AngleDisplayRenderer angle => angle.CanImport(buffer),
+        _ => false
+    };
     internal VirtualDrmScanout? Scanout { get; private set; }
     internal uint Scale120 { get; private set; } = 120;
 
@@ -85,7 +99,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         var output = _backend.CreateEglOutput(new DisplayOutputOptions(
             _desktopOptions.Width,
             _desktopOptions.Height,
-            "Podish Wayland (Virtual KMS)",
+            UsesVulkan ? "Podish Wayland (Vulkan)" : "Podish Wayland (Virtual KMS)",
             DisplayVSyncMode.Disabled,
             AllowHighDpi: true,
             Resizable: false,
@@ -94,15 +108,22 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         var pixels = output.GetPixelSize();
         double displayScale = Math.Min((double)pixels.Width / output.Width, (double)pixels.Height / output.Height);
         Scale120 = ResolveOutputScale(displayScale, _desktopOptions.Width, _desktopOptions.Height);
-        Scanout = new VirtualDrmScanout(ToPixels(_desktopOptions.Width), ToPixels(_desktopOptions.Height));
         FitPreviewToScanout();
-        output.ResizeNativeEglWindow();
-        _renderer = AngleDisplayRenderer.Create(output.KmsWindow, Scanout,
-            new DisplaySize(_desktopOptions.Width, _desktopOptions.Height), _enableGles, _logger);
+        var logical = new DisplaySize(_desktopOptions.Width, _desktopOptions.Height);
+        if (_venusRendererPath is { } rendererPath)
+            _renderer = DesktopVulkanRenderer.CreateFromLibrary(rendererPath, output.KmsWindow.Handle, logical,
+                output.GetPixelSize(), _logger);
+        else
+        {
+            Scanout = new VirtualDrmScanout(ToPixels(logical.Width), ToPixels(logical.Height));
+            output.ResizeNativeEglWindow();
+            _renderer = AngleDisplayRenderer.Create(output.KmsWindow, Scanout, logical, _enableGles, _logger);
+        }
         _output.StopTextInput();
         output.Show();
-        _logger.LogInformation("Wayland desktop {Width}x{Height} logical, {PixelWidth}x{PixelHeight} scanout, scale={Scale}/120",
-            _desktopOptions.Width, _desktopOptions.Height, Scanout.Width, Scanout.Height, Scale120);
+        pixels = Scanout is { } scanout ? new DisplaySize(scanout.Width, scanout.Height) : output.GetPixelSize();
+        _logger.LogInformation("Wayland desktop {Width}x{Height} logical, {PixelWidth}x{PixelHeight} output, scale={Scale}/120",
+            logical.Width, logical.Height, pixels.Width, pixels.Height, Scale120);
     }
 
     internal static uint ResolveOutputScale(double displayScale, int width, int height, string? scaleOverride = null)
@@ -131,7 +152,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
             return;
 
         var window = new DisplaySize(output.Width, output.Height);
-        var scanout = new DisplaySize(Scanout!.Width, Scanout.Height);
+        var scanout = new DisplaySize(ToPixels(_desktopOptions.Width), ToPixels(_desktopOptions.Height));
         var requested = PixelMatchedWindowSize(window, drawable, scanout);
         if (requested == window || requested == _lastPreviewSizeRequest)
             return;
@@ -227,7 +248,10 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         if (dirty)
             RefreshTextInputRectangle();
 
-        _renderer!.TakeCompletedUploads(consumedLeases);
+        if (_renderer is DesktopVulkanRenderer vulkan)
+            vulkan.TakeCompletedUploads(consumedLeases);
+        else
+            ((AngleDisplayRenderer)_renderer!).TakeCompletedUploads(consumedLeases);
 
         return dirty;
     }
@@ -258,8 +282,24 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
 
         while (_output.TryDequeueResize(out _)) { }
         FitPreviewToScanout();
-        _output.ResizeNativeEglWindow();
+        if (_renderer is DesktopVulkanRenderer vulkan)
+            vulkan.Resize(new DisplaySize(_desktopOptions.Width, _desktopOptions.Height), _output.GetPixelSize());
+        else
+            _output.ResizeNativeEglWindow();
         RefreshTextInputRectangle();
+        return true;
+    }
+
+    public bool TryPresentVulkanFrame(out uint timestamp, out ulong frameSequence)
+    {
+        var renderer = (DesktopVulkanRenderer)_renderer!;
+        timestamp = 0;
+        frameSequence = _sceneFrameSequence;
+        if (!renderer.BeginScene())
+            return false;
+        DrawScene();
+        renderer.EndScene();
+        timestamp = unchecked((uint)Environment.TickCount64);
         return true;
     }
 
@@ -273,9 +313,10 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
 
     private void CaptureScanoutFrame(DrmScanoutBuffer buffer)
     {
-        _renderer!.BeginScene(buffer);
+        var renderer = (AngleDisplayRenderer)_renderer!;
+        renderer.BeginScene(buffer);
         DrawScene();
-        _renderer.EndScene();
+        renderer.EndScene();
     }
 
     public bool TryPresentScanout(out uint timestamp, out ulong frameSequence)
@@ -339,19 +380,21 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
 
     private bool UpsertGpuSurface(ulong sceneSurfaceId, WaylandGpuFrame frame, WaylandSurfaceBounds bounds)
     {
-        var format = frame.Buffer.PrimeFormat == 0x34325241 ? DisplayPixelFormat.Argb8888 : DisplayPixelFormat.Xrgb8888;
+        var format = frame.Buffer.PrimeFormat is DrmScanoutBuffer.Argb8888 or DrmScanoutBuffer.Abgr8888
+            ? DisplayPixelFormat.Argb8888
+            : DisplayPixelFormat.Xrgb8888;
         int width = (int)frame.Buffer.Width, height = (int)frame.Buffer.Height;
         var state = EnsureSurfaceState(sceneSurfaceId);
-        bool reuse = state.Texture != null && state.Width == width && state.Height == height && state.Format == format;
-        var texture = reuse ? state.Texture! : _renderer!.CreateTexture(new DisplayTextureDescriptor(width, height, format));
-        if (!_renderer!.UploadGpuBuffer(texture, frame.Buffer, frame.YInverted, frame.LeaseToken))
+        var descriptor = new DisplayTextureDescriptor(width, height, format);
+        var texture = _renderer is DesktopVulkanRenderer vulkan
+            ? vulkan.ImportTexture(frame, descriptor)
+            : UploadAngleGpuBuffer(state, frame, descriptor);
+        if (texture == null)
         {
-            if (!reuse)
-                texture.Dispose();
             _logger.LogWarning("Could not import the GPU buffer for Wayland surface {Surface}", sceneSurfaceId);
             return false;
         }
-        if (!reuse)
+        if (!ReferenceEquals(texture, state.Texture))
         {
             state.Texture?.Dispose();
             state.Texture = texture;
@@ -359,10 +402,25 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
             state.Height = height;
             state.Format = format;
         }
+        state.UsesImportedTexture = UsesVulkan;
         PlacePresentedSurface(sceneSurfaceId, state, bounds);
         state.Mapping = frame.Mapping;
         _logger.LogDebug("Composited a Wayland GPU buffer {Width}x{Height}", frame.Buffer.Width, frame.Buffer.Height);
         return true;
+    }
+
+    private IDisplayTexture? UploadAngleGpuBuffer(SurfaceTextureState state, WaylandGpuFrame frame,
+        DisplayTextureDescriptor descriptor)
+    {
+        var angle = (AngleDisplayRenderer)_renderer!;
+        bool reuse = state.Texture != null && state.Width == descriptor.Width && state.Height == descriptor.Height &&
+            state.Format == descriptor.Format;
+        var texture = reuse ? state.Texture! : angle.CreateTexture(descriptor);
+        if (angle.UploadGpuBuffer(texture, frame.Buffer, frame.YInverted, frame.LeaseToken))
+            return texture;
+        if (!reuse)
+            texture.Dispose();
+        return null;
     }
 
     private void PlacePresentedSurface(ulong sceneSurfaceId, SurfaceTextureState state, WaylandSurfaceBounds bounds)
@@ -458,6 +516,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         EnsureStarted();
         if (_surfaces.TryGetValue(sceneSurfaceId, out var existing) &&
             existing.Texture != null &&
+            !existing.UsesImportedTexture &&
             existing.Width == width &&
             existing.Height == height &&
             existing.Format == format)
@@ -466,6 +525,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         var state = EnsureSurfaceState(sceneSurfaceId);
         state.Texture?.Dispose();
         state.Texture = _renderer!.CreateTexture(new DisplayTextureDescriptor(width, height, format));
+        state.UsesImportedTexture = false;
         state.Width = width;
         state.Height = height;
         state.Format = format;
@@ -933,6 +993,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
 
     private sealed class SurfaceTextureState(IDisplayTexture? texture, int width, int height, DisplayPixelFormat format)
     {
+        public bool UsesImportedTexture { get; set; }
         public IDisplayTexture? Texture { get; set; } = texture;
         public IDisplayTexture? TitleTexture { get; set; }
         public IDisplayTexture? ApplicationIconTexture { get; set; }

@@ -24,7 +24,8 @@ internal sealed class PodishWaylandVirtualDaemon : IVirtualDaemon
         IWaylandFramePresenter? framePresenter = null,
         WaylandDisplayIngressBridge? displayIngressBridge = null,
         bool enableHostDisplay = true,
-        WaylandDesktopOptions? desktopOptions = null, bool enableGpuBuffers = false, uint scale120 = 120)
+        WaylandDesktopOptions? desktopOptions = null, bool enableGpuBuffers = false, uint scale120 = 120,
+        bool enableVenusPrime = false)
     {
         UnixPath = unixPath;
         _ownerPid = ownerPid;
@@ -39,7 +40,9 @@ internal sealed class PodishWaylandVirtualDaemon : IVirtualDaemon
             "WL-1",
             "Podish Virtual Output",
             "Podish",
-            "Virtual KMS") { Scale120 = scale120 }, _logger, appId => _applicationIcons?.Resolve(appId), enableGpuBuffers);
+            enableVenusPrime ? "Vulkan" : "Virtual KMS") { Scale120 = scale120 }, _logger,
+            appId => _applicationIcons?.Resolve(appId), enableGpuBuffers,
+            enableExplicitSync: enableVenusPrime, enableVenusPrime: enableVenusPrime);
     }
 
     public string Name => "podish-wayland";

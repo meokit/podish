@@ -3,17 +3,21 @@ using Podish.Wayland;
 
 namespace Podish.Core.Native;
 
-internal interface IDesktopSceneRenderer : IDisposable
+internal interface IWindowSceneRenderer : IDisposable
 {
-    void Resize(DisplaySize logicalSize, DisplaySize pixelSize);
     DisplayRect GetPixelBounds(DisplayRect logical);
     IDisplayTexture CreateTexture(DisplayTextureDescriptor descriptor, bool nearest = false);
     void FillRect(DisplayRect rect, DisplayColor color);
     void DrawChrome(DisplayRect bounds, DisplayColor border, DisplayColor title, int radius, int inset, int titleHeight);
-    void DrawRoundedRect(DisplayRect rect, DisplayColor color, float radiusLogical);
-    void DrawVectorIcon(DisplayRect rect, int iconKind, DisplayColor color);
     void Blit(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null);
     void BlitPixels(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null);
+}
+
+internal interface IDesktopSceneRenderer : IWindowSceneRenderer
+{
+    void Resize(DisplaySize logicalSize, DisplaySize pixelSize);
+    void DrawRoundedRect(DisplayRect rect, DisplayColor color, float radiusLogical);
+    void DrawVectorIcon(DisplayRect rect, int iconKind, DisplayColor color);
     void BlitRounded(IDisplayTexture texture, DisplayRect destination, float radiusLogical, float alpha = 1f,
         WaylandSurfaceMapping? mapping = null);
 }

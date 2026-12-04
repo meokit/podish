@@ -3,13 +3,14 @@ using System.Text;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Podish.Core.Graphics;
+using Podish.Core.Native;
 using Podish.Display;
 using Podish.Wayland;
 
 namespace Podish.Cli.Display;
 
 /// <summary>Composes into an offscreen GLES3 framebuffer and previews completed virtual KMS flips.</summary>
-internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
+internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
 {
     private const uint Texture2D = 0x0DE1, Rgba = 0x1908, Rgba8 = 0x8058, UnsignedByte = 0x1401;
     private const uint Framebuffer = 0x8D40, ColorAttachment0 = 0x8CE0, FramebufferComplete = 0x8CD5;
@@ -185,7 +186,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         return true;
     }
 
-    internal void DrawChrome(DisplayRect bounds, DisplayColor border, DisplayColor title, int radius, int inset, int titleHeight)
+    public void DrawChrome(DisplayRect bounds, DisplayColor border, DisplayColor title, int radius, int inset, int titleHeight)
     {
         var pixels = GetPixelBounds(bounds);
         var titlePixels = GetPixelBounds(new DisplayRect(bounds.X + inset, bounds.Y, bounds.Width - 2 * inset, titleHeight));
@@ -196,7 +197,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         Draw(4, pixels);
     }
 
-    internal void FillRect(DisplayRect rect, DisplayColor color)
+    public void FillRect(DisplayRect rect, DisplayColor color)
     {
         SetColor(_color, color);
         Draw(0, GetPixelBounds(rect));
@@ -208,10 +209,10 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         _glUniform4f(uniform, color.R / 255f * alpha, color.G / 255f * alpha, color.B / 255f * alpha, alpha);
     }
 
-    internal void Blit(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null)
+    public void Blit(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null)
         => BlitPixels(texture, GetPixelBounds(destination), mapping);
 
-    internal void BlitPixels(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null)
+    public void BlitPixels(IDisplayTexture texture, DisplayRect destination, WaylandSurfaceMapping? mapping = null)
     {
         var image = (Texture)texture;
         var sample = mapping ?? new WaylandSurfaceMapping(0, 0, 0, 0, 1, 0, 0, 1);
@@ -222,7 +223,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         Draw(image.NativeRgba ? mode + 4 : mode, destination);
     }
 
-    internal DisplayRect GetPixelBounds(DisplayRect logical) => GetPixelBounds(logical, _logicalSize, _size);
+    public DisplayRect GetPixelBounds(DisplayRect logical) => GetPixelBounds(logical, _logicalSize, _size);
 
     internal static DisplayRect GetPixelBounds(DisplayRect bounds, DisplaySize logical, DisplaySize pixels)
     {
@@ -244,7 +245,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IDisposable
         _glDrawArrays(0x0005 /* GL_TRIANGLE_STRIP */, 0, 4);
     }
 
-    internal IDisplayTexture CreateTexture(DisplayTextureDescriptor descriptor, bool nearest = false) =>
+    public IDisplayTexture CreateTexture(DisplayTextureDescriptor descriptor, bool nearest = false) =>
         new Texture(this, AllocateTexture(descriptor.Width, descriptor.Height, nearest), descriptor);
 
     private uint AllocateTexture(int width, int height, bool nearest = false)

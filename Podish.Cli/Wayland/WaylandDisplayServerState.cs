@@ -25,12 +25,12 @@ internal sealed class WaylandDisplayServerState : IDisposable
     private bool _disposed;
 
     public WaylandDisplayServerState(ILoggerFactory loggerFactory, WaylandDesktopOptions desktopOptions,
-        bool enableGles)
+        bool enableGles, string? venusRendererPath)
     {
         LoggerFactory = loggerFactory;
         Logger = loggerFactory.CreateLogger<WaylandDisplayServerState>();
         DesktopOptions = desktopOptions;
-        _host = new WaylandSdlDisplayHost(loggerFactory, desktopOptions, enableGles);
+        _host = new WaylandSdlDisplayHost(loggerFactory, desktopOptions, enableGles, venusRendererPath);
         Presenter = new WaylandSdlFramePresenter(
             desktopOptions,
             EnqueueCommand,
@@ -44,16 +44,18 @@ internal sealed class WaylandDisplayServerState : IDisposable
     internal KmsEglOutput? GuestTextures => _host.GuestTextures;
     internal VirtualDrmScanout? Scanout => _host.Scanout;
     internal uint Scale120 => _host.Scale120;
+    internal bool UsesVulkan => _host.UsesVulkan;
 
     public void Start()
     {
         _host.Start();
-        Scanout!.FrameReady += Wake;
+        if (Scanout is { } scanout)
+            scanout.FrameReady += Wake;
     }
 
     public void RunMainLoop(Task runtimeTask, WaylandDisplayIngressBridge ingressBridge)
     {
-        bool scanoutDirty = true;
+        bool needsFrame = true;
         while (!runtimeTask.IsCompleted)
         {
             bool dirty = DrainCommands(out List<ulong> consumed);
@@ -80,15 +82,25 @@ internal sealed class WaylandDisplayServerState : IDisposable
                 break;
             }
 
-            if (_host.TryPresentScanout(out uint timestamp, out ulong frameSequence))
+            needsFrame |= dirty || outputResized;
+            if (UsesVulkan)
             {
-                ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.VSyncTick,
-                    Timestamp: timestamp, FrameSequence: frameSequence));
+                if (needsFrame && _host.TryPresentVulkanFrame(out uint timestamp, out ulong frameSequence))
+                {
+                    ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.VSyncTick,
+                        Timestamp: timestamp, FrameSequence: frameSequence));
+                    needsFrame = false;
+                }
             }
+            else
+            {
+                if (_host.TryPresentScanout(out uint timestamp, out ulong frameSequence))
+                    ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.VSyncTick,
+                        Timestamp: timestamp, FrameSequence: frameSequence));
 
-            scanoutDirty |= dirty || outputResized;
-            if (scanoutDirty && _host.TryQueueScanoutFrame())
-                scanoutDirty = false;
+                if (needsFrame && _host.TryQueueScanoutFrame())
+                    needsFrame = false;
+            }
 
             // SDL events still need a poll, while scene and vblank notifications wake immediately.
             _wake.WaitOne(_host.HasPendingGpuUploads ? 1 : 8);
