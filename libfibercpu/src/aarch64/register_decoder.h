@@ -87,7 +87,9 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
             case 23:
             case 24:
             case 25:
+            case 26:
             case 27:
+            case 28:
             case 29:
             case 31:
                 return VectorFamily::MiscFloat;

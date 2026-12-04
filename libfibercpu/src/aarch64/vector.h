@@ -466,8 +466,12 @@ FIBERCPU_FORCE_INLINE bool VectorMisc(State& state, const DecodedInstruction& op
                     value &= ~FPBits(width).sign;
             } else if (operation == 31 && size >= 2 && u && !scalar) {
                 value = FPArithmetic(state, width, FPOp::Sqrt, value, 0, 0, Nearest, false);
-            } else if (operation == 27 && size >= 2) {
-                value = FPToInt(state, width, value, width, u, 0, TowardZero);
+            } else if (operation >= 26 && operation <= 28) {
+                if (operation == 28 && size >= 2) return false;
+                const auto rounding = operation == 26   ? (size >= 2 ? PlusInf : Nearest)
+                                      : operation == 27 ? (size >= 2 ? TowardZero : MinusInf)
+                                                        : NearestAway;
+                value = FPToInt(state, width, value, width, u, 0, rounding);
             } else if (operation == 29 && size < 2) {
                 value = IntToFP(state, width, value, width, u, 0);
             } else {

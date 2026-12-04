@@ -476,6 +476,13 @@ bool VectorLaneBoundaries() {
         {0x6e218820, {0xc020000040200000, 0}, {}, 0xc040000040400000, 0},
         {0x6e219820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 16},
         {0x6ea19820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 0},
+        // Float-to-integer conversions use the instruction's rounding mode and saturate invalid lanes.
+        {0x6e21a820, {0xbf000000bfc00000, 0x402000003fc00000}, {}, 0, 17, 0x0000000200000002},
+        {0x4ea1a820, {0x40200000c0200000, 0}, {}, 0x00000003fffffffe, 16},
+        {0x4e21b820, {0x40200000c0200000, 0}, {}, 0x00000002fffffffd, 16},
+        {0x4e21c820, {0x40200000c0200000, 0}, {}, 0x00000003fffffffd, 16},
+        {0x6e61a820, {0x4004000000000000, 0x400c000000000000}, {}, 2, 16, 4},
+        {0x7e21a820, {0xffffffff3fc00000, UINT64_MAX}, {}, 2, 16},
         // FCVTL/FCVTN use FP conversion rules and select or preserve the correct register half.
         {0x0e617820, {0xc00000003fc00000, UINT64_MAX}, {}, 0x3ff8000000000000, 0, 0xc000000000000000},
         {0x4e617820, {UINT64_MAX, 0x7f80000180000000}, {}, 0x8000000000000000, 1, 0x7ff8000020000000},
