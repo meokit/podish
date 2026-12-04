@@ -456,6 +456,14 @@ bool VectorLaneBoundaries() {
         // SHLL takes the low half; SHLL2 takes the high half.
         {0x2ea13820, {0x0123456789abcdef, UINT64_MAX}, {}, 0x89abcdef00000000, 0, 0x0123456700000000},
         {0x6e613820, {UINT64_MAX, 0x4444333322221111}, {}, 0x2222000011110000, 0, 0x4444000033330000},
+        // Indexed integer MUL reads the selected lane and truncates each result to the lane width.
+        {0x0fa28020, {0x00000002ffffffff, UINT64_MAX}, {0x0000000300000000, 0}, 0x00000006fffffffd, 0},
+        {0x4f728820,
+         {0x0004000300020001, 0x0008000700060005},
+         {0, 0x0003000000000000},
+         0x000c000900060003,
+         0,
+         0x001800150012000f},
         // TBX wraps the table registers from v31 to v0, also the destination.
         {0x0e0233e0, {}, {0x1403ff201f100f00, 0}, 0xa413a5a4e7a01f10, 0},
     };

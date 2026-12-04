@@ -982,16 +982,23 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
             FPArithmetic(state, width, FPOp::Add, Element(a, width, 0), Element(a, width, 1), 0, Nearest, false), 0};
         valid = true;
     } else if constexpr (family == VectorFamily::MulByElement) {
-        const unsigned width = (size & 1) ? 64 : 32;
+        const bool floating = Field(word, 12, 1);
+        const unsigned width = floating ? ((size & 1) ? 64 : 32) : 8u << size;
         const auto h = Field(word, 11, 1);
-        const auto lane = width == 64 ? h : (h << 1) | Field(word, 21, 1);
-        const auto factor = Element(state.v[op.rm], width, lane);
+        auto lane = width == 64 ? h : (h << 1) | Field(word, 21, 1);
+        auto rm = op.rm;
+        if (!floating && width == 16) {
+            lane = (lane << 1) | (rm >> 4);
+            rm &= 15;
+        }
+        const auto factor = Element(state.v[rm], width, lane);
         const auto source = state.v[op.rn];
         Vector128 result{};
         const unsigned lanes = (q ? 128 : 64) / width;
         for (unsigned i = 0; i < lanes; ++i) {
+            const auto value = Element(source, width, i);
             const auto product =
-                FPArithmetic(state, width, FPOp::Mul, Element(source, width, i), factor, 0, Nearest, false);
+                floating ? FPArithmetic(state, width, FPOp::Mul, value, factor, 0, Nearest, false) : value * factor;
             SetElement(result, width, i, product);
         }
         state.v[op.rd] = result;
