@@ -1,0 +1,92 @@
+diff --git a/src/libANGLE/renderer/wgpu/UtilsWgpu.cpp b/src/libANGLE/renderer/wgpu/UtilsWgpu.cpp
+index e0663c3..9209906 100644
+--- a/src/libANGLE/renderer/wgpu/UtilsWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/UtilsWgpu.cpp
+@@ -146,9 +146,13 @@ webgpu::ShaderModuleHandle UtilsWgpu::getBlitShaderModule(ContextWgpu *context,
+     std::stringstream ss;
+
+     const angle::Format &dstFormat = angle::Format::Get(key.dstActualFormatID);
++    const bool multisampled        = key.srcSamples > 1;
++    const bool integerSource =
++        key.srcComponentType == GL_INT || key.srcComponentType == GL_UNSIGNED_INT;
+
+     ss << kVertexMain;
+-    ss << "@group(0) @binding(0)\n var t_source: texture_2d<"
++    ss << "@group(0) @binding(0)\n var t_source: "
++       << (multisampled ? "texture_multisampled_2d<" : "texture_2d<")
+        << GetWgslTextureComponentTypeFromGlComponent(key.srcComponentType) << ">;\n";
+     ss << "@group(0) @binding(1)\n var t_sampler: sampler;\n";
+
+@@ -157,7 +161,19 @@ webgpu::ShaderModuleHandle UtilsWgpu::getBlitShaderModule(ContextWgpu *context,
+           "vec4<"
+        << GetWgslTextureComponentTypeFromFormat(dstFormat) << "> {\n";
+
+-    if (key.srcComponentType != GL_INT && key.srcComponentType != GL_UNSIGNED_INT)
++    if (multisampled)
++    {
++        ss << "    let texel = vec2<i32>(floor(in.texCoord));\n";
++        ss << "    var srcValue = textureLoad(t_source, texel, 0);\n";
++        if (!integerSource)
++        {
++            ss << "    for (var i = 1; i < " << key.srcSamples << "; i++) {\n"
++               << "        srcValue += textureLoad(t_source, texel, i);\n"
++               << "    }\n"
++               << "    srcValue /= f32(" << key.srcSamples << ");\n";
++        }
++    }
++    else if (!integerSource)
+     {
+         ss << "    var srcValue = textureSample(t_source, t_sampler, in.texCoord);\n";
+     }
+@@ -170,7 +186,7 @@ webgpu::ShaderModuleHandle UtilsWgpu::getBlitShaderModule(ContextWgpu *context,
+     ss << "    var out_a = srcValue.a;\n";
+     if (!key.dstIntentedFormatHasAlphaBits)
+     {
+-        ss << "    out_a = 1.0;\n";
++        ss << "    out_a = 1;\n";
+     }
+     ss << "    return vec4<" << GetWgslTextureComponentTypeFromFormat(dstFormat)
+        << ">(out_rgb, out_a);\n";
+@@ -285,6 +301,7 @@ angle::Result UtilsWgpu::getBlitPipeline(ContextWgpu *context,
+                                          WgpuPipelineOp op,
+                                          GLenum srcComponentType,
+                                          angle::FormatID dstFormatID,
++                                         uint32_t srcSamples,
+                                          const webgpu::ShaderModuleHandle &shader,
+                                          CachedPipeline *cachedPipelineOut,
+                                          uint8_t stencilWriteMask)
+@@ -295,6 +312,12 @@ angle::Result UtilsWgpu::getBlitPipeline(ContextWgpu *context,
+     bglEntries[0].visibility               = WGPUShaderStage_Fragment;
+     bglEntries[0].texture.viewDimension    = WGPUTextureViewDimension_2D;
+     bglEntries[0].texture.sampleType       = GetWgpuTextureSampleType(srcComponentType);
++    bglEntries[0].texture.multisampled     = srcSamples > 1;
++    if (bglEntries[0].texture.multisampled &&
++        bglEntries[0].texture.sampleType == WGPUTextureSampleType_Float)
++    {
++        bglEntries[0].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
++    }
+
+     bglEntries[1].binding      = 1;
+     bglEntries[1].visibility   = WGPUShaderStage_Fragment;
+@@ -617,7 +640,8 @@ angle::Result UtilsWgpu::blit(ContextWgpu *context,
+         webgpu::ShaderModuleHandle shaderModule = getBlitShaderModule(context, key);
+         CachedPipeline newCachedPipeline;
+         ANGLE_TRY(getBlitPipeline(context, key.op, key.srcComponentType, key.dstActualFormatID,
+-                                  shaderModule, &newCachedPipeline, key.stencilWriteMask));
++                                  key.srcSamples, shaderModule, &newCachedPipeline,
++                                  key.stencilWriteMask));
+         std::pair<BlitPipelineCache::iterator, bool> inserted =
+             mBlitPipelineCache.emplace(key, std::move(newCachedPipeline));
+         cachedPipeline = &inserted.first->second;
+diff --git a/src/libANGLE/renderer/wgpu/UtilsWgpu.h b/src/libANGLE/renderer/wgpu/UtilsWgpu.h
+index bc722cb..67130bd 100644
+--- a/src/libANGLE/renderer/wgpu/UtilsWgpu.h
++++ b/src/libANGLE/renderer/wgpu/UtilsWgpu.h
+@@ -179,6 +179,7 @@ class UtilsWgpu : angle::NonCopyable
+                                   WgpuPipelineOp op,
+                                   GLenum srcComponentType,
+                                   angle::FormatID dstFormatID,
++                                  uint32_t srcSamples,
+                                   const webgpu::ShaderModuleHandle &shader,
+                                   CachedPipeline *cachedPipelineOut,
+                                   uint8_t stencilWriteMask);
