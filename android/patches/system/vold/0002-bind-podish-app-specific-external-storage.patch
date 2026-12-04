@@ -1,0 +1,121 @@
+diff --git a/VolumeManager.cpp b/VolumeManager.cpp
+index a7d39c1..d1424a7 100644
+--- a/VolumeManager.cpp
++++ b/VolumeManager.cpp
+@@ -1001,4 +1001,47 @@ int VolumeManager::ensureAppDirsCreated(const std::vector<std::string>& paths, i
+ }
+
++static int PreparePodishAppDir(const std::string& path, const std::string& root, uid_t appUid,
++                               bool fixupExistingOnly) {
++    const std::string prefix = root + "/Android/";
++    if (!StartsWith(path, prefix)) return -EINVAL;
++
++    std::string relativePath = path.substr(prefix.size());
++    if (!relativePath.empty() && relativePath.back() == '/') relativePath.pop_back();
++    const auto components = android::base::Split(relativePath, "/");
++    if (components.size() < 2 ||
++        (components[0] != "data" && components[0] != "media" && components[0] != "obb")) {
++        return -EINVAL;
++    }
++    for (const auto& component : components) {
++        if (component.empty() || component == "." || component == "..") return -EINVAL;
++    }
++
++    constexpr int openFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
++    android::base::unique_fd dir(open((prefix + components.front()).c_str(), openFlags));
++    if (!dir.ok()) return -errno;
++
++    // Resolve each level relative to its parent. An app can create symlinks
++    // within its own tree while vold is preparing a directory.
++    for (size_t idx = 1; idx < components.size(); ++idx) {
++        const char* name = components[idx].c_str();
++        bool created = false;
++        if (!fixupExistingOnly) {
++            created = mkdirat(dir, name, 0700) == 0;
++            if (!created && errno != EEXIST) return -errno;
++        }
++        android::base::unique_fd child(openat(dir, name, openFlags));
++        if (!child.ok()) {
++            const int error = errno;
++            return fixupExistingOnly && error == ENOENT ? OK : -error;
++        }
++        if ((created || idx == 1 || fixupExistingOnly) &&
++            (fchown(child, appUid, appUid) != 0 || fchmod(child, 0700) != 0)) {
++            return -errno;
++        }
++        dir = std::move(child);
++    }
++    return OK;
++}
++
+ int VolumeManager::setupAppDir(const std::string& path, int32_t appUid, bool fixupExistingOnly,
+         bool skipIfDirExists) {
+@@ -1047,4 +1090,10 @@ int VolumeManager::setupAppDir(const std::string& path, int32_t appUid, bool fix
+     const std::string volumeRoot = volume->getRootPath();  // eg /data/media/0
+
++    if (volumeRoot == "/data/media/0" && volume->getPath() == "/storage/emulated" &&
++        (volume->getMountFlags() & VolumeBase::MountFlags::kPrimary) &&
++        GetBoolProperty("ro.boot.podish", false)) {
++        return PreparePodishAppDir(lowerPath, volumeRoot, appUid, fixupExistingOnly);
++    }
++
+     const int access_result = access(lowerPath.c_str(), F_OK);
+     if (fixupExistingOnly && access_result != 0) {
+diff --git a/model/EmulatedVolume.cpp b/model/EmulatedVolume.cpp
+index 270d097..f767230 100644
+--- a/model/EmulatedVolume.cpp
++++ b/model/EmulatedVolume.cpp
+@@ -259,4 +259,31 @@ status_t EmulatedVolume::doMount() {
+     setPath(StringPrintf("/storage/%s", label.c_str()));
+
++    if (isVisibleForWrite() && getMountUserId() == 0 && mRawPath == "/data/media" &&
++        (getMountFlags() & MountFlags::kPrimary) && base::GetBoolProperty("ro.boot.podish", false)) {
++        const std::string root = getRootPath();
++        const std::string userPath = getPath() + "/0";
++        // The guest has one mount namespace. Only allow traversal of storage
++        // parents; application directories are provisioned by UID in VolumeManager.
++        if (fs_prepare_dir("/storage", 0711, AID_ROOT, AID_ROOT) ||
++            fs_prepare_dir("/storage/self", 0711, AID_ROOT, AID_ROOT) ||
++            fs_prepare_dir(getPath().c_str(), 0711, AID_ROOT, AID_ROOT) ||
++            fs_prepare_dir(userPath.c_str(), 0711, AID_ROOT, AID_ROOT) ||
++            fs_prepare_dir(root.c_str(), 0711, AID_MEDIA_RW, AID_MEDIA_RW) ||
++            fs_prepare_dir((root + "/Android").c_str(), 0711, AID_ROOT, AID_ROOT) ||
++            fs_prepare_dir((root + "/Android/data").c_str(), 0711, AID_ROOT, AID_ROOT) ||
++            fs_prepare_dir((root + "/Android/media").c_str(), 0711, AID_ROOT, AID_ROOT) ||
++            fs_prepare_dir((root + "/Android/obb").c_str(), 0711, AID_ROOT, AID_ROOT)) {
++            const int error = errno;
++            PLOG(ERROR) << "Failed to prepare Podish application storage";
++            return error != 0 ? -error : -EIO;
++        }
++
++        const status_t aliasResult = Symlink(userPath, "/storage/self/primary");
++        if (aliasResult != OK) return aliasResult;
++        const status_t result = BindMount(root, userPath);
++        mPodishStorageMounted = (result == OK);
++        return result;
++    }
++
+     if (fs_prepare_dir(mSdcardFsDefault.c_str(), 0700, AID_ROOT, AID_ROOT) ||
+         fs_prepare_dir(mSdcardFsRead.c_str(), 0700, AID_ROOT, AID_ROOT) ||
+@@ -402,4 +429,10 @@ status_t EmulatedVolume::doMount() {
+
+ status_t EmulatedVolume::doUnmount() {
++    if (mPodishStorageMounted) {
++        const status_t result = UnmountTree(getPath() + "/0");
++        if (result == OK) mPodishStorageMounted = false;
++        return result;
++    }
++
+     int userId = getMountUserId();
+
+diff --git a/model/EmulatedVolume.h b/model/EmulatedVolume.h
+index 0f39fbd..b33689d 100644
+--- a/model/EmulatedVolume.h
++++ b/model/EmulatedVolume.h
+@@ -65,4 +65,6 @@ class EmulatedVolume : public VolumeBase {
+     bool mFuseMounted;
+
++    bool mPodishStorageMounted = false;
++
+     /* Whether the FUSE BPF feature is enabled */
+     bool mFuseBpfEnabled;
