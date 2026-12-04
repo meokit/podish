@@ -339,6 +339,13 @@ public sealed class MemoryRuntimeContext : IDisposable
             LinuxFile.ReferenceKind.Normal);
     }
 
+    internal LinuxFile CreateBinderArenaFile(ulong length, int uid, int gid, Mount mount)
+    {
+        var name = $".binder.{Interlocked.Increment(ref _nextSharedAnonymousBackingId)}";
+        return CreateUnlinkedShmFile(name, length, 0x100, uid, gid, FileFlags.O_RDONLY, mount,
+            LinuxFile.ReferenceKind.Normal);
+    }
+
     internal LinuxFile CreateMemfdFile(string displayName, FileFlags fileFlags, int mode, int uid, int gid,
         bool allowSealing, bool executable, bool noExecSeal, Mount mount)
     {

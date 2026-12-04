@@ -199,6 +199,7 @@ public partial class FiberTask
 
     public bool OwnsCPU { get; set; } = true;
     public event Action<int>? SignalPosted;
+    internal event Action<FiberTask>? Retiring;
 
     internal bool HasInteractiveBurstBudget => Volatile.Read(ref _interactiveBurstBudget) > 0;
 
@@ -311,6 +312,9 @@ public partial class FiberTask
 
     public void BeginTaskRetirement()
     {
+        var retiring = Retiring;
+        Retiring = null;
+        retiring?.Invoke(this);
         AsyncScope.Close();
     }
 

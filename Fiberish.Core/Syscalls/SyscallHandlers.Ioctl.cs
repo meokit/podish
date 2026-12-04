@@ -27,7 +27,9 @@ public partial class SyscallManager
             var task = engine.Owner as FiberTask;
             if (task == null)
                 return -(int)Errno.EPERM;
-            var ret = inode.Ioctl(file, task, request, arg);
+            var ret = inode is BinderDeviceInode binder
+                ? await binder.IoctlAsync(file, task, request, arg)
+                : inode.Ioctl(file, task, request, arg);
             IoctlLogger.LogTrace("[IoctlDispatch] fd={Fd} req=0x{Request:X} inode={InodeType} ret={Ret}",
                 fd, request, inode.GetType().Name, ret);
             return ret;
