@@ -109,7 +109,8 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
     const auto element_size = Field(word, 22, 2);
     if ((word & 0xbf00f400) == 0x0f008000 && (element_size == 1 || element_size == 2))
         return VectorFamily::MulByElement;
-    if ((word & 0x9f00f400) == 0x0f00a000 && (element_size == 1 || element_size == 2))
+    if (((word & 0x9f00f400) == 0x0f00a000 || (word & 0xbf00f400) == 0x0f002000) &&
+        (element_size == 1 || element_size == 2))
         return VectorFamily::WidenMulByElement;
     if ((word & 0x9ff80400) == 0x0f000400) return VectorFamily::ModifiedImmediate;
     if ((word & 0x8f800400) == 0x0f000400) return VectorFamily::ShiftImmediate;

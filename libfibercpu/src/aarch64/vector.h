@@ -1084,12 +1084,15 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
         const auto source = state.v[op.rn];
         Vector128 result{};
         if constexpr (widen) {
+            const unsigned wide = width * 2;
             const unsigned lanes = 64 / width;
             const unsigned upper = q ? lanes : 0;
+            const bool accumulate = Field(word, 12, 4) == 2;
+            const auto accumulator = state.v[op.rd];
             for (unsigned i = 0; i < lanes; ++i) {
                 const auto value = Element(source, width, upper + i);
                 const auto product = u ? value * factor : uint64_t(Signed(value, width) * Signed(factor, width));
-                SetElement(result, width * 2, i, product);
+                SetElement(result, wide, i, product + (accumulate ? Element(accumulator, wide, i) : 0));
             }
         } else {
             const auto operation = Field(word, 12, 4);

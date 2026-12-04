@@ -555,6 +555,9 @@ bool VectorLaneBoundaries() {
 bool VectorMultiplyByElement() {
     using namespace fiberish::aarch64::detail;
     constexpr Vector128 SingleInput{0x40800000c0000000, 0xc10000003f800000}; // -2, 4, 1, -8
+    constexpr Vector128 HalfwordInput{0x7fff0000fffe8000, 0x0004fffd0002ffff};
+    constexpr Vector128 WordAccumulator{0xffffffff00000002, 0x80000000ffffffff};
+    constexpr Vector128 WordInput{0x7fffffff80000000, 0x00000002ffffffff};
     struct Case {
         uint32_t word;
         Vector128 left;
@@ -618,6 +621,36 @@ bool VectorMultiplyByElement() {
          0,
          0,
          {0xbf800002, UINT64_MAX}}, // Cancellation shows that the product is rounded only after accumulation.
+        // The indexed SMLAL/SMLAL2 pair from Android RenderThread uses a negative halfword factor.
+        {0x0f602313,
+         HalfwordInput,
+         {0x0000fffd00000000, 0},
+         {0x0000000500018002, 0x7ffe8003ffffffff},
+         0,
+         0,
+         WordAccumulator},
+        {0x4f602314,
+         HalfwordInput,
+         {0x0000fffd00000000, 0},
+         {0xfffffff900000005, 0x7ffffff400000008},
+         0,
+         0,
+         WordAccumulator},
+        // Both word forms index v31.s[3] and add modulo 2^64.
+        {0x0fbf2820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0x3fffffffffffffff, 0x4000000080000000},
+         0,
+         0,
+         {UINT64_MAX, 0x8000000000000000}},
+        {0x4fbf2820,
+         WordInput,
+         {0, 0x8000000000000000},
+         {0x000000007fffffff, 0xffffffff00000000},
+         0,
+         0,
+         {UINT64_MAX, 0}},
     };
     constexpr Vector128 Initial{0x1111222233334444, 0x5555666677778888};
     Backing backing;
@@ -641,7 +674,8 @@ bool VectorMultiplyByElement() {
                 state.fpcr != test.fpcr || state.fpsr != (FPDivZero | test.fpsr))
                 return false;
         }
-        for (const uint32_t word : {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x1f829000u, 0x5fe29000u, 0x6fc29000u}) {
+        for (const uint32_t word :
+             {0x0fc29000u, 0x4fe29000u, 0x4f029000u, 0x1f829000u, 0x5fe29000u, 0x6fc29000u, 0x0f202313u, 0x0fe02313u}) {
             backing.Code(Base, {word});
             State state{};
             state.pc = Base;
