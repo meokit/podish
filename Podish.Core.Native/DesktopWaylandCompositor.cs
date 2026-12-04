@@ -2915,7 +2915,9 @@ internal sealed class DesktopCompositorHost : IDisposable
 
     private bool UpsertGpuSurface(ulong id, WaylandGpuFrame frame, WaylandSurfaceBounds bounds)
     {
-        var format = frame.Buffer.PrimeFormat == 0x34325241 ? DisplayPixelFormat.Argb8888 : DisplayPixelFormat.Xrgb8888;
+        var format = frame.Buffer.PrimeFormat is DrmScanoutBuffer.Argb8888 or DrmScanoutBuffer.Abgr8888
+            ? DisplayPixelFormat.Argb8888
+            : DisplayPixelFormat.Xrgb8888;
         int w = (int)frame.Buffer.Width, h = (int)frame.Buffer.Height;
         var state = EnsureSurfaceState(id);
         var descriptor = new DisplayTextureDescriptor(w, h, format);

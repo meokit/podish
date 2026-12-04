@@ -61,6 +61,8 @@ struct execbuffer {
 
 #define PODISH_VULKAN 0xb7
 #define PODISH_VULKAN_VERSION _IOR(PODISH_VULKAN, 0, uint32_t)
+#define PODISH_VULKAN_CREATE_RELEASE_FENCE _IOR(PODISH_VULKAN, 1, int32_t)
+#define PODISH_VULKAN_SIGNAL_RELEASE_FENCE _IOW(PODISH_VULKAN, 2, int32_t)
 
 struct probe_memory {
     struct drm_version version;
@@ -153,7 +155,26 @@ static int check_direct(struct probe_memory* memory) {
         fputs("Podish Vulkan renderer did not retire the fence\n", stderr);
         return 1;
     }
+    errno = 0;
+    if (ioctl(fd, PODISH_VULKAN_SIGNAL_RELEASE_FENCE, &submit.fence_fd) != -1 || errno != EINVAL) {
+        fputs("Podish allowed the guest to signal a renderer fence\n", stderr);
+        return 1;
+    }
     close(submit.fence_fd);
+    int32_t release_fd;
+    if (ioctl(fd, PODISH_VULKAN_CREATE_RELEASE_FENCE, &release_fd) != 0) {
+        perror("create Podish release fence");
+        return 1;
+    }
+    int32_t writer = dup(release_fd);
+    fence = (struct pollfd){.fd = release_fd, .events = POLLIN};
+    if (writer == -1 || poll(&fence, 1, 0) != 0 || ioctl(fd, PODISH_VULKAN_SIGNAL_RELEASE_FENCE, &writer) != 0 ||
+        poll(&fence, 1, 0) != 1 || !(fence.revents & POLLIN)) {
+        fputs("Podish release fence did not signal through its duplicate FD\n", stderr);
+        return 1;
+    }
+    close(writer);
+    close(release_fd);
     munmap((void*)view, blob.size);
     munmap((void*)shared, blob.size);
     close(fd);

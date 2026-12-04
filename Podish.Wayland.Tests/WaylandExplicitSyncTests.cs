@@ -49,17 +49,19 @@ public sealed class WaylandExplicitSyncTests
             });
             var modifiers = sent.Where(message => DecodeHeader(message) is { ObjectId: 3, Opcode: 1 })
                 .Select(ReadModifier).ToArray();
-            Assert.Equal(legacy ? 2 : 0, modifiers.Count(modifier => modifier == 0x00ff_ffff_ffff_ffff));
-            Assert.Equal(linear ? 2 : 0, modifiers.Count(modifier => modifier == 0));
-            Assert.Equal((legacy ? 2 : 0) + (linear ? 2 : 0), modifiers.Length);
+            Assert.Equal(legacy ? 2 : 0, modifiers.Count(entry => entry.Modifier == 0x00ff_ffff_ffff_ffff));
+            var linearFormats = modifiers.Where(entry => entry.Modifier == 0).Select(entry => entry.Format).ToArray();
+            Assert.Equal(linear ? (venus && explicitSync ? 4 : 2) : 0, linearFormats.Length);
+            Assert.Equal(venus && explicitSync, linearFormats.Contains(DrmScanoutBuffer.Abgr8888));
+            Assert.Equal(venus && explicitSync, linearFormats.Contains(DrmScanoutBuffer.Xbgr8888));
         });
     }
 
-    private static ulong ReadModifier(WaylandOutgoingMessage message)
+    private static (uint Format, ulong Modifier) ReadModifier(WaylandOutgoingMessage message)
     {
         var reader = new WaylandWireReader(message.Buffer[WaylandMessageHeader.SizeInBytes..]);
-        reader.ReadUInt(); // DRM FourCC.
-        return ((ulong)reader.ReadUInt() << 32) | reader.ReadUInt();
+        uint format = reader.ReadUInt();
+        return (format, ((ulong)reader.ReadUInt() << 32) | reader.ReadUInt());
     }
 
     private sealed class GpuPresenter : IWaylandFramePresenter, IWaylandGpuFramePresenter

@@ -62,9 +62,14 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     }
 
     internal static DesktopVulkanRenderer Create(string frameworkDirectory, nint layer,
+        DisplaySize logicalSize, DisplaySize pixelSize, ILogger logger) =>
+        CreateFromLibrary(Path.Combine(frameworkDirectory, "PodishVenus.framework", "PodishVenus"),
+            layer, logicalSize, pixelSize, logger);
+
+    internal static DesktopVulkanRenderer CreateFromLibrary(string libraryPath, nint layer,
         DisplaySize logicalSize, DisplaySize pixelSize, ILogger logger)
     {
-        nint library = NativeLibrary.Load(Path.Combine(frameworkDirectory, "PodishVenus.framework", "PodishVenus"));
+        nint library = NativeLibrary.Load(libraryPath);
         try
         {
             return new DesktopVulkanRenderer(library, layer, logicalSize, pixelSize, logger);
@@ -140,6 +145,8 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         switch (frame.Buffer)
         {
             case VenusScanoutBuffer source when !frame.YInverted:
+                if (source.PrimeFormat is DrmScanoutBuffer.Abgr8888 or DrmScanoutBuffer.Xbgr8888)
+                    format = 2; // The shared-buffer shader reads RGBA channel order.
                 texture = _importTexture(_renderer, source.HostFd, source.BackingSize, source.Offset,
                     checked((int)source.Pitch), descriptor.Width, descriptor.Height, format);
                 break;

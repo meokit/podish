@@ -144,10 +144,29 @@ internal sealed partial class VirtioGpuNode
         return WriteFd(task, arg, data[..size], 28, CreateFenceFd(task, fence));
     }
 
-    private static int CreateFenceFd(FiberTask task, Fence? fence)
+    private static int CreateGuestReleaseFence(FiberTask task, ulong arg)
+    {
+        Span<byte> result = stackalloc byte[4];
+        var fence = new Fence(task.CommonKernel);
+        return WriteFd(task, arg, result, 0, CreateFenceFd(task, fence, guestSignal: true));
+    }
+
+    private static int SignalGuestReleaseFence(FiberTask task, ulong arg)
+    {
+        Span<byte> data = stackalloc byte[4];
+        if (!Read(task.CPU, arg, data)) return Fault;
+        var file = task.Process.Syscalls.GetFD(unchecked((int)U32(data, 0)), task);
+        if (file == null) return -(int)Errno.EBADF;
+        if (file.OpenedInode is not FenceInode { GuestSignal: true } fence) return Invalid;
+        fence.Fence.Signal();
+        return 0;
+    }
+
+    private static int CreateFenceFd(FiberTask task, Fence? fence, bool guestSignal = false)
     {
         var syscalls = task.Process.Syscalls;
-        var inode = new FenceInode(syscalls.MemfdSuperBlock, fence ?? new Fence(task.CommonKernel, signaled: true));
+        var inode = new FenceInode(syscalls.MemfdSuperBlock, fence ?? new Fence(task.CommonKernel, signaled: true),
+            guestSignal);
         var file = MakeFile(syscalls, inode, "anon_inode:[sync_file]", FileFlags.O_RDONLY);
         return syscalls.AllocFD(file, closeOnExec: true, task: task);
     }
@@ -165,9 +184,10 @@ internal sealed partial class VirtioGpuNode
 
     private sealed class FenceInode : Inode, ITaskWaitSource, IPollNotificationSource
     {
-        internal FenceInode(SuperBlock superBlock, Fence fence)
+        internal FenceInode(SuperBlock superBlock, Fence fence, bool guestSignal = false)
         {
             Fence = fence;
+            GuestSignal = guestSignal;
             SuperBlock = superBlock;
             Type = InodeType.File;
             Mode = 0x100;
@@ -175,6 +195,7 @@ internal sealed partial class VirtioGpuNode
         }
 
         internal Fence Fence { get; }
+        internal bool GuestSignal { get; }
 
         public override void Release(LinuxFile file)
         {

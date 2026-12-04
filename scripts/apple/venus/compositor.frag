@@ -130,7 +130,7 @@ vec4 roundedTexture(vec2 sampleUv)
     float aa = max(0.75 * fwidth(d), 0.5);
     float cov = (1.0 - smoothstep(-aa, aa, d)) * chrome.z;
     vec4 tex = sampleImage(sampleUv);
-    if (drawOptions.y == 0.0)
+    if (chrome.y == 3.0)
         tex.a = 1.0;
     return tex * cov;
 }

@@ -6,7 +6,7 @@ namespace Podish.Wayland;
 internal sealed class LinuxDmabufResource(WaylandClient client, uint objectId, uint version)
     : WaylandResource(client, objectId, version, ZwpLinuxDmabufV1Protocol.InterfaceName)
 {
-    internal const uint Xrgb8888 = 0x34325258, Argb8888 = 0x34325241;
+    internal const uint Xrgb8888 = DrmScanoutBuffer.Xrgb8888, Argb8888 = DrmScanoutBuffer.Argb8888;
     internal const ulong LinearModifier = 0;
     internal const ulong ImplicitModifier = 0x00ff_ffff_ffff_ffff;
 
@@ -26,6 +26,11 @@ internal sealed class LinuxDmabufResource(WaylandClient client, uint objectId, u
             }
             else if (Client.Server.GpuBuffersEnabled)
                 await ZwpLinuxDmabufV1EventWriter.FormatAsync(Client, ObjectId, format);
+        }
+        if (Version >= 3 && Client.Server.VenusPrimeEnabled)
+        {
+            await ZwpLinuxDmabufV1EventWriter.ModifierAsync(Client, ObjectId, DrmScanoutBuffer.Xbgr8888, 0, 0);
+            await ZwpLinuxDmabufV1EventWriter.ModifierAsync(Client, ObjectId, DrmScanoutBuffer.Abgr8888, 0, 0);
         }
     }
 
@@ -106,12 +111,14 @@ internal sealed class LinuxBufferParamsResource(WaylandClient client, uint objec
                 throw Error(ZwpLinuxBufferParamsV1Error.Incomplete, "Plane 0 is required.");
             if (width <= 0 || height <= 0)
                 throw Error(ZwpLinuxBufferParamsV1Error.InvalidDimensions, "Positive buffer dimensions are required.");
-            if (format is not (LinuxDmabufResource.Xrgb8888 or LinuxDmabufResource.Argb8888) ||
+            bool rgba = format is DrmScanoutBuffer.Xbgr8888 or DrmScanoutBuffer.Abgr8888;
+            bool venus = _modifier == LinuxDmabufResource.LinearModifier && Client.Server.VenusPrimeEnabled &&
+                         VirtioGpuNode.IsVenusPrimeFile(file);
+            if (!(format is LinuxDmabufResource.Xrgb8888 or LinuxDmabufResource.Argb8888 || rgba && venus) ||
                 (flags & ~ZwpLinuxBufferParamsV1Flags.YInvert) != 0)
                 throw Error(ZwpLinuxBufferParamsV1Error.InvalidFormat, "Unsupported PRIME format or flags.");
             DrmScanoutBuffer? buffer = null;
-            if (_modifier == LinuxDmabufResource.LinearModifier && Client.Server.VenusPrimeEnabled &&
-                VirtioGpuNode.IsVenusPrimeFile(file) && flags == 0)
+            if (venus && flags == 0)
             {
                 ulong bytes = (ulong)_stride * (uint)(height - 1) + (ulong)width * 4;
                 if (_offset % 4 != 0 || _stride % 4 != 0 || _offset > int.MaxValue || _stride > int.MaxValue ||

@@ -16,6 +16,7 @@ internal sealed partial class VirtioGpuNode : Inode
     internal const string DirectName = "podish-vulkan";
     private const uint IoctlTypeMask = 0xff00, DirectIoctlType = 0xb700, DrmIoctlType = 0x6400;
     private const uint GetDirectVersion = 0x8004b700, DirectVersion = 1;
+    private const uint CreateReleaseFence = 0x8004b701, SignalReleaseFence = 0x4004b702;
     private const uint Version = 0xc0246400, VersionAArch64 = 0xc0406400, GemClose = 0x40086409, GetCap = 0xc010640c;
     private const uint PrimeExport = 0xc00c642d, PrimeImport = 0xc00c642e;
     private const uint MapBlob = 0xc0106441, GetParam = 0xc0106443, ResourceInfo = 0xc0106445;
@@ -103,6 +104,10 @@ internal sealed partial class VirtioGpuNode : Inode
                 Put(version, 0, DirectVersion);
                 return Write(cpu, arg, version) ? 0 : Fault;
             }
+            if (request == CreateReleaseFence)
+                return CreateGuestReleaseFence(task, arg);
+            if (request == SignalReleaseFence)
+                return SignalGuestReleaseFence(task, arg);
             if ((request & IoctlTypeMask) != DirectIoctlType) return -(int)Errno.ENOTTY;
             request = (request & ~IoctlTypeMask) | DrmIoctlType;
             if (request is Version or VersionAArch64 or Create3D or TransferFromHost or TransferToHost)
