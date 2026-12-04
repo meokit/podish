@@ -68,7 +68,8 @@ enum class VectorFamily {
     Permute,
     ThreeFloat,
     MiscFloat,
-    MulByElement
+    MulByElement,
+    WidenMulByElement
 };
 
 constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
@@ -82,6 +83,8 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
             case 13:
             case 14:
             case 15:
+            case 22:
+            case 23:
             case 24:
             case 25:
             case 27:
@@ -103,6 +106,8 @@ constexpr VectorFamily DecodeVectorFamily(uint32_t word) {
     const auto element_size = Field(word, 22, 2);
     if ((word & 0xbf00f400) == 0x0f008000 && (element_size == 1 || element_size == 2))
         return VectorFamily::MulByElement;
+    if ((word & 0x9f00f400) == 0x0f00a000 && (element_size == 1 || element_size == 2))
+        return VectorFamily::WidenMulByElement;
     if ((word & 0x9ff80400) == 0x0f000400) return VectorFamily::ModifiedImmediate;
     if ((word & 0x8f800400) == 0x0f000400) return VectorFamily::ShiftImmediate;
     if ((word & 0x8fe08400) == 0x0e000400) return VectorFamily::Copy;

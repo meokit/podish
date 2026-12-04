@@ -179,6 +179,22 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
         return true;
     }
 
+    if (operation == 0 || operation == 2 || operation == 4) {
+        if (scalar || size == 3) return false;
+        const unsigned lanes = (q ? 128 : 64) / width;
+        Vector128 result{};
+        for (unsigned i = 0; i < lanes; ++i) {
+            const auto a = Element(left, width, i);
+            const auto b = Element(right, width, i);
+            const auto aa = u ? int64_t(a) : Signed(a, width);
+            const auto bb = u ? int64_t(b) : Signed(b, width);
+            const auto sum = operation == 4 ? aa - bb : aa + bb + (operation == 2);
+            SetElement(result, width, i, uint64_t(sum >> 1));
+        }
+        state.v[op.rd] = result;
+        return true;
+    }
+
     if (scalar) {
         const bool any_size = operation == 1 || operation == 5;
         const bool only_d =
@@ -383,6 +399,23 @@ FIBERCPU_FORCE_INLINE bool VectorMisc(State& state, const DecodedInstruction& op
     unsigned width = 8u << size;
     Vector128 result{};
     if constexpr (floating) {
+        if (operation == 22 || operation == 23) {
+            if (scalar || u || size > 1) return false;
+            const unsigned narrow = 16u << size;
+            const unsigned wide = 2 * narrow;
+            const unsigned lanes = 64 / narrow;
+            const unsigned upper = q ? lanes : 0;
+            if (operation == 23) {  // FCVTL / FCVTL2
+                for (unsigned i = 0; i < lanes; ++i)
+                    SetElement(result, wide, i, FPConvert(state, narrow, wide, Element(source, narrow, upper + i)));
+            } else {  // FCVTN / FCVTN2
+                if (q) result.lo = state.v[op.rd].lo;
+                for (unsigned i = 0; i < lanes; ++i)
+                    SetElement(result, narrow, upper + i, FPConvert(state, wide, narrow, Element(source, wide, i)));
+            }
+            state.v[op.rd] = result;
+            return true;
+        }
         width = (size & 1) ? 64 : 32;
         if (width == 64 && !q && !scalar) return false;
         const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
@@ -1032,8 +1065,9 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
         state.v[op.rd] = {
             FPArithmetic(state, width, FPOp::Add, Element(a, width, 0), Element(a, width, 1), 0, Nearest, false), 0};
         valid = true;
-    } else if constexpr (family == VectorFamily::MulByElement) {
-        const bool floating = Field(word, 12, 1);
+    } else if constexpr (family == VectorFamily::MulByElement || family == VectorFamily::WidenMulByElement) {
+        constexpr bool widen = family == VectorFamily::WidenMulByElement;
+        const bool floating = !widen && Field(word, 12, 1);
         const unsigned width = floating ? ((size & 1) ? 64 : 32) : 8u << size;
         const auto h = Field(word, 11, 1);
         auto lane = width == 64 ? h : (h << 1) | Field(word, 21, 1);
@@ -1045,12 +1079,22 @@ inline bool VectorRegisterOp(State& state, const DecodedInstruction& op, const R
         const auto factor = Element(state.v[rm], width, lane);
         const auto source = state.v[op.rn];
         Vector128 result{};
-        const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
-        for (unsigned i = 0; i < lanes; ++i) {
-            const auto value = Element(source, width, i);
-            const auto product =
-                floating ? FPArithmetic(state, width, FPOp::Mul, value, factor, 0, Nearest, false) : value * factor;
-            SetElement(result, width, i, product);
+        if constexpr (widen) {
+            const unsigned lanes = 64 / width;
+            const unsigned upper = q ? lanes : 0;
+            for (unsigned i = 0; i < lanes; ++i) {
+                const auto value = Element(source, width, upper + i);
+                const auto product = u ? value * factor : uint64_t(Signed(value, width) * Signed(factor, width));
+                SetElement(result, width * 2, i, product);
+            }
+        } else {
+            const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
+            for (unsigned i = 0; i < lanes; ++i) {
+                const auto value = Element(source, width, i);
+                const auto product =
+                    floating ? FPArithmetic(state, width, FPOp::Mul, value, factor, 0, Nearest, false) : value * factor;
+                SetElement(result, width, i, product);
+            }
         }
         state.v[op.rd] = result;
         valid = true;

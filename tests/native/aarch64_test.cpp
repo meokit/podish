@@ -428,6 +428,11 @@ bool VectorLaneBoundaries() {
         // SQADD only raises QC for saturation within the active lanes.
         {0x0e220c20, {1, 0x7f}, {2, 1}, 3, 0},
         {0x0e220c20, {0x7f, 0}, {1, 0}, 0x7f, qc},
+        // Halving operations keep the carry or borrow before shifting and clear inactive lanes.
+        {0x2e220420, {0xff807f0380010200, 1}, {0xff81800501020001, 2}, 0xff807f0440010100, 0},
+        {0x0e220420, {0xff807f0380010200, 1}, {0xff81800501020001, 2}, 0xff80ff04c0010100, 0},
+        {0x6e221420, {0xff807f0380010200, 255}, {0xff81800501020001, 254}, 0xff81800441020101, 0, 255},
+        {0x2e622420, {0xff807f0380010200, 1}, {0xff81800501020001, 2}, 0xffffff7f3f7f00ff, 0},
         // URSHR by the lane width rounds from the top bit.
         {0x2f082420, {0xff80017f00ff8055, 0}, {}, 0x0101000000010100, 0},
         // SRSHL rounds INT32_MAX without overflowing, and clears an overshifted lane.
@@ -435,6 +440,7 @@ bool VectorLaneBoundaries() {
         // Pairwise long signed and unsigned add and optional accumulation.
         {0x0e202820, {0x02fe0003017f80ff, 0}, {}, 0x000000030080ff7f, 0}, // saddlp v0.4h, v1.8b
         {0x2e202820, {0x02fe0003017f80ff, 0}, {}, 0x010000030080017f, 0}, // uaddlp v0.4h, v1.8b
+        {0x0e206820, {0x02fe0003017f80ff, 0}, {}, 0xa7a6a5a7a422a11f, 0}, // sadalp v0.4h, v1.8b
         {0x2e206820, {0x02fe0003017f80ff, 0}, {}, 0xa8a6a5a7a422a31f, 0}, // uadalp v0.4h, v1.8b
         // PMULL and PMULL2 multiply polynomials from opposite source halves.
         {0x0e22e020,
@@ -470,6 +476,13 @@ bool VectorLaneBoundaries() {
         {0x6e218820, {0xc020000040200000, 0}, {}, 0xc040000040400000, 0},
         {0x6e219820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 16},
         {0x6ea19820, {0xc020000040200000, 0}, {}, 0xc000000040000000, 0},
+        // FCVTL/FCVTN use FP conversion rules and select or preserve the correct register half.
+        {0x0e617820, {0xc00000003fc00000, UINT64_MAX}, {}, 0x3ff8000000000000, 0, 0xc000000000000000},
+        {0x4e617820, {UINT64_MAX, 0x7f80000180000000}, {}, 0x8000000000000000, 1, 0x7ff8000020000000},
+        {0x4e217820, {UINT64_MAX, 0x8000c00040003c00}, {}, 0x400000003f800000, 0, 0x80000000c0000000},
+        {0x0e616820, {0x3ff8000000000000, 0xc000000000000000}, {}, 0xc00000003fc00000, 0},
+        {0x4e616820, {0x3ff8000000000000, 0xc000000000000000}, {}, dest.lo, 0, 0xc00000003fc00000},
+        {0x4e216820, {0x400000003f800000, 0x80000000c0000000}, {}, dest.lo, 0, 0x8000c00040003c00},
         // Vector fixed-point conversions apply the binary scale separately to each lane.
         {0x4f30fc20, {0xbf4000003fc00000, 0}, {}, 0xffff400000018000, 0},
         {0x6f40fc20, {0x3fd0000000000000, 0xbfd0000000000000}, {}, 0x4000000000000000, 1},
@@ -487,6 +500,25 @@ bool VectorLaneBoundaries() {
          0x000c000900060003,
          0,
          0x001800150012000f},
+        // Indexed widening multiplication uses the selected source half and extends each operand.
+        {0x2f42a020,
+         {0xffff800000020001, UINT64_MAX},
+         {0x000000000000ffff, 0},
+         0x0001fffe0000ffff,
+         0,
+         0xfffe00017fff8000},
+        {0x6f72a820,
+         {UINT64_MAX, 0x0008000700060005},
+         {0, 0x0003000000000000},
+         0x000000120000000f,
+         0,
+         0x0000001800000015},
+        {0x4fa2a820,
+         {UINT64_MAX, 0x7ffffffffffffffe},
+         {0, 0x8000000000000000},
+         0x0000000100000000,
+         0,
+         0xc000000080000000},
         // TBX wraps the table registers from v31 to v0, also the destination.
         {0x0e0233e0, {}, {0x1403ff201f100f00, 0}, 0xa413a5a4e7a01f10, 0},
     };
@@ -501,9 +533,14 @@ bool VectorLaneBoundaries() {
         state.v[2] = test.right;
         state.v[31] = table;
         state.fpsr = 2; // DZC stays sticky.
-        if (Run(state, memory, 2).reason != Stop::Breakpoint || state.v[0].lo != test.expected ||
-            state.v[0].hi != test.expected_hi || state.fpsr != (2 | test.flags))
+        const auto result = Run(state, memory, 2);
+        if (result.reason != Stop::Breakpoint || state.v[0].lo != test.expected || state.v[0].hi != test.expected_hi ||
+            state.fpsr != (2 | test.flags)) {
+            std::fprintf(stderr, "SIMD word 0x%08x: stop=%u, result=%016llx:%016llx, FPSR=%x\n", test.word,
+                         unsigned(result.reason), static_cast<unsigned long long>(state.v[0].hi),
+                         static_cast<unsigned long long>(state.v[0].lo), state.fpsr);
             return false;
+        }
     }
     return true;
 }
