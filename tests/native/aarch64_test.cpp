@@ -449,6 +449,13 @@ bool VectorLaneBoundaries() {
          0x4000400040004000,
          0,
          0x4000400040004000},
+        // FABD clears inactive scalar lanes and takes the absolute value of each difference.
+        {0x7ea2d420, {0xffffffff3f800000, UINT64_MAX}, {0xffffffff40400000, UINT64_MAX}, 0x40000000, 0},
+        {0x7ee2d420, {0x3ff0000000000000, UINT64_MAX}, {0x4008000000000000, UINT64_MAX}, 0x4000000000000000, 0},
+        {0x2ea2d420, {0x404000003f800000, UINT64_MAX}, {0x3f80000040400000, UINT64_MAX}, 0x4000000040000000, 0},
+        // SHLL takes the low half; SHLL2 takes the high half.
+        {0x2ea13820, {0x0123456789abcdef, UINT64_MAX}, {}, 0x89abcdef00000000, 0, 0x0123456700000000},
+        {0x6e613820, {UINT64_MAX, 0x4444333322221111}, {}, 0x2222000011110000, 0, 0x4444000033330000},
         // TBX wraps the table registers from v31 to v0, also the destination.
         {0x0e0233e0, {}, {0x1403ff201f100f00, 0}, 0xa413a5a4e7a01f10, 0},
     };

@@ -94,6 +94,7 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
         width = (size & 1) ? 64 : 32;
         if (!scalar && width == 64 && !q) return false;
         FPOp fp;
+        const bool absolute_difference = operation == 26 && u && size_high;
         bool pairwise = false;
         switch (operation) {
             case 24:
@@ -106,9 +107,9 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
                 fp = FPOp::Fused;
                 break;
             case 26:
-                if (scalar || (u && size_high)) return false;  // FABD handled below.
+                if (scalar && !absolute_difference) return false;
                 fp = size_high ? FPOp::Sub : FPOp::Add;
-                pairwise = u;
+                pairwise = u && !absolute_difference;
                 break;
             case 27:
                 if (!u || size_high || scalar) return false;
@@ -146,7 +147,7 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
             default:
                 return false;
         }
-        const unsigned lanes = (q ? 128 : 64) / width;
+        const unsigned lanes = scalar ? 1 : (q ? 128 : 64) / width;
         const unsigned half = lanes / 2;
         Vector128 result{};
         for (unsigned i = 0; i < lanes; ++i) {
@@ -158,7 +159,9 @@ FIBERCPU_FORCE_INLINE bool VectorThree(State& state, const DecodedInstruction& o
                 b = Element(source, width, 2 * (i % half) + 1);
             }
             if (fp == FPOp::Fused && size_high) a ^= FPBits(width).sign;
-            SetElement(result, width, i, FPArithmetic(state, width, fp, a, b, Element(old, width, i), Nearest, false));
+            auto value = FPArithmetic(state, width, fp, a, b, Element(old, width, i), Nearest, false);
+            if (absolute_difference) value &= ~FPBits(width).sign;
+            SetElement(result, width, i, value);
         }
         state.v[op.rd] = result;
         return true;
@@ -415,6 +418,15 @@ FIBERCPU_FORCE_INLINE bool VectorMisc(State& state, const DecodedInstruction& op
             const auto sum = u ? a + b : uint64_t(Signed(a, width) + Signed(b, width));
             SetElement(result, wide, i, sum + (operation == 6 ? Element(accum, wide, i) : 0));
         }
+        state.v[op.rd] = result;
+        return true;
+    }
+    if (operation == 19 && u) {
+        if (scalar || size == 3) return false;
+        const unsigned lanes = 64 / width;
+        const unsigned start = q ? lanes : 0;
+        for (unsigned i = 0; i < lanes; ++i)
+            SetElement(result, 2 * width, i, Element(source, width, start + i) << width);
         state.v[op.rd] = result;
         return true;
     }
