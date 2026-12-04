@@ -68,6 +68,8 @@ internal sealed partial class VirtioGpuNode
         private readonly uint _ring = ring;
         private readonly ulong _sequence = sequence;
         private volatile bool _signaled = signaled;
+        private TaskCompletionSource? _completion;
+        private (Fence First, Fence Second)? _dependencies;
         internal AsyncWaitQueue Ready { get; } = new(scheduler);
         internal bool Signaled => _signaled;
 
@@ -77,14 +79,42 @@ internal sealed partial class VirtioGpuNode
             return _context != 0 && _context == other._context && _ring == other._ring;
         }
 
+        internal Fence Merge(Fence other)
+        {
+            if (ReferenceEquals(this, other) || other.Signaled) return this;
+            if (Signaled) return other;
+            if (TryMerge(other, out var later)) return later;
+
+            var merged = new Fence(scheduler) { _dependencies = (this, other) };
+            _ = Task.WhenAll(Completion(), other.Completion()).ContinueWith(static (_, state) =>
+            {
+                if (((WeakReference<Fence>)state!).TryGetTarget(out var fence) &&
+                    fence._dependencies is { } inputs && inputs.First.Signaled && inputs.Second.Signaled)
+                    fence.Signal();
+            }, new WeakReference<Fence>(merged), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return merged;
+        }
+
+        private Task Completion()
+        {
+            lock (_gate)
+                return _signaled ? Task.CompletedTask : (_completion ??= new TaskCompletionSource()).Task;
+        }
+
         internal void Signal()
         {
+            TaskCompletionSource? completion;
             lock (_gate)
             {
                 if (_signaled) return;
                 _signaled = true;
+                completion = _completion;
+                _completion = null;
+                _dependencies = null;
                 Monitor.PulseAll(_gate);
             }
+            completion?.SetResult();
             if (scheduler.IsSchedulerThread) Ready.Set();
             else scheduler.ScheduleFromAnyThread(Ready.Set);
         }
@@ -162,11 +192,11 @@ internal sealed partial class VirtioGpuNode
         return 0;
     }
 
-    private static int CreateFenceFd(FiberTask task, Fence? fence, bool guestSignal = false)
+    private static int CreateFenceFd(FiberTask task, Fence? fence, bool guestSignal = false, byte[]? name = null)
     {
         var syscalls = task.Process.Syscalls;
         var inode = new FenceInode(syscalls.MemfdSuperBlock, fence ?? new Fence(task.CommonKernel, signaled: true),
-            guestSignal);
+            guestSignal, name);
         var file = MakeFile(syscalls, inode, "anon_inode:[sync_file]", FileFlags.O_RDONLY);
         return syscalls.AllocFD(file, closeOnExec: true, task: task);
     }
@@ -184,10 +214,13 @@ internal sealed partial class VirtioGpuNode
 
     private sealed class FenceInode : Inode, ITaskWaitSource, IPollNotificationSource
     {
-        internal FenceInode(SuperBlock superBlock, Fence fence, bool guestSignal = false)
+        private readonly byte[]? _name;
+
+        internal FenceInode(SuperBlock superBlock, Fence fence, bool guestSignal, byte[]? name)
         {
             Fence = fence;
             GuestSignal = guestSignal;
+            _name = name;
             SuperBlock = superBlock;
             Type = InodeType.File;
             Mode = 0x100;
@@ -218,7 +251,23 @@ internal sealed partial class VirtioGpuNode
 
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg)
         {
+            const uint syncFileMerge = 0xc0303e03;
             const uint syncFileInfo = 0xc0383e04;
+            if (request == syncFileMerge)
+            {
+                Span<byte> merge = stackalloc byte[48];
+                if (!Read(task.CPU, arg, merge)) return Fault;
+                if (U32(merge, 40) != 0 || U32(merge, 44) != 0) return Invalid;
+                var other = task.Process.Syscalls.GetFD(unchecked((int)U32(merge, 32)), task);
+                if (GetFence(other) is not { } fence) return Missing;
+
+                var name = merge[..32].ToArray();
+                name[^1] = 0;
+                // A sync_file wrapper returned by the public ABI carries no permission to signal a guest fence.
+                var fd = CreateFenceFd(task, Fence.Merge(fence), name: name);
+                return WriteFd(task, arg, merge, 36, fd);
+            }
+
             if (request != syncFileInfo) return -(int)Errno.ENOTTY;
             Span<byte> data = stackalloc byte[56];
             if (!Read(task.CPU, arg, data)) return Fault;
@@ -236,7 +285,8 @@ internal sealed partial class VirtioGpuNode
             }
 
             data[..32].Clear();
-            "virtio_gpu-controlq"u8.CopyTo(data);
+            if (_name is { } nameBytes) nameBytes.CopyTo(data);
+            else "virtio_gpu-controlq"u8.CopyTo(data);
             Put(data, 32, status);
             Put(data, 40, 1);
             return Write(task.CPU, arg, data) ? 0 : Fault;
