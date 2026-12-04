@@ -75,7 +75,8 @@ public static class ProcFsManager
             'X' => "X (dead)",
             _ => "R (running)"
         };
-        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{task.TID}\nPPid:\t{process.PPID}\nTracerPid:\t{task.Ptrace?.Tracer.TID ?? 0}\n";
+        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{task.TID}\nPPid:\t{process.PPID}\nTracerPid:\t{task.Ptrace?.Tracer.TID ?? 0}\n" +
+               FormatStatusCredentials(process);
     }
 
     public static void OnProcessStart(SyscallManager sm, Process process)
@@ -134,8 +135,14 @@ public static class ProcFsManager
         }
 
         var tracerPid = process.Threads.FirstOrDefault(t => t.TID == process.TGID)?.Ptrace?.Tracer.TID ?? 0;
-        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{process.TGID}\nPPid:\t{process.PPID}\nTracerPid:\t{tracerPid}\nVmSize:\t{vmSizeKb,8} kB\nVmLck:\t{lockedKb,8} kB\nVmRSS:\t{vmRssKb,8} kB\n";
+        return $"Name:\t{process.Comm}\nState:\t{stateMsg}\nTgid:\t{process.TGID}\nPid:\t{process.TGID}\nPPid:\t{process.PPID}\nTracerPid:\t{tracerPid}\n" +
+               FormatStatusCredentials(process) +
+               $"VmSize:\t{vmSizeKb,8} kB\nVmLck:\t{lockedKb,8} kB\nVmRSS:\t{vmRssKb,8} kB\n";
     }
+
+    private static string FormatStatusCredentials(Process process) =>
+        $"Uid:\t{(uint)process.UID}\t{(uint)process.EUID}\t{(uint)process.SUID}\t{(uint)process.FSUID}\n" +
+        $"Gid:\t{(uint)process.GID}\t{(uint)process.EGID}\t{(uint)process.SGID}\t{(uint)process.FSGID}\n";
 
     public static string GenerateCmdline(Process process)
     {

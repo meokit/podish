@@ -240,6 +240,48 @@ public class ProcFsTests
         Assert.Equal(string.Empty, cmdlineText);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcStatus_ReportsCredentialsForAnUnprivilegedReader(bool threadStatus)
+    {
+        using var runtime = CreateTmpfsProcRuntime();
+        var task = AttachTaskContext(runtime, 2000, grantCapSysAdmin: false);
+        var process = task.Process;
+        process.EUID = 2001;
+        process.SUID = 2002;
+        process.FSUID = 2003;
+        process.GID = 3000;
+        process.EGID = 3001;
+        process.SGID = 3002;
+        process.FSGID = 3003;
+
+        const uint pathAddress = 0x10000;
+        const uint bufferAddress = 0x11000;
+        MapUserPage(runtime, pathAddress);
+        MapUserPage(runtime, bufferAddress);
+        var path = threadStatus
+            ? $"/proc/{process.TGID}/task/{task.TID}/status"
+            : $"/proc/{process.TGID}/status";
+        WriteCString(runtime, pathAddress, path);
+        var fd = await CallSyscall(runtime.Syscalls, "SysOpen", pathAddress, (uint)FileFlags.O_RDONLY);
+        Assert.True(fd >= 0);
+        try
+        {
+            var length = await CallSyscall(runtime.Syscalls, "SysRead", (uint)fd, (ulong)bufferAddress, 512u);
+            Assert.InRange(length, 1, 512);
+            var bytes = new byte[length];
+            Assert.True(runtime.Engine.CopyFromUser(bufferAddress, bytes));
+            var status = Encoding.UTF8.GetString(bytes);
+            Assert.Contains("\nUid:\t2000\t2001\t2002\t2003\n", status);
+            Assert.Contains("\nGid:\t3000\t3001\t3002\t3003\n", status);
+        }
+        finally
+        {
+            Assert.Equal(0, await CallSyscall(runtime.Syscalls, "SysClose", (uint)fd));
+        }
+    }
+
     [Fact]
     public void ProcPidStat_ShouldReflectCpuAccountingFields()
     {
