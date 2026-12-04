@@ -82,6 +82,50 @@ public class CapabilityBoundingSetTests
         Assert.Equal(-(int)Errno.EPERM, SetCaps(env, admin | setPcap, setPcap, 0));
     }
 
+    [Fact]
+    public void KeepCaps_IsInheritedAndRetainsOnlyPermittedCapabilitiesAcrossUidDrop()
+    {
+        using var env = new SyscallTestEnv();
+        Assert.Equal(0, env.Invoke("SysPrctl", LinuxConstants.PR_GET_KEEPCAPS));
+        Assert.Equal(-(int)Errno.EINVAL, env.Invoke("SysPrctl", LinuxConstants.PR_SET_KEEPCAPS, 2));
+        Assert.Equal(0, env.Invoke("SysPrctl", LinuxConstants.PR_SET_KEEPCAPS, 1));
+        Assert.Equal(1, env.Invoke("SysPrctl", LinuxConstants.PR_GET_KEEPCAPS));
+
+        var pid = env.Invoke("SysFork");
+        Assert.True(pid > 0);
+        var child = env.Scheduler.GetProcess(pid)!;
+        Assert.True(child.KeepCapabilities);
+        env.Scheduler.CleanupDeadProcess(child);
+        child.Syscalls.Close();
+
+        const uint admin = 1U << Process.CapabilitySysAdmin;
+        Assert.Equal(0, env.Invoke("SysSetResUid", 1000, 1000, 1000));
+        Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));
+        Assert.Equal(admin, env.Process.CapPermitted[0] & admin);
+        Assert.Equal(0, SetCaps(env, admin, admin, 0));
+
+        var executable = env.Sb.AllocInode();
+        executable.Type = InodeType.File;
+        executable.Mode = 0x1ED;
+        CredentialService.ApplyExecSetIdOnExec(env.Process, executable);
+        Assert.Equal(0, env.Invoke("SysPrctl", LinuxConstants.PR_GET_KEEPCAPS));
+        Assert.All(env.Process.CapPermitted, word => Assert.Equal(0U, word));
+        Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));
+    }
+
+    [Fact]
+    public void AndroidInit_CanDropBoundingCapabilitiesAfterGroupChange()
+    {
+        using var env = new SyscallTestEnv();
+        CredentialService.InitializeCredentials(env.Process, 0, 0, null, androidServices: true);
+        Assert.Equal(0, env.Invoke("SysSetGid", 1000));
+        Assert.Equal(0, env.Invoke("SysPrctl", LinuxConstants.PR_CAPBSET_DROP, Process.CapabilitySetPcap));
+        Assert.True(env.Process.HasEffectiveCapability(Process.CapabilitySetPcap));
+        Assert.Equal(0, env.Invoke("SysSetUid", 1000));
+        Assert.All(env.Process.CapPermitted, word => Assert.Equal(0U, word));
+        Assert.All(env.Process.CapEffective, word => Assert.Equal(0U, word));
+    }
+
     private static int SetCaps(SyscallTestEnv env, uint effective, uint permitted, uint inheritable)
     {
         Span<byte> header = stackalloc byte[8];

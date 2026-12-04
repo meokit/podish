@@ -27,7 +27,14 @@ public static class CredentialService
         return new ExecIdentity(process.UID, newEuid, process.GID, newEgid,
             newEuid != process.UID || newEgid != process.GID);
     }
-    public static void InitializeCredentials(Process process, int uid, int gid, IReadOnlyList<int>? supplementaryGroups = null)
+    public static void InitializeCredentials(Process process, int uid, int gid,
+        IReadOnlyList<int>? supplementaryGroups = null)
+    {
+        InitializeCredentials(process, uid, gid, supplementaryGroups, androidServices: false);
+    }
+
+    public static void InitializeCredentials(Process process, int uid, int gid,
+        IReadOnlyList<int>? supplementaryGroups, bool androidServices)
     {
         var cred = new Cred
         {
@@ -43,6 +50,12 @@ public static class CredentialService
             Umask = process.Umask
         };
         Commit(process, cred);
+        if (androidServices && uid == 0)
+        {
+            process.UseLinuxCapabilityTransitions = true;
+            if (process.HasBoundingCapability(Process.CapabilitySetPcap))
+                process.SetCapability(Process.CapabilitySetPcap, true, true, false);
+        }
     }
 
     public static void CopyCredentials(Process source, Process destination)
@@ -60,6 +73,8 @@ public static class CredentialService
         destination.SupplementaryGroups.Clear();
         destination.SupplementaryGroups.AddRange(source.SupplementaryGroups);
         destination.Umask = source.Umask;
+        destination.KeepCapabilities = source.KeepCapabilities;
+        destination.UseLinuxCapabilityTransitions = source.UseLinuxCapabilityTransitions;
 
         Array.Copy(source.CapEffective, destination.CapEffective, destination.CapEffective.Length);
         Array.Copy(source.CapPermitted, destination.CapPermitted, destination.CapPermitted.Length);
@@ -88,6 +103,8 @@ public static class CredentialService
 
     public static void Commit(Process process, Cred cred)
     {
+        var oldEffectiveUid = process.EUID;
+        var hadRootUid = process.UID == 0 || process.EUID == 0 || process.SUID == 0;
         process.UID = cred.Ruid;
         process.EUID = cred.Euid;
         process.SUID = cred.Suid;
@@ -101,7 +118,25 @@ public static class CredentialService
         process.SupplementaryGroups.Clear();
         process.SupplementaryGroups.AddRange(cred.Groups.Groups);
         process.Umask = cred.Umask;
-        NormalizeCapabilityState(process);
+        if (!process.KeepCapabilities && !process.UseLinuxCapabilityTransitions)
+        {
+            NormalizeCapabilityState(process);
+            return;
+        }
+
+        if (hadRootUid && cred.Ruid != 0 && cred.Euid != 0 && cred.Suid != 0 && !process.KeepCapabilities)
+        {
+            Array.Clear(process.CapEffective);
+            Array.Clear(process.CapPermitted);
+            return;
+        }
+
+        // PR_SET_KEEPCAPS retains permitted capabilities on leaving uid 0.
+        // The guest must explicitly activate a permitted subset with capset.
+        if (oldEffectiveUid == 0 && cred.Euid != 0)
+            Array.Clear(process.CapEffective);
+        else if (oldEffectiveUid != 0 && cred.Euid == 0)
+            Array.Copy(process.CapPermitted, process.CapEffective, process.CapEffective.Length);
     }
 
     public static void NormalizeCapabilityState(Process process)
@@ -383,10 +418,16 @@ public static class CredentialService
         process.SGID = identity.Egid;
         process.FSUID = identity.Euid;
         process.FSGID = identity.Egid;
+        process.KeepCapabilities = false;
 
-        // A plain exec must preserve the capability sets. Only a setid transition
-        // recomputes them from the new credentials; NoNewPrivs never gains anything.
         if (changed)
             NormalizeCapabilityState(process);
+        else if (process.EUID != 0)
+        {
+            // This runtime does not grant file or ambient capabilities. Retained
+            // capabilities from setuid cannot carry through a nonroot exec.
+            Array.Clear(process.CapEffective);
+            Array.Clear(process.CapPermitted);
+        }
     }
 }

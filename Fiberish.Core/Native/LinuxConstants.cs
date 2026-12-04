@@ -365,6 +365,8 @@ public static class LinuxConstants
     public const int PR_GET_PDEATHSIG = 2;
     public const int PR_GET_DUMPABLE = 3;
     public const int PR_SET_DUMPABLE = 4;
+    public const int PR_GET_KEEPCAPS = 7;
+    public const int PR_SET_KEEPCAPS = 8;
     public const int PR_GET_TIMING = 13;
     public const int PR_SET_TIMING = 14;
     public const int PR_SET_NAME = 15;

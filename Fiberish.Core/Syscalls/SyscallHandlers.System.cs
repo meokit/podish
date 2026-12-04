@@ -1027,6 +1027,14 @@ public partial class SyscallManager
             case LinuxConstants.PR_GET_SPECULATION_CTRL:
                 return -(int)Errno.EINVAL;
 
+            case LinuxConstants.PR_GET_KEEPCAPS:
+                return task.Process.KeepCapabilities ? 1 : 0;
+
+            case LinuxConstants.PR_SET_KEEPCAPS:
+                if (a2 > 1) return -(int)Errno.EINVAL;
+                task.Process.KeepCapabilities = a2 != 0;
+                return 0;
+
             case LinuxConstants.PR_SET_SECUREBITS:
                 if (a3 != 0 || a4 != 0 || a5 != 0)
                     return -(int)Errno.EINVAL;

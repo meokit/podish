@@ -176,6 +176,8 @@ public class Process
     public bool IsChildSubreaper { get; set; }
     public int Dumpable { get; set; } = 1; // SUID_DUMP_USER
     public bool NoNewPrivs { get; set; }
+    internal bool KeepCapabilities { get; set; }
+    internal bool UseLinuxCapabilityTransitions { get; set; }
     public int TscMode { get; set; } = LinuxConstants.PR_TSC_ENABLE;
     public bool ThpDisabled { get; set; }
     public long TimerSlackNs { get; set; } = 50_000;

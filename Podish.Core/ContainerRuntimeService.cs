@@ -559,7 +559,8 @@ public sealed class ContainerRuntimeService
                         proc,
                         resolvedCredentials.Uid,
                         resolvedCredentials.Gid,
-                        resolvedCredentials.SupplementaryGroups),
+                        resolvedCredentials.SupplementaryGroups,
+                        androidServices: request.EnableAndroidBinder),
                 workingDirectory);
             if (request.AArch64VirtualCpuCount > 1 && scheduler.GetVirtualCpuCount(mainTask.CPU.IsAArch64) == 1)
             {
