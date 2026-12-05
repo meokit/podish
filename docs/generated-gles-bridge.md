@@ -277,3 +277,32 @@ Full production Android split-HAL parity, browser dynamic-loader startup,
 the pending browser buffer-map integration, and real application workloads
 remain acceptance gates. No Vulkan memory/queue/presentation functionality
 was added, and no Vulkan data-plane performance claim is made.
+
+## Android branch integration acceptance
+
+Integrated `785aa4a8` and `1937169b` into
+`feature/android13-emulator`. The integration worktree also had existing,
+uncommitted browser buffer-map, graphics and input work; the two overlapping
+files were merged without dropping those edits. This section reports the
+combined working-tree validation, not a claim that those pending features
+are included in these commits.
+
+- Generator structural/determinism tests: 4/4, existing GLES generation
+  check and browser manifest dispatch test passed.
+- Native Core: 2452 passed, one pre-existing skip; Native CLI and Wasm R2R
+  publish succeeded.
+- Android 13 Bionic explicit Vulkan bridge against KosmicKrisp: real Apple
+  M5 Max instance/device/buffer probe passed.
+- Actual Chromium generated GLES triangle: exit 0, center (255,0,0),
+  background (32,64,128), 540x320 screenshot.
+- With the pre-existing pending browser mapping work and corresponding
+  ANGLE build, raw GLES mapping smoke passed (partial writes, explicit
+  flush, 12 MiB upload). A diagnostic extension of the static generated
+  GLES probe also passed MapBufferRange/GetBufferPointerv/UnmapBuffer/
+  FlushMappedBufferRange and verified read-back before drawing. These
+  mapping results are for the combined working tree and do not enable any
+  new browser mapping API by themselves.
+
+The default platform glue and Venus paths are still retained, and full
+browser Bionic split-HAL startup remains unverified. Integration logs and
+screenshots: `/private/tmp/podish-graphics-merge.scwLg0`.
