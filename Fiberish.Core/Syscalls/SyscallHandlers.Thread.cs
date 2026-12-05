@@ -286,11 +286,18 @@ public partial class SyscallManager
             return new ValueTask<int>(-(int)Errno.ETIMEDOUT);
         }
 
+        ValueTask<int> result;
         if (!Logger.IsEnabled(LogLevel.Trace) && task.TryWaitFutex(waiter, registration, timeoutMs, out var pending))
-            return pending;
-
-        return AwaitFutexWait(task, waitKey, waiter, registration, timeoutMs, opName, uaddr, expectedValue,
-            bitsetMask, isPrivate);
+            result = pending;
+        else
+            result = AwaitFutexWait(task, waitKey, waiter, registration, timeoutMs, opName, uaddr, expectedValue,
+                bitsetMask, isPrivate);
+#if PODISH_BOOT_PROFILE
+        if (!result.IsCompleted && timeoutMs is >= 500 && task.IsBootProfileGraphicsTask)
+            task.BeginBootProfileGraphicsWait(timeoutMs.Value,
+                $"futex={opName} key={waitKey.Kind}:{waitKey.PageValue:x}:{waitKey.OffsetWithinPage} uaddr=0x{uaddr:x}");
+#endif
+        return result;
     }
 
     private async ValueTask<int> AwaitFutexWait(FiberTask task, FutexKey waitKey, Waiter waiter,

@@ -2861,6 +2861,9 @@ public partial class FiberTask
     private void FinalizeAsyncSyscall(long result, Exception? error)
     {
         PendingWideSyscall = null;
+#if PODISH_BOOT_PROFILE
+        FinishBootProfileGraphicsWait(result, error);
+#endif
         try
         {
             if (IsRetiring || Status == FiberTaskStatus.Terminated || Exited)

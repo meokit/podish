@@ -80,7 +80,7 @@ public partial class KernelScheduler
                 var pc = task.CPU.InstructionPointer;
                 var area = task.Process.Mem.FindVmArea(pc);
                 var location = area == null ? $"0x{pc:x}" :
-                    $"{area.Name}+0x{pc - area.Start + (ulong)area.Offset:x}";
+                    $"{area.File?.GetBestEffortPath() ?? area.Name}+0x{pc - area.Start + (ulong)area.Offset:x}";
                 Logger.LogWarning("[boot profile service] pid={Pid} tid={Tid} name={Name} status={Status}/{Mode} syscall={Syscall} pc={Location} binder={Binder}",
                     task.PID, task.TID, task.Process.Comm, task.Status, task.ExecutionMode,
                     task.ExecutionMode == TaskExecutionMode.WaitingAsyncSyscall ? task.SyscallNr : 0,
@@ -105,5 +105,31 @@ public partial class FiberTask
 {
     internal Func<string>? BootProfileBinderWait { get; set; }
     internal long BootProfileReadySince { get; set; }
+
+    private (long Start, int Timeout, string Detail)? _bootProfileGraphicsWait;
+
+    internal bool IsBootProfileGraphicsTask =>
+        Process.ExecutablePathRaw.AsSpan().EndsWith("/surfaceflinger"u8) ||
+        Process.ExecutablePathRaw.AsSpan().EndsWith("/bootanimation"u8) ||
+        Process.ExecutablePathRaw.AsSpan().IndexOf("graphics.composer"u8) >= 0;
+
+    internal void BeginBootProfileGraphicsWait(int timeout, string detail) =>
+        _bootProfileGraphicsWait = (Stopwatch.GetTimestamp(), timeout, detail);
+
+    private void FinishBootProfileGraphicsWait(long result, Exception? error)
+    {
+        var wait = _bootProfileGraphicsWait;
+        _bootProfileGraphicsWait = null;
+        if (wait is not { } w || error != null) return;
+        var elapsed = Stopwatch.GetElapsedTime(w.Start).TotalMilliseconds;
+        if (result == 0 && elapsed < 1000) return;
+        var pc = CPU.InstructionPointer;
+        var area = Process.Mem.FindVmArea(pc);
+        var location = area == null ? $"0x{pc:x}" :
+            $"{area.File?.GetBestEffortPath() ?? area.Name}+0x{pc - area.Start + (ulong)area.Offset:x}";
+        Logger.LogWarning("[boot profile graphics wait] pid={Pid} tid={Tid} exe={Exe} pc={Pc} {Detail} timeout_ms={Timeout} elapsed_ms={Elapsed:F1} result={Result}",
+            PID, TID, Process.ExecutablePath, location, w.Detail, w.Timeout,
+            elapsed, result);
+    }
 }
 #endif
