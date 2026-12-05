@@ -23,6 +23,21 @@ public sealed class DirectVulkanCapabilityPolicyTests
     }
 
     [Theory]
+    [InlineData(2, 4, false, 1)]
+    [InlineData(1, 4, true, 2)]
+    [InlineData(1, 4, false, 0)]
+    public void RenderPass2RequiresActualNativePath(int instance, int physical, bool extension, int expected) =>
+        Assert.Equal(expected, (int)DirectVulkanCapabilityPolicy.RenderPass2(Api(instance), Api(physical), extension));
+
+    [Fact]
+    public void GuestRenderPass2RequiresBothDependencies()
+    {
+        Assert.False(DirectVulkanCapabilityPolicy.RenderPass2Dependencies(GuestExtension.Multiview));
+        Assert.False(DirectVulkanCapabilityPolicy.RenderPass2Dependencies(GuestExtension.Maintenance2));
+        Assert.True(DirectVulkanCapabilityPolicy.RenderPass2Dependencies(GuestExtension.Multiview | GuestExtension.Maintenance2));
+    }
+
+    [Theory]
     [InlineData(1, 4, false, true, 6, 134217727u, 6, 1)]
     [InlineData(0, 4, true, true, 32, uint.MaxValue, 8, 2)]
     [InlineData(0, 4, false, true, 32, uint.MaxValue, 8, 0)]

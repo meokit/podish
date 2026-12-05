@@ -235,8 +235,9 @@ int main(void) {
                                   "VK_KHR_timeline_semaphore",
                                   "VK_KHR_maintenance1",
                                   "VK_KHR_maintenance2",
-                                  "VK_KHR_multiview"};
-    dci.enabledExtensionCount = 11;
+                                  "VK_KHR_multiview",
+                                  "VK_KHR_create_renderpass2"};
+    dci.enabledExtensionCount = 12;
     dci.ppEnabledExtensionNames = promotedExts;
     VkPhysicalDeviceMultiviewFeatures multiview = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
                                                    .multiview = VK_TRUE};

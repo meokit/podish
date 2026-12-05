@@ -7,7 +7,7 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096,
+    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192,
 }
 
 internal enum NativeSync2Path { None, Core, Khr }
@@ -15,6 +15,7 @@ internal enum NativeTimelinePath { None, Core, Khr }
 internal enum NativeMaintenance1Path { None, Core, Khr }
 internal enum NativeMaintenance2Path { None, Core, Khr }
 internal enum NativeMultiviewPath { None, Core, Khr }
+internal enum NativeRenderPass2Path { None, Core, Khr }
 internal readonly record struct NativeMultiviewCapability(NativeMultiviewPath Path, uint ViewCount, uint InstanceIndex);
 
 internal static class DirectVulkanCapabilityPolicy
@@ -30,6 +31,16 @@ internal static class DirectVulkanCapabilityPolicy
         return path == NativeMultiviewPath.None ? default :
             new(path, MultiviewMinimumViews, MultiviewMinimumInstanceIndex);
     }
+
+    internal static NativeRenderPass2Path RenderPass2(uint instanceApi, uint physicalApi, bool extension)
+    {
+        if (Math.Min(instanceApi, physicalApi) >= ((1u << 22) | (2u << 12))) return NativeRenderPass2Path.Core;
+        return extension ? NativeRenderPass2Path.Khr : NativeRenderPass2Path.None;
+    }
+
+    internal static bool RenderPass2Dependencies(GuestExtension enabled) =>
+        (enabled & (GuestExtension.Multiview | GuestExtension.Maintenance2)) ==
+        (GuestExtension.Multiview | GuestExtension.Maintenance2);
 
     internal static NativeMaintenance2Path Maintenance2(uint hostInstance, uint hostPhysical, bool extension)
     {

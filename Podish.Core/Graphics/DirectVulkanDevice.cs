@@ -484,7 +484,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 f[0] != (ulong)DirectVulkanOperation.DeviceWaitIdle &&
                 f[0] != (ulong)DirectVulkanOperation.AcquireImageANDROID) return DeviceLost;
             if (DirectVulkanAbi.RequiredExtension(f[0]) != 0)
-                return Track(device, DispatchPromotedDevice(device, task, f));
+                return Track(device, DispatchPromotedDevice(s, device, task, f));
             switch ((DirectVulkanOperation)f[0])
             {
                 case DirectVulkanOperation.DestroyDevice:
@@ -818,6 +818,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         uint extensionCount = U32(bytes, 48);
         if (!TryExtensions(task, extensionCount, U64(bytes, 56), AvailableDeviceExtensions(s, physical), out var enabled))
             return ExtensionNotPresent;
+        if ((enabled & GuestExtension.RenderPass2) != 0 && !DirectVulkanCapabilityPolicy.RenderPass2Dependencies(enabled))
+            return ExtensionNotPresent;
+        var renderPass2Path = (enabled & GuestExtension.RenderPass2) != 0 ? NativeRenderPass2(s, physical) : NativeRenderPass2Path.None;
         var maintenance2Path = (enabled & GuestExtension.Maintenance2) != 0 ? NativeMaintenance2(s, physical) : NativeMaintenance2Path.None;
         var maintenance1Path = (enabled & GuestExtension.Maintenance1) != 0 ? NativeMaintenance1(s, physical) : NativeMaintenance1Path.None;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
@@ -863,10 +866,11 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         Put32(nativeTimeline, 16, timeline ? 1u : 0u);
         InitHeader(nativeMultiview, (uint)DirectVulkanStruct.PhysicalDeviceMultiviewFeatures);
         Put32(nativeMultiview, 16, multiview ? 1u : 0u);
-        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName,
+        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name,
             feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview)
         {
-            byte** nativeExtensions = stackalloc byte*[6];
+            byte** nativeExtensions = stackalloc byte*[7];
+            if (renderPass2Path == NativeRenderPass2Path.Khr) nativeExtensions[ci.ExtensionCount++] = renderPass2Ext;
             if (multiviewCapability.Path == NativeMultiviewPath.Khr) nativeExtensions[ci.ExtensionCount++] = multiviewExt;
             if (maintenance2Path == NativeMaintenance2Path.Khr) nativeExtensions[ci.ExtensionCount++] = maintenance2Ext;
             if (maintenance1Path == NativeMaintenance1Path.Khr) nativeExtensions[ci.ExtensionCount++] = maintenance1Ext;
@@ -913,6 +917,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 device.GetDescriptorLayoutSupport = DeviceProc(s, handle, "vkGetDescriptorSetLayoutSupport\0"u8);
                 initialized = device.GetDescriptorLayoutSupport != 0;
             }
+            if (initialized && renderPass2Path != NativeRenderPass2Path.None) initialized = InitializeRenderPass2(s, device, renderPass2Path);
             if (initialized && maintenance1Path != NativeMaintenance1Path.None) initialized = InitializeMaintenance1(s, device, maintenance1Path);
             if (initialized && sync2) initialized = InitializeSync2(s, device, sync2Path);
             if (initialized && timeline) initialized = InitializeTimeline(s, device, timelineCapability);

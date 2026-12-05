@@ -13,9 +13,10 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_maintenance1") ? 1 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_maintenance2") ? 2 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_multiview") ? 4 : 0;
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_create_renderpass2") ? 8 : 0;
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_dynamic_rendering"));
     }
-    CHECK(maintenanceBits == 7);
+    CHECK(maintenanceBits == 15);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);

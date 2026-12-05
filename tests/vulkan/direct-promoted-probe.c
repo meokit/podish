@@ -174,15 +174,22 @@ static int run_promoted(void) {
                           "VK_KHR_timeline_semaphore",
                           "VK_KHR_maintenance1",
                           "VK_KHR_maintenance2",
-                          "VK_KHR_multiview"};
+                          "VK_KHR_multiview",
+                          "VK_KHR_create_renderpass2"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 11,
+                              .enabledExtensionCount = 12,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
+    const char* rp2Only = "VK_KHR_create_renderpass2";
+    VkDeviceCreateInfo missingDeps = dci;
+    missingDeps.enabledExtensionCount = 1;
+    missingDeps.ppEnabledExtensionNames = &rp2Only;
+    missingDeps.pNext = NULL;
+    CHECK(vkCreateDevice(physical, &missingDeps, NULL, &device) == VK_ERROR_EXTENSION_NOT_PRESENT && !device);
     features.features.geometryShader = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     features.features.geometryShader = VK_FALSE;
@@ -201,7 +208,7 @@ static int run_promoted(void) {
     features.pNext = &sync2;
     dci.enabledExtensionCount = 6;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 11;
+    dci.enabledExtensionCount = 12;
     multiview.multiviewGeometryShader = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     multiview.multiviewGeometryShader = VK_FALSE;
@@ -217,6 +224,7 @@ static int run_promoted(void) {
     PFN_vkGetDeviceQueue getQueue = (PFN_vkGetDeviceQueue)vkGetDeviceProcAddr(device, "vkGetDeviceQueue");
     PFN_vkQueueSubmit2KHR submit2 = (PFN_vkQueueSubmit2KHR)vkGetDeviceProcAddr(device, "vkQueueSubmit2KHR");
     CHECK(!vkGetDeviceProcAddr(device, "vkTrimCommandPoolKHR"));
+    CHECK(!vkGetDeviceProcAddr(device, "vkCreateRenderPass2KHR"));
     VkQueue disabledQueue = NULL;
     CHECK(getQueue && submit2);
     getQueue(device, 0, 0, &disabledQueue);
@@ -229,7 +237,7 @@ static int run_promoted(void) {
     CHECK(createSem && createSem(device, &semInfo, NULL, &disabledSemaphore) == VK_ERROR_FEATURE_NOT_PRESENT);
     vkDestroyDevice(device, NULL);
     device = NULL;
-    dci.enabledExtensionCount = 11;
+    dci.enabledExtensionCount = 12;
     timeline.pNext = &multiview;
     multiview.multiview = VK_FALSE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
@@ -247,7 +255,7 @@ static int run_promoted(void) {
     sync2.synchronization2 = VK_TRUE;
     timeline.timelineSemaphore = VK_TRUE;
     timeline.pNext = &multiview;
-    dci.enabledExtensionCount = 11;
+    dci.enabledExtensionCount = 12;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
     CHECK(!vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));

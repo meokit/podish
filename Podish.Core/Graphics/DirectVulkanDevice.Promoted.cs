@@ -17,6 +17,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         new(GuestExtension.CopyCommands2, "VK_KHR_copy_commands2\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance3, "VK_KHR_maintenance3\0"u8.ToArray(), 1),
         new(GuestExtension.Synchronization2, "VK_KHR_synchronization2\0"u8.ToArray(), 1),
+        new(GuestExtension.RenderPass2, "VK_KHR_create_renderpass2\0"u8.ToArray(), 1),
         new(GuestExtension.Multiview, "VK_KHR_multiview\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance2, "VK_KHR_maintenance2\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance1, "VK_KHR_maintenance1\0"u8.ToArray(), 2),
@@ -29,6 +30,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) |
+        (NativeRenderPass2(s, physical) != NativeRenderPass2Path.None ? GuestExtension.RenderPass2 : GuestExtension.None) |
         (NativeMultiview(s, physical).Path != NativeMultiviewPath.None ? GuestExtension.Multiview : GuestExtension.None) |
         (NativeMaintenance2(s, physical) != NativeMaintenance2Path.None ? GuestExtension.Maintenance2 : GuestExtension.None) |
         (NativeMaintenance1(s, physical) != NativeMaintenance1Path.None ? GuestExtension.Maintenance1 : GuestExtension.None) |
@@ -106,6 +108,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (f[1] != s.Token) return InitializationFailed;
         var available = CommonDeviceExtensions(s);
         if (_hostAnyMaintenance1) available |= GuestExtension.Maintenance1;
+        if (bit == GuestExtension.RenderPass2 && AnyRenderPass2(s)) available |= bit;
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnySync2) available |= GuestExtension.Synchronization2;
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnyTimeline) available |= GuestExtension.TimelineSemaphore;
         return ((bit == GuestExtension.Properties2 ? s.InstanceExtensions : available) & bit) != 0
@@ -282,13 +285,15 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private int DispatchPromotedDevice(Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    private int DispatchPromotedDevice(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
         var bit = (GuestExtension)DirectVulkanAbi.RequiredExtension(f[0]);
         if (bit == GuestExtension.Properties2 || (d.Extensions & bit) == 0) return ExtensionNotPresent;
         if (d.Lost) return DeviceLost;
         switch ((DirectVulkanOperation)f[0])
         {
+            case DirectVulkanOperation.CreateRenderPass2:
+                return CreateRenderPass2(s, d, task, f[2], f[3], f[4]);
             case DirectVulkanOperation.TrimCommandPool:
                 return TrimPool(d, f[2], (uint)f[3]);
             case DirectVulkanOperation.GetSemaphoreCounterValue:

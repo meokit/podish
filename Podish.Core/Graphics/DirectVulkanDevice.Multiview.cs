@@ -77,18 +77,24 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (sc != 0) Read(task, U64(node, 24), System.Runtime.InteropServices.MemoryMarshal.AsBytes(masks[..(int)sc]));
         if (dc != 0) Read(task, U64(node, 40), System.Runtime.InteropServices.MemoryMarshal.AsBytes(offsets[..(int)dc]));
         if (cc != 0) Read(task, U64(node, 56), System.Runtime.InteropServices.MemoryMarshal.AsBytes(correlations[..(int)cc]));
-        uint allowed = (1u << (int)d.MultiviewCapability.ViewCount) - 1;
-        for (int i = 0; i < sc; i++)
+        return ValidRenderPassViews(d, masks[..(int)sc], offsets[..(int)dc], correlations[..(int)cc], out union);
+    }
+
+    private static bool ValidRenderPassViews(Device d, ReadOnlySpan<uint> masks, ReadOnlySpan<int> offsets,
+        ReadOnlySpan<uint> correlations, out uint union)
+    {
+        union = 0;
+        uint allowed = d.MultiviewEnabled ? (1u << (int)d.MultiviewCapability.ViewCount) - 1 : 0;
+        foreach (uint mask in masks)
         {
-            if ((masks[i] & ~allowed) != 0 || (masks[i] == 0) != (masks[0] == 0)) return false;
-            union |= masks[i];
+            if ((mask & ~allowed) != 0 || (mask == 0) != (masks[0] == 0)) return false;
+            union |= mask;
         }
         // The existing dependency domain supports same-view ordering only.
-        for (int i = 0; i < dc; i++) if (offsets[i] != 0) return false;
+        foreach (int offset in offsets) if (offset != 0) return false;
         uint correlated = 0;
-        for (int i = 0; i < cc; i++)
+        foreach (uint mask in correlations)
         {
-            uint mask = correlations[i];
             if (mask == 0 || (mask & ~union) != 0 || (mask & correlated) != 0) return false;
             correlated |= mask;
         }

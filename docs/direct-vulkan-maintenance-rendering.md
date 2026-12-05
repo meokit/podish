@@ -225,3 +225,34 @@ Wayland presentation all pass. This is an actual restricted multiview
 extension domain, not a claim of full Vulkan 1.1 conformance.
 Next prerequisite is real RenderPass2, then depth/stencil resolve and
 dynamic rendering. No private extension or guest version change.
+
+## Standard RenderPass2 prerequisite
+
+`VK_KHR_create_renderpass2` is advertised only with actual native
+core 1.2 or KHR support plus available guest multiview+maintenance2.
+Device creation requires both prerequisite extensions enabled even when
+multiview feature itself is disabled. A native effective 1.1 session enables
+the actual native KHR extension. All four native Create/Begin/Next/End
+RenderPass2 entrypoints must resolve; no lowered no-op thunks.
+
+The legacy and new APIs share attachment/layout/format/dependency
+validation and the same typed render-pass/framebuffer/pipeline/recording
+lifecycle. Reviewed LP64 AttachmentDescription2, AttachmentReference2,
+SubpassDescription2, SubpassDependency2, RenderPassCreateInfo2,
+SubpassBegin/EndInfo are bounded snapshots. Nested pNext not implemented
+by this slice fails closed; native arrays contain only host-owned pointers.
+View masks, correlation masks and zero view offsets reuse the multiview
+validator. Retains one color + optional depth, one/two subpass profile;
+no input/resolve/preserve attachments yet. Actual native v2 command
+begin/next/end shares legacy state validation; API family stays consistent
+per render-pass recording. No asynchronous graphics change.
+
+Actual stock and direct Bionic probe renders full legacy six views first,
+then native RenderPass2 color+depth with mask 0x21, then two native
+RenderPass2 subpasses with distinct masks 0x02 and 0x10 and real native
+NextSubpass2. Per-layer ViewIndex colors and vertex shift verify exactly
+the selected layers changed; unselected layers retained previous pixels.
+All four KHR commands execute; direct missing dependencies, disabled
+resolver and malformed nested pNext are rejected. Native token, SMP HAL
+four concurrent lifetimes, actual API ceiling1.1 native KHR path and stock
+SMP all pass. Depth/stencil resolve is a separate next gate.

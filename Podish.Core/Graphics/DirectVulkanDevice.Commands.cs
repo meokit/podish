@@ -117,7 +117,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal CommandBuffer? ExecutedSecondary;
         internal ImageUse? ActiveImage;
         internal CommandState State;
-        internal bool NativeRecording, OneTime, DeferredTransferOnly;
+        internal bool NativeRecording, OneTime, DeferredTransferOnly, ActiveRenderPass2;
     }
 
     private sealed partial class Device
@@ -255,6 +255,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
+        command.ActiveRenderPass2 = false;
         command.ActiveSubpass = command.SubpassContents = 0;
         command.ExecutedSecondaryToken = 0; command.ExecutedSecondary = null;
         command.ActiveImage = null;
@@ -348,8 +349,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer or
             DirectVulkanOperation.CmdBindPipeline or DirectVulkanOperation.CmdDraw)) return Poison(command);
         if (command.Level == 0 && command.ActiveFramebuffer != 0 && command.SubpassContents == 1 &&
-            op is not (DirectVulkanOperation.CmdExecuteCommands or DirectVulkanOperation.CmdNextSubpass or
-            DirectVulkanOperation.CmdEndRenderPass or DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer))
+            op is not (DirectVulkanOperation.CmdExecuteCommands or DirectVulkanOperation.CmdNextSubpass or DirectVulkanOperation.CmdNextSubpass2 or
+            DirectVulkanOperation.CmdEndRenderPass or DirectVulkanOperation.CmdEndRenderPass2 or DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer))
             return Poison(command);
         switch (op)
         {

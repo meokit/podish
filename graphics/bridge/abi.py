@@ -228,6 +228,10 @@ VULKAN_PROMOTED_POLICY = (
     ("vkSignalSemaphoreKHR", 169, 512, "device"),
     ("vkWaitSemaphoresKHR", 170, 512, "device"),
     ("vkTrimCommandPoolKHR", 171, 1024, "device"),
+    ("vkCreateRenderPass2KHR", 172, 8192, "device"),
+    ("vkCmdBeginRenderPass2KHR", 173, 8192, "device"),
+    ("vkCmdNextSubpass2KHR", 174, 8192, "device"),
+    ("vkCmdEndRenderPass2KHR", 175, 8192, "device"),
 )
 VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_POLICY}
 
@@ -284,6 +288,13 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkRenderPassMultiviewCreateInfo", 1000053000, 64),
     ("VkPhysicalDeviceMultiviewFeatures", 1000053001, 32),
     ("VkPhysicalDeviceMultiviewProperties", 1000053002, 24),
+    ("VkAttachmentDescription2", 1000109000, 56),
+    ("VkAttachmentReference2", 1000109001, 32),
+    ("VkSubpassDescription2", 1000109002, 88),
+    ("VkSubpassDependency2", 1000109003, 48),
+    ("VkRenderPassCreateInfo2", 1000109004, 80),
+    ("VkSubpassBeginInfo", 1000109005, 24),
+    ("VkSubpassEndInfo", 1000109006, 16),
 )
 
 def vulkan_canonical_name(name):

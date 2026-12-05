@@ -263,25 +263,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         finally { ArrayPool<byte>.Shared.Return(rental, clearArray: true); }
     }
 
-    private int CreateRenderPass(Session s, Device d, FiberTask task, ulong address, ulong output)
+    private readonly record struct RenderPassAttachmentMetadata(uint Samples, uint Initial, uint Final,
+        bool Load, bool Stored, bool HasDepth, uint DepthLayout);
+
+    // Both Vulkan render pass ABIs share the same restricted attachment,
+    // layout, format and lifetime contract. Attachment payloads are
+    // canonical VkAttachmentDescription fields without guest pointers.
+    private static int ValidateRenderPassAttachments(Device d, Span<byte> attachment, uint attachmentCount,
+        uint subpassCount, uint viewMask, out RenderPassAttachmentMetadata metadata)
     {
-        Span<byte> b = stackalloc byte[64]; Read(task, address, b);
-        uint subpassCount = U32(b, 32), dependencyCount = U32(b, 48), attachmentCount = U32(b, 20);
-        bool hasDepth = attachmentCount == 2;
         uint depthLayout = DepthLayout;
-        if (U32(b, 0) != 38 || U32(b, 16) != 0 || attachmentCount is not (1 or 2) || subpassCount is 0 or > 2 || hasDepth && subpassCount != 1 ||
-            dependencyCount != subpassCount - 1 && !(subpassCount == 1 && dependencyCount == 1)) return InitializationFailed;
-        Span<byte> multiview = stackalloc byte[64];
-        Span<uint> masks = stackalloc uint[2], correlations = stackalloc uint[(int)MaxImageArrayLayers];
-        Span<int> offsets = stackalloc int[1];
-        masks.Clear(); correlations.Clear(); offsets.Clear(); multiview.Clear();
-        bool hasMultiview = U64(b, 8) != 0;
-        uint viewMask = 0;
-        if (hasMultiview && !ReadMultiviewPass(d, task, U64(b, 8), subpassCount, dependencyCount,
-            multiview, masks, offsets, correlations, out viewMask)) return InitializationFailed;
-        Span<byte> attachment = stackalloc byte[(int)attachmentCount * 36], subpasses = stackalloc byte[(int)subpassCount * 72],
-            references = stackalloc byte[(int)subpassCount * 8], depthReference = stackalloc byte[8], dependency = stackalloc byte[28];
-        Read(task, U64(b, 24), attachment); Read(task, U64(b, 40), subpasses);
+        bool hasDepth = attachmentCount >= 2;
+        metadata = default;
         uint samples = U32(attachment, 8), initial = U32(attachment, 28), final = U32(attachment, 32);
         bool load = U32(attachment, 12) == 0;
         bool present = initial == PresentLayout || final == PresentLayout;
@@ -308,6 +301,52 @@ internal sealed unsafe partial class DirectVulkanDevice
                 ImageFormat(d.ImageFormatQuery, d.Physical, DepthAttachment, 0, formatProperties, DepthStencil) != Success)
                 return FormatNotSupported;
         }
+        metadata = new(samples, initial, final, load, U32(attachment, 16) == 0, hasDepth, depthLayout);
+        return Success;
+    }
+
+    private static bool ValidateRenderPassDependency(ReadOnlySpan<byte> dependency, uint subpassCount, uint viewMask)
+    {
+        // Two inline color subpasses sharing one attachment, with a
+        // real framebuffer-local dependency from 0 to 1.
+        if (subpassCount == 1)
+        {
+            // Ordinary external->color render pass dependency. No
+            // external queue ownership or memory outside this attachment.
+            if (U32(dependency, 0) != uint.MaxValue || U32(dependency, 4) != 0 ||
+                U32(dependency, 8) != ColorStage || U32(dependency, 12) != ColorStage ||
+                U32(dependency, 16) != 0 || (U32(dependency, 20) != ColorWrite && U32(dependency, 20) != (ColorWrite | 0x80u)) ||
+                U32(dependency, 24) > 1) return false;
+        }
+        else if (U32(dependency, 0) != 0 || U32(dependency, 4) != 1 ||
+            U32(dependency, 8) != ColorStage || U32(dependency, 12) != ColorStage ||
+            U32(dependency, 16) != ColorWrite || U32(dependency, 20) != (ColorWrite | 0x80u) ||
+            (U32(dependency, 24) != 1 && !(viewMask != 0 && U32(dependency, 24) == 3))) return false;
+        return true;
+    }
+
+    private int CreateRenderPass(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        Span<byte> b = stackalloc byte[64]; Read(task, address, b);
+        uint subpassCount = U32(b, 32), dependencyCount = U32(b, 48), attachmentCount = U32(b, 20);
+        bool hasDepth = attachmentCount == 2;
+        uint depthLayout = DepthLayout;
+        if (U32(b, 0) != 38 || U32(b, 16) != 0 || attachmentCount is not (1 or 2) || subpassCount is 0 or > 2 || hasDepth && subpassCount != 1 ||
+            dependencyCount != subpassCount - 1 && !(subpassCount == 1 && dependencyCount == 1)) return InitializationFailed;
+        Span<byte> multiview = stackalloc byte[64];
+        Span<uint> masks = stackalloc uint[2], correlations = stackalloc uint[(int)MaxImageArrayLayers];
+        Span<int> offsets = stackalloc int[1];
+        masks.Clear(); correlations.Clear(); offsets.Clear(); multiview.Clear();
+        bool hasMultiview = U64(b, 8) != 0;
+        uint viewMask = 0;
+        if (hasMultiview && !ReadMultiviewPass(d, task, U64(b, 8), subpassCount, dependencyCount,
+            multiview, masks, offsets, correlations, out viewMask)) return InitializationFailed;
+        Span<byte> attachment = stackalloc byte[(int)attachmentCount * 36], subpasses = stackalloc byte[(int)subpassCount * 72],
+            references = stackalloc byte[(int)subpassCount * 8], depthReference = stackalloc byte[8], dependency = stackalloc byte[28];
+        Read(task, U64(b, 24), attachment); Read(task, U64(b, 40), subpasses);
+        int validated = ValidateRenderPassAttachments(d, attachment, attachmentCount, subpassCount, viewMask, out var metadata);
+        if (validated != Success) return validated;
+        depthLayout = metadata.DepthLayout;
         for (int i = 0; i < subpassCount; i++)
         {
             var sub = subpasses.Slice(i * 72, 72);
@@ -326,21 +365,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (dependencyCount != 0)
         {
             Read(task, U64(b, 56), dependency);
-            // Two inline color subpasses sharing one attachment, with a
-            // real framebuffer-local dependency from 0 to 1.
-            if (subpassCount == 1)
-            {
-                // Ordinary external->color render pass dependency. No
-                // external queue ownership or memory outside this attachment.
-                if (U32(dependency, 0) != uint.MaxValue || U32(dependency, 4) != 0 ||
-                    U32(dependency, 8) != ColorStage || U32(dependency, 12) != ColorStage ||
-                    U32(dependency, 16) != 0 || (U32(dependency, 20) != ColorWrite && U32(dependency, 20) != (ColorWrite | 0x80u)) ||
-                    U32(dependency, 24) > 1) return InitializationFailed;
-            }
-            else if (U32(dependency, 0) != 0 || U32(dependency, 4) != 1 ||
-                U32(dependency, 8) != ColorStage || U32(dependency, 12) != ColorStage ||
-                U32(dependency, 16) != ColorWrite || U32(dependency, 20) != (ColorWrite | 0x80u) ||
-                (U32(dependency, 24) != 1 && !(viewMask != 0 && U32(dependency, 24) == 3))) return InitializationFailed;
+            if (!ValidateRenderPassDependency(dependency, subpassCount, viewMask)) return InitializationFailed;
         }
         InitHeader(b, 38); Put32(b, 20, attachmentCount); Put32(b, 32, subpassCount); Put32(b, 48, dependencyCount);
         fixed (byte* ptr = b, att = attachment, sub = subpasses, rf = references, dep = dependency, ds = depthReference, mv = multiview)
@@ -359,7 +384,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             PutPointer(b, 24, att); PutPointer(b, 40, sub);
             if (dependencyCount != 0) PutPointer(b, 56, dep);
             return CreateGraphicsObject(s, d, task, output, GraphicsKind.RenderPass, d.CreateRenderPass, ptr,
-                subpassCount: subpassCount, samples: samples, hasDepth: hasDepth, colorStored: U32(attachment, 16) == 0, colorInitial: initial, colorFinal: final, colorLoad: load, depthAttachmentLayout: depthLayout, viewMask: viewMask);
+                subpassCount: subpassCount, samples: metadata.Samples, hasDepth: metadata.HasDepth, colorStored: metadata.Stored, colorInitial: metadata.Initial, colorFinal: metadata.Final, colorLoad: metadata.Load, depthAttachmentLayout: depthLayout, viewMask: viewMask);
         }
     }
 
@@ -613,6 +638,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         switch ((DirectVulkanOperation)f[0])
         {
+            case DirectVulkanOperation.CmdBeginRenderPass2:
+            case DirectVulkanOperation.CmdNextSubpass2:
+            case DirectVulkanOperation.CmdEndRenderPass2: return RecordRenderPass2(d, c, task, f);
             case DirectVulkanOperation.CmdBeginRenderPass: return BeginRender(d, c, task, f[2], (uint)f[3]);
             case DirectVulkanOperation.CmdEndRenderPass: return EndRender(d, c);
             case DirectVulkanOperation.CmdNextSubpass: return NextGraphicsSubpass(d, c, (uint)f[2]);
@@ -667,7 +695,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int BeginRender(Device d, CommandBuffer c, FiberTask task, ulong address, uint contents)
+    private static int BeginRender(Device d, CommandBuffer c, FiberTask task, ulong address, uint contents, bool renderPass2 = false)
     {
         if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer != 0 || contents > 1) return Poison(c);
         Span<byte> b = stackalloc byte[64]; Read(task, address, b);
@@ -700,21 +728,32 @@ internal sealed unsafe partial class DirectVulkanDevice
         fixed (byte* ptr = b, clear = color)
         {
             if (clearCount != 0) PutPointer(b, 56, clear);
-            ((delegate* unmanaged<nint, void*, uint, void>)d.BeginRenderPass)(c.Handle, ptr, contents);
+            if (renderPass2)
+            {
+                Span<byte> beginInfo = stackalloc byte[24]; InitHeader(beginInfo, 1000109005); Put32(beginInfo, 16, contents);
+                fixed (byte* subpass = beginInfo)
+                    ((delegate* unmanaged<nint, void*, void*, void>)d.BeginRenderPass2)(c.Handle, ptr, subpass);
+            }
+            else ((delegate* unmanaged<nint, void*, uint, void>)d.BeginRenderPass)(c.Handle, ptr, contents);
         }
         UseGraphics(c, passToken); UseGraphics(c, frameToken); UseGraphics(c, frame.ParentB);
-        c.ActiveFramebuffer = frameToken; c.ActiveImage = use; c.BoundPipeline = 0; c.ActiveSubpass = 0; c.SubpassContents = contents;
+        c.ActiveRenderPass2 = renderPass2; c.ActiveFramebuffer = frameToken; c.ActiveImage = use; c.BoundPipeline = 0; c.ActiveSubpass = 0; c.SubpassContents = contents;
         c.ImageOperations++;
         return Success;
     }
 
-    private static int EndRender(Device d, CommandBuffer c)
+    private static int EndRender(Device d, CommandBuffer c, bool renderPass2 = false)
     {
         if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.ActiveImage == null || c.ActiveQuery != 0 ||
             !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
             !GetGraphics(d, frame.ParentA, GraphicsKind.RenderPass, out var pass) ||
-            c.ActiveSubpass + 1 != pass.SubpassCount) return Poison(c);
-        ((delegate* unmanaged<nint, void>)d.EndRenderPass)(c.Handle);
+            c.ActiveSubpass + 1 != pass.SubpassCount || c.ActiveRenderPass2 != renderPass2) return Poison(c);
+        if (renderPass2)
+        {
+            Span<byte> endInfo = stackalloc byte[16]; InitHeader(endInfo, 1000109006);
+            fixed (byte* p = endInfo) ((delegate* unmanaged<nint, void*, void>)d.EndRenderPass2)(c.Handle, p);
+        }
+        else ((delegate* unmanaged<nint, void>)d.EndRenderPass)(c.Handle);
         c.ActiveImage.Layout = pass.ColorFinal;
         // Whole-array state remains defined only if all layers were
         // initialized or the actual render pass view union covered them.
@@ -722,18 +761,25 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint fullMask = (1u << (int)image.Layers) - 1;
         c.ActiveImage.Defined = pass.ColorStored &&
             (pass.ViewMask == 0 || pass.ViewMask == fullMask || c.ActiveImage.Defined);
-        c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0; c.ActiveSubpass = c.SubpassContents = 0;
+        c.ActiveRenderPass2 = false; c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0; c.ActiveSubpass = c.SubpassContents = 0;
         c.ImageOperations++;
         return Success;
     }
 
-    private static int NextGraphicsSubpass(Device d, CommandBuffer c, uint contents)
+    private static int NextGraphicsSubpass(Device d, CommandBuffer c, uint contents, bool renderPass2 = false)
     {
         if (!CanGraphicsRecord(d, c) || contents > 1 || c.ActiveFramebuffer == 0 || c.ActiveImage == null ||
             c.ActiveQuery != 0 || !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
             !GetGraphics(d, frame.ParentA, GraphicsKind.RenderPass, out var pass) ||
-            c.ActiveSubpass + 1 >= pass.SubpassCount || pass.ViewMask != 0 && contents != 0) return Poison(c);
-        ((delegate* unmanaged<nint, uint, void>)d.NextSubpass)(c.Handle, contents);
+            c.ActiveSubpass + 1 >= pass.SubpassCount || pass.ViewMask != 0 && contents != 0 || c.ActiveRenderPass2 != renderPass2) return Poison(c);
+        if (renderPass2)
+        {
+            Span<byte> beginInfo = stackalloc byte[24], endInfo = stackalloc byte[16];
+            InitHeader(beginInfo, 1000109005); Put32(beginInfo, 16, contents); InitHeader(endInfo, 1000109006);
+            fixed (byte* b = beginInfo, e = endInfo)
+                ((delegate* unmanaged<nint, void*, void*, void>)d.NextSubpass2)(c.Handle, b, e);
+        }
+        else ((delegate* unmanaged<nint, uint, void>)d.NextSubpass)(c.Handle, contents);
         c.ActiveSubpass++; c.SubpassContents = contents; c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }
