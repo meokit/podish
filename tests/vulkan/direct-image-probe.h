@@ -11,6 +11,7 @@ _Static_assert(offsetof(VkImageMemoryBarrier, image) == 40, "image handle offset
 #include "direct-transfer-probe.h"
 #ifdef PODISH_VK_DRAW
 #include "direct-draw-probe.h"
+#include "direct-subpass-probe.h"
 #endif
 
 static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysicalDevice physical,
@@ -217,6 +218,7 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
                    atom) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 10, api, mp,
                    atom) == 0);
+    CHECK(run_subpass(deviceGet, device, queue, command, image, Side, &readback, map, seed) == 0);
 #endif
 #endif
     if (seed == 4) {

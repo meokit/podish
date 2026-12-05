@@ -163,6 +163,7 @@ _VULKAN_POLICY = (
     ("vkCmdBeginQuery", 121, "borrow", "device"),
     ("vkCmdEndQuery", 122, "borrow", "device"),
     ("vkCmdCopyQueryPoolResults", 123, "borrow", "device"),
+    ("vkCmdNextSubpass", 124, "borrow", "device"),
 )
 
 def vulkan_argument_locations(name):

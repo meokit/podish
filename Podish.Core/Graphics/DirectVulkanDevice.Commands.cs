@@ -108,6 +108,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal IndirectRead? Indirect;
         internal readonly List<ulong> UsedBoundBuffers = new(MaxBuffers);
         internal ulong ActiveFramebuffer, BoundPipeline;
+        internal uint ActiveSubpass;
         internal ImageUse? ActiveImage;
         internal CommandState State;
         internal bool NativeRecording, OneTime;
@@ -242,6 +243,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
+        command.ActiveSubpass = 0;
         command.ActiveImage = null;
         command.State = CommandState.Initial;
         command.NativeRecording = false;
@@ -384,6 +386,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
+        command.ActiveSubpass = 0;
         command.ActiveImage = null;
         command.State = rc == Success ? CommandState.Recording : CommandState.Invalid;
         command.NativeRecording = rc == Success;

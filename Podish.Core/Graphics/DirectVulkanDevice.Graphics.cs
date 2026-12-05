@@ -10,7 +10,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxGraphicsObjects = 32;
     private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler, BufferView, ComputePipeline }
     private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
-        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0)
+        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0)
     {
         internal readonly GraphicsKind Kind = kind;
         internal readonly ulong Handle = handle, ParentA = parentA, ParentB = parentB;
@@ -21,13 +21,14 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly uint DynamicMask = dynamicMask;
         internal readonly DirectVulkanShaderValidator.StorageRequirement? Storage = storage;
         internal readonly uint PushBytes = pushBytes, PushStages = pushStages;
+        internal readonly uint SubpassCount = subpassCount, SubpassIndex = subpassIndex;
     }
 
     private sealed partial class Device
     {
         internal nint CreateView, DestroyView, CreateShader, DestroyShader, CreateRenderPass, DestroyRenderPass;
         internal nint CreateFramebuffer, DestroyFramebuffer, CreateLayout, DestroyLayout, CreatePipeline, DestroyPipeline;
-        internal nint BeginRenderPass, EndRenderPass, BindPipeline, Draw;
+        internal nint BeginRenderPass, EndRenderPass, NextSubpass, BindPipeline, Draw;
         internal nint CreateBufferView, DestroyBufferView;
         internal ulong TexelAlignment;
         internal uint MaxTexelElements;
@@ -50,6 +51,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.DestroyPipeline = DeviceProc(s, d.Handle, "vkDestroyPipeline\0"u8);
         d.BeginRenderPass = DeviceProc(s, d.Handle, "vkCmdBeginRenderPass\0"u8);
         d.EndRenderPass = DeviceProc(s, d.Handle, "vkCmdEndRenderPass\0"u8);
+        d.NextSubpass = DeviceProc(s, d.Handle, "vkCmdNextSubpass\0"u8);
         d.BindPipeline = DeviceProc(s, d.Handle, "vkCmdBindPipeline\0"u8);
         d.Draw = DeviceProc(s, d.Handle, "vkCmdDraw\0"u8);
         d.CreateBufferView = DeviceProc(s, d.Handle, "vkCreateBufferView\0"u8);
@@ -57,7 +59,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return d.CreateView != 0 && d.DestroyView != 0 && d.CreateShader != 0 && d.DestroyShader != 0 &&
             d.CreateRenderPass != 0 && d.DestroyRenderPass != 0 && d.CreateFramebuffer != 0 && d.DestroyFramebuffer != 0 &&
             d.CreateLayout != 0 && d.DestroyLayout != 0 && d.CreatePipeline != 0 && d.DestroyPipeline != 0 &&
-            d.BeginRenderPass != 0 && d.EndRenderPass != 0 && d.BindPipeline != 0 && d.Draw != 0 && d.CreateBufferView != 0 && d.DestroyBufferView != 0;
+            d.BeginRenderPass != 0 && d.EndRenderPass != 0 && d.NextSubpass != 0 && d.BindPipeline != 0 && d.Draw != 0 && d.CreateBufferView != 0 && d.DestroyBufferView != 0;
     }
 
     private static bool GetGraphics(Device d, ulong token, GraphicsKind kind, out GraphicsObject obj)
@@ -151,12 +153,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private int SaveGraphics(Device d, FiberTask task, ulong token, ulong output, GraphicsKind kind, ulong handle,
-        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0)
+        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0)
     {
         if (handle == 0) return InitializationFailed;
         try
         {
-            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage, pushBytes, pushStages));
+            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage, pushBytes, pushStages, subpassCount, subpassIndex));
             WriteToken(task, output, token);
         }
         catch
@@ -170,12 +172,12 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int CreateGraphicsObject(Session s, Device d, FiberTask task, ulong output, GraphicsKind kind, nint proc,
         void* info, ulong parentA = 0, ulong parentB = 0, uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null,
-        uint pushBytes = 0, uint pushStages = 0)
+        uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1)
     {
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token), handle = 0;
         int rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)proc)(d.Handle, info, null, &handle);
-        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, shader, pushBytes: pushBytes, pushStages: pushStages) : rc;
+        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, shader, pushBytes: pushBytes, pushStages: pushStages, subpassCount: subpassCount) : rc;
     }
 
     private static bool CreateHeader(ReadOnlySpan<byte> b, uint type) => Header(b, type) && U32(b, 16) == 0;
@@ -241,22 +243,43 @@ internal sealed unsafe partial class DirectVulkanDevice
     private int CreateRenderPass(Session s, Device d, FiberTask task, ulong address, ulong output)
     {
         Span<byte> b = stackalloc byte[64]; Read(task, address, b);
-        if (!CreateHeader(b, 38) || U32(b, 20) != 1 || U32(b, 32) != 1 || U32(b, 48) != 0) return InitializationFailed;
-        Span<byte> attachment = stackalloc byte[36], subpass = stackalloc byte[72], reference = stackalloc byte[8];
-        Read(task, U64(b, 24), attachment); Read(task, U64(b, 40), subpass);
+        uint subpassCount = U32(b, 32), dependencyCount = U32(b, 48);
+        if (!CreateHeader(b, 38) || U32(b, 20) != 1 || subpassCount is 0 or > 2 ||
+            dependencyCount != subpassCount - 1) return InitializationFailed;
+        Span<byte> attachment = stackalloc byte[36], subpasses = stackalloc byte[(int)subpassCount * 72],
+            references = stackalloc byte[(int)subpassCount * 8], dependency = stackalloc byte[28];
+        Read(task, U64(b, 24), attachment); Read(task, U64(b, 40), subpasses);
         if (U32(attachment, 0) != 0 || U32(attachment, 4) != Rgba8 || U32(attachment, 8) != 1 ||
             U32(attachment, 12) != 1 || U32(attachment, 16) != 0 || U32(attachment, 20) != 2 || U32(attachment, 24) != 1 ||
-            U32(attachment, 28) != ColorLayout || U32(attachment, 32) != ColorLayout ||
-            U32(subpass, 0) != 0 || U32(subpass, 4) != 0 || U32(subpass, 8) != 0 || U32(subpass, 24) != 1 ||
-            U64(subpass, 40) != 0 || U64(subpass, 48) != 0 || U32(subpass, 56) != 0) return InitializationFailed;
-        Read(task, U64(subpass, 32), reference);
-        if (U32(reference, 0) != 0 || U32(reference, 4) != ColorLayout) return InitializationFailed;
-        subpass.Clear(); Put32(subpass, 24, 1);
-        InitHeader(b, 38); Put32(b, 20, 1); Put32(b, 32, 1);
-        fixed (byte* ptr = b, att = attachment, sub = subpass, rf = reference)
+            U32(attachment, 28) != ColorLayout || U32(attachment, 32) != ColorLayout) return InitializationFailed;
+        for (int i = 0; i < subpassCount; i++)
         {
-            PutPointer(subpass, 32, rf); PutPointer(b, 24, att); PutPointer(b, 40, sub);
-            return CreateGraphicsObject(s, d, task, output, GraphicsKind.RenderPass, d.CreateRenderPass, ptr);
+            var sub = subpasses.Slice(i * 72, 72);
+            var reference = references.Slice(i * 8, 8);
+            if (U32(sub, 0) != 0 || U32(sub, 4) != 0 || U32(sub, 8) != 0 || U32(sub, 24) != 1 ||
+                U64(sub, 40) != 0 || U64(sub, 48) != 0 || U32(sub, 56) != 0) return InitializationFailed;
+            Read(task, U64(sub, 32), reference);
+            if (U32(reference, 0) != 0 || U32(reference, 4) != ColorLayout) return InitializationFailed;
+            sub.Clear(); Put32(sub, 24, 1);
+        }
+        if (dependencyCount != 0)
+        {
+            Read(task, U64(b, 56), dependency);
+            // Two inline color subpasses sharing one attachment, with a
+            // real framebuffer-local dependency from 0 to 1.
+            if (U32(dependency, 0) != 0 || U32(dependency, 4) != 1 ||
+                U32(dependency, 8) != ColorStage || U32(dependency, 12) != ColorStage ||
+                U32(dependency, 16) != ColorWrite || U32(dependency, 20) != (ColorWrite | 0x80u) ||
+                U32(dependency, 24) != 1) return InitializationFailed;
+        }
+        InitHeader(b, 38); Put32(b, 20, 1); Put32(b, 32, subpassCount); Put32(b, 48, dependencyCount);
+        fixed (byte* ptr = b, att = attachment, sub = subpasses, rf = references, dep = dependency)
+        {
+            for (int i = 0; i < subpassCount; i++) PutPointer(subpasses.Slice(i * 72, 72), 32, rf + i * 8);
+            PutPointer(b, 24, att); PutPointer(b, 40, sub);
+            if (dependencyCount != 0) PutPointer(b, 56, dep);
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.RenderPass, d.CreateRenderPass, ptr,
+                subpassCount: subpassCount);
         }
     }
 
@@ -335,9 +358,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         Span<byte> b = stackalloc byte[144]; Read(task, f[4], b);
         ulong layoutToken = U64(b, 104), passToken = U64(b, 112);
+        uint subpassIndex = U32(b, 120);
         if (!CreateHeader(b, 28) || U32(b, 20) != 2 || U64(b, 48) != 0 || U64(b, 80) != 0 ||
-            U32(b, 120) != 0 || U64(b, 128) != 0 || unchecked((int)U32(b, 136)) != -1 ||
-            !GetGraphics(d, layoutToken, GraphicsKind.Layout, out var layout) || !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass))
+            U64(b, 128) != 0 || unchecked((int)U32(b, 136)) != -1 ||
+            !GetGraphics(d, layoutToken, GraphicsKind.Layout, out var layout) || !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass) || subpassIndex >= pass.SubpassCount)
             return InitializationFailed;
         Span<byte> stages = stackalloc byte[96], vertex = stackalloc byte[48], assembly = stackalloc byte[32], viewport = stackalloc byte[48];
         Span<byte> raster = stackalloc byte[64], multisample = stackalloc byte[48], blend = stackalloc byte[56];
@@ -385,7 +409,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         InitHeader(raster, 23); Put32(raster, 36, front); Put32(raster, 56, 0x3f800000);
         InitHeader(multisample, 24); Put32(multisample, 20, 1);
         InitHeader(blend, 26); Put32(blend, 28, 1); blendAtt.Clear(); Put32(blendAtt, 28, 15);
-        InitHeader(b, 28); Put32(b, 20, 2); Put64(b, 104, layout.Handle); Put64(b, 112, pass.Handle); Put32(b, 136, uint.MaxValue);
+        InitHeader(b, 28); Put32(b, 20, 2); Put64(b, 104, layout.Handle); Put64(b, 112, pass.Handle); Put32(b, 120, subpassIndex); Put32(b, 136, uint.MaxValue);
         WriteToken(task, f[6], 0);
         ulong token = Token((uint)s.Token), handle = 0;
         int rc;
@@ -413,7 +437,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (handle != 0) DestroyGraphicsNative(d, GraphicsKind.Pipeline, handle);
             return rc;
         }
-        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, null, uniform, vertexLayout, dynamicMask, pushBytes: fragmentShader.PushBytes, pushStages: 16);
+        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, null, uniform, vertexLayout, dynamicMask, pushBytes: fragmentShader.PushBytes, pushStages: 16, subpassIndex: subpassIndex);
     }
 
     private static bool CanGraphicsRecord(Device d, CommandBuffer c) => (d.QueueFlags & 1) != 0 &&
@@ -430,6 +454,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             case DirectVulkanOperation.CmdBeginRenderPass: return BeginRender(d, c, task, f[2], (uint)f[3]);
             case DirectVulkanOperation.CmdEndRenderPass: return EndRender(d, c);
+            case DirectVulkanOperation.CmdNextSubpass: return NextGraphicsSubpass(d, c, (uint)f[2]);
             case DirectVulkanOperation.CmdBindPipeline:
                 return (uint)f[2] == 1 ? BindComputePipeline(d, c, f[3]) : BindGraphicsPipeline(d, c, (uint)f[2], f[3]);
             case DirectVulkanOperation.CmdPushConstants: return RecordPushConstants(d, c, task, f);
@@ -472,18 +497,32 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, void*, uint, void>)d.BeginRenderPass)(c.Handle, ptr, 0);
         }
         UseGraphics(c, passToken); UseGraphics(c, frameToken); UseGraphics(c, frame.ParentB);
-        c.ActiveFramebuffer = frameToken; c.ActiveImage = use; c.BoundPipeline = 0;
+        c.ActiveFramebuffer = frameToken; c.ActiveImage = use; c.BoundPipeline = 0; c.ActiveSubpass = 0;
         c.ImageOperations++;
         return Success;
     }
 
     private static int EndRender(Device d, CommandBuffer c)
     {
-        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.ActiveImage == null || c.ActiveQuery != 0) return Poison(c);
+        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.ActiveImage == null || c.ActiveQuery != 0 ||
+            !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
+            !GetGraphics(d, frame.ParentA, GraphicsKind.RenderPass, out var pass) ||
+            c.ActiveSubpass + 1 != pass.SubpassCount) return Poison(c);
         ((delegate* unmanaged<nint, void>)d.EndRenderPass)(c.Handle);
         c.ActiveImage.Defined = true; // full render-area clear, plus optional draw
-        c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0;
+        c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0; c.ActiveSubpass = 0;
         c.ImageOperations++;
+        return Success;
+    }
+
+    private static int NextGraphicsSubpass(Device d, CommandBuffer c, uint contents)
+    {
+        if (!CanGraphicsRecord(d, c) || contents != 0 || c.ActiveFramebuffer == 0 || c.ActiveImage == null ||
+            c.ActiveQuery != 0 || !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
+            !GetGraphics(d, frame.ParentA, GraphicsKind.RenderPass, out var pass) ||
+            c.ActiveSubpass + 1 >= pass.SubpassCount) return Poison(c);
+        ((delegate* unmanaged<nint, uint, void>)d.NextSubpass)(c.Handle, 0);
+        c.ActiveSubpass++; c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }
 
@@ -491,7 +530,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!CanGraphicsRecord(d, c) || bindPoint != 0 || c.ActiveFramebuffer == 0 ||
             !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
-            !GetGraphics(d, token, GraphicsKind.Pipeline, out var pipeline) || pipeline.ParentB != frame.ParentA ||
+            !GetGraphics(d, token, GraphicsKind.Pipeline, out var pipeline) || pipeline.ParentB != frame.ParentA || pipeline.SubpassIndex != c.ActiveSubpass ||
             pipeline.Width != 0 && (pipeline.Width != frame.Width || pipeline.Height != frame.Height)) return Poison(c);
         ((delegate* unmanaged<nint, uint, ulong, void>)d.BindPipeline)(c.Handle, 0, pipeline.Handle);
         UseGraphics(c, token); c.BoundPipeline = token; c.DynamicSet &= pipeline.DynamicMask; c.ImageOperations++;
