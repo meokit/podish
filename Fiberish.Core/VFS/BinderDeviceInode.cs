@@ -315,9 +315,16 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
 
         var offsetsStart = Align8((int)dataSize);
         var buffersStart = offsetsStart + (int)offsetsSize;
-        var parcel = new byte[buffersStart + (int)buffersSize];
-        var data = parcel.AsSpan(0, (int)dataSize);
-        var offsets = parcel.AsSpan(offsetsStart, (int)offsetsSize);
+        // Parcel staging lives only until it is copied into the recipient arena.
+        // Small IPC messages need no managed heap allocation. Preserve the zero
+        // padding of the original zero-initialized array.
+        var parcelSize = buffersStart + (int)buffersSize;
+        const int stackParcelLimit = 1024;
+        Span<byte> parcel = parcelSize <= stackParcelLimit
+            ? stackalloc byte[parcelSize] : new byte[parcelSize];
+        if (parcelSize <= stackParcelLimit) parcel.Clear();
+        var data = parcel[..(int)dataSize];
+        var offsets = parcel.Slice(offsetsStart, (int)offsetsSize);
         var acceptsFds = reply ? pending!.AcceptsFds : node!.AcceptsFds;
         if ((!data.IsEmpty && !cpu.CopyFromUser(dataAddress, data)) ||
             (!offsets.IsEmpty && !cpu.CopyFromUser(offsetsAddress, offsets)) ||
@@ -664,7 +671,7 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
             && ReferenceEquals(area.LogicalInode, Arena.OpenedInode) && area.Start == ArenaStart
             && area.Length == (ulong)ArenaLength && (area.Perms & Protection.Read) != 0;
 
-        internal bool TryAllocate(byte[] data, bool clear, BinderNode? oneWayNode, List<BufferReference>? references,
+        internal bool TryAllocate(Span<byte> data, bool clear, BinderNode? oneWayNode, List<BufferReference>? references,
             FdTransfer? fileTransfer, List<PointerFixup>? pointerFixups, out ulong address)
         {
             address = 0;

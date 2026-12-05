@@ -207,6 +207,38 @@ public class SocketSyscallTests
     }
 
     [Fact]
+    public async Task RecvMsg_RentedBufferKeepsExactCapacityAndShortReadBoundary()
+    {
+        using var env = new TestEnv();
+        env.MapUserPage(0x30000);
+        Assert.Equal(0, await CallSysSocketPair(env, LinuxConstants.AF_UNIX,
+            LinuxConstants.SOCK_DGRAM, 0, 0x30000));
+        uint sender = (uint)env.ReadInt32(0x30000);
+        uint receiver = (uint)env.ReadInt32(0x30004);
+        byte[] payload = Enumerable.Range(1, 16).Select(i => (byte)i).ToArray();
+        env.WriteBytes(0x30200, payload);
+        WriteIovec(env, 0x30100, 0x30200, payload.Length);
+        WriteMsgHdr(env, 0x30300, 0x30100, 1, 0, 0, 0, 0);
+        Assert.Equal(payload.Length, await CallSysSendMsg(env, sender, 0x30300, 0));
+
+        var sentinel = Enumerable.Repeat((byte)0xa5, 16).ToArray();
+        env.WriteBytes(0x30400, sentinel);
+        WriteIovec(env, 0x30100, 0x30400, 7);
+        WriteMsgHdr(env, 0x30300, 0x30100, 1, 0, 0, 0, 0);
+        Assert.Equal(7, await CallSysRecvMsg(env, receiver, 0x30300, 0));
+        Assert.Equal(payload[..7].Concat(sentinel[7..]), env.ReadBytes(0x30400, 16));
+
+        WriteIovec(env, 0x30100, 0x30200, 1);
+        WriteMsgHdr(env, 0x30300, 0x30100, 1, 0, 0, 0, 0);
+        Assert.Equal(1, await CallSysSendMsg(env, sender, 0x30300, 0));
+        env.WriteBytes(0x30400, sentinel);
+        WriteIovec(env, 0x30100, 0x30400, 7);
+        WriteMsgHdr(env, 0x30300, 0x30100, 1, 0, 0, 0, 0);
+        Assert.Equal(1, await CallSysRecvMsg(env, receiver, 0x30300, 0));
+        Assert.Equal(payload[..1].Concat(sentinel[1..]), env.ReadBytes(0x30400, 16));
+    }
+
+    [Fact]
     public async Task Socket_PrivateNetwork_BufferOptionsUseRealBackendCapacityAndRejectLiveResize()
     {
         using var env = new TestEnv();

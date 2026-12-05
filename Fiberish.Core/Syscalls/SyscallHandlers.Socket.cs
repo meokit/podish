@@ -627,78 +627,90 @@ public partial class SyscallManager
         foreach (var iov in iovsRes.Iovecs)
             totalLen += (int)iov.Len;
 
-        var buf = new byte[totalLen];
-
-        if (file.TryGetSocketDataOps(out var ops))
+        // Small IPC receives are frequent. Keep a rented buffer for the whole
+        // awaited operation, preserving the caller's original capacity and
+        // returning it on every completion/error path.
+        const int maxPooledReceive = 64 * 1024;
+        var pooled = totalLen is > 0 and <= maxPooledReceive;
+        var buf = pooled ? ArrayPool<byte>.Shared.Rent(totalLen) : new byte[totalLen];
+        if (pooled) buf.AsSpan(0, totalLen).Clear();
+        try
         {
-            // msg_flags is output-only for recvmsg; only the syscall's flags control the receive.
-            var res = await ops.RecvMsgAsync(file, task, buf, flags, totalLen);
-            var bytes = res.BytesRead;
-            if (bytes < 0) return bytes;
-
-            var writeRc = WriteIovecs(engine, buf.AsSpan(0, bytes), iovsRes.Iovecs);
-            if (writeRc < 0)
+            if (file.TryGetSocketDataOps(out var ops))
             {
-                if (res.Fds != null)
-                    foreach (var f in res.Fds)
-                        f.Close();
-                return writeRc;
-            }
+                // msg_flags is output-only for recvmsg; only the syscall's flags control the receive.
+                var res = await ops.RecvMsgAsync(file, task, buf, flags, totalLen);
+                var bytes = res.BytesRead;
+                if (bytes < 0) return bytes;
 
-            if (msg.msg_name != 0 && msg.msg_namelen > 0)
-            {
-                var addrRes = new SocketAddressResult(res.SourceEndPoint, res.SourceSunPathRaw);
-                var addressRc = WriteAnySockaddr(engine, file, msg.msg_name, msgPtr + (uint)GuestWordSize(engine), addrRes);
-                if (addressRc < 0)
+                var writeRc = WriteIovecs(engine, buf.AsSpan(0, totalLen)[..bytes], iovsRes.Iovecs);
+                if (writeRc < 0)
                 {
-                    if (res.Fds != null) foreach (var received in res.Fds) received.Close();
-                    return addressRc;
+                    if (res.Fds != null)
+                        foreach (var f in res.Fds)
+                            f.Close();
+                    return writeRc;
                 }
-            }
 
-            var outMsgFlags = 0;
-
-            if ((res.Fds is { Count: > 0 } || res.Credentials != null) && msg.msg_control != 0 &&
-                msg.msg_controllen >= MinControlLength(engine))
-            {
-                var cloexec = (flags & LinuxConstants.MSG_CMSG_CLOEXEC) != 0;
-                var cmsgRc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, res.Fds, res.Credentials, out var outCtlLen,
-                    out var truncated, cloexec);
-                if (cmsgRc < 0) return cmsgRc;
-                if (truncated)
-                    outMsgFlags |= LinuxConstants.MSG_CTRUNC;
-                WriteBackMsgControllen(engine, msgPtr, outCtlLen);
-            }
-            else
-            {
-                if (res.Fds != null)
+                if (msg.msg_name != 0 && msg.msg_namelen > 0)
                 {
-                    if (res.Fds.Count > 0) outMsgFlags |= LinuxConstants.MSG_CTRUNC;
-                    foreach (var f in res.Fds)
-                        f.Close();
+                    var addrRes = new SocketAddressResult(res.SourceEndPoint, res.SourceSunPathRaw);
+                    var addressRc = WriteAnySockaddr(engine, file, msg.msg_name, msgPtr + (uint)GuestWordSize(engine), addrRes);
+                    if (addressRc < 0)
+                    {
+                        if (res.Fds != null) foreach (var received in res.Fds) received.Close();
+                        return addressRc;
+                    }
                 }
+
+                var outMsgFlags = 0;
+
+                if ((res.Fds is { Count: > 0 } || res.Credentials != null) && msg.msg_control != 0 &&
+                    msg.msg_controllen >= MinControlLength(engine))
+                {
+                    var cloexec = (flags & LinuxConstants.MSG_CMSG_CLOEXEC) != 0;
+                    var cmsgRc = WriteCmsg(engine, msg.msg_control, msg.msg_controllen, res.Fds, res.Credentials, out var outCtlLen,
+                        out var truncated, cloexec);
+                    if (cmsgRc < 0) return cmsgRc;
+                    if (truncated)
+                        outMsgFlags |= LinuxConstants.MSG_CTRUNC;
+                    WriteBackMsgControllen(engine, msgPtr, outCtlLen);
+                }
+                else
+                {
+                    if (res.Fds != null)
+                    {
+                        if (res.Fds.Count > 0) outMsgFlags |= LinuxConstants.MSG_CTRUNC;
+                        foreach (var f in res.Fds)
+                            f.Close();
+                    }
+
+                    WriteBackMsgControllen(engine, msgPtr, 0);
+                }
+
+                WriteBackMsgFlags(engine, msgPtr, outMsgFlags);
+
+                return bytes;
+            }
+
+            if (file.OpenedInode is NetlinkSocketInode netlinkInode)
+            {
+                var bytes = await netlinkInode.RecvAsync(file, task, buf, flags | msg.msg_flags, totalLen);
+                if (bytes < 0) return bytes;
+
+                var writeRc = WriteIovecs(engine, buf.AsSpan(0, totalLen)[..bytes], iovsRes.Iovecs);
+                if (writeRc < 0) return writeRc;
 
                 WriteBackMsgControllen(engine, msgPtr, 0);
+                return bytes;
             }
 
-            WriteBackMsgFlags(engine, msgPtr, outMsgFlags);
-
-            return bytes;
+            return -(int)Errno.ENOTSOCK;
         }
-
-        if (file.OpenedInode is NetlinkSocketInode netlinkInode)
+        finally
         {
-            var bytes = await netlinkInode.RecvAsync(file, task, buf, flags | msg.msg_flags, buf.Length);
-            if (bytes < 0) return bytes;
-
-            var writeRc = WriteIovecs(engine, buf.AsSpan(0, bytes), iovsRes.Iovecs);
-            if (writeRc < 0) return writeRc;
-
-            WriteBackMsgControllen(engine, msgPtr, 0);
-            return bytes;
+            if (pooled) ArrayPool<byte>.Shared.Return(buf, clearArray: true);
         }
-
-        return -(int)Errno.ENOTSOCK;
     }
 
     private async ValueTask<int> SysSocketPair(Engine engine, uint a1, uint a2, uint a3, ulong a4, uint a5,

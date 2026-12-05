@@ -220,7 +220,7 @@ internal sealed partial class BinderDeviceInode
         return -(int)Errno.EINVAL;
     }
 
-    private bool TryResolveObjectTransfers(Engine cpu, Connection source, byte[] parcel, int dataSize,
+    private bool TryResolveObjectTransfers(Engine cpu, Connection source, Span<byte> parcel, int dataSize,
         int offsetsSize, bool acceptsFds, bool scatterGather, out List<ObjectTransfer>? objects,
         out List<FdObject>? fileDescriptors, out List<PointerFixup>? pointerFixups,
         out Dictionary<ulong, BinderNode>? newNodes)
@@ -250,7 +250,7 @@ internal sealed partial class BinderDeviceInode
             };
             if ((ulong)dataSize - offset < (ulong)objectSize) return false;
             minimumOffset = offset + (ulong)objectSize;
-            var obj = parcel.AsSpan((int)offset, objectSize);
+            var obj = parcel.Slice((int)offset, objectSize);
             BinderNode? node;
             switch (type)
             {
@@ -316,7 +316,7 @@ internal sealed partial class BinderDeviceInode
         return true;
     }
 
-    private static bool ReadParcelFdArray(ReadOnlySpan<byte> obj, byte[] parcel, int objectIndex,
+    private static bool ReadParcelFdArray(ReadOnlySpan<byte> obj, Span<byte> parcel, int objectIndex,
         Dictionary<int, ParcelBuffer> buffers, List<FdObject> files)
     {
         var count = U64(obj, 8);
@@ -339,10 +339,10 @@ internal sealed partial class BinderDeviceInode
         return true;
     }
 
-    private static bool CopyParcelBuffer(Engine cpu, byte[] parcel, int objectOffset, int objectIndex,
+    private static bool CopyParcelBuffer(Engine cpu, Span<byte> parcel, int objectOffset, int objectIndex,
         Dictionary<int, ParcelBuffer> buffers, List<PointerFixup> fixups, ref int nextBufferOffset)
     {
-        var obj = parcel.AsSpan(objectOffset, BufferObjectSize);
+        var obj = parcel.Slice(objectOffset, BufferObjectSize);
         var flags = U32(obj, 4);
         var sourceAddress = U64(obj, 8);
         var length = U64(obj, 16);
@@ -362,7 +362,7 @@ internal sealed partial class BinderDeviceInode
             fixups.Add(new PointerFixup(parent.Offset + (int)parentOffset, nextBufferOffset));
         }
 
-        if (length != 0 && !cpu.CopyFromUser(sourceAddress, parcel.AsSpan(nextBufferOffset, (int)length)))
+        if (length != 0 && !cpu.CopyFromUser(sourceAddress, parcel.Slice(nextBufferOffset, (int)length)))
             return false;
         fixups.Add(new PointerFixup(objectOffset + 8, nextBufferOffset));
         buffers.Add(objectIndex, new ParcelBuffer(nextBufferOffset, (int)length));
@@ -394,14 +394,14 @@ internal sealed partial class BinderDeviceInode
         return true;
     }
 
-    private static List<BufferReference>? RewriteObjectTransfers(Connection target, byte[] parcel,
+    private static List<BufferReference>? RewriteObjectTransfers(Connection target, Span<byte> parcel,
         List<ObjectTransfer>? objects)
     {
         if (objects == null) return null;
         var held = new List<BufferReference>(objects.Count);
         foreach (var transfer in objects)
         {
-            var obj = parcel.AsSpan(transfer.Offset, ObjectSize);
+            var obj = parcel.Slice(transfer.Offset, ObjectSize);
             var node = transfer.Node;
             if (node.Pointer == 0 && ReferenceEquals(node.Owner, target))
             {
