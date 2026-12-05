@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Deterministic registry coverage audit, not a Vulkan conformance assertion."""
+import argparse
+import json
+import re
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'graphics/bridge'))
+from abi import VULKAN, VULKAN_INVENTORY, VULKAN_PROMOTED_STRUCTURES, vulkan_canonical_name
+
+CORE = VULKAN_INVENTORY['core']['1.1']
+PROMOTED = {k: v for k, v in VULKAN_INVENTORY['promoted'].items()
+            if v['promotionPath'][-1] == 'VK_VERSION_1_1'}
+HOST = dict(line.split('=', 1) for line in
+            (ROOT / 'tests/vulkan/capabilities/kosmickrisp-m5-max-mesa-26.2.7.txt').read_text().splitlines()
+            if '=' in line and not line.startswith(('deviceExtension ', 'instanceExtension ')))
+EXPORTED = {entry[0] for entry in VULKAN}
+ABI = {name for name, _, _ in VULKAN_PROMOTED_STRUCTURES}
+
+# Explicit disposition for every core command, independent of symbol counts.
+COMMANDS = {
+    'version-only (returns 1.0)': ['vkEnumerateInstanceVersion'],
+    'KHR bounded queries': ['vkGetPhysicalDeviceFeatures2', 'vkGetPhysicalDeviceProperties2',
+        'vkGetPhysicalDeviceFormatProperties2', 'vkGetPhysicalDeviceImageFormatProperties2',
+        'vkGetPhysicalDeviceMemoryProperties2', 'vkGetPhysicalDeviceQueueFamilyProperties2',
+        'vkGetPhysicalDeviceSparseImageFormatProperties2'],
+    'KHR native requirements / bind / trim': ['vkGetBufferMemoryRequirements2',
+        'vkGetImageMemoryRequirements2', 'vkGetImageSparseMemoryRequirements2',
+        'vkBindBufferMemory2', 'vkBindImageMemory2', 'vkTrimCommandPool',
+        'vkGetDescriptorSetLayoutSupport'],
+    'missing device group': ['vkEnumeratePhysicalDeviceGroups', 'vkCmdDispatchBase',
+        'vkCmdSetDeviceMask', 'vkGetDeviceGroupPeerMemoryFeatures'],
+    'missing descriptor template': ['vkCreateDescriptorUpdateTemplate',
+        'vkDestroyDescriptorUpdateTemplate', 'vkUpdateDescriptorSetWithTemplate'],
+    'optional YCbCr feature disabled; core commands missing': ['vkCreateSamplerYcbcrConversion',
+        'vkDestroySamplerYcbcrConversion'],
+    'missing external capability queries': ['vkGetPhysicalDeviceExternalBufferProperties',
+        'vkGetPhysicalDeviceExternalFenceProperties', 'vkGetPhysicalDeviceExternalSemaphoreProperties'],
+    'missing queue2 (unprotected valid domain)': ['vkGetDeviceQueue2'],
+}
+
+# Status of all promoted groups. Extension advertising is NOT a promise of
+# core completeness. The registry's extension extras are noted separately.
+GROUPS = {
+    'VK_KHR_16bit_storage': 'disabled: validator + typed 16-bit storage required',
+    'VK_KHR_bind_memory2': 'bounded batches; device-group/plane pNext absent',
+    'VK_KHR_dedicated_allocation': 'missing native requirements and dedicated binding',
+    'VK_KHR_descriptor_update_template': 'missing typed template snapshot and lifetime',
+    'VK_KHR_device_group': 'missing single-device mask, submit/bind chains, DispatchBase; WSI separate',
+    'VK_KHR_device_group_creation': 'missing actual group query and device-create chain',
+    'VK_KHR_external_fence': 'disabled: no guest native external handles',
+    'VK_KHR_external_fence_capabilities': 'missing zero-support query / ID properties',
+    'VK_KHR_external_memory': 'disabled: private PGR1 is not generic external memory',
+    'VK_KHR_external_memory_capabilities': 'missing zero-support buffer/image query / ID properties',
+    'VK_KHR_external_semaphore': 'disabled: no guest native external handles',
+    'VK_KHR_external_semaphore_capabilities': 'missing zero-support query / ID properties',
+    'VK_KHR_get_memory_requirements2': 'bounded native object queries; dedicated/plane chains absent',
+    'VK_KHR_get_physical_device_properties2': 'bounded core and selected chains; ID/subgroup/protected/external absent',
+    'VK_KHR_maintenance1': 'native trim, negative viewport, transfer queries; restricted limits',
+    'VK_KHR_maintenance2': 'view usage + mixed depth/stencil; tessellation/input attachment absent',
+    'VK_KHR_maintenance3': 'native layout query; limits below mandatory minima',
+    'VK_KHR_multiview': 'six views and minimum instance index tested; limited shader/attachment domain',
+    'VK_KHR_relaxed_block_layout': 'missing validator and interface layout rules',
+    'VK_KHR_sampler_ycbcr_conversion': 'disabled: multiplanar resource/sampling path absent',
+    'VK_KHR_shader_draw_parameters': 'disabled: shader builtins and draw domains absent',
+    'VK_KHR_storage_buffer_storage_class': 'partial shader profile; standard class extension not advertised',
+    'VK_KHR_variable_pointers': 'disabled: validator/resource policy absent',
+}
+# Every promoted struct is classified by its owning group; remaining core
+# structures are expressly classified here, not silently assumed supported.
+EXTRA_TYPES = {
+    'VkDeviceQueueInfo2': 'missing queue2',
+    'VkDeviceQueueCreateFlagBits': 'protected memory disabled',
+    'VkProtectedSubmitInfo': 'protected memory disabled',
+    'VkPhysicalDeviceProtectedMemoryFeatures': 'protected memory disabled; query missing',
+    'VkPhysicalDeviceProtectedMemoryProperties': 'protected memory disabled; query missing',
+    'VkPhysicalDeviceSubgroupProperties': 'mandatory subgroup basic/compute query and execution missing',
+    'VkSubgroupFeatureFlagBits': 'subgroups missing',
+    'VkSubgroupFeatureFlags': 'subgroups missing',
+    'VkPhysicalDeviceShaderDrawParametersFeatures': 'shader draw parameters disabled; query missing',
+    'VkPhysicalDeviceShaderDrawParameterFeatures': 'alias; shader draw parameters disabled',
+    'VK_API_VERSION_1_1': 'not advertised',
+}
+# Enumerations/flags/struct spellings are canonicalized using the pinned registry.
+def canonical_type(name):
+    node = VULKAN_INVENTORY['structures'].get(name, {})
+    return node.get('alias', name) if 'alias' in node else name.removesuffix('KHR')
+
+# Fixed audited limits: inherited core 1.0 minima also gate 1.1. These are
+# deliberate current production caps, not the native driver's values.
+LIMITS = [
+    ('limits.maxImageDimension2D', 4096, 1024, 'MaxImageSide'),
+    ('limits.maxImageArrayLayers', 256, 6, 'MaxImageArrayLayers'),
+    ('limits.maxMemoryAllocationCount', 4096, 64, 'MaxAllocations'),
+    ('limits.maxBoundDescriptorSets', 4, 1, 'Query + CreateLayout'),
+    ('limits.maxFramebufferWidth', 4096, 1024, 'MaxImageSide'),
+    ('limits.maxFramebufferHeight', 4096, 1024, 'MaxImageSide'),
+    ('limits.maxFramebufferLayers', 256, 1, 'whole-array framebuffer profile'),
+    ('limits.maxColorAttachments', 4, 1, 'attachment profile'),
+    ('limits.maxPushConstantsSize', 128, 128, 'MaxPushBytes'),
+    ('core11Properties.maxPerSetDescriptors', 1024, 16, 'MaxSlots'),
+    ('core11Properties.maxMemoryAllocationSize', 1 << 30, 32 << 20, 'MaxAllocationBytes'),
+    ('core11Properties.maxMultiviewViewCount', 6, 6, 'multiview negotiated'),
+    ('core11Properties.maxMultiviewInstanceIndex', (1 << 27)-1, (1 << 27)-1, 'multiview negotiated'),
+]
+
+def matrix():
+    rows = []
+    explicit = {n: status for status, names in COMMANDS.items() for n in names}
+    assert len(explicit) == sum(map(len, COMMANDS.values())) and set(explicit) == set(CORE['commands'])
+    assert set(GROUPS) == set(PROMOTED)
+    for name in CORE['commands']:
+        aliases = sorted(n for n in EXPORTED if vulkan_canonical_name(n) == name and n != name)
+        rows.append((name, name in EXPORTED, aliases, explicit[name]))
+    types = {}
+    for name, details in PROMOTED.items():
+        for typ in details['types']:
+            types.setdefault(canonical_type(typ), []).append(name)
+    type_rows = []
+    for name in CORE['types']:
+        groups = types.get(canonical_type(name), [])
+        disposition = ', '.join(groups) if groups else EXTRA_TYPES.get(name)
+        assert disposition, f'Unclassified registry core 1.1 type: {name}'
+        type_rows.append((name, canonical_type(name) in ABI, disposition))
+    # Audit all aggregate 1.1 feature fields and registry's conditional requirements.
+    features = []
+    for name in VULKAN_INVENTORY['structures']['VkPhysicalDeviceVulkan11Features']['members']:
+        field = name['name']
+        if field in ('sType', 'pNext'):
+            continue
+        requirements = [req['depends'] or 'unconditional' for req in CORE['featureRequirements']
+                        if any(f['name'] == field for f in req['features'])]
+        features.append((field, HOST['core11Features.' + field], '1 (gated)' if field == 'multiview' else '0',
+                         '; '.join(requirements) if requirements else 'optional'))
+    return rows, type_rows, features
+
+def render():
+    commands, types, features = matrix()
+    out = ['# Vulkan 1.1 coverage matrix', '',
+        'Generated by `python3 tests/vulkan/core11-coverage.py`. This is an audit of the restricted profile, not a CTS result.',
+        'Native measurements: checked-in KosmicKrisp M5 Max Mesa 26.2.7 capability snapshot. Runtime exposure is still capability-gated.',
+        'Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also block a 1.1 claim.', '',
+        '## All 28 new core commands', '', '| Core name | Core exported | Guest KHR alias exported | Semantics |', '|---|---|---|---|']
+    out += [f'| {n} | {"yes" if c else "no"} | {", ".join(a) or "—"} | {s} |' for n,c,a,s in commands]
+    out += ['', '## All promoted extension groups', '',
+        '| Extension | Guest semantic status | Registry dependency | Registry extra commands outside core 1.1 |',
+        '|---|---|---|---|']
+    for n, group in PROMOTED.items():
+        extras = [cmd for cmd in group['commands'] if vulkan_canonical_name(cmd) not in CORE['commands']]
+        out.append(f'| {n} | {GROUPS[n]} | {group["depends"] or "—"} | {", ".join(extras) or "—"} |')
+    out += ['', '## All registry core 1.1 types', '',
+        'ABI-reviewed means listed in the generated LP64 audit; not complete pNext semantics. Group references use the preceding table.',
+        '', '| Type | LP64 audit | Group / disposition |', '|---|---|---|']
+    out += [f'| {n} | {"yes" if a else "—"} | {s} |' for n,a,s in types]
+    out += ['', '## Feature requirements', '',
+        'All features below are optional unless the pinned registry specifies an unconditional or conditional requirement.',
+        'Additionally, inherited robustBufferAccess is mandatory but guest currently reports false (host true).',
+        'SPIR-V 1.1–1.3, subgroup basic operations and compute-stage support are core 1.1 semantic requirements; current shader profile is SPIR-V 1.0 plus bounded extension validation.',
+        'Protected memory and YCbCr are optional; return explicit false and implement legal query/command domains before core promotion.',
+        '', '| Field | Measured host | Guest policy | Registry requirement |', '|---|---|---|---|']
+    out += [f'| {n} | {h} | {g} | {r} |' for n,h,g,r in features]
+    out += ['', '## Known limiting minima (not exhaustive)', '',
+        '| Limit | Core minimum | Host measured | Guest cap | Status | Implementation |', '|---|---:|---:|---:|---|---|']
+    out += [f'| {n} | {m} | {HOST[n]} | {g} | {"PASS" if g>=m and int(HOST[n])>=m else "BLOCKER"} | {s} |' for n,m,g,s in LIMITS]
+    out += ['', 'Sources: [Feature requirements](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements), '
+        '[Core revisions](https://docs.vulkan.org/spec/latest/appendices/versions.html), '
+        '[Limits](https://docs.vulkan.org/spec/latest/chapters/limits.html).',
+        'Priority: dedicated allocation; descriptor templates; single-device group + queue2; external capability queries; shader/feature, resource/profile and minimum-limit audit. '
+        'No version bump until all mandatory semantics and minimum limits are proven.']
+    return '\n'.join(out) + '\n'
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--check', action='store_true')
+    args = parser.parse_args()
+    result = render()
+    path = ROOT / 'docs/direct-vulkan-core11-coverage.md'
+    if args.check:
+        assert path.read_text() == result, 'coverage matrix is stale; regenerate'
+        print('PASS: 28 core commands, all 1.1 promoted groups/types/features and limits audit')
+    else:
+        path.write_text(result)
