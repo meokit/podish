@@ -48,7 +48,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(1024u, profile.DescriptorSlots);
         Assert.Equal(4u, profile.DescriptorSets);
         Assert.Equal(8u, profile.ColorAttachments);
-        Assert.Equal(4u, profile.VertexAttributes); Assert.Equal(4u, profile.VertexBindings);
+        Assert.Equal(16u, profile.VertexAttributes); Assert.Equal(16u, profile.VertexBindings);
         Assert.Equal(248u, profile.VertexAttributeOffset); Assert.Equal(256u, profile.VertexStride); Assert.Equal(1023u, profile.MaxDrawIndex);
         Assert.Equal(16u, profile.VertexOutputComponents); Assert.Equal(16u, profile.FragmentInputComponents);
         Assert.Equal(32UL * 1024 * 1024, profile.AllocationBytes);
@@ -128,6 +128,17 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.True(DirectVulkanPhysicalProfile.TryCreate(props, original.NativeMemoryProperties, 1024, 1UL << 30, out var profile));
         Assert.Equal(expected, Get(profile.GuestProperties, 512));
         Assert.Equal(native, Get(profile.NativeProperties, 512));
+    }
+
+    [Fact]
+    public void VertexInputCountsIntersectNativeLimitsIndependently()
+    {
+        var original = Profile();
+        var props = original.NativeProperties.ToArray();
+        Put(props, 424, 8); Put(props, 428, 3);
+        Assert.True(DirectVulkanPhysicalProfile.TryCreate(props, original.NativeMemoryProperties, 1024, 1UL << 30, out var profile));
+        Assert.Equal(8u, profile.VertexAttributes); Assert.Equal(3u, profile.VertexBindings);
+        Assert.Equal(8u, Get(profile.GuestProperties, 424)); Assert.Equal(3u, Get(profile.GuestProperties, 428));
     }
 
     [Fact]

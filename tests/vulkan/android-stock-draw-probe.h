@@ -26,6 +26,7 @@
 #include "shaders/vertex-push-spirv.h"
 #include "shaders/vertex-texture-lod-spirv.h"
 #include "shaders/vertex-uniform-spirv.h"
+#include "shaders/wide-vertex-spirv.h"
 #include "storage-image-probe.h"
 #include <string.h>
 static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
@@ -114,6 +115,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int vertexResources = vertexUniform || vertexPush || vertexSample;
     const int storageSample = viewportMode == vertexResourceBase + 10 || viewportMode == vertexResourceBase + 11;
     const int storageSync2 = viewportMode == vertexResourceBase + 11;
+    const int wideVertex = viewportMode == vertexResourceBase + 12;
+    const int sparseVertex = viewportMode == vertexResourceBase + 13;
+    const int wideMesh = wideVertex || sparseVertex;
     // Column-major matrix: rotate 90 degrees, scale by .5, translate.
     const float matrixTransform[16] = {0, -.5f, 0, 0, .5f, 0, 0, 0, 0, 0, 1, 0, .25f, -.125f, 0, 1};
     const unsigned vertexBytes = matrixUniform ? 64 : 16;
@@ -134,7 +138,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int cubeSample = viewportMode == 39;
     const int addressSample = viewportMode >= 40 && viewportMode <= 43;
     const int arraySample = viewportMode == 37 || viewportMode == 38;
-    const int varying = (viewportMode >= 18 && viewportMode <= 36) || vertexResources, uvTexture = viewportMode == 19;
+    const int varying = (viewportMode >= 18 && viewportMode <= 36) || vertexResources || wideMesh,
+              uvTexture = viewportMode == 19;
     const int packed = viewportMode == 23, instanced = viewportMode == 24 || viewportMode == 25;
     const int multiDraw = viewportMode >= 20 && viewportMode <= 22, sharedIndices = viewportMode >= 21;
     const unsigned drawCount = viewportMode == 22 ? 4 : multiDraw ? 2 : 1;
@@ -145,7 +150,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int lineList = viewportMode == 28, lineStrip = viewportMode == 29 || restartLine, point = viewportMode == 30,
               smallPrimitive = lineList || lineStrip || point;
     const int interpolation = viewportMode == 35 || viewportMode == 36, decoratedProducer = viewportMode == 36;
-    const int mesh = (viewportMode >= 16 && viewportMode <= 36) || vertexResources,
+    const int mesh = (viewportMode >= 16 && viewportMode <= 36) || vertexResources || wideMesh,
               meshIndexed = mesh && viewportMode >= 17 && viewportMode != 25 && viewportMode != 35 &&
                             (!strip || restart) && !lineList && !point;
     const unsigned restartCount = restartEmpty ? 4 : restartLine ? 7 : 14;
@@ -155,7 +160,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
     const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample ||
-                        extraTexture || compressedTexture || vertexResources || storageSample;
+                        extraTexture || compressedTexture || vertexResources || storageSample || wideMesh;
     const int separate = viewportMode == 7 || viewportMode == 38;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
@@ -298,7 +303,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkSampler sampler = VK_NULL_HANDLE;
     VkFramebuffer textureFrame = VK_NULL_HANDLE;
     uint32_t texels[4] = {0xff0000ff, 0xff00ff00, 0xff00ffff, 0xffff00ff};
-    if (storageSample) {
+    if (storageSample || wideMesh) {
         const uint32_t source[4] = {0xff204080u, 0xff408020u, 0xff802040u, 0xffa0c060u};
         memcpy(texels, source, sizeof(texels));
     }
@@ -1063,18 +1068,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
 #endif
     CHECK(vkCreatePipelineLayout(device, &lci, NULL, &layout) == VK_SUCCESS);
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    VkBuffer meshBuffers[4] = {0}, meshIndex = VK_NULL_HANDLE;
-    VkDeviceMemory meshMemory[4] = {0}, meshIndexMemory = VK_NULL_HANDLE;
-    VkDeviceSize meshOffsets[4] = {16, 24, 32, 40}, meshIndexOffset = 8;
-    void* meshMaps[4] = {0};
-    VkVertexInputBindingDescription meshBindings[4] = {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX},
-                                                       {1, 32, VK_VERTEX_INPUT_RATE_VERTEX},
-                                                       {2, 32, VK_VERTEX_INPUT_RATE_VERTEX},
-                                                       {3, 32, VK_VERTEX_INPUT_RATE_VERTEX}};
-    VkVertexInputAttributeDescription meshAttrs[4] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 4},
-                                                      {1, 1, VK_FORMAT_R32G32B32_SFLOAT, 8},
-                                                      {2, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 4},
-                                                      {3, 3, VK_FORMAT_R32G32_SFLOAT, 12}};
+    VkBuffer meshBuffers[16] = {0}, meshIndex = VK_NULL_HANDLE;
+    VkDeviceMemory meshMemory[16] = {0}, meshIndexMemory = VK_NULL_HANDLE;
+    VkDeviceSize meshOffsets[16] = {16, 24, 32, 40}, meshIndexOffset = 8;
+    void* meshMaps[16] = {0};
+    VkVertexInputBindingDescription meshBindings[16] = {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX},
+                                                        {1, 32, VK_VERTEX_INPUT_RATE_VERTEX},
+                                                        {2, 32, VK_VERTEX_INPUT_RATE_VERTEX},
+                                                        {3, 32, VK_VERTEX_INPUT_RATE_VERTEX}};
+    VkVertexInputAttributeDescription meshAttrs[16] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 4},
+                                                       {1, 1, VK_FORMAT_R32G32B32_SFLOAT, 8},
+                                                       {2, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 4},
+                                                       {3, 3, VK_FORMAT_R32G32_SFLOAT, 12}};
     if (mesh) {
         // Unordered/sparse binding descriptions and interleaved attributes
         // for indexed mode, four distinct buffers for non-indexed.
@@ -1117,6 +1122,20 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             attrCount = 1;
             meshBindings[0] = (VkVertexInputBindingDescription){0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
             meshAttrs[0] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32_SFLOAT, 4};
+        }
+        if (wideMesh) {
+            bindingCount = attrCount = wideVertex ? 16 : 2;
+            VkPhysicalDeviceProperties props;
+            vkGetPhysicalDeviceProperties(physical, &props);
+            CHECK(props.limits.maxVertexInputAttributes >= 16 && props.limits.maxVertexInputBindings >= 16);
+            for (unsigned i = 0; i < attrCount; i++) {
+                unsigned binding = sparseVertex && i == 1 ? 15 : i;
+                meshBindings[i] = (VkVertexInputBindingDescription){binding, 32, VK_VERTEX_INPUT_RATE_VERTEX};
+                meshAttrs[i] = (VkVertexInputAttributeDescription){
+                    binding, binding,
+                    i == 0 || (wideVertex && i == 1) ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT, 4};
+                meshOffsets[binding] = 16;
+            }
         }
         for (unsigned i = 0; i < attrCount; i++) {
             VkFormatProperties fp;
@@ -1251,6 +1270,19 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     memcpy((uint8_t*)meshMaps[0] + meshOffsets[0] + slot * 32 + 16, restartUV, 8);
                     memcpy((uint8_t*)meshMaps[2] + meshOffsets[2] + slot * 40 + 4, restartColor, 12);
                 }
+        } else if (wideMesh) {
+            for (unsigned i = 0; i < 4; i++) {
+                float u = i & 1, v = i >> 1;
+                float uv[2] = {u, v};
+                memcpy((uint8_t*)meshMaps[0] + meshOffsets[0] + (2 + i) * 32 + 4, quad[i], 8);
+                for (unsigned j = 1; j < attrCount; j++) {
+                    unsigned binding = meshAttrs[j].binding;
+                    float a[4] = {(binding + 1) / 256.0f + u / 32, (16 - binding) / 256.0f + v / 16,
+                                  (binding % 5 + 1) / 128.0f, (binding % 7 + 1) / 128.0f};
+                    memcpy((uint8_t*)meshMaps[binding] + meshOffsets[binding] + (2 + i) * 32 + 4,
+                           wideVertex && j == 1 ? uv : a, wideVertex && j == 1 ? 8 : 16);
+                }
+            }
         } else if (instanced) {
             // Per-vertex stream uses slots 2..5 (indexed) or 2..7
             // (non-indexed); instance records use slots 2..4.
@@ -1356,6 +1388,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                    .pCode = varying ? varying_mesh_vert
                                             : mesh  ? multi_vertex_vert
                                                     : triangle_vert};
+    if (wideMesh) {
+        sm.pCode = wideVertex ? wide_vertex_vert : sparse_vertex_vert;
+        sm.codeSize = wideVertex ? sizeof(wide_vertex_vert) : sizeof(sparse_vertex_vert);
+    }
     if (packed) {
         sm.codeSize = sizeof(packed_mesh_vert);
         sm.pCode = packed_mesh_vert;
@@ -1474,6 +1510,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = vertex_texture_lod_frag;
         sm.codeSize = sizeof(vertex_texture_lod_frag);
     }
+    if (wideMesh) {
+        sm.pCode = wide_vertex_frag;
+        sm.codeSize = sizeof(wide_vertex_frag);
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
                                 .depthFailOp = VK_STENCIL_OP_KEEP,
@@ -1579,7 +1619,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkDestroyPipelineLayout(device, wrongLayout, NULL);
         vkDestroyDescriptorSetLayout(device, wrongSet, NULL);
     }
-    if (varying && !uvTexture && !packed && !instanced && !smallPrimitive && !interpolation) {
+    if (varying && !wideMesh && !uvTexture && !packed && !instanced && !smallPrimitive && !interpolation) {
         VkShaderModule valid = stages[1].module, other = VK_NULL_HANDLE;
         sm.pCode = varying_mismatch_frag;
         sm.codeSize = sizeof(varying_mismatch_frag);
@@ -1589,6 +1629,20 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &mismatch) != VK_SUCCESS && !mismatch);
         stages[1].module = valid;
         vkDestroyShaderModule(device, other, NULL);
+    }
+    if (wideMesh) {
+        VkPipeline rejected = VK_NULL_HANDLE;
+        uint32_t count = vsi.vertexAttributeDescriptionCount;
+        vsi.vertexAttributeDescriptionCount = 17;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
+        vsi.vertexAttributeDescriptionCount = count;
+        VkVertexInputAttributeDescription saved = meshAttrs[count - 1];
+        meshAttrs[count - 1].location = 16;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
+        meshAttrs[count - 1] = saved;
+        meshBindings[count - 1].binding = 16;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
+        meshBindings[count - 1].binding = saved.binding;
     }
     if (packed) {
         VkVertexInputAttributeDescription original = meshAttrs[2];
@@ -1761,7 +1815,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         if (meshIndexed) {
             // Partial binding calls at nonzero firstBinding; both required
             // streams must survive the firstBinding update.
-            if (smallPrimitive)
+            if (wideVertex)
+                vkCmdBindVertexBuffers(cmd, 0, 16, meshBuffers, meshOffsets);
+            else if (sparseVertex) {
+                vkCmdBindVertexBuffers(cmd, 15, 1, &meshBuffers[15], &meshOffsets[15]);
+                vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
+            } else if (smallPrimitive)
                 vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
             else if (drawCount == 4) {
                 VkBuffer streams[3] = {meshBuffers[0], meshBuffers[0], meshBuffers[2]};
@@ -1997,7 +2056,24 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                         continue;
                     }
                     ++inside;
-                    if (uvTexture) {
+                    if (wideMesh) {
+                        float u = ((float)x + .5f - 4) / 24, v = ((float)y + .5f - 4) / 24;
+                        unsigned quadrant = (y >= 16 ? 2 : 0) + (x >= 16 ? 1 : 0);
+                        float color[4] = {0};
+                        for (unsigned j = wideVertex ? 2 : 15; j < 16; ++j) {
+                            float weight = wideVertex ? j / 16.0f : 1;
+                            color[0] += weight * ((j + 1) / 256.0f + u / 32);
+                            color[1] += weight * ((16 - j) / 256.0f + v / 16);
+                            color[2] += weight * ((j % 5 + 1) / 128.0f);
+                            color[3] += weight * ((j % 7 + 1) / 128.0f);
+                        }
+                        for (unsigned ch = 0; ch < 4; ch++) {
+                            float error =
+                                (float)((pixel >> (ch * 8)) & 255) - color[ch] * ((texels[quadrant] >> (ch * 8)) & 255);
+                            CHECK(error >= -1.1f && error <= 1.1f);
+                        }
+                        counts[quadrant]++;
+                    } else if (uvTexture) {
                         unsigned quadrant = (y >= 16 ? 2 : 0) + (x < 16 ? 1 : 0); // actual explicit mirrored UV
                         CHECK(pixel == texels[quadrant]);
                         counts[quadrant]++;
@@ -2022,7 +2098,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     }
                 }
             CHECK(inside == 576 && outside == 448);
-            if (uvTexture)
+            if (uvTexture || wideMesh)
                 for (unsigned i = 0; i < 4; i++)
                     CHECK(counts[i] == 144);
         } else if (cubeSample) {
@@ -2144,7 +2220,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkFreeCommandBuffers(device, pool, 1, &cmd);
     }
     if (mesh) {
-        for (unsigned i = 0; i < 4; i++)
+        for (unsigned i = 0; i < 16; i++)
             if (meshBuffers[i]) {
                 vkDestroyBuffer(device, meshBuffers[i], NULL);
                 vkUnmapMemory(device, meshMemory[i]);
@@ -2244,6 +2320,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         line(uniformShared
                  ? "PASS: vertex+fragment shared uniform binding, texture/UV/color and transformed 144 pixels"
                  : "PASS: vertex+fragment distinct uniform bindings, texture/UV/color and transformed 144 pixels");
+    else if (wideMesh)
+        line(wideVertex
+                 ? "PASS: native 16 attributes/16 distinct bound streams + index, texture and 576 interpolated pixels"
+                 : "PASS: native sparse attribute location15/binding15, texture and 576 interpolated pixels");
     else if (varying)
         line(uvTexture ? "PASS: actual indexed quad mesh, interpolated mirrored UV samples 4x144 texture pixels"
                        : "PASS: actual indexed quad mesh, four typed varying inputs and 576 interpolated RGB pixels");

@@ -1898,3 +1898,5 @@ remain blockers. Core version and PGR1 ABI remain unchanged.
 ### Bounded command metadata
 
 The 16-operation and 16 transfer-row ceilings remain separate from the 128 resource interval records per command buffer. A single indexed draw with 16 streams already needs 17 records before descriptors. Interval records are bounded host metadata (not GPU allocation bytes); compute retains its separate 16 resources per dispatch. Reset/retirement clears the corresponding accounting.
+
+The 16-attribute / 16-binding profile now intersects the native counts independently. The Bionic mesh probe consumes 16 separate bound streams and a coherent index buffer in one draw, checks all four textured quadrants (576 interpolated pixels), then repeats with only locations/bindings 0 and 15. Both use typed float inputs and independent exact range snapshots. Direct-path negative cases reject 17 attributes and location/binding 16. Lower native count tests preserve the corresponding independent limits; no increase in allocation byte limits.

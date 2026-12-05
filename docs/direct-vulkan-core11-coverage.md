@@ -212,8 +212,8 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxDescriptorSetStorageBuffersDynamic | 4 | 32 | 4 | PASS | PhysicalProfile.DynamicStorages / typed compute readback |
 | limits.maxComputeSharedMemorySize | 16384 | 32768 | 1024 | BLOCKER | native 16x8 shared arrays and uniform workgroup barriers |
 | limits.maxComputeWorkGroupInvocations | 128 | 1024 | 128 | PASS | ComputeDomain / native 16x8 workgroup; other shapes remain restricted |
-| limits.maxVertexInputAttributes | 16 | 32 | 4 | BLOCKER | typed float vector inputs, native SFLOAT/normalized fetch |
-| limits.maxVertexInputBindings | 16 | 32 | 4 | BLOCKER | per-binding vertex/instance owner and range validation |
+| limits.maxVertexInputAttributes | 16 | 32 | 16 | PASS | typed float vector inputs, native SFLOAT/normalized fetch |
+| limits.maxVertexInputBindings | 16 | 32 | 16 | PASS | per-binding vertex/instance owner and range validation |
 | limits.maxVertexInputAttributeOffset | 2047 | 2047 | 248 | BLOCKER | bounded aligned native attribute offset |
 | limits.maxVertexInputBindingStride | 2048 | 2048 | 256 | BLOCKER | bounded vertex/instance binding stride |
 | limits.maxVertexOutputComponents | 64 | 128 | 16 | BLOCKER | native smooth/flat/noperspective float varying interface |
@@ -265,8 +265,8 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxDescriptorSetSampledImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxDescriptorSetStorageImages | 1048576 | BLOCKER: native typed compute descriptor layouts; complete capacity/consumption domain unverified |
 | maxDescriptorSetInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxVertexInputAttributes | 32 | minimum 16, implemented cap 4 |
-| maxVertexInputBindings | 32 | minimum 16, implemented cap 4 |
+| maxVertexInputAttributes | 32 | minimum 16, implemented cap 16 |
+| maxVertexInputBindings | 32 | minimum 16, implemented cap 16 |
 | maxVertexInputAttributeOffset | 2047 | minimum 2047, implemented cap 248 |
 | maxVertexInputBindingStride | 2048 | minimum 2048, implemented cap 256 |
 | maxVertexOutputComponents | 128 | minimum 64, implemented cap 16 |

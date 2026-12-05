@@ -881,7 +881,15 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     foreach (byte c in text[..length]) if (c < 0x21 || c > 0x7e) return false;
                     _model = w[1]; _entryId = w[2]; _entry = text[..(length + 1)].ToArray();
                     _interface = w[(3 + (length + 4) / 4)..].ToArray();
-                    return _interface.Length <= 16;
+                    // The entrypoint list includes user inputs, outputs and builtins.
+                    // Keep this allocation/validation bound independent of the number of attributes.
+                    uint interfaceCap = _model switch
+                    {
+                        Vertex => DirectVulkanPhysicalProfile.VertexAttributeCap + DirectVulkanPhysicalProfile.VaryingLocationCap + 8,
+                        Fragment => DirectVulkanPhysicalProfile.VaryingLocationCap + DirectVulkanPhysicalProfile.ColorAttachmentCap + 4,
+                        _ => 16
+                    };
+                    return _interface.Length <= interfaceCap;
                 case Op.ExecutionMode:
                     if (_originUpperLeft || _hasLocalSize) return false;
                     if (w[2] == OriginUpperLeft) _originUpperLeft = true;
