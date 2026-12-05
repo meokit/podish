@@ -1,8 +1,9 @@
 // Actual distinct uniform ranges; all static array elements consumed by
 // the native compute shader. No allocation count/byte stress.
+#include "shaders/descriptor-storage-minima-spirv.h"
 #include "shaders/descriptor-uniform-minima-spirv.h"
 static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
-                                           VkCommandPool pool, unsigned count) {
+                                           VkCommandPool pool, unsigned count, bool storageInputs) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetPhysicalDeviceProperties);
     LOAD(vkGetDeviceProcAddr);
@@ -41,10 +42,16 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
-    CHECK((count == 12 || count == 24 || count == 72) && props.limits.maxPerStageDescriptorUniformBuffers >= count &&
-          props.limits.maxDescriptorSetUniformBuffers >= count);
+    CHECK(storageInputs
+              ? ((count == 3 || count == 24) && props.limits.maxPerStageDescriptorStorageBuffers >= count + 1 &&
+                 props.limits.maxDescriptorSetStorageBuffers >= count + 1)
+              : ((count == 12 || count == 24 || count == 72) &&
+                 props.limits.maxPerStageDescriptorUniformBuffers >= count &&
+                 props.limits.maxDescriptorSetUniformBuffers >= count));
     uint32_t perSet = count / 3;
-    VkDeviceSize step = props.limits.minUniformBufferOffsetAlignment;
+    VkDescriptorType inputType = storageInputs ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    VkDeviceSize step =
+        storageInputs ? props.limits.minStorageBufferOffsetAlignment : props.limits.minUniformBufferOffsetAlignment;
     CHECK(step && step <= 65536);
     if (step < 32)
         step = 32;
@@ -56,7 +63,8 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
     for (unsigned i = 0; i < 2; ++i) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                  .size = bytes[i],
-                                 .usage = i ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+                                 .usage = i || storageInputs ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                                                             : VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
         CHECK(vkCreateBuffer(device, &bi, NULL, &buffers[i]) == VK_SUCCESS);
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device, buffers[i], &req);
@@ -90,9 +98,9 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
         (PFN_vkGetDescriptorSetLayoutSupportKHR)vkGetDeviceProcAddr(device, "vkGetDescriptorSetLayoutSupportKHR");
     CHECK(supportQuery);
     for (unsigned i = 0; i < 4; ++i) {
-        bindings[i] = (VkDescriptorSetLayoutBinding){
-            i == 3 ? 7 : 3, i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            i == 3 ? 1 : perSet, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+        bindings[i] =
+            (VkDescriptorSetLayoutBinding){i == 3 ? 7 : 3, i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : inputType,
+                                           i == 3 ? 1 : perSet, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &bindings[i]};
         VkDescriptorSetLayoutSupport support = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT};
@@ -100,7 +108,7 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
         CHECK(support.supported && vkCreateDescriptorSetLayout(device, &li, NULL, &layouts[i]) == VK_SUCCESS);
     }
 #ifdef PODISH_VK_DIRECT_PROMOTED
-    {
+    if (!storageInputs) {
         VkDescriptorSetLayoutBinding bad = bindings[0];
         bad.descriptorCount = props.limits.maxPerStageDescriptorUniformBuffers + 1;
         VkDescriptorSetLayoutCreateInfo li = {
@@ -123,9 +131,12 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
         vkDestroyDescriptorSetLayout(device, extra, NULL);
     }
 #endif
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, count}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
-    VkDescriptorPoolCreateInfo pi = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4, .poolSizeCount = 2, .pPoolSizes = sizes};
+    VkDescriptorPoolSize sizes[] = {{inputType, count + (storageInputs ? 1 : 0)},
+                                    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+    VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                     .maxSets = 4,
+                                     .poolSizeCount = storageInputs ? 1 : 2,
+                                     .pPoolSizes = sizes};
     VkDescriptorPool descriptorPool;
     CHECK(vkCreateDescriptorPool(device, &pi, NULL, &descriptorPool) == VK_SUCCESS);
     VkDescriptorSet sets[4];
@@ -159,6 +170,10 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
                                    .pCode = count == 12   ? descriptor_uniform_12
                                             : count == 24 ? descriptor_uniform_24
                                                           : descriptor_uniform_72};
+    if (storageInputs) {
+        mi.pCode = count == 3 ? descriptor_storage_3 : descriptor_storage_24;
+        mi.codeSize = count == 3 ? sizeof(descriptor_storage_3) : sizeof(descriptor_storage_24);
+    }
     VkShaderModule shader;
     CHECK(vkCreateShaderModule(device, &mi, NULL, &shader) == VK_SUCCESS);
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -212,11 +227,17 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
         vkDestroyBuffer(device, buffers[i], NULL);
         vkFreeMemory(device, memory[i], NULL);
     }
-    line(count == 12 ? "PASS: 12 distinct native uniform descriptor ranges, three sets + output, weighted GPU readback "
-                       "and guards"
-         : count == 24 ? "PASS: 24 distinct native uniform descriptor ranges, three sets + output, weighted GPU "
-                         "readback and guards"
-                       : "PASS: 72 distinct native uniform descriptor ranges, three sets + output, weighted GPU "
-                         "readback and guards");
+    if (storageInputs)
+        line(count == 3
+                 ? "PASS: four active native storage buffer descriptors, weighted readback and guards"
+                 : "PASS: twenty-five active native storage buffer descriptors, distinct aligned ranges, all guards");
+    else
+        line(count == 12
+                 ? "PASS: 12 distinct native uniform descriptor ranges, three sets + output, weighted GPU readback "
+                   "and guards"
+             : count == 24 ? "PASS: 24 distinct native uniform descriptor ranges, three sets + output, weighted GPU "
+                             "readback and guards"
+                           : "PASS: 72 distinct native uniform descriptor ranges, three sets + output, weighted GPU "
+                             "readback and guards");
     return 0;
 }

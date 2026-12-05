@@ -262,7 +262,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxBoundDescriptorSets | 32 | minimum 4, implemented cap 4 |
 | maxPerStageDescriptorSamplers | 1048576 | minimum 16, implemented cap 16 |
 | maxPerStageDescriptorUniformBuffers | 1048576 | minimum 12, implemented cap 72 |
-| maxPerStageDescriptorStorageBuffers | 1048576 | layout cap 1025 (verified sparse 1024 + output); full static consumption pending |
+| maxPerStageDescriptorStorageBuffers | 1048576 | layout cap 1025; 4/25 distinct active native compute descriptors; graphics storage read blocker |
 | maxPerStageDescriptorSampledImages | 1048576 | minimum 16, implemented cap 16 |
 | maxPerStageDescriptorStorageImages | 1048576 | minimum 4, implemented cap 2 |
 | maxPerStageDescriptorInputAttachments | 1048576 | minimum 4, implemented cap 0 |
@@ -270,7 +270,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxDescriptorSetSamplers | 1048576 | minimum 96, implemented cap 32 |
 | maxDescriptorSetUniformBuffers | 1048576 | minimum 72, implemented cap 72 |
 | maxDescriptorSetUniformBuffersDynamic | 32 | minimum 8, implemented cap 8 |
-| maxDescriptorSetStorageBuffers | 1048576 | layout aggregate cap 1025; full static consumption/minimum semantics pending |
+| maxDescriptorSetStorageBuffers | 1048576 | layout aggregate cap 1025; minimum 24 verified with 25 active compute descriptors across four sets; graphics blocker |
 | maxDescriptorSetStorageBuffersDynamic | 32 | minimum 4, implemented cap 4 |
 | maxDescriptorSetSampledImages | 1048576 | minimum 96, implemented cap 32 |
 | maxDescriptorSetStorageImages | 1048576 | minimum 24, implemented cap 2 |

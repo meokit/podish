@@ -688,9 +688,11 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(depth_resolve_probe(loader, physical, device, queue, pool) == 0);
     CHECK(descriptor_template_probe(loader, physical, device, queue, pool) == 0);
     CHECK(four_sets_probe(loader, physical, device, queue, pool, false) == 0);
-    CHECK(descriptor_uniform_minima_probe(loader, physical, device, queue, pool, 12) == 0);
-    CHECK(descriptor_uniform_minima_probe(loader, physical, device, queue, pool, 24) == 0);
-    CHECK(descriptor_uniform_minima_probe(loader, physical, device, queue, pool, 72) == 0);
+    CHECK(descriptor_uniform_minima_probe(loader, physical, device, queue, pool, 12, false) == 0);
+    CHECK(descriptor_uniform_minima_probe(loader, physical, device, queue, pool, 24, false) == 0);
+    CHECK(descriptor_uniform_minima_probe(loader, physical, device, queue, pool, 72, false) == 0);
+    CHECK(descriptor_uniform_minima_probe(loader, physical, device, queue, pool, 3, true) == 0);
+    CHECK(descriptor_uniform_minima_probe(loader, physical, device, queue, pool, 24, true) == 0);
     CHECK(four_sets_probe(loader, physical, device, queue, pool, true) == 0);
     CHECK(multi_invocation_probe(loader, physical, device, queue, pool) == 0);
     CHECK(descriptor_array_probe(loader, physical, device, queue, pool, 16) == 0);

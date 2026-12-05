@@ -197,8 +197,8 @@ def render():
         'lineWidthRange': '1, 1: native unit line width, wideLines disabled',
         'strictLines': 'native non-strict line behavior retained; unit line pixel domain verified',
         'maxComputeWorkGroupSize': 'reviewed 16,8,1 caps; only 1x1, 8x1, 4x4 and 16x8 shapes',
-        'maxPerStageDescriptorStorageBuffers': 'layout cap 1025 (verified sparse 1024 + output); full static consumption pending',
-        'maxDescriptorSetStorageBuffers': 'layout aggregate cap 1025; full static consumption/minimum semantics pending',
+        'maxPerStageDescriptorStorageBuffers': 'layout cap 1025; 4/25 distinct active native compute descriptors; graphics storage read blocker',
+        'maxDescriptorSetStorageBuffers': 'layout aggregate cap 1025; minimum 24 verified with 25 active compute descriptors across four sets; graphics blocker',
         'maxPerStageResources': 'layout cap 1025 (verified sparse array + output); simultaneous full shader resource consumption pending',
         'maxComputeWorkGroupCount': 'BLOCKER: direct dispatch bounded to 64 invocations for old profiles and 256 for 16x8; native limit retained for legacy singleton DispatchBase',
     }

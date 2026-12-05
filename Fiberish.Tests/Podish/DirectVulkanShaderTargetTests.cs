@@ -500,6 +500,36 @@ public sealed class DirectVulkanShaderTargetTests
     }
 
     [Fact]
+    public void PinnedValidatorReflectsAllStorageDescriptorElementsAndReadWriteOwnership()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("StorageMinimaShaderFixtures")!);
+        int accepted = 0;
+        foreach (Match module in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u").Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
+            int count = int.Parse(module.Groups[1].Value.Split('_').Last());
+            Assert.Equal(32u, shader!.Stage);
+            Assert.Equal(count + 1, shader.Storages.Length);
+            Assert.Equal(count + 1, shader.Storages.Select(s => s.Address).Distinct().Count());
+            Assert.All(shader.Storages, s =>
+            {
+                Assert.Equal(16u, s.MinimumBytes);
+                var access = Assert.Single(s.Accesses);
+                Assert.Equal(s.Address.Set == 3, access.Write);
+                Assert.Equal(s.Address.Set != 3, access.Read);
+                Assert.Equal(16u, access.Length);
+            });
+            ++accepted;
+        }
+        Assert.Equal(2, accepted);
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsSixteenCombinedOrSeparateSamplerPairs()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

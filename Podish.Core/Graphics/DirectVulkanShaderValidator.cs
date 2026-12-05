@@ -1272,7 +1272,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             var opaqueAddresses = new Dictionary<uint, DescriptorAddress>();
             var resources = new HashSet<DescriptorAddress>();
             var declaredBindings = new HashSet<(uint Set, uint Binding)>();
-            const int storageCap = 8, opaqueCap = 32; // sixteen separate image + sampler pairs
+            const int storageCap = 25, opaqueCap = 32; // sixteen separate image + sampler pairs
             const int bindingCap = (int)DirectVulkanPhysicalProfile.UniformDescriptorCap + storageCap + opaqueCap;
             int storageResources = 0, opaqueResources = 0;
             bool storageWrites = false;

@@ -1962,3 +1962,13 @@ opaque and buffer limits are independent. The aggregate minimum
 96 is not yet met: the current eight-binding-per-set scalar opaque
 path tops out at 32 distinct bindings, so static opaque array
 reflection/retirement is the next prerequisite.
+
+Native storage-buffer counts now exercise four and twenty-five
+simultaneously consumed descriptors across four sets (three arrays
+of 1 or 8 distinct aligned ranges, plus a separate output). Every
+read contributes a different weighted value and guard checking
+confirms the output is the only range modified. The validator
+reflects each typed read/write member separately; graphics-stage
+SSBO reads/writes remain outside this shader profile. The
+native-clamped 1025 layout count remains for the prior sparse array
+regression, not a claim that a shader consumes every declared slot.
