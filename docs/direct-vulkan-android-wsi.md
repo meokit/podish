@@ -335,3 +335,163 @@ Local acceptance logs:
 `/tmp/stage7-native-core.log`, `/tmp/stage7-{build,smp-build,native-publish}.log`,
 `/tmp/stage7-{generator,python-only,validator-missing}.log`,
 `/tmp/stage7-gles-*.log`, `/tmp/stage7-venus*.log`.
+
+## Stage 7b: independent backing and virtual fence ownership
+
+This section supersedes the stage 7a requirement for a Venus renderer in
+the direct transfer-only profile; the Vulkan usage/WSI limitations above
+remain. The stage 7a reproduction flags describe its historical tree.
+
+### Scope and architecture
+
+- `SharedGpuPrime` recognizes an emulator-owned, typed
+  `ILinearGpuPrimeFile`, whose provider implements `ILinearGpuBacking`.
+  The common lease validates RW access, exact allocation size, host
+  extent, power-of-two alignment, and exclusive direct producer claim.
+  It maps only the provider's own fd; no guest address or native fd
+  number is accepted. Wrong fd types, invalid layouts, and duplicate
+  producer imports still fail closed. The host must support the
+  advertised import and alignment within the host page domain.
+- `SharedGpuBackingDevice` is a new allocator, independent of a Venus
+  Resource/Context, renderer, or protocol submission. On macOS the
+  opt-in is `PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1`; the existing HAL and
+  trusted direct driver/validator opt-ins remain separate. The allocator
+  creates private mode-0600 unlinked file-backed MAP_SHARED pages with
+  close-on-exec and preallocated storage. Neither path nor fd is
+  guest-configurable. This implementation uses managed file creation to
+  avoid the Darwin variadic shm_open/fcntl ABI; the OS may use storage
+  backing, so this is not a claim of RAM-only allocation. There is no
+  CPU pixel staging in the producer/compositor path.
+- One provider reference is retained by the guest PRIME open file;
+  SCM_RIGHTS/dup share VFS fd ownership. Direct Vulkan's native image
+  and the compositor independently retain the provider; each uses a
+  separately validated shared mapping in its own native device. No
+  VkImage/VkDeviceMemory/native handle is cast between devices or
+  drivers. The file-backed MMU mapping and its acquired backing pages
+  retain the mapped allocation even after the last guest PRIME fd
+  closes. The 128-allocation / 256 MiB container budget (32 MiB per
+  allocation) is released only when the final backing mapping is gone.
+  The provider owns one native descriptor and no renderer context.
+- `VirtualGpuFence` and `VirtualGpuSyncFile` own the backend-neutral
+  readiness, sync-file inode, poll, merge, info and signal-authority
+  semantics. A guest-created release fence can only be signaled via an
+  fd for that signalable inode; merged/exported sync-files convey
+  observation, not signal permission. Legacy Venus completions use a
+  distinct retained timeline identity and ring, not a reused numeric
+  context id. Both old and new device nodes accept the existing
+  0xb7 fence creation/signal calls.
+- Wayland's linear dmabuf path and the native GPU compositor accept
+  `LinearPrimeScanoutBuffer` for either provider, still requiring
+  explicit acquire synchronization. The original Venus subtype and
+  legacy PRIME/GEM path remain, including legacy renderer-owned
+  references and labels. The VirGL texture path remains separately
+  typed and unchanged in dispatch. It is not an independent backing
+  provider. No ANGLE/WebGPU fd is reinterpreted here.
+- The direct profile of `gralloc.podish` (patch 0009) queries the same
+  stock Vulkan linear layout, allocates on `/dev/podish-gpu`, closes
+  its allocator control fd, and emits the same PGR1 one-fd/eight-int
+  native handle. Non-direct gralloc still uses the legacy Venus
+  allocator. HWC prefers `/dev/podish-gpu` for its release fences
+  and falls back to `/dev/podish-vulkan` if the new node is absent.
+
+### Versioned independent device ABI (Linux arm64)
+
+`/dev/podish-gpu` is an emulator-local character device (240:3);
+all ioctl scalar/structure fields are little endian. The only output
+fd is a virtual typed PRIME or sync-file fd, never a Darwin fd.
+
+| Request | Payload / behavior |
+| --- | --- |
+| `0x8004b800` | output u32 version = 1 |
+| `0x8004b802` | output u32 host page alignment (16 KiB on tested Apple Silicon) |
+| `0xc010b801` | in/out 16 bytes: u64 aligned size, u32 flags=0, i32 fd=-1 input; output CLOEXEC RW PRIME fd. Invalid flags/range/alignment/access rejected; quota failure returns ENOMEM; copyout failure closes the newly allocated fd. |
+| `0x8004b701`, `0x4004b702` | output/input i32 virtual release fence fd, legacy-compatible HWC ABI |
+
+Independent PRIME supports bounded mmap and the explicit-sync
+`DMA_BUF_IOCTL_IMPORT_SYNC_FILE` / `EXPORT_SYNC_FILE` pair over
+typed neutral completions. Pending imported fences are merged. For
+coherent shared pages, `DMA_BUF_IOCTL_SYNC` validates flags and returns
+EBUSY if a pending imported fence needs waiting (poll first); it
+does not block the emulator syscall owner. This is an explicit-sync
+profile, not a complete Linux implicit DMA-reservation implementation.
+GPU ownership is still the existing Android acquire/ready release
+contract; an imported sync-file does not by itself grant GPU access.
+Direct Vulkan's queue release waits for real GPU completion as before;
+pending native-buffer acquire remains unsupported. Wayland can wait
+for a pending virtual fence without blocking the guest scheduler.
+
+### Runtime independence versus package linkage
+
+Headless CLI runs need no `--venus-renderer`: they load the chosen
+ordinary native driver (MoltenVK or KosmicKrisp) directly. The probes
+require that both `/dev/podish-vulkan` and `/dev/dri/renderD129` are
+absent. For the existing GPU compositor, still pass
+`--venus-renderer PATH` to select the Diligent compositor module in
+PodishVenus.framework, but set `PODISH_VENUS_PROTOCOL=0` together with
+the explicit native-buffer opt-in. When the runtime has no already
+provided `GuestVulkan` object, this skips Venus protocol renderer
+initialization while preserving compositor framework selection.
+This is not an attempt to uninitialize a host-supplied renderer or
+remove the package linkage. Default unset environment keeps the
+existing Venus behavior.
+
+The next stage should keep the same backing/lease contract while
+adding an internal optimal color attachment image plus actual native
+release-copy, then independently implement pending native acquire
+and asynchronous submission scheduling. Full ANativeWindow
+vkCreateSwapchainKHR, SurfaceFlinger boot/game coverage, cross-backend
+implicit synchronization, zero GPU copy, and framework splitting
+are not claimed here. A future Linux ICD personality can reuse the
+typed backing, fence and host WSI resource translation, but needs its
+own Linux loader/WSI ABI and native buffer integration.
+
+### Stage 7b verification (2026-12-05, Apple M5 Max)
+
+The following were run from the independent worktree, using real
+Bionic, actual packaged KosmicKrisp and MoltenVK 1.4.1. Managed
+Native/SMP/Wasm rebuilt against existing emulator native artifacts;
+not a fresh fibercpu compilation.
+
+| Check | Result |
+| --- | --- |
+| Headless independent native-buffer probe | Both drivers × Native/SMP PASS, absent Venus devices, 1024 red then green pixels from GPU optimal-to-linear copies |
+| Allocator lifetime | Both drivers × Native/SMP PASS; invalid size/alignment/flags/fd rejected; 128-slot quota, zero initialization, VMA retains accounting after fd close, unmap restores slot |
+| Neutral fence ABI | Both drivers × Native/SMP PASS; pending merged completions, PRIME import/export, poll and EBUSY, exported/merged fd cannot signal |
+| SMP lifetime | Four concurrent Bionic producers per driver, abandoned owner after fd close, unique leases, no duplicate producer |
+| Actual stock loader + newly built gralloc | Both drivers × Native/SMP PASS; PGR1 private native import, real GPU clear 1024 magenta pixels, stock triangle 288 red / 736 blue, 4096-byte fenced transfer |
+| Presentation without Venus protocol | Both native producers, separate KosmicKrisp/Diligent compositor: two buffers, three actual GPU compositions each, first merged pending acquire gate, retire/reacquire; no CPU mapping of frame pixels. Logs explicitly report protocol disabled and no protocol initialization |
+| Legacy compatibility | Old Venus PRIME provider still imports on both drivers × Native/SMP; legacy original libsync merge/pending Wayland presentation/retirement PASS; old Venus UAPI + missing direct driver fallback PASS |
+| Old stock loader, extension opt-in off | Both drivers Native PASS; stock device, draw and fenced transfer |
+| Old Vulkan data plane | Eight dual-driver × Native/SMP × token/HAL real draw/compute/transfer/sync runs PASS |
+| Native Core | 2452 passed, 1 skipped, 0 failed |
+| Native/SMP CLI build, Native publish, Wasm AArch64 1.5m publish | PASS |
+| Compiler-free generation | 9/9 tests, Python/shell-only GenerateGraphicsBridge PASS |
+| ANGLE | Generated and legacy i386 GLES 3 probe PASS; Chrome real generated Bionic GLES3/WebGPU and legacy EGL two GPU-only frames PASS; 540×320 canvas center red, generated background (32,64,128), legacy blue |
+
+VirGL's existing separate texture provider/dispatch was preserved;
+a fresh host-Zink/VirGL rendering setup was not available for this
+acceptance. Actual old Venus Wayland and libsync paths were tested.
+
+Reproduce headless independent with `PODISH_VK_NATIVE_BUFFER=1`
+and `tests/vulkan/run-direct-bridge.sh` (no renderer parameter).
+Use `PODISH_VK_LEGACY_BACKING=1 PODISH_VK_VENUS_RENDERER=...` to
+exercise the old backing provider intentionally. Use
+`PODISH_VK_SMP=1` with the SMP CLI. Build gralloc with
+`android/build-gralloc-hal.sh` and run
+`tests/vulkan/run-android-vulkan-loader.sh` with the above stock
+options, omitting the former Venus renderer variable. The presentation
+runner sets the no-protocol profile internally and still requires
+the compositor framework path. The original
+`tests/android/wayland-fence-probe.c` checks legacy libsync and
+a pending acquire fence.
+
+Local acceptance logs:
+`/tmp/stage7b-{independent,legacy,stock,data}-*.log`,
+`/tmp/stage7b-present-{kk,molten}.log`,
+`/tmp/stage7b-present-engine-{kk,molten}.log`,
+`/tmp/stage7b-stock-default-*.log`,
+`/tmp/stage7b-old-wayland-fence.log`,
+`/tmp/stage7b-{allocator-build3,smp-build,final-build,publish,wasm-publish,core,generator,python-only,gralloc-build}.log`,
+`/tmp/stage7b-{generated-gles,legacy-gles,venus,venus-fallback}.log`,
+`/tmp/stage7b-browser-{generated,legacy}.log` and corresponding
+`/tmp/stage7b-{generated,legacy}-gles.png`.
