@@ -3,6 +3,12 @@
 The existing ordinary Vulkan token bridge and Venus default remain unchanged.
 This is an opt-in HAL personality following [the HAL design](direct-vulkan-hal-design.md).
 
+**Stage 6f update:** the original stage-5 stock loader blocker described
+below is resolved for the bounded core profile. The actual Android 13
+loader creates a device and runs native transfer and triangle draw with
+readback on two drivers; see [core device dispatch, stage 6f](direct-vulkan-core-device.md).
+This is still an experimental fixture, not full Vulkan conformance or WSI support.
+
 ## Module ABI and open/close (stage 5A)
 
 Native AArch64 builds generate and embed `vulkan.podish-direct.so` using the

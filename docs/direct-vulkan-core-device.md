@@ -1,14 +1,20 @@
-# Direct Vulkan: core device dispatch, stage 6a
+# Direct Vulkan: core device dispatch (stages 6a–6f)
 
-Latest update: stage 6e (below) adds 8 operations; 11 required device procs remain.
+**Latest update: stage 6f.** The actual stock Android 13 loader now
+finds all mandatory core device procedures and creates the device
+successfully on KosmicKrisp and MoltenVK. Its public entry points
+run native queue/command-buffer allocation, GPU fill/copy, fence
+wait and 4096-byte readback; with the trusted shader validator,
+also a native triangle draw with verified pixels (see stage 6f).
 
-Status: experimental opt-in token and Android HAL personalities, **not a
-complete Vulkan 1.0 implementation or a working stock Android device dispatch**.
-The stock Android 13 loader now has 47 missing mandatory device procedures
-(previously 71). This slice adds 24 real operations, not placeholder stubs.
-Instance/physical discovery and failed device creation cleanup continue to
-work through that actual stock loader. Venus and WebGPU ANGLE defaults are
-unchanged.
+Status remains experimental opt-in token/Android HAL personalities,
+**not Vulkan 1.0 conformance, arbitrary legal Vulkan workloads, or WSI
+support**. Guest features, resource and synchronization domains remain
+explicitly restricted; calls outside these domains are rejected.
+Venus, WebGPU ANGLE and production Android HAL selection are unchanged.
+
+Historical stage 6a below added 24 operations and reduced the
+stock loader's missing mandatory device procedures from 71 to 47.
 
 ## Registry and ABI
 
@@ -1094,3 +1100,194 @@ acceptance logs: `/tmp/stage6e-matrix-*.log`,
 `/tmp/stage6e-{native,smp}-build.log`,
 `/tmp/stage6e-{generator,python-only,validator-missing}.log`,
 `/tmp/stage6e-gles-*.log` and `/tmp/stage6e-venus*.log`.
+
+
+# Stage 6f: final core dispatcher entries and stock loader GPU path
+
+The 71 stage-5 missing mandatory device procedures have successively
+dropped to 47, 32, 25, 19, 11, and now **zero**. The pinned registry's
+137 Vulkan 1.0 names plus EnumerateInstanceVersion are present in the
+generated ELF (136 forwarding entries and two generated resolvers).
+This is entry-point completeness, **not** implementation of every legal
+Vulkan argument or feature combination.
+
+## Blend and bounded render attachment clear
+
+RGBA8 optimal format properties expose the actual native
+COLOR_ATTACHMENT_BLEND bit. Graphics pipelines support one attachment
+with finite normalized blend constants, core ordinary source/destination
+factors 0..13 (no dual-source), core blend operations 0..4, color write masks
+0..15, no logic op or extensions. Disabled blend fields are canonicalized.
+Dynamic blend constants snapshot sixteen guest bytes and forward the
+real native setter; draws require all accepted dynamic states previously
+recorded. One color attachment clear with one checked rectangle wholly
+inside the render area and exactly one layer records actual
+vkCmdClearAttachments. Test: 288 magenta triangle pixels from a red
+shader blended onto blue, 720 unchanged blue, and sixteen green pixels
+in the explicit attachment-clear rectangle. Invalid pointer/rectangle
+poisons recording.
+
+## Native 4x MSAA draw and image resolve
+
+Actual native image format queries expose sample counts 1 and 4 only
+where supported for optimal RGBA8 color attachments without sampled or
+transient usage. Image, render pass and pipeline sample counts must
+match; framebuffer validates native typed view parent, format and count.
+No sample shading, alpha-to-coverage, sample masks, multisample texture
+consumption, or implicit resolve attachments. Existing buffer-image
+copy/blit routes require single-sample color images. vkCmdResolveImage
+accepts one full same-size RGBA8 region from bound 4x image in transfer
+source layout into distinct bound 1x optimal transfer-destination image;
+validates format capability, aspect, extent, layout, defined source,
+and ownership. Uses the actual native resolve and transfer ordering.
+
+The Bionic probe creates a 4x image and native multisample graphics
+pipeline, draws the triangle, resolves into the single-sample image and
+copies to mapped readback. Both drivers produce opaque red/blue interior
+and actual mixed edge pixels, with geometry and alpha checked. It does
+not assume exact cross-driver sample positions.
+
+## Native depth/stencil domain and dynamic state
+
+One actual D32_SFLOAT_S8_UINT optimal single-sample 2D image, whole depth
+and stencil aspects, with native format query and exclusive unmapped
+allocation. Only DEPTH_STENCIL_ATTACHMENT usage plus optional
+TRANSFER_DST. View format matches image, no color/texture/raw buffer
+copies. Both aspects must be initialized using actual whole-image
+vkCmdClearDepthStencilImage in transfer-destination layout (finite depth
+0..1, 8-bit stencil); transition to DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+with explicit early/late fragment-test access. Repeated render LOAD
+requires a recorded same-layout depth/stencil dependency or a real
+transfer-to-depth transition. Depth and stencil contents remain defined
+only through the checked LOAD/STORE render domain.
+
+One RGBA8 single-sample color attachment plus one depth/stencil
+attachment in a single inline subpass. Framebuffer retains both exact
+view ancestors; depth resource, layout, initialization and lifetime
+are verified at record and submit. Depth/stencil multispass/secondary,
+sampled depth and arbitrary attachment layouts remain unsupported.
+Depth clear inside a pass reuses bounded vkCmdClearAttachments for
+depth, stencil or both; validates aspect and value and canonicalizes
+ignored union fields.
+
+Pipeline state supports actual core compare operations, depth test/write
+and stencil test, equal front/back core stencil ops and 8-bit masks and
+reference. Static or dynamic finite depth bias with clamp fixed at zero
+(depthBiasClamp not enabled). Dynamic compare/write/reference setters
+accept FRONT_AND_BACK and 8-bit values, setting required recorded state.
+vkCmdSetDepthBounds itself is legal core recording with finite ordered
+0..1 bounds even with optional depthBounds disabled; genuinely call
+the native setter. The feature and dynamic/active bounds-test pipeline
+remain rejected. No feature is enabled simply to satisfy the loader.
+
+The independent depth vertex shader uses z=0.5 and the same officially
+validated shader profile as other modules. Six actual render passes
+show 0/0/288/0/288/0 red pixels (remaining blue): equal depth fails,
+wrong stencil fails, negative dynamic bias + masked stencil passes
+and writes depth and stencil, repeat fails due to written depth,
+depth attachment clear restores draw while preserving written
+stencil, stencil attachment clear changes comparison result.
+Both drivers pass. Invalid clamp/bounds, active depth bounds feature,
+wrong DS view/framebuffer and live framebuffer parent lifetime tested.
+
+## Actual memory commitment and disabled sparse domain
+
+Native capability observations on Apple M5 Max:
+KosmicKrisp memory flags 0x0f only; MoltenVK memory flags 0x01,
+0x0f and 0x11 (DEVICE_LOCAL|LAZILY_ALLOCATED). Both report
+sparseBinding false and no sparse queue flags. KosmicKrisp depthBounds
+false, MoltenVK true, but this bridge enables neither.
+
+Permit exact native 0x11 lazy memory type, never mapped. Keep
+native indices, filter requirements for all buffers and all
+non-transient images to ordinary memory types. A native optimal
+single-sample RGBA8 COLOR_ATTACHMENT|TRANSIENT_ATTACHMENT image
+can bind a native supported lazy allocation with the same exclusive
+bound-allocation lifecycle; no transfer/sampled usage. Framebuffer
+requires color STORE_OP_DONT_CARE and no depth attachment for transient
+color. EndRender marks discarded content undefined. Real
+vkGetDeviceMemoryCommitment calls the driver only for typed same-device
+lazy allocation, writes actual value if bounded by allocation size,
+and leaves output untouched on wrong kind, stale or foreign handle.
+There is no defined Vulkan commitment query for non-lazy allocations
+(VUID-vkGetDeviceMemoryCommitment-memory-00690). Void guest ABI
+discards internal rejection; never invent a commitment value.
+
+MoltenVK on this host actually creates the lazy allocation and
+transient image, executes native render clear and occlusion query
+with discarded color, verifies completion and queries commitment
+before/after. KosmicKrisp has no lazy type and tests non-lazy query
+rejection, not fabricated zero. Both test no sparseBinding support:
+physical queue query masks SPARSE_BINDING bit, sparse resource flags
+and feature enabling remain rejected. QueueBindSparse resolves only
+an authoritative actual queue, returns FEATURE_NOT_PRESENT for this
+disabled domain without reading nested guest bind arrays or invoking
+the driver. There is no accepted queue with SPARSE_BINDING
+(VUID-vkQueueBindSparse-queuetype), and no successful sparse stub.
+
+## Actual stock Android 13 libvulkan success
+
+Public entry points from the stock libvulkan.so loaded through the
+real Bionic linker and test-only Bionic property-selected HAL
+fixture. No guest loader rewrite or bypass. Device creation succeeds;
+loader overwrites the ICD magic on device, queue and command buffers
+with its real dispatch words, authoritative C# arena identity remains
+the routing basis.
+
+The stock probe uses legal core Vulkan calls only: device queue,
+two buffers/allocations/bind, command pool and primary command
+allocation, fill/copy, explicit transfer-to-transfer and transfer-to-host
+memory dependencies, native fence submit/wait, mapped readback of
+all 4096 bytes, actual destruction and descriptor close. Explicit
+single core VkMemoryBarrier on transfer->transfer or transfer->host
+was added to CmdPipelineBarrier, with snapshotted stype/pNext,
+validated access/stage and no arbitrary nested resource references.
+With PODISH_VK_STOCK_DRAW=1 and trusted validator, the same program
+also runs the original native vertex/fragment triangle through public
+stock functions, then image-to-buffer readback of exactly 288 red
+and 736 blue pixels. Both drivers passed.
+
+The fixture remains opt-in: no Android native buffer, swapchain,
+surface, presentation, Android gralloc/HWC, or full application
+feature compatibility claimed. The host still supports a bounded,
+synchronous, limited Vulkan 1.0 profile, not full optional features,
+descriptors/shaders, resource formats, synchronization, or arbitrary
+render pass semantics.
+
+## Stage 6f verification (2026-12-05)
+
+Apple M5 Max, actual Android 13 Bionic guest, KosmicKrisp and
+MoltenVK 1.4.1, pinned trusted SPIRV-Tools validator.
+
+| Test | Result |
+| --- | --- |
+| Native/SMP x token/HAL x both drivers | All 8 combinations PASS, full draw+compute+sync+transfer matrix |
+| SMP owner lifecycle | Four concurrent independent lifetimes; abandoned depth/stencil framebuffer/view/pipeline and (MoltenVK) lazy transient image/query/allocation released at owner close |
+| New fixed-function draw | Both drivers: blend 288 magenta/720 blue/16 green, depth/stencil 0/0/288/0/288/0 red, 4x MSAA resolved real edge pixels |
+| Lazy memory | MoltenVK actual transient render/commitment, KosmicKrisp absent lazy type; disabled sparse and invalid commitment rejected |
+| Stock unmodified Android 13 loader | Both drivers, Native and 4-vCPU SMP: device success, zero missing procedures, real fenced 4096-byte fill/copy readback, native 288-red/736-blue triangle pixels and descriptor cleanup |
+| Native and AArch64 SMP CLI Release build | PASS (existing native baseline artifacts reused) |
+| Native CLI Release publish | PASS |
+| Native Core | 2452 passed, 1 skipped, 0 failed |
+| Python-only generation | 9/9 tests; GenerateGraphicsBridge with only Python/shell in PATH |
+| Missing trusted validator | Fails closed, image/transfer still PASS |
+| Existing Generated and Legacy i386 GLES 3.0 | Both PASS |
+| Venus and unavailable-direct-driver fallback | Both device/UAPI probes PASS |
+
+Reproduction: for the direct matrix, run
+`tests/vulkan/run-direct-bridge.sh` with
+`PODISH_VK_SYNC=1 PODISH_VK_DRAW=1` and all combinations of
+`PODISH_VK_HAL_WRAPPERS=0/1`, `PODISH_VK_SMP=0/1`, using
+the matching native/SMP CLI. For the stock loader, use
+`tests/vulkan/run-android-vulkan-loader.sh` with
+`PODISH_VK_STOCK_DRAW=1`, the trusted validator path, and
+`PODISH_VK_SMP=1` for the SMP CLI. Without draw the stock fixture
+requires no shader validator.
+
+Local logs: `/tmp/stage6f-matrix-*.log`,
+`/tmp/stage6f-stock-draw-*.log`, `/tmp/stage6f-stock-smp-*.log`,
+`/tmp/stage6f-host-caps.log`, `/tmp/stage6f-native-core.log`,
+`/tmp/stage6f-{native,smp}-build.log`,
+`/tmp/stage6f-native-publish.log`,
+`/tmp/stage6f-{generator,python-only,validator-missing}.log`,
+`/tmp/stage6f-gles-*.log`, `/tmp/stage6f-venus*.log`.
