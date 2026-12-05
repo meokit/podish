@@ -1,0 +1,306 @@
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -5801,3 +5801,237 @@
+    if (emitted)
+       VKCTX(CmdEndDebugUtilsLabelEXT)(cmdbuf);
+ }
++
++#ifdef __APPLE__
++/* Native import handles, owned by a C# shared backing lease. Only metadata
++ * is allocated here: external VkDeviceMemory aliases the backing pages. */
++struct podish_linear_buffer {
++   struct zink_screen *screen;
++   VkBuffer buffer;
++   VkDeviceMemory memory;
++   uint64_t size;
++   bool pending;
++};
++
++uint64_t podish_zink_screen_linear_alignment(struct pipe_screen *pipe);
++void *podish_zink_import_linear(struct pipe_context *pipe, void *pointer, uint64_t size);
++int podish_zink_destroy_linear(void *opaque);
++int podish_zink_copy_linear(struct pipe_context *pipe, struct pipe_resource *resource,
++                           void *opaque, uint32_t width, uint32_t height,
++                           uint32_t pitch, uint32_t *format);
++
++uint64_t
++podish_zink_screen_linear_alignment(struct pipe_screen *pipe)
++{
++   /* Do not cast a trace/debug wrapper or another driver to zink_screen. */
++   if (!pipe || pipe->context_create != zink_context_create)
++      return 0;
++   struct zink_screen *screen = zink_screen(pipe);
++   if (!screen->info.have_EXT_external_memory_host || screen->device_lost)
++      return 0;
++   VkDeviceSize align = screen->info.ext_host_mem_props.minImportedHostPointerAlignment;
++   if (!align || (align & (align - 1)) || !VKSCR(GetPhysicalDeviceExternalBufferProperties) ||
++       !VKSCR(GetMemoryHostPointerPropertiesEXT))
++      return 0;
++   const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
++   VkPhysicalDeviceExternalBufferInfo ext_info = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
++      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++      .handleType = type,
++   };
++   VkExternalBufferProperties ext_props = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
++   };
++   VKSCR(GetPhysicalDeviceExternalBufferProperties)(screen->pdev, &ext_info, &ext_props);
++   if (!(ext_props.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
++       !(ext_props.externalMemoryProperties.compatibleHandleTypes & type) ||
++       (ext_props.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT))
++      return 0;
++   return align;
++}
++
++void *
++podish_zink_import_linear(struct pipe_context *pipe, void *pointer, uint64_t size)
++{
++   if (!pipe || !pointer || !size)
++      return NULL;
++   pipe = threaded_context_unwrap_sync(pipe);
++   VkDeviceSize align = podish_zink_screen_linear_alignment(pipe->screen);
++   if (!align || (uintptr_t)pointer % align || size % align)
++      return NULL;
++   struct zink_screen *screen = zink_screen(pipe->screen);
++   const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
++   VkExternalMemoryBufferCreateInfo external = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++      .handleTypes = type,
++   };
++   VkBufferCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .pNext = &external,
++      .size = size,
++      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   VkBuffer buffer = VK_NULL_HANDLE;
++   VkDeviceMemory memory = VK_NULL_HANDLE;
++   if (VKSCR(CreateBuffer)(screen->dev, &info, NULL, &buffer) != VK_SUCCESS)
++      return NULL;
++
++   VkMemoryRequirements requirements;
++   VKSCR(GetBufferMemoryRequirements)(screen->dev, buffer, &requirements);
++   VkMemoryHostPointerPropertiesEXT props = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++   };
++   if (!requirements.size || requirements.size > size ||
++       VKSCR(GetMemoryHostPointerPropertiesEXT)(screen->dev, type, pointer, &props) != VK_SUCCESS)
++      goto done;
++   uint32_t allowed = requirements.memoryTypeBits & props.memoryTypeBits;
++   uint32_t memory_type = 0;
++   const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++   for (; memory_type < screen->info.mem_props.memoryTypeCount; ++memory_type) {
++      VkMemoryPropertyFlags flags = screen->info.mem_props.memoryTypes[memory_type].propertyFlags;
++      if ((allowed & (1u << memory_type)) && (flags & coherent) == coherent &&
++          !(flags & ~(coherent | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)))
++         break;
++   }
++   if (memory_type == screen->info.mem_props.memoryTypeCount)
++      goto done;
++   VkImportMemoryHostPointerInfoEXT import = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++      .handleType = type,
++      .pHostPointer = pointer,
++   };
++   VkMemoryAllocateInfo allocation = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &import,
++      .allocationSize = size,
++      .memoryTypeIndex = memory_type,
++   };
++   if (VKSCR(AllocateMemory)(screen->dev, &allocation, NULL, &memory) != VK_SUCCESS ||
++       VKSCR(BindBufferMemory)(screen->dev, buffer, memory, 0) != VK_SUCCESS)
++      goto done;
++
++
++   struct podish_linear_buffer *imported = CALLOC_STRUCT(podish_linear_buffer);
++   if (!imported)
++      goto done;
++   imported->screen = screen;
++   imported->buffer = buffer;
++   imported->memory = memory;
++   imported->size = size;
++   return imported;
++done:
++   VKSCR(DestroyBuffer)(screen->dev, buffer, NULL);
++   if (memory)
++      VKSCR(FreeMemory)(screen->dev, memory, NULL);
++   return NULL;
++}
++
++/* If a batch fence cannot establish completion, do not free or unmap
++ * imported pages merely because a wait failed. Only completion or a
++ * verified device-lost result retires this import. */
++static bool
++podish_zink_wait_linear(struct zink_screen *screen)
++{
++   simple_mtx_lock(&screen->queue_lock);
++   VkResult waited = VKSCR(QueueWaitIdle)(screen->queue);
++   if (waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST)
++      waited = VKSCR(DeviceWaitIdle)(screen->dev);
++   simple_mtx_unlock(&screen->queue_lock);
++   if (waited == VK_ERROR_DEVICE_LOST)
++      screen->device_lost = true;
++   return waited == VK_SUCCESS || waited == VK_ERROR_DEVICE_LOST;
++}
++
++int
++podish_zink_destroy_linear(void *opaque)
++{
++   struct podish_linear_buffer *imported = opaque;
++   if (!imported)
++      return 0;
++   struct zink_screen *screen = imported->screen;
++   if (imported->pending && !podish_zink_wait_linear(screen))
++      return -1;
++   VKSCR(DestroyBuffer)(screen->dev, imported->buffer, NULL);
++   VKSCR(FreeMemory)(screen->dev, imported->memory, NULL);
++   FREE(imported);
++   return 0;
++}
++
++/* Copy on the existing Zink queue and wait on the existing batch fence.
++ * No CPU mapping of pixels or second Vulkan device/queue. */
++int
++podish_zink_copy_linear(struct pipe_context *pipe, struct pipe_resource *resource,
++                        void *opaque, uint32_t width, uint32_t height,
++                        uint32_t pitch, uint32_t *format)
++{
++   if (!pipe || !resource)
++      return -1;
++   pipe = threaded_context_unwrap_sync(pipe);
++   if (pipe->flush != zink_flush)
++      return -1;
++   struct zink_context *ctx = zink_context(pipe);
++   struct zink_screen *screen = zink_screen(pipe->screen);
++   struct zink_resource *src = zink_resource(resource);
++   struct podish_linear_buffer *imported = opaque;
++   if (!imported || imported->pending || imported->screen != screen || !format || !width || !height ||
++       pitch % 4 || (uint64_t)width * 4 > pitch || (uint64_t)pitch * height > imported->size ||
++       screen->device_lost || resource->target != PIPE_TEXTURE_2D || resource->nr_samples > 1 ||
++       resource->width0 != width || resource->height0 != height ||
++       !src->obj || !src->obj->image || !(src->obj->vkusage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
++       src->aspect != VK_IMAGE_ASPECT_COLOR_BIT)
++      return -1;
++   uint32_t fourcc;
++   switch (src->format) {
++   case VK_FORMAT_B8G8R8A8_UNORM: fourcc = 0x34325258; break; /* XRGB8888 */
++   case VK_FORMAT_R8G8B8A8_UNORM: fourcc = 0x34324258; break; /* XBGR8888 */
++   default: return -2;
++   }
++
++   /* Same layout tracking, ordered command buffer, batch reference, and
++    * completion machinery used by Zink's own image->buffer transfers. */
++   int result = -6;
++   bool no_reorder = ctx->no_reorder;
++   ctx->no_reorder = true;
++   screen->image_barrier(ctx, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                         VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++   VkCommandBuffer command = zink_get_cmdbuf(ctx, src, NULL);
++   zink_batch_reference_resource_rw(ctx, src, false);
++   VkBufferImageCopy copy = {
++      .bufferRowLength = pitch / 4,
++      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++      .imageExtent = {width, height, 1},
++   };
++   imported->pending = true;
++   VKCTX(CmdCopyImageToBuffer)(command, src->obj->image, src->layout, imported->buffer, 1, &copy);
++   VkBufferMemoryBarrier barrier = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++      .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .buffer = imported->buffer,
++      .size = VK_WHOLE_SIZE,
++   };
++   VKCTX(CmdPipelineBarrier)(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                             0, 0, NULL, 1, &barrier, 0, NULL);
++   ctx->no_reorder = no_reorder;
++   struct pipe_fence_handle *fence = NULL;
++   pipe->flush(pipe, &fence, 0);
++   bool completed = fence && pipe->screen->fence_finish(pipe->screen, pipe, fence, UINT64_MAX);
++   pipe->screen->fence_reference(pipe->screen, &fence, NULL);
++   if (!completed) {
++      /* Retire any submitted uses before dropping the imported mapping. */
++      completed = podish_zink_wait_linear(screen);
++   }
++   imported->pending = !completed;
++   if (completed && !screen->device_lost) {
++      *format = fourcc;
++      result = 0;
++   } else {
++      result = -6;
++   }
++
++   return result;
++}
++#endif
+diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
+--- a/src/mesa/main/texobj.c
++++ b/src/mesa/main/texobj.c
+@@ -2502,3 +2502,39 @@
+    return object ? object->pt : NULL;
+ }
+ #endif
++
++
++#ifdef __APPLE__
++void *podish_zink_import_linear(struct pipe_context *, void *, uint64_t);
++int podish_zink_copy_linear(struct pipe_context *, struct pipe_resource *, void *,
++                            uint32_t, uint32_t, uint32_t, uint32_t *);
++void *podish_mesa_import_linear(void *pointer, uint64_t size);
++int podish_mesa_copy_draw_linear(void *opaque, uint32_t width,
++                                 uint32_t height, uint32_t pitch, uint32_t *format);
++
++void *
++podish_mesa_import_linear(void *pointer, uint64_t size)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   return ctx ? podish_zink_import_linear(st_context(ctx)->pipe, pointer, size) : NULL;
++}
++
++int
++podish_mesa_copy_draw_linear(void *opaque, uint32_t width,
++                             uint32_t height, uint32_t pitch, uint32_t *format)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   if (!ctx || !ctx->WinSysDrawBuffer)
++      return -1;
++   /* Flush draws (including deferred clears) without changing guest GL
++    * bindings. Present the EGL draw surface, not an application FBO. */
++   _mesa_flush(ctx);
++   struct gl_framebuffer *fb = ctx->WinSysDrawBuffer;
++   struct gl_renderbuffer *rb = fb->Attachment[fb->Visual.doubleBufferMode
++                                              ? BUFFER_BACK_LEFT : BUFFER_FRONT_LEFT].Renderbuffer;
++   if (!rb || !rb->texture || rb->Width != width || rb->Height != height)
++      return -1;
++   return podish_zink_copy_linear(st_context(ctx)->pipe, rb->texture, opaque,
++                                  width, height, pitch, format);
++}
++#endif
+diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/platform_surfaceless.c
+--- a/src/egl/drivers/dri2/platform_surfaceless.c
++++ b/src/egl/drivers/dri2/platform_surfaceless.c
+@@ -407,3 +407,18 @@
+    dri2_display_destroy(disp);
+    return _eglError(EGL_NOT_INITIALIZED, err);
+ }
++
++
++#ifdef __APPLE__
++uint64_t podish_zink_screen_linear_alignment(struct pipe_screen *pipe);
++uint64_t podish_mesa_linear_alignment(EGLDisplay dpy);
++
++uint64_t
++podish_mesa_linear_alignment(EGLDisplay dpy)
++{
++   /* dpy is the trusted initialized display held by the Apple bridge. */
++   struct dri2_egl_display *dri2 = dri2_egl_display((_EGLDisplay *)dpy);
++   return dri2 && dri2->dri_screen_render_gpu
++      ? podish_zink_screen_linear_alignment(dri2->dri_screen_render_gpu->base.screen) : 0;
++}
++#endif

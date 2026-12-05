@@ -204,3 +204,28 @@ void* podish_zink_get_egl_display(void) {
 void* podish_zink_export_texture(uint32_t texture) {
     return podish_mesa_zink_export_resource(podish_mesa_current_texture_resource(texture));
 }
+
+uint64_t podish_mesa_linear_alignment(EGLDisplay display);
+void* podish_mesa_import_linear(void* pointer, uint64_t size);
+int podish_zink_destroy_linear(void* imported);
+int podish_mesa_copy_draw_linear(void* imported, uint32_t width, uint32_t height, uint32_t pitch, uint32_t* format);
+
+uint64_t podish_zink_linear_alignment(void) {
+    return direct_owner && display != EGL_NO_DISPLAY ? podish_mesa_linear_alignment(display) : 0;
+}
+
+void* podish_zink_import_draw_linear(void* pointer, uint64_t size) {
+    if (!direct_owner || eglGetCurrentContext() == EGL_NO_CONTEXT)
+        return NULL;
+    return podish_mesa_import_linear(pointer, size);
+}
+
+int podish_zink_destroy_draw_linear(void* imported) {
+    return podish_zink_destroy_linear(imported);
+}
+
+int podish_zink_copy_draw_linear(void* imported, uint32_t width, uint32_t height, uint32_t pitch, uint32_t* format) {
+    if (!direct_owner || eglGetCurrentContext() == EGL_NO_CONTEXT)
+        return -1;
+    return podish_mesa_copy_draw_linear(imported, width, height, pitch, format);
+}

@@ -33,3 +33,7 @@ _eglCreateImage
 _eglDestroyImage
 _eglSwapInterval
 _eglCreateWindowSurface
+_podish_zink_copy_draw_linear
+_podish_zink_import_draw_linear
+_podish_zink_destroy_draw_linear
+_podish_zink_linear_alignment

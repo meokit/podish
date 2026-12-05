@@ -14,6 +14,14 @@ extern "C" {
 PODISH_ZINK_EXPORT void* podish_zink_initialize_direct(void* vk_get_instance_proc_addr);
 PODISH_ZINK_EXPORT void podish_zink_shutdown_direct(void);
 
+/* Trusted host backing import. Keep the lease and EGL display alive until
+ * destroy; copies return zero only after real GPU completion. */
+PODISH_ZINK_EXPORT uint64_t podish_zink_linear_alignment(void);
+PODISH_ZINK_EXPORT void* podish_zink_import_draw_linear(void* pointer, uint64_t size);
+PODISH_ZINK_EXPORT int podish_zink_destroy_draw_linear(void* imported);
+PODISH_ZINK_EXPORT int podish_zink_copy_draw_linear(void* imported, uint32_t width, uint32_t height, uint32_t pitch,
+                                                    uint32_t* format);
+
 /* Lifecycle calls are serialized by the VirGL renderer worker. */
 PODISH_ZINK_EXPORT int podish_zink_initialize(void* vk_get_instance_proc_addr);
 PODISH_ZINK_EXPORT void podish_zink_shutdown(void);
