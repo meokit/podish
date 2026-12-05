@@ -9,6 +9,50 @@ namespace Fiberish.Tests.Podish;
 
 public sealed class DirectVulkanShaderTargetTests
 {
+    [Fact]
+    public void PinnedValidatorReflectsVertexUniformAndMergesStageRequirements()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("VertexUniformShaderFixtures")!);
+        var shaders = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match m in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(m.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(w => Convert.ToUInt32(w.Groups[1].Value, 16)).ToArray();
+            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
+            shaders.Add(m.Groups[1].Value, shader!);
+        }
+        var vertex = shaders["vertex_uniform_vert"];
+        var shared = shaders["vertex_uniform_shared_frag"];
+        var separate = shaders["vertex_uniform_separate_frag"];
+        Assert.Equal(1u, Assert.Single(vertex.Uniforms).Stages);
+        Assert.Equal(16u, Assert.Single(vertex.Uniforms).MinimumBytes);
+        Assert.Equal(16u, Assert.Single(shared.Uniforms).Stages);
+        var requirement = Assert.Single(DirectVulkanShaderValidator.MergeUniforms(vertex.Uniforms, shared.Uniforms));
+        Assert.Equal(17u, requirement.Stages);
+        Assert.Equal(32u, requirement.MinimumBytes);
+        var distinct = DirectVulkanShaderValidator.MergeUniforms(vertex.Uniforms, separate.Uniforms);
+        Assert.Equal(2, distinct.Length);
+        Assert.Equal(new[] {1u,16u}, distinct.Select(r=>r.Stages));
+        Assert.Single(shared.Samples);
+        Assert.Single(separate.Samples);
+    }
+
+    [Fact]
+    public void SharedUniformMergePreservesLargestArrayCountAndConservativeRobustness()
+    {
+        var address = new DirectVulkanShaderValidator.DescriptorAddress(3, 7, 1);
+        var merged = Assert.Single(DirectVulkanShaderValidator.MergeUniforms(
+            [new(address, 2, 64, true, 1)], [new(address, 4, 16, false, 16)]));
+        Assert.Equal(4u, merged.DeclaredCount);
+        Assert.Equal(64u, merged.MinimumBytes);
+        Assert.Equal(17u, merged.Stages);
+        Assert.False(merged.RobustEligible);
+    }
+
     [Theory]
     [InlineData("ArraySampleFixtures", 2, 5u)]
     [InlineData("CubeSampleFixtures", 1, 3u)]

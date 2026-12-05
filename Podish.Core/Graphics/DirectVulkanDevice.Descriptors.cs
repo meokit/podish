@@ -530,7 +530,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         address.Set < layout.SetLayouts.Length &&
         d.DescriptorLayouts.TryGetValue(layout.SetLayouts[address.Set], out var definition) &&
         definition.Find(address.Binding, 0, declaredCount, out var binding) &&
-        binding.Type == type && (binding.Stages & stage) != 0;
+        binding.Type == type && (binding.Stages & stage) == stage;
 
     private static int BindDescriptorSet(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
@@ -570,14 +570,15 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool TryBoundDescriptor(Device d, CommandBuffer c, GraphicsObject pipeline, bool compute,
-        DirectVulkanShaderValidator.DescriptorAddress address, uint declaredCount, uint type, out DescriptorRef reference)
+        DirectVulkanShaderValidator.DescriptorAddress address, uint declaredCount, uint type, uint stages, out DescriptorRef reference)
     {
         reference = default;
         var bound = compute ? c.BoundComputeSets : c.BoundSets;
         ulong layout = compute ? c.BoundComputeLayout : c.BoundSetLayout;
         if (layout != pipeline.ParentA || address.Set >= bound.Length ||
             !d.DescriptorSets.TryGetValue(bound[address.Set], out var set) ||
-            !set.Layout.Find(address.Binding, 0, declaredCount, out var binding) || binding.Type != type)
+            !set.Layout.Find(address.Binding, 0, declaredCount, out var binding) || binding.Type != type ||
+            (binding.Stages & stages) != stages)
             return false;
         for (int i = 0; i < declaredCount; i++)
             if (!set.Slots[binding.Start + i].Initialized) return false;
@@ -589,7 +590,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         DirectVulkanShaderValidator.UniformRequirement requirement, out ResourceRange read)
     {
         read = default;
-        if (!TryBoundDescriptor(d, c, pipeline, compute, requirement.Address, requirement.DeclaredCount, 6, out var reference)) return false;
+        if (!TryBoundDescriptor(d, c, pipeline, compute, requirement.Address, requirement.DeclaredCount, 6, requirement.Stages, out var reference)) return false;
         if (requirement.MinimumBytes > reference.Range)
             return requirement.RobustEligible && TryRobustRange(d, reference.A, reference.Offset, reference.Range,
                 requirement.MinimumBytes, 16, out read);
@@ -614,11 +615,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var texture in pipeline.TextureSamples)
         {
             if (!TryBoundDescriptor(d, c, pipeline, false, texture.Image, 1,
-                    texture.Sampler.HasValue ? 2u : 1u, out var imageRef)) return false;
+                    texture.Sampler.HasValue ? 2u : 1u, 16, out var imageRef)) return false;
             ulong samplerToken = imageRef.B;
             if (texture.Sampler is { } samplerAddress)
             {
-                if (!TryBoundDescriptor(d, c, pipeline, false, samplerAddress, 1, 0, out var samplerRef)) return false;
+                if (!TryBoundDescriptor(d, c, pipeline, false, samplerAddress, 1, 0, 16, out var samplerRef)) return false;
                 samplerToken = samplerRef.A;
             }
             if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var sampler) || !sampler.SampleAllowed ||

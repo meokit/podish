@@ -81,7 +81,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         foreach (var storage in pipeline.Storages)
         {
-            if (!TryBoundDescriptor(d, c, pipeline, true, storage.Address, storage.DeclaredCount, 7, out var reference) ||
+            if (!TryBoundDescriptor(d, c, pipeline, true, storage.Address, storage.DeclaredCount, 7, 32, out var reference) ||
                 c.Transfers.Count + storage.Accesses.Length > MaxTransfers) return false;
             if (storage.MinimumBytes > reference.Range)
             {

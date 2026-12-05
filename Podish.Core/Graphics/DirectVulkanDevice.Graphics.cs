@@ -632,9 +632,9 @@ internal sealed unsafe partial class DirectVulkanDevice
              topology == DirectVulkanPrimitives.PointList && !vertexShader.PointSizeOne)) return FeatureNotPresent;
         if (!CompatiblePush(layout, fragmentShader!.PushBytes, 16) ||
             fragmentShader.FragmentOutputMask != (1u << (int)colorCount) - 1) return InitializationFailed;
-        var uniform = fragmentShader.Uniforms;
+        var uniform = DirectVulkanShaderValidator.MergeUniforms(vertexShader.Uniforms, fragmentShader.Uniforms);
         foreach (var requirement in uniform)
-            if (!ShaderDescriptorCompatible(d, layout, requirement.Address, requirement.DeclaredCount, 6, 16)) return InitializationFailed;
+            if (!ShaderDescriptorCompatible(d, layout, requirement.Address, requirement.DeclaredCount, 6, requirement.Stages)) return InitializationFailed;
         var textures = fragmentShader.Samples;
         foreach (var texture in textures)
             if (!ShaderDescriptorCompatible(d, layout, texture.Image, 1, texture.Sampler.HasValue ? 2u : 1u, 16) ||

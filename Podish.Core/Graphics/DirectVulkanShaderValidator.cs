@@ -19,7 +19,27 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     private const uint MaxIds = 4096;
     private const int Valid = 0, Unsupported = 1, Invalid = -4, NativeOutOfMemory = -2;
     internal readonly record struct DescriptorAddress(uint Set, uint Binding, uint Element);
-    internal readonly record struct UniformRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, bool RobustEligible);
+    internal readonly record struct UniformRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, bool RobustEligible, uint Stages);
+
+    // The same descriptor element may be read by multiple stages with
+    // different statically validated block declarations. Stage visibility,
+    // largest declared array extent and largest required byte range must
+    // all survive reflection; a shared resource is staged only once.
+    internal static UniformRequirement[] MergeUniforms(ReadOnlySpan<UniformRequirement> vertex, ReadOnlySpan<UniformRequirement> fragment)
+    {
+        var merged = new Dictionary<DescriptorAddress, UniformRequirement>();
+        void Add(UniformRequirement requirement)
+        {
+            if (merged.TryGetValue(requirement.Address, out var prior))
+                requirement = new(requirement.Address, Math.Max(prior.DeclaredCount, requirement.DeclaredCount),
+                    Math.Max(prior.MinimumBytes, requirement.MinimumBytes), prior.RobustEligible && requirement.RobustEligible,
+                    prior.Stages | requirement.Stages);
+            merged[requirement.Address] = requirement;
+        }
+        foreach (var requirement in vertex) Add(requirement);
+        foreach (var requirement in fragment) Add(requirement);
+        return merged.Values.ToArray();
+    }
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType);
@@ -414,7 +434,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     var block = _types[blockId];
                     bool writable = !push && (_variables[id].Storage == StorageBuffer || _bufferBlocks.Contains(blockId));
 
-                    if ((push ? _model is not (Fragment or Compute) : writable ? _model != Compute : _model is not (Fragment or Compute)) ||
+                    if ((push ? _model is not (Fragment or Compute) : writable ? _model != Compute : _model is not (Vertex or Fragment or Compute)) ||
                         block.Kind != Op.TypeStruct || member >= block.Members!.Length ||
                         MemberBytes(block.Members[member], writable, push) == 0 ||
                         _types[typeId].B != _variables[id].Storage ||
@@ -936,7 +956,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     var block = _types[blockId];
                     bool writable = variable.Storage == StorageBuffer || _bufferBlocks.Contains(blockId);
                     if (variable.Storage == StorageBuffer && (!storageClass || !_blocks.Contains(blockId))) return null;
-                    if (writable ? _model != Compute : _model is not (Fragment or Compute) || !_blocks.Contains(blockId))
+                    if (writable ? _model != Compute : _model is not (Vertex or Fragment or Compute) || !_blocks.Contains(blockId))
                         return null;
                     if (block.Kind != Op.TypeStruct || block.Members!.Length is < 1 or > 4 ||
                         !_descriptorSets.TryGetValue(id, out uint set) || set >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
@@ -977,7 +997,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             storageWrites |= writes;
                             storages.Add(new StorageRequirement(address, declaredCount, required, accesses.ToArray(), robustEligible));
                         }
-                        else uniforms.Add(new UniformRequirement(address, declaredCount, required, robustEligible));
+                        else uniforms.Add(new UniformRequirement(address, declaredCount, required, robustEligible, _model == Vertex ? 1u : _model == Fragment ? 16u : 32u));
                     }
                     if (!used) return null;
                     continue;

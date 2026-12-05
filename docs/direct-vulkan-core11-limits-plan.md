@@ -1451,3 +1451,27 @@ resource/mip limits. Both `textureCompressionETC2` and
 `textureCompressionASTC_LDR` remain false and explicit requests are
 rejected rather than enabling native family bits implicitly. BC,
 ASTC HDR/3D and compressed destination blit are not claimed.
+
+### Read-only vertex-stage uniform buffers
+
+The SPIRV-Tools policy now permits the same statically addressed,
+read-only uniform block members in vertex shaders as in fragment and
+compute shaders; writable/storage resources and vertex texture sampling
+are not added. Reflection records the actual stage visibility per uniform
+descriptor element. Graphics pipelines merge vertex and fragment
+requirements by (set, binding, array element), retaining the union of
+stages, maximum declared descriptor count and byte requirement, and
+conservative robustness eligibility. A shared element is staged once.
+Both pipeline creation and actual bound-set validation require all
+reflected stage bits; existing native per-stage descriptor limits,
+typed object identity and synchronous read/write hazard tracking apply.
+
+The real indexed UV/color mesh uses a nonidentity vertex transform
+(scale .5, translation .25/-.125), texture samples and a fragment tint.
+One shader pair reads the same UBO binding with different statically
+validated block extents (16 and 32 bytes); the other uses independent
+bindings and aligned ranges. Each native draw validates 144 transformed
+pixels including texture quadrant, varying color interpolation and tint,
+and all 880 background pixels. The direct fixture also rejects a
+pipeline layout omitting the vertex stage. Token, stock Android SMP,
+four 1.1-ceiling HAL lifetimes and reflected-stage merge tests pass.
