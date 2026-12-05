@@ -43,7 +43,7 @@ Unset the host variable to disable it. When `--venus-renderer` is configured,
 the original Venus render node and `/dev/podish-vulkan` remain available;
 a host-library load/symbol failure in this opt-in bridge leaves that renderer
 available. There is no automatic per-Vulkan-call fallback, and existing
-Android applications should keep using Venus. The bridge and its resource
+Android applications should keep using Venus. The Vulkan bridge and its Vulkan resource
 are compiled out of browser and i386-only builds; WebGPU ANGLE continues
 using its current browser transport without a host Vulkan driver.
 
@@ -134,35 +134,38 @@ remain unimplemented.
 
 ## ANGLE generation path
 
-The existing native IA-32 path uses `graphics/build-guest.sh` (Zig,
-`libEGL.so.1`, `libGLESv2.so.2`, `libgbm.so.1`), and the AArch64 Android
-WebGPU path uses `android/build-webgpu-guest.sh` (NDK,
-`libGLES_podish_webgpu.so` and gralloc). They share
-`graphics/guest/gles.generated.c` and the source ABI: 246 core GLES
-operations starting at 64; the native wire has 12 32-bit words, Android
-has 12 64-bit words. Browser WebGPU has a whitelist and pointer-marshalling
-layer in addition to that inventory.
+The second stage is described in [Generated GLES bridge](generated-gles-bridge.md).
+The same ELF writer and build target now emit the IA-32 and AArch64 GLES
+core libraries from the shared symbol inventory. The Vulkan ELF is unchanged
+byte-for-byte. Platform-specific EGL/Wayland/GBM/gralloc adapters remain
+separate, opt-in guest builds; the existing graphics paths are preserved.
 
-This change moves the common ordered GLES declarations and Vulkan inventory
-into `graphics/bridge/abi.py`. Both existing native GLES code generation
-and the browser ANGLE export generator now use the same parsing/order
-function. Generated GLES C, C# and WebGPU manifest outputs are unchanged
-at the baseline. Only the Vulkan guest library currently uses the
-compiler-free ELF emitter. The ANGLE C helpers (EGL configuration, TLS
-string cache, Android native-window/Wayland callbacks, GBM and gralloc)
-still require the current guest builds. They were intentionally not
-replaced by partial ABI-incompatible stubs.
+The Vulkan device now owns a single lifetime gate shared by open, synchronous
+ioctl dispatch, release and disposal. The gate protects the session set, owner
+binding, token counter, live-instance count, all instance/device/resource tables,
+and native driver calls. Disposal marks the device closed under the gate,
+removes each session, destroys descendants before instances, and unloads the
+host library only after those calls return. Later release is idempotent and
+ioctl on an already removed session returns ENODEV. The normal synchronous
+syscall owner already serializes guest ioctls; this also protects the library
+from host teardown/release interleavings. No new Vulkan API was added.
 
-The next generation stage should express the GLES scalar, float-register
-and wide-integer mappings and guest-required return adapters in this same
-inventory, add ELF32/i386 emission, and move data validation/marshalling
-to the corresponding host implementations. Keep explicit guest-side
-native-window/Wayland operations that cannot be treated as host calls;
-verify those adapters and the existing exported symbols before replacing
-either legacy build or embedding its replacement. A later Vulkan stage
-must validate and implement memory ownership, mapping and queue submission
-before advertising any rendering path; Android HAL and presentation come
-after that. Use Venus for real applications until these gates pass.
+To exercise four actual guest threads, use an SMP-enabled build with the
+same Bionic probe:
+
+```sh
+dotnet build Podish.Cli -c Release -p:FiberAArch64Smp=true
+PODISH_VK_SMP=1 tests/vulkan/run-direct-bridge.sh \
+    "$PWD/Podish.Cli/bin/aarch64-smp/Release/net12.0/Podish.Cli.dll" \
+    /path/to/android13-rootfs /path/to/host/vulkan/library /path/to/Vulkan-Headers/include
+```
+
+A four-vCPU macOS MoltenVK run completed 32 concurrent independent instance
+lifetimes and 32 buffer lifetimes on one shared logical device. It also closed
+a descriptor with an instance/device/buffer still live, checked stale-token
+rejection, then created/destroyed a replacement instance. The process exited
+zero. Forced host-side disposal during a blocked driver call was not timed
+or stress-injected; the lifetime gate is held across the native call.
 
 ## Tests and acceptance
 
@@ -197,7 +200,7 @@ invalid create input, allocator and pNext rejection, queue family bounds,
 zero buffer size, wrong-kind tokens, cross-device token isolation,
 capacity/INCOMPLETE handling, stale tokens and cleanup.
 
-### 2026-12-05 acceptance on Apple M5 Max
+### 2026-12-05 first-stage acceptance on Apple M5 Max
 
 Base: `9bbf9dc0`. The root worktree's in-progress graphics/input changes
 were not applied. The native and browser builds reused the corresponding

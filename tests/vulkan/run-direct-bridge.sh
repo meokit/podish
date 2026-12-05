@@ -22,6 +22,12 @@ ln -s "/$runtime/bin/linker64" "$root/system/bin/linker64"
 for lib in libc libdl libm libdl_android; do
     ln -s "/$runtime/lib64/bionic/$lib.so" "$root/system/lib64/$lib.so"
 done
+extra=()
+run_extra=()
+if [[ ${PODISH_VK_SMP:-0} == 1 ]]; then
+    extra=(-DPODISH_VK_SMP -mno-outline-atomics)
+    run_extra=(--vcpus 4)
+fi
 cat > "$tmp/start.S" <<'ASM'
 .text
 .globl _start
@@ -32,8 +38,8 @@ _start:
     svc #0
 ASM
 "${CLANG:-clang}" --target=aarch64-linux-android33 -ffreestanding -fPIE -O2 -Wall -Wextra -Werror \
-    -nostdlib -fuse-ld=lld -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 \
+    -nostdlib -fuse-ld=lld "${extra[@]}" -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 \
     -Wl,-e,_start -pie "$tmp/start.S" "$here/direct-discovery-probe.c" \
     "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" -o "$root/probe"
 PODISH_DIRECT_VULKAN_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
-    --rootfs "$root" -- /probe
+    "${run_extra[@]}" --rootfs "$root" -- /probe

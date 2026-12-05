@@ -40,3 +40,19 @@ VULKAN = (
     ("vkDestroyBuffer", 15, 3, "borrow", "device"),
     ("vkGetBufferMemoryRequirements", 16, 3, "borrow", "device"),
 )
+
+# Additive pointer-return operations. The legacy 135/266 copy-out commands
+# remain valid; map/unmap still use their existing GLES opcodes.
+GLES_STRING_ADDRESS = 22
+GLES_STRING_INDEX_ADDRESS = 23
+GLES_WORDS = 11
+GLES_IOCTL32 = 0xc0305047
+GLES_IOCTL64 = 0xc0605047
+
+
+def gles_entries(header):
+    """(opcode, result type, symbol, argument types) in existing wire order."""
+    for op, (result, name, raw) in enumerate(gles_declarations(header), GLES_FIRST):
+        params = [] if raw == "void" else raw.split(", ")
+        types = [re.fullmatch(r"(.+?\W)(\w+)", param).group(1).strip() for param in params]
+        yield op, result.strip(), name, types

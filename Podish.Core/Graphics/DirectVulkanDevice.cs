@@ -24,6 +24,10 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
     private readonly delegate* unmanaged<nint, byte*, nint> _getProc;
     private readonly delegate* unmanaged<void*, void*, nint*, int> _create;
     private readonly nint _destroy, _destroyDevice;
+    // The synchronous syscall owner normally serializes device calls, but
+    // VFS release/teardown and SMP callers must share the same lifetime gate.
+    // No native function may run after the library is unloaded.
+    private readonly Lock _gate = new();
     private readonly HashSet<Session> _sessions = [];
     private uint _nextToken = 1;
     private int _liveInstances;
@@ -85,7 +89,7 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
             base.Open(file);
             var session = new Session();
             file.PrivateData = session;
-            if (!_device._disposed) _device._sessions.Add(session);
+            _device.Open(session);
         }
 
         public override void Release(LinuxFile file)
@@ -129,8 +133,22 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
         ((delegate* unmanaged<nint, void*, void>)device.Destroy)(device.Handle, null);
     }
 
+    private void Open(Session session)
+    {
+        lock (_gate)
+        {
+            if (!_disposed) _sessions.Add(session);
+        }
+    }
+
     private void Close(Session session)
     {
+        lock (_gate) CloseLocked(session);
+    }
+
+    private void CloseLocked(Session session)
+    {
+        if (!_sessions.Remove(session)) return;
         if (session.Instance != 0)
         {
             foreach (var device in session.Devices.Values) CloseDevice(device);
@@ -140,15 +158,17 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
             session.Instance = 0;
             _liveInstances--;
         }
-        _sessions.Remove(session);
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        foreach (var session in _sessions.ToArray()) Close(session);
-        NativeLibrary.Free(_library);
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (var session in _sessions.ToArray()) CloseLocked(session);
+            NativeLibrary.Free(_library);
+        }
     }
 
     private static void Read(FiberTask task, ulong address, Span<byte> bytes)
@@ -181,7 +201,12 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
 
     private int Invoke(Session session, FiberTask task, ulong address)
     {
-        if (_disposed) return -(int)Errno.ENODEV;
+        lock (_gate) return InvokeLocked(session, task, address);
+    }
+
+    private int InvokeLocked(Session session, FiberTask task, ulong address)
+    {
+        if (_disposed || !_sessions.Contains(session)) return -(int)Errno.ENODEV;
         if (!task.CPU.IsAArch64) return -(int)Errno.ENOTTY;
         session.Owner ??= task.Process;
         if (!ReferenceEquals(session.Owner, task.Process)) return -(int)Errno.EPERM;
@@ -208,7 +233,7 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
             case DirectVulkanOperation.CreateInstance: return Create(s, task, f[1], f[2], f[3], (uint)f[7]);
             case DirectVulkanOperation.DestroyInstance:
                 if (s.Instance == 0 || f[1] != s.Token || f[2] != 0 || s.Devices.Count != 0) return InitializationFailed;
-                Close(s);
+                CloseLocked(s);
                 return Success;
             case DirectVulkanOperation.EnumeratePhysicalDevices:
                 if (s.Instance == 0 || f[1] != s.Token) return InitializationFailed;
@@ -354,13 +379,13 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
         s.GetDeviceProc = Proc(instance, "vkGetDeviceProcAddr\0"u8);
         if (s.Destroy == 0 || s.Enumerate == 0 || s.Properties == 0 || s.Features == 0 || s.Memory == 0 || s.Queues == 0 || s.CreateDevice == 0 || s.GetDeviceProc == 0)
         {
-            Close(s);
+            CloseLocked(s);
             return InitializationFailed;
         }
         s.Token = token;
         BinaryPrimitives.WriteUInt64LittleEndian(bytes, token);
         try { Write(task, output, bytes[..8]); }
-        catch { Close(s); throw; }
+        catch { CloseLocked(s); throw; }
         return Success;
     }
 

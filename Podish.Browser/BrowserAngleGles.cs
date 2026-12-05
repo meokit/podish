@@ -11,8 +11,14 @@ namespace Podish.Browser;
 [SupportedOSPlatform("browser")]
 internal static partial class BrowserAngleGles
 {
-    internal static void Register(KernelRuntime runtime) =>
+    internal static void Register(KernelRuntime runtime)
+    {
+        // Explicit opt-in in the guest: the existing Android HAL is not replaced.
+        var split = runtime.Syscalls.PathWalk(Podish.Core.Graphics.GeneratedGlesLibraries.Aarch64VendorPath, followLink: false);
+        Podish.Core.Graphics.GeneratedGlesLibraries.MountAarch64(runtime.Syscalls,
+            exposeVendorDependency: split.Dentry?.Inode?.Type == InodeType.File);
         runtime.Syscalls.RegisterVirtualCharacterDevice("podish-gles", sb => new GlesInode(sb));
+    }
 
     private sealed class GlesInode : Inode
     {
@@ -41,7 +47,7 @@ internal static partial class BrowserAngleGles
 
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong address)
         {
-            if (request != 0xc0605047 || file.PrivateData is not Session session)
+            if (request != Podish.Core.Graphics.GeneratedGlesAbi.Ioctl64 || file.PrivateData is not Session session)
                 return -(int)Errno.ENOTTY;
             Span<ulong> wire = stackalloc ulong[12];
             if (address == 0 || !task.CPU.CopyFromUser(address, MemoryMarshal.AsBytes(wire)))
@@ -76,10 +82,14 @@ internal static partial class BrowserAngleGles
         private readonly Dictionary<int, Context> _contexts = [];
         private readonly Dictionary<int, Surface> _surfaces = [];
         private readonly Dictionary<int, ImportedImage> _images = [];
+        private readonly Podish.Core.Graphics.GuestGraphicsStringCache _generatedStrings = new();
+        private Process? _owner;
         private readonly Dictionary<FiberTask, Current> _bindings = [];
 
         internal int Dispatch(FiberTask task, int op, ReadOnlySpan<ulong> a)
         {
+            _owner ??= task.Process;
+            if (!ReferenceEquals(_owner, task.Process)) return -(int)Errno.EPERM;
             Span<uint> args = stackalloc uint[11];
             for (int i = 0; i < args.Length; ++i)
                 args[i] = (uint)a[i];
@@ -87,6 +97,9 @@ internal static partial class BrowserAngleGles
             var binding = _bindings.GetValueOrDefault(task);
             switch (op)
             {
+                case Podish.Core.Graphics.GeneratedGlesAbi.StringAddress:
+                case Podish.Core.Graphics.GeneratedGlesAbi.StringIndexAddress:
+                    return GeneratedString(task, op, binding, a, args);
                 case 1:
                     Span<int> renderable = [0x0044]; // EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT
                     return first == 2 && task.CPU.CopyToUser(a[1], MemoryMarshal.AsBytes(renderable))
@@ -184,6 +197,30 @@ internal static partial class BrowserAngleGles
                         return -(int)Errno.ENOTTY;
                     return DispatchGl(task, op, binding, a, args);
             }
+        }
+
+        private int GeneratedString(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        {
+            bool indexed = op == Podish.Core.Graphics.GeneratedGlesAbi.StringIndexAddress;
+            if (!_contexts.TryGetValue(current.Context, out var context) ||
+                (indexed && context.Version < 3))
+                return -(int)Errno.EINVAL;
+            uint name = args[0], index = indexed ? args[1] : 0;
+            if (!_generatedStrings.TryGet(task, (uint)current.Context, name, index, indexed, out ulong address))
+            {
+                int capacity = indexed ? 256 : name == 0x1f03 ? 64 * 1024 : 1024;
+                byte[] text = new byte[capacity];
+                Span<uint> query = stackalloc uint[11];
+                query.Clear();
+                query[0] = name;
+                query[1] = index;
+                int result = Call(indexed ? 266 : 135, current, query, text);
+                if (result != 0) return result;
+                address = _generatedStrings.Store(task, (uint)current.Context, name, index, indexed, text);
+                if (address == 0) return -(int)Errno.ENOMEM;
+            }
+            return task.CPU.CopyToUser(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in address)))
+                ? 0 : -(int)Errno.EFAULT;
         }
 
         private int DispatchGl(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
@@ -467,6 +504,7 @@ internal static partial class BrowserAngleGles
 
         internal void Dispose()
         {
+            _generatedStrings.Dispose();
             Span<uint> args = stackalloc uint[11];
             args.Clear();
             Call(6, default, args);

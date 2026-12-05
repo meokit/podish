@@ -59,5 +59,65 @@ class GeneratedElfTests(unittest.TestCase):
         self.assertLess(shstr, shnum)
 
 
+class GeneratedGlesTests(unittest.TestCase):
+    def check_arch(self, arch, bits, machine):
+        from gles import generate_gles, entries, SONAMES
+        expected = {name for _, _, name, _ in entries()[0]} | {"pg_call", "pg_get_gl_proc"}
+        image = generate_gles(arch)
+        self.assertEqual(image, generate_gles(arch))
+        self.assertEqual(len(expected), 250)
+        self.assertEqual(image[:7], b"\x7fELF" + bytes([2 if bits == 64 else 1, 1, 1]))
+        fmt = "<HHIQQQIHHHHHH" if bits == 64 else "<HHIIIIIHHHHHH"
+        typ, actual_machine, _, _, phoff, shoff, _, _, phsize, phnum, shsize, shnum, _ = (
+            struct.unpack_from(fmt, image, 16))
+        self.assertEqual((typ, actual_machine), (3, machine))
+        loads = []
+        dynamic = None
+        for i in range(phnum):
+            offset = phoff + i * phsize
+            if bits == 64:
+                ty, flags, start, va, _, size, mem, alignment = struct.unpack_from("<IIQQQQQQ", image, offset)
+            else:
+                ty, start, va, _, size, mem, flags, alignment = struct.unpack_from("<IIIIIIII", image, offset)
+            if ty == 1:
+                loads.append((flags, start, size))
+                self.assertEqual(start, va)
+                self.assertEqual(alignment, PAGE)
+                self.assertEqual(size, mem)
+            if ty == 2:
+                dynamic = image[start:start + size]
+        self.assertEqual([x[0] for x in loads], [5, 6])
+        self.assertLessEqual(loads[0][1] + loads[0][2], loads[1][1])
+        self.assertEqual(image[loads[1][1]:loads[1][1] + 8], bytes(8))  # initial fd cache
+        tags = dict(struct.iter_unpack("<qQ" if bits == 64 else "<iI", dynamic))
+        self.assertEqual(set(tags), {0, 4, 5, 6, 10, 11, 14})
+        strings = image[tags[5]:tags[5] + tags[10]]
+        def string(index):
+            return strings[index:].split(b"\0", 1)[0].decode()
+        self.assertEqual(string(tags[14]), SONAMES[arch])
+        buckets, count = struct.unpack_from("<II", image, tags[4])
+        self.assertEqual(buckets, 1)
+        self.assertEqual(count, len(expected) + 1)
+        actual = set()
+        for i in range(1, count):
+            offset = tags[6] + i * tags[11]
+            if bits == 64:
+                name, info, vis, section, address, size = struct.unpack_from("<IBBHQQ", image, offset)
+            else:
+                name, address, size, info, vis, section = struct.unpack_from("<IIIBBH", image, offset)
+            self.assertEqual((info, vis, section), (0x12, 0, 1))
+            self.assertGreater(size, 0)
+            self.assertLessEqual(address + size, loads[0][2])
+            actual.add(string(name))
+        self.assertEqual(actual, expected)
+        self.assertEqual(shoff + shsize * shnum, len(image))
+
+    def test_aarch64_gles(self):
+        self.check_arch("aarch64", 64, 183)
+
+    def test_i386_gles(self):
+        self.check_arch("i386", 32, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

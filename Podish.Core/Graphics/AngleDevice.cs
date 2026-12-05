@@ -12,7 +12,7 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class AngleDevice : IDisposable
 {
     internal const string Name = "podish-gles";
-    private const uint RequestV1 = 0xC0285047, RequestV2 = 0xC0305047;
+    private const uint RequestV1 = 0xC0285047, RequestV2 = GeneratedGlesAbi.Ioctl32;
     private const uint Abi = 2;
     private const int MaxObjects = 64;
     private const int MaxSurfacePixels = 2 * FramebufferDevice.DimensionLimit * FramebufferDevice.DimensionLimit;
@@ -98,6 +98,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal readonly Dictionary<FiberTask, Binding> Bindings = [];
         internal readonly Dictionary<uint, KmsEglOutput.TextureBo> Images = [];
         internal Process? Owner;
+        internal readonly GuestGraphicsStringCache Strings = new();
         internal uint NextId = 1;
     }
 
@@ -148,14 +149,18 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             int value;
             using (_angle.EnterDisplayLock())
             {
-                if (op >= GlFirst && op - GlFirst < GlNames.Length)
+                bool stringAddress = extended && op is GeneratedGlesAbi.StringAddress or GeneratedGlesAbi.StringIndexAddress;
+                if (stringAddress || op >= GlFirst && op - GlFirst < GlNames.Length)
                 {
                     if (!session.Bindings.TryGetValue(task, out var current) || !Bind(session, current))
                         return -(int)Errno.ENXIO;
                     var context = session.Contexts[current.Context];
                     try
                     {
-                        if (op == GlGetError && context.Error != 0)
+                        if (stringAddress)
+                            value = GetGeneratedString(session, task, current.Context, context,
+                                op == GeneratedGlesAbi.StringIndexAddress, args, guest);
+                        else if (op == GlGetError && context.Error != 0)
                         {
                             value = (int)context.Error;
                             context.Error = 0;
@@ -584,6 +589,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             session.Contexts.Clear();
             session.Surfaces.Clear();
             session.Bindings.Clear();
+            session.Strings.Dispose();
         }
     }
 

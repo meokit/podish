@@ -82,7 +82,10 @@ internal static class ContainerGraphics
         if (kmsDrm) libraries.Add(("libgbm.so.1", "libgbm.so"));
         foreach (var (soname, alias) in libraries)
         {
-            var image = File.ReadAllBytes(Path.Combine(guest, soname));
+            var image = soname == GeneratedGlesLibraries.I386Soname &&
+                        Environment.GetEnvironmentVariable("PODISH_GENERATED_GLES") == "1"
+                ? GeneratedGlesLibraries.ReadI386()
+                : File.ReadAllBytes(Path.Combine(guest, soname));
             if (image.Length < 20 || !image.AsSpan(0, 7).SequenceEqual("\u007fELF\u0001\u0001\u0001"u8) ||
                 image[16] != 3 || image[17] != 0 || image[18] != 3 || image[19] != 0)
                 throw new IOException($"{soname} is not an IA-32 ELF shared library.");

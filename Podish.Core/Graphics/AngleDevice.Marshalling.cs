@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Fiberish.Native;
+using Fiberish.Core;
 
 namespace Podish.Core.Graphics;
 
@@ -196,6 +197,51 @@ internal sealed unsafe partial class AngleDevice
             GlGetStringi => -(int)Errno.EINVAL,
             _ => 0,
         };
+    }
+
+    // New pointer-return ABI for compiler-free GLES thunks. The legacy
+    // copy-out glGetString/ioctl cases remain unchanged.
+    private int GetGeneratedString(Session session, FiberTask task, uint contextId, Context context,
+        bool indexed, Span<uint> a, GuestMemory guest)
+    {
+        uint name = a[0], index = indexed ? a[1] : 0;
+        uint output = a[2];
+        if (indexed && context.Version < 3)
+        {
+            UnsupportedGl(context, GlGetStringi);
+            return -(int)Errno.EINVAL;
+        }
+        if (!session.Strings.TryGet(task, contextId, name, index, indexed, out ulong address))
+        {
+            scoped ReadOnlySpan<byte> text;
+            Span<byte> scratch = stackalloc byte[512];
+            if (indexed)
+            {
+                if (name != 0x1F03 || context.Managed == null || index >= ManagedExtensions.Length)
+                {
+                    Flag(context, name != 0x1F03 ? InvalidEnum : InvalidValue);
+                    return -(int)Errno.EINVAL;
+                }
+                text = ManagedExtensions[index];
+            }
+            else if (name == 0x1F03)
+                text = context.Managed == null ? "\0"u8 : ManagedExtensionString;
+            else
+            {
+                var pointer = ((delegate* unmanaged[Cdecl]<uint, byte*>)Gl("glGetString"))(name);
+                if (pointer == null) return -(int)Errno.EINVAL;
+                int length = 0;
+                while (length < scratch.Length - 1 && pointer[length] != 0) length++;
+                new ReadOnlySpan<byte>(pointer, length).CopyTo(scratch);
+                scratch[length] = 0;
+                text = scratch[..(length + 1)];
+            }
+            address = session.Strings.Store(task, contextId, name, index, indexed, text);
+            if (address == 0) return -(int)Errno.ENOMEM;
+        }
+        uint value = checked((uint)address);
+        guest.Write(output, MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in value)));
+        return 0;
     }
 
     private static int GetString(Context context, nint proc, Span<uint> a, GuestMemory guest)
