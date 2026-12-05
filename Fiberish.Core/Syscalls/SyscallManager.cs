@@ -264,6 +264,12 @@ public partial class SyscallManager
     public ulong BrkAddr { get; set; }
     public ulong BrkBase { get; }
     public bool Strace { get; set; }
+
+    // Keep the generic dispatcher available for compatibility testing and A/B
+    // measurement. Only the selection changes; handlers share the same logic.
+    private static readonly bool DefaultImmediateSyscalls =
+        Environment.GetEnvironmentVariable("FIBERISH_DISABLE_IMMEDIATE_SYSCALLS") != "1";
+    internal bool ImmediateSyscallsEnabled { get; set; } = DefaultImmediateSyscalls;
     public NetworkMode NetworkMode { get; set; } = NetworkMode.Host;
 
     /// <summary>
@@ -1544,17 +1550,30 @@ public partial class SyscallManager
                 return true;
             }
 
-            ValueTask<int> retTask;
+            ValueTask<int> retTask = default;
             bool handled;
             long? wideResult = null;
             ValueTask<long>? wideTask = null;
+            bool immediate = false;
+            int immediateResult = 0;
             try
             {
-                retTask = isAArch64
-                    ? DispatchAArch64Syscall(number, operation, engine, args, sizes, out handled,
-                        out wideResult, out wideTask)
-                    : DispatchSyscall(operation, engine, a1, a2, a3, (uint)args[3], (uint)args[4], (uint)args[5],
-                        out handled);
+                if (ImmediateSyscallsEnabled && sizes == 0 && operation == X86SyscallNumbers.ioctl)
+                {
+                    handled = true;
+                    immediate = DispatchIoctl(fiberTask, a1, a2, args[2], out immediateResult, out retTask);
+                }
+                else if (ImmediateSyscallsEnabled && sizes == 0 && TryDispatchIdentity(operation, fiberTask, out immediateResult))
+                {
+                    handled = true;
+                    immediate = true;
+                }
+                else
+                    retTask = isAArch64
+                        ? DispatchAArch64Syscall(number, operation, engine, args, sizes, out handled,
+                            out wideResult, out wideTask)
+                        : DispatchSyscall(operation, engine, a1, a2, a3, (uint)args[3], (uint)args[4], (uint)args[5],
+                            out handled);
             }
             catch (Exception ex)
             {
@@ -1567,9 +1586,15 @@ public partial class SyscallManager
 
             if (!handled && !Strace) LogUnimplementedSyscall(number);
 
-            var isCompleted = wideTask?.IsCompleted ?? retTask.IsCompleted;
+            var isCompleted = immediate || (wideTask?.IsCompleted ?? retTask.IsCompleted);
             long completedRet;
-            if (isCompleted)
+            if (immediate)
+            {
+                completedRet = immediateResult;
+                if (immediateResult == -(int)Errno.ERESTARTSYS)
+                    retTask = ValueTask.FromResult(immediateResult);
+            }
+            else if (isCompleted)
                 try
                 {
                     completedRet = wideTask?.Result ?? retTask.Result;

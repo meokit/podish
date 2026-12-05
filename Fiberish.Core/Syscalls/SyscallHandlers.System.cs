@@ -237,25 +237,38 @@ public partial class SyscallManager
         return 0;
     }
 
-    private async ValueTask<int> SysGetPid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+    private static bool TryDispatchIdentity(uint operation, FiberTask? task, out int result)
     {
-        var task = engine.Owner as FiberTask;
-        return task?.Process.TGID ?? 1;
+        switch (operation)
+        {
+            case X86SyscallNumbers.getpid:
+                result = GetPidResult(task);
+                return true;
+            case X86SyscallNumbers.getppid:
+                result = GetPPidResult(task);
+                return true;
+            case X86SyscallNumbers.gettid:
+                result = GetTidResult(task);
+                return true;
+            default:
+                result = 0;
+                return false;
+        }
     }
 
-    private async ValueTask<int> SysGetPPid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var task = engine.Owner as FiberTask;
-        if (task == null) return -(int)Errno.EPERM;
+    // Share the identity semantics with the ordinary dispatcher and SMP reads.
+    private static int GetPidResult(FiberTask? task) => task?.Process.TGID ?? 1;
+    private static int GetPPidResult(FiberTask? task) => task == null ? -(int)Errno.EPERM : task.Process.PPID;
+    private static int GetTidResult(FiberTask? task) => task?.TID ?? -1;
 
-        return task.Process.PPID;
-    }
+    private ValueTask<int> SysGetPid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => ValueTask.FromResult(GetPidResult(engine.Owner as FiberTask));
 
-    private async ValueTask<int> SysGettid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
-    {
-        var task = engine.Owner as FiberTask;
-        return task?.TID ?? -1;
-    }
+    private ValueTask<int> SysGetPPid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => ValueTask.FromResult(GetPPidResult(engine.Owner as FiberTask));
+
+    private ValueTask<int> SysGettid(Engine engine, uint a1, uint a2, uint a3, uint a4, uint a5, uint a6)
+        => ValueTask.FromResult(GetTidResult(engine.Owner as FiberTask));
 
     private async ValueTask<int> SysSchedGetParam(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5,
         uint a6)

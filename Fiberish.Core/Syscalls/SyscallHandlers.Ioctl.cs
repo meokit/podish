@@ -12,31 +12,64 @@ public partial class SyscallManager
     private static readonly ILogger IoctlLogger = Logging.CreateLogger<SyscallManager>();
 
 #pragma warning disable CS1998 // Async method lacks await operators - syscall handlers require async signature
-    private async ValueTask<int> SysIoctl(Engine engine, uint fd, uint request, ulong arg, uint a4, uint a5,
+    private ValueTask<int> SysIoctl(Engine engine, uint fd, uint request, ulong arg, uint a4, uint a5,
         uint a6)
     {
-        if (!FDs.TryGetValue((int)fd, out var file)) return -(int)Errno.EBADF;
-        if (file.IsPathOnly) return -(int)Errno.EBADF;
+        return DispatchIoctl(engine.Owner as FiberTask, fd, request, arg, out var result, out var pending)
+            ? ValueTask.FromResult(result) : pending;
+    }
 
-        // Delegate to the inode's Ioctl method (polymorphic dispatch)
-        var inode = file.IoInode;
-        if (inode != null)
+    // True means an immediate result; false means the ioctl has already been
+    // dispatched and pending must be consumed. Never retry a dispatched ioctl.
+    private bool DispatchIoctl(FiberTask? task, uint fd, uint request, ulong arg,
+        out int result, out ValueTask<int> pending)
+    {
+        pending = default;
+        if (!FDs.TryGetValue((int)fd, out var file) || file.IsPathOnly)
         {
-            IoctlLogger.LogTraceDeferred("[IoctlDispatch] fd={Fd} req=0x{Request:X} arg=0x{Arg:X} inode={InodeType}",
-                $"{fd}{request}{arg}{inode.GetType().Name}");
-            var task = engine.Owner as FiberTask;
-            if (task == null)
-                return -(int)Errno.EPERM;
-            var ret = inode is BinderDeviceInode binder
-                ? await binder.IoctlAsync(file, task, request, arg)
-                : inode.Ioctl(file, task, request, arg);
-            IoctlLogger.LogTraceDeferred("[IoctlDispatch] fd={Fd} req=0x{Request:X} inode={InodeType} ret={Ret}",
-                $"{fd}{request}{inode.GetType().Name}{ret}");
-            return ret;
+            result = -(int)Errno.EBADF;
+            return true;
+        }
+        if (file.IoInode is not { } inode)
+        {
+            result = -(int)Errno.ENOTTY;
+            return true;
+        }
+        IoctlLogger.LogTraceDeferred("[IoctlDispatch] fd={Fd} req=0x{Request:X} arg=0x{Arg:X} inode={InodeType}",
+            $"{fd}{request}{arg}{inode.GetType().Name}");
+        if (task == null)
+        {
+            result = -(int)Errno.EPERM;
+            return true;
         }
 
-        return -(int)Errno.ENOTTY;
+        if (inode is BinderDeviceInode binder)
+        {
+            var operation = binder.IoctlAsync(file, task, request, arg);
+            if (!operation.IsCompletedSuccessfully)
+            {
+                pending = AwaitIoctl(operation, fd, request, inode);
+                result = 0;
+                return false;
+            }
+            result = operation.Result;
+        }
+        else
+            result = inode.Ioctl(file, task, request, arg);
+        LogIoctlResult(fd, request, inode, result);
+        return true;
     }
+
+    private static async ValueTask<int> AwaitIoctl(ValueTask<int> operation, uint fd, uint request, Inode inode)
+    {
+        var result = await operation;
+        LogIoctlResult(fd, request, inode, result);
+        return result;
+    }
+
+    private static void LogIoctlResult(uint fd, uint request, Inode inode, int result) =>
+        IoctlLogger.LogTraceDeferred("[IoctlDispatch] fd={Fd} req=0x{Request:X} inode={InodeType} ret={Ret}",
+            $"{fd}{request}{inode.GetType().Name}{result}");
 
     private async ValueTask<int> SysFcntl64(Engine engine, uint fd, uint cmd, ulong arg, uint a4, uint a5, uint a6)
     {
