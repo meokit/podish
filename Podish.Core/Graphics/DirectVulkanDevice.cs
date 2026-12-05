@@ -726,7 +726,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             // LP64 limits. Alignment and native resource requirements stay
             // native. This is still not a conformant core feature/limit set.
             ClampProperty(bytes, 300, MaxImageSide); // maxImageDimension2D
-            ClampProperty(bytes, 312, 1); // maxImageArrayLayers
+            ClampProperty(bytes, 312, MaxImageArrayLayers); // maxImageArrayLayers
             ClampProperty(bytes, 328, MaxPushBytes);
             ClampProperty(bytes, 332, MaxAllocations);
             ClampProperty(bytes, 360, 1); // maxBoundDescriptorSets

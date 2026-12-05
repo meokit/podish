@@ -211,9 +211,11 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         Span<byte> b = stackalloc byte[80]; Read(task, address, b);
         ulong token = U64(b, 24);
-        if (U32(b, 0) != 15 || U32(b, 16) != 0 || U32(b, 32) != 1 || b[40..56].IndexOfAnyExcept((byte)0) >= 0 ||
+        uint viewType = U32(b, 32);
+        if (U32(b, 0) != 15 || U32(b, 16) != 0 || viewType is not (1 or 5) || b[40..56].IndexOfAnyExcept((byte)0) >= 0 ||
             !d.Images.TryGetValue(token, out var image) || !image.Bound || U32(b, 36) != image.Format ||
-            !WholeRange(b[56..], image.Aspect)) return InitializationFailed;
+            !WholeRange(b[56..], image.Aspect, image.Layers) ||
+            viewType == 1 && image.Layers != 1) return InitializationFailed;
         uint usage = image.Usage;
         Span<byte> extension = stackalloc byte[24]; extension.Clear();
         bool hasUsage = U64(b, 8) != 0;
@@ -226,7 +228,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if ((usage & ~image.Usage) != 0) return InitializationFailed;
         }
         if ((usage & (ColorAttachment | SampledImage | DepthAttachment)) == 0) return InitializationFailed;
-        InitHeader(b, 15); Put64(b, 24, image.Handle); Put32(b, 32, 1); Put32(b, 36, image.Format); ImageRange(b[56..], image.Aspect);
+        InitHeader(b, 15); Put64(b, 24, image.Handle); Put32(b, 32, viewType); Put32(b, 36, image.Format); ImageRange(b[56..], image.Aspect, image.Layers);
         fixed (byte* ptr = b, ext = extension)
         {
             if (hasUsage) PutPointer(b, 8, ext);
@@ -353,7 +355,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> a = stackalloc byte[pass.HasDepth ? 16 : 8]; Read(task, U64(b, 40), a);
         ulong viewToken = U64(a, 0);
         if (!GetGraphics(d, viewToken, GraphicsKind.View, out var view) || width != view.Width || height != view.Height ||
-            !d.Images.TryGetValue(view.ParentA, out var image) ||
+            !d.Images.TryGetValue(view.ParentA, out var image) || image.Layers != 1 ||
             (pass.ColorInitial == PresentLayout || pass.ColorFinal == PresentLayout) && image.Imported is not { RenderTarget: true } || (view.ViewUsage & ColorAttachment) == 0 || image.Samples != pass.Samples || (image.Usage & TransientAttachment) != 0 && (pass.ColorStored || pass.HasDepth))
             return InitializationFailed;
         ulong depthToken = 0;
@@ -363,7 +365,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             depthToken = U64(a, 8);
             if (!GetGraphics(d, depthToken, GraphicsKind.View, out var depthView) || width != depthView.Width || height != depthView.Height ||
                 !d.Images.TryGetValue(depthView.ParentA, out var depthImage) || depthImage.Format != DepthStencil ||
-                depthImage.Samples != 1 || (depthView.ViewUsage & DepthAttachment) == 0) return InitializationFailed;
+                depthImage.Samples != 1 || depthImage.Layers != 1 || (depthView.ViewUsage & DepthAttachment) == 0) return InitializationFailed;
             Put64(a, 8, depthView.Handle);
         }
         InitHeader(b, 37); Put64(b, 24, pass.Handle); Put32(b, 32, pass.HasDepth ? 2u : 1u);

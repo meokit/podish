@@ -140,3 +140,25 @@ then `/tmp/dynamic-probe /path/to/PodishKosmicKrisp [--khr]`.
 This is native-only evidence, **not** guest dynamic rendering or a private
 extension. Direct and stock Bionic enumeration verifies that the standard
 dynamic rendering extension is not advertised yet.
+
+## Multiview prerequisite: bounded owned array images
+
+Ordinary emulator-owned optimal 2D images now allow up to six layers, bounded
+by actual native image-format query, allocation quotas and supported sample/
+format/usage. Linear images and imported PGR1 stay one layer. Array views
+are native 2D_ARRAY views spanning the full image; no multiple mip levels
+or partial-range views. Whole-array transitions, clear color/depth,
+buffer↔image, copy, blit and resolve require exact layer coverage and equal
+source/destination layer counts where applicable; guest remaining-layer
+sentinels are normalized only for legal whole-range structures. Buffer
+range validation multiplies by layer count before native conversion.
+The existing whole-image layout/definition and typed pending-allocation
+references therefore remain authoritative. Ordinary legacy framebuffers
+still reject multi-layer images until the multiview render-pass contract.
+
+Actual Native/SMP token/HAL and stock Android loader allocated six-layer
+native array images/views and used six GPU-filled buffer intervals (six
+distinct colors) through whole-array Copy2 upload/copy/blit/readback on the
+future timeline FIFO. Actual 4x multi-layer clear/resolve returned all
+6144 green pixels. The direct probe rejects a partial array barrier. No
+multiview extension/feature is advertised by this prerequisite alone.

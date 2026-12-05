@@ -4,6 +4,7 @@
 #include "android-stock-draw-probe.h"
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
+#include "array-image-probe.h"
 #include "pending-images-probe.h"
 #include "pending-resources-probe.h"
 #include "sync2-probe.h"
@@ -531,6 +532,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(timeline_probe(loader, device, queue, pool, buffers, memory[1], flags[1]) == 0);
     CHECK(pending_resources_probe(loader, physical, device, queue, pool, buffers, memory, flags) == 0);
     CHECK(pending_images_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1]) == 0);
+    CHECK(array_image_probe(loader, physical, device, queue, pool) == 0);
 #endif
     vkDestroyCommandPool(device, pool, NULL);
     for (unsigned i = 0; i < 2; ++i) {

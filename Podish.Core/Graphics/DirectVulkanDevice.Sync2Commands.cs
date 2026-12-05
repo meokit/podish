@@ -109,7 +109,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             var b = imageBytes;
             if (!ReadPromotedInput(task, U64(info, 56), DirectVulkanStruct.ImageMemoryBarrier2, b) ||
                 !ValidBarrier2(d, b) || U32(b, 56) != IgnoredFamily || U32(b, 60) != IgnoredFamily ||
-                !d.Images.TryGetValue(U64(b, 64), out var image) || !image.Bound || !WholeRange(b[72..], image.Aspect))
+                !d.Images.TryGetValue(U64(b, 64), out var image) || !image.Bound || !WholeRange(b[72..], image.Aspect, image.Layers))
                 return Poison(c);
             uint old = U32(b, 48); next = U32(b, 52);
             // Present is a private Android layout translated by the existing
@@ -140,7 +140,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 (image.Usage & (su | du)) != (su | du)) return Poison(c);
             use = UseImage(d, c, image, U64(b, 64), old);
             if (use == null) return Poison(c);
-            Put64(b, 64, image.Handle);
+            Put64(b, 64, image.Handle); ImageRange(b[72..], image.Aspect, image.Layers);
         }
         fixed (byte* p = info, m = memories, b = buffers, i = imageBytes)
         {
