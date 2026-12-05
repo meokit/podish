@@ -346,7 +346,7 @@ public class Elf64LoaderTests
         {
             Assert.True(reservations.TryAdd(page, (pointer, Environment.CurrentManagedThreadId)));
             Assert.Equal(HostPageKind.Zero, mm.PageMapping.TryGetBinding(page, out var binding)
-                ? binding?.Page?.HostPage.Kind : null);
+                ? binding?.HostPage.Kind : null);
             if (!sameAddress) Assert.True(bothReserved.SignalAndWait(TimeSpan.FromSeconds(5)));
         };
         Configure(parent, first);

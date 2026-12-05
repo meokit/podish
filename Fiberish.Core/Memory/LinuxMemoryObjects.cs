@@ -496,9 +496,9 @@ public sealed class AnonVma
         return Pages.RemovePagesInRange(startPageIndex, endPageIndex, predicate);
     }
 
-    internal bool RemovePageIfMatches(uint pageIndex, ResidentPageRecord pageRecord)
+    internal bool RemovePageIfMatches(uint pageIndex, HostPageRef expectedBacking)
     {
-        return Pages.RemovePageIfMatches(pageIndex, pageRecord);
+        return Pages.RemovePageIfMatches(pageIndex, expectedBacking);
     }
 
     public bool TryMovePage(uint sourcePageIndex, AnonVma targetAnonVma, uint targetPageIndex)

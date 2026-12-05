@@ -2778,50 +2778,60 @@ public partial class VMAManager
             if (hasSourceBinding)
             {
                 var originalBinding = binding!.Value;
-                engine.MemUnmap(sourcePageAddr, LinuxConstants.PageSize);
-                PageMapping.Release(sourcePageAddr, preserveOwnerBinding: true);
-
-                if (targetVma.Perms == Protection.None)
-                    continue;
-
-                MappedPageBinding newBinding;
-                if (originalBinding.OwnerKind == MappedPageOwnerKind.AnonVma)
+                var targetMapping = targetVma.VmMapping;
+                var targetSharedPage = originalBinding.OwnerKind == MappedPageOwnerKind.AddressSpace &&
+                                       targetVma.Perms != Protection.None
+                    ? targetMapping?.PeekVmPage(targetPageIndex) : null;
+                var needsFallbackPin = originalBinding.OwnerKind == MappedPageOwnerKind.AddressSpace &&
+                                       targetVma.Perms != Protection.None && targetSharedPage == null;
+                // A detached fallback has no target resident record to keep the
+                // old backing alive between dropping the source mapping and
+                // installing the destination mapping. Pin its exact generation
+                // before the source mapping reference is released.
+                if (needsFallbackPin && !originalBinding.HostPage.TryPin())
+                    throw new InvalidOperationException("mremap source mapping lost its backing.");
+                try
                 {
-                    if (targetVma.VmAnonVma?.PeekVmPage(targetPageIndex) is not { } movedAnonPage)
+                    engine.MemUnmap(sourcePageAddr, LinuxConstants.PageSize);
+                    PageMapping.Release(sourcePageAddr, preserveOwnerBinding: true);
+
+                    if (targetVma.Perms == Protection.None)
                         continue;
-                    if (wasDirty)
-                        targetVma.VmAnonVma.MarkDirty(targetPageIndex);
-                    newBinding = MappedPageBinding.FromAnonVmaPage(targetVma.VmAnonVma, targetPageIndex, movedAnonPage);
-                }
-                else
-                {
-                    if (wasDirty)
-                        targetVma.VmMapping?.MarkDirty(targetPageIndex);
-                    var targetSharedPage = targetVma.VmMapping?.PeekVmPage(targetPageIndex) ?? originalBinding.Page;
-                    newBinding = targetSharedPage != null && targetVma.VmMapping != null
-                        ? MappedPageBinding.FromAddressSpacePage(targetVma.VmMapping, targetPageIndex, targetSharedPage.Value)
-                        : new MappedPageBinding
-                        {
-                            Ptr = originalBinding.Ptr,
-                            OwnerKind = originalBinding.OwnerKind,
-                            Mapping = targetVma.VmMapping,
-                            AnonVma = targetVma.VmAnonVma,
-                            Page = originalBinding.Page,
-                            PageIndex = targetPageIndex
-                        };
-                }
 
-                var mappedPerms = targetVma.Perms;
-                if (IsPrivateVma(targetVma))
-                {
-                    if (newBinding.OwnerKind == MappedPageOwnerKind.AddressSpace ||
-                        MemoryContext.HostPages.GetRequired(newBinding.Ptr).OwnerResidentCount > 1)
-                        mappedPerms &= ~Protection.Write;
-                }
+                    MappedPageBinding newBinding;
+                    if (originalBinding.OwnerKind == MappedPageOwnerKind.AnonVma)
+                    {
+                        if (targetVma.VmAnonVma?.PeekVmPage(targetPageIndex) is not { } movedAnonPage)
+                            continue;
+                        if (wasDirty)
+                            targetVma.VmAnonVma.MarkDirty(targetPageIndex);
+                        newBinding = MappedPageBinding.FromAnonVmaPage(targetVma.VmAnonVma, targetPageIndex, movedAnonPage);
+                    }
+                    else
+                    {
+                        if (wasDirty)
+                            targetMapping?.MarkDirty(targetPageIndex);
+                        newBinding = targetMapping != null && targetSharedPage is { } sharedPage
+                            ? MappedPageBinding.FromAddressSpacePage(targetMapping, targetPageIndex, sharedPage)
+                            : originalBinding.RebindAddressSpace(targetMapping, targetPageIndex);
+                    }
 
-                EnsureNativeMapping(targetPageAddr, newBinding, (byte)mappedPerms, engine);
-                if ((targetVma.Perms & Protection.Exec) != 0)
-                    TbCoh.ApplyWx(MemoryContext, newBinding.Ptr);
+                    var mappedPerms = targetVma.Perms;
+                    if (IsPrivateVma(targetVma))
+                    {
+                        if (newBinding.OwnerKind == MappedPageOwnerKind.AddressSpace ||
+                            newBinding.HostPage.OwnerResidentCount > 1)
+                            mappedPerms &= ~Protection.Write;
+                    }
+
+                    EnsureNativeMapping(targetPageAddr, newBinding, (byte)mappedPerms, engine);
+                    if ((targetVma.Perms & Protection.Exec) != 0)
+                        TbCoh.ApplyWx(MemoryContext, newBinding.Ptr);
+                }
+                finally
+                {
+                    if (needsFallbackPin) originalBinding.HostPage.Unpin();
+                }
             }
 
             if ((targetVma.Flags & MapFlags.Locked) != 0)
@@ -3180,15 +3190,16 @@ public partial class VMAManager
         return area != null && area.Perms == (Protection.Read | Protection.Write) &&
                IsPrivateVma(area) && IsAnonymousPrivateZeroSource(area) &&
                PageMapping.TryGetBinding(page, out var binding) &&
-               binding is { OwnerKind: MappedPageOwnerKind.AnonVma, Page: { } record } &&
+               binding is { OwnerKind: MappedPageOwnerKind.AnonVma, HostPage: var hostPage } &&
                ReferenceEquals(binding.Value.AnonVma, area.VmAnonVma) &&
-               record.HostPage.HasStableBacking && record.HostPage.OwnerResidentCount == 1;
+               hostPage.HasStableBacking && hostPage.OwnerResidentCount == 1;
     }
 #endif
 
     private FaultResult EnsureNativeMapping(ulong pageStart, MappedPageBinding binding, byte perms, Engine engine)
     {
         var pagePtr = binding.Ptr;
+        if (pagePtr == IntPtr.Zero || binding.HostPage.Ptr != pagePtr) return FaultResult.Segv;
         var hasCurrent = PageMapping.TryGet(pageStart, out var mappedPtr);
         if (hasCurrent && mappedPtr == pagePtr)
         {
@@ -3198,14 +3209,14 @@ public partial class VMAManager
 
         // Replace the native translation while the old managed binding still retains its backing.
 #if FIBER_I386_SMP
-        var stableBacking = binding.Page?.HostPage.HasStableBacking == true;
+        var stableBacking = binding.HostPage.HasStableBacking;
 #else
-        var stableBacking = engine.IsAArch64 && binding.Page?.HostPage.HasStableBacking == true;
+        var stableBacking = engine.IsAArch64 && binding.HostPage.HasStableBacking;
 #endif
 #if FIBER_I386_SMP
         var anonymousBacking = !engine.IsAArch64 && stableBacking &&
                                binding.OwnerKind == MappedPageOwnerKind.AnonVma &&
-                               binding.Page?.HostPage.Kind == HostPageKind.Anon;
+                               binding.HostPage.Kind == HostPageKind.Anon;
         if (!engine.MemMapHostPage(pageStart, pagePtr, perms, stableBacking, anonymousBacking)) return FaultResult.Segv;
 #else
         if (!engine.MemMapHostPage(pageStart, pagePtr, perms, stableBacking)) return FaultResult.Segv;
@@ -3328,7 +3339,7 @@ public partial class VMAManager
                 if (syntheticSourceResult != FaultResult.Handled)
                     return syntheticSourceResult;
 
-                var syntheticSourceRef = CreateResolvedPageBinding(vma, pageIndex, syntheticSourcePage).Page!.Value.HostPage;
+                var syntheticSourceRef = CreateResolvedPageBinding(vma, pageIndex, syntheticSourcePage).HostPage;
                 if (!TryAllocatePrivateCopyFromSource(engine, pageStart, syntheticSourceRef,
                         "ElfSyntheticZeroPrivateRead", out var syntheticPrivatePageHandle))
                     return FaultResult.Oom;
@@ -3361,7 +3372,7 @@ public partial class VMAManager
         if (sharedSourceResult != FaultResult.Handled)
             return sharedSourceResult;
 
-        var sourceRef = CreateResolvedPageBinding(vma, pageIndex, sourcePage).Page!.Value.HostPage;
+        var sourceRef = CreateResolvedPageBinding(vma, pageIndex, sourcePage).HostPage;
         if (!TryAllocatePrivateCopyFromSource(engine, pageStart, sourceRef, "CowFirstPrivate",
                 out var privatePageHandle))
             return FaultResult.Oom;
@@ -4113,8 +4124,7 @@ public partial class VMAManager
             mappedBindingNullable is { } mappedBinding &&
             mappedBinding.Ptr != IntPtr.Zero)
         {
-            var hostPage = mappedBinding.Page?.HostPage ??
-                           (MemoryContext.HostPages.TryLookup(mappedBinding.Ptr, out var resolved) ? resolved : default);
+            var hostPage = mappedBinding.HostPage;
             entry = new LockedGuestPageEntry(mappedBinding.Ptr, null, 0, false, hostPage);
             return true;
         }

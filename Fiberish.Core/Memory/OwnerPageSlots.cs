@@ -1042,19 +1042,20 @@ internal sealed class OwnerPageSlots
         return toRelease.Count;
     }
 
-    public bool RemovePageIfMatches(uint pageIndex, ResidentPageRecord pageRecord)
+    public bool RemovePageIfMatches(uint pageIndex, HostPageRef expectedBacking)
     {
-        var pageCountDelta = 0;
+        ResidentPageRecord removed;
         lock (_lock)
         {
-            if (!_pages.TryGetValue(pageIndex, out var existing)) return false;
-            if (existing.Ptr != pageRecord.Ptr) return false;
-            RemovePageLocked(pageIndex, out _);
-            pageCountDelta = -1;
+            if (!_pages.TryGetValue(pageIndex, out var existing) ||
+                !existing.HostPage.SameSlot(expectedBacking)) return false;
+            if (!RemovePageLocked(pageIndex, out removed)) return false;
         }
 
-        ApplyPageCountDelta(pageCountDelta);
-        ReleasePageOwnership(pageIndex, pageRecord, true);
+        // Release exactly the record extracted under the owner lock. A binding
+        // may outlive its original resident slot and cannot supply this record.
+        ApplyPageCountDelta(-1);
+        ReleasePageOwnership(pageIndex, removed, true);
         return true;
     }
 
