@@ -25,7 +25,8 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                     VkImage image, uint32_t side, struct resource* readback, void* map, unsigned seed,
                     VkDevice foreignDevice, int mode, const struct api* api, const VkPhysicalDeviceMemoryProperties* mp,
                     VkDeviceSize atom) {
-    int alternative = mode & 1, uniform = mode >= 2;
+    int alternative = mode & 1, uniform = mode == 2 || mode == 3 || mode == 6;
+    int vertexInput = mode >= 4, indexed = mode >= 5;
     unsigned channel = uniform ? (alternative ? 0 : 1) : (alternative ? 1 : 0);
     LOAD(vkCreateImageView);
     LOAD(vkDestroyImageView);
@@ -55,6 +56,9 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     LOAD(vkCmdEndRenderPass);
     LOAD(vkCmdBindPipeline);
     LOAD(vkCmdDraw);
+    LOAD(vkCmdBindVertexBuffers);
+    LOAD(vkCmdBindIndexBuffer);
+    LOAD(vkCmdDrawIndexed);
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkInvalidateMappedMemoryRanges);
@@ -111,7 +115,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         struct unsupported_shader {
             const uint32_t* code;
             size_t size;
-        } unsupported[] = {{unsupported_vertex_input_vert, sizeof(unsupported_vertex_input_vert)},
+        } unsupported[] = {{unsupported_vertex_format_vert, sizeof(unsupported_vertex_format_vert)},
                            {unsupported_uniform_array_frag, sizeof(unsupported_uniform_array_frag)},
                            {unsupported_float64_frag, sizeof(unsupported_float64_frag)},
                            {unsupported_location_frag, sizeof(unsupported_location_frag)},
@@ -122,11 +126,13 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
             CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_ERROR_FEATURE_NOT_PRESENT && !vertex);
         }
         if (seed == 0)
-            line("PASS: malformed SPIR-V rejected; legal vertex-input/uniform-array/Float64/color-location/point-size "
+            line("PASS: malformed SPIR-V rejected; legal vertex-format/uniform-array/Float64/color-location/point-size "
                  "modules unsupported");
     }
-    sm.pCode = alternative ? triangle_alt_vert : triangle_vert;
-    sm.codeSize = alternative ? sizeof(triangle_alt_vert) : sizeof(triangle_vert);
+    sm.pCode = vertexInput ? vertex_input_vert : alternative ? triangle_alt_vert : triangle_vert;
+    sm.codeSize = vertexInput   ? sizeof(vertex_input_vert)
+                  : alternative ? sizeof(triangle_alt_vert)
+                                : sizeof(triangle_vert);
     sm.pNext = (const void*)(uintptr_t)1;
     CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) != VK_SUCCESS && !vertex);
     sm.pNext = NULL;
@@ -238,7 +244,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     }
     CHECK(vkCreatePipelineLayout(device, &lci, NULL, &layout) == VK_SUCCESS && layout);
 
-    const char* vertexEntry = alternative ? "vertexAlt" : "main";
+    const char* vertexEntry = !vertexInput && alternative ? "vertexAlt" : "main";
     const char* fragmentEntry = !uniform && alternative ? "fragmentAlt" : "main";
     VkPipelineShaderStageCreateInfo stages[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                   .stage = VK_SHADER_STAGE_VERTEX_BIT,
@@ -249,6 +255,50 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                                                   .module = fragment,
                                                   .pName = fragmentEntry}};
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    struct resource vertexBuffer = {0}, indexBuffer = {0};
+    void* vertexMap = NULL;
+    void* indexMap = NULL;
+    VkDeviceSize vertexOffset = 16, indexOffset = 8;
+    VkIndexType indexType = mode == 5 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    VkVertexInputBindingDescription bindDesc = {0, 16, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrDesc = {0, 0, VK_FORMAT_R32G32_SFLOAT, 4};
+    if (vertexInput) {
+        CHECK(make_resource_usage(api, device, mp, atom, 1, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vertexBuffer) == 0);
+        CHECK(vkMapMemory(device, vertexBuffer.memory, 0, VK_WHOLE_SIZE, 0, &vertexMap) == VK_SUCCESS);
+        float edge = alternative ? 0.5f : 0.75f;
+        float coords[3][2] = {{-edge, -edge}, {edge, -edge}, {0, edge}};
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned slot = indexed ? (i + 2) % 3 : i;
+            float* p = (float*)((unsigned char*)vertexMap + vertexBuffer.bindOffset + vertexOffset + slot * 16 + 4);
+            p[0] = coords[i][0];
+            p[1] = coords[i][1];
+        }
+        if (!(vertexBuffer.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange mapped = whole_range(&vertexBuffer);
+            CHECK(vkFlushMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
+        }
+        vsi.vertexBindingDescriptionCount = 1;
+        vsi.pVertexBindingDescriptions = &bindDesc;
+        vsi.vertexAttributeDescriptionCount = 1;
+        vsi.pVertexAttributeDescriptions = &attrDesc;
+        if (indexed) {
+            CHECK(make_resource_usage(api, device, mp, atom, 1, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &indexBuffer) == 0);
+            CHECK(indexBuffer.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            CHECK(vkMapMemory(device, indexBuffer.memory, 0, VK_WHOLE_SIZE, 0, &indexMap) == VK_SUCCESS);
+            // Occupy a nonzero firstIndex as well as nonzero buffer and allocation offsets.
+            if (indexType == VK_INDEX_TYPE_UINT16) {
+                uint16_t* p = (uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset);
+                p[1] = 2;
+                p[2] = 0;
+                p[3] = 1;
+            } else {
+                uint32_t* p = (uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset);
+                p[1] = 2;
+                p[2] = 0;
+                p[3] = 1;
+            }
+        }
+    }
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                   .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkViewport viewport = {.width = (float)side, .height = (float)side, .maxDepth = 1.0f};
@@ -301,9 +351,14 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     rsi.pNext = NULL;
     stages[0].pName = (const char*)(uintptr_t)1;
     CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
-    stages[0].pName = alternative ? "main" : "wrong";
+    stages[0].pName = !vertexInput && alternative ? "main" : "wrong";
     CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
     stages[0].pName = vertexEntry;
+    if (vertexInput) {
+        attrDesc.format = VK_FORMAT_R32G32B32_SFLOAT;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
+        attrDesc.format = VK_FORMAT_R32G32_SFLOAT;
+    }
     VkPipelineCacheCreateInfo cacheInfo = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     VkPipelineCache caches[2] = {0};
     cacheInfo.initialDataSize = 8;
@@ -404,6 +459,8 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                              0, NULL, 0, NULL, 1, &barrier);
         vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        if (vertexInput)
+            vkCmdBindVertexBuffers(command, 0, 1, &vertexBuffer.buffer, &vertexOffset);
         vkCmdDraw(command, 3, 1, 0, 0); // missing set
         CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
         CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
@@ -413,20 +470,67 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
+        if (vertexInput)
+            vkCmdBindVertexBuffers(command, 0, 1, &vertexBuffer.buffer, &vertexOffset);
         vkCmdDraw(command, 3, 1, 0, 0); // range too small
         CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
         CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
         uniformInfo.range = alternative ? 32 : 16;
         vkUpdateDescriptorSets(device, 1, &uniformWrite, 0, NULL);
     }
+    if (vertexInput) {
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        if (uniform)
+            vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
+        vkCmdDraw(command, 3, 1, 0, 0); // missing vertex buffer
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    }
+    if (indexed) {
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdBindVertexBuffers(command, 0, 1, &vertexBuffer.buffer, &vertexOffset);
+        vkCmdBindIndexBuffer(command, indexBuffer.buffer, indexOffset, indexType);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        if (uniform)
+            vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
+        vkCmdDrawIndexed(command, 3, 1, 1, 0, 0);
+        vkCmdEndRenderPass(command);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+        if (indexType == VK_INDEX_TYPE_UINT16)
+            ((uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[1] = 3;
+        else
+            ((uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[1] = 3;
+        VkSubmitInfo bad = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
+        CHECK(vkQueueSubmit(queue, 1, &bad, 0) != VK_SUCCESS); // actual mapped index too high at submit
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        if (indexType == VK_INDEX_TYPE_UINT16)
+            ((uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[1] = 2;
+        else
+            ((uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[1] = 2;
+    }
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    if (vertexInput)
+        vkCmdBindVertexBuffers(command, 0, 1, &vertexBuffer.buffer, &vertexOffset);
+    if (indexed)
+        vkCmdBindIndexBuffer(command, indexBuffer.buffer, indexOffset, indexType);
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
                          NULL, 0, NULL, 1, &barrier);
     vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     if (uniform)
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
-    vkCmdDraw(command, 3, 1, 0, 0);
+    if (indexed)
+        vkCmdDrawIndexed(command, 3, 1, 1, 0, 0);
+    else
+        vkCmdDraw(command, 3, 1, 0, 0);
     vkCmdEndRenderPass(command);
     barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -497,13 +601,21 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
         line(alternative ? "PASS: real uniform shader binding 3, two vec4 members, 128 red then green pixels"
                          : "PASS: real uniform shader binding 0, mapped data, 288 green then red pixels");
-    } else if (seed == 0) {
+    } else if (!vertexInput && seed == 0) {
         if (alternative)
             line("PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)");
         else
             line("PASS: original SPIR-V main/main draw; 288 red, 736 blue pixels (geometry checked)");
     }
-    if (seed == 4 && mode == 3)
+    if (vertexInput) {
+        if (!indexed)
+            line("PASS: real vertex-buffer draw, nonzero binding offset and stride, 288 red pixels");
+        else if (indexType == VK_INDEX_TYPE_UINT16)
+            line("PASS: real uint16 indexed draw, validated submit snapshot, 128 green pixels");
+        else
+            line("PASS: real uint32 indexed draw and uniform descriptor, 288 pixels, checked index snapshot");
+    }
+    if (seed == 4 && mode == 6)
         return 0;
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
@@ -515,6 +627,16 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         vkUnmapMemory(device, uniformBuffer.memory);
         api->destroyBuffer(device, uniformBuffer.buffer, NULL);
         api->freeMemory(device, uniformBuffer.memory, NULL);
+    }
+    if (vertexInput) {
+        vkUnmapMemory(device, vertexBuffer.memory);
+        api->destroyBuffer(device, vertexBuffer.buffer, NULL);
+        api->freeMemory(device, vertexBuffer.memory, NULL);
+        if (indexed) {
+            vkUnmapMemory(device, indexBuffer.memory);
+            api->destroyBuffer(device, indexBuffer.buffer, NULL);
+            api->freeMemory(device, indexBuffer.memory, NULL);
+        }
     }
     vkDestroyFramebuffer(device, frame, NULL);
     vkDestroyRenderPass(device, pass, NULL);

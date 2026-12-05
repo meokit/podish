@@ -20,7 +20,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     private const int Valid = 0, Unsupported = 1, Invalid = -4, NativeOutOfMemory = -2;
     private const int Vulkan10 = 1;
     internal readonly record struct UniformRequirement(uint Binding, uint MinimumBytes);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement? Uniform);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement? Uniform, bool VertexInput);
 
     private readonly nint _library, _context;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic;
@@ -249,6 +249,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         !Float4(block.Members[member]) || _types[typeId].A != block.Members[member]) return false;
                     chain = true;
                 }
+                else if (_variables[id].TypeId != 0 && _variables[id].Storage == Input &&
+                    _decorations.TryGetValue(id, out var input) && input.Kind == Location)
+                {
+                    // The vertex attribute is a plain vec2 value, never an
+                    // addressable/aliased input aggregate.
+                    if (op != Op.Load || w.Length != 4 || w[3] != id || !Float2(typeId)) return false;
+                }
                 else if (_uniformPointers.Contains(id))
                 {
                     // Only a direct plain load of the selected vec4; never
@@ -348,6 +355,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         }
 
         private bool Scalar(uint id) => _types[id].Kind is Op.TypeBool or Op.TypeInt or Op.TypeFloat;
+        private bool Float2(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 2 && _types[_types[id].A].Kind == Op.TypeFloat;
         private bool Float4(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 4 && _types[_types[id].A].Kind == Op.TypeFloat;
         private bool Int32(uint id) => _types[id].Kind == Op.TypeInt;
         private bool ArrayLength(Type t, out uint count) => _constants.TryGetValue(t.B, out count) && count is > 0 and <= 64;
@@ -426,7 +434,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 var t = _types[id];
                 if (t.Kind is Op.TypeArray or Op.TypeStruct && StorageBytes(id) == 0) return null;
             }
-            int storage = 0, positions = 0, fragmentOutputs = 0;
+            int storage = 0, positions = 0, fragmentOutputs = 0, vertexInputs = 0, vertexBuiltins = 0;
             UniformRequirement? uniform = null;
             for (uint id = 1; id < _variables.Length; id++)
             {
@@ -464,7 +472,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (!_decorations.TryGetValue(id, out var decoration)) return null;
                 if (_model == Vertex)
                 {
-                    if (decoration.Kind != BuiltIn || decoration.Value is not (VertexIndex or InstanceIndex) || !Int32(pointer.A)) return null;
+                    if (decoration.Kind == Location && decoration.Value == 0 && Float2(pointer.A)) vertexInputs++;
+                    else if (decoration.Kind == BuiltIn && decoration.Value is VertexIndex or InstanceIndex && Int32(pointer.A)) vertexBuiltins++;
+                    else return null;
                 }
                 else if (variable.Storage == Input)
                 {
@@ -477,11 +487,12 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     fragmentOutputs++;
                 }
             }
-            // No user vertex inputs/varyings, no fragment depth/sample output,
-            // one vec4 color at location zero. Thus the two stages link with
-            // this pipeline's empty vertex input/layout and RGBA8 attachment.
+            // At most one plain vec2 user vertex input at location zero, no
+            // varyings or fragment depth/sample output. The attribute profile
+            // has no builtin vertex/instance index (separate procedural profile).
+            if (vertexInputs > 1 || vertexInputs != 0 && vertexBuiltins != 0) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs == 1
-                ? new Shader(_model == Vertex ? 1u : 16u, _entry, uniform) : null;
+                ? new Shader(_model == Vertex ? 1u : 16u, _entry, uniform, vertexInputs == 1) : null;
         }
     }
 }

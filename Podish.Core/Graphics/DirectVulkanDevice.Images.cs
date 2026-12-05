@@ -37,7 +37,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal nint CreateImage, DestroyImage, ImageRequirements, BindImage, ClearImage, CopyImageToBuffer;
         internal nint ImageFormatQuery, Physical;
         internal nint CopyBufferToImage, CopyImageRegion, BlitImage, ImageSubresourceLayout;
-        internal uint OptimalFormatFeatures, LinearFormatFeatures, BufferFormatFeatures;
+        internal uint OptimalFormatFeatures, LinearFormatFeatures, BufferFormatFeatures, VertexFormatFeatures;
         internal readonly Dictionary<ulong, Image> Images = [];
     }
 
@@ -68,7 +68,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         Span<byte> p = stackalloc byte[12];
         p.Clear();
-        if (s.FormatProperties != 0 && format == Rgba8)
+        if (s.FormatProperties != 0 && format == VertexFloat2)
+        {
+            fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
+            uint buffer = U32(p, 8) & 0x40u; p.Clear(); Put32(p, 8, buffer);
+        }
+        else if (s.FormatProperties != 0 && format == Rgba8)
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
             uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xcc81u, buffer = U32(p, 8) & 0x18u;
@@ -126,6 +131,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.OptimalFormatFeatures = U32(features, 4);
         d.LinearFormatFeatures = U32(features, 0);
         d.BufferFormatFeatures = U32(features, 8);
+        features.Clear();
+        fixed (byte* p = features)
+            ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, VertexFloat2, p);
+        d.VertexFormatFeatures = U32(features, 8);
         return d.ImageFormatQuery != 0 && d.CreateImage != 0 && d.DestroyImage != 0 && d.ImageRequirements != 0 &&
             d.BindImage != 0 && d.ClearImage != 0 && d.CopyImageToBuffer != 0 &&
             d.CopyBufferToImage != 0 && d.CopyImageRegion != 0 && d.BlitImage != 0 && d.ImageSubresourceLayout != 0;

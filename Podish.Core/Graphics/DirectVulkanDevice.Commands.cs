@@ -93,6 +93,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly List<DescriptorSet> UsedDescriptorSets = new(MaxDescriptorSets);
         internal readonly List<ResourceRange> ShaderReads = new(MaxTransfers);
         internal ulong BoundSet, BoundSetLayout;
+        internal ulong BoundVertex, VertexOffset, BoundIndex, IndexOffset;
+        internal uint IndexType;
+        internal IndexRead? Indices;
+        internal readonly List<ulong> UsedBoundBuffers = new(MaxBuffers);
         internal ulong ActiveFramebuffer, BoundPipeline;
         internal ImageUse? ActiveImage;
         internal CommandState State;
@@ -219,6 +223,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.UsedGraphics.Clear();
         command.UsedDescriptorSets.Clear(); command.ShaderReads.Clear();
         command.BoundSet = command.BoundSetLayout = 0;
+        command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
+        command.IndexType = 0; command.Indices = null; command.UsedBoundBuffers.Clear();
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveImage = null;
         command.State = CommandState.Initial;
@@ -342,6 +348,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.UsedGraphics.Clear();
         command.UsedDescriptorSets.Clear(); command.ShaderReads.Clear();
         command.BoundSet = command.BoundSetLayout = 0;
+        command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
+        command.IndexType = 0; command.Indices = null; command.UsedBoundBuffers.Clear();
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveImage = null;
         command.State = rc == Success ? CommandState.Recording : CommandState.Invalid;
@@ -373,6 +381,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static void InvalidateBufferCommands(Device d, ulong token)
     {
         foreach (var command in d.Commands.Values)
+        {
+            if (command.UsedBoundBuffers.Contains(token)) command.State = CommandState.Invalid;
             foreach (var transfer in command.Transfers)
                 if (transfer.Write?.BufferToken == token || transfer.Read?.BufferToken == token)
                 {
@@ -381,6 +391,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                     // recorded resource is destroyed. Do not use it again.
                     break;
                 }
+        }
     }
 
     private static bool TryResourceRange(Device d, ulong token, ulong offset, ulong length,
@@ -597,6 +608,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 TryMappedIntersection(d, read, out var mapping, out ulong offset, out ulong length))
                 Upload(task, mapping, offset, length);
 
+        if (!ValidateIndexSnapshot(d, command, task)) return Poison(command);
         nint native = command.Handle;
         var submit = new SubmitInfo
         {
