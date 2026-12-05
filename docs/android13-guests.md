@@ -1,6 +1,6 @@
 # Android 13 on Podish
 
-See [Android device product design and GUI preview](android-emulator-product.md) for the shared configuration, platform capabilities and current UI acceptance gates.
+See [Android device product design and GUI preview](android-emulator-product.md) for the shared configuration, platform capabilities and current UI acceptance gates. The [Browser blocking I/O follow-up](browser-blocking-io.md) fixes scheduler completion and records actual Android software boot observations.
 
 The first target is an ARM64 API 33 image that can install and launch a small APK, present frames to one display, and receive touch input. The guest boots on Podish's AArch64 Linux runtime. Its Android userspace comes from the pinned ReDroid Android 13 ARM64-only product. Keep the upstream source, Soong output, and generated images outside this repository. The [Android build directory](../android/) holds the manifest, patches, and tooling.
 

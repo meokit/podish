@@ -147,12 +147,34 @@ not the synthetic `/init` fixture), default 1.5 GiB, 540×320, 120 dpi,
   not Launcher3. Stop terminated the temporary worker after no guest
   Stop acknowledgement.
 
+Two further bounded cold boots were observed independently of the
+synthetic fixture:
+
+| Prepared Android image | Observation |
+|---|---|
+| Same two-layer stock/compatibility `image.json` used for the original 12-minute failing product trial | Session T+2 s; no first frame by T+720 s, even though runtime continued executing guest work. Forced Stop acknowledged with code 1. This image remains unqualified. |
+| Same six-layer `lean.json`, diagnostic build forwarding guest kmsg at warning level so the existing boot-progress overlay is visible | First frame again T+34 s; Android 13 fingerprint, SurfaceFlinger HAL display/hotplug and bootanim start in guest log; Zygote forked child PID 278; actual SystemServer log “Entered the Android system server!” around T+157 s, “Reading configuration...” around T+368 s, ActivityManager logged memory class 256 around T+392 s. At last progress poll (guest uptime 497.47 s) `boot_completed=` was still empty and `pidof system_server` had not found that name. The T+514 s screenshot still shows the Android animation, with Stop falling back to worker termination. No Launcher3 or successful boot property observed. |
+
+The diagnostic build temporarily changed only the log threshold and level
+in `GuestKmsgInode.WriteFromHost` from Information to Warning. No guest
+data, image metadata, I/O control flow, runtime state or graphics path was
+changed; that local instrumentation was restored, not committed. The
+earlier production-level build independently reproduced the first frame.
+The diagnostic logs show slow ART verification, Zygote fork and system
+server startup continuing, rather than identifying another proven
+blocking I/O deadlock. These are observations, not a root-cause claim
+for the remaining Android startup delay.
+
 Do not describe this as complete Android boot or gameplay. Launcher
 and touch have separate acceptance gates. The committed Browser software
 UI is display-only. The user's pending input work in the main worktree
 touches `EvdevInode`, `VirtualConsoleInput`, Browser exports/interop,
 legacy App and CLI Wayland input; the scheduler fix does not overlap
-those files or modify them.
+those files or modify them. The main worktree still has its original
+21 dirty paths; the intersection with this branch's changed paths is
+empty. Because Launcher never appeared and host touch is not wired in
+this committed path, a real Android input acceptance test could not be
+performed.
 
 ### Evidence
 
@@ -170,6 +192,12 @@ those files or modify them.
 - [Actual ReDroid first frame](browser-blocking-io-evidence/redroid-first-frame.png),
   [actual Android boot animation](browser-blocking-io-evidence/redroid-boot-animation.png),
   [observed milestones](browser-blocking-io-evidence/redroid-lean-observation.txt)
+- Two actual animation captures [T+64 s](browser-blocking-io-evidence/redroid-animation-0064.png)
+  and [T+94 s](browser-blocking-io-evidence/redroid-animation-0094.png)
+- [Stock 12-minute observation](browser-blocking-io-evidence/redroid-stock-observation.txt),
+  [final stock screenshot](browser-blocking-io-evidence/redroid-stock-timeout.png)
+- [Extended guest-kmsg observation](browser-blocking-io-evidence/redroid-diagnostic-observation.txt),
+  [T+514 s animation screenshot](browser-blocking-io-evidence/redroid-diagnostic-final.png)
 
 Original unfiltered build, HTTP, guest and trace logs/screenshots are in
 `/tmp/podish-io-wake/` on the test host. The milestone and observer
