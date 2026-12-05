@@ -74,10 +74,13 @@ public sealed class AddressSpacePolicy : IDisposable
     {
         if (engine == null || engine.State == IntPtr.Zero) return;
         var now = DateTime.UtcNow.Ticks;
+        // Nearly every syscall falls before the next maintenance deadline. Keep
+        // that path lock-free, but serialize claiming a due maintenance run.
+        if (now < Volatile.Read(ref _state.NextMaintenanceTicks)) return;
         lock (_state.Gate)
         {
             if (now < _state.NextMaintenanceTicks) return;
-            _state.NextMaintenanceTicks = now + _state.WritebackInterval.Ticks;
+            Volatile.Write(ref _state.NextMaintenanceTicks, now + _state.WritebackInterval.Ticks);
         }
 
         try
@@ -184,7 +187,7 @@ public sealed class AddressSpacePolicy : IDisposable
         {
             _state.TrackedCaches.Clear();
             _state.DeadCacheKeysScratch.Clear();
-            _state.NextMaintenanceTicks = 0;
+            Volatile.Write(ref _state.NextMaintenanceTicks, 0);
             _state.ShmemTrackedPages = 0;
             _state.TotalTrackedPages = 0;
             _state.WritebackPagesInFlight = 0;

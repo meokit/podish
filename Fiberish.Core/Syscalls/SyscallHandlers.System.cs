@@ -519,27 +519,27 @@ public partial class SyscallManager
         return 0;
     }
 
-    private async ValueTask<int> SysClockGetTime64(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5,
+    private ValueTask<int> SysClockGetTime64(Engine engine, uint a1, ulong a2, uint a3, uint a4, uint a5,
         uint a6)
     {
         var clockId = (int)a1;
         var tsPtr = a2;
 
         if (!TryGetClockTime(engine, clockId, out var secs, out var nsecs))
-            return -(int)Errno.EINVAL;
+            return ValueTask.FromResult(-(int)Errno.EINVAL);
 
-        var buf = new byte[16];
-        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(0, 8), secs);
-        BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(8, 8), nsecs);
+        Span<byte> buf = stackalloc byte[16];
+        BinaryPrimitives.WriteInt64LittleEndian(buf[..8], secs);
+        BinaryPrimitives.WriteInt64LittleEndian(buf[8..], nsecs);
 
         if (Strace)
             Logger.LogTraceDeferred(
                 "[SysClockGetTime64] clockId={ClockId} tsPtr=0x{TsPtr:X} secs={Secs} nsecs={Nsecs} bytes={Bytes}",
                 $"{clockId}{tsPtr}{secs}{nsecs}{Convert.ToHexString(buf)}");
 
-        if (!engine.CopyToUser(tsPtr, buf)) return -(int)Errno.EFAULT;
+        if (!engine.CopyToUser(tsPtr, buf)) return ValueTask.FromResult(-(int)Errno.EFAULT);
 
-        return 0;
+        return ValueTask.FromResult(0);
     }
 
     private ValueTask<int> SysNanosleep(Engine engine, ulong a1, ulong a2, uint a3, uint a4, uint a5, uint a6)
@@ -554,7 +554,7 @@ public partial class SyscallManager
         if (sec < 0 || nsec < 0 || nsec >= 1_000_000_000) return ValueTask.FromResult(-(int)Errno.EINVAL);
 
         if (engine.Owner is FiberTask ownerTask)
-            Logger.LogInformationDeferred("[SysNanosleep] pid={Pid} tid={Tid} req={{sec={Sec}, nsec={Nsec}}}",
+            Logger.LogTraceDeferred("[SysNanosleep] pid={Pid} tid={Tid} req={{sec={Sec}, nsec={Nsec}}}",
                 $"{ownerTask.Process.TGID}{ownerTask.TID}{sec}{nsec}");
 
         if (engine.Owner is not FiberTask fiberTask) return ValueTask.FromResult(-(int)Errno.EPERM);
