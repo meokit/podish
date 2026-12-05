@@ -1,0 +1,18 @@
+diff --git a/src/gallium/frontends/dri/dri_context.c b/src/gallium/frontends/dri/dri_context.c
+--- a/src/gallium/frontends/dri/dri_context.c
++++ b/src/gallium/frontends/dri/dri_context.c
+@@ -229,6 +229,14 @@
+       }
+       enable_glthread = user_enable_glthread;
+    }
++   /* Podish's direct GLES2 bridge legitimately supplies client arrays.
++    * Mesa 25.0.7 glthread's uploaded-client-buffer unmarshal path calls
++    * DrawArraysInstancedBaseInstance, which is not in a GLES2 context's
++    * dispatch table. Keep GLES2 on the ordinary synchronous GL frontend.
++    * This does not change Gallium/Vulkan GPU queue submission.
++    */
++   if (ctx->st->ctx->API == API_OPENGLES2 && ctx->st->ctx->Version < 30)
++      enable_glthread = false;
+    /* Do this last. */
+    if (enable_glthread) {
+       bool safe = true;

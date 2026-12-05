@@ -48,7 +48,7 @@ if [[ "$(shasum -a 256 "${archive}" | cut -d ' ' -f 1)" != "${MESA_SHA256}" ]]; 
 fi
 
 bridge="${APPLE_SCRIPTS}/host-zink"
-source_id="$(shasum -a 256 "${bridge}/mesa-apple-zink.patch" "${bridge}/mesa-linear-copy.patch" | cut -d ' ' -f 1 | shasum -a 256 | cut -d ' ' -f 1)"
+source_id="$(shasum -a 256 "${bridge}/mesa-apple-zink.patch" "${bridge}/mesa-linear-copy.patch" "${bridge}/mesa-gles2-glthread.patch" | cut -d ' ' -f 1 | shasum -a 256 | cut -d ' ' -f 1)"
 source_parent="${OUT_DIR}/_sources/${source_id}"
 source_dir="${source_parent}/mesa-${MESA_VERSION}"
 if [[ ! -f "${source_dir}/.podish-source-ready" ]]; then
@@ -56,6 +56,7 @@ if [[ ! -f "${source_dir}/.podish-source-ready" ]]; then
     tar -xf "${archive}" -C "${source_parent}"
     GIT_CEILING_DIRECTORIES="${source_parent}" git -C "${source_dir}" apply "${bridge}/mesa-apple-zink.patch"
     GIT_CEILING_DIRECTORIES="${source_parent}" git -C "${source_dir}" apply "${bridge}/mesa-linear-copy.patch"
+    GIT_CEILING_DIRECTORIES="${source_parent}" git -C "${source_dir}" apply "${bridge}/mesa-gles2-glthread.patch"
     touch "${source_dir}/.podish-source-ready"
 fi
 cp "${bridge}/bridge.c" "${source_dir}/src/egl/podish_host_zink_bridge.c"
