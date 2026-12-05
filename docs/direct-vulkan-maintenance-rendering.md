@@ -126,3 +126,17 @@ graphics completion initially (existing PGR1 epochs and pending refs remain
 authoritative). Host native availability alone does not advertise the KHR
 extension; no private guest API/extension, no synthetic dependency support.
 
+### Actual native dynamic-rendering capability diagnostic
+
+`tests/vulkan/native-dynamic-rendering-probe.c` loads the trusted native
+ICD, queries the native feature, enables it explicitly, creates an actual
+pipeline with null renderPass and PipelineRenderingCreateInfo, begins/ends
+native rendering to an RGBA attachment, transitions and copies into a native
+readback buffer. Both the native core 1.3 path and the actual native 1.1
+instance KHR chain (explicit create_renderpass2, depth_stencil_resolve and
+dynamic_rendering extensions) rendered 288 red + 736 blue pixels. Run:
+`cc -std=c11 -Wall -Wextra -Werror -I/path/to/Vulkan-Headers/include tests/vulkan/native-dynamic-rendering-probe.c -o /tmp/dynamic-probe`,
+then `/tmp/dynamic-probe /path/to/PodishKosmicKrisp [--khr]`.
+This is native-only evidence, **not** guest dynamic rendering or a private
+extension. Direct and stock Bionic enumeration verifies that the standard
+dynamic rendering extension is not advertised yet.
