@@ -238,3 +238,8 @@ asynchronous/zero-copy resource support remain separate future work.
 Venus remains the default application driver and WebGPU ANGLE remains the
 browser path. The experimental HAL is not installed into the Android HAL
 selection path by Podish.
+
+Stage 6a follow-up: [core device dispatch progress](direct-vulkan-core-device.md)
+adds real synchronization/query/cache/sampler operations. The above 71-name
+list is the stage-5 baseline; latest stock loader diagnostics have 47 missing
+procedures, documented separately.
