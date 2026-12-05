@@ -24,7 +24,7 @@ Without the correct same-origin image metadata and its blobs, the
 actual runtime returns an error. The product needs COOP/COEP and worker,
 SAB and Wasm support; browser memory limits can still terminate the
 worker. Configurations are origin-local, with an explicit JSON export.
-No guest data survives a worker stop. Guest input and pause are absent.
+No guest data survives a worker stop. Guest input and pause are absent. Repeated worker starts also exercise idempotent Brotli asset resolution (the runtime may hand an already-resolved .br URI back to the resource loader).
 
 ## Reproduce acceptance without Android user data
 
@@ -134,6 +134,7 @@ screen. The native previews explicitly say “NOT CONNECTED”.
 - [macOS native configuration preview](android-device-ui-evidence/native-macos.png)
 - [iPhone simulator native configuration preview](android-device-ui-evidence/native-ios.png)
 - [Acceptance log](android-device-ui-evidence/acceptance.txt)
+- [Legacy Linux import regression](android-device-ui-evidence/linux-regression.txt)
 - [Full Android boot observation log](android-device-ui-evidence/stock-boot.txt)
 - [Exported JSON example](android-device-ui-evidence/exported-profile.json)
 - [Native CLI argv](android-device-ui-evidence/cli-argv.json)

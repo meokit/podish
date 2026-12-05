@@ -54,7 +54,9 @@ function resolveBootResource(type, name, defaultUri) {
         return defaultUri;
     if (type !== 'dotnetwasm' && !(typeof name === 'string' && name.endsWith('.wasm')))
         return defaultUri;
-    if (shouldUseRawWasm())
+    // The runtime may pass its previously resolved URL on a repeated load.
+    // This matters when the device library creates successive fresh workers.
+    if (shouldUseRawWasm() || /\.(?:br|gz)(?:[?#]|$)/.test(defaultUri))
         return defaultUri;
     return `${defaultUri}.br`;
 }
