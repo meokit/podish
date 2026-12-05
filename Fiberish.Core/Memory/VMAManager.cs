@@ -2807,8 +2807,7 @@ public partial class VMAManager
                             Mapping = targetVma.VmMapping,
                             AnonVma = targetVma.VmAnonVma,
                             Page = originalBinding.Page,
-                            PageIndex = targetPageIndex,
-                            FileIdentity = originalBinding.FileIdentity
+                            PageIndex = targetPageIndex
                         };
                 }
 
