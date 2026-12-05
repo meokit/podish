@@ -82,6 +82,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly List<Transfer> Transfers = new(MaxTransfers);
         internal readonly List<ImageUse> UsedImages = new(MaxImages);
         internal int ImageOperations;
+        internal readonly List<ulong> UsedGraphics = new(MaxGraphicsObjects);
+        internal ulong ActiveFramebuffer, BoundPipeline;
+        internal ImageUse? ActiveImage;
         internal CommandState State;
         internal bool NativeRecording, OneTime;
     }
@@ -200,6 +203,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.Transfers.Clear();
         command.UsedImages.Clear();
         command.ImageOperations = 0;
+        command.UsedGraphics.Clear();
+        command.ActiveFramebuffer = command.BoundPipeline = 0;
+        command.ActiveImage = null;
         command.State = CommandState.Initial;
         command.NativeRecording = false;
         command.OneTime = false;
@@ -308,6 +314,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.Transfers.Clear();
         command.UsedImages.Clear();
         command.ImageOperations = 0;
+        command.UsedGraphics.Clear();
+        command.ActiveFramebuffer = command.BoundPipeline = 0;
+        command.ActiveImage = null;
         command.State = rc == Success ? CommandState.Recording : CommandState.Invalid;
         command.NativeRecording = rc == Success;
         command.OneTime = (flags & OneTimeSubmitBit) != 0;
@@ -318,7 +327,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         // A rejected void vkCmd* operation poisons recording. Do not end or
         // submit a native command stream that no longer matches the guest.
-        if (command.State != CommandState.Recording || !command.NativeRecording) return InitializationFailed;
+        if (command.State != CommandState.Recording || !command.NativeRecording || command.ActiveFramebuffer != 0) return InitializationFailed;
         int rc = ((delegate* unmanaged<nint, int>)d.EndCommand)(command.Handle);
         command.NativeRecording = false;
         command.State = rc == Success ? CommandState.Executable : CommandState.Invalid;
@@ -364,7 +373,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static bool CanRecord(Device d, CommandBuffer command) =>
         SupportsTransfer(d) && command.State == CommandState.Recording && command.NativeRecording &&
-        command.Transfers.Count < MaxTransfers;
+        command.Transfers.Count < MaxTransfers && command.ActiveFramebuffer == 0;
 
     private static int Poison(CommandBuffer command)
     {
@@ -472,6 +481,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!d.Commands.TryGetValue(token, out var command) || command.State != CommandState.Executable ||
             command.NativeRecording) return InitializationFailed;
 
+        foreach (ulong graphicsToken in command.UsedGraphics)
+            if (!d.Graphics.ContainsKey(graphicsToken)) return Poison(command);
         foreach (var use in command.UsedImages)
             if (!d.Images.TryGetValue(use.Token, out var image) || image.MemoryToken == 0 ||
                 (use.InitialLayout != Undefined && (image.Layout != use.InitialLayout || image.Defined != use.InitialDefined)))

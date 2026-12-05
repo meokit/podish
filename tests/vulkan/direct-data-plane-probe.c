@@ -225,8 +225,13 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     struct api api = {vkCreateBuffer,   vkDestroyBuffer, vkGetBufferMemoryRequirements,
                       vkAllocateMemory, vkFreeMemory,    vkBindBufferMemory};
 #ifdef PODISH_VK_IMAGE
+    VkDevice foreignGraphicsDevice = NULL;
+    if (seed == 0)
+        CHECK(vkCreateDevice(physical, &dci, NULL, &foreignGraphicsDevice) == VK_SUCCESS && foreignGraphicsDevice);
     CHECK(run_image(get, instance, physical, deviceGet, device, queue, family, &mp, props.limits.nonCoherentAtomSize,
-                    &api, seed) == 0);
+                    &api, seed, foreignGraphicsDevice) == 0);
+    if (foreignGraphicsDevice)
+        vkDestroyDevice(foreignGraphicsDevice, NULL);
 #endif
     struct resource src = {0}, dst = {0}, gpu = {0};
     VkDeviceSize atom = props.limits.nonCoherentAtomSize;

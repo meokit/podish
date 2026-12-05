@@ -1,0 +1,386 @@
+#if PODISH_NATIVE_VULKAN
+using System.Security.Cryptography;
+using Fiberish.Core;
+using Fiberish.Native;
+
+namespace Podish.Core.Graphics;
+
+internal sealed unsafe partial class DirectVulkanDevice
+{
+    private const int MaxGraphicsObjects = 32;
+    private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline }
+    private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
+        uint width = 0, uint height = 0, uint stage = 0)
+    {
+        internal readonly GraphicsKind Kind = kind;
+        internal readonly ulong Handle = handle, ParentA = parentA, ParentB = parentB;
+        internal readonly uint Width = width, Height = height, Stage = stage;
+    }
+
+    private sealed partial class Device
+    {
+        internal nint CreateView, DestroyView, CreateShader, DestroyShader, CreateRenderPass, DestroyRenderPass;
+        internal nint CreateFramebuffer, DestroyFramebuffer, CreateLayout, DestroyLayout, CreatePipeline, DestroyPipeline;
+        internal nint BeginRenderPass, EndRenderPass, BindPipeline, Draw;
+        internal readonly Dictionary<ulong, GraphicsObject> Graphics = [];
+    }
+
+    // The first draw slice accepts exact, reviewed SPIR-V 1.0 modules only.
+    // Arbitrary unvalidated guest SPIR-V must not reach a native compiler.
+    // Sources and validated binaries: tests/vulkan/shaders/triangle*.
+    private static readonly byte[] VertexDigest = Convert.FromHexString("c4636135067c6c70434b37cb117fa7d66a81a2921ababbe267232449f1b4b073");
+    private static readonly byte[] FragmentDigest = Convert.FromHexString("08a616e823c478f466571a3de3fe375ed370f20a90689823a54df67a013c748b");
+
+    private static bool InitializeGraphics(Session s, Device d)
+    {
+        d.CreateView = DeviceProc(s, d.Handle, "vkCreateImageView\0"u8);
+        d.DestroyView = DeviceProc(s, d.Handle, "vkDestroyImageView\0"u8);
+        d.CreateShader = DeviceProc(s, d.Handle, "vkCreateShaderModule\0"u8);
+        d.DestroyShader = DeviceProc(s, d.Handle, "vkDestroyShaderModule\0"u8);
+        d.CreateRenderPass = DeviceProc(s, d.Handle, "vkCreateRenderPass\0"u8);
+        d.DestroyRenderPass = DeviceProc(s, d.Handle, "vkDestroyRenderPass\0"u8);
+        d.CreateFramebuffer = DeviceProc(s, d.Handle, "vkCreateFramebuffer\0"u8);
+        d.DestroyFramebuffer = DeviceProc(s, d.Handle, "vkDestroyFramebuffer\0"u8);
+        d.CreateLayout = DeviceProc(s, d.Handle, "vkCreatePipelineLayout\0"u8);
+        d.DestroyLayout = DeviceProc(s, d.Handle, "vkDestroyPipelineLayout\0"u8);
+        d.CreatePipeline = DeviceProc(s, d.Handle, "vkCreateGraphicsPipelines\0"u8);
+        d.DestroyPipeline = DeviceProc(s, d.Handle, "vkDestroyPipeline\0"u8);
+        d.BeginRenderPass = DeviceProc(s, d.Handle, "vkCmdBeginRenderPass\0"u8);
+        d.EndRenderPass = DeviceProc(s, d.Handle, "vkCmdEndRenderPass\0"u8);
+        d.BindPipeline = DeviceProc(s, d.Handle, "vkCmdBindPipeline\0"u8);
+        d.Draw = DeviceProc(s, d.Handle, "vkCmdDraw\0"u8);
+        return d.CreateView != 0 && d.DestroyView != 0 && d.CreateShader != 0 && d.DestroyShader != 0 &&
+            d.CreateRenderPass != 0 && d.DestroyRenderPass != 0 && d.CreateFramebuffer != 0 && d.DestroyFramebuffer != 0 &&
+            d.CreateLayout != 0 && d.DestroyLayout != 0 && d.CreatePipeline != 0 && d.DestroyPipeline != 0 &&
+            d.BeginRenderPass != 0 && d.EndRenderPass != 0 && d.BindPipeline != 0 && d.Draw != 0;
+    }
+
+    private static bool GetGraphics(Device d, ulong token, GraphicsKind kind, out GraphicsObject obj)
+    {
+        if (d.Graphics.TryGetValue(token, out var found) && found.Kind == kind) { obj = found; return true; }
+        obj = null!;
+        return false;
+    }
+
+    private static nint DestroyProc(Device d, GraphicsKind kind) => kind switch
+    {
+        GraphicsKind.View => d.DestroyView, GraphicsKind.Shader => d.DestroyShader,
+        GraphicsKind.RenderPass => d.DestroyRenderPass, GraphicsKind.Framebuffer => d.DestroyFramebuffer,
+        GraphicsKind.Layout => d.DestroyLayout, GraphicsKind.Pipeline => d.DestroyPipeline,
+        _ => 0
+    };
+
+    private static void DestroyGraphicsNative(Device d, GraphicsKind kind, ulong handle) =>
+        ((delegate* unmanaged<nint, ulong, void*, void>)DestroyProc(d, kind))(d.Handle, handle, null);
+
+    private static bool ReferencedByGraphics(Device d, ulong token)
+    {
+        foreach (var child in d.Graphics.Values)
+            if (child.ParentA == token || child.ParentB == token) return true;
+        return false;
+    }
+
+    private static int DestroyGraphics(Device d, GraphicsKind kind, ulong token, ulong allocator)
+    {
+        if (allocator != 0) return InitializationFailed;
+        if (token == 0) return Success;
+        if (!GetGraphics(d, token, kind, out var obj) || ReferencedByGraphics(d, token)) return InitializationFailed;
+        d.Graphics.Remove(token);
+        foreach (var command in d.Commands.Values)
+            if (command.UsedGraphics.Contains(token)) command.State = CommandState.Invalid;
+        DestroyGraphicsNative(d, kind, obj.Handle);
+        return Success;
+    }
+
+    private static void CloseGraphics(Device d)
+    {
+        // No native command is in flight. Reverse dependency order.
+        Span<GraphicsKind> order = [GraphicsKind.Pipeline, GraphicsKind.Framebuffer, GraphicsKind.Layout,
+            GraphicsKind.Shader, GraphicsKind.RenderPass, GraphicsKind.View];
+        foreach (var kind in order)
+            foreach (var obj in d.Graphics.Values)
+                if (obj.Kind == kind) DestroyGraphicsNative(d, kind, obj.Handle);
+        d.Graphics.Clear();
+    }
+
+    private int DispatchGraphics(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        switch ((DirectVulkanOperation)f[0])
+        {
+            case DirectVulkanOperation.DestroyImageView: return DestroyGraphics(d, GraphicsKind.View, f[2], f[3]);
+            case DirectVulkanOperation.DestroyShaderModule: return DestroyGraphics(d, GraphicsKind.Shader, f[2], f[3]);
+            case DirectVulkanOperation.DestroyRenderPass: return DestroyGraphics(d, GraphicsKind.RenderPass, f[2], f[3]);
+            case DirectVulkanOperation.DestroyFramebuffer: return DestroyGraphics(d, GraphicsKind.Framebuffer, f[2], f[3]);
+            case DirectVulkanOperation.DestroyPipelineLayout: return DestroyGraphics(d, GraphicsKind.Layout, f[2], f[3]);
+            case DirectVulkanOperation.DestroyPipeline: return DestroyGraphics(d, GraphicsKind.Pipeline, f[2], f[3]);
+        }
+        if (d.Lost) return DeviceLost;
+        if ((d.QueueFlags & 1) == 0 || d.Graphics.Count >= MaxGraphicsObjects) return InitializationFailed;
+        if ((DirectVulkanOperation)f[0] == DirectVulkanOperation.CreateGraphicsPipelines)
+            return CreatePipeline(s, d, task, f);
+        if (f[3] != 0) return InitializationFailed;
+        switch ((DirectVulkanOperation)f[0])
+        {
+            case DirectVulkanOperation.CreateImageView: return CreateView(s, d, task, f[2], f[4]);
+            case DirectVulkanOperation.CreateShaderModule: return CreateShader(s, d, task, f[2], f[4]);
+            case DirectVulkanOperation.CreateRenderPass: return CreateRenderPass(s, d, task, f[2], f[4]);
+            case DirectVulkanOperation.CreateFramebuffer: return CreateFramebuffer(s, d, task, f[2], f[4]);
+            case DirectVulkanOperation.CreatePipelineLayout: return CreateLayout(s, d, task, f[2], f[4]);
+            default: return InitializationFailed;
+        }
+    }
+
+    private int SaveGraphics(Device d, FiberTask task, ulong token, ulong output, GraphicsKind kind, ulong handle,
+        ulong parentA, ulong parentB, uint width, uint height, uint stage)
+    {
+        if (handle == 0) return InitializationFailed;
+        try
+        {
+            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, stage));
+            WriteToken(task, output, token);
+        }
+        catch
+        {
+            d.Graphics.Remove(token);
+            DestroyGraphicsNative(d, kind, handle);
+            throw;
+        }
+        return Success;
+    }
+
+    private int CreateGraphicsObject(Session s, Device d, FiberTask task, ulong output, GraphicsKind kind, nint proc,
+        void* info, ulong parentA = 0, ulong parentB = 0, uint width = 0, uint height = 0, uint stage = 0)
+    {
+        WriteToken(task, output, 0);
+        ulong token = Token((uint)s.Token), handle = 0;
+        int rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)proc)(d.Handle, info, null, &handle);
+        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, stage) : rc;
+    }
+
+    private static bool CreateHeader(ReadOnlySpan<byte> b, uint type) => Header(b, type) && U32(b, 16) == 0;
+    private static void InitHeader(Span<byte> b, uint type) { b.Clear(); Put32(b, 0, type); }
+    private static void PutPointer(Span<byte> b, int offset, void* ptr) => Put64(b, offset, (ulong)ptr);
+
+    private int CreateView(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        Span<byte> b = stackalloc byte[80]; Read(task, address, b);
+        ulong token = U64(b, 24);
+        if (!CreateHeader(b, 15) || U32(b, 32) != 1 || U32(b, 36) != Rgba8 || b[40..56].IndexOfAnyExcept((byte)0) >= 0 ||
+            !WholeColorRange(b[56..]) || !d.Images.TryGetValue(token, out var image) || image.MemoryToken == 0 ||
+            (image.Usage & ColorAttachment) == 0) return InitializationFailed;
+        InitHeader(b, 15); Put64(b, 24, image.Handle); Put32(b, 32, 1); Put32(b, 36, Rgba8); ColorRange(b[56..]);
+        fixed (byte* ptr = b)
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.View, d.CreateView, ptr, token, width: image.Width, height: image.Height);
+    }
+
+    private int CreateShader(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        Span<byte> b = stackalloc byte[40]; Read(task, address, b);
+        ulong size = U64(b, 24);
+        if (!CreateHeader(b, 16) || size is not (1092 or 348)) return FeatureNotPresent;
+        Span<byte> code = stackalloc byte[(int)size]; Read(task, U64(b, 32), code);
+        Span<byte> hash = stackalloc byte[32]; SHA256.HashData(code, hash);
+        uint stage = hash.SequenceEqual(VertexDigest) ? 1u : hash.SequenceEqual(FragmentDigest) ? 16u : 0u;
+        if (stage == 0) return FeatureNotPresent;
+        InitHeader(b, 16); Put64(b, 24, size);
+        fixed (byte* ptr = b, words = code)
+        {
+            PutPointer(b, 32, words);
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Shader, d.CreateShader, ptr, stage: stage);
+        }
+    }
+
+    private int CreateRenderPass(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        Span<byte> b = stackalloc byte[64]; Read(task, address, b);
+        if (!CreateHeader(b, 38) || U32(b, 20) != 1 || U32(b, 32) != 1 || U32(b, 48) != 0) return InitializationFailed;
+        Span<byte> attachment = stackalloc byte[36], subpass = stackalloc byte[72], reference = stackalloc byte[8];
+        Read(task, U64(b, 24), attachment); Read(task, U64(b, 40), subpass);
+        if (U32(attachment, 0) != 0 || U32(attachment, 4) != Rgba8 || U32(attachment, 8) != 1 ||
+            U32(attachment, 12) != 1 || U32(attachment, 16) != 0 || U32(attachment, 20) != 2 || U32(attachment, 24) != 1 ||
+            U32(attachment, 28) != ColorLayout || U32(attachment, 32) != ColorLayout ||
+            U32(subpass, 0) != 0 || U32(subpass, 4) != 0 || U32(subpass, 8) != 0 || U32(subpass, 24) != 1 ||
+            U64(subpass, 40) != 0 || U64(subpass, 48) != 0 || U32(subpass, 56) != 0) return InitializationFailed;
+        Read(task, U64(subpass, 32), reference);
+        if (U32(reference, 0) != 0 || U32(reference, 4) != ColorLayout) return InitializationFailed;
+        subpass.Clear(); Put32(subpass, 24, 1);
+        InitHeader(b, 38); Put32(b, 20, 1); Put32(b, 32, 1);
+        fixed (byte* ptr = b, att = attachment, sub = subpass, rf = reference)
+        {
+            PutPointer(subpass, 32, rf); PutPointer(b, 24, att); PutPointer(b, 40, sub);
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.RenderPass, d.CreateRenderPass, ptr);
+        }
+    }
+
+    private int CreateFramebuffer(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        Span<byte> b = stackalloc byte[64]; Read(task, address, b);
+        ulong passToken = U64(b, 24);
+        uint width = U32(b, 48), height = U32(b, 52);
+        if (!CreateHeader(b, 37) || U32(b, 32) != 1 || U32(b, 56) != 1 ||
+            !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass)) return InitializationFailed;
+        Span<byte> a = stackalloc byte[8]; Read(task, U64(b, 40), a);
+        ulong viewToken = U64(a, 0);
+        if (!GetGraphics(d, viewToken, GraphicsKind.View, out var view) || width != view.Width || height != view.Height)
+            return InitializationFailed;
+        ulong handle = view.Handle;
+        InitHeader(b, 37); Put64(b, 24, pass.Handle); Put32(b, 32, 1); Put32(b, 48, width); Put32(b, 52, height); Put32(b, 56, 1);
+        PutPointer(b, 40, &handle);
+        fixed (byte* ptr = b)
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Framebuffer, d.CreateFramebuffer, ptr, passToken, viewToken, width, height);
+    }
+
+    private int CreateLayout(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        Span<byte> b = stackalloc byte[48]; Read(task, address, b);
+        if (!CreateHeader(b, 30) || U32(b, 20) != 0 || U32(b, 32) != 0) return InitializationFailed;
+        InitHeader(b, 30);
+        fixed (byte* ptr = b)
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Layout, d.CreateLayout, ptr);
+    }
+
+    private static bool ReadStage(Device d, FiberTask task, Span<byte> b, uint stage)
+    {
+        if (!CreateHeader(b, 18) || U32(b, 20) != stage || U64(b, 40) != 0 ||
+            !GetGraphics(d, U64(b, 24), GraphicsKind.Shader, out var module) || module.Stage != stage) return false;
+        Span<byte> name = stackalloc byte[5]; Read(task, U64(b, 32), name);
+        if (!name.SequenceEqual("main\0"u8)) return false;
+        InitHeader(b, 18); Put32(b, 20, stage); Put64(b, 24, module.Handle);
+        return true;
+    }
+
+    private int CreatePipeline(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (f[2] != 0 || (uint)f[3] != 1 || f[5] != 0) return InitializationFailed;
+        Span<byte> b = stackalloc byte[144]; Read(task, f[4], b);
+        ulong layoutToken = U64(b, 104), passToken = U64(b, 112);
+        if (!CreateHeader(b, 28) || U32(b, 20) != 2 || U64(b, 48) != 0 || U64(b, 80) != 0 || U64(b, 96) != 0 ||
+            U32(b, 120) != 0 || U64(b, 128) != 0 || unchecked((int)U32(b, 136)) != -1 ||
+            !GetGraphics(d, layoutToken, GraphicsKind.Layout, out var layout) || !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass))
+            return InitializationFailed;
+        Span<byte> stages = stackalloc byte[96], vertex = stackalloc byte[48], assembly = stackalloc byte[32], viewport = stackalloc byte[48];
+        Span<byte> raster = stackalloc byte[64], multisample = stackalloc byte[48], blend = stackalloc byte[56];
+        Read(task, U64(b, 24), stages); Read(task, U64(b, 32), vertex); Read(task, U64(b, 40), assembly);
+        Read(task, U64(b, 56), viewport); Read(task, U64(b, 64), raster); Read(task, U64(b, 72), multisample); Read(task, U64(b, 88), blend);
+        if (!ReadStage(d, task, stages[..48], 1) || !ReadStage(d, task, stages[48..], 16) ||
+            !CreateHeader(vertex, 19) || U32(vertex, 20) != 0 || U32(vertex, 32) != 0 ||
+            !CreateHeader(assembly, 20) || U32(assembly, 20) != 3 || U32(assembly, 24) != 0 ||
+            !CreateHeader(viewport, 22) || U32(viewport, 20) != 1 || U32(viewport, 32) != 1 ||
+            !CreateHeader(raster, 23) || U32(raster, 20) != 0 || U32(raster, 24) != 0 || U32(raster, 28) != 0 ||
+            U32(raster, 32) != 0 || U32(raster, 36) > 1 || U32(raster, 40) != 0 || F32(raster, 56) != 1 ||
+            !CreateHeader(multisample, 24) || U32(multisample, 20) != 1 || U32(multisample, 24) != 0 ||
+            U64(multisample, 32) != 0 || U32(multisample, 40) != 0 || U32(multisample, 44) != 0 ||
+            !CreateHeader(blend, 26) || U32(blend, 20) != 0 || U32(blend, 28) != 1) return InitializationFailed;
+        Span<byte> vp = stackalloc byte[24], scissor = stackalloc byte[16], blendAtt = stackalloc byte[32];
+        Read(task, U64(viewport, 24), vp); Read(task, U64(viewport, 40), scissor); Read(task, U64(blend, 32), blendAtt);
+        uint width = U32(scissor, 8), height = U32(scissor, 12), front = U32(raster, 36);
+        if (width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(scissor, 0) != 0 || U32(scissor, 4) != 0 ||
+            F32(vp, 0) != 0 || F32(vp, 4) != 0 || F32(vp, 8) != width || F32(vp, 12) != height || F32(vp, 16) != 0 || F32(vp, 20) != 1 ||
+            U32(blendAtt, 0) != 0 || U32(blendAtt, 28) != 15) return InitializationFailed;
+
+        InitHeader(vertex, 19); InitHeader(assembly, 20); Put32(assembly, 20, 3);
+        InitHeader(viewport, 22); Put32(viewport, 20, 1); Put32(viewport, 32, 1);
+        InitHeader(raster, 23); Put32(raster, 36, front); Put32(raster, 56, 0x3f800000);
+        InitHeader(multisample, 24); Put32(multisample, 20, 1);
+        InitHeader(blend, 26); Put32(blend, 28, 1); blendAtt.Clear(); Put32(blendAtt, 28, 15);
+        InitHeader(b, 28); Put32(b, 20, 2); Put64(b, 104, layout.Handle); Put64(b, 112, pass.Handle); Put32(b, 136, uint.MaxValue);
+        WriteToken(task, f[6], 0);
+        ulong token = Token((uint)s.Token), handle = 0;
+        int rc;
+        fixed (byte* ptr = b, st = stages, vi = vertex, ia = assembly, vs = viewport, rs = raster, ms = multisample,
+            bs = blend, v = vp, sc = scissor, att = blendAtt, main = "main\0"u8)
+        {
+            PutPointer(stages, 32, main); PutPointer(stages, 80, main);
+            PutPointer(viewport, 24, v); PutPointer(viewport, 40, sc); PutPointer(blend, 32, att);
+            PutPointer(b, 24, st); PutPointer(b, 32, vi); PutPointer(b, 40, ia); PutPointer(b, 56, vs);
+            PutPointer(b, 64, rs); PutPointer(b, 72, ms); PutPointer(b, 88, bs);
+            rc = ((delegate* unmanaged<nint, ulong, uint, void*, void*, ulong*, int>)d.CreatePipeline)(d.Handle, 0, 1, ptr, null, &handle);
+        }
+        if (rc != Success)
+        {
+            // vkCreateGraphicsPipelines may return a partial object on failure.
+            if (handle != 0) DestroyGraphicsNative(d, GraphicsKind.Pipeline, handle);
+            return rc;
+        }
+        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, 0);
+    }
+
+    private static bool CanGraphicsRecord(Device d, CommandBuffer c) => (d.QueueFlags & 1) != 0 &&
+        c.State == CommandState.Recording && c.NativeRecording && c.ImageOperations < MaxTransfers;
+
+    private static void UseGraphics(CommandBuffer c, ulong token)
+    {
+        if (!c.UsedGraphics.Contains(token)) c.UsedGraphics.Add(token);
+    }
+
+    private static int DispatchGraphicsCommand(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        switch ((DirectVulkanOperation)f[0])
+        {
+            case DirectVulkanOperation.CmdBeginRenderPass: return BeginRender(d, c, task, f[2], (uint)f[3]);
+            case DirectVulkanOperation.CmdEndRenderPass: return EndRender(d, c);
+            case DirectVulkanOperation.CmdBindPipeline: return BindGraphicsPipeline(d, c, (uint)f[2], f[3]);
+            case DirectVulkanOperation.CmdDraw: return DrawTriangle(d, c, (uint)f[2], (uint)f[3], (uint)f[4], (uint)f[5]);
+            default: return InitializationFailed;
+        }
+    }
+
+    private static int BeginRender(Device d, CommandBuffer c, FiberTask task, ulong address, uint contents)
+    {
+        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer != 0 || contents != 0) return Poison(c);
+        Span<byte> b = stackalloc byte[64]; Read(task, address, b);
+        ulong passToken = U64(b, 16), frameToken = U64(b, 24);
+        if (!Header(b, 43) || U32(b, 32) != 0 || U32(b, 36) != 0 || U32(b, 48) != 1 ||
+            !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass) ||
+            !GetGraphics(d, frameToken, GraphicsKind.Framebuffer, out var frame) || frame.ParentA != passToken ||
+            U32(b, 40) != frame.Width || U32(b, 44) != frame.Height ||
+            !GetGraphics(d, frame.ParentB, GraphicsKind.View, out var view) ||
+            !d.Images.TryGetValue(view.ParentA, out var image) || image.MemoryToken == 0) return Poison(c);
+        Span<byte> color = stackalloc byte[16]; Read(task, U64(b, 56), color);
+        if (!ColorValue(color)) return Poison(c);
+        var use = UseImage(c, image, view.ParentA, ColorLayout);
+        if (use == null || use.Rendered) return Poison(c);
+        use.Rendered = true;
+        InitHeader(b, 43); Put64(b, 16, pass.Handle); Put64(b, 24, frame.Handle); Put32(b, 40, frame.Width); Put32(b, 44, frame.Height); Put32(b, 48, 1);
+        fixed (byte* ptr = b, clear = color)
+        {
+            PutPointer(b, 56, clear);
+            ((delegate* unmanaged<nint, void*, uint, void>)d.BeginRenderPass)(c.Handle, ptr, 0);
+        }
+        UseGraphics(c, passToken); UseGraphics(c, frameToken); UseGraphics(c, frame.ParentB);
+        c.ActiveFramebuffer = frameToken; c.ActiveImage = use; c.BoundPipeline = 0;
+        c.ImageOperations++;
+        return Success;
+    }
+
+    private static int EndRender(Device d, CommandBuffer c)
+    {
+        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.ActiveImage == null) return Poison(c);
+        ((delegate* unmanaged<nint, void>)d.EndRenderPass)(c.Handle);
+        c.ActiveImage.Defined = true; // full render-area clear, plus optional draw
+        c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0;
+        c.ImageOperations++;
+        return Success;
+    }
+
+    private static int BindGraphicsPipeline(Device d, CommandBuffer c, uint bindPoint, ulong token)
+    {
+        if (!CanGraphicsRecord(d, c) || bindPoint != 0 || c.ActiveFramebuffer == 0 ||
+            !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
+            !GetGraphics(d, token, GraphicsKind.Pipeline, out var pipeline) || pipeline.ParentB != frame.ParentA ||
+            pipeline.Width != frame.Width || pipeline.Height != frame.Height) return Poison(c);
+        ((delegate* unmanaged<nint, uint, ulong, void>)d.BindPipeline)(c.Handle, 0, pipeline.Handle);
+        UseGraphics(c, token); c.BoundPipeline = token; c.ImageOperations++;
+        return Success;
+    }
+
+    private static int DrawTriangle(Device d, CommandBuffer c, uint vertices, uint instances, uint firstVertex, uint firstInstance)
+    {
+        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.BoundPipeline == 0 ||
+            vertices != 3 || instances != 1 || firstVertex != 0 || firstInstance != 0) return Poison(c);
+        ((delegate* unmanaged<nint, uint, uint, uint, uint, void>)d.Draw)(c.Handle, vertices, instances, firstVertex, firstInstance);
+        c.ImageOperations++;
+        return Success;
+    }
+}
+#endif

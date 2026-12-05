@@ -6,7 +6,9 @@ host Vulkan entry points, without translating them into Venus commands. It
 Vulkan loader/ICD, or a rendering replacement for Venus.
 The third stage adds a restricted real GPU transfer data plane; see
 [Native Vulkan headless data plane](direct-vulkan-data-plane.md) for
-current coverage, staging semantics and acceptance.
+staging semantics and acceptance. The fourth stage adds
+[offscreen image clear and real graphics draw](direct-vulkan-draw.md),
+with 64 exported functions and a strictly limited shader/pipeline subset.
 
 ## Build and select
 
@@ -109,9 +111,10 @@ applications as a supported driver.
 
 ## First-stage coverage (historical)
 
-The initial ELF exported the following 18 entry points; the current
-39-entry inventory and extended operations are documented in the
-[headless data plane](direct-vulkan-data-plane.md).
+The initial ELF exported the following 18 entry points; the third-stage
+39-entry inventory is documented in the [headless data plane](direct-vulkan-data-plane.md).
+See the [fourth-stage offscreen graphics](direct-vulkan-draw.md) for current
+64-entry coverage.
 
 - Global: `vkGetInstanceProcAddr`, `vkEnumerateInstanceVersion` (reports
   1.0), `vkEnumerateInstanceLayerProperties`,
@@ -133,9 +136,11 @@ The initial ELF exported the following 18 entry points; the current
 Unsupported procedure names resolve to NULL. The bridge still cannot run a
 Vulkan 1.0-conformant application. The third stage implements bounded buffer
 allocation, mapping, queue/pool/command lifetimes, and synchronous fill/copy
-submission. Images, shaders, pipeline and descriptor objects, arbitrary
-synchronization, Android native buffers, surface/swapchain/presentation,
-Vulkan extensions and HAL negotiation remain unimplemented.
+submission. The fourth stage adds restricted images, image views, shaders
+and graphics pipelines for an offscreen triangle. Arbitrary shader programs,
+descriptor objects, general synchronization, Android native buffers,
+surface/swapchain/presentation, Vulkan extensions and HAL negotiation
+remain unimplemented.
 
 ## ANGLE generation path
 

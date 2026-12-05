@@ -1,5 +1,7 @@
 """Structural checks independent of an assembler or linker."""
+import hashlib
 import pathlib
+import re
 import struct
 import tempfile
 import unittest
@@ -35,6 +37,21 @@ class GeneratedElfTests(unittest.TestCase):
                 self.assertEqual(words[10], 0xF9002BEA)
                 self.assertEqual(words[11], 0xF9403FEA)  # caller stack arg 10
                 self.assertEqual(words[12], 0xF9002FEA)
+            elif argc == 7:
+                self.assertEqual(words[8:11], (0xF90027FF, 0xF9002BFF, 0xF9002FFF))
+
+    def test_reviewed_shader_fixture_digests(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        fixture = (root / "tests/vulkan/shaders/triangle-spirv.h").read_text()
+        host = (root / "Podish.Core/Graphics/DirectVulkanDevice.Graphics.cs").read_text()
+        for name, stage, size in (("vert", "Vertex", 1092), ("frag", "Fragment", 348)):
+            body = re.search(r"triangle_" + name + r"\[\] = \{(.*?)\};", fixture, re.S).group(1)
+            words = [int(word, 16) for word in re.findall(r"0x[0-9a-fA-F]+", body)]
+            data = struct.pack("<" + "I" * len(words), *words)
+            self.assertEqual(len(data), size)
+            self.assertEqual(words[:2], [0x07230203, 0x00010000])
+            digest = re.search(stage + r'Digest = Convert.FromHexString\("([0-9a-f]+)"\)', host).group(1)
+            self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
 
     def test_loader_contract(self):
         image = elf(SONAME, *thunks())

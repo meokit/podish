@@ -44,8 +44,10 @@ compiler. It forwards a reviewed subset of Vulkan operations directly to a
 native host driver and has an Android 13 Bionic linker smoke test. The
 [headless GPU transfer slice](direct-vulkan-data-plane.md) additionally
 validates native buffer allocation/binding, staging map/unmap, GPU fill/copy
-and synchronous readback. It is not an Android Vulkan HAL or rendering
-driver; keep Venus for applications.
+and synchronous readback. The [offscreen draw slice](direct-vulkan-draw.md)
+adds a real GPU triangle via a restricted graphics pipeline and documents
+the Android loader/HAL compatibility gap. It is not an Android Vulkan HAL
+or a complete driver; keep Venus for applications.
 The subsequent [generated GLES core bridge](generated-gles-bridge.md)
 adds embedded IA-32 and AArch64 core libraries for Native and WebGPU
 ANGLE, preserving the existing platform adapters as the default.

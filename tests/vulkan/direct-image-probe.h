@@ -6,10 +6,14 @@ _Static_assert(sizeof(VkBufferImageCopy) == 56, "LP64 image copy");
 _Static_assert(sizeof(VkImageFormatProperties) == 32, "LP64 image format");
 _Static_assert(offsetof(VkImageMemoryBarrier, image) == 40, "image handle offset");
 
+#ifdef PODISH_VK_DRAW
+#include "direct-draw-probe.h"
+#endif
+
 static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysicalDevice physical,
                      PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue queue, uint32_t family,
                      const VkPhysicalDeviceMemoryProperties* mp, VkDeviceSize atom, const struct api* api,
-                     unsigned seed) {
+                     unsigned seed, VkDevice foreignDevice) {
     INSTANCE(vkGetPhysicalDeviceFormatProperties);
     INSTANCE(vkGetPhysicalDeviceImageFormatProperties);
     LOAD(vkCreateImage);
@@ -58,6 +62,9 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
     ic.mipLevels = 2;
     CHECK(vkCreateImage(device, &ic, NULL, &image) != VK_SUCCESS && !image);
     ic.mipLevels = 1;
+    ic.pNext = (const void*)(uintptr_t)1;
+    CHECK(vkCreateImage(device, &ic, NULL, &image) != VK_SUCCESS && !image);
+    ic.pNext = NULL;
     CHECK(vkCreateImage(device, &ic, NULL, (VkImage*)(uintptr_t)1) != VK_SUCCESS);
     CHECK(vkCreateImage(device, &ic, NULL, &image) == VK_SUCCESS && image);
     VkMemoryRequirements req = {0};
@@ -77,6 +84,8 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = (uint32_t)best};
     VkDeviceMemory memory = VK_NULL_HANDLE;
     CHECK(api->allocate(device, &ai, NULL, &memory) == VK_SUCCESS && memory);
+    if (foreignDevice)
+        CHECK(vkBindImageMemory(foreignDevice, image, memory, 0) != VK_SUCCESS);
     CHECK(vkBindImageMemory(device, image, memory, 1) != VK_SUCCESS);
     CHECK(vkBindImageMemory(device, image, memory, 0) == VK_SUCCESS);
     void* map = NULL;
@@ -147,8 +156,42 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
     vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &copy);
     CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
     CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
-    if (seed == 4)
-        return 0; // stage-three worker later abandons descriptor with live image and pool
+    // Another command changes the layout after this recording. The stale
+    // recorded layout must be rejected before native submit.
+    VkCommandBuffer transition = NULL;
+    CHECK(vkAllocateCommandBuffers(device, &cai, &transition) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(transition, &begin) == VK_SUCCESS);
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(transition, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                         NULL, 1, &barrier);
+    CHECK(vkEndCommandBuffer(transition) == VK_SUCCESS);
+    VkSubmitInfo transitionSubmit = submit;
+    transitionSubmit.pCommandBuffers = &transition;
+    CHECK(vkQueueSubmit(queue, 1, &transitionSubmit, VK_NULL_HANDLE) == VK_SUCCESS);
+    CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(transition, &begin) == VK_SUCCESS);
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(transition, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                         NULL, 1, &barrier);
+    CHECK(vkEndCommandBuffer(transition) == VK_SUCCESS);
+    CHECK(vkQueueSubmit(queue, 1, &transitionSubmit, VK_NULL_HANDLE) == VK_SUCCESS);
+#ifdef PODISH_VK_DRAW
+    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice) == 0);
+#endif
+    if (seed == 4) {
+#ifdef PODISH_VK_DRAW
+        line("PASS: SMP fixture abandons live image, native graphics descendants and readback mapping");
+#else
+        line("PASS: SMP fixture abandons live image and readback mapping");
+#endif
+        return 0; // stage-three worker later closes descriptor with all these resources live
+    }
     vkDestroyImage(device, image, NULL);
     vkDestroyImage(device, image, NULL);
     CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);

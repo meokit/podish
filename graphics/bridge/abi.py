@@ -71,6 +71,22 @@ VULKAN = (
     ("vkCmdPipelineBarrier", 44, 10, "borrow", "device"),
     ("vkCmdClearColorImage", 45, 6, "borrow", "device"),
     ("vkCmdCopyImageToBuffer", 46, 6, "borrow", "device"),
+    ("vkCreateImageView", 47, 4, "borrow", "device"),
+    ("vkDestroyImageView", 48, 3, "borrow", "device"),
+    ("vkCreateShaderModule", 49, 4, "borrow", "device"),
+    ("vkDestroyShaderModule", 50, 3, "borrow", "device"),
+    ("vkCreateRenderPass", 51, 4, "borrow", "device"),
+    ("vkDestroyRenderPass", 52, 3, "borrow", "device"),
+    ("vkCreateFramebuffer", 53, 4, "borrow", "device"),
+    ("vkDestroyFramebuffer", 54, 3, "borrow", "device"),
+    ("vkCreatePipelineLayout", 55, 4, "borrow", "device"),
+    ("vkDestroyPipelineLayout", 56, 3, "borrow", "device"),
+    ("vkCreateGraphicsPipelines", 57, 6, "borrow", "device"),
+    ("vkDestroyPipeline", 58, 3, "borrow", "device"),
+    ("vkCmdBeginRenderPass", 59, 3, "borrow", "device"),
+    ("vkCmdEndRenderPass", 60, 1, "borrow", "device"),
+    ("vkCmdBindPipeline", 61, 3, "borrow", "device"),
+    ("vkCmdDraw", 62, 5, "borrow", "device"),
 )
 
 # Additive pointer-return operations. The legacy 135/266 copy-out commands

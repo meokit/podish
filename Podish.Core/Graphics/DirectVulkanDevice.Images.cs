@@ -29,7 +29,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly uint InitialLayout = initialLayout;
         internal readonly bool InitialDefined = initialDefined;
         internal uint Layout = initialLayout;
-        internal bool Defined = initialDefined;
+        internal bool Defined = initialDefined, Rendered;
     }
 
     private sealed partial class Device
@@ -126,7 +126,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.DestroyImage:
                 if (f[3] != 0) return InitializationFailed;
                 if (f[2] == 0) return Success;
-                if (!d.Images.Remove(f[2], out var removed)) return InitializationFailed;
+                if (ReferencedByGraphics(d, f[2]) || !d.Images.Remove(f[2], out var removed)) return InitializationFailed;
                 foreach (var command in d.Commands.Values)
                     foreach (var use in command.UsedImages)
                         if (use.Token == f[2]) command.State = CommandState.Invalid;
@@ -141,7 +141,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.BindImageMemory:
                 return d.Lost ? DeviceLost : BindImage(d, f[2], f[3], f[4]);
             default:
-                return InitializationFailed;
+                return DispatchGraphics(s, d, task, f);
         }
     }
 
@@ -255,7 +255,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdPipelineBarrier: return ImageBarrier(d, c, task, f);
             case DirectVulkanOperation.CmdClearColorImage: return ClearColor(d, c, task, f);
             case DirectVulkanOperation.CmdCopyImageToBuffer: return CopyImage(d, c, task, f);
-            default: return InitializationFailed;
+            default: return DispatchGraphicsCommand(d, c, task, f);
         }
     }
 
