@@ -119,7 +119,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal uint ActiveSubpass, SubpassContents;
         internal ulong ExecutedSecondaryToken;
         internal CommandBuffer? ExecutedSecondary;
-        internal ImageUse? ActiveImage;
+        internal readonly ActiveColor[] ActiveColors = new ActiveColor[DirectVulkanPhysicalProfile.ColorAttachmentCap];
+        internal int ActiveColorCount;
         internal CommandState State;
         internal bool NativeRecording, OneTime, DeferredTransferOnly, ActiveRenderPass2;
     }
@@ -262,7 +263,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.ActiveRenderPass2 = false; command.Rendering = null;
         command.ActiveSubpass = command.SubpassContents = 0;
         command.ExecutedSecondaryToken = 0; command.ExecutedSecondary = null;
-        command.ActiveImage = null;
+        Array.Clear(command.ActiveColors); command.ActiveColorCount = 0;
         command.State = CommandState.Initial;
         command.NativeRecording = false;
         command.OneTime = false;
@@ -449,7 +450,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             passToken = U64(inheritance, 16); frameToken = U64(inheritance, 32); subpass = U32(inheritance, 24);
             if (!Header(inheritance, 41) || U32(inheritance, 40) != 0 || U32(inheritance, 44) != 0 ||
                 U32(inheritance, 48) != 0 ||
-                !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass) || pass.HasDepth || pass.ViewMask != 0 || subpass >= pass.SubpassCount ||
+                !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass) || pass.ColorCount != 1 || pass.HasDepth || pass.ViewMask != 0 || subpass >= pass.SubpassCount ||
                 !GetGraphics(d, frameToken, GraphicsKind.Framebuffer, out var frame) || frame.ParentA != passToken ||
                 !GetGraphics(d, frame.ParentB, GraphicsKind.View, out _)) return InitializationFailed;
             viewToken = frame.ParentB;

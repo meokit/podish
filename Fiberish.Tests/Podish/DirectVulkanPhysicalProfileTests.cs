@@ -12,13 +12,14 @@ public sealed class DirectVulkanPhysicalProfileTests
         BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);
 
     internal static DirectVulkanPhysicalProfile Profile(uint nativeCount = 4096, ulong allocationSize = 1UL << 30,
-        uint nativeSide = 4096, uint nativeLayers = 256, uint slots = 1024, ulong heapSize = 1UL << 30)
+        uint nativeSide = 4096, uint nativeLayers = 256, uint slots = 1024, ulong heapSize = 1UL << 30,
+        uint colors = 8, uint fragmentOutputs = 8, uint combinedOutputs = 4096)
     {
         Span<byte> properties = stackalloc byte[824], memory = stackalloc byte[520];
         properties.Clear(); memory.Clear();
         Put(properties, 0, (1u << 22) | (1u << 12));
         foreach (int offset in new[] {300, 576, 580, 660, 664}) Put(properties, offset, nativeSide);
-        Put(properties, 360, 32); Put(properties, 312, nativeLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
+        Put(properties, 360, 32); Put(properties, 500, fragmentOutputs); Put(properties, 508, combinedOutputs); Put(properties, 688, colors); Put(properties, 312, nativeLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
         Put(properties, 316, uint.MaxValue); Put(properties, 320, uint.MaxValue); Put(properties, 324, uint.MaxValue);
         Put(memory, 0, 1); Put(memory, 4, 7); Put(memory, 260, 1);
         BinaryPrimitives.WriteUInt64LittleEndian(memory[264..], heapSize);
@@ -37,6 +38,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(16u, profile.ArrayLayers);
         Assert.Equal(1024u, profile.DescriptorSlots);
         Assert.Equal(4u, profile.DescriptorSets);
+        Assert.Equal(2u, profile.ColorAttachments);
         Assert.Equal(32UL * 1024 * 1024, profile.AllocationBytes);
         Assert.Equal(16UL * 1024 * 1024, profile.BufferBytes);
         Assert.Equal(256u, Get(profile.GuestProperties, 332));
@@ -61,6 +63,18 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(profile.AllocationBytes, profile.BufferBytes);
         Assert.Equal(profile.ImageSide, Get(profile.GuestProperties, 300));
         Assert.Equal(profile.ArrayLayers, Get(profile.GuestProperties, 312));
+    }
+
+    [Theory]
+    [InlineData(1u, 8u, 8u)]
+    [InlineData(8u, 1u, 8u)]
+    [InlineData(8u, 8u, 1u)]
+    public void ColorAttachmentsIntersectAllNativeOutputLimits(uint colors, uint fragmentOutputs, uint combinedOutputs)
+    {
+        var profile = Profile(colors: colors, fragmentOutputs: fragmentOutputs, combinedOutputs: combinedOutputs);
+        Assert.Equal(1u, profile.ColorAttachments);
+        Assert.Equal(1u, Get(profile.GuestProperties, 688));
+        Assert.Equal(1u, Get(profile.GuestProperties, 500));
     }
 
     [Fact]

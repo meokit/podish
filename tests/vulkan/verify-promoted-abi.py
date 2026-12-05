@@ -185,6 +185,8 @@ for name, member, offset in [
     ("VkPhysicalDeviceProperties", "limits.maxFramebufferHeight", 664),
     ("VkPhysicalDeviceProperties", "limits.maxFramebufferLayers", 668),
     ("VkPhysicalDeviceProperties", "limits.maxColorAttachments", 688),
+    ("VkPhysicalDeviceProperties", "limits.maxFragmentOutputAttachments", 500),
+    ("VkPhysicalDeviceProperties", "limits.maxFragmentCombinedOutputResources", 508),
     ("VkPhysicalDeviceFeatures2", "features", 16), ("VkPhysicalDeviceProperties2", "properties", 16),
     ("VkPhysicalDeviceMemoryProperties2", "memoryProperties", 16), ("VkQueueFamilyProperties2", "queueFamilyProperties", 16),
     ("VkFormatProperties2", "formatProperties", 16), ("VkImageFormatProperties2", "imageFormatProperties", 16),

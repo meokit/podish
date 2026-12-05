@@ -23,7 +23,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, bool VertexInput, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, bool VertexInput, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask);
 
     private readonly nint _library, _context10, _context11, _relaxedLayoutOptions;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic, _destroyOptions;
@@ -474,7 +474,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     foreach (byte c in text[..length]) if (c < 0x21 || c > 0x7e) return false;
                     _model = w[1]; _entryId = w[2]; _entry = text[..(length + 1)].ToArray();
                     _interface = w[(3 + (length + 4) / 4)..].ToArray();
-                    return _interface.Length <= 8;
+                    return _interface.Length <= 16;
                 case Op.ExecutionMode:
                     if (_originUpperLeft || _localSizeOne) return false;
                     if (w[2] == OriginUpperLeft) _originUpperLeft = true;
@@ -709,7 +709,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 var t = _types[id];
                 if (t.Kind is Op.TypeArray or Op.TypeStruct && StorageBytes(id) == 0) return null;
             }
-            int storage = 0, positions = 0, fragmentOutputs = 0, vertexInputs = 0, vertexBuiltins = 0;
+            int storage = 0, positions = 0, vertexInputs = 0, vertexBuiltins = 0;
+            uint fragmentOutputs = 0;
             var uniforms = new List<UniformRequirement>();
             var storages = new List<StorageRequirement>();
             var opaqueAddresses = new Dictionary<uint, DescriptorAddress>();
@@ -847,8 +848,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 }
                 else
                 {
-                    if (decoration.Kind != Location || decoration.Value != 0 || !Float4(pointer.A)) return null;
-                    fragmentOutputs++;
+                    if (decoration.Kind != Location || decoration.Value >= DirectVulkanPhysicalProfile.ColorAttachmentCap ||
+                        !Float4(pointer.A) || (fragmentOutputs & (1u << (int)decoration.Value)) != 0) return null;
+                    fragmentOutputs |= 1u << (int)decoration.Value;
                 }
             }
             var samples = new List<SampleRequirement>();
@@ -870,9 +872,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             // varyings or fragment depth/sample output. The attribute profile
             // has no builtin vertex/instance index (separate procedural profile).
             if (vertexInputs > 1 || vertexInputs != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
-            return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs == 1 ||
+            return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs != 0 && (fragmentOutputs & (fragmentOutputs + 1)) == 0 ||
                 _model == Compute && storageWrites
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), vertexInputs == 1, storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero) : null;
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), vertexInputs == 1, storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs) : null;
         }
     }
 }

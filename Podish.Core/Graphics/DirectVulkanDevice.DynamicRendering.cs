@@ -62,16 +62,20 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     // No synthetic guest/native render-pass or framebuffer handles.
-    private sealed record DynamicScope(uint Width, uint Height, uint Samples, uint ViewMask, bool HasDepth, bool ColorStored, ImageUse? ColorResolve);
+    private sealed record DynamicScope(uint Width, uint Height, uint Samples, uint ViewMask, bool HasDepth);
 
-    private static bool ReadDynamicPipeline(Device d, FiberTask task, ulong address, Span<byte> node,
-        out uint viewMask, out bool hasDepth)
+    private static bool ReadDynamicPipeline(Device d, FiberTask task, ulong address, Span<byte> node, Span<uint> formats,
+        out uint viewMask, out bool hasDepth, out uint colorCount)
     {
-        viewMask = 0; hasDepth = false;
+        viewMask = colorCount = 0; hasDepth = false;
         if (!d.DynamicRenderingEnabled || !ReadPromotedInput(task, address, DirectVulkanStruct.PipelineRenderingCreateInfo, node) ||
-            U32(node, 20) != 1 || ReadCount(task, U64(node, 24)) != Rgba8 ||
+            U32(node, 20) == 0 || U32(node, 20) > d.Profile.ColorAttachments ||
             U32(node, 32) != U32(node, 36) || U32(node, 32) is not (0 or DepthStencil)) return false;
         viewMask = U32(node, 16); hasDepth = U32(node, 32) == DepthStencil;
+        colorCount = U32(node, 20);
+        if (colorCount > 1 && viewMask != 0) return false;
+        Read(task, U64(node, 24), System.Runtime.InteropServices.MemoryMarshal.AsBytes(formats[..(int)colorCount]));
+        foreach (uint format in formats[..(int)colorCount]) if (format != Rgba8) return false;
         return ValidRenderPassViews(d, [viewMask], [], [], out _);
     }
 
@@ -126,33 +130,50 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int BeginDynamicRender(Device d, CommandBuffer c, FiberTask task, ulong address)
     {
         if (!d.DynamicRenderingEnabled || !CanGraphicsRecord(d, c) || c.Level != 0 || c.InRenderScope) return Poison(c);
-        Span<byte> root = stackalloc byte[72], color = stackalloc byte[72], depth = stackalloc byte[72], stencil = stackalloc byte[72];
+        Span<byte> root = stackalloc byte[72], depth = stackalloc byte[72], stencil = stackalloc byte[72];
         if (!ReadChainedInput(task, address, DirectVulkanStruct.RenderingInfo, root) ||
             U32(root, 16) != 0 || U32(root, 20) != 0 || U32(root, 24) != 0 || U32(root, 36) != 1 ||
-            U32(root, 44) != 1 || (U64(root, 56) == 0) != (U64(root, 64) == 0)) return Poison(c);
-        uint width = U32(root, 28), height = U32(root, 32), mask = U32(root, 40);
+            U32(root, 44) == 0 || U32(root, 44) > d.Profile.ColorAttachments || (U64(root, 56) == 0) != (U64(root, 64) == 0)) return Poison(c);
+        uint width = U32(root, 28), height = U32(root, 32), mask = U32(root, 40), colorCount = U32(root, 44);
+        if (colorCount > 1 && mask != 0) return Poison(c);
+        Span<byte> colors = stackalloc byte[(int)colorCount * 72];
         if (width > d.Profile.FramebufferWidth || height > d.Profile.FramebufferHeight) return Poison(c);
         Span<byte> group = stackalloc byte[32], groupRect = stackalloc byte[16];
         bool hasGroup = U64(root, 8) != 0;
         if (hasGroup && !ReadGroupRenderBegin(d, task, U64(root, 8), group, groupRect, width, height)) return Poison(c);
-        if (!ValidRenderPassViews(d, [mask], [], [], out _) ||
-            !ReadRenderingView(d, task, U64(root, 48), color, width, height, mask, Rgba8, out var colorView, out var colorImage) ||
-            U32(color, 24) != ColorLayout || U32(color, 44) > 1 || U32(color, 48) > 1 ||
-            U32(color, 44) == 1 && !ColorValue(color[52..68])) return Poison(c);
-        bool colorLoad = U32(color, 44) == 0, colorStored = U32(color, 48) == 0;
-        ulong colorToken = U64(color, 16);
-        var colorUse = UseImage(d, c, colorImage, colorView.ParentA, ColorLayout);
-        if (colorUse == null || colorUse.Rendered || colorLoad && !colorUse.Defined) return Poison(c);
-        if (U32(color, 28) is not (0 or 2) ||
-            !ReadRenderingResolve(d, c, color, colorImage, colorView.ParentA, mask, ColorLayout, out var colorResolve))
-            return Poison(c);
-        if (colorResolve != null) colorResolve.Rendered = true;
+        if (!ValidRenderPassViews(d, [mask], [], [], out _)) return Poison(c);
+        uint samples = 0;
+        for (int i = 0; i < colorCount; i++)
+        {
+            var color = colors.Slice(i * 72, 72);
+            if (!ReadRenderingView(d, task, GuestOffset(U64(root, 48), (ulong)i * 72), color, width, height, mask, Rgba8,
+                    out var colorView, out var colorImage) ||
+                U32(color, 24) != ColorLayout || U32(color, 44) > 1 || U32(color, 48) > 1 ||
+                U32(color, 44) == 1 && !ColorValue(color[52..68]) ||
+                colorCount > 1 && (colorImage.Samples != 1 || U32(color, 28) != 0)) return Poison(c);
+            if (i == 0) samples = colorImage.Samples;
+            else if (samples != colorImage.Samples) return Poison(c);
+            bool load = U32(color, 44) == 0, stored = U32(color, 48) == 0;
+            ulong token = U64(color, 16);
+            var use = UseImage(d, c, colorImage, colorView.ParentA, ColorLayout);
+            if (use == null || use.Rendered || load && !use.Defined) return Poison(c);
+            use.Rendered = true;
+            if (U32(color, 28) is not (0 or 2) ||
+                !ReadRenderingResolve(d, c, color, colorImage, colorView.ParentA, mask, ColorLayout, out var resolve))
+                return Poison(c);
+            if (resolve != null) resolve.Rendered = true;
+            c.ActiveColors[i] = new(use, ColorLayout, stored, resolve);
+            UseGraphics(c, token);
+            Put64(color, 16, colorView.Handle);
+            if (load) color[52..].Clear();
+        }
+        c.ActiveColorCount = (int)colorCount;
         bool hasDepth = U64(root, 56) != 0;
         if (hasDepth)
         {
             if (!ReadRenderingView(d, task, U64(root, 56), depth, width, height, mask, DepthStencil, out var depthView, out var depthImage) ||
                 !ReadRenderingView(d, task, U64(root, 64), stencil, width, height, mask, DepthStencil, out _, out _) ||
-                U64(depth, 16) != U64(stencil, 16) || depthImage.Samples != colorImage.Samples ||
+                U64(depth, 16) != U64(stencil, 16) || depthImage.Samples != samples ||
                 U32(depth, 24) != DepthLayout || U32(stencil, 24) != DepthLayout ||
                 U32(depth, 44) != 0 || U32(depth, 48) != 0 || U32(stencil, 44) != 0 || U32(stencil, 48) != 0) return Poison(c);
             var depthUse = UseImage(d, c, depthImage, depthView.ParentA, DepthLayout);
@@ -172,18 +193,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             Put64(depth, 16, depthView.Handle); Put64(stencil, 16, depthView.Handle);
             depth[52..].Clear(); stencil[52..].Clear();
         }
-        Put64(color, 16, colorView.Handle);
-        if (colorLoad) color[52..].Clear();
-        fixed (byte* r = root, col = color, ds = depth, st = stencil, g = group, rect = groupRect)
+        fixed (byte* r = root, col = colors, ds = depth, st = stencil, g = group, rect = groupRect)
         {
             Put64(root, 8, 0);
             if (hasGroup) { PutPointer(group, 24, U32(group, 20) == 0 ? null : rect); PutPointer(root, 8, g); }
             PutPointer(root, 48, col); PutPointer(root, 56, hasDepth ? ds : null); PutPointer(root, 64, hasDepth ? st : null);
             ((delegate* unmanaged<nint, void*, void>)d.BeginRendering)(c.Handle, r);
         }
-        colorUse.Rendered = true;
-        UseGraphics(c, colorToken); c.ActiveImage = colorUse;
-        c.Rendering = new(width, height, colorImage.Samples, mask, hasDepth, colorStored, colorResolve);
+        c.Rendering = new(width, height, samples, mask, hasDepth);
         c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }
@@ -191,13 +208,10 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int EndDynamicRender(Device d, CommandBuffer c)
     {
         if (!d.DynamicRenderingEnabled || !CanGraphicsRecord(d, c) || c.Rendering is not { } scope ||
-            c.ActiveImage == null || c.ActiveQuery != 0) return Poison(c);
+            c.ActiveColorCount == 0 || c.ActiveQuery != 0) return Poison(c);
         ((delegate* unmanaged<nint, void>)d.EndRendering)(c.Handle);
-        uint layers = d.Images[c.ActiveImage.Token].Layers;
-        c.ActiveImage.Defined = scope.ColorStored && (scope.ViewMask == 0 || FullViewMaskCovered(layers, scope.ViewMask) || c.ActiveImage.Defined);
-        if (scope.ColorResolve is { } resolved)
-            resolved.Defined = scope.ViewMask == 0 || FullViewMaskCovered(layers, scope.ViewMask) || resolved.Defined;
-        c.Rendering = null; c.ActiveImage = null; c.BoundPipeline = 0; c.ImageOperations++;
+        EndColorScope(d, c, scope.ViewMask);
+        c.Rendering = null; c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }
 }

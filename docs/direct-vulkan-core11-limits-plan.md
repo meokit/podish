@@ -493,3 +493,43 @@ same native command samples the earlier attachment, verifying 288
 magenta pixels and 736 blue background pixels. This tests the valid
 attachment-to-sampling dependency without permitting simultaneous
 attachment feedback.
+
+### Multiple native color attachments: first two-output slice
+
+The immutable profile clamps maxColorAttachments and
+maxFragmentOutputAttachments to the minimum of the actual native
+color/output/combined-output limits and the verified profile cap.
+Native KosmicKrisp reports 8 color attachments, 8 fragment outputs,
+1,048,576 combined output resources. The first guest cap is two.
+Synthetic lower-native-limit tests check all three independent gates;
+actual shader creation also checks the device's output limit.
+
+RenderPass and RenderPass2 normalize the same ordered color attachment
+metadata array, followed by optional depth/stencil and the existing
+single-color optional depth resolve. Framebuffers retain every typed
+view identity and reject duplicate underlying color images. Dynamic
+Rendering uses the same ActiveColor recording and end-of-scope state
+helpers, including color resolve for the prior single-color domain.
+Each attachment has independent initial/final layout, load/store and
+defined-content state; views and image uses are retained through
+synchronous GPU completion. Sampling excludes every active color/resolve
+identity, not just attachment zero. Batched CmdClearAttachments validates
+each distinct color index, clear value and rectangle before native
+recording. Pipeline reflection admits only contiguous float vec4 fragment
+outputs at locations 0..N-1 matching the render scope and identical
+blend attachment states (independentBlend remains disabled).
+
+Multi-color paths are single-sample, single subpass, non-multiview,
+ordinary owned attachments, optional existing depth/stencil, no
+PGR1, multiple-color resolves or secondary commands. Old single-color
+paths preserve multiview, depth resolve, PGR1 and secondary semantics.
+No async graphics support or core version promotion is attempted.
+
+The two-color actual Bionic GPU fixture exercises legacy RenderPass,
+RenderPass2 and Dynamic Rendering with distinct per-slot CLEAR vs LOAD,
+a native depth/stencil attachment and test, a batch of per-color 4×4
+clear rectangles, and a real two-output SPIR-V triangle. Each color
+attachment independently verifies 288 correct shader pixels, 16
+clear-rectangle pixels and 720 background pixels. Token and stock
+SMP loader pass all three scopes. Budgets and per-device object quotas
+remain unchanged.

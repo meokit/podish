@@ -209,7 +209,8 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxFramebufferWidth | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferHeight | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferLayers | 256 | 2048 | 1 | BLOCKER | whole-array framebuffer profile |
-| limits.maxColorAttachments | 4 | 8 | 1 | BLOCKER | attachment profile |
+| limits.maxColorAttachments | 4 | 8 | 2 | BLOCKER | attachment profile |
+| limits.maxFragmentOutputAttachments | 4 | 8 | 2 | BLOCKER | fragment output profile |
 | limits.maxPushConstantsSize | 128 | 256 | 128 | PASS | PhysicalProfile.PushBytes |
 | core11Properties.maxPerSetDescriptors | 1024 | 4294967295 | 1024 | PASS | PhysicalProfile.DescriptorSlots |
 | core11Properties.maxMemoryAllocationSize | 1073741824 | 41747087360 | 33554432 | BLOCKER | PhysicalProfile.AllocationBytes |
@@ -270,7 +271,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxGeometryOutputVertices | 1024 | UNVERIFIED: native value is not evidence of guest support |
 | maxGeometryTotalOutputComponents | 1024 | UNVERIFIED: native value is not evidence of guest support |
 | maxFragmentInputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
-| maxFragmentOutputAttachments | 8 | UNVERIFIED: native value is not evidence of guest support |
+| maxFragmentOutputAttachments | 8 | minimum 4, implemented cap 2 |
 | maxFragmentDualSrcAttachments | 1 | UNVERIFIED: native value is not evidence of guest support |
 | maxFragmentCombinedOutputResources | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxComputeSharedMemorySize | 32768 | UNVERIFIED: native value is not evidence of guest support |
@@ -306,7 +307,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | framebufferDepthSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
 | framebufferStencilSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
 | framebufferNoAttachmentsSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
-| maxColorAttachments | 8 | minimum 4, implemented cap 1 |
+| maxColorAttachments | 8 | minimum 4, implemented cap 2 |
 | sampledImageColorSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
 | sampledImageIntegerSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
 | sampledImageDepthSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |

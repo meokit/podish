@@ -5,6 +5,9 @@
 // unmodified Android loader. The loader itself owns dispatch-word setup.
 #ifdef PODISH_VK_STOCK_DRAW
 #include "android-stock-draw-probe.h"
+#ifdef PODISH_VK_STOCK_PROMOTED
+#include "mrt-probe.h"
+#endif
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
 #include "array-image-probe.h"
@@ -646,6 +649,8 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 8, 32) == 0);
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 9, 32) == 0);
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 10, 32) == 0);
+    for (unsigned mode = 0; mode < 3; ++mode)
+        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode) == 0);
 #endif
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED

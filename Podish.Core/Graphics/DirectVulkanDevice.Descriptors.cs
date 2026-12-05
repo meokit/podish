@@ -632,8 +632,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             // as uploads and attachment writes. A current attachment is in
             // Color/Depth layout, so it cannot be sampled through this path.
             var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout, view.ViewSubresource);
-            if (use == null || !use.Defined || ReferenceEquals(c.ActiveImage, use) ||
-                ReferenceEquals(c.Rendering?.ColorResolve, use)) return false;
+            if (use == null || !use.Defined || ActiveColorImage(c, use)) return false;
             UseGraphics(c, imageRef.A); UseGraphics(c, samplerToken);
         }
         return true;

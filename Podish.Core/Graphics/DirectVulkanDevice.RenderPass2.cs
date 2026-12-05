@@ -72,11 +72,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!ReadPromotedInput(task, address, DirectVulkanStruct.RenderPassCreateInfo2, info) || U32(info, 16) != 0)
             return InitializationFailed;
         uint ac = U32(info, 20), sc = U32(info, 32), dc = U32(info, 48), cc = U32(info, 64);
-        bool hasDepth = ac >= 2, hasResolve = ac == 3;
-        if (ac is not (1 or 2 or 3) || hasResolve && d.DepthResolveCapability.Path == NativeDepthResolvePath.None || sc is 0 or > 2 || hasDepth && sc != 1 ||
+        if (ac == 0 || ac > d.Profile.ColorAttachments + 2 || sc is 0 or > 2 ||
             dc != sc - 1 && !(sc == 1 && dc == 1) || cc > DirectVulkanCapabilityPolicy.MultiviewMinimumViews) return InitializationFailed;
         Span<byte> attachment = stackalloc byte[(int)ac * 56], canonical = stackalloc byte[(int)ac * 36],
-            subpass = stackalloc byte[(int)sc * 88], colorReferences = stackalloc byte[(int)sc * 32],
+            subpass = stackalloc byte[(int)sc * 88], colorReferences = stackalloc byte[(int)sc * (int)DirectVulkanPhysicalProfile.ColorAttachmentCap * 32],
             depthReference = stackalloc byte[32], resolveReference = stackalloc byte[32], resolve = stackalloc byte[32], dependency = stackalloc byte[48];
         Span<uint> masks = stackalloc uint[(int)sc], correlations = stackalloc uint[(int)cc];
         Span<int> offsets = stackalloc int[(int)dc];
@@ -87,27 +86,31 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return InitializationFailed;
             a.Slice(16, 36).CopyTo(canonical.Slice(i * 36, 36));
         }
+        if ((U64(info, 40) & 7) != 0) return InitializationFailed;
+        Read(task, U64(info, 40), subpass);
+        uint colorCount = U32(subpass, 40);
+        if (!AttachmentShape(d, ac, colorCount, sc, true, out bool hasDepth, out bool hasResolve)) return InitializationFailed;
         for (int i = 0; i < sc; i++)
         {
             var sub = subpass.Slice(i * 88, 88);
-            if ((U64(info, 40) & 7) != 0) return InitializationFailed;
-            Read(task, GuestOffset(U64(info, 40), (ulong)i * 88), sub);
             if (U32(sub, 0) != 1000109002 || (U64(sub, 8) != 0) != hasResolve ||
-                U32(sub, 16) != 0 || U32(sub, 20) != 0 || U32(sub, 28) != 0 || U32(sub, 40) != 1 ||
+                U32(sub, 16) != 0 || U32(sub, 20) != 0 || U32(sub, 28) != 0 || U32(sub, 40) != colorCount ||
                 U64(sub, 56) != 0 || (U64(sub, 64) != 0) != hasDepth || U32(sub, 72) != 0)
                 return InitializationFailed;
             masks[i] = U32(sub, 24);
-            if (!ReadAttachmentReference2(task, U64(sub, 48), colorReferences.Slice(i * 32, 32), 0, ColorLayout, 1))
-                return InitializationFailed;
+            for (uint color = 0; color < colorCount; color++)
+                if (!ReadAttachmentReference2(task, GuestOffset(U64(sub, 48), color * 32u),
+                    colorReferences.Slice((i * (int)colorCount + (int)color) * 32, 32), color, ColorLayout, 1))
+                    return InitializationFailed;
             // Depth layout is read from the canonical attachment and then
             // verified by the shared semantic validator below.
-            if (hasDepth && !ReadAttachmentReference2(task, U64(sub, 64), depthReference, 1, U32(canonical, 36 + 28), 6))
+            if (hasDepth && !ReadAttachmentReference2(task, U64(sub, 64), depthReference, colorCount, U32(canonical, (int)colorCount * 36 + 28), 6))
                 return InitializationFailed;
             if (hasResolve && (!ReadPromotedInput(task, U64(sub, 8), DirectVulkanStruct.SubpassDescriptionDepthStencilResolve, resolve) ||
                 !d.DepthResolveCapability.Supports(U32(resolve, 16), U32(resolve, 20)) ||
-                !ReadAttachmentReference2(task, U64(resolve, 24), resolveReference, 2, DepthLayout, 6)))
+                !ReadAttachmentReference2(task, U64(resolve, 24), resolveReference, colorCount + 1, DepthLayout, 6)))
                 return InitializationFailed;
-            InitHeader(sub, 1000109002); Put32(sub, 24, masks[i]); Put32(sub, 40, 1);
+            InitHeader(sub, 1000109002); Put32(sub, 24, masks[i]); Put32(sub, 40, colorCount);
         }
         if (dc != 0)
         {
@@ -119,22 +122,22 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!ValidRenderPassViews(d, masks, offsets, correlations, out uint viewMask) ||
             dc != 0 && !ValidateRenderPassDependency(d, dependency.Slice(16, 28), sc, viewMask))
             return InitializationFailed;
-        int validated = ValidateRenderPassAttachments(d, canonical, ac, sc, viewMask, out var metadata);
+        int validated = ValidateRenderPassAttachments(d, canonical, ac, colorCount, sc, viewMask, true, out var metadata);
         if (validated != Success) return validated;
         for (int i = 0; i < ac; i++) canonical.Slice(i * 36, 36).CopyTo(attachment.Slice(i * 56 + 16, 36));
         InitHeader(info, 1000109004); Put32(info, 20, ac); Put32(info, 32, sc); Put32(info, 48, dc); Put32(info, 64, cc);
         fixed (byte* ptr = info, att = attachment, sub = subpass, rf = colorReferences, depth = depthReference, rr = resolveReference, res = resolve, dep = dependency)
         fixed (uint* corr = correlations)
         {
-            for (int i = 0; i < sc; i++) PutPointer(subpass.Slice(i * 88, 88), 48, rf + i * 32);
+            for (int i = 0; i < sc; i++) PutPointer(subpass.Slice(i * 88, 88), 48, rf + i * (int)colorCount * 32);
             if (hasDepth) PutPointer(subpass, 64, depth);
             if (hasResolve) { PutPointer(resolve, 24, rr); PutPointer(subpass, 8, res); }
             PutPointer(info, 24, att); PutPointer(info, 40, sub);
             PutPointer(info, 56, dc == 0 ? null : dep); PutPointer(info, 72, cc == 0 ? null : corr);
             return CreateGraphicsObject(s, d, task, output, GraphicsKind.RenderPass, d.CreateRenderPass2, ptr,
-                subpassCount: sc, samples: metadata.Samples, hasDepth: metadata.HasDepth, colorStored: metadata.Stored,
-                colorInitial: metadata.Initial, colorFinal: metadata.Final, colorLoad: metadata.Load,
-                depthAttachmentLayout: metadata.DepthLayout, viewMask: viewMask, hasDepthResolve: hasResolve);
+                subpassCount: sc, samples: metadata.Samples, hasDepth: metadata.HasDepth,
+                depthAttachmentLayout: metadata.DepthLayout, viewMask: viewMask, hasDepthResolve: hasResolve,
+                colors: metadata.Colors, colorCount: colorCount);
         }
     }
 

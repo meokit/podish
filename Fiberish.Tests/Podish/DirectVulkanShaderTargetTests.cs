@@ -10,6 +10,32 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsContiguousFragmentOutputs()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("MrtShaderFixtures")!);
+        var modules = Regex.Matches(source.ReadToEnd(), @"static const uint32_t mrt_(\d+)_frag\[\] = \{([^}]+)\};");
+        Assert.Equal(3, modules.Count);
+        foreach (Match module in modules)
+        {
+            int count = int.Parse(module.Groups[1].Value);
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false,
+                ShaderTarget.Vulkan10, false, out var shader);
+            if (count > DirectVulkanPhysicalProfile.ColorAttachmentCap) Assert.Equal(-8, rc);
+            else
+            {
+                Assert.Equal(0, rc);
+                Assert.Equal((1u << count) - 1, shader!.FragmentOutputMask);
+            }
+        }
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsCombinedAndSeparateSampling()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

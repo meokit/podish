@@ -105,7 +105,8 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
           properties.properties.limits.maxFramebufferWidth == 2048 &&
           properties.properties.limits.maxFramebufferHeight == 2048 &&
           properties.properties.limits.maxFramebufferLayers == 1 &&
-          properties.properties.limits.maxColorAttachments == 1 &&
+          properties.properties.limits.maxColorAttachments == 2 &&
+          properties.properties.limits.maxFragmentOutputAttachments == 2 &&
           properties.properties.limits.maxBoundDescriptorSets == 4 &&
           properties.properties.limits.maxPushConstantsSize <= 128 && properties.properties.limits.maxViewports == 1);
     CHECK(properties.properties.limits.maxStorageBufferRange <= 16u * 1024u * 1024u &&

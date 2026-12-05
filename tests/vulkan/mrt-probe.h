@@ -1,0 +1,463 @@
+// Actual multiple color attachment graphics, per-slot LOAD/CLEAR and
+// batch CmdClearAttachments; all three native render-scope ABIs.
+#include "shaders/mrt-spirv.h"
+#include <stdbool.h>
+static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
+                     unsigned count, unsigned mode) {
+    LOAD(vkGetPhysicalDeviceMemoryProperties);
+    LOAD(vkGetPhysicalDeviceProperties);
+    LOAD(vkGetDeviceProcAddr);
+    LOAD(vkCreateImage);
+    LOAD(vkDestroyImage);
+    LOAD(vkGetImageMemoryRequirements);
+    LOAD(vkAllocateMemory);
+    LOAD(vkFreeMemory);
+    LOAD(vkBindImageMemory);
+    LOAD(vkCreateImageView);
+    LOAD(vkDestroyImageView);
+    LOAD(vkCreateRenderPass);
+    LOAD(vkDestroyRenderPass);
+    LOAD(vkCreateFramebuffer);
+    LOAD(vkDestroyFramebuffer);
+    LOAD(vkCreatePipelineLayout);
+    LOAD(vkDestroyPipelineLayout);
+    LOAD(vkCreateShaderModule);
+    LOAD(vkDestroyShaderModule);
+    LOAD(vkCreateGraphicsPipelines);
+    LOAD(vkDestroyPipeline);
+    LOAD(vkAllocateCommandBuffers);
+    LOAD(vkFreeCommandBuffers);
+    LOAD(vkBeginCommandBuffer);
+    LOAD(vkEndCommandBuffer);
+    LOAD(vkCmdPipelineBarrier);
+    LOAD(vkCmdClearColorImage);
+    LOAD(vkCmdClearDepthStencilImage);
+    LOAD(vkCmdClearAttachments);
+    LOAD(vkCmdBeginRenderPass);
+    LOAD(vkCmdEndRenderPass);
+    LOAD(vkCmdBindPipeline);
+    LOAD(vkCmdDraw);
+    LOAD(vkCmdCopyImageToBuffer);
+    LOAD(vkQueueSubmit);
+    LOAD(vkQueueWaitIdle);
+    LOAD(vkMapMemory);
+    LOAD(vkUnmapMemory);
+    LOAD(vkInvalidateMappedMemoryRanges);
+    LOAD(vkCreateBuffer);
+    LOAD(vkDestroyBuffer);
+    LOAD(vkGetBufferMemoryRequirements);
+    LOAD(vkBindBufferMemory);
+    PFN_vkCreateRenderPass2KHR create2 =
+        (PFN_vkCreateRenderPass2KHR)vkGetDeviceProcAddr(device, "vkCreateRenderPass2KHR");
+    PFN_vkCmdBeginRenderPass2KHR begin2 =
+        (PFN_vkCmdBeginRenderPass2KHR)vkGetDeviceProcAddr(device, "vkCmdBeginRenderPass2KHR");
+    PFN_vkCmdEndRenderPass2KHR end2 = (PFN_vkCmdEndRenderPass2KHR)vkGetDeviceProcAddr(device, "vkCmdEndRenderPass2KHR");
+    PFN_vkCmdBeginRenderingKHR beginDynamic =
+        (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR");
+    PFN_vkCmdEndRenderingKHR endDynamic = (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(device, "vkCmdEndRenderingKHR");
+    CHECK(create2 && begin2 && end2 && beginDynamic && endDynamic);
+    CHECK((count == 2 || count == 4 || count == 8) && mode <= 2);
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(physical, &props);
+    CHECK(props.limits.maxColorAttachments >= count && props.limits.maxFragmentOutputAttachments >= count);
+    enum { Side = 32, Pixels = Side * Side, Slice = Pixels * 4, Max = 8 };
+    const unsigned depth = count < Max, total = count + depth;
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    VkImage images[Max + 1];
+    VkDeviceMemory memories[Max + 1];
+    VkImageView views[Max + 1];
+    VkFormat formats[Max];
+    VkClearValue clear[Max];
+    VkClearAttachment rectClear[Max];
+    uint32_t background[Max], patch[Max], drawn[Max];
+    VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageSubresourceRange depthRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    for (unsigned i = 0; i < total; i++) {
+        VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = i < count ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_D32_SFLOAT_S8_UINT,
+            .extent = {Side, Side, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .usage = i < count ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                               : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        CHECK(vkCreateImage(device, &ci, NULL, &images[i]) == VK_SUCCESS);
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(device, images[i], &req);
+        uint32_t type = 0;
+        while (type < mp.memoryTypeCount &&
+               (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu)))
+            ++type;
+        CHECK(type < mp.memoryTypeCount);
+        VkMemoryAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+        CHECK(vkAllocateMemory(device, &ai, NULL, &memories[i]) == VK_SUCCESS);
+        CHECK(vkBindImageMemory(device, images[i], memories[i], 0) == VK_SUCCESS);
+        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                    .image = images[i],
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                    .format = ci.format,
+                                    .subresourceRange = i < count ? colorRange : depthRange};
+        CHECK(vkCreateImageView(device, &vi, NULL, &views[i]) == VK_SUCCESS);
+        if (i < count) {
+            formats[i] = ci.format;
+            unsigned r = 16 + 7 * i, g = 32 + i, b = 48;
+            background[i] = 0xff000000u | (b << 16) | (g << 8) | r;
+            clear[i] = (VkClearValue){.color.float32 = {r / 255.0f, g / 255.0f, b / 255.0f, 1}};
+            patch[i] = 0xff204000u | (128 + i);
+            rectClear[i] =
+                (VkClearAttachment){.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                    .colorAttachment = i,
+                                    .clearValue.color.float32 = {(128 + i) / 255.0f, 64 / 255.0f, 32 / 255.0f, 1}};
+            drawn[i] = 0xff000000u | ((i & 1) ? 255u : 0) | ((i & 2) ? 0xff00u : 0) | ((i & 4) ? 0xff0000u : 0);
+        }
+    }
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                             .size = count * Slice,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    CHECK(vkCreateBuffer(device, &bi, NULL, &buffer) == VK_SUCCESS);
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    uint32_t type = 0;
+    while (type < mp.memoryTypeCount && (!(req.memoryTypeBits & (1u << type)) ||
+                                         !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
+        ++type;
+    CHECK(type < mp.memoryTypeCount);
+    VkMemoryAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+    CHECK(vkAllocateMemory(device, &ai, NULL, &memory) == VK_SUCCESS);
+    CHECK(vkBindBufferMemory(device, buffer, memory, 0) == VK_SUCCESS);
+    VkMemoryPropertyFlags flags = mp.memoryTypes[type].propertyFlags;
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkFramebuffer frame = VK_NULL_HANDLE;
+    VkAttachmentDescription at[Max + 1] = {0};
+    VkAttachmentReference refs[Max], dr = {count, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkAttachmentDescription2 at2[Max + 1] = {0};
+    VkAttachmentReference2 refs2[Max], dr2 = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+                                              .attachment = count,
+                                              .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                              .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT};
+    VkRenderingAttachmentInfo rendering[Max], depthRendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    for (unsigned i = 0; i < total; i++) {
+        bool isColor = i < count;
+        at[i] = (VkAttachmentDescription){
+            .format = isColor ? formats[i] : VK_FORMAT_D32_SFLOAT_S8_UINT,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = isColor && !(i & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .stencilLoadOp = isColor ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .stencilStoreOp = isColor ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
+            .initialLayout = isColor && !(i & 1) ? VK_IMAGE_LAYOUT_UNDEFINED
+                             : isColor           ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                                 : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .finalLayout =
+                isColor ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        at2[i] = (VkAttachmentDescription2){.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+                                            .format = at[i].format,
+                                            .samples = at[i].samples,
+                                            .loadOp = at[i].loadOp,
+                                            .storeOp = at[i].storeOp,
+                                            .stencilLoadOp = at[i].stencilLoadOp,
+                                            .stencilStoreOp = at[i].stencilStoreOp,
+                                            .initialLayout = at[i].initialLayout,
+                                            .finalLayout = at[i].finalLayout};
+        if (isColor) {
+            refs[i] = (VkAttachmentReference){i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            refs2[i] = (VkAttachmentReference2){.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+                                                .attachment = i,
+                                                .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+            rendering[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                                       .imageView = views[i],
+                                                       .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                       .loadOp = at[i].loadOp,
+                                                       .storeOp = at[i].storeOp,
+                                                       .clearValue = clear[i]};
+        } else {
+            depthRendering.imageView = views[i];
+            depthRendering.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            depthRendering.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depthRendering.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
+    }
+    if (mode == 0) {
+        VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    .colorAttachmentCount = count,
+                                    .pColorAttachments = refs,
+                                    .pDepthStencilAttachment = depth ? &dr : NULL};
+        VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+                                     .attachmentCount = total,
+                                     .pAttachments = at,
+                                     .subpassCount = 1,
+                                     .pSubpasses = &sub};
+        CHECK(vkCreateRenderPass(device, &ci, NULL, &pass) == VK_SUCCESS);
+    } else if (mode == 1) {
+        VkSubpassDescription2 sub = {.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+                                     .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                     .colorAttachmentCount = count,
+                                     .pColorAttachments = refs2,
+                                     .pDepthStencilAttachment = depth ? &dr2 : NULL};
+        VkRenderPassCreateInfo2 ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+                                      .attachmentCount = total,
+                                      .pAttachments = at2,
+                                      .subpassCount = 1,
+                                      .pSubpasses = &sub};
+        CHECK(create2(device, &ci, NULL, &pass) == VK_SUCCESS);
+    }
+    if (mode != 2) {
+        VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                      .renderPass = pass,
+                                      .attachmentCount = total,
+                                      .pAttachments = views,
+                                      .width = Side,
+                                      .height = Side,
+                                      .layers = 1};
+        CHECK(vkCreateFramebuffer(device, &fi, NULL, &frame) == VK_SUCCESS);
+    }
+    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPipelineLayout layout;
+    CHECK(vkCreatePipelineLayout(device, &li, NULL, &layout) == VK_SUCCESS);
+    VkPipelineShaderStageCreateInfo stages[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                  .stage = VK_SHADER_STAGE_VERTEX_BIT,
+                                                  .pName = "main"},
+                                                 {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                  .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+                                                  .pName = "main"}};
+    VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                   .pCode = triangle_vert,
+                                   .codeSize = sizeof(triangle_vert)};
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
+    sm.pCode = count == 2 ? mrt_2_frag : count == 4 ? mrt_4_frag : mrt_8_frag;
+    sm.codeSize = count == 2 ? sizeof(mrt_2_frag) : count == 4 ? sizeof(mrt_4_frag) : sizeof(mrt_8_frag);
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
+    VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkViewport vp = {.width = Side, .height = Side, .maxDepth = 1};
+    VkRect2D scissor = {.extent = {Side, Side}};
+    VkPipelineViewportStateCreateInfo vpi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                             .viewportCount = 1,
+                                             .pViewports = &vp,
+                                             .scissorCount = 1,
+                                             .pScissors = &scissor};
+    VkPipelineRasterizationStateCreateInfo rsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                  .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo msi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState cba[Max] = {0};
+    for (unsigned i = 0; i < count; i++)
+        cba[i].colorWriteMask = 15;
+    VkPipelineColorBlendStateCreateInfo cbi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                               .attachmentCount = count,
+                                               .pAttachments = cba};
+    VkPipelineDepthStencilStateCreateInfo dsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                                                 .depthTestEnable = VK_TRUE,
+                                                 .depthWriteEnable = VK_TRUE,
+                                                 .depthCompareOp = VK_COMPARE_OP_LESS};
+    VkPipelineRenderingCreateInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = count,
+        .pColorAttachmentFormats = formats,
+        .depthAttachmentFormat = depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_UNDEFINED,
+        .stencilAttachmentFormat = depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_UNDEFINED};
+    VkGraphicsPipelineCreateInfo gpi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                        .pNext = mode == 2 ? &ri : NULL,
+                                        .stageCount = 2,
+                                        .pStages = stages,
+                                        .pVertexInputState = &vsi,
+                                        .pInputAssemblyState = &asi,
+                                        .pViewportState = &vpi,
+                                        .pRasterizationState = &rsi,
+                                        .pMultisampleState = &msi,
+                                        .pColorBlendState = &cbi,
+                                        .pDepthStencilState = depth ? &dsi : NULL,
+                                        .layout = layout,
+                                        .renderPass = pass,
+                                        .basePipelineIndex = -1};
+    VkPipeline pipeline;
+    CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) == VK_SUCCESS);
+    for (unsigned i = 0; i < 2; i++)
+        vkDestroyShaderModule(device, stages[i].module, NULL);
+    VkCommandBufferAllocateInfo cai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkCommandBuffer cmd;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    // Initialize LOAD colors/depth in separate bounded batches. CLEAR
+    // attachments remain undefined (or transitioned for dynamic rendering).
+    for (unsigned i = 0; i < total; i++) {
+        if (i < count && !(i & 1) && mode != 2)
+            continue;
+        CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        bool isColor = i < count, init = !isColor || (i & 1);
+        uint32_t stage = isColor
+                             ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+                             : VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        uint32_t access =
+            isColor ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                    : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        VkImageLayout final =
+            isColor ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                        .newLayout = init ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : final,
+                                        .dstAccessMask = init ? VK_ACCESS_TRANSFER_WRITE_BIT : access,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = images[i],
+                                        .subresourceRange = isColor ? colorRange : depthRange};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, init ? VK_PIPELINE_STAGE_TRANSFER_BIT : stage, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        if (init) {
+            if (isColor)
+                vkCmdClearColorImage(cmd, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear[i].color, 1,
+                                     &colorRange);
+            else {
+                VkClearDepthStencilValue ds = {1, 0};
+                vkCmdClearDepthStencilImage(cmd, images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &ds, 1, &depthRange);
+            }
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.newLayout = final;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = access;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, stage, 0, 0, NULL, 0, NULL, 1, &barrier);
+        }
+        CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+        CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        vkFreeCommandBuffers(device, pool, 1, &cmd);
+    }
+    CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    if (depth) {
+        VkPipelineStageFlags stage =
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        VkAccessFlags access =
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        VkImageMemoryBarrier db = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                   .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                   .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                   .srcAccessMask = access,
+                                   .dstAccessMask = access,
+                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .image = images[count],
+                                   .subresourceRange = depthRange};
+        vkCmdPipelineBarrier(cmd, stage, stage, 0, 0, NULL, 0, NULL, 1, &db);
+    }
+    VkRenderPassBeginInfo rp = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                .renderPass = pass,
+                                .framebuffer = frame,
+                                .renderArea = {.extent = {Side, Side}},
+                                .clearValueCount = count,
+                                .pClearValues = clear};
+    VkSubpassBeginInfo sb = {.sType = VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, .contents = VK_SUBPASS_CONTENTS_INLINE};
+    VkSubpassEndInfo se = {.sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+    VkRenderingInfo dyn = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                           .renderArea = {.extent = {Side, Side}},
+                           .layerCount = 1,
+                           .colorAttachmentCount = count,
+                           .pColorAttachments = rendering,
+                           .pDepthAttachment = depth ? &depthRendering : NULL,
+                           .pStencilAttachment = depth ? &depthRendering : NULL};
+    if (mode == 0)
+        vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+    else if (mode == 1)
+        begin2(cmd, &rp, &sb);
+    else
+        beginDynamic(cmd, &dyn);
+    VkClearRect rect = {.rect = {.extent = {4, 4}}, .layerCount = 1};
+    vkCmdClearAttachments(cmd, count, rectClear, 1, &rect);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    if (mode == 0)
+        vkCmdEndRenderPass(cmd);
+    else if (mode == 1)
+        end2(cmd, &se);
+    else
+        endDynamic(cmd);
+    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    vkFreeCommandBuffers(device, pool, 1, &cmd);
+    CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    for (unsigned i = 0; i < count; i++) {
+        VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = images[i],
+                                        .subresourceRange = colorRange};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             NULL, 0, NULL, 1, &barrier);
+        VkBufferImageCopy region = {.bufferOffset = i * Slice,
+                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .imageExtent = {Side, Side, 1}};
+        vkCmdCopyImageToBuffer(cmd, images[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+    }
+    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    vkFreeCommandBuffers(device, pool, 1, &cmd);
+    void* map;
+    CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS);
+    if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory, .size = VK_WHOLE_SIZE};
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    }
+    for (unsigned i = 0; i < count; i++) {
+        const uint32_t* pixels = (const uint32_t*)map + i * Pixels;
+        unsigned covered = 0, cleared = 0, unchanged = 0;
+        for (unsigned j = 0; j < Pixels; j++) {
+            if (j / Side < 4 && j % Side < 4) {
+                CHECK(pixels[j] == patch[i]);
+                ++cleared;
+            } else if (pixels[j] == drawn[i])
+                ++covered;
+            else {
+                CHECK(pixels[j] == background[i]);
+                ++unchanged;
+            }
+        }
+        CHECK(covered == 288 && cleared == 16 && unchanged == 720 && pixels[16 * Side + 16] == drawn[i]);
+    }
+    vkUnmapMemory(device, memory);
+    vkDestroyPipeline(device, pipeline, NULL);
+    vkDestroyPipelineLayout(device, layout, NULL);
+    if (frame)
+        vkDestroyFramebuffer(device, frame, NULL);
+    if (pass)
+        vkDestroyRenderPass(device, pass, NULL);
+    for (unsigned i = 0; i < total; i++) {
+        vkDestroyImageView(device, views[i], NULL);
+        vkDestroyImage(device, images[i], NULL);
+        vkFreeMemory(device, memories[i], NULL);
+    }
+    vkDestroyBuffer(device, buffer, NULL);
+    vkFreeMemory(device, memory, NULL);
+    if (count == 2)
+        line(mode == 0   ? "PASS: 2 color attachments RenderPass GPU output/LOAD/CLEAR/clear batch"
+             : mode == 1 ? "PASS: 2 color attachments RenderPass2 GPU output/LOAD/CLEAR/clear batch"
+                         : "PASS: 2 color attachments dynamic rendering GPU output/LOAD/CLEAR/clear batch");
+    else if (count == 4)
+        line(mode == 0   ? "PASS: 4 color attachments RenderPass GPU output/LOAD/CLEAR/clear batch"
+             : mode == 1 ? "PASS: 4 color attachments RenderPass2 GPU output/LOAD/CLEAR/clear batch"
+                         : "PASS: 4 color attachments dynamic rendering GPU output/LOAD/CLEAR/clear batch");
+    else
+        line(mode == 0   ? "PASS: 8 color attachments RenderPass GPU output/LOAD/CLEAR/clear batch"
+             : mode == 1 ? "PASS: 8 color attachments RenderPass2 GPU output/LOAD/CLEAR/clear batch"
+                         : "PASS: 8 color attachments dynamic rendering GPU output/LOAD/CLEAR/clear batch");
+    return 0;
+}
