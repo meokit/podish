@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    private const uint Rgba8 = 37, Rgba8Srgb = 43, Image2D = 1, ColorAttachment = 16, SampledImage = 4, DepthStencil = 130, DepthAttachment = 32, TransientAttachment = 64;
+    private const uint Rgba8 = 37, Rgba8Srgb = 43, Bgra8 = 44, Bgra8Srgb = 50, Image2D = 1, ColorAttachment = 16, SampledImage = 4, DepthStencil = 130, DepthAttachment = 32, TransientAttachment = 64;
     private const uint Undefined = 0, ColorLayout = 2, DepthLayout = 3, ShaderReadLayout = 5, TransferSrcLayout = 6, TransferDstLayout = 7;
     private const uint ColorStage = 0x400, ColorWrite = 0x100, TopStage = 1, DepthStage = 0x300, DepthAccess = 0x600;
     private const uint IgnoredFamily = uint.MaxValue;
@@ -82,7 +82,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool Header(ReadOnlySpan<byte> b, uint type) => U32(b, 0) == type && U64(b, 8) == 0;
-    private static ReadOnlySpan<uint> ExtraTextureFormats => [Rgba8Srgb];
+    private static ReadOnlySpan<uint> ExtraTextureFormats => [Rgba8Srgb, Bgra8, Bgra8Srgb];
     private static bool TextureFormat(uint format) => format == Rgba8 || ExtraTextureFormats.Contains(format);
     private static bool ImageUsage(uint usage, uint format) => format switch
     {

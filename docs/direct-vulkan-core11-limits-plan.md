@@ -1168,3 +1168,16 @@ fragment shader. All 288 foreground pixels match the sRGB-to-linear
 oracle within one byte; all 736 background pixels remain unchanged.
 Both legacy and promoted image-format queries and token, stock SMP,
 1.1 ceiling four-concurrent HAL paths pass.
+
+### Owned BGRA8 UNORM and sRGB textures
+
+The same immutable per-device actual format capability table now covers
+VK_FORMAT_B8G8R8A8_UNORM and VK_FORMAT_B8G8R8A8_SRGB. Byte layout is not
+rewritten: native image upload, raw transfer readback and native sampling
+all use the original format; the shader receives native RGBA values from
+the stored BGRA bytes. The sampled format profile does not change PGR1
+or imported image support. The extended fixture validates both channel
+order (unequal B/R values) and sRGB conversion / unchanged alpha with
+288 foreground pixels and byte-exact raw roundtrip for each additional
+format. Both legacy/promoted queries, stock SMP and the concurrent
+native 1.1-ceiling HAL fixture pass.
