@@ -174,6 +174,19 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     CHECK(vkQueueSubmit(queue, 1, &submit, 0) != VK_SUCCESS);
     CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
     arguments->x = 1;
+    CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    if (alt)
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+    vkCmdDispatchIndirect(command, indirect.buffer, argOffset);
+    CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+    vkUnmapMemory(device, indirect.memory); // no live coherent staging at submit
+    CHECK(vkQueueSubmit(queue, 1, &submit, 0) != VK_SUCCESS);
+    CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    CHECK(vkMapMemory(device, indirect.memory, 0, VK_WHOLE_SIZE, 0, &indirectMap) == VK_SUCCESS);
+    arguments = (VkDispatchIndirectCommand*)((unsigned char*)indirectMap + indirect.bindOffset + argOffset);
+    *arguments = (VkDispatchIndirectCommand){1, 1, 1};
     VkBufferCopy copy = {.size = 64};
     for (int iteration = 0; iteration < 2; ++iteration) {
         for (unsigned i = 0; i < 16; ++i)
@@ -233,6 +246,18 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     if (alt)
         vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
     vkCmdDispatch(command, 1, 1, 1);
+    VkBufferCopy overlap = {.srcOffset = 16, .dstOffset = 128, .size = 16};
+    vkCmdCopyBuffer(command, bi.buffer, staging.buffer, 1, &overlap);
+    CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+    CHECK(vkQueueSubmit(queue, 1, &submit, 0) !=
+          VK_SUCCESS); // same-command graphics/compute resource hazard outside slice
+    CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    if (alt)
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+    vkCmdDispatch(command, 1, 1, 1);
     CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
     vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
     CHECK(vkQueueSubmit(queue, 1, &submit, 0) != VK_SUCCESS);
@@ -242,7 +267,7 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     if (seed == 0 && alt)
         line("PASS: real compute push constants, partial writes and record-time snapshot");
     if (seed == 0)
-        line("PASS: real native indirect dispatch, validated GPU-visible argument snapshot");
+        line("PASS: real native indirect dispatch, validated GPU-visible argument snapshot and mapping lifetime");
     if (seed == 4 && alt)
         return 0; // live compute objects/storage invalidate at owner teardown
     vkDestroyCommandPool(device, cp, NULL);

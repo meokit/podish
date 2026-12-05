@@ -610,6 +610,14 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     }
     if (push) {
         CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pushColor);
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, (void*)(uintptr_t)1);
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
         vkCmdPushConstants(command, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 4, 16, pushColor);
         CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
         CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
