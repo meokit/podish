@@ -628,8 +628,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                 image.MemoryToken == 0 || image.Imported != null || image.Format != Rgba8 || image.Tiling != 0 ||
                 image.Samples != 1 || (d.OptimalFormatFeatures & 1u) == 0)
                 return false;
-            // Require every mip visible to the native view, irrespective of
-            // the sampler's LOD clamp. ImageUse retains each exact cell and
+            // Require every mip/layer cell visible to the native view,
+            // irrespective of the sampler's LOD clamp or selected layer. ImageUse retains each exact cell and
             // the same authoritative layout/content as transfers/attachments.
             var selection = view.ViewSelection;
             if (selection.Layers == 0 || selection.Levels == 0) return false;

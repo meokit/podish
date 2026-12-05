@@ -1,6 +1,7 @@
 // Legal public-loader triangle probe. Deliberate invalid arguments remain
 // in direct bridge fixtures because a stock loader may dereference invalid
 // dispatchable handles before reaching the HAL.
+#include "shaders/address-sample-spirv.h"
 #include "shaders/array-sample-spirv.h"
 #include "shaders/cube-sample-spirv.h"
 #include "shaders/instanced-mesh-spirv.h"
@@ -83,6 +84,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdPushConstants);
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
     const int cubeSample = viewportMode == 39;
+    const int addressSample = viewportMode >= 40 && viewportMode <= 43;
     const int arraySample = viewportMode == 37 || viewportMode == 38;
     const int varying = viewportMode >= 18 && viewportMode <= 36, uvTexture = viewportMode == 19;
     const int packed = viewportMode == 23, instanced = viewportMode == 24 || viewportMode == 25;
@@ -104,7 +106,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int chain = (viewportMode >= 11 && viewportMode <= 15) || arraySample || cubeSample;
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
-    const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture;
+    const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample;
     const int separate = viewportMode == 7 || viewportMode == 38;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
@@ -624,6 +626,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                    .maxLod = mipImplicit ? 1.0f
                                              : chain     ? 3.0f
                                                          : 0.0f};
+        if (addressSample) {
+            sci.addressModeU = sci.addressModeV = (VkSamplerAddressMode)(viewportMode - 40);
+            sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+        }
         CHECK(vkCreateSampler(device, &sci, NULL, &sampler) == VK_SUCCESS);
         VkDescriptorSetLayoutBinding bindings[2] = {
             {.binding = 3,
@@ -1063,6 +1069,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     if (cubeSample) {
         sm.codeSize = sizeof(cube_sample_frag);
         sm.pCode = cube_sample_frag;
+    }
+    if (addressSample) {
+        sm.codeSize = sizeof(address_sample_frag);
+        sm.pCode = address_sample_frag;
     }
     if (varying) {
         sm.codeSize = uvTexture ? sizeof(varying_texture_frag) : sizeof(varying_color_frag);
@@ -1515,7 +1525,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 if (pixels[i] == 0xffff0000u)
                     continue;
                 unsigned quadrant = (i / side >= side / 2 ? 2 : 0) + (i % side >= side / 2 ? 1 : 0);
-                if (chain) {
+                if (addressSample) {
+                    // Native U/V normalized addressing of the two negative/
+                    // out-of-range coordinates and the in-range control.
+                    const unsigned select[4][4] = {
+                        {1, 1, 3, 3}, // REPEAT
+                        {0, 1, 0, 1}, // MIRRORED_REPEAT
+                        {0, 1, 2, 3}, // CLAMP_TO_EDGE
+                        {4, 1, 4, 4}  // CLAMP_TO_BORDER (float opaque white)
+                    };
+                    unsigned texel = select[viewportMode - 40][quadrant];
+                    CHECK(pixels[i] == (texel == 4 ? 0xffffffffu : texels[texel]));
+                } else if (chain) {
                     if (mipLinear && quadrant < 3) {
                         // -1 clamps to minLod=.5; 1.5 and 2.5 interpolate,
                         // and 8 clamps to the last view-relative level.
@@ -1659,7 +1680,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
-    else if (cubeSample)
+    else if (addressSample) {
+        const char* messages[] = {
+            "PASS: native REPEAT normalized U/V addressing, exact 288 sampled pixels",
+            "PASS: native MIRRORED_REPEAT normalized U/V addressing, exact 288 sampled pixels",
+            "PASS: native CLAMP_TO_EDGE normalized U/V addressing, exact 288 sampled pixels",
+            "PASS: native CLAMP_TO_BORDER float opaque white and interior control, exact 288 sampled pixels"};
+        line(messages[viewportMode - 40]);
+    } else if (cubeSample)
         line("PASS: native 512x512 samplerCube, six signed major-axis directions x two view-relative mips, exact 288 "
              "pixels");
     else if (arraySample)

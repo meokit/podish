@@ -446,8 +446,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private bool OpaqueType(uint id) => _types[id].Kind is Op.TypeImage or Op.TypeSampler or Op.TypeSampledImage;
 
         // Only direct fragment loads from scalar descriptor variables,
-        // optional pairing of separate image/sampler, and normalized 2D
-        // implicit, scalar explicit LOD or explicit float2 gradients. The
+        // optional pairing of separate image/sampler, and normalized
+        // 2D/2D-array/cube implicit sampling, scalar explicit LOD or
+        // dimension-matched explicit gradients. The
         // native normalized sampler clamps LOD to the finite configured range
         // and to the validated image view. No opaque value escapes this SSA chain.
         private bool SampleAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w,

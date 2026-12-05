@@ -1118,3 +1118,24 @@ native 1.1 ceiling pass, including the actual promoted image format query.
 The 512 cube-side cap is now explicit (previously inherited an unverified
 native property) and remains below the core minimum. No budget or core
 version increase is claimed.
+
+### Native normalized sampler address modes
+
+The pre-existing native sampler create path already accepts the four core
+address modes for normalized coordinates (repeat, mirrored repeat, clamp
+to edge, clamp to border). The sampled-float profile still requires
+noncomparison sampling and a compatible floating-point border color when
+a border mode is used. No shader-side coordinate rewriting or fake native
+sampler is needed. Unnormalized coordinates, optional mirror-clamp-to-edge,
+anisotropy and integer/compare texture consumption remain outside the
+profile.
+
+The new real GPU probes upload the same four distinct RGBA8 texels and
+sample negative (U=-.25), in-range (U=.75 / V=.25), and greater-than-one
+(V=1.75) normalized coordinates. For each mode a separate native sampler
+and draw verifies every one of the 288 covered pixels against the
+address-specific texel oracle (opaque white border plus a non-border
+control for clamp-to-border); all 736 background pixels remain unchanged.
+Direct token, stock Android SMP and four concurrent 1.1-ceiling HAL paths
+pass. This is verification of existing native semantics, not a new
+optional feature advertisement.
