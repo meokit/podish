@@ -1,0 +1,29 @@
+diff --git a/gpu_config.sh b/gpu_config.sh
+index 6fd0e17..5ebacf8 100755
+--- a/gpu_config.sh
++++ b/gpu_config.sh
+@@ -75,6 +75,24 @@ gpu_setup_host() {
+ gpu_setup_guest() {
+     echo "use GPU guest mode"
+ 
++    # Explicit direct Vulkan profile; never silently choose another renderer.
++    if [ "$(getprop ro.boot.podish_direct_vulkan 0)" = "1" ]; then
++        if [ ! -c /dev/podish-vulkan-direct ] || [ ! -c /dev/podish-gpu ] ||
++           [ ! -f /vendor/lib64/hw/vulkan.podish-direct.so ] ||
++           [ ! -f /vendor/lib64/hw/gralloc.podish.so ]; then
++            echo "ERROR: incomplete Podish direct Vulkan profile" >&2
++            return 1
++        fi
++        if [ ! -f /vendor/lib64/egl/libEGL_angle.so ] && [ ! -f /system/lib64/libEGL_angle.so ]; then
++            echo "ERROR: direct graphics profile requires ANGLE (no software fallback)" >&2
++            return 1
++        fi
++        setprop ro.hardware.vulkan podish-direct &&
++        setprop ro.hardware.gralloc podish &&
++        setprop ro.hardware.egl angle
++        return
++    fi
++
+     if [ "$(getprop ro.boot.podish_webgpu 0)" = "1" ] &&
+        [ -c /dev/podish-gles ] && [ -c /dev/podish-angle-webgpu ] &&
+        [ -f /vendor/lib64/egl/libGLES_podish_webgpu.so ] &&
