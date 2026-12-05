@@ -1,0 +1,62 @@
+Lean image metadata SHA-256:
+32d898df2aa354843e577b2b787e042f7468dbb886ca3e15ac3d540db788470d  /tmp/podish-android-wasm.yzy5Z7/android-image/lean.json
+
+Original stock lmkd service stanza:
+service lmkd /system/bin/lmkd
+    class core
+    user lmkd
+    group lmkd system readproc
+    capabilities DAC_OVERRIDE KILL IPC_LOCK SYS_NICE SYS_RESOURCE
+    critical
+    socket lmkd seqpacket+passcred 0660 system system
+    task_profiles ServiceCapacityLow
+
+Compatibility overlay lmkd service stanza (0d25b9c...):
+service lmkd /system/bin/lmkd
+    class core
+    disabled
+    user lmkd
+    group lmkd system readproc
+    critical
+    socket lmkd seqpacket+passcred 0660 system system
+    task_profiles ServiceCapacityLow
+
+Final effective init.rc excerpt (757e4903...):
+    chmod 0660 /sys/power/wake_unlock
+
+    # Start logd before any other services run to ensure we capture all of their logs.
+    start logd
+    # Start lmkd before any other services run so that it can register them
+    write /proc/sys/vm/watermark_boost_factor 0
+    chown root system /sys/module/lowmemorykiller/parameters/adj
+    chmod 0664 /sys/module/lowmemorykiller/parameters/adj
+    chown root system /sys/module/lowmemorykiller/parameters/minfree
+    chmod 0664 /sys/module/lowmemorykiller/parameters/minfree
+
+    # Start essential services.
+    start servicemanager
+    start hwservicemanager
+    start vndservicemanager
+
+
+Stock lmkd binary strings relevant to required kernel interfaces:
+/proc/pressure/cpu
+/proc/pressure/io
+/proc/%d/oom_score_adj
+Using vmpressure for memory pressure detection
+Kernel does not support memory pressure events or in-kernel low memory killer
+No kernel memory.pressure_level support (errno=%d)
+cgroup.event_control write failed for level %s; errno=%d
+
+Layer index entries for affected binaries, framework and init source:
+sha256:ea535815ad56e91ee068cebedbeb1d9c5b2d8df5e831f05229083190e717d9da /system/bin/lmkd 71040
+sha256:ea535815ad56e91ee068cebedbeb1d9c5b2d8df5e831f05229083190e717d9da /system/etc/init/hw/init.rc 56345
+sha256:ea535815ad56e91ee068cebedbeb1d9c5b2d8df5e831f05229083190e717d9da /system/etc/init/lmkd.rc 2032
+sha256:ea535815ad56e91ee068cebedbeb1d9c5b2d8df5e831f05229083190e717d9da /system/framework/oat/arm64/services.odex 48140392
+sha256:ea535815ad56e91ee068cebedbeb1d9c5b2d8df5e831f05229083190e717d9da /system/framework/oat/arm64/services.vdex 252860
+sha256:ea535815ad56e91ee068cebedbeb1d9c5b2d8df5e831f05229083190e717d9da /system/framework/services.jar 17695348
+sha256:0d25b9c755baf28145a243be280f28c8527c45b7bdd8b0fba4af33d4d8834336 /system/etc/init/hw/init.rc 56520
+sha256:0d25b9c755baf28145a243be280f28c8527c45b7bdd8b0fba4af33d4d8834336 /system/etc/init/lmkd.rc 1979
+sha256:0d25b9c755baf28145a243be280f28c8527c45b7bdd8b0fba4af33d4d8834336 /system/framework/oat/arm64/services.odex 48140392
+sha256:237eabe7fca3e624d522b7d985906eaefbcea0385e2a8d18619a10fc41ccf953 /system/etc/init/hw/init.rc 57112
+sha256:757e4903469a6f0b44afbf736f4620befc51996ce9bc9d527e1a8759b119eb4b /system/etc/init/hw/init.rc 57129

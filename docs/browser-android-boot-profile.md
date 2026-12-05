@@ -1,6 +1,6 @@
 # Android 13 browser software boot: scheduler and service profiling
 
-This is a diagnostic follow-up to [the blocking I/O fix](browser-blocking-io.md).
+This is a diagnostic follow-up to [the blocking I/O fix](browser-blocking-io.md). See the [bounded final boot follow-up](browser-android-final-boot.md) for real property completion after the 540-second reference window.
 It does **not** equate a Wayland frame or boot animation with a booted Android
 system. Completion requires an actual guest `getprop sys.boot_completed`
 result of `1` and a visible Launcher3 frame.
