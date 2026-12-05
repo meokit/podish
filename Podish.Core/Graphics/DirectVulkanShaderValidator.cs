@@ -1272,6 +1272,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             var opaqueAddresses = new Dictionary<uint, DescriptorAddress>();
             var resources = new HashSet<DescriptorAddress>();
             var declaredBindings = new HashSet<(uint Set, uint Binding)>();
+            const int nonUniformCap = 8;
+            const int bindingCap = (int)DirectVulkanPhysicalProfile.UniformDescriptorCap + nonUniformCap;
+            int nonUniformResources = 0;
             bool storageWrites = false;
             uint pushBytes = 0, pushMask = 0;
             for (uint id = 1; id < _variables.Length; id++)
@@ -1285,9 +1288,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if ((_model is not (Vertex or Fragment) && !(MultiCompute && _storageImageTypes.Contains(pointer.A))) || !OpaqueType(pointer.A) ||
                         !_descriptorSets.TryGetValue(id, out uint sampleSet) || sampleSet >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
                         !_bindings.TryGetValue(id, out uint sampleBinding) || sampleBinding >= 32 ||
-                        declaredBindings.Count >= 8 || !declaredBindings.Add((sampleSet, sampleBinding))) return null;
+                        declaredBindings.Count >= bindingCap || !declaredBindings.Add((sampleSet, sampleBinding))) return null;
                     var address = new DescriptorAddress(sampleSet, sampleBinding, 0);
-                    if (resources.Count >= 8 || !resources.Add(address)) return null;
+                    if (++nonUniformResources > nonUniformCap || !resources.Add(address)) return null;
                     if (MultiCompute)
                     {
                         if (!_storageImageAccesses.TryGetValue(id, out var access) ||
@@ -1341,7 +1344,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         return null;
                     if (block.Kind != Op.TypeStruct || block.Members!.Length is < 1 or > 4 ||
                         !_descriptorSets.TryGetValue(id, out uint set) || set >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
-                        !_bindings.TryGetValue(id, out uint binding) || binding >= 32 || declaredBindings.Count >= 8 || !declaredBindings.Add((set, binding))) return null;
+                        !_bindings.TryGetValue(id, out uint binding) || binding >= 32 || declaredBindings.Count >= bindingCap || !declaredBindings.Add((set, binding))) return null;
                     uint required = 0;
                     uint blockLimit = writable && _localSize.Wide && block.Members.Any(member => ComputeArray(member, out uint elements) && elements > 64)
                         ? 1024u : 256u;
@@ -1380,7 +1383,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         if (accesses == null) continue;
                         used = true;
                         var address = new DescriptorAddress(set, binding, element);
-                        if (resources.Count >= 8 || !resources.Add(address)) return null;
+                        if (!resources.Add(address) ||
+                            (writable ? ++nonUniformResources > nonUniformCap : uniforms.Count >= DirectVulkanPhysicalProfile.UniformDescriptorCap)) return null;
                         if (writable)
                         {
                             storageWrites |= writes;

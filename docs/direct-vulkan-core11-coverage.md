@@ -208,6 +208,16 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxImageArrayLayers | 256 | 2048 | 256 | PASS | PhysicalProfile.ArrayLayers |
 | limits.maxMemoryAllocationCount | 4096 | 4096 | 2048 | BLOCKER | PhysicalProfile.AllocationCount |
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
+| limits.maxPerStageDescriptorUniformBuffers | 12 | 1048576 | 12 | PASS | native compute consumes all 12 distinct typed ranges; graphics count tests pending |
+| limits.maxDescriptorSetUniformBuffers | 72 | 1048576 | 12 | BLOCKER | bounded union of declared static/dynamic UBOs across four sets |
+| limits.maxPerStageDescriptorSamplers | 16 | 1048576 | 8 | BLOCKER | bounded layout count; full shader consumption pending |
+| limits.maxDescriptorSetSamplers | 96 | 1048576 | 24 | BLOCKER | bounded aggregate layout count; full shader consumption pending |
+| limits.maxPerStageDescriptorSampledImages | 16 | 1048576 | 8 | BLOCKER | bounded layout count; full shader consumption pending |
+| limits.maxDescriptorSetSampledImages | 96 | 1048576 | 24 | BLOCKER | bounded aggregate layout count; full shader consumption pending |
+| limits.maxPerStageDescriptorStorageImages | 4 | 1048576 | 2 | BLOCKER | two typed compute storage images |
+| limits.maxDescriptorSetStorageImages | 24 | 1048576 | 2 | BLOCKER | two typed compute storage images |
+| limits.maxPerStageDescriptorInputAttachments | 4 | 1048576 | 0 | BLOCKER | input attachments not supported |
+| limits.maxDescriptorSetInputAttachments | 4 | 1048576 | 0 | BLOCKER | input attachments not supported |
 | limits.maxDescriptorSetUniformBuffersDynamic | 8 | 32 | 8 | PASS | PhysicalProfile.DynamicUniforms / ordered offset snapshots |
 | limits.maxDescriptorSetStorageBuffersDynamic | 4 | 32 | 4 | PASS | PhysicalProfile.DynamicStorages / typed compute readback |
 | limits.maxComputeSharedMemorySize | 16384 | 32768 | 1024 | BLOCKER | native 16x8 shared arrays and uniform workgroup barriers |
@@ -250,21 +260,21 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | bufferImageGranularity | 16 | UNVERIFIED: native value is not evidence of guest support |
 | sparseAddressSpaceSize | 549755813888 | UNVERIFIED: native value is not evidence of guest support |
 | maxBoundDescriptorSets | 32 | minimum 4, implemented cap 4 |
-| maxPerStageDescriptorSamplers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxPerStageDescriptorUniformBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxPerStageDescriptorStorageBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxPerStageDescriptorSampledImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxPerStageDescriptorStorageImages | 1048576 | BLOCKER: reviewed scalar compute RGBA8 storage images; broader shader/format/count domain unverified |
-| maxPerStageDescriptorInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxPerStageResources | 4294967295 | UNVERIFIED: native value is not evidence of guest support |
-| maxDescriptorSetSamplers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxDescriptorSetUniformBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxPerStageDescriptorSamplers | 1048576 | minimum 16, implemented cap 8 |
+| maxPerStageDescriptorUniformBuffers | 1048576 | minimum 12, implemented cap 12 |
+| maxPerStageDescriptorStorageBuffers | 1048576 | layout cap 1025 (verified sparse 1024 + output); full static consumption pending |
+| maxPerStageDescriptorSampledImages | 1048576 | minimum 16, implemented cap 8 |
+| maxPerStageDescriptorStorageImages | 1048576 | minimum 4, implemented cap 2 |
+| maxPerStageDescriptorInputAttachments | 1048576 | minimum 4, implemented cap 0 |
+| maxPerStageResources | 4294967295 | layout cap 1025 (verified sparse array + output); simultaneous full shader resource consumption pending |
+| maxDescriptorSetSamplers | 1048576 | minimum 96, implemented cap 24 |
+| maxDescriptorSetUniformBuffers | 1048576 | minimum 72, implemented cap 12 |
 | maxDescriptorSetUniformBuffersDynamic | 32 | minimum 8, implemented cap 8 |
-| maxDescriptorSetStorageBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetStorageBuffers | 1048576 | layout aggregate cap 1025; full static consumption/minimum semantics pending |
 | maxDescriptorSetStorageBuffersDynamic | 32 | minimum 4, implemented cap 4 |
-| maxDescriptorSetSampledImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxDescriptorSetStorageImages | 1048576 | BLOCKER: native typed compute descriptor layouts; complete capacity/consumption domain unverified |
-| maxDescriptorSetInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetSampledImages | 1048576 | minimum 96, implemented cap 24 |
+| maxDescriptorSetStorageImages | 1048576 | minimum 24, implemented cap 2 |
+| maxDescriptorSetInputAttachments | 1048576 | minimum 4, implemented cap 0 |
 | maxVertexInputAttributes | 32 | minimum 16, implemented cap 16 |
 | maxVertexInputBindings | 32 | minimum 16, implemented cap 16 |
 | maxVertexInputAttributeOffset | 2047 | minimum 2047, implemented cap 2047 |

@@ -1915,3 +1915,25 @@ fixed registry matrix/38 compressed formats audits passed. Original
 token draw/compute/fence/transfer and stock PGR1 three-frame
 presentation/retirement/reacquire also passed. The core version is
 unchanged, other numeric/semantic conformance blockers remain.
+
+### Descriptor capacity: declaration versus static consumption
+
+The guest no longer copies raw native million-entry per-stage and
+pipeline aggregate descriptor limits. A shared checked ledger validates
+layout creation/support and aggregate pipeline layout, counts combined
+samplers in both sampler/image categories, static and dynamic buffers
+together with independent dynamic totals, excludes standalone samplers
+from stage resources, and charges color attachments when creating a
+graphics pipeline. See the pinned LP64 offsets and the Vulkan
+[limits rules](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceLimits.html).
+All limits are native-clamped. The existing 1024-element sparse SSBO
+layout plus output remains legal (1025 declared storage resources),
+but this is not proof of 1025 simultaneous shader reads. Other
+unverified descriptor categories are kept at bounded layout caps,
+with the coverage audit explicitly marking missing consumption.
+The first uniform count slice executes 12 distinct aligned ranges
+across three input sets and a fourth storage output, with weighted
+native compute and full input/output guard checking. Direct negative
+layout-support/create and aggregate pipeline tests reject excess counts.
+Per-stage UBO minimum is exercised in compute; graphics and 72 aggregate
+consumption remain subsequent verification targets.

@@ -14,6 +14,7 @@
 #include "depth-resolve-probe.h"
 #include "descriptor-array-probe.h"
 #include "descriptor-template-probe.h"
+#include "descriptor-uniform-minima-probe.h"
 #include "four-sets-probe.h"
 #include "multi-invocation-probe.h"
 #include "multiview-probe.h"
@@ -687,6 +688,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(depth_resolve_probe(loader, physical, device, queue, pool) == 0);
     CHECK(descriptor_template_probe(loader, physical, device, queue, pool) == 0);
     CHECK(four_sets_probe(loader, physical, device, queue, pool, false) == 0);
+    CHECK(descriptor_uniform_minima_probe(loader, physical, device, queue, pool, 12) == 0);
     CHECK(four_sets_probe(loader, physical, device, queue, pool, true) == 0);
     CHECK(multi_invocation_probe(loader, physical, device, queue, pool) == 0);
     CHECK(descriptor_array_probe(loader, physical, device, queue, pool, 16) == 0);

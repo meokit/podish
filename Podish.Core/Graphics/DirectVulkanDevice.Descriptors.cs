@@ -215,6 +215,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         native = native[..((int)count * 24)];
         if (count != 0) Read(task, U64(info, 24), native);
         layouts = new DescriptorBinding[count]; totals = new uint[DescriptorTypes];
+        var budget = new DirectVulkanDescriptorBudget(profile);
         for (int i = 0; i < count; i++)
         {
             var b = native.Slice(i * 24, 24);
@@ -223,7 +224,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 type == 3 && stages != 32 || U64(b, 16) != 0 || n > profile.DescriptorSlots - (uint)slots) return false;
             for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return false;
             totals[type] += n;
-            if (type == 8 && totals[type] > profile.DynamicUniforms || type == 9 && totals[type] > profile.DynamicStorages) return false;
+            if (!budget.Add(type, n, stages)) return false;
             layouts[i] = new(binding, type, n, slots, stages); slots += (int)n;
         }
         return true;
@@ -499,47 +500,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (command.UsedDescriptorSets.Contains(set)) command.State = CommandState.Invalid;
     }
 
-    // Vulkan counts texel buffers against sampled/storage image limits,
-    // and combined image samplers against both sampler and sampled-image limits.
-    private static bool ValidPipelineDescriptorLimits(DirectVulkanPhysicalProfile profile, Device d, ReadOnlySpan<ulong> tokens)
+    private static bool ValidPipelineDescriptorLimits(DirectVulkanPhysicalProfile profile, Device d,
+        ReadOnlySpan<ulong> tokens, uint fragmentColors = 0)
     {
-        Span<uint> totals = stackalloc uint[5], stageTotals = stackalloc uint[15], resources = stackalloc uint[3];
-        totals.Clear(); stageTotals.Clear(); resources.Clear();
-        uint dynamicUniforms = 0, dynamicStorages = 0;
+        var budget = new DirectVulkanDescriptorBudget(profile);
         foreach (ulong token in tokens)
             foreach (var binding in d.DescriptorLayouts[token].Bindings)
-            {
-                uint n = binding.Count;
-                if (binding.Type == 8) dynamicUniforms += n;
-                if (binding.Type == 9) dynamicStorages += n;
-                for (int category = 0; category < 5; category++)
-                {
-                    bool counts = category switch
-                    {
-                        0 => binding.Type is 0 or 1, 1 => binding.Type is 6 or 8, 2 => binding.Type is 7 or 9,
-                        3 => binding.Type is 1 or 2 or 4, 4 => binding.Type is 3 or 5, _ => false
-                    };
-                    if (!counts) continue;
-                    totals[category] += n;
-                    for (int stage = 0; stage < 3; stage++)
-                        if ((binding.Stages & (stage == 0 ? 1u : stage == 1 ? 16u : 32u)) != 0)
-                            stageTotals[stage * 5 + category] += n;
-                }
-                for (int stage = 0; stage < 3; stage++)
-                    if ((binding.Stages & (stage == 0 ? 1u : stage == 1 ? 16u : 32u)) != 0)
-                        resources[stage] += n;
-            }
-        ReadOnlySpan<int> totalOffsets = [392, 396, 404, 412, 416];
-        if (dynamicUniforms > profile.DynamicUniforms || dynamicStorages > profile.DynamicStorages) return false;
-        var properties = profile.NativeProperties;
-        for (int i = 0; i < 5; i++)
-        {
-            if (totals[i] > U32(properties, totalOffsets[i])) return false;
-            for (int stage = 0; stage < 3; stage++)
-                if (stageTotals[stage * 5 + i] > U32(properties, 364 + i * 4)) return false;
-        }
-        foreach (uint count in resources) if (count > U32(properties, 388)) return false;
-        return true;
+                if (!budget.Add(binding.Type, binding.Count, binding.Stages)) return false;
+        return budget.FragmentColorsFit(fragmentColors);
     }
 
     private static bool ShaderDescriptorCompatible(Device d, GraphicsObject layout,

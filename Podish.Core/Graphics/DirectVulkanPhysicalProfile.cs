@@ -9,6 +9,7 @@ internal sealed class DirectVulkanPhysicalProfile
     internal const uint ImageSideCap = 2048, CubeSideCap = 512, ArrayLayerCap = 256, AllocationCountCap = 2048,
         PushBytesCap = 128, DescriptorSlotsCap = 1024, DescriptorSetsCap = 4, ColorAttachmentCap = 8;
     internal const uint VertexAttributeCap = 16, VertexBindingCap = 16, VertexStrideCap = 2048, VertexOffsetCap = 2047;
+    internal const uint UniformDescriptorCap = 12;
     internal const uint VaryingLocationCap = 16, VaryingComponentCap = 64;
     internal const uint VertexElementsCap = 1024, IndexElementsCap = 3072;
     internal const ulong AllocationBytesCap = 32UL * 1024 * 1024, BufferBytesCap = 16UL * 1024 * 1024;
@@ -56,9 +57,23 @@ internal sealed class DirectVulkanPhysicalProfile
         FramebufferHeight = Clamp(664, ImageSide);
         ViewportWidth = Clamp(576, ImageSide);
         ViewportHeight = Clamp(580, ImageSide);
-        DynamicUniforms = Clamp(400, Math.Min(8, Math.Min(DescriptorSlots, U32(properties, 396)))); // reviewed dynamic uniform descriptor count
-        DynamicStorages = Clamp(408, Math.Min(4, Math.Min(DescriptorSlots, U32(properties, 404))));
         DescriptorSets = Clamp(360, DescriptorSetsCap); // maxBoundDescriptorSets
+        uint pipelineSlots = DescriptorSlots * DescriptorSets;
+        // Previously the raw native descriptor limits escaped into the
+        // guest snapshot (often >1 million). Publish only bounded layout
+        // capacity, and track actual statically consumed shader capacity
+        // separately. The large SSBO layout is retained for the verified
+        // 1024-element + output sparse-array path.
+        Clamp(368, Math.Min(UniformDescriptorCap, pipelineSlots));
+        uint uniformTotal = Clamp(396, Math.Min(UniformDescriptorCap, pipelineSlots));
+        Clamp(364, Math.Min(8u, pipelineSlots)); Clamp(392, Math.Min(24u, pipelineSlots));
+        Clamp(376, Math.Min(8u, pipelineSlots)); Clamp(412, Math.Min(24u, pipelineSlots));
+        Clamp(372, Math.Min(1025u, pipelineSlots)); uint storageTotal = Clamp(404, Math.Min(1025u, pipelineSlots));
+        Clamp(380, Math.Min(2u, pipelineSlots)); Clamp(416, Math.Min(2u, pipelineSlots));
+        Clamp(384, 0); Clamp(420, 0); // input attachments not supported
+        Clamp(388, Math.Min(1025u, pipelineSlots + ColorAttachmentCap));
+        DynamicUniforms = Clamp(400, Math.Min(8, Math.Min(DescriptorSlots, uniformTotal)));
+        DynamicStorages = Clamp(408, Math.Min(4, Math.Min(DescriptorSlots, storageTotal)));
         VertexAttributes = Clamp(424, VertexAttributeCap);
         VertexBindings = Clamp(428, VertexBindingCap);
         VertexAttributeOffset = Clamp(432, VertexOffsetCap);

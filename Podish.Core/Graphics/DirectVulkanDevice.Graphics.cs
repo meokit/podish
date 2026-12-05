@@ -601,6 +601,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             passDepthLayout = pass.DepthAttachmentLayout; nativePass = pass.Handle;
             for (int i = 0; i < colorCount; i++) colorFormats[i] = pass.Colors[i].Format;
         }
+        if (!ValidPipelineDescriptorLimits(d.Profile, d, layout.SetLayouts, colorCount)) return InitializationFailed;
         Span<byte> stages = stackalloc byte[96], vertex = stackalloc byte[48], assembly = stackalloc byte[32], viewport = stackalloc byte[48];
         Span<byte> raster = stackalloc byte[64], multisample = stackalloc byte[48], blend = stackalloc byte[56];
         Read(task, U64(b, 24), stages); Read(task, U64(b, 32), vertex); Read(task, U64(b, 40), assembly);
