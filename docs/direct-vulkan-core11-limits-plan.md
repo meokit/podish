@@ -1328,3 +1328,25 @@ All 14 individual compressed formats are covered by the combined
 fixture. Neither the complete ETC2/EAC nor ASTC LDR family feature bit
 is advertised, and the guest core version, allocation budgets and
 PGR1 layout/epoch contract remain unchanged.
+
+### Compressed same-format image copies
+
+The existing full same-format native image copy now also supports
+block-aligned subregions of reviewed compressed images. Both source and
+destination texel offsets, extent and terminal block exceptions are
+validated independently against the selected mip and fixed block geometry.
+The command tracks the exact mip/layer cells; source cells must be defined.
+A partial destination overwrite requires already-defined content, so it
+never marks uninitialized cells as entirely safe for later reads. Same
+image, aliased allocation, different format reinterpretation, cross
+queue and arbitrary partial image upload remain outside this slice.
+
+Across all current fourteen compressed formats the actual GPU probe
+initializes a destination layer with different blocks, overwrites just
+the terminal partial block at a nonzero aligned offset, copies a whole
+base mip into another layer and uses KHR CopyImage2 for a sub-block edge
+mip into a third layer. Tight GPU readback verifies nine compressed
+blocks exactly, including preservation of the untouched three blocks.
+The same command returns the sampled source to its prior layout before
+the existing pixel test. Direct token, stock SMP, 1.1 ceiling four
+concurrent HAL probes and deterministic region-alignment tests pass.

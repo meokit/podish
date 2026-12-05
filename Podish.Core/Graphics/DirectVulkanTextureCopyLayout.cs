@@ -43,6 +43,22 @@ internal static class DirectVulkanTextureCopyLayout
     internal static bool IsTexture(uint format) => TryLayout(format, out _);
     internal static bool IsCompressed(uint format) => TryLayout(format, out var layout) && layout.Compressed;
 
+    // Same-format image copy regions. Nonzero offsets must be block
+    // aligned; a short terminal block is legal only at the mip edge.
+    internal static bool TryRegion(uint format, uint mipWidth, uint mipHeight,
+        uint x, uint y, uint width, uint height, out bool whole)
+    {
+        whole = false;
+        if (!TryLayout(format, out var layout) || width == 0 || height == 0 ||
+            x >= mipWidth || y >= mipHeight || width > mipWidth - x || height > mipHeight - y ||
+            x % layout.Width != 0 || y % layout.Height != 0 ||
+            width % layout.Width != 0 && width != mipWidth - x ||
+            height % layout.Height != 0 && height != mipHeight - y)
+            return false;
+        whole = x == 0 && y == 0 && width == mipWidth && height == mipHeight;
+        return true;
+    }
+
     internal static bool TryFootprint(uint format, uint width, uint height, uint layers,
         ulong offset, uint rowLength, uint imageHeight, bool upload, out ulong length)
     {

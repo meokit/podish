@@ -1,6 +1,7 @@
 // Legal public-loader triangle probe. Deliberate invalid arguments remain
 // in direct bridge fixtures because a stock loader may dereference invalid
 // dispatchable handles before reaching the HAL.
+#include "compressed-copy-probe.h"
 #include "shaders/address-sample-spirv.h"
 #include "shaders/array-sample-spirv.h"
 #include "shaders/compressed-fixtures.h"
@@ -605,6 +606,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             }
             vkUnmapMemory(device, memory);
         }
+        if (compressedTexture)
+            CHECK(compressed_copy_probe(loader, physical, device, queue, pool, texture, upload, readback, memory, flags,
+                                        compressed, baseExtent, edgeExtent) == 0);
         if (mipmapped) {
             vkFreeCommandBuffers(device, pool, 1, &clearCmd);
             vkDestroySemaphore(device, timeline, NULL);

@@ -71,6 +71,23 @@ public sealed class DirectVulkanTextureCopyLayoutTests
         Assert.False(DirectVulkanTextureCopyLayout.TryLayout(170, out _)); // unreviewed 8x6
     }
 
+    [Theory]
+    [InlineData(147u, 7u, 5u, 0u, 0u, 7u, 5u, true, true)]
+    [InlineData(147u, 7u, 5u, 4u, 4u, 3u, 1u, true, false)]
+    [InlineData(147u, 7u, 5u, 0u, 0u, 3u, 4u, false, false)]
+    [InlineData(147u, 7u, 5u, 1u, 0u, 4u, 4u, false, false)]
+    [InlineData(147u, 7u, 5u, 4u, 0u, 4u, 4u, false, false)]
+    [InlineData(147u, 7u, 5u, uint.MaxValue, 0u, 4u, 4u, false, false)]
+    [InlineData(147u, 3u, 2u, 0u, 0u, 3u, 2u, true, true)]
+    [InlineData(171u, 15u, 9u, 8u, 8u, 7u, 1u, true, false)]
+    [InlineData(171u, 15u, 9u, 4u, 8u, 8u, 1u, false, false)]
+    public void SameFormatCopyRegionsRespectBlockAlignmentAndEdge(uint format, uint mipWidth, uint mipHeight,
+        uint x, uint y, uint width, uint height, bool valid, bool whole)
+    {
+        Assert.Equal(valid, DirectVulkanTextureCopyLayout.TryRegion(format, mipWidth, mipHeight, x, y, width, height, out var full));
+        Assert.Equal(whole, full);
+    }
+
     [Fact]
     public void OrdinaryFormatsStayTightlyPacked()
     {

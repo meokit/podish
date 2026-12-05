@@ -704,6 +704,15 @@ internal sealed unsafe partial class DirectVulkanDevice
         return CopyImagePairRegion(d, c, f, b, blit);
     }
 
+    private static bool CompressedCopyRegion(ReadOnlySpan<byte> offset, ReadOnlySpan<byte> extent,
+        Image image, uint mip, out bool whole)
+    {
+        whole = false;
+        return U32(offset, 8) == 0 && U32(extent, 8) == 1 &&
+            DirectVulkanTextureCopyLayout.TryRegion(image.Format, image.MipWidth(mip), image.MipHeight(mip),
+                U32(offset, 0), U32(offset, 4), U32(extent, 0), U32(extent, 4), out whole);
+    }
+
     private static int CopyImagePairRegion(Device d, CommandBuffer c, ReadOnlySpan<ulong> f, ReadOnlySpan<byte> b, bool blit)
     {
         if (!CanImageRecord(d, c) || f[2] == f[4] || (uint)f[3] != TransferSrcLayout ||
@@ -714,6 +723,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return Poison(c);
 
         ImageSelection sourceSelection, destinationSelection;
+        bool wholeDestination = true;
         if (blit)
         {
             // Nearest-neighbor, full selected subresources, no flips.
@@ -723,12 +733,23 @@ internal sealed unsafe partial class DirectVulkanDevice
                 !TransferSelection(b, src, out sourceSelection) || !ZeroOffset(b[16..]) || !MipExtent(b[28..], src, sourceSelection.Mip) ||
                 !TransferSelection(b[40..], dst, out destinationSelection) || !ZeroOffset(b[56..]) || !MipExtent(b[68..], dst, destinationSelection.Mip)) return Poison(c);
         }
-        else if (!TransferSelection(b, src, out sourceSelection) || !TransferSelection(b[28..], dst, out destinationSelection) ||
-            !ZeroOffset(b[16..]) || !ZeroOffset(b[44..]) ||
-            !MipExtent(b[56..], src, sourceSelection.Mip) || !MipExtent(b[56..], dst, destinationSelection.Mip)) return Poison(c);
+        else
+        {
+            if (!TransferSelection(b, src, out sourceSelection) || !TransferSelection(b[28..], dst, out destinationSelection)) return Poison(c);
+            if (DirectVulkanTextureCopyLayout.IsCompressed(src.Format))
+            {
+                if (!CompressedCopyRegion(b[16..], b[56..], src, sourceSelection.Mip, out _) ||
+                    !CompressedCopyRegion(b[44..], b[56..], dst, destinationSelection.Mip, out wholeDestination)) return Poison(c);
+            }
+            else if (!ZeroOffset(b[16..]) || !ZeroOffset(b[44..]) ||
+                !MipExtent(b[56..], src, sourceSelection.Mip) || !MipExtent(b[56..], dst, destinationSelection.Mip)) return Poison(c);
+        }
         if (sourceSelection.Layers != destinationSelection.Layers ||
             !TrackImageSelection(d, c, src, f[2], TransferSrcLayout, sourceSelection, requireDefined: true) ||
-            !TrackImageSelection(d, c, dst, f[4], TransferDstLayout, destinationSelection, define: true)) return Poison(c);
+            // Preserve the per-cell definition invariant. A partial overwrite
+            // cannot make previously undefined bytes safe for later reads.
+            !TrackImageSelection(d, c, dst, f[4], TransferDstLayout, destinationSelection,
+                requireDefined: !wholeDestination, define: true)) return Poison(c);
         fixed (byte* ptr = b)
         {
             if (blit)
