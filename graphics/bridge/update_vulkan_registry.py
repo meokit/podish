@@ -1,5 +1,8 @@
 """Extract Vulkan core 1.0 + EnumerateInstanceVersion from the pinned registry.
 
+Registry source: Vulkan-Headers/registry/vk.xml, Copyright 2015-2026
+The Khronos Group Inc., SPDX-License-Identifier: Apache-2.0 OR MIT.
+
 Run manually when reviewing a Vulkan-Headers update; normal builds consume
 the checked-in JSON and need neither the source XML nor any compiler.
 """
