@@ -1,5 +1,6 @@
 #if PODISH_NATIVE_VULKAN
 using System.Runtime.InteropServices;
+using System.Buffers;
 using Fiberish.Core;
 using Fiberish.Native;
 
@@ -78,7 +79,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     // The recording captures only validated allocation intervals and opaque
     // tokens, not guest pointers or arbitrary native addresses.
     private readonly record struct ResourceRange(ulong BufferToken, ulong MemoryToken, ulong Offset, ulong Length);
-    private readonly record struct Transfer(ResourceRange? Read, ResourceRange Write);
+    private readonly record struct Transfer(ResourceRange? Read, ResourceRange? Write);
 
     private sealed class CommandBuffer(nint handle, ulong poolToken)
     {
@@ -98,7 +99,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private sealed partial class Device
     {
         internal nint CreatePool, DestroyPool, ResetPool, AllocateCommands, FreeCommands;
-        internal nint BeginCommand, EndCommand, ResetCommand, FillBuffer, CopyBuffer, Barrier, QueueSubmit;
+        internal nint BeginCommand, EndCommand, ResetCommand, FillBuffer, CopyBuffer, UpdateBuffer, Barrier, QueueSubmit;
         internal readonly Dictionary<ulong, CommandPool> Pools = [];
         internal readonly Dictionary<ulong, CommandBuffer> Commands = [];
     }
@@ -119,12 +120,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.ResetCommand = DeviceProc(s, d.Handle, "vkResetCommandBuffer\0"u8);
         d.FillBuffer = DeviceProc(s, d.Handle, "vkCmdFillBuffer\0"u8);
         d.CopyBuffer = DeviceProc(s, d.Handle, "vkCmdCopyBuffer\0"u8);
+        d.UpdateBuffer = DeviceProc(s, d.Handle, "vkCmdUpdateBuffer\0"u8);
         d.Barrier = DeviceProc(s, d.Handle, "vkCmdPipelineBarrier\0"u8);
         d.QueueSubmit = DeviceProc(s, d.Handle, "vkQueueSubmit\0"u8);
         return d.CreatePool != 0 && d.DestroyPool != 0 && d.ResetPool != 0 &&
             d.AllocateCommands != 0 && d.FreeCommands != 0 && d.BeginCommand != 0 &&
             d.EndCommand != 0 && d.ResetCommand != 0 && d.FillBuffer != 0 &&
-            d.CopyBuffer != 0 && d.Barrier != 0 && d.QueueSubmit != 0;
+            d.CopyBuffer != 0 && d.UpdateBuffer != 0 && d.Barrier != 0 && d.QueueSubmit != 0;
     }
 
     private int DispatchPools(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
@@ -300,6 +302,9 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return RecordQuery(d, command, f);
             case DirectVulkanOperation.CmdFillBuffer:
                 return RecordFill(d, command, f[2], f[3], f[4], (uint)f[5]);
+            case DirectVulkanOperation.CmdUpdateBuffer:
+                try { return RecordUpdate(d, command, task, f[2], f[3], f[4], f[5]); }
+                catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
             case DirectVulkanOperation.CmdCopyBuffer:
                 try { return RecordCopy(d, command, task, f[2], f[3], (uint)f[4], f[5]); }
                 catch (GuestTransferException)
@@ -362,7 +367,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         foreach (var command in d.Commands.Values)
             foreach (var transfer in command.Transfers)
-                if (transfer.Write.BufferToken == token || transfer.Read?.BufferToken == token)
+                if (transfer.Write?.BufferToken == token || transfer.Read?.BufferToken == token)
                 {
                     command.State = CommandState.Invalid;
                     // Vulkan may itself invalidate a command buffer when a
@@ -420,6 +425,29 @@ internal sealed unsafe partial class DirectVulkanDevice
             return Poison(command);
         ((delegate* unmanaged<nint, ulong, ulong, ulong, uint, void>)d.FillBuffer)
             (command.Handle, buffer.Handle, offset, length, data);
+        TransferBarrier(d, command);
+        command.Transfers.Add(new Transfer(null, write));
+        return Success;
+    }
+
+    private static int RecordUpdate(Device d, CommandBuffer command, FiberTask task,
+        ulong token, ulong offset, ulong length, ulong address)
+    {
+        if (!CanRecord(d, command) || length > 65536 || ((offset | length | address) & 3) != 0 ||
+            !TryResourceRange(d, token, offset, length, TransferDestination, out var buffer, out var write))
+            return Poison(command);
+        byte[] storage = ArrayPool<byte>.Shared.Rent((int)length);
+        try
+        {
+            var data = storage.AsSpan(0, (int)length);
+            Read(task, address, data);
+            // vkCmdUpdateBuffer copies the payload into the native command
+            // recording, not a guest pointer retained until submission.
+            fixed (byte* pointer = data)
+                ((delegate* unmanaged<nint, ulong, ulong, ulong, void*, void>)d.UpdateBuffer)
+                    (command.Handle, buffer.Handle, offset, length, pointer);
+        }
+        finally { ArrayPool<byte>.Shared.Return(storage, clearArray: true); }
         TransferBarrier(d, command);
         command.Transfers.Add(new Transfer(null, write));
         return Success;
@@ -537,10 +565,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         // calling the driver. No command can remain pending beyond this gate.
         foreach (var transfer in command.Transfers)
         {
-            if (!ValidResource(d, transfer.Write) ||
+            if ((transfer.Write is { } write && !ValidResource(d, write)) ||
                 (transfer.Read is { } read && !ValidResource(d, read)))
                 return Poison(command);
-            if (TryMappedIntersection(d, transfer.Write, out var mapping, out ulong offset, out ulong length))
+            if (transfer.Write is { } destination &&
+                TryMappedIntersection(d, destination, out var mapping, out ulong offset, out ulong length))
                 CheckMapping(task, mapping, offset, length);
             if (transfer.Read is { } source &&
                 TryMappedIntersection(d, source, out mapping, out offset, out length))
@@ -589,7 +618,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         // This preserves newer CPU writes in disjoint coherent intervals.
         // Noncoherent memory remains unchanged until explicit invalidate.
         foreach (var transfer in command.Transfers)
-            if (TryMappedIntersection(d, transfer.Write, out var mapping, out ulong offset, out ulong length))
+            if (transfer.Write is { } write &&
+                TryMappedIntersection(d, write, out var mapping, out ulong offset, out ulong length))
                 Download(task, mapping, offset, length);
         return Success;
     }

@@ -6,6 +6,7 @@ _Static_assert(sizeof(VkBufferImageCopy) == 56, "LP64 image copy");
 _Static_assert(sizeof(VkImageFormatProperties) == 32, "LP64 image format");
 _Static_assert(offsetof(VkImageMemoryBarrier, image) == 40, "image handle offset");
 
+#include "direct-transfer-probe.h"
 #ifdef PODISH_VK_DRAW
 #include "direct-draw-probe.h"
 #endif
@@ -185,6 +186,8 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
                          NULL, 1, &barrier);
     CHECK(vkEndCommandBuffer(transition) == VK_SUCCESS);
     CHECK(vkQueueSubmit(queue, 1, &transitionSubmit, VK_NULL_HANDLE) == VK_SUCCESS);
+    CHECK(run_transfer_images(deviceGet, device, queue, command, image, &readback, map, api, mp,
+                              format.optimalTilingFeatures) == 0);
 #ifdef PODISH_VK_DRAW
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 0) == 0);
 #ifndef PODISH_VK_SHADER_DISABLED

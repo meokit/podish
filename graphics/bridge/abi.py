@@ -126,6 +126,10 @@ _VULKAN_POLICY = (
     ("vkCreateSampler", 87, "borrow", "device"),
     ("vkDestroySampler", 88, "borrow", "device"),
     ("vkGetRenderAreaGranularity", 89, "borrow", "device"),
+    ("vkCmdUpdateBuffer", 90, "borrow", "device"),
+    ("vkCmdCopyBufferToImage", 91, "borrow", "device"),
+    ("vkCmdCopyImage", 92, "borrow", "device"),
+    ("vkCmdBlitImage", 93, "borrow", "device"),
 )
 
 # Current thunk supports integer/pointer AAPCS64 arguments only. Refuse to

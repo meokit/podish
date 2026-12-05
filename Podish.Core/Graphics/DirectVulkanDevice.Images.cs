@@ -36,6 +36,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         internal nint CreateImage, DestroyImage, ImageRequirements, BindImage, ClearImage, CopyImageToBuffer;
         internal nint ImageFormatQuery, Physical;
+        internal nint CopyBufferToImage, CopyImageRegion, BlitImage;
+        internal uint OptimalFormatFeatures;
         internal readonly Dictionary<ulong, Image> Images = [];
     }
 
@@ -69,7 +71,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (s.FormatProperties != 0 && format == Rgba8)
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint optimal = U32(p, 4) & 0xc080u;
+            uint optimal = U32(p, 4) & 0xcc80u;
             p.Clear(); Put32(p, 4, optimal);
         }
         Write(task, output, p);
@@ -113,8 +115,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.BindImage = DeviceProc(s, d.Handle, "vkBindImageMemory\0"u8);
         d.ClearImage = DeviceProc(s, d.Handle, "vkCmdClearColorImage\0"u8);
         d.CopyImageToBuffer = DeviceProc(s, d.Handle, "vkCmdCopyImageToBuffer\0"u8);
+        d.CopyBufferToImage = DeviceProc(s, d.Handle, "vkCmdCopyBufferToImage\0"u8);
+        d.CopyImageRegion = DeviceProc(s, d.Handle, "vkCmdCopyImage\0"u8);
+        d.BlitImage = DeviceProc(s, d.Handle, "vkCmdBlitImage\0"u8);
+        Span<byte> features = stackalloc byte[12]; features.Clear();
+        if (s.FormatProperties == 0) return false;
+        fixed (byte* p = features)
+            ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, Rgba8, p);
+        d.OptimalFormatFeatures = U32(features, 4);
         return d.ImageFormatQuery != 0 && d.CreateImage != 0 && d.DestroyImage != 0 && d.ImageRequirements != 0 &&
-            d.BindImage != 0 && d.ClearImage != 0 && d.CopyImageToBuffer != 0;
+            d.BindImage != 0 && d.ClearImage != 0 && d.CopyImageToBuffer != 0 &&
+            d.CopyBufferToImage != 0 && d.CopyImageRegion != 0 && d.BlitImage != 0;
     }
 
     private int DispatchImages(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
@@ -260,6 +271,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdPipelineBarrier: return ImageBarrier(d, c, task, f);
             case DirectVulkanOperation.CmdClearColorImage: return ClearColor(d, c, task, f);
             case DirectVulkanOperation.CmdCopyImageToBuffer: return CopyImage(d, c, task, f);
+            case DirectVulkanOperation.CmdCopyBufferToImage: return CopyBufferImage(d, c, task, f);
+            case DirectVulkanOperation.CmdCopyImage: return CopyImagePair(d, c, task, f, false);
+            case DirectVulkanOperation.CmdBlitImage: return CopyImagePair(d, c, task, f, true);
             default: return DispatchGraphicsCommand(d, c, task, f);
         }
     }
@@ -319,9 +333,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return Poison(c);
         Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
         ulong offset = U64(b, 0), length = (ulong)image.Width * image.Height * 4;
-        if ((offset & 3) != 0 || U32(b, 8) != 0 || U32(b, 12) != 0 || U32(b, 16) != 1 || U32(b, 20) != 0 ||
-            U32(b, 24) != 0 || U32(b, 28) != 1 || U32(b, 32) != 0 || U32(b, 36) != 0 || U32(b, 40) != 0 ||
-            U32(b, 44) != image.Width || U32(b, 48) != image.Height || U32(b, 52) != 1 ||
+        if (!WholeBufferImageRegion(b, image) ||
             !TryResourceRange(d, f[4], offset, length, TransferDestination, out var buffer, out var write)) return Poison(c);
         var use = UseImage(c, image, f[2], TransferSrcLayout);
         if (use == null || !use.Defined) return Poison(c);
@@ -333,5 +345,72 @@ internal sealed unsafe partial class DirectVulkanDevice
         c.ImageOperations++;
         return Success;
     }
+    private static bool ColorLayers(ReadOnlySpan<byte> b) => U32(b, 0) == 1 && U32(b, 4) == 0 &&
+        U32(b, 8) == 0 && U32(b, 12) == 1;
+    private static bool ZeroOffset(ReadOnlySpan<byte> b) => b[..12].IndexOfAnyExcept((byte)0) < 0;
+    private static bool FullExtent(ReadOnlySpan<byte> b, Image image) =>
+        U32(b, 0) == image.Width && U32(b, 4) == image.Height && U32(b, 8) == 1;
+    private static bool WholeBufferImageRegion(ReadOnlySpan<byte> b, Image image) =>
+        (U64(b, 0) & 3) == 0 && U32(b, 8) == 0 && U32(b, 12) == 0 &&
+        ColorLayers(b[16..]) && ZeroOffset(b[32..]) && FullExtent(b[44..], image);
+
+    private static int CopyBufferImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (!CanImageRecord(d, c) || (uint)f[4] != TransferDstLayout || (uint)f[5] != 1 ||
+            !d.Images.TryGetValue(f[3], out var image) || image.MemoryToken == 0 || (image.Usage & TransferDestination) == 0)
+            return Poison(c);
+        Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
+        if (!WholeBufferImageRegion(b, image) ||
+            !TryResourceRange(d, f[2], U64(b, 0), (ulong)image.Width * image.Height * 4,
+                TransferSource, out var buffer, out var read)) return Poison(c);
+        var use = UseImage(c, image, f[3], TransferDstLayout);
+        if (use == null) return Poison(c);
+        fixed (byte* ptr = b)
+            ((delegate* unmanaged<nint, ulong, ulong, uint, uint, void*, void>)d.CopyBufferToImage)
+                (c.Handle, buffer.Handle, image.Handle, TransferDstLayout, 1, ptr);
+        TransferBarrier(d, c);
+        c.Transfers.Add(new Transfer(read, null));
+        use.Defined = true;
+        c.ImageOperations++;
+        return Success;
+    }
+
+    private static int CopyImagePair(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f, bool blit)
+    {
+        if (!CanImageRecord(d, c) || f[2] == f[4] || (uint)f[3] != TransferSrcLayout ||
+            (uint)f[5] != TransferDstLayout || (uint)f[6] != 1 ||
+            !d.Images.TryGetValue(f[2], out var src) || !d.Images.TryGetValue(f[4], out var dst) ||
+            src.MemoryToken == 0 || dst.MemoryToken == 0 ||
+            (src.Usage & TransferSource) == 0 || (dst.Usage & TransferDestination) == 0)
+            return Poison(c);
+        Span<byte> b = stackalloc byte[blit ? 80 : 68]; Read(task, f[8], b);
+        if (blit)
+        {
+            // Nearest-neighbor, whole single-layer color images, no flips.
+            if ((d.QueueFlags & 1) == 0 || (d.OptimalFormatFeatures & 0xc00u) != 0xc00u || (uint)f[9] != 0 ||
+                !ColorLayers(b) || !ZeroOffset(b[16..]) || !FullExtent(b[28..], src) ||
+                !ColorLayers(b[40..]) || !ZeroOffset(b[56..]) || !FullExtent(b[68..], dst)) return Poison(c);
+        }
+        else if (src.Width != dst.Width || src.Height != dst.Height || !ColorLayers(b) ||
+            !ZeroOffset(b[16..]) || !ColorLayers(b[28..]) || !ZeroOffset(b[44..]) ||
+            !FullExtent(b[56..], src)) return Poison(c);
+        var source = UseImage(c, src, f[2], TransferSrcLayout);
+        var destination = UseImage(c, dst, f[4], TransferDstLayout);
+        if (source == null || !source.Defined || destination == null) return Poison(c);
+        fixed (byte* ptr = b)
+        {
+            if (blit)
+                ((delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, void*, uint, void>)d.BlitImage)
+                    (c.Handle, src.Handle, TransferSrcLayout, dst.Handle, TransferDstLayout, 1, ptr, 0);
+            else
+                ((delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, void*, void>)d.CopyImageRegion)
+                    (c.Handle, src.Handle, TransferSrcLayout, dst.Handle, TransferDstLayout, 1, ptr);
+        }
+        TransferBarrier(d, c);
+        destination.Defined = true;
+        c.ImageOperations++;
+        return Success;
+    }
+
 }
 #endif
