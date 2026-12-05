@@ -58,7 +58,11 @@ _start:
     mov x8,#93
     svc #0
 ASM
-"${CLANG:-clang}" --target=aarch64-linux-android33 -ffreestanding -fPIE -O2 -Wall -Wextra -Werror -nostdlib -fuse-ld=lld \
+extra=()
+if [[ ${PODISH_VK_STOCK_DRAW:-0} == 1 ]]; then
+    extra+=(-DPODISH_VK_STOCK_DRAW)
+fi
+"${CLANG:-clang}" "${extra[@]}" --target=aarch64-linux-android33 -ffreestanding -fPIE -O2 -Wall -Wextra -Werror -nostdlib -fuse-ld=lld \
     -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,_start -pie "$tmp/start.S" "$here/android-vulkan-loader-probe.c" \
     "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" -o "$root/probe"
 PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private --env LD_LIBRARY_PATH=/vendor/lib64/hw --rootfs "$root" -- /probe

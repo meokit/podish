@@ -1,5 +1,8 @@
 // Valid Vulkan 1.0 transfer program using only public entrypoints of the
 // unmodified Android loader. The loader itself owns dispatch-word setup.
+#ifdef PODISH_VK_STOCK_DRAW
+#include "android-stock-draw-probe.h"
+#endif
 static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, uint32_t family, int instanceFd) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetDeviceProcAddr);
@@ -114,6 +117,9 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     vkUnmapMemory(device, memory[1]);
     vkDestroyFence(device, fence, NULL);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
+#ifdef PODISH_VK_STOCK_DRAW
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1]) == 0);
+#endif
     vkDestroyCommandPool(device, pool, NULL);
     for (unsigned i = 0; i < 2; ++i) {
         vkDestroyBuffer(device, buffers[i], NULL);
