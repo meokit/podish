@@ -1,0 +1,49 @@
+panther-x2
+Linux aarch64
+NAME="Ubuntu"
+VERSION_ID="22.04"
+===CPU_MEM===
+4
+               total        used        free      shared  buff/cache   available
+Mem:           3.8Gi       1.2Gi       1.8Gi        23Mi       859Mi       2.5Gi
+Swap:          1.9Gi       798Mi       1.1Gi
+===FILESYSTEMS===
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/mmcblk1p2 ext4   29G  9.0G   19G  33% /
+/dev/mmcblk1p1 vfat  256M  111M  146M  44% /boot
+/dev/zram1     ext4   47M   46M     0 100% /var/log
+===TOOLS===
+repo absent
+/usr/bin/git
+git-lfs absent
+java absent
+javac absent
+/usr/bin/python3
+/usr/bin/make
+clang absent
+ninja absent
+docker absent
+podman absent
+qemu-x86_64 absent
+qemu-x86_64-static absent
+===BUILD_ROOTS===
+/root directory
+/home directory
+/opt directory
+/srv directory
+/mnt directory
+/tmp directory
+===CANDIDATES===
+root /root
+scan_exit=0
+root /home
+scan_exit=0
+root /opt
+scan_exit=0
+root /srv
+scan_exit=0
+root /mnt
+scan_exit=0
+root /tmp
+scan_exit=0
+===END===
