@@ -43,7 +43,7 @@ static int compressed_blit_probe(void* loader, VkPhysicalDevice physical, VkDevi
           (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT));
     CHECK(target.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
-    const unsigned width = base.width + 1, height = base.height, bw = format->side, bh = format->side;
+    const unsigned width = base.width + 1, height = base.height, bw = format->width, bh = format->height;
     const VkExtent3D extent = {width, height, 1};
     CHECK(width * height * 3 * 4 <= 4096);
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,

@@ -29,7 +29,7 @@ static int compressed_copy_probe(void* loader, VkPhysicalDevice physical, VkDevi
     LOAD(vkMapMemory);
     LOAD(vkUnmapMemory);
     LOAD(vkInvalidateMappedMemoryRanges);
-    const unsigned bytes = format->bytes, bw = format->side, bh = format->side;
+    const unsigned bytes = format->bytes, bw = format->width, bh = format->height;
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                             .imageType = VK_IMAGE_TYPE_2D,
                             .format = format->format,

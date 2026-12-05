@@ -91,8 +91,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int compressedTexture =
         viewportMode >= 47 && viewportMode - 47 < sizeof(compressedFixtures) / sizeof(compressedFixtures[0]);
     const CompressedFixture* compressed = compressedTexture ? &compressedFixtures[viewportMode - 47] : NULL;
-    unsigned blockSide = compressed ? compressed->side : 4, blockBytes = compressed ? compressed->bytes : 8;
-    const VkExtent3D baseExtent = {2 * blockSide - 1, blockSide + 1, 1},
+    unsigned blockWidth = compressed ? compressed->width : 4, blockHeight = compressed ? compressed->height : 4,
+             blockBytes = compressed ? compressed->bytes : 8;
+    const VkExtent3D baseExtent = {2 * blockWidth - 1, blockHeight + 1, 1},
                      edgeExtent = {baseExtent.width / 2, baseExtent.height / 2, 1};
     const int extraTexture = viewportMode >= 44 && viewportMode <= 46;
     const int srgbTexture = viewportMode == 44 || viewportMode == 46;
@@ -489,8 +490,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         if (compressedTexture) {
             region = (VkBufferImageCopy){.bufferOffset = blockBytes,
-                                         .bufferRowLength = 3 * blockSide,
-                                         .bufferImageHeight = 2 * blockSide,
+                                         .bufferRowLength = 3 * blockWidth,
+                                         .bufferImageHeight = 2 * blockHeight,
                                          .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                          .imageExtent = baseExtent};
             vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);

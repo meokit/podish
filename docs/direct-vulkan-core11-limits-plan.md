@@ -1385,3 +1385,25 @@ shader stage sampling are not complete. The bridge does not request
 the native family bits on behalf of a guest, and direct device-creation
 requests for the unadvertised family bits fail with FEATURE_NOT_PRESENT.
 No conformance or core version upgrade is claimed.
+
+### ASTC 5x4 through 8x6 footprints
+
+The independent native diagnostic now queries the full required 38-format
+ETC2/EAC plus 2D ASTC LDR inventory. On the actual driver each has optimal
+features 0x1d401 and successful sampled+transfer image query; attachment
+query fails. The format geometry audit
+`tests/vulkan/verify-compression-layouts.py` checks the pinned registry SHA,
+enum, block width, height and byte count against both the production table
+and deterministic GPU fixtures, excluding optional 3D/HDR formats.
+
+This slice adds the twelve UNORM/sRGB members for 5x4, 5x5, 6x5,
+6x6, 8x5 and 8x6. Rectangular blocks retain separate width/height
+alignment and padding strides throughout upload, image copy and blit.
+The native fixtures use a rectangular 2-block-by-2-block edge base mip
+and a one-block smaller mip, and sample the actual last texel row.
+For all 26 now-reviewed formats the stock Bionic probe validates five
+compressed words, five sampled GPU colors, independent mip/layer copies
+with partial terminal block overwrite, and nearest/linear native source
+blit into RGBA8 with interpolated boundary pixels. Actual token, stock SMP,
+four concurrent native 1.1-ceiling HAL and the pure rectangular layout
+tests pass. No family bit, limit, resource budget or PGR1 change.

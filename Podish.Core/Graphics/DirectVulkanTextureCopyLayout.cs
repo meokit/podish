@@ -29,6 +29,18 @@ internal static class DirectVulkanTextureCopyLayout
         new(156, 4, 4, 16), // EAC RG11 SNORM
         new(157, 4, 4, 16), // ASTC 4x4 UNORM
         new(158, 4, 4, 16), // ASTC 4x4 sRGB
+        new(159, 5, 4, 16), // ASTC 5x4 UNORM
+        new(160, 5, 4, 16), // ASTC 5x4 sRGB
+        new(161, 5, 5, 16), // ASTC 5x5 UNORM
+        new(162, 5, 5, 16), // ASTC 5x5 sRGB
+        new(163, 6, 5, 16), // ASTC 6x5 UNORM
+        new(164, 6, 5, 16), // ASTC 6x5 sRGB
+        new(165, 6, 6, 16), // ASTC 6x6 UNORM
+        new(166, 6, 6, 16), // ASTC 6x6 sRGB
+        new(167, 8, 5, 16), // ASTC 8x5 UNORM
+        new(168, 8, 5, 16), // ASTC 8x5 sRGB
+        new(169, 8, 6, 16), // ASTC 8x6 UNORM
+        new(170, 8, 6, 16), // ASTC 8x6 sRGB
         new(171, 8, 8, 16), // ASTC 8x8 UNORM
         new(172, 8, 8, 16), // ASTC 8x8 sRGB
     ];
