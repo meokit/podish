@@ -873,3 +873,108 @@ Logs are the directories recorded by
 loader and HWC regression also passed real magenta pixels, three
 Wayland frames, late commit ordering, cancel/retirement, SPIR-V
 triangle, and GPU fill/copy (`/tmp/host-gl-vulkan-regression.log`).
+
+## Slice 8: stock SurfaceFlinger writes the actual HWC framebuffer target
+
+Enable the native reader and writer together with
+`PODISH_HOST_GL_ANDROID_READER=1 PODISH_HOST_GL_ANDROID_WRITER=1`.
+These are capability-gated experimental native features, not new
+capabilities of the WebGPU adapter. A native EGLImage token, its
+texture siblings, and an attached framebuffer hold separate references
+to one cached PGR1 image. A storage redefinition orphans the actual
+native sibling, just as GL does; it does not invalidate the independent
+EGLImage or an already dirty source. SurfaceFlinger uses this operation
+after every frame (redefining its FBO texture to 1x1 RGB), so this is
+required for its normal GL error semantics.
+
+- ANGLE retains the actual Metal texture resource and uses
+  `EGL_METAL_TEXTURE_ANGLE` for native EGLImage siblings. On
+  publication it uses the existing Metal compute copy to the shared
+  RGBA backing, in the current renderer's command queue.
+- Zink retains the actual Gallium texture resource, uses real native
+  `EGL_GL_TEXTURE_2D_KHR` siblings, and performs a Vulkan blit for the
+  framebuffer orientation into the existing per-context/extent
+  cached optimal conversion image before copying to the typed shared
+  buffer. Both native copy paths finish real GPU work before returning.
+- C# uses the same typed exclusive producer import and shared
+  `ReserveWrite` / `Ready` / `TryBegin` / `Publish` lifecycle as
+  Android window, Wayland and Vulkan. The framebuffer renders into
+  private optimal storage; it only reserves the shared backing when
+  publishing that dirty source. The scheduler waits for existing
+  consumers outside the host display lock, revalidates the binding
+  and handles task cancellation. After actual completion, a published
+  epoch can be sampled by the existing independent compositor.
+  There is no CPU pixel relay or extra renderer context.
+- Native `EGL_KHR_fence_sync` and `EGL_ANDROID_native_fence_sync`
+  are exposed only with the actual native finish/writer capability.
+  Creating a fence may synchronously finish the current GPU queue
+  (including FBO publication and consumer retirement); it then returns
+  a real, signaled virtual sync-file. Imported native fence FDs are
+  validated as typed virtual sync-files and owned by the sync object;
+  client waits poll a duplicate outside the EGL lock, and a duplicate
+  exported FD survives EGL sync destruction. No API grants signal
+  authority to a fence observer. The browser retains its original
+  managed fence path. Neither backend advertises unimplemented
+  protected/recordable or server-side native fence wait capabilities.
+
+The first writable profile is **full-overwrite RGBA8888, ordinary
+2D level-zero FBO color output, one dirty image at a time per context**.
+Arbitrary mutable EGLImage uploads, multisampled native buffers,
+renderbuffer import, protected content, and general bidirectional
+read/write storage semantics remain unvalidated. Native fence creation
+is deliberately synchronous for this first pass, not an asynchronous
+GPU timeline performance claim.
+
+### Reproduce the stock SurfaceFlinger acceptance
+
+Build the public Android API 33 diagnostic layer (the existing Android
+boot fixture supplies the actual services and stock EGL loader):
+
+```sh
+sdk="$HOME/Library/Android/sdk"
+classes=$(mktemp -d)
+javac --release 8 -classpath "$sdk/platforms/android-33/android.jar" \
+  -d "$classes" tests/gles/SurfaceFlingerProbe.java
+"$sdk/build-tools/35.0.0/d8" --min-api 33 \
+  --lib "$sdk/platforms/android-33/android.jar" \
+  --output /tmp/podish-sf-probe.jar "$classes/SurfaceFlingerProbe.class"
+
+PODISH_ANDROID_SF_PROBE_JAR=/tmp/podish-sf-probe.jar \
+PODISH_ANDROID_SF_SCREENSHOT=1 \
+PODISH_HOST_GL_BACKEND=angle PODISH_ANGLE_DIR="$angle" \
+  tests/gles/run-android-stock-window.sh "$base_boot_fixture" "$new_scratch" \
+    "$cli" "$ndk" /tmp/a64-glue /tmp/pgr1-gralloc/gralloc.podish.so "$hwc" "$compositor"
+# Or select Host Zink with the KosmicKrisp library as above.
+```
+
+The optional macOS screenshot test requires an accessible host window,
+Swift and Python Pillow. It samples the **actual displayed compositor
+output**, not a generated image; this diagnostic capture is not part
+of presentation. The probe uses stock Java SurfaceControl + EGL14 to
+create a visible Android layer and render eight alternating frames with
+a blue quadrant. The acceptance script checks real RenderEngine FBO
+publications, HWC Wayland GPU compositions, cached imports, no shm
+relay, and absence of GL/shader/fence errors. Both backends on Apple
+M5 Max passed: 8 real 540x320 app window transfers, 9 actual
+SurfaceFlinger FBO publications (including layer removal), 2 native
+writer imports reused, 14 host GPU compositions including refreshes,
+and the same blue top-left/green remainder in the final screenshot.
+Zink refreshed 8 distinct 540x320 reader publications; ANGLE refreshed
+zero (direct sampling alias). Logs and screenshots:
+`/tmp/host-gl-sf-{angle,zink}-acceptance2-dir` identifies each private
+scratch directory; see `android-trial/{engine.log,output/logcat.txt,output/surfaceflinger.png}`.
+
+The independent Bionic writer test
+(`PODISH_TEST_WRITER=1 tests/gles/run-android-window.sh ...`)
+also passed both backends: actual EGLImage siblings survive a deleted
+source name/token, orphan/rebind retains correct GL behavior, typed
+imported fence timeout/signal/FD lifetime, exact red/green/blue mapped
+diagnostic pixels, three GPU frame publications and compositions,
+and a worker's publication blocks until the actual compositor retires
+its previously published buffer. Native-only
+`tests/gles/host-gl-writer.py` checks the GPU copy and alpha/orientation
+with the actual ANGLE and Zink resources. The Python generator structural
+tests (11/11), targeted managed graphics tests (37/37), real Bionic
+split WebGPU EGL wire fixture, and built Wasm/Chrome actual GLES3 probe
+also passed; the latter showed the correct 540x320 red center and
+blue-gray corner, without host Vulkan.
