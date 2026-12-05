@@ -169,7 +169,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private const uint ShaderCapability = 1, MatrixCapability = 0;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
-            FragCoord = 15, FrontFacing = 17, VertexIndex = 42, InstanceIndex = 43;
+            FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43;
         private const uint BuiltIn = 11, Location = 30, None = uint.MaxValue;
         // Core opcodes from SPIRV-Headers; parsed instructions, not raw stream offsets.
         private enum Op : ushort
@@ -177,7 +177,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             Extension = 10, ExtInstImport = 11, MemoryModel = 14, EntryPoint = 15, ExecutionMode = 16, Capability = 17,
             TypeBool = 20, TypeInt = 21, TypeFloat = 22, TypeVector = 23, TypeMatrix = 24,
             TypeImage = 25, TypeSampler = 26, TypeSampledImage = 27, TypeArray = 28, TypeRuntimeArray = 29,
-            TypeStruct = 30, TypeOpaque = 31, TypePointer = 32, TypeForwardPointer = 39, Constant = 43, ConstantNull = 46,
+            TypeStruct = 30, TypeOpaque = 31, TypePointer = 32, TypeForwardPointer = 39, Constant = 43, ConstantComposite = 44, ConstantNull = 46,
             SpecConstantTrue = 48, SpecConstantFalse = 49, SpecConstant = 50, SpecConstantComposite = 51, SpecConstantOp = 52,
             Function = 54, FunctionEnd = 56, FunctionCall = 57, Variable = 59, Load = 61, Store = 62,
             AccessChain = 65, InBoundsAccessChain = 66, PtrAccessChain = 67, InBoundsPtrAccessChain = 70,
@@ -204,7 +204,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private uint _model = None, _entryId;
         private byte[]? _entry;
         private uint[]? _interface;
-        private uint _modeTarget;
+        private uint _modeTarget, _workgroupSizeId;
         private bool _originUpperLeft, _localSizeOne, _insideFunction;
         private int _instructions;
 
@@ -389,6 +389,22 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 case Op.Constant:
                     if (w.Length == 4 && _types[typeId].Kind == Op.TypeInt) _constants[resultId] = w[3];
                     return true;
+                case Op.ConstantComposite:
+                    // In Vulkan 1.0 the WorkgroupSize builtin may override
+                    // LocalSize. Both encodings must prove one invocation,
+                    // not just the execution mode.
+                    if (_decorations.TryGetValue(resultId, out var workgroup) &&
+                        workgroup.Kind == BuiltIn && workgroup.Value == WorkgroupSize)
+                    {
+                        var t = _types[typeId];
+                        if (_model != Compute || _workgroupSizeId != 0 || w.Length != 6 ||
+                            t.Kind != Op.TypeVector || t.B != 3 || !Int32(t.A) ||
+                            !_constants.TryGetValue(w[3], out uint x) || x != 1 ||
+                            !_constants.TryGetValue(w[4], out uint y) || y != 1 ||
+                            !_constants.TryGetValue(w[5], out uint z) || z != 1) return false;
+                        _workgroupSizeId = resultId;
+                    }
+                    return true;
                 case Op.ConstantNull:
                     if (_types[typeId].Kind == Op.TypeInt) _constants[resultId] = 0;
                     return true;
@@ -501,6 +517,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (_entry == null || _interface == null || _model == None ||
                 (_model == Fragment ? !_originUpperLeft || _modeTarget != _entryId :
                  _model == Compute ? !_localSizeOne || _modeTarget != _entryId : _originUpperLeft || _localSizeOne)) return null;
+            foreach (var decoration in _decorations)
+                if (decoration.Value.Kind == BuiltIn && decoration.Value.Value == WorkgroupSize &&
+                    decoration.Key != _workgroupSizeId) return null;
             // Bound even unused aggregate types; no arbitrarily-sized private or
             // local arrays can reach the driver compiler. Total declared storage
             // is a conservative scalar-byte estimate, not a GPU allocation ABI.

@@ -42,6 +42,9 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
                                    .pCode = unsupported_compute_local_size};
     VkShaderModule shader = 0;
     CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_ERROR_FEATURE_NOT_PRESENT && !shader);
+    sm.pCode = unsupported_compute_workgroup_size;
+    sm.codeSize = sizeof(unsupported_compute_workgroup_size);
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_ERROR_FEATURE_NOT_PRESENT && !shader);
     sm.pCode = alt ? storage_compute_alt : storage_compute;
     sm.codeSize = alt ? sizeof(storage_compute_alt) : sizeof(storage_compute);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_SUCCESS && shader);
