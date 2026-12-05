@@ -176,12 +176,13 @@ static int run_promoted(void) {
                           "VK_KHR_maintenance2",
                           "VK_KHR_multiview",
                           "VK_KHR_create_renderpass2",
-                          "VK_KHR_depth_stencil_resolve"};
+                          "VK_KHR_depth_stencil_resolve",
+                          "VK_KHR_dynamic_rendering"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 13,
+                              .enabledExtensionCount = 14,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
@@ -191,12 +192,18 @@ static int run_promoted(void) {
     missingDeps.ppEnabledExtensionNames = &rp2Only;
     missingDeps.pNext = NULL;
     CHECK(vkCreateDevice(physical, &missingDeps, NULL, &device) == VK_ERROR_EXTENSION_NOT_PRESENT && !device);
+    const char* dynamicOnly = "VK_KHR_dynamic_rendering";
+    missingDeps.ppEnabledExtensionNames = &dynamicOnly;
+    CHECK(vkCreateDevice(physical, &missingDeps, NULL, &device) == VK_ERROR_EXTENSION_NOT_PRESENT && !device);
     features.features.geometryShader = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     features.features.geometryShader = VK_FALSE;
     features.pNext = &features;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = VK_TRUE};
     VkPhysicalDeviceMultiviewFeatures multiview = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+                                                   .pNext = &dynamicRendering,
                                                    .multiview = VK_TRUE};
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
@@ -209,7 +216,13 @@ static int run_promoted(void) {
     features.pNext = &sync2;
     dci.enabledExtensionCount = 6;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    dci.enabledExtensionCount = 14;
     dci.enabledExtensionCount = 13;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    dci.enabledExtensionCount = 14;
+    dynamicRendering.dynamicRendering = 2;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    dynamicRendering.dynamicRendering = VK_TRUE;
     multiview.multiviewGeometryShader = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     multiview.multiviewGeometryShader = VK_FALSE;
@@ -226,6 +239,7 @@ static int run_promoted(void) {
     PFN_vkQueueSubmit2KHR submit2 = (PFN_vkQueueSubmit2KHR)vkGetDeviceProcAddr(device, "vkQueueSubmit2KHR");
     CHECK(!vkGetDeviceProcAddr(device, "vkTrimCommandPoolKHR"));
     CHECK(!vkGetDeviceProcAddr(device, "vkCreateRenderPass2KHR"));
+    CHECK(!vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
     VkQueue disabledQueue = NULL;
     CHECK(getQueue && submit2);
     getQueue(device, 0, 0, &disabledQueue);
@@ -238,9 +252,10 @@ static int run_promoted(void) {
     CHECK(createSem && createSem(device, &semInfo, NULL, &disabledSemaphore) == VK_ERROR_FEATURE_NOT_PRESENT);
     vkDestroyDevice(device, NULL);
     device = NULL;
-    dci.enabledExtensionCount = 13;
+    dci.enabledExtensionCount = 14;
     timeline.pNext = &multiview;
     multiview.multiview = VK_FALSE;
+    dynamicRendering.dynamicRendering = VK_FALSE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     PFN_vkCreateShaderModule disabledShader =
         (PFN_vkCreateShaderModule)vkGetDeviceProcAddr(device, "vkCreateShaderModule");
@@ -250,16 +265,40 @@ static int run_promoted(void) {
     VkShaderModule rejectedShader = VK_NULL_HANDLE;
     CHECK(disabledShader &&
           disabledShader(device, &disabledInfo, NULL, &rejectedShader) == VK_ERROR_FEATURE_NOT_PRESENT);
+    PFN_vkCmdBeginRenderingKHR disabledRender =
+        (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR");
+    PFN_vkCreateCommandPool createPool = (PFN_vkCreateCommandPool)vkGetDeviceProcAddr(device, "vkCreateCommandPool");
+    PFN_vkAllocateCommandBuffers allocateCmd =
+        (PFN_vkAllocateCommandBuffers)vkGetDeviceProcAddr(device, "vkAllocateCommandBuffers");
+    PFN_vkBeginCommandBuffer beginCmd = (PFN_vkBeginCommandBuffer)vkGetDeviceProcAddr(device, "vkBeginCommandBuffer");
+    PFN_vkEndCommandBuffer endCmd = (PFN_vkEndCommandBuffer)vkGetDeviceProcAddr(device, "vkEndCommandBuffer");
+    PFN_vkDestroyCommandPool destroyPool =
+        (PFN_vkDestroyCommandPool)vkGetDeviceProcAddr(device, "vkDestroyCommandPool");
+    CHECK(disabledRender && createPool && allocateCmd && beginCmd && endCmd && destroyPool);
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo poolInfo = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    CHECK(createPool(device, &poolInfo, NULL, &pool) == VK_SUCCESS);
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo ca = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+    CHECK(allocateCmd(device, &ca, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(beginCmd(cmd, &bi) == VK_SUCCESS);
+    VkRenderingInfo disabledInfo2 = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO};
+    disabledRender(cmd, &disabledInfo2);
+    CHECK(endCmd(cmd) != VK_SUCCESS);
+    destroyPool(device, pool, NULL);
     vkDestroyDevice(device, NULL);
     device = NULL;
+    dynamicRendering.dynamicRendering = VK_TRUE;
     multiview.multiview = VK_TRUE;
     sync2.synchronization2 = VK_TRUE;
     timeline.timelineSemaphore = VK_TRUE;
     timeline.pNext = &multiview;
-    dci.enabledExtensionCount = 13;
+    dci.enabledExtensionCount = 14;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
-    CHECK(!vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
+    CHECK(vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
 #if defined(PODISH_VK_INFLIGHT_CLOSE) && defined(PODISH_VK_HAL_WRAPPERS)
     CHECK(inflight_close(loader, physical, instance, device) == 0);
     CHECK(hal->common.close((struct hal_device_common*)hal) == 0);

@@ -23,6 +23,18 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
                   f'_Static_assert({constant} == {stype}, "{name} sType");',
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 for name, member, offset in [
+    ("VkRenderingInfo", "flags", 16), ("VkRenderingInfo", "renderArea", 20),
+    ("VkRenderingInfo", "layerCount", 36), ("VkRenderingInfo", "viewMask", 40),
+    ("VkRenderingInfo", "colorAttachmentCount", 44), ("VkRenderingInfo", "pColorAttachments", 48),
+    ("VkRenderingInfo", "pDepthAttachment", 56), ("VkRenderingInfo", "pStencilAttachment", 64),
+    ("VkRenderingAttachmentInfo", "imageView", 16), ("VkRenderingAttachmentInfo", "imageLayout", 24),
+    ("VkRenderingAttachmentInfo", "resolveMode", 28), ("VkRenderingAttachmentInfo", "resolveImageView", 32),
+    ("VkRenderingAttachmentInfo", "resolveImageLayout", 40), ("VkRenderingAttachmentInfo", "loadOp", 44),
+    ("VkRenderingAttachmentInfo", "storeOp", 48), ("VkRenderingAttachmentInfo", "clearValue", 52),
+    ("VkPipelineRenderingCreateInfo", "viewMask", 16), ("VkPipelineRenderingCreateInfo", "colorAttachmentCount", 20),
+    ("VkPipelineRenderingCreateInfo", "pColorAttachmentFormats", 24), ("VkPipelineRenderingCreateInfo", "depthAttachmentFormat", 32),
+    ("VkPipelineRenderingCreateInfo", "stencilAttachmentFormat", 36),
+    ("VkPhysicalDeviceDynamicRenderingFeatures", "dynamicRendering", 16),
     ("VkPhysicalDeviceDepthStencilResolveProperties", "supportedDepthResolveModes", 16),
     ("VkPhysicalDeviceDepthStencilResolveProperties", "supportedStencilResolveModes", 20),
     ("VkPhysicalDeviceDepthStencilResolveProperties", "independentResolveNone", 24),

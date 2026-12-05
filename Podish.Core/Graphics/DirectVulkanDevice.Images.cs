@@ -416,6 +416,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
+    // Fixed-function depth/stencil resolve uses COLOR_ATTACHMENT_OUTPUT
+    // and COLOR_ATTACHMENT_{READ,WRITE}, even for depth/stencil formats.
+    // Keep the existing narrow layout domain, accepting the explicit
+    // resolve union and conservatively widening native depth barriers.
+    private const uint ResolveDepthStage = DepthStage | ColorStage, ResolveDepthAccess = DepthAccess | 0x180u;
+    private static bool ResolveDepthBarrier(Device d, uint layout) =>
+        layout == DepthLayout && d.DepthResolveCapability.Path != NativeDepthResolvePath.None;
+    private static bool ExtendedAttachmentScope(Device d, uint layout, ulong stage, ulong access) =>
+        ResolveDepthBarrier(d, layout) && stage == ResolveDepthStage && access == ResolveDepthAccess ||
+        layout == ColorLayout && stage == ColorStage && access == 0x180u;
+
     private static int ImageBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (!CanImageRecord(d, c) || (uint)f[4] != 0 || (uint)f[5] != 0 || (uint)f[8] != 0 || (uint)f[10] != 1)
@@ -428,12 +439,17 @@ internal sealed unsafe partial class DirectVulkanDevice
             return d.Images.TryGetValue(token, out var presented) ? NativePresentBarrier(d, c, presented, token, b, f) : Poison(c);
         if (!Header(b, 45) || !d.Maintenance2Enabled && (MixedDepthLayout(old) || MixedDepthLayout(next)) || !LayoutAccess(old, out uint srcStage, out uint srcAccess, out uint srcUsage) ||
             !LayoutAccess(next, out uint dstStage, out uint dstAccess, out uint dstUsage) || next == Undefined || (old == next && !AttachmentDepthLayout(old)) ||
-            (uint)f[2] != srcStage || (uint)f[3] != dstStage || U32(b, 16) != srcAccess || U32(b, 20) != dstAccess ||
+            ((uint)f[2] != srcStage || U32(b, 16) != srcAccess) && !ExtendedAttachmentScope(d, old, (uint)f[2], U32(b, 16)) ||
+            ((uint)f[3] != dstStage || U32(b, 20) != dstAccess) && !ExtendedAttachmentScope(d, next, (uint)f[3], U32(b, 20)) ||
             U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily || !d.Images.TryGetValue(token, out var image) || !image.Bound || !WholeRange(b[48..], image.Aspect, image.Layers) ||
             (image.Usage & (srcUsage | dstUsage)) != (srcUsage | dstUsage) ||
             ((old is ColorLayout or ShaderReadLayout || next is ColorLayout or ShaderReadLayout || AttachmentDepthLayout(old) || AttachmentDepthLayout(next)) && (d.QueueFlags & 1) == 0)) return Poison(c);
         var use = UseImage(d, c, image, token, old);
         if (use == null) return Poison(c);
+        if (old == ColorLayout) srcAccess = 0x180u;
+        if (next == ColorLayout) dstAccess = 0x180u;
+        if (ResolveDepthBarrier(d, old)) { srcStage = ResolveDepthStage; srcAccess = ResolveDepthAccess; }
+        if (ResolveDepthBarrier(d, next)) { dstStage = ResolveDepthStage; dstAccess = ResolveDepthAccess; }
         b.Clear(); Put32(b, 0, 45); Put32(b, 16, srcAccess); Put32(b, 20, dstAccess);
         Put32(b, 24, old); Put32(b, 28, next); Put32(b, 32, IgnoredFamily); Put32(b, 36, IgnoredFamily);
         Put64(b, 40, image.Handle); ImageRange(b[48..], image.Aspect, image.Layers);

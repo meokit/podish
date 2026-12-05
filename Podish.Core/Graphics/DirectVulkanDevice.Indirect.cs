@@ -38,7 +38,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint count, uint stride, bool indexed)
     {
         uint size = indexed ? 20u : 16u;
-        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || count != 1 ||
+        if (!CanGraphicsRecord(d, c) || !c.InRenderScope || count != 1 ||
             (stride != 0 && (stride < size || (stride & 3) != 0)) ||
             !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline))
             return Poison(c);

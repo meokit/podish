@@ -135,11 +135,15 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!d.Maintenance2Enabled && (MixedDepthLayout(old) || MixedDepthLayout(next)) || !LayoutAccess(old, out uint ss, out uint sa, out uint su) ||
                 !LayoutAccess(next, out uint ds, out uint da, out uint du) ||
                 next == Undefined || (old == next && !AttachmentDepthLayout(old)) ||
-                !LayoutStage2(U64(b, 16), U64(b, 24), ss, sa) ||
-                !LayoutStage2(U64(b, 32), U64(b, 40), ds, da) ||
+                !LayoutStage2(U64(b, 16), U64(b, 24), ss, sa) && !ExtendedAttachmentScope(d, old, U64(b, 16), U64(b, 24)) ||
+                !LayoutStage2(U64(b, 32), U64(b, 40), ds, da) && !ExtendedAttachmentScope(d, next, U64(b, 32), U64(b, 40)) ||
                 (image.Usage & (su | du)) != (su | du)) return Poison(c);
             use = UseImage(d, c, image, U64(b, 64), old);
             if (use == null) return Poison(c);
+            if (old == ColorLayout) Put64(b, 24, 0x180u);
+            if (next == ColorLayout) Put64(b, 40, 0x180u);
+            if (ResolveDepthBarrier(d, old)) { Put64(b, 16, ResolveDepthStage); Put64(b, 24, ResolveDepthAccess); }
+            if (ResolveDepthBarrier(d, next)) { Put64(b, 32, ResolveDepthStage); Put64(b, 40, ResolveDepthAccess); }
             Put64(b, 64, image.Handle); ImageRange(b[72..], image.Aspect, image.Layers);
         }
         fixed (byte* p = info, m = memories, b = buffers, i = imageBytes)

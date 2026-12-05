@@ -37,7 +37,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (c.State != CommandState.Recording || !c.NativeRecording || c.ImageOperations >= MaxTransfers ||
             !GetGraphics(d, token, GraphicsKind.Layout, out var layout) || stages == 0 || stages != layout.PushStages ||
             (stages & 0x11u) != 0 && (d.QueueFlags & 1) == 0 ||
-            (stages & 32u) != 0 && ((d.QueueFlags & 2) == 0 || c.ActiveFramebuffer != 0) ||
+            (stages & 32u) != 0 && ((d.QueueFlags & 2) == 0 || c.InRenderScope) ||
             size == 0 || ((offset | size) & 3) != 0 || offset > layout.PushBytes || size > layout.PushBytes - offset)
             return Poison(c);
         Span<byte> bytes = stackalloc byte[(int)size]; Read(task, f[6], bytes);

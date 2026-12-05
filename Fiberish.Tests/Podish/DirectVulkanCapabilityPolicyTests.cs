@@ -6,6 +6,14 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanCapabilityPolicyTests
 {
     private static uint Api(int minor) => (1u << 22) | ((uint)minor << 12);
+    [Theory]
+    [InlineData(3, 4, false, true, 1)]
+    [InlineData(1, 4, true, true, 2)]
+    [InlineData(1, 4, false, true, 0)]
+    [InlineData(3, 4, true, false, 0)]
+    public void DynamicRenderingRequiresActualNativeFeatureAndPath(int instance, int physical, bool extension, bool feature, int expected) =>
+        Assert.Equal(expected, (int)DirectVulkanCapabilityPolicy.DynamicRendering(Api(instance), Api(physical), extension, feature));
+
     [Fact]
     public void DepthResolveRequiresActualPathAndSampleZero()
     {

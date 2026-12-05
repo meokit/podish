@@ -232,6 +232,8 @@ VULKAN_PROMOTED_POLICY = (
     ("vkCmdBeginRenderPass2KHR", 173, 8192, "device"),
     ("vkCmdNextSubpass2KHR", 174, 8192, "device"),
     ("vkCmdEndRenderPass2KHR", 175, 8192, "device"),
+    ("vkCmdBeginRenderingKHR", 176, 32768, "device"),
+    ("vkCmdEndRenderingKHR", 177, 32768, "device"),
 )
 VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_POLICY}
 
@@ -297,6 +299,10 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkSubpassEndInfo", 1000109006, 16),
     ("VkPhysicalDeviceDepthStencilResolveProperties", 1000199000, 32),
     ("VkSubpassDescriptionDepthStencilResolve", 1000199001, 32),
+    ("VkRenderingInfo", 1000044000, 72),
+    ("VkRenderingAttachmentInfo", 1000044001, 72),
+    ("VkPipelineRenderingCreateInfo", 1000044002, 40),
+    ("VkPhysicalDeviceDynamicRenderingFeatures", 1000044003, 24),
 )
 
 def vulkan_canonical_name(name):

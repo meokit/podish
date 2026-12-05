@@ -557,3 +557,17 @@ stock Android loader. See [maintenance/rendering gates](direct-vulkan-maintenanc
 The remaining standard dynamic-rendering dependencies are RenderPass2
 and depth/stencil resolve. The guest remains a restricted Vulkan 1.0
 profile; dynamic rendering remains unadvertised.
+
+### RenderPass2 / depth-stencil resolve / dynamic rendering gate completed
+
+Standard dependency topology is now implemented for the same restricted
+guest Vulkan 1.0 profile: actual `VK_KHR_create_renderpass2`,
+`VK_KHR_depth_stencil_resolve` and `VK_KHR_dynamic_rendering`; native
+capability paths distinguish core promotion from actual KHR extensions.
+The full dependency chain is checked at guest device creation; features
+are enabled only when requested. RenderPass2 runs actual multi-view and
+multi-subpass commands; depth/stencil resolve and dynamic rendering
+execute real native GPU passes and readback checks. See
+[maintenance/rendering gates](direct-vulkan-maintenance-rendering.md)
+for supported attachment, synchronization, per-view and resolve domains
+and explicit restrictions. Not Vulkan 1.1/1.2/1.3/1.4 conformance.

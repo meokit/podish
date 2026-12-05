@@ -159,9 +159,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         uint mask = pipeline.DynamicMask;
         if ((c.DynamicSet & mask) != mask ||
-            !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame)) return false;
-        return ((mask & DynamicViewport) == 0 || c.ViewportRight <= frame.Width && c.ViewportBottom <= frame.Height) &&
-            ((mask & DynamicScissor) == 0 || c.ScissorRight <= frame.Width && c.ScissorBottom <= frame.Height);
+            !ScopeExtent(d, c, out uint width, out uint height)) return false;
+        return ((mask & DynamicViewport) == 0 || c.ViewportRight <= width && c.ViewportBottom <= height) &&
+            ((mask & DynamicScissor) == 0 || c.ScissorRight <= width && c.ScissorBottom <= height);
     }
 }
 #endif

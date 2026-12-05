@@ -50,7 +50,10 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
         (PFN_vkCmdBeginRenderPass2KHR)vkGetDeviceProcAddr(device, "vkCmdBeginRenderPass2KHR");
     PFN_vkCmdNextSubpass2KHR next2 = (PFN_vkCmdNextSubpass2KHR)vkGetDeviceProcAddr(device, "vkCmdNextSubpass2KHR");
     PFN_vkCmdEndRenderPass2KHR end2 = (PFN_vkCmdEndRenderPass2KHR)vkGetDeviceProcAddr(device, "vkCmdEndRenderPass2KHR");
-    CHECK(create2 && begin2 && next2 && end2);
+    PFN_vkCmdBeginRenderingKHR beginDynamic =
+        (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR");
+    PFN_vkCmdEndRenderingKHR endDynamic = (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(device, "vkCmdEndRenderingKHR");
+    CHECK(create2 && begin2 && next2 && end2 && beginDynamic && endDynamic);
     enum { Side = 32, Layers = 6, Pixels = Side * Side, Bytes = Pixels * Layers * 4 };
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
@@ -203,10 +206,12 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     // First full mask, then a noncontiguous subset with flipped InstanceIndex.
     // Unselected layers must retain their earlier contents exactly.
-    for (unsigned passNo = 0; passNo < 3; passNo++) {
-        mask = passNo == 0 ? 0x3f : passNo == 1 ? 0x21 : 0x12;
+    for (unsigned passNo = 0; passNo < 5; passNo++) {
+        mask = passNo == 0 ? 0x3f : passNo == 1 ? 0x21 : passNo == 2 ? 0x12 : passNo == 3 ? 0x0c : 0x3f;
         correlation = mask;
-        VkRenderPass pass;
+        VkRenderPass pass = VK_NULL_HANDLE;
+        const int dynamic = passNo >= 3;
+        const int loadOnly = passNo == 4;
         const int twoSubpasses = passNo == 2;
         if (passNo == 0) {
 #ifdef PODISH_VK_DIRECT_PROMOTED
@@ -216,7 +221,7 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
             mask = validMask;
 #endif
             CHECK(vkCreateRenderPass(device, &rp, NULL, &pass) == VK_SUCCESS);
-        } else {
+        } else if (!dynamic) {
             VkAttachmentDescription2 att[2] = {0};
             for (unsigned i = 0; i < 2; i++) {
                 att[i] = (VkAttachmentDescription2){.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
@@ -280,10 +285,16 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
                                       .width = Side,
                                       .height = Side,
                                       .layers = 1};
-        VkFramebuffer frame;
-        CHECK(vkCreateFramebuffer(device, &fi, NULL, &frame) == VK_SUCCESS);
+        VkFramebuffer frame = VK_NULL_HANDLE;
+        if (!dynamic)
+            CHECK(vkCreateFramebuffer(device, &fi, NULL, &frame) == VK_SUCCESS);
         pipelineInfo.renderPass = pass;
-        pipelineInfo.pDepthStencilState = twoSubpasses ? NULL : &depth;
+        VkPipelineRenderingCreateInfo rendering = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                                   .viewMask = mask,
+                                                   .colorAttachmentCount = 1,
+                                                   .pColorAttachmentFormats = &formats[0]};
+        pipelineInfo.pNext = dynamic ? &rendering : NULL;
+        pipelineInfo.pDepthStencilState = twoSubpasses || dynamic ? NULL : &depth;
         pipelineInfo.subpass = 0;
         stages[1].module = modules[passNo ? 2 : 1];
         VkPipeline pipeline, second = VK_NULL_HANDLE;
@@ -326,7 +337,8 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
         barrier.oldLayout = passNo ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
         barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         barrier.srcAccessMask = passNo ? VK_ACCESS_TRANSFER_READ_BIT : 0;
-        barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barrier.dstAccessMask = loadOnly ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                         : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         vkCmdPipelineBarrier(cmd, passNo ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
         VkClearValue clear = {.color.float32 = {1, 1, 1, 1}};
@@ -340,12 +352,29 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
         VkSubpassEndInfo se = {.sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
         if (passNo == 0)
             vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-        else
+        else if (dynamic) {
+            VkRenderingAttachmentInfo att = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                             .imageView = views[0],
+                                             .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                             .loadOp =
+                                                 loadOnly ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                             .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                             .clearValue = clear};
+            VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                  .renderArea = rect,
+                                  .layerCount = 1,
+                                  .viewMask = mask,
+                                  .colorAttachmentCount = 1,
+                                  .pColorAttachments = &att};
+            beginDynamic(cmd, &ri);
+        } else
             begin2(cmd, &rbi, &sb);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        if (!loadOnly)
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         // Test the minimum required maxMultiviewInstanceIndex, not a
         // fabricated large property with a firstInstance=0-only draw.
-        vkCmdDraw(cmd, 3, 1, 0, passNo ? 0 : ((1u << 27) - 1));
+        if (!loadOnly)
+            vkCmdDraw(cmd, 3, 1, 0, passNo ? 0 : ((1u << 27) - 1));
         if (twoSubpasses) {
             next2(cmd, &sb, &se);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, second);
@@ -353,6 +382,8 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
         }
         if (passNo == 0)
             vkCmdEndRenderPass(cmd);
+        else if (dynamic)
+            endDynamic(cmd);
         else
             end2(cmd, &se);
         barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -390,17 +421,35 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
             }
             CHECK(colored == 288);
             unsigned highInstance =
-                !((passNo >= 1 && (0x21 & (1u << layer))) || (passNo >= 2 && (0x12 & (1u << layer))));
+                !((passNo >= 1 && (0x21 & (1u << layer))) || (passNo >= 2 && (0x12 & (1u << layer))) ||
+                  (passNo >= 3 && (0x0c & (1u << layer))));
             int right = ((layer ^ highInstance) & 1) != 0;
             CHECK(right ? 2 * sumX > colored * (Side - 1) : 2 * sumX < colored * (Side - 1));
         }
         vkUnmapMemory(device, memory);
         vkFreeCommandBuffers(device, pool, 1, &cmd);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+        if (dynamic) {
+            CHECK(vkAllocateCommandBuffers(device, &ca, &cmd) == VK_SUCCESS);
+            CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+            VkRenderingInfo bad = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                   .flags = VK_RENDERING_SUSPENDING_BIT,
+                                   .renderArea = rect,
+                                   .layerCount = 1,
+                                   .viewMask = mask,
+                                   .colorAttachmentCount = 1};
+            beginDynamic(cmd, &bad);
+            CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
+            vkFreeCommandBuffers(device, pool, 1, &cmd);
+        }
+#endif
         if (second)
             vkDestroyPipeline(device, second, NULL);
         vkDestroyPipeline(device, pipeline, NULL);
-        vkDestroyFramebuffer(device, frame, NULL);
-        vkDestroyRenderPass(device, pass, NULL);
+        if (!dynamic) {
+            vkDestroyFramebuffer(device, frame, NULL);
+            vkDestroyRenderPass(device, pass, NULL);
+        }
     }
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyShaderModule(device, modules[2], NULL);
@@ -415,5 +464,6 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
     line("PASS: real six-view multiview color/depth GPU draw, ViewIndex vertex+fragment, max instance index, "
          "noncontiguous mask preserves other layers");
     line("PASS: actual RenderPass2 color/depth and two-subpass distinct view masks, all four KHR commands");
+    line("PASS: dynamic rendering multiview 0x0c, prior layers retained; full LOAD/STORE preserves all pixels");
     return 0;
 }

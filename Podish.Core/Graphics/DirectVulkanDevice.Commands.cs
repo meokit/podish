@@ -112,6 +112,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal IndirectRead? Indirect;
         internal readonly List<ulong> UsedBoundBuffers = new(MaxBuffers);
         internal ulong ActiveFramebuffer, BoundPipeline;
+        internal DynamicScope? Rendering;
+        internal bool InRenderScope => ActiveFramebuffer != 0 || Rendering != null;
         internal uint ActiveSubpass, SubpassContents;
         internal ulong ExecutedSecondaryToken;
         internal CommandBuffer? ExecutedSecondary;
@@ -255,7 +257,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
-        command.ActiveRenderPass2 = false;
+        command.ActiveRenderPass2 = false; command.Rendering = null;
         command.ActiveSubpass = command.SubpassContents = 0;
         command.ExecutedSecondaryToken = 0; command.ExecutedSecondary = null;
         command.ActiveImage = null;
@@ -467,7 +469,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         // A rejected void vkCmd* operation poisons recording. Do not end or
         // submit a native command stream that no longer matches the guest.
         if (command.State != CommandState.Recording || !command.NativeRecording || command.ActiveQuery != 0 ||
-            (command.Level == 0 ? command.ActiveFramebuffer != 0 : command.ActiveFramebuffer == 0)) return InitializationFailed;
+            (command.Level == 0 ? command.InRenderScope : command.ActiveFramebuffer == 0)) return InitializationFailed;
         int rc = ((delegate* unmanaged<nint, int>)d.EndCommand)(command.Handle);
         command.NativeRecording = false;
         command.State = rc == Success ? CommandState.Executable : CommandState.Invalid;
@@ -516,7 +518,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static bool CanRecord(Device d, CommandBuffer command) =>
         SupportsTransfer(d) && command.State == CommandState.Recording && command.NativeRecording &&
-        command.Transfers.Count < MaxTransfers && command.ActiveFramebuffer == 0;
+        command.Transfers.Count < MaxTransfers && !command.InRenderScope;
 
     private static int Poison(CommandBuffer command)
     {

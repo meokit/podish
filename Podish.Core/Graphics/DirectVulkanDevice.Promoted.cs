@@ -17,6 +17,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         new(GuestExtension.CopyCommands2, "VK_KHR_copy_commands2\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance3, "VK_KHR_maintenance3\0"u8.ToArray(), 1),
         new(GuestExtension.Synchronization2, "VK_KHR_synchronization2\0"u8.ToArray(), 1),
+        new(GuestExtension.DynamicRendering, "VK_KHR_dynamic_rendering\0"u8.ToArray(), 1),
         new(GuestExtension.DepthStencilResolve, "VK_KHR_depth_stencil_resolve\0"u8.ToArray(), 1),
         new(GuestExtension.RenderPass2, "VK_KHR_create_renderpass2\0"u8.ToArray(), 1),
         new(GuestExtension.Multiview, "VK_KHR_multiview\0"u8.ToArray(), 1),
@@ -31,6 +32,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) |
+        (NativeDynamicRendering(s, physical) != NativeDynamicRenderingPath.None ? GuestExtension.DynamicRendering : GuestExtension.None) |
         (NativeDepthResolve(s, physical).Path != NativeDepthResolvePath.None ? GuestExtension.DepthStencilResolve : GuestExtension.None) |
         (NativeRenderPass2(s, physical) != NativeRenderPass2Path.None ? GuestExtension.RenderPass2 : GuestExtension.None) |
         (NativeMultiview(s, physical).Path != NativeMultiviewPath.None ? GuestExtension.Multiview : GuestExtension.None) |
@@ -111,6 +113,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         var available = CommonDeviceExtensions(s);
         if (_hostAnyMaintenance1) available |= GuestExtension.Maintenance1;
         if (bit == GuestExtension.RenderPass2 && AnyRenderPass2(s)) available |= bit;
+        if (bit == GuestExtension.DynamicRendering && AnyDynamicRendering(s)) available |= bit;
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnySync2) available |= GuestExtension.Synchronization2;
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnyTimeline) available |= GuestExtension.TimelineSemaphore;
         return ((bit == GuestExtension.Properties2 ? s.InstanceExtensions : available) & bit) != 0

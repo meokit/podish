@@ -293,3 +293,70 @@ aspects and NONE preservation, not differences between individual samples
 for MIN/MAX. Direct probes reject unsupported stencil AVERAGE and wrong
 attachment reference. The 58 generated LP64 structure ABI checks and
 10 Python generation tests pass. No version number change.
+
+## Standard dynamic rendering
+
+`VK_KHR_dynamic_rendering` is now an actual negotiated extension in the
+restricted guest profile, not a private opcode exposed as a guest API.
+Guest availability and device enablement require the entire standard
+Vulkan 1.0 dependency chain: Properties2, maintenance2, multiview,
+RenderPass2, depth/stencil resolve. Native effective API 1.3 uses the core
+commands; lower native API requires the actual KHR extension and native
+prerequisite extensions when not promoted. The real
+`VkPhysicalDeviceDynamicRenderingFeatures` is queried and only the
+requested, supported feature bit is chained into native device creation.
+Both KHR command thunks are generated from the pinned registry, with
+no core 1.3 symbol advertisement and no version bump.
+
+`VkPipelineRenderingCreateInfo`, `VkRenderingInfo` and each
+`VkRenderingAttachmentInfo` are independent checked snapshots. Pipeline
+creation shares actual vertex/fragment shader, descriptor, push,
+multisampling, dynamic state, blend and depth/stencil validation with
+render-pass pipelines. There is no synthetic native render pass or
+framebuffer: the command buffer holds an explicit dynamic render scope
+(width/height, samples, view mask, depth presence and attachment state).
+Bind/draw verify pipeline/scope compatibility, and an active scope prevents
+transfer/compute, nesting, secondary execution and command-buffer completion.
+All views and source/resolve images use the existing owner and used-resource
+lists. Destruction invalidates recorded uses; image layout/definition
+commits after native synchronous graphics completion as before.
+
+Bounded domain: one whole-image RGBA8 color attachment, explicit
+COLOR_ATTACHMENT_OPTIMAL, CLEAR or LOAD / STORE or DONT_CARE, 1x or
+actual native 4x samples; optional D32S8 depth+stencil in one combined
+attachment (both LOAD/STORE, preclear and explicit depth layout).
+Optional 4x color AVERAGE resolve to distinct 1x RGBA8, or actual
+depth/stencil resolve modes to a distinct precleared 1x D32S8 target, with
+native independent-mode properties respected. Native view mask support
+uses the existing six-view whole-array policy, with exact pipeline/scope
+view mask matching. Outside domain: multiple color attachments, arbitrary
+renderArea, depth-only/stencil-only attachment formats, independent
+depth/stencil layouts, suspend/resume flags, dynamic secondary inheritance,
+imported PGR1 images in the dynamic scope, local read and unrestricted
+sample counts. Multiview occlusion is rejected (native multiview queries
+consume multiple slots, whereas the existing state machine tracks one).
+Transfer/barrier operations still use the bounded existing API.
+
+For synchronization, fixed-function depth/stencil attachment resolve uses
+the color-output stage and color-attachment access bits even for depth
+formats. The checked legacy and sync2 barrier path now accepts the
+combined depth/color stage/access scope on depth attachment layout when
+the depth-resolve capability is enabled and widens the reviewed native
+depth barriers conservatively. Color barriers accept and cover attachment
+read+write for LOAD and resolve operations. See Khronos Vulkan
+[Render Pass synchronization](https://docs.vulkan.org/spec/latest/chapters/renderpass.html).
+The tests explicitly use the combined scope for depth resolve.
+
+Real Bionic GPU tests: RenderPass2 depth/stencil resolve followed by
+dynamic-rendering pipeline and EQUAL tests (288 red/736 blue in each
+of three modes); two further dynamic-rendering passes with actual native
+4x color AVERAGE resolve (1024 blue pixels), depth/stencil SAMPLE_ZERO
+both and depth SAMPLE_ZERO/stencil NONE, then dynamic depth/stencil
+validation draws (288/736). Six-view multiview test adds a native dynamic
+rendering mask 0x0c and validates untouched layers, then LOAD/STORE with
+all views preserves all pixels. Direct tests reject feature requests
+without the enabled extension, missing dependencies, invalid feature bool,
+commands with the extension enabled but feature disabled, and unsupported
+rendering flags. Native core route and native API-ceiling 1.1 KHR route
+run against KosmicKrisp; stock Android 13 loader uses the actual standard
+KHR commands. No other host driver or software pixels.

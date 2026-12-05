@@ -237,10 +237,14 @@ int main(void) {
                                   "VK_KHR_maintenance2",
                                   "VK_KHR_multiview",
                                   "VK_KHR_create_renderpass2",
-                                  "VK_KHR_depth_stencil_resolve"};
-    dci.enabledExtensionCount = 13;
+                                  "VK_KHR_depth_stencil_resolve",
+                                  "VK_KHR_dynamic_rendering"};
+    dci.enabledExtensionCount = 14;
     dci.ppEnabledExtensionNames = promotedExts;
+    VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = VK_TRUE};
     VkPhysicalDeviceMultiviewFeatures multiview = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+                                                   .pNext = &dynamicRendering,
                                                    .multiview = VK_TRUE};
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,

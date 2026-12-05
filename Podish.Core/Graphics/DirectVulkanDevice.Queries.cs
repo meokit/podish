@@ -7,8 +7,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         bool begin = f[0] == (ulong)DirectVulkanOperation.CmdBeginQuery;
         ulong token = f[2]; uint index = (uint)f[3];
-        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.QueryActions.Count >= MaxQueryActions ||
+        if (!CanGraphicsRecord(d, c) || !c.InRenderScope || c.QueryActions.Count >= MaxQueryActions ||
             !TrySync(d, token, SyncKind.QueryPool, out var pool) || pool.QueryType != 0 || !QueryRange(pool, index, 1))
+            return Poison(c);
+        // Multiview queries consume one native slot per selected view.
+        // Our single-slot state machine is intentionally single-view only.
+        if (c.Rendering is { ViewMask: not 0 } ||
+            GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) && frame.ViewMask != 0)
             return Poison(c);
         if (begin)
         {

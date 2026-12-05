@@ -66,8 +66,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!ReadPromotedOutput(task, output, DirectVulkanStruct.PhysicalDeviceFeatures2, out ulong next))
             return InitializationFailed;
-        Span<ulong> nodes = stackalloc ulong[3];
-        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[3];
+        Span<ulong> nodes = stackalloc ulong[4];
+        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[4];
         Span<byte> header = stackalloc byte[16], flag = stackalloc byte[12];
         int count = 0;
         while (next != 0)
@@ -75,7 +75,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (count == nodes.Length || next == output || (next & 7) != 0) return InitializationFailed;
             Read(task, next, header);
             var type = (DirectVulkanStruct)U32(header, 0);
-            if (type is not (DirectVulkanStruct.PhysicalDeviceSynchronization2Features or DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures or DirectVulkanStruct.PhysicalDeviceMultiviewFeatures) ||
+            if (type is not (DirectVulkanStruct.PhysicalDeviceSynchronization2Features or DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures or DirectVulkanStruct.PhysicalDeviceMultiviewFeatures or DirectVulkanStruct.PhysicalDeviceDynamicRenderingFeatures) ||
                 !ReadPromotedOutput(task, next, type, out ulong following)) return InitializationFailed;
             for (int i = 0; i < count; i++)
                 if (types[i] == type || nodes[i] == next) return InitializationFailed;
@@ -87,6 +87,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             {
                 DirectVulkanStruct.PhysicalDeviceSynchronization2Features => NativeSync2(s, physical) != NativeSync2Path.None,
                 DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures => NativeTimeline(s, physical).Path != NativeTimelinePath.None,
+                DirectVulkanStruct.PhysicalDeviceDynamicRenderingFeatures => NativeDynamicRendering(s, physical) != NativeDynamicRenderingPath.None,
                 _ => NativeMultiview(s, physical).Path != NativeMultiviewPath.None
             };
             flag.Clear(); Put32(flag, 0, supported ? 1u : 0u);
@@ -98,9 +99,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool ReadGuestFeatureRequest(Session s, FiberTask task, GuestExtension enabled,
-        ulong baseFeatures, ulong chain, out bool sync2, out bool timeline, out bool multiview)
+        ulong baseFeatures, ulong chain, out bool sync2, out bool timeline, out bool multiview, out bool dynamicRendering)
     {
-        sync2 = timeline = multiview = false;
+        sync2 = timeline = multiview = dynamicRendering = false;
         if (baseFeatures != 0)
         {
             Span<byte> baseBytes = stackalloc byte[220];
@@ -123,7 +124,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         GuestExtension seen = GuestExtension.None;
         for (int i = 0; chain != 0; i++)
         {
-            if (i == 3 || (chain & 7) != 0) return false;
+            if (i == 4 || (chain & 7) != 0) return false;
             Read(task, chain, header);
             var type = (DirectVulkanStruct)U32(header, 0);
             int size = DirectVulkanAbi.StructureSize(type);
@@ -135,6 +136,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 DirectVulkanStruct.PhysicalDeviceSynchronization2Features => GuestExtension.Synchronization2,
                 DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures => GuestExtension.TimelineSemaphore,
                 DirectVulkanStruct.PhysicalDeviceMultiviewFeatures => GuestExtension.Multiview,
+                DirectVulkanStruct.PhysicalDeviceDynamicRenderingFeatures => GuestExtension.DynamicRendering,
                 _ => GuestExtension.None
             };
             if (bit == GuestExtension.None || (enabled & bit) == 0 || (seen & bit) != 0 || U32(node, 16) > 1)
@@ -142,6 +144,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             seen |= bit;
             if (bit == GuestExtension.Synchronization2) sync2 = U32(node, 16) != 0;
             else if (bit == GuestExtension.TimelineSemaphore) timeline = U32(node, 16) != 0;
+            else if (bit == GuestExtension.DynamicRendering) dynamicRendering = U32(node, 16) != 0;
             else
             {
                 if (U32(node, 20) != 0 || U32(node, 24) != 0) return false;

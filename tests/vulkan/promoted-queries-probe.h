@@ -15,9 +15,9 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_multiview") ? 4 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_create_renderpass2") ? 8 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_depth_stencil_resolve") ? 16 : 0;
-        CHECK(strcmp(extensions[i].extensionName, "VK_KHR_dynamic_rendering"));
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_dynamic_rendering") ? 32 : 0;
     }
-    CHECK(maintenanceBits == 31);
+    CHECK(maintenanceBits == 63);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);
@@ -25,7 +25,10 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     QUERY(vkGetPhysicalDeviceFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceImageFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceSparseImageFormatProperties2KHR);
+    VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
     VkPhysicalDeviceMultiviewFeatures mv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+                                            .pNext = &dynamicRendering,
                                             .multiviewGeometryShader = VK_TRUE,
                                             .multiviewTessellationShader = VK_TRUE};
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
@@ -35,6 +38,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
     features.features.geometryShader = VK_TRUE;
     vkGetPhysicalDeviceFeatures2KHR(physical, &features);
+    CHECK(dynamicRendering.dynamicRendering == VK_TRUE);
     CHECK(!features.features.geometryShader && !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
           timeline.timelineSemaphore == VK_TRUE && mv.multiview == VK_TRUE && !mv.multiviewGeometryShader &&
           !mv.multiviewTessellationShader);

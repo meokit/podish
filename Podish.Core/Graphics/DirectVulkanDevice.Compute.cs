@@ -56,7 +56,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool CanComputeRecord(Device d, CommandBuffer c) => (d.QueueFlags & 2) != 0 &&
-        c.State == CommandState.Recording && c.NativeRecording && c.ActiveFramebuffer == 0 && c.ImageOperations < MaxTransfers;
+        c.State == CommandState.Recording && c.NativeRecording && !c.InRenderScope && c.ImageOperations < MaxTransfers;
 
     private static int BindComputePipeline(Device d, CommandBuffer c, ulong token)
     {

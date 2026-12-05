@@ -7,7 +7,7 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384,
+    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384, DynamicRendering = 32768,
 }
 
 internal enum NativeSync2Path { None, Core, Khr }
@@ -15,6 +15,7 @@ internal enum NativeTimelinePath { None, Core, Khr }
 internal enum NativeMaintenance1Path { None, Core, Khr }
 internal enum NativeMaintenance2Path { None, Core, Khr }
 internal enum NativeMultiviewPath { None, Core, Khr }
+internal enum NativeDynamicRenderingPath { None, Core, Khr }
 internal enum NativeDepthResolvePath { None, Core, Khr }
 internal readonly record struct NativeDepthResolveCapability(NativeDepthResolvePath Path, uint DepthModes, uint StencilModes, bool IndependentNone, bool Independent)
 {
@@ -44,6 +45,13 @@ internal static class DirectVulkanCapabilityPolicy
     {
         if (Math.Min(instanceApi, physicalApi) >= ((1u << 22) | (2u << 12))) return NativeRenderPass2Path.Core;
         return extension ? NativeRenderPass2Path.Khr : NativeRenderPass2Path.None;
+    }
+
+    internal static NativeDynamicRenderingPath DynamicRendering(uint instanceApi, uint physicalApi, bool extension, bool feature)
+    {
+        if (!feature) return NativeDynamicRenderingPath.None;
+        if (Math.Min(instanceApi, physicalApi) >= ((1u << 22) | (3u << 12))) return NativeDynamicRenderingPath.Core;
+        return extension ? NativeDynamicRenderingPath.Khr : NativeDynamicRenderingPath.None;
     }
 
     internal static NativeDepthResolveCapability DepthResolve(uint instanceApi, uint physicalApi, bool extension,

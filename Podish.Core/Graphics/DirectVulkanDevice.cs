@@ -821,13 +821,16 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if ((enabled & GuestExtension.RenderPass2) != 0 && !DirectVulkanCapabilityPolicy.RenderPass2Dependencies(enabled))
             return ExtensionNotPresent;
         if ((enabled & GuestExtension.DepthStencilResolve) != 0 && (enabled & GuestExtension.RenderPass2) == 0) return ExtensionNotPresent;
+        if ((enabled & GuestExtension.DynamicRendering) != 0 && (enabled & GuestExtension.DepthStencilResolve) == 0) return ExtensionNotPresent;
         var depthResolveCapability = (enabled & GuestExtension.DepthStencilResolve) != 0 ? NativeDepthResolve(s, physical) : default;
         var renderPass2Path = (enabled & GuestExtension.RenderPass2) != 0 ? NativeRenderPass2(s, physical) : NativeRenderPass2Path.None;
         var maintenance2Path = (enabled & GuestExtension.Maintenance2) != 0 ? NativeMaintenance2(s, physical) : NativeMaintenance2Path.None;
         var maintenance1Path = (enabled & GuestExtension.Maintenance1) != 0 ? NativeMaintenance1(s, physical) : NativeMaintenance1Path.None;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
-        if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline, out bool multiview))
+        if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline, out bool multiview, out bool dynamicRendering))
             return FeatureNotPresent;
+        var dynamicPath = (enabled & GuestExtension.DynamicRendering) != 0 ? NativeDynamicRendering(s, physical) : NativeDynamicRenderingPath.None;
+        if (dynamicRendering && dynamicPath == NativeDynamicRenderingPath.None) return FeatureNotPresent;
         NativeSync2Path sync2Path = sync2 ? NativeSync2(s, physical) : NativeSync2Path.None;
         if (sync2 && sync2Path == NativeSync2Path.None) return FeatureNotPresent;
         var multiviewCapability = (enabled & GuestExtension.Multiview) != 0 ? NativeMultiview(s, physical) : default;
@@ -861,17 +864,19 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var ci = new DeviceCreateInfo { SType = 3, QueueCount = 1, Queues = &queue };
         nint handle = 0;
         int rc;
-        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32];
+        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32], nativeDynamic = stackalloc byte[24];
         InitHeader(nativeFeature, (uint)DirectVulkanStruct.PhysicalDeviceSynchronization2Features);
         Put32(nativeFeature, 16, sync2 ? 1u : 0u);
         InitHeader(nativeTimeline, (uint)DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures);
         Put32(nativeTimeline, 16, timeline ? 1u : 0u);
         InitHeader(nativeMultiview, (uint)DirectVulkanStruct.PhysicalDeviceMultiviewFeatures);
         Put32(nativeMultiview, 16, multiview ? 1u : 0u);
-        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name, depthResolveExt = DepthResolveName,
-            feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview)
+        InitHeader(nativeDynamic, 1000044003); Put32(nativeDynamic, 16, dynamicRendering ? 1u : 0u);
+        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name, depthResolveExt = DepthResolveName, dynamicExt = DynamicRenderingName,
+            feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview, dynamicFeature = nativeDynamic)
         {
-            byte** nativeExtensions = stackalloc byte*[8];
+            byte** nativeExtensions = stackalloc byte*[9];
+            if (dynamicPath == NativeDynamicRenderingPath.Khr) nativeExtensions[ci.ExtensionCount++] = dynamicExt;
             if (depthResolveCapability.Path == NativeDepthResolvePath.Khr) nativeExtensions[ci.ExtensionCount++] = depthResolveExt;
             if (renderPass2Path == NativeRenderPass2Path.Khr) nativeExtensions[ci.ExtensionCount++] = renderPass2Ext;
             if (multiviewCapability.Path == NativeMultiviewPath.Khr) nativeExtensions[ci.ExtensionCount++] = multiviewExt;
@@ -883,6 +888,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (ci.ExtensionCount != 0) ci.Extensions = nativeExtensions;
             if (sync2) ci.Next = feature;
             if (timeline) { PutPointer(nativeTimeline, 8, ci.Next); ci.Next = timelineFeature; }
+            if (dynamicRendering) { PutPointer(nativeDynamic, 8, ci.Next); ci.Next = dynamicFeature; }
             if (multiview) { PutPointer(nativeMultiview, 8, ci.Next); ci.Next = multiviewFeature; }
             rc = ((delegate* unmanaged<nint, void*, void*, nint*, int>)s.CreateDevice)(physical, &ci, null, &handle);
         }
@@ -920,6 +926,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 device.GetDescriptorLayoutSupport = DeviceProc(s, handle, "vkGetDescriptorSetLayoutSupport\0"u8);
                 initialized = device.GetDescriptorLayoutSupport != 0;
             }
+            if (initialized && dynamicRendering) initialized = InitializeDynamicRendering(s, device, dynamicPath);
             if (initialized && renderPass2Path != NativeRenderPass2Path.None) initialized = InitializeRenderPass2(s, device, renderPass2Path);
             if (initialized && maintenance1Path != NativeMaintenance1Path.None) initialized = InitializeMaintenance1(s, device, maintenance1Path);
             if (initialized && sync2) initialized = InitializeSync2(s, device, sync2Path);
