@@ -215,6 +215,8 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
                    atom) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 9, api, mp,
                    atom) == 0);
+    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 10, api, mp,
+                   atom) == 0);
 #endif
 #endif
     if (seed == 4) {

@@ -95,6 +95,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal ulong BoundSet, BoundSetLayout;
         internal ulong BoundCompute, BoundComputeSet, BoundComputeLayout;
         internal int ComputeStart, ComputeCount;
+        internal ulong PushLayout;
+        internal uint PushMask;
         internal ulong BoundVertex, VertexOffset, BoundIndex, IndexOffset;
         internal uint IndexType;
         internal uint DynamicSet;
@@ -230,6 +232,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.BoundSet = command.BoundSetLayout = 0;
         command.BoundCompute = command.BoundComputeSet = command.BoundComputeLayout = 0;
         command.ComputeStart = command.ComputeCount = 0;
+        command.PushLayout = 0; command.PushMask = 0;
         command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
         command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
@@ -358,6 +361,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.BoundSet = command.BoundSetLayout = 0;
         command.BoundCompute = command.BoundComputeSet = command.BoundComputeLayout = 0;
         command.ComputeStart = command.ComputeCount = 0;
+        command.PushLayout = 0; command.PushMask = 0;
         command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
         command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;

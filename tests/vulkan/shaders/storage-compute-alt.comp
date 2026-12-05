@@ -5,4 +5,8 @@ layout(set = 0, binding = 3, std430) buffer Payload {
     uvec4 destination;
     uvec4 untouched;
 } data;
-void main() { data.destination = data.source * uvec4(7, 5, 3, 2) + uvec4(11); }
+layout(push_constant) uniform Params {
+    uvec4 factors;
+    uvec4 add;
+} params;
+void main() { data.destination = data.source * params.factors + params.add; }

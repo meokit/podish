@@ -10,7 +10,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxGraphicsObjects = 32;
     private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler, BufferView, ComputePipeline }
     private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
-        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null)
+        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0)
     {
         internal readonly GraphicsKind Kind = kind;
         internal readonly ulong Handle = handle, ParentA = parentA, ParentB = parentB;
@@ -20,6 +20,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly VertexLayout? Vertex = vertex;
         internal readonly uint DynamicMask = dynamicMask;
         internal readonly DirectVulkanShaderValidator.StorageRequirement? Storage = storage;
+        internal readonly uint PushBytes = pushBytes, PushStages = pushStages;
     }
 
     private sealed partial class Device
@@ -150,12 +151,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private int SaveGraphics(Device d, FiberTask task, ulong token, ulong output, GraphicsKind kind, ulong handle,
-        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null)
+        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0)
     {
         if (handle == 0) return InitializationFailed;
         try
         {
-            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage));
+            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage, pushBytes, pushStages));
             WriteToken(task, output, token);
         }
         catch
@@ -168,12 +169,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private int CreateGraphicsObject(Session s, Device d, FiberTask task, ulong output, GraphicsKind kind, nint proc,
-        void* info, ulong parentA = 0, ulong parentB = 0, uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null)
+        void* info, ulong parentA = 0, ulong parentB = 0, uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null,
+        uint pushBytes = 0, uint pushStages = 0)
     {
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token), handle = 0;
         int rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)proc)(d.Handle, info, null, &handle);
-        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, shader) : rc;
+        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, shader, pushBytes: pushBytes, pushStages: pushStages) : rc;
     }
 
     private static bool CreateHeader(ReadOnlySpan<byte> b, uint type) => Header(b, type) && U32(b, 16) == 0;
@@ -280,8 +282,17 @@ internal sealed unsafe partial class DirectVulkanDevice
     private int CreateLayout(Session s, Device d, FiberTask task, ulong address, ulong output)
     {
         Span<byte> b = stackalloc byte[48]; Read(task, address, b);
-        uint count = U32(b, 20);
-        if (!CreateHeader(b, 30) || count > 1 || U32(b, 32) != 0) return InitializationFailed;
+        uint count = U32(b, 20), pushCount = U32(b, 32);
+        if (!CreateHeader(b, 30) || count > 1 || pushCount > 1) return InitializationFailed;
+        Span<byte> push = stackalloc byte[12];
+        uint pushStages = 0, pushBytes = 0;
+        if (pushCount != 0)
+        {
+            Read(task, U64(b, 40), push);
+            pushStages = U32(push, 0); pushBytes = U32(push, 8);
+            if (U32(push, 4) != 0 || pushStages == 0 || (pushStages & ~0x31u) != 0 ||
+                pushBytes is 0 or > MaxPushBytes || (pushBytes & 3) != 0) return InitializationFailed;
+        }
         ulong token = 0, native = 0;
         if (count != 0)
         {
@@ -291,8 +302,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         InitHeader(b, 30); Put32(b, 20, count);
         if (count != 0) PutPointer(b, 24, &native);
-        fixed (byte* ptr = b)
-            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Layout, d.CreateLayout, ptr, token);
+        fixed (byte* ptr = b, pr = push)
+        {
+            if (pushCount != 0) { Put32(b, 32, 1); PutPointer(b, 40, pr); }
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Layout, d.CreateLayout, ptr, token,
+                pushBytes: pushBytes, pushStages: pushStages);
+        }
     }
 
     private static bool ReadStage(Device d, FiberTask task, Span<byte> b, uint stage, out byte[] name, out DirectVulkanShaderValidator.Shader? metadata)
@@ -339,7 +354,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> vertexBinding = stackalloc byte[12], vertexAttribute = stackalloc byte[16];
         if (!ReadVertexLayout(d, task, vertex, vertexShader!.VertexInput, vertexBinding, vertexAttribute, out var vertexLayout))
             return InitializationFailed;
-        var uniform = fragmentShader!.Uniform;
+        if (!CompatiblePush(layout, fragmentShader!.PushBytes, 16)) return InitializationFailed;
+        var uniform = fragmentShader.Uniform;
         if (uniform is { } requirement &&
             (!d.DescriptorLayouts.TryGetValue(layout.ParentA, out var descriptorLayout) ||
              !descriptorLayout.Find(requirement.Binding, 0, 1, out var binding) ||
@@ -397,7 +413,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (handle != 0) DestroyGraphicsNative(d, GraphicsKind.Pipeline, handle);
             return rc;
         }
-        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, null, uniform, vertexLayout, dynamicMask);
+        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, null, uniform, vertexLayout, dynamicMask, pushBytes: fragmentShader.PushBytes, pushStages: 16);
     }
 
     private static bool CanGraphicsRecord(Device d, CommandBuffer c) => (d.QueueFlags & 1) != 0 &&
@@ -416,6 +432,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdEndRenderPass: return EndRender(d, c);
             case DirectVulkanOperation.CmdBindPipeline:
                 return (uint)f[2] == 1 ? BindComputePipeline(d, c, f[3]) : BindGraphicsPipeline(d, c, (uint)f[2], f[3]);
+            case DirectVulkanOperation.CmdPushConstants: return RecordPushConstants(d, c, task, f);
             case DirectVulkanOperation.CmdDispatchIndirect: return RecordDispatchIndirect(d, c, f[2], f[3]);
             case DirectVulkanOperation.CmdDrawIndirect: return RecordDrawIndirect(d, c, f[2], f[3], (uint)f[4], (uint)f[5], false);
             case DirectVulkanOperation.CmdDrawIndexedIndirect: return RecordDrawIndirect(d, c, f[2], f[3], (uint)f[4], (uint)f[5], true);
@@ -485,7 +502,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.BoundPipeline == 0 ||
             vertices != 3 || instances != 1 || firstVertex != 0 || firstInstance != 0 ||
-            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !DynamicDrawReady(d, c, pipeline) || !RecordVertexRead(d, c, pipeline) || !RecordUniformRead(d, c, pipeline)) return Poison(c);
+            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline) || !RecordVertexRead(d, c, pipeline) || !RecordUniformRead(d, c, pipeline)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, uint, void>)d.Draw)(c.Handle, vertices, instances, firstVertex, firstInstance);
         c.ImageOperations++;
         return Success;

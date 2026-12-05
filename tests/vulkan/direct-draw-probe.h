@@ -27,8 +27,8 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                     VkDeviceSize atom) {
     int alternative = mode & 1, uniform = mode == 2 || mode == 3 || mode == 6;
     int vertexInput = (mode >= 4 && mode <= 6) || mode == 9, indexed = (mode >= 5 && mode <= 6) || mode == 9;
-    int dynamic = mode == 7, indirect = mode == 8 || mode == 9;
-    unsigned channel = uniform ? (alternative ? 0 : 1) : (alternative ? 1 : 0);
+    int dynamic = mode == 7, indirect = mode == 8 || mode == 9, push = mode == 10;
+    unsigned channel = push ? 1 : uniform ? (alternative ? 0 : 1) : (alternative ? 1 : 0);
     LOAD(vkCreateImageView);
     LOAD(vkDestroyImageView);
     LOAD(vkDestroyImage);
@@ -65,6 +65,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     LOAD(vkCmdSetViewport);
     LOAD(vkCmdSetScissor);
     LOAD(vkCmdSetLineWidth);
+    LOAD(vkCmdPushConstants);
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkInvalidateMappedMemoryRanges);
@@ -152,10 +153,12 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     sm.pCode = validCode;
     CHECK(vkCreateShaderModule(device, &sm, NULL, (VkShaderModule*)(uintptr_t)1) != VK_SUCCESS);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_SUCCESS && vertex);
-    sm.codeSize = uniform ? (alternative ? sizeof(uniform_alt_frag) : sizeof(uniform_color_frag))
-                          : (alternative ? sizeof(triangle_alt_frag) : sizeof(triangle_frag));
-    sm.pCode = uniform ? (alternative ? uniform_alt_frag : uniform_color_frag)
-                       : (alternative ? triangle_alt_frag : triangle_frag);
+    sm.codeSize = push      ? sizeof(push_color_frag)
+                  : uniform ? (alternative ? sizeof(uniform_alt_frag) : sizeof(uniform_color_frag))
+                            : (alternative ? sizeof(triangle_alt_frag) : sizeof(triangle_frag));
+    sm.pCode = push      ? push_color_frag
+               : uniform ? (alternative ? uniform_alt_frag : uniform_color_frag)
+                         : (alternative ? triangle_alt_frag : triangle_frag);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &fragment) == VK_SUCCESS && fragment);
 
     VkAttachmentDescription att = {.format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -199,6 +202,12 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     vkDestroyImageView(device, view, NULL);  // framebuffer keeps view alive
     vkDestroyRenderPass(device, pass, NULL); // framebuffer keeps pass alive
     VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    float pushColor[4] = {0, 1, 0, 1};
+    if (push) {
+        lci.pushConstantRangeCount = 1;
+        lci.pPushConstantRanges = &pr;
+    }
     VkPipelineLayout layout = VK_NULL_HANDLE;
     struct resource uniformBuffer = {0};
     void* uniformMap = NULL;
@@ -372,7 +381,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
         dynamicStates[2] = VK_DYNAMIC_STATE_LINE_WIDTH;
     }
-    if (uniform) {
+    if (uniform || push) {
         VkPipelineLayoutCreateInfo empty = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         VkPipelineLayout incompatible = 0;
         CHECK(vkCreatePipelineLayout(device, &empty, NULL, &incompatible) == VK_SUCCESS);
@@ -599,7 +608,26 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
         CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
     }
+    if (push) {
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 4, 16, pushColor);
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, pushColor);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdDraw(command, 3, 1, 0, 0); // incomplete push range
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    }
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    if (push) {
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pushColor), pushColor);
+        pushColor[1] = 0; // native recording must capture prior green
+    }
     if (dynamic) {
         vkCmdSetViewport(command, 0, 1, &dynamicViewport);
         vkCmdSetScissor(command, 0, 1, &dynamicScissor);
@@ -704,12 +732,14 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
         line(alternative ? "PASS: real uniform shader binding 3, two vec4 members, 128 red then green pixels"
                          : "PASS: real uniform shader binding 0, mapped data, 288 green then red pixels");
-    } else if (!vertexInput && !dynamic && !indirect && seed == 0) {
+    } else if (!vertexInput && !dynamic && !indirect && !push && seed == 0) {
         if (alternative)
             line("PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)");
         else
             line("PASS: original SPIR-V main/main draw; 288 red, 736 blue pixels (geometry checked)");
     }
+    if (push)
+        line("PASS: real fragment push constants, 288 green pixels and captured recording bytes");
     if (dynamic)
         line("PASS: real dynamic viewport/scissor, clipping to 16 green pixels, FP line width 1");
     if (indirect)

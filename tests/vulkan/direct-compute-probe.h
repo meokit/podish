@@ -29,6 +29,7 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdDispatch);
     LOAD(vkCmdDispatchIndirect);
+    LOAD(vkCmdPushConstants);
     LOAD(vkCmdCopyBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkMapMemory);
@@ -54,6 +55,12 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     CHECK(vkCreateDescriptorSetLayout(device, &di, NULL, &setLayout) == VK_SUCCESS);
     VkPipelineLayoutCreateInfo li = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &setLayout};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+    if (alt) {
+        li.pushConstantRangeCount = 1;
+        li.pPushConstantRanges = &pr;
+    }
+    uint32_t push[8] = {7, 5, 3, 2, 11, 11, 11, 11};
     VkPipelineLayout layout = 0;
     CHECK(vkCreatePipelineLayout(device, &li, NULL, &layout) == VK_SUCCESS);
     VkComputePipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -132,20 +139,35 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    if (alt)
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
     vkCmdDispatch(command, 1, 1, 1);
     CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
     CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
     bi.range = 48;
     vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+    if (alt) {
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push);
+        vkCmdDispatch(command, 1, 1, 1);
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    }
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    if (alt)
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
     vkCmdDispatch(command, 2, 1, 1); // unsupported race-prone domain
     CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
     CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    if (alt)
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
     vkCmdDispatchIndirect(command, indirect.buffer, argOffset);
     CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
     arguments->x = 2; // mutate after recording, actual submit must reject
@@ -173,6 +195,14 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
         CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+        if (alt) {
+            push[0] = 7;
+            for (unsigned i = 4; i < 8; ++i)
+                push[i] = 11 + iteration;
+            vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push);
+            vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 16, 16, &push[4]);
+            push[0] = 0; // record-time snapshot, driver must not retain guest pointer
+        }
         if (iteration)
             vkCmdDispatchIndirect(command, indirect.buffer, argOffset);
         else
@@ -190,7 +220,7 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
         const uint32_t factors[4] = {7, 5, 3, 2};
         for (unsigned i = 0; i < 4; ++i) {
             if (alt)
-                CHECK(data[4 + i] == (i + 2 + iteration) * factors[i] + 11);
+                CHECK(data[4 + i] == (i + 2 + iteration) * factors[i] + 11 + iteration);
             else
                 CHECK(((float*)data)[4 + i] == (float)(i + 2 + iteration) * (i + 2) + 1);
         }
@@ -200,6 +230,8 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    if (alt)
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
     vkCmdDispatch(command, 1, 1, 1);
     CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
     vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
@@ -207,6 +239,8 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     if (seed == 0)
         line(alt ? "PASS: real uint storage compute, GPU-only allocation and native transfer readback"
                  : "PASS: real float storage compute, mapped input/output and untouched sentinel");
+    if (seed == 0 && alt)
+        line("PASS: real compute push constants, partial writes and record-time snapshot");
     if (seed == 0)
         line("PASS: real native indirect dispatch, validated GPU-visible argument snapshot");
     if (seed == 4 && alt)

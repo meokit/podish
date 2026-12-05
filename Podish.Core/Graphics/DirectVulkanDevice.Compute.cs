@@ -34,7 +34,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             !ReadStage(d, task, info.Slice(24, 48), 32, out var name, out var shader) || shader!.Storage is not { } storage ||
             !d.DescriptorLayouts.TryGetValue(layout.ParentA, out var descriptorLayout) ||
             !descriptorLayout.Find(storage.Binding, 0, 1, out var binding) || binding.Count != 1 ||
-            binding.Type != 7 || (binding.Stages & 32) == 0) return InitializationFailed;
+            binding.Type != 7 || (binding.Stages & 32) == 0 ||
+            !CompatiblePush(layout, shader.PushBytes, 32)) return InitializationFailed;
         Put64(info, 72, layout.Handle);
         WriteToken(task, f[6], 0);
         ulong token = Token((uint)s.Token), handle = 0;
@@ -51,7 +52,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return rc;
         }
         return SaveGraphics(d, task, token, f[6], GraphicsKind.ComputePipeline, handle, layoutToken, 0,
-            0, 0, null, storage: storage);
+            0, 0, null, storage: storage, pushBytes: shader.PushBytes, pushStages: 32);
     }
 
     private static bool CanComputeRecord(Device d, CommandBuffer c) => (d.QueueFlags & 2) != 0 &&
@@ -69,7 +70,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!CanComputeRecord(d, c) || c.ComputeCount != 0 ||
             !GetGraphics(d, c.BoundCompute, GraphicsKind.ComputePipeline, out var pipeline) ||
-            pipeline.Storage is not { } storage || c.BoundComputeLayout != pipeline.ParentA ||
+            pipeline.Storage is not { } storage || !PushReady(c, pipeline) || c.BoundComputeLayout != pipeline.ParentA ||
             !d.DescriptorSets.TryGetValue(c.BoundComputeSet, out var set) ||
             !set.Layout.Find(storage.Binding, 0, 1, out var binding) || binding.Type != 7 ||
             c.Transfers.Count + storage.Accesses.Length > MaxTransfers) return false;
