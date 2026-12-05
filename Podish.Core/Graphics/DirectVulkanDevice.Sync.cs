@@ -155,6 +155,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (allocator != 0) return InitializationFailed;
         if (token == 0) return Success;
         if (!TrySync(d, token, kind, out var obj)) return InitializationFailed;
+        if (kind is SyncKind.Fence or SyncKind.Semaphore)
+            foreach (var image in d.Images.Values)
+                if (image.Imported?.PendingAcquire is { } acquire &&
+                    (kind == SyncKind.Fence ? acquire.FenceToken == token : acquire.SemaphoreToken == token))
+                    acquire.CancelLocked();
         d.SyncObjects.Remove(token);
         if (kind == SyncKind.QueryPool)
             foreach (var command in d.Commands.Values)

@@ -23,6 +23,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly nint CopyCommand = copyCommand;
         internal bool RenderTarget => LinearImage != 0;
         internal bool Acquired;
+        internal PendingAcquire? PendingAcquire;
         internal ulong Epoch;
     }
 
@@ -351,13 +352,19 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.Pending = true;
         rc = WaitQueue(d);
         if (d.Pending) rc = WaitDevice(d);
-        if (rc != Success) d.Lost = true;
+        if (rc != Success) MarkDeviceLost(d);
         return rc;
     }
 
-    private static int AcquireNativeBuffer(Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    private int AcquireNativeBuffer(Device d, FiberTask task, ReadOnlySpan<ulong> f) =>
+        PrepareNativeAcquire(null, 0, d, task, f, false, out _);
+
+    private int PrepareNativeAcquire(Session? session, ulong deviceToken, Device d, FiberTask task,
+        ReadOnlySpan<ulong> f, bool allowPending, out PendingAcquire? pending)
     {
+        pending = null;
         if (d.NativeBufferAlignment == 0) return FeatureNotPresent;
+        VirtualGpuFence? ready = null;
         int fd = unchecked((int)f[3]);
         if (fd != -1)
         {
@@ -366,34 +373,59 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (file == null) return InvalidExternalHandle;
             try
             {
-                var ready = VirtualGpuSyncFile.GetFence(file);
+                ready = VirtualGpuSyncFile.GetFence(file);
                 if (!syscalls.TryFreeMatchingFD(fd, file, task) || ready == null) return InvalidExternalHandle;
-                // Require completed external ownership before submitting. A
-                // future guest HWC signal could deadlock this synchronous gate.
-                if (!ready.Signaled) return FeatureNotPresent;
             }
             finally { file.Close(); }
         }
-        if (d.Lost || d.Pending) return DeviceLost;
-        if (!d.Images.TryGetValue(f[2], out var image) || image.Imported is not { Acquired: false } imported)
-            return InitializationFailed;
-        ulong signal = 0, fence = 0;
-        if (f[4] != 0)
+        int rc = ValidateNativeAcquire(d, f[2], f[4], f[5], out var imported, out ulong signal, out ulong fence);
+        if (rc != Success) return rc;
+        if (ready is { Signaled: false })
         {
-            if (!TrySync(d, f[4], SyncKind.Semaphore, out var sem) || sem.Signaled) return InitializationFailed;
+            if (!allowPending || session == null) return FeatureNotPresent;
+            pending = new PendingAcquire(this, task.CommonKernel, session, deviceToken, d, f[2], imported!,
+                f[4], f[5], ready);
+            imported!.PendingAcquire = pending;
+            return Success;
+        }
+        return CompleteNativeAcquire(d, imported!, f[4], signal, fence);
+    }
+
+    private static int ValidateNativeAcquire(Device d, ulong imageToken, ulong semaphoreToken, ulong fenceToken,
+        out ImportedImage? imported, out ulong signal, out ulong fence)
+    {
+        imported = null; signal = fence = 0;
+        if (d.Lost || d.Pending) return DeviceLost;
+        if (!d.Images.TryGetValue(imageToken, out var image) ||
+            image.Imported is not { Acquired: false, PendingAcquire: null } found)
+            return InitializationFailed;
+        foreach (var other in d.Images.Values)
+            if (other.Imported?.PendingAcquire is { } reservation &&
+                (semaphoreToken != 0 && reservation.SemaphoreToken == semaphoreToken ||
+                 fenceToken != 0 && reservation.FenceToken == fenceToken))
+                return InitializationFailed;
+        if (semaphoreToken != 0)
+        {
+            if (!TrySync(d, semaphoreToken, SyncKind.Semaphore, out var sem) || sem.Signaled) return InitializationFailed;
             signal = sem.Handle;
         }
-        if (f[5] != 0)
+        if (fenceToken != 0)
         {
-            if (!TrySync(d, f[5], SyncKind.Fence, out var obj) ||
+            if (!TrySync(d, fenceToken, SyncKind.Fence, out var obj) ||
                 ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, obj.Handle) != NotReady)
                 return InitializationFailed;
             fence = obj.Handle;
         }
+        imported = found;
+        return Success;
+    }
+
+    private static int CompleteNativeAcquire(Device d, ImportedImage imported, ulong semaphoreToken, ulong signal, ulong fence)
+    {
         var submit = new SubmitInfo { SType = 4, SignalCount = signal == 0 ? 0u : 1u, SignalSemaphores = &signal };
         int rc = CompleteNativeBufferSubmit(d, &submit, fence);
         if (rc != Success) return rc;
-        if (f[4] != 0) d.SyncObjects[f[4]].Signaled = true;
+        if (semaphoreToken != 0) d.SyncObjects[semaphoreToken].Signaled = true;
         imported.Acquired = true; imported.Epoch++;
         return Success;
     }

@@ -154,10 +154,8 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
 #endif
     for (unsigned frame = 0; frame < 3; ++frame) {
         unsigned k = frame % 2;
-        if (retire[k] >= 0) {
-            struct pollfd retired = {retire[k], POLLIN, 0};
-            CHECK(poll(&retired, 1, 5000) == 1 && (retired.revents & POLLIN));
-        }
+        // Hand the actual HWC retire fd directly to the driver. It may
+        // still be pending; the emulator must suspend without blocking HWC.
         CHECK(acquire(device, colorImages[k], retire[k], 0, 0) == VK_SUCCESS);
         retire[k] = -1;
         CHECK(stock_native_draw(loader, device, queue, pool, colorImages[k], frame == 2, frame == 1) == 0);

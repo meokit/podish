@@ -282,6 +282,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private void DestroyImage(Device d, Image image)
     {
         var imported = image.Imported;
+        imported?.PendingAcquire?.CancelLocked();
         if (imported is { CopyPool: not 0 })
             ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyPool)(d.Handle, imported.CopyPool, null);
         ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, image.Handle, null);

@@ -79,7 +79,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         syscalls.RegisterVirtualCharacterDevice(Name, sb => new DeviceInode(sb, this));
     }
 
-    private sealed class DeviceInode : Inode
+    private sealed class DeviceInode : Inode, IAsyncIoctl
     {
         private readonly DirectVulkanDevice _device;
 
@@ -113,6 +113,11 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             DirectVulkanAbi.RequestWords(request) != 0 && file.PrivateData is Session session
                 ? _device.Invoke(session, file, task, request, address)
                 : -(int)Errno.ENOTTY;
+
+        ValueTask<int> IAsyncIoctl.IoctlAsync(LinuxFile file, FiberTask task, uint request, ulong address) =>
+            DirectVulkanAbi.RequestWords(request) != 0 && file.PrivateData is Session session
+                ? _device.InvokeIoctlAsync(session, file, task, request, address)
+                : ValueTask.FromResult(-(int)Errno.ENOTTY);
     }
 
     private sealed class Session
@@ -143,6 +148,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
     private bool CloseDevice(Device device)
     {
+        CancelNativeAcquires(device);
         // A wait failure other than DEVICE_LOST does not prove completion.
         // Never destroy a command pool or free memory that may still be in use.
         if (device.Pending)
@@ -251,11 +257,21 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
     private int Invoke(Session session, LinuxFile file, FiberTask task, uint request, ulong address)
     {
-        lock (_gate) return InvokeLocked(session, file, task, request, address);
+        lock (_gate) return InvokeLocked(session, file, task, request, address, false, out _);
     }
 
-    private int InvokeLocked(Session session, LinuxFile file, FiberTask task, uint request, ulong address)
+    private ValueTask<int> InvokeIoctlAsync(Session session, LinuxFile file, FiberTask task, uint request, ulong address)
     {
+        PendingAcquire? pending;
+        int result;
+        lock (_gate) result = InvokeLocked(session, file, task, request, address, true, out pending);
+        return pending == null ? ValueTask.FromResult(result) : FinishPendingAcquireAsync(pending, task, address);
+    }
+
+    private int InvokeLocked(Session session, LinuxFile file, FiberTask task, uint request, ulong address,
+        bool allowPending, out PendingAcquire? pending)
+    {
+        pending = null;
         if (_disposed || !_sessions.Contains(session)) return -(int)Errno.ENODEV;
         if (!task.CPU.IsAArch64) return -(int)Errno.ENOTTY;
         session.Owner ??= task.Process;
@@ -279,11 +295,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 session.Mode = SessionMode.Token;
             }
             int result;
-            try { result = hal ? DispatchHal(session, task, frame) : Dispatch(session, task, frame); }
+            try { result = hal ? DispatchHal(session, task, frame, allowPending, out pending) : Dispatch(session, task, frame); }
             catch (OutOfMemoryException)
             {
                 result = hal && frame[0] == DirectVulkanAbi.HalOpen ? -(int)Errno.ENOMEM : OutOfHostMemory;
             }
+            if (pending != null) return 0; // No reply is written until the scheduler resumes this exact request.
             frame[0] = unchecked((ulong)(long)result);
             Write(task, address, MemoryMarshal.AsBytes(frame[..1]));
             return 0;

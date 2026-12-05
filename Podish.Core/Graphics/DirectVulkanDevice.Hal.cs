@@ -143,8 +143,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static void WriteDispatchable(Session s, FiberTask task, ulong output, DirectVulkanDispatchKind kind, ulong token) =>
         WriteToken(task, output, DispatchableOutput(s, task, kind, token));
 
-    private int DispatchHal(Session s, FiberTask task, Span<ulong> f)
+    private int DispatchHal(Session s, FiberTask task, Span<ulong> f, bool allowPending, out PendingAcquire? pending)
     {
+        pending = null;
         if (!_halEnabled || s.Mode == SessionMode.Token) return -(int)Errno.ENOTTY;
         switch (f[0])
         {
@@ -190,6 +191,9 @@ internal sealed unsafe partial class DirectVulkanDevice
                 // Only the host snapshot is rewritten; guest frame still
                 // contains a guest address, never the native object address.
                 f[1] = token;
+                if (allowPending && f[0] == (ulong)DirectVulkanOperation.AcquireImageANDROID &&
+                    s.Devices.TryGetValue(token, out var acquiredDevice))
+                    return Track(acquiredDevice, PrepareNativeAcquire(s, token, acquiredDevice, task, f, true, out pending));
                 return Dispatch(s, task, f);
         }
     }

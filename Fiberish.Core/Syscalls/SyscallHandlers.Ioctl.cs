@@ -43,9 +43,10 @@ public partial class SyscallManager
             return true;
         }
 
-        if (inode is BinderDeviceInode binder)
+        if (inode is BinderDeviceInode || inode is IAsyncIoctl)
         {
-            var operation = binder.IoctlAsync(file, task, request, arg);
+            var operation = inode is BinderDeviceInode binder ? binder.IoctlAsync(file, task, request, arg) :
+                ((IAsyncIoctl)inode).IoctlAsync(file, task, request, arg);
             if (!operation.IsCompletedSuccessfully)
             {
                 pending = AwaitIoctl(operation, fd, request, inode);
