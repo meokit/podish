@@ -105,7 +105,7 @@ Run an isolated boot trial with independent host driver and compositor:
 
 ```sh
 out="$PWD/PodishApp/artifacts/vulkan/vulkan/macosx"
-export PODISH_DIRECT_VULKAN_LIBRARY="$out/PodishKosmicKrisp.framework/PodishKosmicKrisp"
+export PODISH_KOSMICKRISP_LIBRARY="$out/PodishKosmicKrisp.framework/PodishKosmicKrisp"
 export PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1
 export PODISH_DIRECT_VULKAN_SPIRV_TOOLS_LIBRARY=/path/to/trusted/libSPIRV-Tools-shared.dylib
 dotnet "$cli" run --rm --android-binder --network private \

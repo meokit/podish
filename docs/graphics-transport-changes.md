@@ -1,5 +1,10 @@
 # Graphics transport changes — 2026-12-05
 
+> **Current backend policy:** Only the pinned, packaged KosmicKrisp host ICD is
+> supported. Historical multi-driver results below describe earlier experiments,
+> not supported configurations. Use `PODISH_KOSMICKRISP_LIBRARY`; see
+> [host Vulkan build and selection](host-vulkan-apple.md).
+
 The earlier virtual GPU protocol experiment has been removed during
 development, not retained as a compatibility fallback. The native
 Vulkan driver, shared-buffer/fence layer, GPU compositor, Native ANGLE,
@@ -27,7 +32,7 @@ and browser WebGPU are independent components.
   `prepare-kosmickrisp.sh` remains independently usable. In CLI use
   `--wayland-server --compositor /path/to/PodishCompositor.framework/PodishCompositor`.
   This only selects output; a trusted direct driver is chosen separately
-  by `PODISH_DIRECT_VULKAN_LIBRARY`. A missing configured driver errors,
+  by `PODISH_KOSMICKRISP_LIBRARY`. A missing configured driver errors,
   rather than silently starting another graphics path.
 * Android patch selection is consolidated into the real software,
   WebGPU and explicit direct profiles. `vulkan.podish-direct.so`

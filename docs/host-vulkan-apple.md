@@ -46,9 +46,12 @@ dotnet Podish.Cli/bin/Release/net12.0/Podish.Cli.dll run --rm \
 backing and Wayland linear PRIME/explicit sync. Set
 `PODISH_SHARED_GPU=1` to expose the independent allocator without a
 display. Native Vulkan is enabled separately by the trusted host
-`PODISH_DIRECT_VULKAN_LIBRARY="$driver"` environment setting. An invalid
-configured driver fails explicitly; it does not silently choose another
-graphics transport. See [the Android profile and verified scope](direct-vulkan-android-wsi.md).
+`PODISH_KOSMICKRISP_LIBRARY="$driver"` environment setting. The path must
+be absolute, and the native host must be Apple ARM64. The direct bridge
+uses the ICD resolver and verifies the Vulkan driver identity on every
+physical device before creating the guest device node. A missing,
+invalid or non-KosmicKrisp configured driver fails explicitly; there
+is no system Vulkan loader or alternate driver fallback. See [the Android profile and verified scope](direct-vulkan-android-wsi.md).
 
 The compositor can sample a validated shared fd through imported storage
 buffer memory and can wrap compatible host Metal textures. No cross-device
@@ -74,3 +77,32 @@ WebGPU continue to use their existing paths.
 
 See [PodishApp build instructions](../PodishApp/README.md) and
 [graphics transport changes](graphics-transport-changes.md).
+
+## KosmicKrisp-only backend acceptance
+
+The direct bridge does not load a system Vulkan loader. Before exposing a
+guest device it creates a temporary native Vulkan 1.2 instance, queries
+`VkPhysicalDeviceDriverProperties` and rejects every driver identity other
+than `VK_DRIVER_ID_MESA_KOSMICKRISP`. The native instance is then destroyed.
+This is a trusted host driver selection check, not authentication of an
+arbitrary library. There is no alternate-driver configuration or build
+override. The host shader validator and the guest ELF ABI are unchanged.
+
+Selection regression (the fifth argument is optional, solely for a negative
+test against another installed ICD; it is not a project dependency):
+
+```sh
+tests/vulkan/run-kosmickrisp-selection.sh \
+    /path/to/Podish.Cli.dll /path/to/android13-rootfs \
+    "$driver" /path/to/Vulkan-Headers/include
+```
+
+On Apple M5 Max the native identity query returned driver ID 28 and name
+KosmicKrisp. The real installed alternate ICD was refused before guest
+execution (exit 1), and the relative-path configuration was rejected.
+The actual Bionic Vulkan draw/compute/synchronization and stock loader
+three-frame GPU presentation tests passed against KosmicKrisp. Native Core
+2456 passed, one existing skip; ELF generator 9/9 and CLI publish passed.
+The compositor itself was reused from its existing independent
+KosmicKrisp-linked build. Historical alternate-driver measurements in older
+experiment documents are not ongoing support commitments.

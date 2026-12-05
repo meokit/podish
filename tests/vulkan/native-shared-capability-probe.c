@@ -1,4 +1,4 @@
-// Independent host-side capability check against a trusted driver library.
+// Independent host-side capability check against the trusted KosmicKrisp ICD.
 // clang -I/path/to/Vulkan-Headers/include native-shared-capability-probe.c -o capability
 #include <dlfcn.h>
 #include <stdio.h>
@@ -12,15 +12,13 @@ int main(int argc, char** argv) {
         puts(dlerror());
         return 2;
     }
-    PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
-    if (!get)
-        get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
+    PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
     if (!get)
         return 2;
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(0, "vkCreateInstance");
     if (!create)
         return 2;
-    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkInstance instance = 0;
     VkResult rc = create(&ci, 0, &instance);
@@ -41,7 +39,17 @@ int main(int argc, char** argv) {
     uint32_t count = 8;
     if (enumerate(instance, &count, p) != VK_SUCCESS)
         return 4;
+    if (count == 0)
+        return 4;
     for (unsigned x = 0; x < count; x++) {
+        VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 identity = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                                .pNext = &driver};
+        props(p[x], &identity);
+        if (driver.driverID != VK_DRIVER_ID_MESA_KOSMICKRISP) {
+            puts("Only KosmicKrisp is supported.");
+            return 5;
+        }
         VkExtensionProperties e[512];
         uint32_t n = 512;
         rc = ext(p[x], 0, &n, e);

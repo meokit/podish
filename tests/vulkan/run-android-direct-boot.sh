@@ -3,7 +3,7 @@
 # diagnostic service graph. No fake Binder/property/native-window services.
 set -euo pipefail
 if [[ $# != 9 ]]; then
-    echo "Usage: $0 BASE_BOOT_DIR NEW_SCRATCH CLI_DLL NDK MESA AOSP_HWC_HEADERS HOST_DRIVER COMPOSITOR SPIRV_TOOLS" >&2
+    echo "Usage: $0 BASE_BOOT_DIR NEW_SCRATCH CLI_DLL NDK MESA AOSP_HWC_HEADERS KOSMICKRISP_DRIVER COMPOSITOR SPIRV_TOOLS" >&2
     exit 2
 fi
 base="$(cd "$1" && pwd -P)"
@@ -123,7 +123,7 @@ done < "$trial/services/volumes.txt"
 cpu=()
 if [[ -n ${PODISH_ANDROID_CPU_OPT-JitMode=exact} ]]; then cpu=(--cpu-opt "${PODISH_ANDROID_CPU_OPT-JitMode=exact}"); fi
 export PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1
-export PODISH_DIRECT_VULKAN_LIBRARY="$driver" PODISH_DIRECT_VULKAN_SPIRV_TOOLS_LIBRARY="$validator"
+export PODISH_KOSMICKRISP_LIBRARY="$driver" PODISH_DIRECT_VULKAN_SPIRV_TOOLS_LIBRARY="$validator"
 cd "$scratch/android-state"
 # The root service graph stays live for diagnostics/screenshot. The probe's
 # exit code is recorded independently under android-trial/output/probe.exit.

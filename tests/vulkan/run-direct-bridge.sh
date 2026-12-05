@@ -3,7 +3,7 @@
 # for this independent guest test, never for the generated bridge itself.
 set -euo pipefail
 if [[ $# != 4 ]]; then
-    echo "Usage: $0 PODISH_CLI_DLL ANDROID13_ROOTFS HOST_VULKAN_LIBRARY VULKAN_HEADERS_INCLUDE_DIR" >&2
+    echo "Usage: $0 PODISH_CLI_DLL ANDROID13_ROOTFS KOSMICKRISP_LIBRARY VULKAN_HEADERS_INCLUDE_DIR" >&2
     exit 2
 fi
 cli=$1
@@ -76,5 +76,5 @@ ASM
     -nostdlib -fuse-ld=lld "${extra[@]}" -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 \
     -Wl,-e,_start -pie "$tmp/start.S" "$here/$probe" \
     "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" -o "$root/probe"
-PODISH_DIRECT_VULKAN_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
+PODISH_KOSMICKRISP_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
     "${run_extra[@]}" --rootfs "$root" -- /probe
