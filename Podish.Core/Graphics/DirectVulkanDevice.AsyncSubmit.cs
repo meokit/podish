@@ -203,7 +203,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             c.ExecutedSecondary != null || c.QueryActions.Count != 0 || c.EventActions.Count != 0 ||
             c.UsedGraphics.Count != 0 ||
             c.UsedDescriptorSets.Count != 0 || c.ShaderReads.Count != 0 || c.ComputeCount != 0 ||
-            c.Indices != null || c.Indirect != null ||
+            c.IndexReads.Count != 0 || c.Indirect != null ||
             c.UsedBoundBuffers.Any(token => !c.BarrierRanges.Any(range => range.BufferToken == token)))
             return false;
         foreach (var transfer in c.Transfers)

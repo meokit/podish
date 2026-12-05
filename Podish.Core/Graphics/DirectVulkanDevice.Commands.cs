@@ -111,7 +111,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal uint IndexType;
         internal uint DynamicSet;
         internal uint ViewportRight, ViewportBottom, ScissorRight, ScissorBottom;
-        internal IndexRead? Indices;
+        internal readonly List<IndexRead> IndexReads = new(MaxIndexedDraws);
         internal IndirectRead? Indirect;
         internal readonly List<ulong> UsedBoundBuffers = new(MaxBuffers);
         internal ulong ActiveFramebuffer, BoundPipeline;
@@ -259,7 +259,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.PushLayout = 0; command.PushMask = 0;
         Array.Clear(command.BoundVertices);
         command.BoundIndex = command.IndexOffset = 0;
-        command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
+        command.IndexType = 0; command.IndexReads.Clear(); command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveRenderPass2 = false; command.Rendering = null;
@@ -801,12 +801,12 @@ internal sealed unsafe partial class DirectVulkanDevice
             // Coherent CPU writes required by GPU reads become available before
             // submit. Noncoherent allocations require explicit guest flush.
             foreach (var transfer in command.Transfers)
-                if (!transfer.IndexedVertex && transfer.Read is { } read && command.Indices?.Range != read && command.Indirect?.Range != read &&
+                if (!transfer.IndexedVertex && transfer.Read is { } read && !command.IndexReads.Any(index => index.Range == read) && command.Indirect?.Range != read &&
                     TryMappedIntersection(d, read, out var mapping, out ulong offset, out ulong length))
                     Upload(task, mapping, offset, length);
 
-            if (command.Indices is { } indices && command.Indirect is { } indirect && RangesOverlap(indices.Range, indirect.Range) ||
-                !ValidateIndexSnapshot(d, command, task) || !ValidateIndirectSnapshot(d, command, task)) return Poison(command);
+            if (command.Indirect is { } indirect && command.IndexReads.Any(index => RangesOverlap(index.Range, indirect.Range)) ||
+                !ValidateIndexSnapshots(d, command, task) || !ValidateIndirectSnapshot(d, command, task)) return Poison(command);
         }
         int rc = ((delegate* unmanaged<nint, uint, void*, ulong, int>)(sync2 ? d.QueueSubmit2 : d.QueueSubmit))
             (d.Queue, 1, submit, nativeFence);

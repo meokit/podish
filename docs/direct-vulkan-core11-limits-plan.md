@@ -876,3 +876,28 @@ valid incompatible fragment vec3/vertex vec2 interface is rejected
 at graphics pipeline creation before native pipeline dispatch;
 the reflection tests also check missing/extra locations and host
 component limits. The guest core version and PGR1 stay unchanged.
+
+### Multiple independently recorded indexed draws
+
+A bounded command now records up to four indexed draws as separate
+typed index/fetch records, subject also to the existing transfer and
+recording-operation quotas. The pipeline/buffer bindings at each
+draw are captured, not re-read from the last binding state at submit.
+
+The submit path snapshots and validates every index range before
+uploading its actual fetched vertex envelope. Two draws can share
+or overlap the same allocation's index bytes: all overlapping
+snapshots must agree, and every checked index payload is published
+after the vertex uploads. Indirect argument ranges remain disjoint
+from every index snapshot. Command reset clears all records; the
+existing synchronous graphics submission and native resource
+retirement constraints remain unchanged.
+
+Real Bionic two-draw fixtures use two independent pairs of vertex
+buffers and either distinct index ranges/base vertices or shared
+indices. A four-draw fixture uses the same two buffer pairs with
+independently rebound offsets, one shared index range and four
+distinctly colored quadrants. All 576 rendered and 448 background
+pixels are checked by token, stock SMP and 1.1-ceiling native HAL.
+Pure overlap tests cover identical, partial, disjoint and inconsistent
+snapshot bytes. No memory or transfer budget is increased.

@@ -76,7 +76,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdPushConstants);
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
-    const int varying = viewportMode == 18 || viewportMode == 19, uvTexture = viewportMode == 19;
+    const int varying = viewportMode >= 18, uvTexture = viewportMode == 19;
+    const int multiDraw = viewportMode >= 20 && viewportMode <= 22, sharedIndices = viewportMode >= 21;
+    const unsigned drawCount = viewportMode == 22 ? 4 : multiDraw ? 2 : 1;
     const int mesh = viewportMode >= 16, meshIndexed = viewportMode >= 17;
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
@@ -699,13 +701,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             vkGetPhysicalDeviceFormatProperties(physical, meshAttrs[i].format, &fp);
             CHECK(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT);
         }
-        for (unsigned i = 0; i < bindingCount + (meshIndexed ? 1u : 0u); i++) {
-            int index = i == bindingCount;
-            unsigned binding = index ? 0 : meshBindings[i].binding;
+        unsigned streamCount = multiDraw ? bindingCount * 2 : bindingCount;
+        for (unsigned i = 0; i < streamCount + (meshIndexed ? 1u : 0u); i++) {
+            int index = i == streamCount;
+            unsigned binding = index ? 0 : meshBindings[i % bindingCount].binding + i / bindingCount;
             VkBuffer* buffer = index ? &meshIndex : &meshBuffers[binding];
             VkDeviceMemory* allocation = index ? &meshIndexMemory : &meshMemory[binding];
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                     .size = 256,
+                                     .size = drawCount == 4 ? 512 : 256,
                                      .usage =
                                          index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
             CHECK(vkCreateBuffer(device, &bi, NULL, buffer) == VK_SUCCESS);
@@ -722,7 +725,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             CHECK(vkBindBufferMemory(device, *buffer, *allocation, 0) == VK_SUCCESS);
             void* data;
             CHECK(vkMapMemory(device, *allocation, 0, VK_WHOLE_SIZE, 0, &data) == VK_SUCCESS);
-            memset(data, 0, 256);
+            memset(data, 0, drawCount == 4 ? 512 : 256);
             if (index) {
                 uint16_t* ix = (uint16_t*)((uint8_t*)data + meshIndexOffset);
                 ix[1] = 5;
@@ -737,6 +740,15 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     ix[4] = 5;
                     ix[5] = 4;
                     ix[6] = 6;
+                    if (multiDraw && !sharedIndices) {
+                        uint16_t* other = (uint16_t*)((uint8_t*)data + 24);
+                        other[1] = 2;
+                        other[2] = 3;
+                        other[3] = 4;
+                        other[4] = 4;
+                        other[5] = 3;
+                        other[6] = 5;
+                    }
                 }
             } else
                 meshMaps[binding] = data;
@@ -747,21 +759,36 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         const float coords[3][2] = {{-.75f, -.75f}, {.75f, -.75f}, {0, .75f}};
         const float shift[3] = {.125f, .25f, .25f}, transform[4] = {-.25f, -.125f, -.25f, 1},
                     extra[2] = {.125f, -.125f};
-        for (unsigned i = 0; i < (varying ? 4u : 3u); i++) {
-            unsigned slot = 2 + (meshIndexed && !varying ? (i + 2) % 3 : i);
-            const void* src[4] = {varying ? quad[i] : coords[i], varying ? uv[i] : shift,
-                                  varying ? colors[i] : transform, extra};
-            const unsigned bytes[4] = {8, varying ? 8u : 12u, varying ? 12u : 16u, 8};
-            for (unsigned j = 0; j < attrCount; j++) {
-                unsigned binding = meshAttrs[j].binding, stride = 0;
-                for (unsigned k = 0; k < bindingCount; k++)
-                    if (meshBindings[k].binding == binding)
-                        stride = meshBindings[k].stride;
-                CHECK(stride);
-                memcpy((uint8_t*)meshMaps[binding] + meshOffsets[binding] + slot * stride + meshAttrs[j].offset, src[j],
-                       bytes[j]);
+        for (unsigned draw = 0; draw < drawCount; draw++)
+            for (unsigned i = 0; i < (varying ? 4u : 3u); i++) {
+                unsigned slot = 2 + (meshIndexed && !varying ? (i + 2) % 3 : i);
+                float halfPosition[2] = {quad[i][0] * .5f + (draw & 1 ? .375f : -.375f),
+                                         drawCount == 4 ? quad[i][1] * .5f + (draw >= 2 ? .375f : -.375f) : quad[i][1]};
+                const float drawUV[2] = {draw & 1 ? 1 : 0, draw & 1 ? 1 : 0};
+                const float drawColor[3] = {draw & 1 ? 0 : .25f, draw & 1 ? .75f : 0, draw >= 2 ? .5f : .25f};
+                const void* src[4] = {multiDraw ? halfPosition
+                                      : varying ? quad[i]
+                                                : coords[i],
+                                      multiDraw ? drawUV
+                                      : varying ? uv[i]
+                                                : shift,
+                                      multiDraw ? drawColor
+                                      : varying ? colors[i]
+                                                : transform,
+                                      extra};
+                const unsigned bytes[4] = {8, varying ? 8u : 12u, varying ? 12u : 16u, 8};
+                for (unsigned j = 0; j < attrCount; j++) {
+                    unsigned binding = meshAttrs[j].binding, stride = 0;
+                    for (unsigned k = 0; k < bindingCount; k++)
+                        if (meshBindings[k].binding == binding)
+                            stride = meshBindings[k].stride;
+                    CHECK(stride);
+                    unsigned stream = binding + (draw & 1);
+                    memcpy((uint8_t*)meshMaps[stream] + meshOffsets[stream] + (draw / 2) * 256 + slot * stride +
+                               meshAttrs[j].offset,
+                           src[j], bytes[j]);
+                }
             }
-        }
         vsi.vertexBindingDescriptionCount = bindingCount;
         vsi.pVertexBindingDescriptions = meshBindings;
         vsi.vertexAttributeDescriptionCount = attrCount;
@@ -1011,10 +1038,34 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         if (meshIndexed) {
             // Partial binding calls at nonzero firstBinding; both required
             // streams must survive the firstBinding update.
-            vkCmdBindVertexBuffers(cmd, 2, 1, &meshBuffers[2], &meshOffsets[2]);
-            vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
+            if (drawCount == 4) {
+                VkBuffer streams[3] = {meshBuffers[0], meshBuffers[0], meshBuffers[2]};
+                VkDeviceSize offsets[3] = {meshOffsets[0], meshOffsets[0], meshOffsets[2]};
+                vkCmdBindVertexBuffers(cmd, 0, 3, streams, offsets);
+            } else {
+                vkCmdBindVertexBuffers(cmd, 2, 1, &meshBuffers[2], &meshOffsets[2]);
+                vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
+            }
             vkCmdBindIndexBuffer(cmd, meshIndex, meshIndexOffset, VK_INDEX_TYPE_UINT16);
             vkCmdDrawIndexed(cmd, varying ? 6 : 3, 1, 1, -1, 0);
+            for (unsigned draw = 1; draw < drawCount; draw++) {
+                // Rebind both streams and their offsets. One variant reuses
+                // the same index payload; the other uses a distinct range.
+                unsigned second = draw & 1;
+                VkDeviceSize offsets[2] = {meshOffsets[second] + (draw / 2) * 256,
+                                           meshOffsets[2 + second] + (draw / 2) * 256};
+                if (drawCount == 4) {
+                    VkBuffer streams[3] = {meshBuffers[second], meshBuffers[second], meshBuffers[2 + second]};
+                    VkDeviceSize batch[3] = {offsets[0], offsets[0], offsets[1]};
+                    vkCmdBindVertexBuffers(cmd, 0, 3, streams, batch);
+                } else {
+                    vkCmdBindVertexBuffers(cmd, 2, 1, &meshBuffers[2 + second], &offsets[1]);
+                    vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[second], &offsets[0]);
+                }
+                if (!sharedIndices)
+                    vkCmdBindIndexBuffer(cmd, meshIndex, 24, VK_INDEX_TYPE_UINT16);
+                vkCmdDrawIndexed(cmd, 6, 1, 1, sharedIndices ? -1 : 0, 0);
+            }
         } else {
             if (mesh)
                 vkCmdBindVertexBuffers(cmd, 0, 4, meshBuffers, meshOffsets);
@@ -1067,6 +1118,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     } else {
                         float fx = ((float)x + .5f - 4) / 24, fy = ((float)y + .5f - 4) / 24;
                         float expected[4] = {fx * 255, fy * 255, (.25f + .25f * (1 - fx)) * 255, 255};
+                        if (multiDraw) {
+                            expected[0] = (x < 16 ? .25f : 0) * 255;
+                            expected[1] = (x < 16 ? 0 : .875f) * 255;
+                            expected[2] = ((x < 16 ? .25f : .5f) + (drawCount == 4 && y >= 16 ? .25f : 0)) * 255;
+                        }
                         for (unsigned ch = 0; ch < 4; ch++) {
                             float error = (float)((pixel >> (ch * 8)) & 255) - expected[ch];
                             CHECK(error >= -1.1f && error <= 1.1f);
@@ -1181,7 +1237,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
-    if (varying)
+    if (multiDraw)
+        line(drawCount == 4 ? "PASS: four native indexed draws, reused indices, distinct rebound streams and offsets"
+             : sharedIndices
+                 ? "PASS: two native indexed draws, shared coherent indices and independent rebound streams"
+                 : "PASS: two native indexed draws, distinct index ranges/base and independent rebound streams");
+    else if (varying)
         line(uvTexture ? "PASS: actual indexed quad mesh, interpolated mirrored UV samples 4x144 texture pixels"
                        : "PASS: actual indexed quad mesh, four typed varying inputs and 576 interpolated RGB pixels");
     else if (mesh)

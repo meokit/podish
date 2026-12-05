@@ -32,4 +32,16 @@ public sealed class DirectVulkanVertexRangeTests
         Assert.False(DirectVulkanVertexRange.TryIndexRange(data.AsSpan(0, 8), 1, 3, 0, 1023, 8, out _, out _));
         Assert.False(DirectVulkanVertexRange.TryIndexRange(data, 1, 3, 0, 6, 8, out _, out _));
     }
+
+    [Fact]
+    public void OverlappingDrawSnapshotsMustDescribeOneConsistentPayload()
+    {
+        byte[] first = [1,2,3,4,5,6];
+        Assert.True(DirectVulkanVertexRange.SnapshotsAgree(16, first, 16, first));
+        Assert.True(DirectVulkanVertexRange.SnapshotsAgree(16, first, 20, [5,6,7,8]));
+        Assert.True(DirectVulkanVertexRange.SnapshotsAgree(20, [5,6,7,8], 16, first));
+        Assert.True(DirectVulkanVertexRange.SnapshotsAgree(16, first, 32, [9,9]));
+        Assert.False(DirectVulkanVertexRange.SnapshotsAgree(16, first, 20, [5,7,7,8]));
+        Assert.False(DirectVulkanVertexRange.SnapshotsAgree(16, first, 16, [1,2,3,4,5,7]));
+    }
 }

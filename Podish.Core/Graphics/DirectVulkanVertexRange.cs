@@ -27,4 +27,16 @@ internal static class DirectVulkanVertexRange
         }
         return true;
     }
+
+    // Same allocation, two validated index ranges. Comparing only their
+    // common bytes makes repeated and partially overlapping draws legal.
+    internal static bool SnapshotsAgree(ulong offset, ReadOnlySpan<byte> bytes,
+        ulong otherOffset, ReadOnlySpan<byte> other)
+    {
+        if (offset > otherOffset) return SnapshotsAgree(otherOffset, other, offset, bytes);
+        ulong distance = otherOffset - offset;
+        if (distance >= (ulong)bytes.Length) return true;
+        int overlap = Math.Min(bytes.Length - (int)distance, other.Length);
+        return bytes.Slice((int)distance, overlap).SequenceEqual(other[..overlap]);
+    }
 }

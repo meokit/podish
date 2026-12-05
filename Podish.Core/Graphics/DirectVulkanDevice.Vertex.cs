@@ -8,6 +8,7 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const uint VertexUsage = 128, IndexUsage = 64;
+    private const int MaxIndexedDraws = 4;
     private static uint VertexComponents(uint format) => format switch { 103 => 2, 106 => 3, 109 => 4, _ => 0 };
     private static uint VertexFormat(uint components) => 103 + (components - 2) * 3;
     private readonly record struct VertexBinding(uint Binding, uint Stride, uint FirstByte, uint EndByte);
@@ -149,7 +150,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint firstIndex, int vertexOffset, uint firstInstance)
     {
         if (!CanGraphicsRecord(d, c) || !c.InRenderScope || c.BoundPipeline == 0 ||
-            indices == 0 || indices % 3 != 0 || indices > DirectVulkanPhysicalProfile.IndexElementsCap || c.Indices != null ||
+            indices == 0 || indices % 3 != 0 || indices > DirectVulkanPhysicalProfile.IndexElementsCap || c.IndexReads.Count >= MaxIndexedDraws ||
             !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || pipeline.Vertex == null || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline))
             return Poison(c);
         if (!RecordIndexedResources(d, c, pipeline, firstIndex, indices, vertexOffset)) return Poison(c);
@@ -162,7 +163,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool RecordIndexedResources(Device d, CommandBuffer c, GraphicsObject pipeline,
         uint firstIndex, uint count = 3, int vertexOffset = 0)
     {
-        if (c.Indices != null || pipeline.Vertex is not { } vertex || count == 0 || count > DirectVulkanPhysicalProfile.IndexElementsCap ||
+        if (c.IndexReads.Count >= MaxIndexedDraws || pipeline.Vertex is not { } vertex || count == 0 || count > DirectVulkanPhysicalProfile.IndexElementsCap ||
             c.Transfers.Count + vertex.Bindings.Length + 1 > MaxTransfers) return false;
         ulong width = c.IndexType == 0 ? 2UL : 4UL;
         if (!TryResourceRange(d, c.BoundIndex, c.IndexOffset + (ulong)firstIndex * width, count * width,
@@ -193,36 +194,72 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         c.ShaderReads.Add(index); c.Transfers.Add(new Transfer(index, null));
         if (!RecordGraphicsDescriptorReads(d, c, pipeline)) return false;
-        c.Indices = new(index, c.IndexType, count, vertexOffset, limit, fetches);
+        c.IndexReads.Add(new(index, c.IndexType, count, vertexOffset, limit, fetches));
         return true;
     }
 
-    private static bool ValidateIndexSnapshot(Device d, CommandBuffer command, FiberTask task)
+    private readonly record struct IndexSnapshot(Mapping Map, ulong Delta, int Offset, uint Min, uint Max);
+
+    private static bool ValidateIndexSnapshots(Device d, CommandBuffer command, FiberTask task)
     {
-        if (command.Indices is not { } index) return true;
-        var range = index.Range;
-        byte[] rental = ArrayPool<byte>.Shared.Rent((int)range.Length); // count bounded at recording
+        var indices = command.IndexReads;
+        if (indices.Count == 0) return true;
+        // The aggregate snapshot is bounded by the number of indexed draws
+        // and the per-draw count/width caps, never by an unchecked guest size.
+        int total = 0;
+        foreach (var index in indices) total = checked(total + (int)index.Range.Length);
+        var snapshots = new IndexSnapshot[indices.Count];
+        byte[] rental = ArrayPool<byte>.Shared.Rent(total);
         try
         {
-            Span<byte> snapshot = rental.AsSpan(0, (int)range.Length);
-            if (!TryCoherentSnapshot(d, task, range, snapshot, out var map, out ulong delta)) return false;
-            if (!DirectVulkanVertexRange.TryIndexRange(snapshot, index.Type, index.Count,
-                    index.VertexOffset, d.Profile.MaxDrawIndex, index.VertexLimit, out uint min, out uint max)) return false;
-
-            // All potential ranges were validated and preflighted before any
-            // staging mutations. Only the actual min..max fetched interval per
-            // stream is uploaded now. The checked index snapshot is written
-            // last so aliases/concurrent guest writes cannot change it.
-            foreach (var fetch in index.Fetches)
+            int cursor = 0;
+            for (int i = 0; i < indices.Count; i++)
             {
-                var actual = new ResourceRange(fetch.Range.BufferToken, fetch.Range.MemoryToken,
-                    fetch.Range.Offset + (ulong)min * fetch.Stride,
-                    (ulong)(max - min) * fetch.Stride + fetch.Extent);
-                if (!ValidResource(d, actual)) return false;
-                if (TryMappedIntersection(d, actual, out var mapping, out ulong offset, out ulong length))
-                    Upload(task, mapping, offset, length);
+                var index = indices[i];
+                var range = index.Range;
+                Span<byte> bytes = rental.AsSpan(cursor, (int)range.Length);
+                if (!TryCoherentSnapshot(d, task, range, bytes, out var map, out ulong delta) ||
+                    !DirectVulkanVertexRange.TryIndexRange(bytes, index.Type, index.Count,
+                        index.VertexOffset, d.Profile.MaxDrawIndex, index.VertexLimit, out uint min, out uint max)) return false;
+                // Two draws can legitimately use the same or overlapping
+                // index data, possibly through different buffer handles.
+                // If the guest changes overlapping bytes during snapshots,
+                // there is no single checked native payload: reject rather
+                // than let a later upload invalidate the earlier proof.
+                for (int j = 0; j < i; j++)
+                {
+                    var prior = indices[j].Range;
+                    if (RangesOverlap(range, prior) &&
+                        !DirectVulkanVertexRange.SnapshotsAgree(range.Offset, bytes,
+                            prior.Offset, rental.AsSpan(snapshots[j].Offset, (int)prior.Length))) return false;
+                }
+                snapshots[i] = new(map, delta, cursor, min, max);
+                cursor += bytes.Length;
             }
-            snapshot.CopyTo(new Span<byte>((byte*)map.HostAddress + (nint)delta, snapshot.Length));
+
+            // All draws have been checked. Upload the actual per-draw
+            // fetched envelopes first; publish every validated index
+            // snapshot last, including when vertex data aliases an index.
+            for (int i = 0; i < indices.Count; i++)
+            {
+                var snapshot = snapshots[i];
+                foreach (var fetch in indices[i].Fetches)
+                {
+                    var actual = new ResourceRange(fetch.Range.BufferToken, fetch.Range.MemoryToken,
+                        fetch.Range.Offset + (ulong)snapshot.Min * fetch.Stride,
+                        (ulong)(snapshot.Max - snapshot.Min) * fetch.Stride + fetch.Extent);
+                    if (!ValidResource(d, actual)) return false;
+                    if (TryMappedIntersection(d, actual, out var mapping, out ulong offset, out ulong length))
+                        Upload(task, mapping, offset, length);
+                }
+            }
+            for (int i = 0; i < indices.Count; i++)
+            {
+                var snapshot = snapshots[i];
+                int length = (int)indices[i].Range.Length;
+                rental.AsSpan(snapshot.Offset, length).CopyTo(
+                    new Span<byte>((byte*)snapshot.Map.HostAddress + (nint)snapshot.Delta, length));
+            }
             return true;
         }
         finally { ArrayPool<byte>.Shared.Return(rental, clearArray: true); }
