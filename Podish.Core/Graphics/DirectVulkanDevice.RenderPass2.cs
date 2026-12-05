@@ -74,7 +74,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint ac = U32(info, 20), sc = U32(info, 32), dc = U32(info, 48), cc = U32(info, 64);
         bool hasDepth = ac >= 2, hasResolve = ac == 3;
         if (ac is not (1 or 2 or 3) || hasResolve && d.DepthResolveCapability.Path == NativeDepthResolvePath.None || sc is 0 or > 2 || hasDepth && sc != 1 ||
-            dc != sc - 1 && !(sc == 1 && dc == 1) || cc > MaxImageArrayLayers) return InitializationFailed;
+            dc != sc - 1 && !(sc == 1 && dc == 1) || cc > DirectVulkanCapabilityPolicy.MultiviewMinimumViews) return InitializationFailed;
         Span<byte> attachment = stackalloc byte[(int)ac * 56], canonical = stackalloc byte[(int)ac * 36],
             subpass = stackalloc byte[(int)sc * 88], colorReferences = stackalloc byte[(int)sc * 32],
             depthReference = stackalloc byte[32], resolveReference = stackalloc byte[32], resolve = stackalloc byte[32], dependency = stackalloc byte[48];

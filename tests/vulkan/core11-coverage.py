@@ -91,7 +91,7 @@ def canonical_type(name):
 # deliberate current production caps, not the native driver's values.
 LIMITS = [
     ('limits.maxImageDimension2D', 4096, 2048, 'PhysicalProfile.ImageSide / framebuffer extent'),
-    ('limits.maxImageArrayLayers', 256, 6, 'PhysicalProfile.ArrayLayers'),
+    ('limits.maxImageArrayLayers', 256, 16, 'PhysicalProfile.ArrayLayers'),
     ('limits.maxMemoryAllocationCount', 4096, 256, 'PhysicalProfile.AllocationCount'),
     ('limits.maxBoundDescriptorSets', 4, 1, 'Query + CreateLayout'),
     ('limits.maxFramebufferWidth', 4096, 2048, 'PhysicalProfile.ImageSide / framebuffer extent'),

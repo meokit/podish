@@ -12,7 +12,6 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const uint ColorStage = 0x400, ColorWrite = 0x100, TopStage = 1, DepthStage = 0x300, DepthAccess = 0x600;
     private const uint IgnoredFamily = uint.MaxValue;
     private const int MaxImages = 8, FormatNotSupported = -11;
-    private const uint MaxImageArrayLayers = DirectVulkanPhysicalProfile.ArrayLayerCap;
 
     private sealed class Image(ulong handle, uint width, uint height, uint usage, uint tiling, MemoryRequirements requirements, uint samples, uint format, uint layers = 1, DedicatedRequirements dedicated = default)
     {

@@ -100,6 +100,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         return true;
     }
 
+    private static bool FullViewMaskCovered(uint layers, uint mask) => layers is > 0 and <= 32 &&
+        mask == (layers == 32 ? uint.MaxValue : (1u << (int)layers) - 1);
+
     private static bool MultiviewAttachment(Image image, uint mask)
     {
         if (mask == 0) return image.Layers == 1;

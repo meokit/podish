@@ -348,7 +348,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (U32(b, 0) != 38 || U32(b, 16) != 0 || attachmentCount is not (1 or 2) || subpassCount is 0 or > 2 || hasDepth && subpassCount != 1 ||
             dependencyCount != subpassCount - 1 && !(subpassCount == 1 && dependencyCount == 1)) return InitializationFailed;
         Span<byte> multiview = stackalloc byte[64];
-        Span<uint> masks = stackalloc uint[2], correlations = stackalloc uint[(int)MaxImageArrayLayers];
+        Span<uint> masks = stackalloc uint[2], correlations = stackalloc uint[(int)DirectVulkanCapabilityPolicy.MultiviewMinimumViews];
         Span<int> offsets = stackalloc int[1];
         masks.Clear(); correlations.Clear(); offsets.Clear(); multiview.Clear();
         bool hasMultiview = U64(b, 8) != 0;
@@ -413,7 +413,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong viewToken = U64(a, 0);
         if (!GetGraphics(d, viewToken, GraphicsKind.View, out var view) || width != view.Width || height != view.Height ||
             !d.Images.TryGetValue(view.ParentA, out var image) || !MultiviewAttachment(image, pass.ViewMask) ||
-            pass.ViewMask != 0 && pass.ColorInitial == Undefined && pass.ViewMask != ((1u << (int)image.Layers) - 1) ||
+            pass.ViewMask != 0 && pass.ColorInitial == Undefined && !FullViewMaskCovered(image.Layers, pass.ViewMask) ||
             (pass.ColorInitial == PresentLayout || pass.ColorFinal == PresentLayout) && image.Imported is not { RenderTarget: true } || (view.ViewUsage & ColorAttachment) == 0 || image.Samples != pass.Samples || (image.Usage & TransientAttachment) != 0 && (pass.ColorStored || pass.HasDepth))
             return InitializationFailed;
         ulong depthToken = 0, resolveToken = 0;
@@ -835,9 +835,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Whole-array state remains defined only if all layers were
         // initialized or the actual render pass view union covered them.
         var image = d.Images[c.ActiveImage.Token];
-        uint fullMask = (1u << (int)image.Layers) - 1;
         c.ActiveImage.Defined = pass.ColorStored &&
-            (pass.ViewMask == 0 || pass.ViewMask == fullMask || c.ActiveImage.Defined);
+            (pass.ViewMask == 0 || FullViewMaskCovered(image.Layers, pass.ViewMask) || c.ActiveImage.Defined);
         c.ActiveRenderPass2 = false; c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0; c.ActiveSubpass = c.SubpassContents = 0;
         c.ImageOperations++;
         return Success;

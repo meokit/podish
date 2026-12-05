@@ -193,10 +193,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!d.DynamicRenderingEnabled || !CanGraphicsRecord(d, c) || c.Rendering is not { } scope ||
             c.ActiveImage == null || c.ActiveQuery != 0) return Poison(c);
         ((delegate* unmanaged<nint, void>)d.EndRendering)(c.Handle);
-        uint fullMask = (1u << (int)d.Images[c.ActiveImage.Token].Layers) - 1;
-        c.ActiveImage.Defined = scope.ColorStored && (scope.ViewMask == 0 || scope.ViewMask == fullMask || c.ActiveImage.Defined);
+        uint layers = d.Images[c.ActiveImage.Token].Layers;
+        c.ActiveImage.Defined = scope.ColorStored && (scope.ViewMask == 0 || FullViewMaskCovered(layers, scope.ViewMask) || c.ActiveImage.Defined);
         if (scope.ColorResolve is { } resolved)
-            resolved.Defined = scope.ViewMask == 0 || scope.ViewMask == fullMask || resolved.Defined;
+            resolved.Defined = scope.ViewMask == 0 || FullViewMaskCovered(layers, scope.ViewMask) || resolved.Defined;
         c.Rendering = null; c.ActiveImage = null; c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }

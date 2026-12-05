@@ -1,7 +1,7 @@
-// Real six-layer owned images. Whole-array transfers never interpret a
+// Real six- and sixteen-layer owned images. Whole-array transfers never interpret a
 // guest layer count as a native allocation length without revalidation.
 static int array_image_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
-                             VkCommandPool pool) {
+                             VkCommandPool pool, unsigned Layers) {
     LOAD(vkGetPhysicalDeviceProperties);
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetPhysicalDeviceImageFormatProperties);
@@ -44,7 +44,9 @@ static int array_image_probe(void* loader, VkPhysicalDevice physical, VkDevice d
         (PFN_vkCmdPipelineBarrier2KHR)vkGetDeviceProcAddr(device, "vkCmdPipelineBarrier2KHR");
     PFN_vkSignalSemaphoreKHR hostSignal = (PFN_vkSignalSemaphoreKHR)vkGetDeviceProcAddr(device, "vkSignalSemaphoreKHR");
     CHECK(upload2 && copy2 && blit2 && read2 && resolve2 && barrier2 && hostSignal);
-    enum { Layers = 6, Side = 32, Slice = Side * Side * 4, Bytes = Layers * Slice };
+    enum { Side = 32, Slice = Side * Side * 4 };
+    CHECK(Layers == 6 || Layers == 16);
+    const unsigned Bytes = Layers * Slice;
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
     CHECK(props.limits.maxImageArrayLayers >= Layers);
@@ -111,7 +113,9 @@ static int array_image_probe(void* loader, VkPhysicalDevice physical, VkDevice d
         CHECK(vkAllocateMemory(device, &ai, NULL, &memory[i]) == VK_SUCCESS);
         CHECK(vkBindBufferMemory(device, buffers[i], memory[i], 0) == VK_SUCCESS);
     }
-    const uint32_t colors[Layers] = {0xff0000ff, 0xff00ff00, 0xffff0000, 0xff00ffff, 0xffff00ff, 0xffffff00};
+    const uint32_t colors[16] = {0xff0000ff, 0xff00ff00, 0xffff0000, 0xff00ffff, 0xffff00ff, 0xffffff00,
+                                 0xff102030, 0xff403020, 0xff607080, 0xff908070, 0xffa0b0c0, 0xffd0c0b0,
+                                 0xff123456, 0xff654321, 0xff998877, 0xff776655};
     VkCommandBufferAllocateInfo ai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -130,6 +134,22 @@ static int array_image_probe(void* loader, VkPhysicalDevice physical, VkDevice d
     CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
     for (unsigned layer = 0; layer < Layers; layer++)
         vkCmdFillBuffer(cmd, buffers[0], layer * Slice, Slice, colors[layer]);
+    // Keep the sixteen fills and image operations in separate bounded
+    // batches; no command recording quota is raised.
+    if (Layers == 16) {
+        CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VkSubmitInfo fills = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        CHECK(vkQueueSubmit(queue, 1, &fills, VK_NULL_HANDLE) == VK_SUCCESS);
+        CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        vkFreeCommandBuffers(device, pool, 1, &cmd);
+        CHECK(vkAllocateCommandBuffers(device, &ai, &cmd) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        VkMemoryBarrier fillBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                       .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &fillBarrier, 0,
+                             NULL, 0, NULL);
+    }
     for (unsigned i = 0; i < 2; i++) {
         ib.image = images[i];
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
@@ -232,7 +252,7 @@ static int array_image_probe(void* loader, VkPhysicalDevice physical, VkDevice d
             CHECK(((uint32_t*)map)[layer * Side * Side + i] == colors[layer]);
     vkUnmapMemory(device, memory[1]);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
-    // Six-layer MSAA clear and resolve.
+    // Whole-array MSAA clear and resolve.
     CHECK(vkAllocateCommandBuffers(device, &ai, &cmd) == VK_SUCCESS);
     CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
     ib.image = images[2];
@@ -298,7 +318,11 @@ static int array_image_probe(void* loader, VkPhysicalDevice physical, VkDevice d
         vkDestroyBuffer(device, buffers[i], NULL);
         vkFreeMemory(device, memory[i], NULL);
     }
-    line(
-        "PASS: actual six-layer image/view and whole-array upload/copy/blit/4x resolve, six distinct GPU layer colors");
+    if (Layers == 16)
+        line("PASS: actual sixteen-layer image/view and whole-array upload/copy/blit/4x resolve, sixteen distinct GPU "
+             "layer colors");
+    else
+        line("PASS: actual six-layer image/view and whole-array upload/copy/blit/4x resolve, six distinct GPU layer "
+             "colors");
     return 0;
 }

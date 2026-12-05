@@ -306,3 +306,22 @@ It remains within the unchanged 64 MiB device budget and the existing
 combination of extent, layers, format and sample count fits the allocation
 or runtime budget. PGR1 import retains its independent 1024-side cap;
 the shared allocation ABI and presentation epochs are unchanged.
+
+### Ordinary image array layers
+
+The ordinary optimal 2D array cap advances from six to sixteen,
+still clamped to the actual native format/device limits. Linear
+images remain single-layer. The existing whole-array view, layout
+and transfer policy remains conservative. Multiview stays at six
+views and framebuffer layers stay at one; correlation-mask capacity
+is now explicitly independent of the ordinary array cap. Full
+view-mask coverage cannot wrap at 32 or larger layer counts.
+
+The actual promoted Bionic probe retains its six-layer case and adds
+sixteen native 32×32 layers. Each receives its own GPU-generated
+color; whole-array upload, copy, blit and deferred timeline submit
+are followed by every-pixel readback of all sixteen distinct colors.
+A separate native 4× MSAA image clear/resolve/readback checks every
+layer. The fills use their own bounded command buffer; no recording
+quota or memory budget is increased. This is not a claim of 256 layers
+or arbitrary per-subresource layout support.
