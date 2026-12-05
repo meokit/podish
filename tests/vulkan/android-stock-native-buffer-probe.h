@@ -9,6 +9,7 @@
 #include "wayland.h"
 #include <pthread.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #endif
 #endif
@@ -199,12 +200,27 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
         struct pollfd ready = {releaseFd, POLLIN, 0};
         CHECK(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));
 #ifdef PODISH_VK_STOCK_PRESENT
-        retire[k] =
-            podish_wayland_present_dmabuf(colorHandles[k]->data[0], 32, 32, strides[k] * 4, 0, 0x34324241, releaseFd);
+        // A managed backing already has a real published GPU epoch. Test
+        // the independent virtual acquire wait without presenting uninitialized bytes.
+        int pending = -1;
+        int syncDevice = -1;
+        if (frame == 0) {
+            syncDevice = open("/dev/podish-gpu", 2);
+            CHECK(syncDevice >= 0 && !ioctl(syncDevice, 0x8004b701UL, &pending));
+        }
+        retire[k] = podish_wayland_present_dmabuf(colorHandles[k]->data[0], 32, 32, strides[k] * 4, 0, 0x34324241,
+                                                  pending >= 0 ? pending : releaseFd);
         CHECK(retire[k] >= 0);
         close(releaseFd);
+        if (pending >= 0) {
+            usleep(50000);
+            CHECK(!ioctl(syncDevice, 0x4004b702UL, &pending));
+            close(pending);
+            close(syncDevice);
+        }
         CHECK(podish_wayland_test_roundtrip());
         if (frame == 0) {
+            line("PASS: published GPU backing accepted after pending virtual acquire fence signaled");
             CHECK(!pthread_create(&consumer_waiter, NULL, consumer_acquire_worker, &early));
             usleep(50000);
             CHECK(!__atomic_load_n(&early.done, __ATOMIC_ACQUIRE));

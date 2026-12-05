@@ -49,19 +49,24 @@ if [[ -n ${PODISH_VULKAN_HEADERS:-} ]]; then vulkan_headers=(-I "$PODISH_VULKAN_
 "$cc" -O2 -Wall -Wextra -Werror "${vulkan_headers[@]}" -I "$repo/android/hwc" \
     "$here/android-real-gralloc-service-probe.c" "$repo/android/hwc/wayland.c" \
     -lvulkan -landroid -ldl -llog -o "$trial/services/allocator-gpu-probe"
-# Older prepared stock fixtures predate patch 0006; use the exact addition
-# from the production patch rather than applying the WebGPU context hunk.
+# The old prepared boot snapshot predates the current graphics profile
+# patch; replace only its obsolete guest selection, preserving actual services.
 "${PYTHON:-python3}" - "$repo" "$trial" "$probe" <<'PY'
 from pathlib import Path
+import re
 import sys
 repo, trial, probe = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-patch = (repo/'android/patches/vendor/redroid/0010-select-podish-direct-vulkan.patch').read_text()
-addition = ''.join(line[1:] + '\n' for line in patch.splitlines() if line.startswith('+') and not line.startswith('+++'))
-assert 'ro.boot.podish_direct_vulkan' in addition
+patch = (repo/'android/patches/vendor/redroid/0002-podish-graphics-profiles.patch').read_text()
+additions = ''.join(line[1:] + '\n' for line in patch.splitlines() if line.startswith('+') and not line.startswith('+++'))
+addition = additions[:additions.index('if [ "$(getprop ro.boot.podish_wayland')]
+assert 'ro.boot.podish_direct_vulkan' in addition and 'ro.boot.podish_webgpu' in addition
 config = trial/'services/gpu_config.sh'
 s = config.read_text()
 marker = '    echo "use GPU guest mode"\n\n'
 assert s.count(marker) == 1 and 'ro.boot.podish_direct_vulkan' not in s
+s = re.sub(r'    gralloc=redroid\n    if \[ "\$\(getprop ro.boot.podish_vulkan[^\n]+\n.*?    setprop ro.hardware.gralloc "\$gralloc"\n',
+           '    setprop ro.hardware.gralloc redroid\n    setprop ro.hardware.vulkan pastel\n', s, flags=re.S)
+assert 'ro.boot.podish_vulkan' not in s
 config.write_text(s.replace(marker, marker + addition, 1))
 volumes = trial/'services/volumes.txt'
 s = volumes.read_text()
@@ -97,11 +102,11 @@ if [ "$(getprop ro.hardware.vulkan)" != podish-direct ] ||
    [ "$(getprop ro.hardware.gralloc)" != podish ] ||
    [ ! -c /dev/podish-gpu ] || [ ! -c /dev/podish-vulkan-direct ] ||
    [ -e /dev/podish-vulkan ] || [ -e /dev/dri/renderD129 ]; then
-    echo "FAIL: direct profile not selected or Venus guest device present"
+    echo "FAIL: direct profile not selected or retired virtual GPU device present"
     echo 1 > "$share/probe.exit"
     exit 1
 fi
-echo "PASS: actual direct profile selected, no Venus guest device"
+echo "PASS: actual direct profile selected, no retired virtual GPU devices"
 timeout 45 /system/bin/''' + commands[probe] + '''
 rc=$?
 echo "$rc" > "$share/probe.exit"
@@ -117,7 +122,7 @@ while IFS= read -r volume; do
 done < "$trial/services/volumes.txt"
 cpu=()
 if [[ -n ${PODISH_ANDROID_CPU_OPT-JitMode=exact} ]]; then cpu=(--cpu-opt "${PODISH_ANDROID_CPU_OPT-JitMode=exact}"); fi
-export PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1 PODISH_VENUS_PROTOCOL=0
+export PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1
 export PODISH_DIRECT_VULKAN_LIBRARY="$driver" PODISH_DIRECT_VULKAN_SPIRV_TOOLS_LIBRARY="$validator"
 cd "$scratch/android-state"
 # The root service graph stays live for diagnostics/screenshot. The probe's
@@ -126,7 +131,7 @@ set +e
 gtimeout "${PODISH_ANDROID_BOOT_TIMEOUT:-180}s" "${DOTNET:-dotnet}" "$cli" \
     --log-level "${PODISH_ANDROID_LOG_LEVEL:-info}" --log-file "$trial/engine.log" \
     run --rm --android-binder --network private --fs-backend overlay-tmpfs "${cpu[@]}" \
-    --wayland-server --wayland-desktop-size 540x320 --venus-renderer "$compositor" \
+    --wayland-server --wayland-desktop-size 540x320 --compositor "$compositor" \
     -v "$trial/init:/system/bin/init:ro" -v "$trial/init.rc:/system/etc/init/hw/init.rc:ro" \
     -v "$trial/boringssl.rc:/vendor/etc/init/boringssl_self_test.rc:ro" \
     -v "$trial/fuse-connections:/sys/fs/fuse/connections:ro" -v "$trial/output:/podish-desktop" "${options[@]}" \

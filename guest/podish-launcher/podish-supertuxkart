@@ -4,13 +4,9 @@
 set -eu
 
 if [ "$(cat /usr/local/libexec/podish-graphics-backend)" = vulkan ]; then
-    . /usr/local/libexec/podish-vulkan-env
-    for arg do
-        case "$arg" in
-            --render-driver=*) exec /usr/games/supertuxkart "$@" ;;
-        esac
-    done
-    exec /usr/games/supertuxkart --render-driver=vulkan "$@"
+    # The Vulkan compositor is not a guest Vulkan ICD.
+    export LIBGL_ALWAYS_SOFTWARE=1
+    exec /usr/games/supertuxkart "$@"
 fi
 
 gl4es_dir=/usr/lib/i386-linux-gnu/gl4es

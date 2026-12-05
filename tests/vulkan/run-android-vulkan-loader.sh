@@ -100,11 +100,8 @@ fi
 if [[ ${PODISH_VK_SMP:-0} == 1 ]]; then
     run_extra+=(--vcpus 4)
 fi
-if [[ ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} == 1 ]]; then
-    export PODISH_VENUS_PROTOCOL=0
-fi
 if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 ]]; then
-    run_extra+=(--wayland-server --wayland-desktop-size 160x160 --venus-renderer "${PODISH_VK_VENUS_RENDERER:?compositor framework}")
+    run_extra+=(--wayland-server --wayland-desktop-size 160x160 --compositor "${PODISH_VK_COMPOSITOR:?compositor framework}")
     if [[ -n "${PODISH_VK_PRESENT_LOG:-}" ]]; then
         run_extra+=(--log-level debug --log-file "$PODISH_VK_PRESENT_LOG")
     fi
