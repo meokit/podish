@@ -94,8 +94,8 @@ times warmed draws and final GPU completion, excluding the readback.
 
 ## Next gates and shared-resource dependency
 
-Direct Vulkan Stage7b (independently verified at `69770e36`; pending
-parent merge) establishes:
+Direct Vulkan Stage7b (independently verified at `69770e36`, merged
+into this worktree after the parent accepted it) establishes:
 
 - `ILinearGpuPrimeFile.LinearBacking` / `ILinearGpuBacking` typed
   providers, `SharedGpuPrime.AcquireDirect` exclusive retained
@@ -126,15 +126,15 @@ turning VirGL-specific handles into a new guest protocol or duplicating
 the shared allocation/fence lifecycle. Do not copy frame pixels through
 CPU or make a second Zink device solely for presentation.
 
-Ordered milestones (first presentation is not implemented in slice 1):
+Ordered milestones (slice 2 implements the first Wayland presentation below):
 
 1. Native direct EGL/GLES selection, real guest loader/draw; verify
    driver limits and fallbacks (this slice).
-2. Prove the native GPU transfer/export into the shared backing on an
-   actual consumer; no new independent allocator. Reuse Stage7b
-   ownership, typed descriptors, fence and display target after merge.
-   Validate consecutive frames, acquire and release, resize,
-   destruction with a retained consumer, and capacity/backpressure.
+2. Prove the native GPU transfer into the shared backing on an actual
+   Wayland consumer; no new independent allocator. Reuse Stage7b
+   ownership, typed descriptors, fence and display target. Consecutive
+   frames, resize, three-slot backpressure and retirement pass (slice 2).
+   Native ANGLE shared-backing and Android import remain later gates.
 3. Reuse the same C# GL device/wire for native AArch64. Expand scalar
    pointer-width/return handling without truncating guest offsets,
    addresses or map/string outputs; share the generated schema,
@@ -178,3 +178,114 @@ headless call/draw microcase, not a comparison of display FPS,
 driver feature parity or real app performance.
 
 Logs: `/tmp/host-gl-{cli-i386-final,zink-build,zink-rebuild,native-api,guest-*,zink-lease,browser-publish*,browser-smoke*,bench-*}.log`.
+
+
+## Slice 2: shared linear GPU Wayland presentation
+
+The selected direction is Stage7b shared backing, not a new texture/fd
+protocol. macOS Host Zink/KosmicKrisp can transfer the actual EGL pbuffer
+color attachment to the shared backing without ever mapping or reading
+frame pixels on the CPU. No second producer Vulkan device, context,
+queue, or copy-time intermediate image is created.
+
+- `mesa-linear-copy.patch` exposes a private host-only operation in the
+  existing Zink pipe. It checks the **initialized screen's actual**
+  `HOST_MAPPED_FOREIGN_MEMORY` transfer-destination buffer capability and
+  import alignment without making a probe GL context. Import only
+  validated, aligned, coherent backing storage; require compatible
+  memory requirements and actual pointer memory types. The native
+  importer is a VkBuffer and imported VkDeviceMemory alias, not a new
+  allocation of pixel pages.
+- On swap, the native operation uses the EGL **window-system draw
+  framebuffer**, not the currently bound guest FBO. Mesa flushes GL
+  state, Zink's ordered command batch records its normal image layout
+  barrier, `vkCmdCopyImageToBuffer`, and the transfer-write visibility
+  barrier. The real batch fence gates completion. No GL bindings are
+  changed. XRGB8888 and top-first row orientation were verified on the
+  actual selected driver. Unsupported formats/imports/waits return
+  failure, never CPU readback.
+- `AngleDevice.LinearWayland.cs` owns the pinned typed LinuxFile, exclusive
+  `SharedGpuPrimeLease`, native handles and virtual acquire sync-file. At
+  most three persistent imports per surface, at a fixed pitch, are
+  reused on repeated swaps. Resize/destruction retires the native
+  importer before releasing its lease; any compositor reference retains
+  the shared allocation independently. A driver wait which cannot prove
+  completion must keep the import/mapping and driver retained until
+  process exit, rather than unmap pages that could still be in use.
+- Guest `graphics/guest/wayland.c` uses the existing libwayland callback
+  adapter. It allocates the slots with `/dev/podish-gpu`, makes ordinary
+  linear dma-buf buffers, sends the actual acquire sync-file through
+  `zwp_linux_explicit_synchronization_v1`, and waits for the existing
+  `wl_buffer.release` to reuse each slot. No separate GL allocator,
+  compositor, HWC protocol, or guest pointer to native GL. The same
+  C# device handles existing ANGLE dispatch. The existing Vulkan
+  compositor imports the shared memory as a storage buffer and samples
+  it on the GPU.
+- This is the same explicit producer/consumer handoff contract as
+  Stage7b (not a host-wide implicit reservation system). The producer
+  lease prevents a second native importer; a well-behaved client must
+  wait for compositor release before writing its slot again. A
+  malicious/incorrect guest's arbitrary out-of-protocol writes are
+  not globally prevented by this profile. Shared reader/writer
+  retirement enforcement should be coordinated with Vulkan, not added
+  as GL-only state.
+
+ABI v2 PG_INIT word 4 is an additional optional output indicating the
+linear presentation profile. Old hosts ignore it and new guest adapters
+default to the old behavior. Direct Zink Wayland requires the new
+adapter. The host advertises a window config only with the independent
+backing + Vulkan compositor path and a real driver capability query;
+the guest adapter narrows that window bit to the Wayland platform.
+In this profile PG_PRESENT_WAYLAND_GPU returns the observational
+acquire fence fd rather than the legacy success value 0. All other GLES
+core ordinals and thunk images remain unchanged. Neither host PG_FRAME
+nor guest shm fallback is allowed for a direct Zink surface.
+
+### Reproduce slice 2
+
+Prepare the same framework, CLI and generated glue as slice 1. Use a
+Debian i386 glibc root filesystem with `libwayland-client0`,
+`libwayland-egl1` and `libwayland-dev`. Install `weston` and
+`libwayland-cursor0` for the optional unmodified app smoke.
+
+```sh
+python3 tests/gles/host-zink-linear.py "$zink" "$kosmickrisp"
+PODISH_GLES_WESTON=1 tests/gles/run-direct-wayland.sh     "$cli" "$i386_root" "$zink" "$kosmickrisp" "$venus_compositor"
+```
+
+The runner enables `PODISH_SHARED_GPU_BACKING=1` (neutral alias for
+the existing Stage7b native-buffer allocator opt-in) and
+`PODISH_VENUS_PROTOCOL=0`. It does not enable the guest Direct Vulkan
+ICD. The existing Diligent compositor still resides in
+PodishVenus.framework, so pass its executable with `--venus-renderer`.
+There is no runtime Venus guest protocol initialization. The
+`PODISH_HOST_GL_BACKEND=zink` window route requires this compositor;
+fbdev/KMS native window targets are still rejected. Native ANGLE and
+Wasm ANGLE defaults are unchanged.
+
+### Slice 2 acceptance (Apple M5 Max, 2026-12-05)
+
+| Gate | Actual result |
+|---|---|
+| Native Zink capability + GPU copy probe | PASS: actual 16 KiB import alignment, invalid alignment/stride rejected, two GPU color patterns and row order, retained import, default draw-buffer picked even when a different user FBO is bound |
+| Real i386 glibc / libwayland / EGL probe | PASS: 8 transfers, 8 GPU compositions, 64x64 then 96x64, invalid non-typed fd and pitch rejected, 6 persistent imports created/retired across both sizes |
+| Unmodified Debian Weston 10.0.1 `weston-simple-egl` GLES2 | PASS: 3s bounded run, 1196 GPU transfers/compositions, 3 persistent 250x250 imports all retired, 1057 output-present events; no GL-frame CPU relay |
+| Native Zink headless + legacy desktop GL lease | PASS, real GLES2 draw and actual GL 2.1 context, exclusive lease reacquisition |
+| Native ANGLE generated/legacy GLES3 | PASS both |
+| Existing ANGLE Wayland path | Guest loader and 8 GPU submissions PASS, compositor import FAIL (8 warnings); reproduced identically on pre-slice-2 commit `d5a1e48a` using same ANGLE framework. Not a presentation pass or useful FPS comparison. |
+| AArch64 native Stage7b Vulkan regression / KosmicKrisp | PASS: quota and VMA ownership, typed PRIME, fence merge/authority, independent allocation without Venus, duplicate producer rejection, GPU red/green transfer |
+| Compiler-free GLES generation / WebGPU manifest | PASS 9/9 and manifest check |
+| Wasm AArch64 published smoke | PASS actual Chrome/WebGPU 540x320 image, center red and corner (32,64,128); reused baseline native Wasm archive |
+| AArch64 split guest adapter build / real Bionic wire oracle | PASS, new Android adapter builds with NDK; actual Bionic linker, 15 AAPCS64 argument/return calls, fork-safe descriptor lifetimes (wire oracle, not actual Native GLES backend) |
+| Native AArch64 GLES / production Android EGL/HWC, ANGLE shared backing, iOS | Not yet implemented/verified |
+
+The stock-app counts are actual log events for the bounded run, not
+display refresh rate (multiple commits can be composed per output
+presentation). GPU copy is synchronous in this slice; asynchronous
+queue/fence pipelining is a later performance optimization, not required
+to achieve the no-CPU-pixel-relay path. There is one GPU frame copy
+into the shared backing, not zero-copy rendering into it.
+
+Acceptance logs: `/tmp/host-gl-final-accept2/{probe,probe-engine,weston,weston-engine}.log`,
+`/tmp/host-gl-linear-{native-final,headless,lease-final,vk-regression,angle-generated,angle-legacy,browser-smoke}.log`,
+`/tmp/host-gl-{base-angle-wayland,angle-wayland-regression}-engine.log`.

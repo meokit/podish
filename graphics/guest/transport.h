@@ -7,6 +7,7 @@
 #define PODISH_EXPORT __attribute__((visibility("default")))
 #define PG_ABI 2u
 #define PG_WORDS 11
+#define PG_PRESENT_LINEAR 1
 #if defined(__ANDROID__) && defined(__aarch64__)
 #define PG_IOCTL 0xC0605047u
 typedef uint64_t pg_arg;

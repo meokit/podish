@@ -14,7 +14,7 @@ internal static class ContainerGraphics
         FramebufferDevice? framebuffer, VirtualConsoleInput? kmsInput, bool gles, bool kmsDrm,
         KmsEglWindow? kmsWindow, VirtualDrmScanout? compositorScanout, KmsEglOutput? compositorTextures, ILogger logger,
         string? angleDirectory = null, string? guestDirectory = null,
-        VenusRenderer? venus = null, bool useGuestKmsLibraries = false)
+        VenusRenderer? venus = null, bool useGuestKmsLibraries = false, bool linearWayland = false)
     {
         if (gles && OperatingSystem.IsBrowser())
             throw new ContainerConfigurationException("ANGLE GLES is not available in browser WebAssembly.");
@@ -36,7 +36,7 @@ internal static class ContainerGraphics
                     selection?.IsZink == true ||
                     Environment.GetEnvironmentVariable("PODISH_GENERATED_GLES") == "1");
 
-            var device = gles ? new AngleDevice(selection!, framebuffer, kmsWindow, logger, compositorTextures) : null;
+            var device = gles ? new AngleDevice(selection!, framebuffer, kmsWindow, logger, compositorTextures, linearWayland: linearWayland) : null;
             try
             {
                 if (device != null) syscalls.RegisterVirtualCharacterDevice(AngleDevice.Name, device.CreateInode);

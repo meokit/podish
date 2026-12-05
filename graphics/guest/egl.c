@@ -71,7 +71,7 @@ struct display {
     void* native;
     int managed_gbm;
     int initialized;
-    EGLint renderable, surface_types, conformant;
+    EGLint renderable, surface_types, conformant, presentation;
     struct context* contexts;
     struct surface* surfaces;
     struct image* images;
@@ -363,7 +363,9 @@ EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor) {
         // The appended outputs are optional on the original ANGLE/WebGPU ABI.
         d->surface_types = EGL_PBUFFER_BIT | EGL_WINDOW_BIT;
         d->conformant = -1;
-        if (pg_gl(PG_INIT, PG_ABI, pg_ptr(&d->renderable), pg_ptr(&d->surface_types), pg_ptr(&d->conformant)) != PG_ABI)
+        d->presentation = 0;
+        if (pg_gl(PG_INIT, PG_ABI, pg_ptr(&d->renderable), pg_ptr(&d->surface_types), pg_ptr(&d->conformant),
+                  pg_ptr(&d->presentation)) != PG_ABI)
             return fail(EGL_NOT_INITIALIZED);
         if (d->conformant < 0)
             d->conformant = d->renderable;
@@ -468,7 +470,11 @@ static EGLint config_attribute(const struct display* display, EGLint attr) {
     case EGL_BUFFER_SIZE:
         return 32;
     case EGL_SURFACE_TYPE:
-        return display->surface_types & (display->platform == PG_PLATFORM_SURFACELESS ? EGL_PBUFFER_BIT : ~0);
+        return display->surface_types &
+               (display->platform == PG_PLATFORM_SURFACELESS ||
+                        (display->presentation == PG_PRESENT_LINEAR && display->platform != PG_PLATFORM_WAYLAND)
+                    ? EGL_PBUFFER_BIT
+                    : ~0);
     case EGL_RENDERABLE_TYPE:
         return display->renderable;
     case EGL_CONFORMANT:
@@ -776,7 +782,7 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativ
         return EGL_NO_SURFACE;
     if (config != PG_CONFIG)
         return (fail(EGL_BAD_CONFIG), EGL_NO_SURFACE);
-    if (!(d->surface_types & EGL_WINDOW_BIT))
+    if (!(config_attribute(d, EGL_SURFACE_TYPE) & EGL_WINDOW_BIT))
         return (fail(EGL_BAD_MATCH), EGL_NO_SURFACE);
     for (const EGLint* a = attribs; a && *a != EGL_NONE; a += 2)
         if (a[0] != EGL_RENDER_BUFFER || a[1] != EGL_BACK_BUFFER)
@@ -790,7 +796,8 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativ
         return make_gbm_surface(d, (void*)(uintptr_t)native);
     int width, height;
     if (d->platform == PG_PLATFORM_WAYLAND) {
-        struct pg_wayland* window = pg_wayland_create(d->native, (struct wl_egl_window*)(uintptr_t)native);
+        struct pg_wayland* window = pg_wayland_create(d->native, (struct wl_egl_window*)(uintptr_t)native,
+                                                      d->presentation == PG_PRESENT_LINEAR);
         if (!window)
             return (fail(EGL_BAD_NATIVE_WINDOW), EGL_NO_SURFACE);
         if (pg_wayland_size(window, &width, &height) < 0) {

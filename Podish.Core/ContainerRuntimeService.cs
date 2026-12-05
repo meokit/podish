@@ -436,6 +436,11 @@ public sealed class ContainerRuntimeService
             var venus = request.GuestVulkan;
             bool independentBacking = SharedGpuBackingDevice.Enabled;
             bool disableVenusProtocol = independentBacking && Environment.GetEnvironmentVariable("PODISH_VENUS_PROTOCOL") == "0";
+            bool linearWayland = independentBacking && disableVenusProtocol && request.EnableWaylandServer &&
+                                 request.VenusRendererPath != null && venus == null;
+            if (request.EnableGles && request.EnableWaylandServer &&
+                Environment.GetEnvironmentVariable(HostGlLibrary.BackendEnvironment) == "zink" && !linearWayland)
+                throw new ContainerConfigurationException("Direct Host Zink Wayland requires the Vulkan compositor, independent shared GPU backing, and PODISH_VENUS_PROTOCOL=0.");
             if (independentBacking)
                 runtime.Syscalls.RegisterVirtualCharacterDevice(SharedGpuBackingDevice.Name, sb => new SharedGpuBackingDevice(sb));
             if (disableVenusProtocol && venus == null)
@@ -448,7 +453,7 @@ public sealed class ContainerRuntimeService
                 gles = ContainerGraphics.Mount(runtime.Syscalls, scheduler, request.Framebuffer, request.KmsInput,
                     request.EnableGles, request.EnableKmsDrm, request.KmsWindow, request.CompositorScanout,
                     request.CompositorTextures, _logger, request.AngleLibraryDirectory, request.GlesGuestLibraryDirectory,
-                    venus, request.UseGuestKmsLibraries);
+                    venus, request.UseGuestKmsLibraries, linearWayland: linearWayland);
             }
 
 #if PODISH_NATIVE_VULKAN

@@ -68,6 +68,16 @@ internal sealed unsafe class HostGlLibrary
     internal readonly nint MapBufferRange;
     internal readonly nint UnmapBuffer;
     internal readonly nint GetBufferPointer;
+    private readonly delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int> _copyDrawLinear;
+    private readonly delegate* unmanaged[Cdecl]<nint, ulong, nint> _importDrawLinear;
+    private readonly delegate* unmanaged[Cdecl]<nint, int> _destroyDrawLinear;
+    // A pathological driver wait failure must not unmap pages still in use
+    // by the GPU or unload the driver. Keep them until process exit.
+    private readonly List<object> _unretiredImports = [];
+    internal readonly ulong LinearCopyAlignment;
+    internal bool SupportsLinearCopy => _copyDrawLinear != null && _importDrawLinear != null &&
+                                       _destroyDrawLinear != null && LinearCopyAlignment != 0 &&
+                                       LinearCopyAlignment <= (uint)Environment.SystemPageSize;
     internal readonly delegate* unmanaged[Cdecl]<nint, nint, nint, int*, nint> CreateContext;
     internal readonly delegate* unmanaged[Cdecl]<nint, nint, uint> DestroyContext;
     internal readonly delegate* unmanaged[Cdecl]<nint, nint, int*, nint> CreatePbufferSurface;
@@ -80,6 +90,8 @@ internal sealed unsafe class HostGlLibrary
     {
         lock (Gate)
         {
+            if (_active is { } active && active._unretiredImports.Count != 0)
+                throw new InvalidOperationException("A host GL backing did not retire; restart Podish before creating another display.");
             if (selection.IsZink && (window != null || hardwareCompositor))
                 throw new InvalidOperationException("Direct Host Zink is surfaceless; native window presentation is not yet supported.");
             if (_active == null)
@@ -97,7 +109,7 @@ internal sealed unsafe class HostGlLibrary
     {
         lock (Gate)
         {
-            if (--_users != 0) return;
+            if (--_users != 0 || _unretiredImports.Count != 0) return;
             Unload();
             _active = null;
         }
@@ -154,11 +166,22 @@ internal sealed unsafe class HostGlLibrary
                 if (!NativeLibrary.TryGetExport(_vulkan, "vkGetInstanceProcAddr", out var resolver))
                     resolver = NativeLibrary.GetExport(_vulkan, "vk_icdGetInstanceProcAddr");
                 _egl = NativeLibrary.Load(directory);
+                if (NativeLibrary.TryGetExport(_egl, "podish_zink_import_draw_linear", out var importDraw) &&
+                    NativeLibrary.TryGetExport(_egl, "podish_zink_destroy_draw_linear", out var destroyDraw) &&
+                    NativeLibrary.TryGetExport(_egl, "podish_zink_copy_draw_linear", out var copyDraw) &&
+                    NativeLibrary.TryGetExport(_egl, "podish_zink_linear_alignment", out var alignment))
+                {
+                    _importDrawLinear = (delegate* unmanaged[Cdecl]<nint, ulong, nint>)importDraw;
+                    _destroyDrawLinear = (delegate* unmanaged[Cdecl]<nint, int>)destroyDraw;
+                    _copyDrawLinear = (delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int>)copyDraw;
+                }
                 _shutdownZink = (delegate* unmanaged[Cdecl]<void>)Egl("podish_zink_shutdown_direct");
                 var initializeDirect = (delegate* unmanaged[Cdecl]<nint, nint>)Egl("podish_zink_initialize_direct");
                 Display = initializeDirect(resolver);
                 if (Display == 0)
                     throw new InvalidOperationException("Direct Host Zink could not acquire an EGL display (driver unavailable or legacy VirGL owns it).");
+                if (_copyDrawLinear != null)
+                    LinearCopyAlignment = ((delegate* unmanaged[Cdecl]<ulong>)Egl("podish_zink_linear_alignment"))();
             }
             else
             {
@@ -272,6 +295,24 @@ internal sealed unsafe class HostGlLibrary
         System.Text.Encoding.ASCII.GetBytes(name, bytes);
         bytes[^1] = 0;
         fixed (byte* p = bytes) return _getProc(p);
+    }
+
+    internal nint ImportDrawLinear(SharedGpuPrimeLease lease) =>
+        _importDrawLinear == null ? 0 : _importDrawLinear(lease.Pointer, lease.Size);
+
+    internal bool DestroyDrawLinear(nint imported) => _destroyDrawLinear(imported) == 0;
+
+    internal void RetainUnretiredImport(object import)
+    {
+        lock (Gate) _unretiredImports.Add(import);
+    }
+
+    internal int CopyDrawLinear(nint imported, uint width, uint height, uint pitch, out uint format)
+    {
+        uint fourcc = 0;
+        int result = _copyDrawLinear == null ? -1 : _copyDrawLinear(imported, width, height, pitch, &fourcc);
+        format = fourcc;
+        return result;
     }
 
     internal bool BindGlesApi() => !IsZink ||
