@@ -11,7 +11,9 @@ _Static_assert(offsetof(VkImageMemoryBarrier, image) == 40, "image handle offset
 #include "direct-transfer-probe.h"
 #ifdef PODISH_VK_DRAW
 #include "direct-draw-probe.h"
+#ifndef PODISH_VK_SHADER_DISABLED
 #include "direct-subpass-probe.h"
+#endif
 #endif
 
 static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysicalDevice physical,
