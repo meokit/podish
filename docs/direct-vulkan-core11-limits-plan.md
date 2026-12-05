@@ -181,3 +181,35 @@ cardinality. Unit tests cover device/physical heap/container quotas,
 native vs guest object cardinality, internal charges and repeated
 cleanup. Real Native token, SMP HAL, and PGR1 three-frame presentation
 exercise native allocations, cleanup and the existing retirement path.
+
+### Implemented third slice: bounded staging
+
+Native mapped memory is still accessed only using the pointer returned
+for the exact owned allocation and mapping. The bridge checks the
+guest Process, exact private anonymous DONTFORK staging VMA, area and
+mapping identity, required access permission, checked guest interval
+and checked native offset/length before a transfer. Guest user pages
+are preflighted for the full requested interval using the engine's
+ordinary permission/fault machinery before the first mutation. The
+synchronous scheduler owns mapping metadata for this operation; there
+is no retained cross-await guest pointer or pin. Every chunk rechecks
+identity and bounds, and upload snapshots that chunk before native
+mutation. The transient upload array is at most 256 KiB; download
+writes only bounded chunks of the proven mapped range. This is not an
+atomic whole-memory snapshot of concurrent guest writes (Vulkan host
+access still requires application synchronization).
+
+Synchronous submit preflights all mapped read/write intervals before
+the first upload or queue submission. Coherent readback refreshes
+only GPU-written intervals. Explicit noncoherent flush/invalidate
+keeps the original atom-size and allocation-tail legality checks.
+Pending unmapped transfers retain their existing resource/retirement
+contract and never retain a guest staging pointer. Map alignment and
+absolute resource range arithmetic use checked bounds; no arbitrary
+guest address is used as a driver pointer. The PGR1 GPU-only copy and
+consumer epochs are unchanged.
+
+Pure tests cover unaligned offsets, fourth partial chunk, area/range
+bounds and overflow; an engine test confirms full-page permission
+preflight does not alter existing bytes. Normal native/SMP GPU
+regressions exercise the changed synchronous map/submit paths.

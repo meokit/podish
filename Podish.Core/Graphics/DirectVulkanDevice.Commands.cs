@@ -520,7 +520,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!d.Buffers.TryGetValue(token, out var found) || (found.Usage & usage) == 0 ||
             !d.Allocations.TryGetValue(found.MemoryToken, out var memory) ||
             length == 0 || !Contains(found.Size, offset, length) ||
-            !Contains(memory.Size, found.MemoryOffset + offset, length))
+            found.MemoryOffset > memory.Size || !Contains(memory.Size - found.MemoryOffset, offset, length))
             return false;
         buffer = found;
         range = new ResourceRange(token, found.MemoryToken, found.MemoryOffset + offset, length);
@@ -653,6 +653,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         offset = length = 0;
         var memory = d.Allocations[range.MemoryToken];
         if (!memory.Coherent || memory.Map is not { } map) return false;
+        if (!Contains(memory.Size, range.Offset, range.Length) || !Contains(memory.Size, map.Offset, map.Length))
+            throw new GuestTransferException(Errno.EFAULT);
         ulong start = Math.Max(range.Offset, map.Offset);
         ulong end = Math.Min(range.Offset + range.Length, map.Offset + map.Length);
         if (start >= end) return false;
@@ -786,10 +788,10 @@ internal sealed unsafe partial class DirectVulkanDevice
                     return Poison(command);
                 if (transfer.Write is { } destination &&
                     TryMappedIntersection(d, destination, out var mapping, out ulong offset, out ulong length))
-                    CheckMapping(task, mapping, offset, length);
+                    PrepareMapping(task, mapping, offset, length, true);
                 if (transfer.Read is { } source &&
                     TryMappedIntersection(d, source, out mapping, out offset, out length))
-                    CheckMapping(task, mapping, offset, length);
+                    PrepareMapping(task, mapping, offset, length, false);
             }
 
             // Coherent CPU writes required by GPU reads become available before

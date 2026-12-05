@@ -97,7 +97,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool Contains(ulong size, ulong offset, ulong length) =>
         offset <= size && length <= size - offset;
     private static bool Overlap(ulong a, ulong al, ulong b, ulong bl) =>
-        a < b + bl && b < a + al;
+        al != 0 && bl != 0 && (a < b ? b - a < al : a - b < bl);
     private static bool RangeLength(ulong allocationSize, ulong offset, ulong requested, out ulong length)
     {
         length = 0;
@@ -385,10 +385,14 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             ulong mask = d.MapAlignment - 1;
             ulong padding = (offset & mask) + mask;
+            if (length > ulong.MaxValue - padding) return MemoryMapFailed;
             VmArea area;
             try { area = stagingArea = addressSpace.MapDeviceStaging(task.CPU, length + padding, "Vulkan mapped memory staging"); }
             catch (OutOfMemoryException) { return OutOfHostMemory; }
-            ulong guest = ((area.Start + mask) & ~mask) + (offset & mask);
+            if (area.Start > ulong.MaxValue - mask) return MemoryMapFailed;
+            ulong aligned = (area.Start + mask) & ~mask;
+            if (aligned > ulong.MaxValue - (offset & mask)) return MemoryMapFailed;
+            ulong guest = aligned + (offset & mask);
             staging = new Mapping(task.Process, addressSpace, area, area.Start, area.Length, guest, host, offset, length);
             if (!Contains(area.Length, guest - area.Start, length)) return MemoryMapFailed;
 
@@ -412,38 +416,66 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
     }
 
-    private static void CheckMapping(FiberTask task, Mapping mapping, ulong offset, ulong length)
+    private static DirectVulkanStagingRange CheckMapping(FiberTask task, Mapping mapping, ulong offset, ulong length,
+        bool write = false)
     {
         if (!ReferenceEquals(mapping.Process, task.Process) || !mapping.Valid ||
-            offset < mapping.Offset || !Contains(mapping.Length, offset - mapping.Offset, length))
+            (mapping.Area.Perms & (write ? Protection.Write : Protection.Read)) == 0 ||
+            (mapping.Area.Flags & (MapFlags.Private | MapFlags.Anonymous)) != (MapFlags.Private | MapFlags.Anonymous) ||
+            !DirectVulkanStagingRange.TryResolve(mapping.Offset, mapping.Length, mapping.GuestAddress,
+                mapping.AreaStart, mapping.AreaLength, (ulong)(nuint)mapping.HostAddress, offset, length, out var range) ||
+            !task.CPU.IsUserRange(range.GuestAddress, range.Length))
             throw new GuestTransferException(Errno.EFAULT);
+        return range;
+    }
+
+    private static DirectVulkanStagingRange PrepareMapping(FiberTask task, Mapping mapping, ulong offset, ulong length, bool write)
+    {
+        var range = CheckMapping(task, mapping, offset, length, write);
+        if (!task.CPU.PrepareUserIoRange(range.GuestAddress, range.Length, write))
+            throw new GuestTransferException(Errno.EFAULT);
+        return range;
     }
 
     private static void Upload(FiberTask task, Mapping mapping, ulong offset, ulong length)
     {
-        CheckMapping(task, mapping, offset, length);
+        // Preflight the whole range before the first native mutation. The
+        // scheduler owns mapping metadata during this synchronous operation;
+        // each chunk separately rechecks VMA identity and snapshots guest
+        // bytes before touching the exact validated native mapped interval.
+        PrepareMapping(task, mapping, offset, length, false);
         if (length == 0) return;
-        int count = checked((int)length);
-        ulong delta = offset - mapping.Offset;
-        // Snapshot the guest interval before changing native memory. A guest
-        // fault cannot cause a partial upload into the driver's mapping.
-        byte[] rental = ArrayPool<byte>.Shared.Rent(count);
+        byte[] rental = ArrayPool<byte>.Shared.Rent(DirectVulkanStagingRange.NextChunk(length));
         try
         {
-            var bytes = rental.AsSpan(0, count);
-            Read(task, mapping.GuestAddress + delta, bytes);
-            bytes.CopyTo(new Span<byte>((byte*)mapping.HostAddress + (nint)delta, count));
+            ulong remaining = length;
+            while (remaining != 0)
+            {
+                int count = DirectVulkanStagingRange.NextChunk(remaining);
+                var range = CheckMapping(task, mapping, offset, (uint)count);
+                var bytes = rental.AsSpan(0, count);
+                Read(task, range.GuestAddress, bytes);
+                CheckMapping(task, mapping, offset, (uint)count);
+                bytes.CopyTo(new Span<byte>((byte*)mapping.HostAddress + (nint)range.NativeOffset, count));
+                offset += (uint)count; remaining -= (uint)count;
+            }
         }
         finally { ArrayPool<byte>.Shared.Return(rental, clearArray: true); }
     }
 
     private static void Download(FiberTask task, Mapping mapping, ulong offset, ulong length)
     {
-        CheckMapping(task, mapping, offset, length);
-        if (length == 0) return;
-        ulong delta = offset - mapping.Offset;
-        Write(task, mapping.GuestAddress + delta,
-            new ReadOnlySpan<byte>((byte*)mapping.HostAddress + (nint)delta, checked((int)length)));
+        // Materialize and permission-check all destination pages before
+        // writing any data; never use a guest-supplied native address.
+        PrepareMapping(task, mapping, offset, length, true);
+        while (length != 0)
+        {
+            int count = DirectVulkanStagingRange.NextChunk(length);
+            var range = CheckMapping(task, mapping, offset, (uint)count, write: true);
+            Write(task, range.GuestAddress,
+                new ReadOnlySpan<byte>((byte*)mapping.HostAddress + (nint)range.NativeOffset, count));
+            offset += (uint)count; length -= (uint)count;
+        }
     }
 
     private static int Unmap(Device d, FiberTask task, ulong token)
@@ -473,7 +505,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((length & (d.AtomSize - 1)) != 0 && length != memory.Size - offset) ||
             offset < mapping.Offset || !Contains(mapping.Length, offset - mapping.Offset, length))
             return InitializationFailed;
-        CheckMapping(task, mapping, offset, length);
+        PrepareMapping(task, mapping, offset, length, !flush && !memory.Coherent);
         var range = new MappedMemoryRange { SType = 6, Memory = memory.Handle, Offset = offset, Size = length };
         if (flush) Upload(task, mapping, offset, length);
         nint proc = flush ? d.FlushRanges : d.InvalidateRanges;
