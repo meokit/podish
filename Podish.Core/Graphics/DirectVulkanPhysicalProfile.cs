@@ -72,6 +72,7 @@ internal sealed class DirectVulkanPhysicalProfile
         if (NativeLineOne) ClampUnitRange(748);
         // The compute profile validates only these reviewed local shapes;
         // no larger native size or invocation count is exposed.
+        Clamp(512, DirectVulkanWorkgroupArrayState.ByteCap); // maxComputeSharedMemorySize
         uint nativeInvocations = U32(properties, 528), nativeX = U32(properties, 532),
             nativeY = U32(properties, 536), nativeZ = U32(properties, 540);
         bool lineCompute = new DirectVulkanComputeWorkgroup(8, 1, 1).FitsNative(nativeInvocations, nativeX, nativeY, nativeZ);

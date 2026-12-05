@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x=4,local_size_y=4,local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint value[64]; } inputData;
+layout(set=0,binding=1,std430) buffer Destination { uint value[64]; } outputData;
+shared uint stageA[16];
+shared uint stageB[16];
+void main() {
+    uint lane=gl_LocalInvocationID.x + gl_LocalInvocationID.y*4u;
+    uint id=gl_GlobalInvocationID.x + gl_GlobalInvocationID.y*8u;
+    stageA[lane]=inputData.value[id];
+    barrier();
+    stageB[lane]=stageA[lane]*2u+stageA[0];
+    barrier();
+    uint sum=stageB[0]+stageB[1]+stageB[2]+stageB[3]+stageB[4]+stageB[5]+stageB[6]+stageB[7]+stageB[8]+stageB[9]+stageB[10]+stageB[11]+stageB[12]+stageB[13]+stageB[14]+stageB[15];
+    outputData.value[id]=sum;
+}

@@ -97,6 +97,7 @@ LIMITS = [
     ('limits.maxBoundDescriptorSets', 4, 4, 'Query + CreateLayout'),
     ('limits.maxDescriptorSetUniformBuffersDynamic', 8, 8, 'PhysicalProfile.DynamicUniforms / ordered offset snapshots'),
     ('limits.maxDescriptorSetStorageBuffersDynamic', 4, 4, 'PhysicalProfile.DynamicStorages / typed compute readback'),
+    ('limits.maxComputeSharedMemorySize', 16384, 128, 'native uniform workgroup barriers and fixed shared arrays'),
     ('limits.maxComputeWorkGroupInvocations', 128, 16, 'ComputeDomain / native 8x1 and 4x4 workgroups'),
     ('limits.maxVertexInputAttributes', 16, 4, 'typed float vector inputs, native SFLOAT/normalized fetch'),
     ('limits.maxVertexInputBindings', 16, 4, 'per-binding vertex/instance owner and range validation'),

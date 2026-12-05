@@ -1764,3 +1764,47 @@ fixtures reject unproved coordinates, aliased read/write views,
 undefined input, incomplete definition, oversized dispatch and a
 second dispatch in the same command. No new optional storage-image
 feature bits or core version are advertised.
+
+### Native workgroup shared arrays and execution barriers
+
+The reviewed 8x1 and 4x4 compute shapes now additionally admit
+Workgroup-class fixed scalar32 arrays, exactly one element per local
+invocation, with total shared size capped at 128 bytes and actual
+native shared memory limits. No initializers, pointers to arbitrary
+shared memory, atomics, runtime arrays or additional shader features
+are enabled. A declared shared array is accessed only via a direct
+typed scalar pointer. A full store phase requires the bijective local
+ID (x, or x+y*localWidth); reads can use that ID or an in-range constant.
+
+A per-array phase proof rejects reads before initialization and any
+shared array read/write in the same unsynchronized phase. A barrier
+must be the native workgroup execution and memory scope with
+AcquireRelease|WorkgroupMemory (ordinary GLSL barrier()), with at most
+four barriers and the existing single-basic-block/straight-line
+contract. Every invocation therefore reaches each barrier, writes
+unique cells, and observes earlier completed full stores. Other
+scope/semantics, memory-only barriers as a replacement for execution
+synchronization, and conditional/barrier control flow are rejected.
+The phase model is validation of the shader, not a replacement for
+GPU synchronization; the original SPIR-V's actual native barriers
+perform communication.
+
+The native 8x1 workgroup reduction writes eight different values,
+executes barrier(), sums all eight shared cells and broadcasts the
+result to output lanes of three independent workgroups (24 results).
+A separate 4x4 ping-pong example stages 16 values in one array,
+barriers, produces a second array, barriers again and reduces all
+16 values across four independent groups (64 results). The latter
+uses the full reviewed 128 shared bytes. Both verify each group-specific
+sum and all input/output guards through the real native execution.
+Direct invalid-module probes and deterministic phase tests reject
+missing barriers, same-phase races, constant shared stores, memory-only
+barriers and unsupported conditional control flow.
+
+The 128-byte cap is reported honestly and remains below the 16384-byte
+[Vulkan core required minimum](https://docs.vulkan.org/refpages/latest/refpages/source/Required_Limits.html).
+Normal general structured reductions with conditional active lanes,
+dynamic partner indexing, arbitrary workgroup shapes and larger shared
+memory remain future work; this is a branch-free all-lane reduction
+slice rather than full compute conformance. No allocation budget or
+PGR1 contract is changed.

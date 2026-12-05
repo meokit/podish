@@ -210,6 +210,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
 | limits.maxDescriptorSetUniformBuffersDynamic | 8 | 32 | 8 | PASS | PhysicalProfile.DynamicUniforms / ordered offset snapshots |
 | limits.maxDescriptorSetStorageBuffersDynamic | 4 | 32 | 4 | PASS | PhysicalProfile.DynamicStorages / typed compute readback |
+| limits.maxComputeSharedMemorySize | 16384 | 32768 | 128 | BLOCKER | native uniform workgroup barriers and fixed shared arrays |
 | limits.maxComputeWorkGroupInvocations | 128 | 1024 | 16 | BLOCKER | ComputeDomain / native 8x1 and 4x4 workgroups |
 | limits.maxVertexInputAttributes | 16 | 32 | 4 | BLOCKER | typed float vector inputs, native SFLOAT/normalized fetch |
 | limits.maxVertexInputBindings | 16 | 32 | 4 | BLOCKER | per-binding vertex/instance owner and range validation |
@@ -286,7 +287,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxFragmentOutputAttachments | 8 | minimum 4, implemented cap 8 |
 | maxFragmentDualSrcAttachments | 1 | UNVERIFIED: native value is not evidence of guest support |
 | maxFragmentCombinedOutputResources | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxComputeSharedMemorySize | 32768 | UNVERIFIED: native value is not evidence of guest support |
+| maxComputeSharedMemorySize | 32768 | minimum 16384, implemented cap 128 |
 | maxComputeWorkGroupCount | 2147483647, 65535, 65535 | BLOCKER: direct dispatch proven for bounded 64-invocation grids; native limit retained for legacy singleton DispatchBase |
 | maxComputeWorkGroupInvocations | 1024 | minimum 128, implemented cap 16 |
 | maxComputeWorkGroupSize | 1024, 1024, 1024 | reviewed 8,4,1 caps; only 1x1, 8x1 and 4x4 shapes |

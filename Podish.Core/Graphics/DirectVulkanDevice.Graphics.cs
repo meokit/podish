@@ -276,6 +276,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (rc != Success || shader == null) return rc == Success ? FeatureNotPresent : rc;
             if (shader.StorageImages is { Length: > 0 } && (d.OptimalFeatures(Rgba8) & 2u) == 0) return FeatureNotPresent;
             if (shader.PointSizeOne && !d.Profile.NativePointOne) return FeatureNotPresent;
+            if (shader.SharedBytes > U32(d.Profile.NativeProperties, 512)) return FeatureNotPresent;
             if (shader.ComputeDomain is { } domain && !domain.Workgroup.FitsNative(
                 U32(d.Profile.NativeProperties, 528), U32(d.Profile.NativeProperties, 532),
                 U32(d.Profile.NativeProperties, 536), U32(d.Profile.NativeProperties, 540))) return FeatureNotPresent;

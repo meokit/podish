@@ -112,6 +112,19 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(nativeInvocations, Get(profile.NativeProperties, 528));
     }
 
+    [Theory]
+    [InlineData(64u, 64u)]
+    [InlineData(32768u, 128u)]
+    public void SharedComputeMemoryCapIntersectsNativeLimit(uint native, uint expected)
+    {
+        var original = Profile();
+        var props = original.NativeProperties.ToArray();
+        Put(props, 512, native);
+        Assert.True(DirectVulkanPhysicalProfile.TryCreate(props, original.NativeMemoryProperties, 1024, 1UL << 30, out var profile));
+        Assert.Equal(expected, Get(profile.GuestProperties, 512));
+        Assert.Equal(native, Get(profile.NativeProperties, 512));
+    }
+
     [Fact]
     public void LowerNativeCubeLimitConstrainsProfileIndependently()
     {

@@ -10,6 +10,37 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsSharedMemoryAndRejectsUnorderedCommunication()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("WorkgroupReductionShaderFixtures")!);
+        var accepted = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match m in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(m.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(w => Convert.ToUInt32(w.Groups[1].Value, 16)).ToArray();
+            string name = m.Groups[1].Value;
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (name is not ("workgroup_reduction" or "workgroup_pingpong"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            accepted[name] = shader!;
+        }
+        Assert.Equal(2, accepted.Count);
+        Assert.Equal(32u, accepted["workgroup_reduction"].SharedBytes);
+        Assert.True(accepted["workgroup_reduction"].ComputeDomain!.Allows(3, 1, 1));
+        Assert.Equal(128u, accepted["workgroup_pingpong"].SharedBytes);
+        Assert.True(accepted["workgroup_pingpong"].ComputeDomain!.Allows(2, 2, 1));
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsSeparatedStorageImageAccessAndRejectsUnprovedCoordinates()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
