@@ -793,6 +793,11 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
             vkUnmapMemory(device, queryBuffer.memory);
             api->destroyBuffer(device, queryBuffer.buffer, NULL);
             api->freeMemory(device, queryBuffer.memory, NULL);
+        } else {
+            // The last recording is query-copy only (not a pipeline user).
+            // Keep query objects live for owner teardown, but reset this
+            // command before the later graphics lifetime assertion.
+            CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
         }
     }
     if (!(readback->flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
