@@ -168,6 +168,12 @@ _VULKAN_POLICY = (
     ("vkCmdSetBlendConstants", 126, "borrow", "device"),
     ("vkCmdClearAttachments", 127, "borrow", "device"),
     ("vkCmdResolveImage", 128, "borrow", "device"),
+    ("vkCmdClearDepthStencilImage", 129, "borrow", "device"),
+    ("vkCmdSetDepthBias", 130, "borrow", "device"),
+    ("vkCmdSetDepthBounds", 131, "borrow", "device"),
+    ("vkCmdSetStencilCompareMask", 132, "borrow", "device"),
+    ("vkCmdSetStencilWriteMask", 133, "borrow", "device"),
+    ("vkCmdSetStencilReference", 134, "borrow", "device"),
 )
 
 def vulkan_argument_locations(name):

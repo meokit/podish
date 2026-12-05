@@ -5,11 +5,12 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    private const uint DynamicViewport = 1, DynamicScissor = 2, DynamicLineWidth = 4, DynamicBlendConstants = 16;
+    private const uint DynamicViewport = 1, DynamicScissor = 2, DynamicLineWidth = 4, DynamicDepthBias = 8, DynamicBlendConstants = 16, DynamicStencilCompare = 64,
+        DynamicStencilWrite = 128, DynamicStencilReference = 256;
 
     private sealed partial class Device
     {
-        internal nint SetViewport, SetScissor, SetLineWidth, SetBlendConstants;
+        internal nint SetViewport, SetScissor, SetLineWidth, SetBlendConstants, SetDepthBias, SetDepthBounds, SetStencilCompare, SetStencilWrite, SetStencilReference;
     }
 
     private static bool InitializeDynamic(Session s, Device d)
@@ -18,7 +19,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.SetScissor = DeviceProc(s, d.Handle, "vkCmdSetScissor\0"u8);
         d.SetLineWidth = DeviceProc(s, d.Handle, "vkCmdSetLineWidth\0"u8);
         d.SetBlendConstants = DeviceProc(s, d.Handle, "vkCmdSetBlendConstants\0"u8);
-        return d.SetBlendConstants != 0 && d.SetViewport != 0 && d.SetScissor != 0 && d.SetLineWidth != 0;
+        d.SetDepthBias = DeviceProc(s, d.Handle, "vkCmdSetDepthBias\0"u8);
+        d.SetDepthBounds = DeviceProc(s, d.Handle, "vkCmdSetDepthBounds\0"u8);
+        d.SetStencilCompare = DeviceProc(s, d.Handle, "vkCmdSetStencilCompareMask\0"u8);
+        d.SetStencilWrite = DeviceProc(s, d.Handle, "vkCmdSetStencilWriteMask\0"u8);
+        d.SetStencilReference = DeviceProc(s, d.Handle, "vkCmdSetStencilReference\0"u8);
+        return d.SetDepthBias != 0 && d.SetDepthBounds != 0 && d.SetStencilCompare != 0 && d.SetStencilWrite != 0 &&
+            d.SetStencilReference != 0 && d.SetBlendConstants != 0 && d.SetViewport != 0 && d.SetScissor != 0 && d.SetLineWidth != 0;
     }
 
     private static bool ReadDynamicState(FiberTask task, ulong address, Span<byte> info, Span<byte> states, out uint mask)
@@ -28,12 +35,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (address == 0) return true;
         Read(task, address, info);
         uint count = U32(info, 20);
-        if (!CreateHeader(info, 27) || count is 0 or > 4) return false;
+        if (!CreateHeader(info, 27) || count is 0 or > 8) return false;
         Read(task, U64(info, 24), states[..((int)count * 4)]);
         for (int i = 0; i < count; i++)
         {
             uint state = U32(states, 4 * i);
-            if (state is not (0 or 1 or 2 or 4) || (mask & (1u << (int)state)) != 0) return false;
+            if (state > 8 || state == 5 || (mask & (1u << (int)state)) != 0) return false;
             mask |= 1u << (int)state;
         }
         InitHeader(info, 27); Put32(info, 20, count);
@@ -103,6 +110,47 @@ internal sealed unsafe partial class DirectVulkanDevice
         fixed (byte* p = values)
             ((delegate* unmanaged<nint, void*, void>)d.SetBlendConstants)(c.Handle, p);
         c.DynamicSet |= DynamicBlendConstants; c.ImageOperations++;
+        return Success;
+    }
+
+    private static bool ValidDepthBias(float constant, float clamp, float slope) =>
+        float.IsFinite(constant) && MathF.Abs(constant) <= 65536 && clamp == 0 &&
+        float.IsFinite(slope) && MathF.Abs(slope) <= 65536;
+
+    private static int SetDepthBias(Device d, CommandBuffer c, ReadOnlySpan<ulong> f)
+    {
+        float constant = BitConverter.UInt32BitsToSingle((uint)f[2]), clamp = BitConverter.UInt32BitsToSingle((uint)f[3]),
+            slope = BitConverter.UInt32BitsToSingle((uint)f[4]);
+        if (!CanGraphicsRecord(d, c) || !ValidDepthBias(constant, clamp, slope)) return Poison(c);
+        ((delegate* unmanaged<nint, float, float, float, void>)d.SetDepthBias)(c.Handle, constant, clamp, slope);
+        c.DynamicSet |= DynamicDepthBias; c.ImageOperations++;
+        return Success;
+    }
+
+    private static int SetDepthBounds(Device d, CommandBuffer c, ReadOnlySpan<ulong> f)
+    {
+        float min = BitConverter.UInt32BitsToSingle((uint)f[2]), max = BitConverter.UInt32BitsToSingle((uint)f[3]);
+        // The core setter itself requires no depthBounds feature; actual
+        // bounds testing remains disabled in all pipeline creation.
+        if (!CanGraphicsRecord(d, c) || !float.IsFinite(min) || !float.IsFinite(max) || min < 0 || max > 1 || min > max)
+            return Poison(c);
+        ((delegate* unmanaged<nint, float, float, void>)d.SetDepthBounds)(c.Handle, min, max);
+        c.ImageOperations++;
+        return Success;
+    }
+
+    private static int SetStencil(Device d, CommandBuffer c, ReadOnlySpan<ulong> f)
+    {
+        // Identical front/back values, 8-bit stencil domain.
+        if (!CanGraphicsRecord(d, c) || (uint)f[2] != 3 || (uint)f[3] > 255) return Poison(c);
+        var (proc, mask) = (DirectVulkanOperation)f[0] switch
+        {
+            DirectVulkanOperation.CmdSetStencilCompareMask => (d.SetStencilCompare, DynamicStencilCompare),
+            DirectVulkanOperation.CmdSetStencilWriteMask => (d.SetStencilWrite, DynamicStencilWrite),
+            _ => (d.SetStencilReference, DynamicStencilReference)
+        };
+        ((delegate* unmanaged<nint, uint, uint, void>)proc)(c.Handle, 3, (uint)f[3]);
+        c.DynamicSet |= mask; c.ImageOperations++;
         return Success;
     }
 

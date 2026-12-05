@@ -12,6 +12,7 @@ _Static_assert(offsetof(VkImageMemoryBarrier, image) == 40, "image handle offset
 #ifdef PODISH_VK_DRAW
 #include "direct-draw-probe.h"
 #ifndef PODISH_VK_SHADER_DISABLED
+#include "direct-depth-probe.h"
 #include "direct-subpass-probe.h"
 #endif
 #endif
@@ -242,6 +243,13 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
         api->freeMemory(device, msMemory, NULL);
     } else
         line("SKIP: host does not support 4x RGBA8 multisample resolve domain");
+    VkImageFormatProperties dsProps = {0};
+    if (vkGetPhysicalDeviceImageFormatProperties(
+            physical, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &dsProps) == VK_SUCCESS) {
+        CHECK(run_depth(deviceGet, device, queue, command, image, Side, &readback, map, api, mp) == 0);
+    } else
+        line("SKIP: host does not support D32_SFLOAT_S8_UINT depth/stencil domain");
     CHECK(run_subpass(deviceGet, device, queue, command, image, Side, &readback, map, seed, family, 0) == 0);
     CHECK(run_subpass(deviceGet, device, queue, command, image, Side, &readback, map, seed, family, 1) == 0);
 #endif
