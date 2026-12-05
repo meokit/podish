@@ -705,6 +705,9 @@ public partial class KernelScheduler : IDisposable
 
     private void EnqueueReadyTask(FiberTask task)
     {
+#if PODISH_BOOT_PROFILE
+        task.BootProfileReadySince = Stopwatch.GetTimestamp();
+#endif
         if (ShouldUseForegroundQueue(task))
             _foregroundRunQueue.Enqueue(task);
         else
@@ -1149,10 +1152,11 @@ public partial class KernelScheduler : IDisposable
                                 : DefaultInstructionLimit;
 #if PODISH_BOOT_PROFILE
                         var sliceStart = Stopwatch.GetTimestamp();
+                        var readySince = task.BootProfileReadySince;
 #endif
                         task.RunSlice(instructionLimit);
 #if PODISH_BOOT_PROFILE
-                        bootProfile.RecordSlice(process, sliceStart);
+                        bootProfile.RecordSlice(process, sliceStart, readySince);
 #endif
                     }
                     finally

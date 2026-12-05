@@ -14,17 +14,34 @@ public partial class KernelScheduler
         private long _idle;
         private long _slices;
         private readonly Dictionary<(int Pid, string Name), long> _byProcess = new();
+        private readonly Dictionary<int, DispatchStats> _dispatch = new();
+
+        private struct DispatchStats
+        {
+            public long Slices, SliceTicks, MaxSliceTicks, ReadyTicks, MaxReadyTicks;
+        }
 
         private static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
 
         public void RecordIdle(long start) => _idle += Stopwatch.GetTimestamp() - start;
 
-        public void RecordSlice(Process process, long start)
+        public void RecordSlice(Process process, long start, long readySince)
         {
             var delta = Stopwatch.GetTimestamp() - start;
             _slices += delta;
             var key = (process.TGID, process.Comm);
             _byProcess[key] = _byProcess.GetValueOrDefault(key) + delta;
+            var stats = _dispatch.GetValueOrDefault(process.TGID);
+            stats.Slices++;
+            stats.SliceTicks += delta;
+            stats.MaxSliceTicks = Math.Max(stats.MaxSliceTicks, delta);
+            if (readySince > 0 && readySince <= start)
+            {
+                var ready = start - readySince;
+                stats.ReadyTicks += ready;
+                stats.MaxReadyTicks = Math.Max(stats.MaxReadyTicks, ready);
+            }
+            _dispatch[process.TGID] = stats;
         }
 
         public void ReportIfDue(KernelScheduler kernel)
@@ -69,6 +86,14 @@ public partial class KernelScheduler
                     task.ExecutionMode == TaskExecutionMode.WaitingAsyncSyscall ? task.SyscallNr : 0,
                     location, task.BootProfileBinderWait?.Invoke() ?? "-");
             }
+            foreach (var (pid, stats) in _dispatch.OrderByDescending(p => p.Value.ReadyTicks)
+                         .Where(p => servicePids.Contains(p.Key) || p.Value.SliceTicks > Stopwatch.Frequency))
+            {
+                Logger.LogWarning("[boot profile dispatch] pid={Pid} slices={Slices} slice_ms={Slice:F0} max_slice_ms={MaxSlice:F1} ready_ms={Ready:F0} max_ready_ms={MaxReady:F1}",
+                    pid, stats.Slices, Ms(stats.SliceTicks), Ms(stats.MaxSliceTicks),
+                    Ms(stats.ReadyTicks), Ms(stats.MaxReadyTicks));
+            }
+            _dispatch.Clear();
             _byProcess.Clear();
             _idle = _slices = 0;
             _last = Stopwatch.GetTimestamp();
@@ -79,5 +104,6 @@ public partial class KernelScheduler
 public partial class FiberTask
 {
     internal Func<string>? BootProfileBinderWait { get; set; }
+    internal long BootProfileReadySince { get; set; }
 }
 #endif
