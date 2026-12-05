@@ -10,19 +10,25 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     QUERY(vkGetPhysicalDeviceFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceImageFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceSparseImageFormatProperties2KHR);
-    VkPhysicalDeviceSynchronization2Features sync2 = {.sType =
-                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+    VkPhysicalDeviceSynchronization2Features sync2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .pNext = &timeline};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
     features.features.geometryShader = VK_TRUE;
     vkGetPhysicalDeviceFeatures2KHR(physical, &features);
-    CHECK(!features.features.geometryShader && !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE);
+    CHECK(!features.features.geometryShader && !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
+          timeline.timelineSemaphore == VK_TRUE);
+    VkPhysicalDeviceTimelineSemaphoreProperties timelineProps = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES};
     VkPhysicalDeviceMaintenance3Properties maintenance = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, .pNext = &timelineProps};
     VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
                                                .pNext = &maintenance};
     VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                               .pNext = &driver};
     vkGetPhysicalDeviceProperties2KHR(physical, &properties);
+    CHECK(timelineProps.maxTimelineSemaphoreValueDifference >= UINT32_MAX);
     CHECK(maintenance.maxPerSetDescriptors == 16 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);
     CHECK(properties.properties.apiVersion == VK_API_VERSION_1_0 && driver.driverID == 28 && driver.driverName[0]);
     CHECK(properties.properties.limits.maxImageDimension2D <= 1024 &&

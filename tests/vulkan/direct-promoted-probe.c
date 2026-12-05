@@ -65,14 +65,14 @@ static int run_promoted(void) {
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority};
-    const char* exts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",   "VK_KHR_map_memory2",
-                          "VK_KHR_driver_properties",        "VK_KHR_copy_commands2", "VK_KHR_maintenance3",
-                          "VK_KHR_synchronization2"};
+    const char* exts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",      "VK_KHR_map_memory2",
+                          "VK_KHR_driver_properties",        "VK_KHR_copy_commands2",    "VK_KHR_maintenance3",
+                          "VK_KHR_synchronization2",         "VK_KHR_timeline_semaphore"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 7,
+                              .enabledExtensionCount = 8,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
@@ -81,17 +81,22 @@ static int run_promoted(void) {
     features.features.geometryShader = VK_FALSE;
     features.pNext = &features;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    VkPhysicalDeviceSynchronization2Features sync2 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .synchronization2 = VK_TRUE};
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE};
+    VkPhysicalDeviceSynchronization2Features sync2 = {.sType =
+                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+                                                      .pNext = &timeline,
+                                                      .synchronization2 = VK_TRUE};
     features.pNext = &sync2;
     dci.enabledExtensionCount = 6;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 7;
+    dci.enabledExtensionCount = 8;
     sync2.synchronization2 = 2;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     // An extension can be enabled without enabling its optional device bit.
     // The thunk is resolvable, but no native sync2 call may run in that device.
     sync2.synchronization2 = VK_FALSE;
+    timeline.timelineSemaphore = VK_FALSE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     PFN_vkGetDeviceQueue getQueue = (PFN_vkGetDeviceQueue)vkGetDeviceProcAddr(device, "vkGetDeviceQueue");
     PFN_vkQueueSubmit2KHR submit2 = (PFN_vkQueueSubmit2KHR)vkGetDeviceProcAddr(device, "vkQueueSubmit2KHR");
@@ -99,14 +104,44 @@ static int run_promoted(void) {
     CHECK(getQueue && submit2);
     getQueue(device, 0, 0, &disabledQueue);
     CHECK(disabledQueue && submit2(disabledQueue, 0, NULL, VK_NULL_HANDLE) == VK_ERROR_FEATURE_NOT_PRESENT);
+    PFN_vkCreateSemaphore createSem = (PFN_vkCreateSemaphore)vkGetDeviceProcAddr(device, "vkCreateSemaphore");
+    VkSemaphoreTypeCreateInfo semType = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                         .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    VkSemaphoreCreateInfo semInfo = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &semType};
+    VkSemaphore disabledSemaphore = VK_NULL_HANDLE;
+    CHECK(createSem && createSem(device, &semInfo, NULL, &disabledSemaphore) == VK_ERROR_FEATURE_NOT_PRESENT);
     vkDestroyDevice(device, NULL);
     device = NULL;
     sync2.synchronization2 = VK_TRUE;
+    timeline.timelineSemaphore = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
     CHECK(stock_gpu(loader, physical, device, 0, -1) == 0);
+    // Deliberate lifetime cancellation: close the native device while
+    // another guest thread is suspended; no native wait has been retained.
+    createSem = (PFN_vkCreateSemaphore)vkGetDeviceProcAddr(device, "vkCreateSemaphore");
+    PFN_vkWaitSemaphoresKHR waitTimeline = (PFN_vkWaitSemaphoresKHR)vkGetDeviceProcAddr(device, "vkWaitSemaphoresKHR");
+    VkSemaphore abandoning = VK_NULL_HANDLE;
+    CHECK(createSem(device, &semInfo, NULL, &abandoning) == VK_SUCCESS);
+    struct timeline_wait_probe abandoned = {.wait = waitTimeline,
+                                            .device = device,
+                                            .semaphores = {abandoning, VK_NULL_HANDLE},
+                                            .values = {1, 0},
+                                            .count = 1,
+                                            .timeout = UINT64_C(10000000000)};
+    long waiter;
+    CHECK(!start_timeline_wait(&abandoned, &waiter));
+#ifdef PODISH_VK_HAL_WRAPPERS
+    extern int close(int);
+    CHECK(close(HAL_WRAPPER_FD(instance)) == 0);
+    CHECK(!pthread_join(waiter, NULL) && abandoned.result != VK_SUCCESS);
+    line("PASS: pending timeline wait canceled on actual instance descriptor close");
+#else
     vkDestroyDevice(device, NULL);
+    CHECK(!pthread_join(waiter, NULL) && abandoned.result != VK_SUCCESS);
+    line("PASS: pending timeline wait canceled on actual device destruction");
     vkDestroyInstance(instance, NULL);
+#endif
 #ifdef PODISH_VK_HAL_WRAPPERS
     CHECK(hal->common.close((struct hal_device_common*)hal) == 0);
 #endif

@@ -423,3 +423,115 @@ real consumer retire/reacquire and legacy presentation regression pass.
 Generator 10/10, 38 structure layouts, native CLI build/publish, Wasm
 publish, Core 2471 PASS/1 existing skip, Wayland 49 PASS. Timeline and
 future GPU waits remain the next independent phase.
+
+## Fourth promoted slice — genuine Timeline Semaphore
+
+`VK_KHR_timeline_semaphore` v2 is now implemented within the restricted
+guest profile, with all three extension commands, genuine native
+semaphore creation and native submission values. It does **not** raise
+the guest core version.
+
+### Capability and marshalling
+
+The extension is available only with the guest Properties2 dependency
+and an actual native feature query indicating timelineSemaphore=1.
+Native core 1.2 or actual advertised KHR extension is required; actual
+`maxTimelineSemaphoreValueDifference` is queried and checked against
+the mandatory native minimum. On the measured KosmicKrisp it is
+UINT64_MAX, not a fabricated limit. Query and creation feature chains
+accept the Sync2 and Timeline nodes once each, in either order, plus the
+optional known Features2 root; unknown/duplicate/cyclic chains and
+non-boolean enable values fail closed. Properties2 accepts the actual
+Timeline properties node alongside driver and maintenance3 properties.
+Native device creation builds its own local pNext chain with only the
+explicitly requested supported features. A host-only diagnostic
+`PODISH_KOSMICKRISP_API_CEILING=1.1` caps native instance negotiation
+and exercises the actual KHR extension/procs for both Timeline and
+Sync2; this never changes the actual ICD, raises the native API or
+fabricates a capability. Default continues to negotiate native 1.3.
+
+Timeline semaphores are separately typed from binary semaphores.
+SemaphoreTypeCreateInfo is decoded from a bounded snapshot; the actual
+timeline initial value is forwarded only on a timeline-enabled device.
+GetSemaphoreCounterValue and SignalSemaphore operate on real native
+timeline objects and counters: no maintained shadow counter. Signal
+values must increase monotonically and respect the actual native value
+difference limit including outstanding host waits. A binary semaphore
+cannot be used as a timeline semaphore or vice versa; Android native
+buffer acquire/release still accept only validated binary semaphores.
+
+### Scheduler wait and lifetime
+
+WaitSemaphores validates the exact owning device and bounded arrays
+(up to 8 unique timeline semaphore tokens and copied 64-bit values),
+and uses real native `vkWaitSemaphores` with timeout=0 for the ready
+fast path. An unsatisfied nonzero/infinite guest timeout creates a
+bounded managed wait registration, releases the Vulkan owner gate and
+suspends that guest task. No native future wait is held in the driver
+or on a blocked host thread. Actual native signals and completed native
+queue submits reevaluate pending waits through another native zero-timeout
+poll, implementing wait-any/all. Successful observed completion is
+latched before scheduler latency; finite timeouts use monotonic
+nanoseconds rounded up to scheduler milliseconds (bounded timer slices
+for huge finite durations). Wakeup is a notification, not GPU authority.
+No busy polling and no periodic timer for an infinite wait.
+
+The pending registration captures only the owner/session/device identity,
+immutable guest tokens/values, wait flags and deadline. Before resuming
+it revalidates live ownership; no guest frame or native handle is held
+as an unchecked pointer. Semaphore/device destruction, owner descriptor
+close, device loss and task signal/retirement cancel registrations and
+timers exactly once; canceled timer entries drop the captured callback.
+A late signal still advances the actual surviving native semaphore but
+cannot resurrect an old waiter. Guest task interruption or otherwise
+invalid destruction returns an explicit bridge failure, not a fabricated
+successful native wait. Unsupported non-async ioctl waits never block
+the owner gate.
+
+### Submit and remaining boundary
+
+Both legacy QueueSubmit with the exact TimelineSemaphoreSubmitInfo
+pNext and native QueueSubmit2 consume the same typed validation and
+completion state machine. They accept mixed binary/timeline semaphores,
+ignore binary values per the Vulkan semantics, and permit waiting then
+signaling the same timeline semaphore if the signal value is strictly
+greater and within the native limit. An accepted submission can contain
+one validated primary command buffer or no commands (e.g. a genuine
+semaphore-only native submit). Native fence, command resource lifetime,
+image acquisition epoch, mapped staging, query/event and readback state
+remain shared. Actual queue completion precedes notification; the
+resuming guest caller reacquires the owner gate after coherent readback.
+
+**Future GPU queue waits are still outside this restricted synchronous
+submit domain.** Only already-satisfied waits are submitted. Valid in full
+Vulkan wait-before-signal queue streams require a separate asynchronous
+submission/retirement scheduler (queue ordering, resource/fence pending
+state and deferred teardown) before we can claim general Timeline
+conformance; this slice rejects them rather than deadlocking the owner
+gate or returning a pretend queued submission. The guest still reports
+restricted Vulkan 1.0, not a complete conformant promoted feature set.
+
+### Acceptance
+
+- Stock Android 13 libvulkan, Native and SMP, actual KosmicKrisp core
+  path and actual KHR path at host API ceiling 1.1: Timeline feature/
+  property chain, initial counter, zero and finite timeout, cross-thread
+  wait-all/wait-any with actual host signals, legacy Submit and Submit2
+  mixed timeline/binary signals with 4096-byte exact GPU readback
+  (including same timeline wait/signal), and real semaphore-only native
+  queue signals all pass.
+- Direct token/HAL Native and four concurrent SMP instance/device
+  lifetimes pass; unsupported/unsatisfied future queue waits, invalid
+  feature and counter type, non-increasing signal and malformed legacy
+  counts rejected. Real suspended finite wait cancels on semaphore
+  destroy, device destroy, instance descriptor close and guest signal;
+  late signal after cancellation succeeds only on the surviving object.
+- Native Core 2515 pass / 1 pre-existing skip, Wayland 49 pass, generator
+  10/10, 44 promoted LP64 structures/sTypes and reviewed member offsets
+  verified against official fixed headers. Capability tests include
+  native lower-version core/KHR/feature/limit conditions and deterministic
+  deadline arithmetic including sub-millisecond and huge finite timeout.
+- Existing Core draw/compute/transfer/event/query, Copy2 1024 red/green
+  pixels, maintenance3, Sync2, stock PGR1 3-frame GPU presentation and
+  actual retire/reacquire, 37×29 backing reimport GPU roundtrip with
+  1073 green pixels preserved all pass; **PGR1 ABI unchanged**.

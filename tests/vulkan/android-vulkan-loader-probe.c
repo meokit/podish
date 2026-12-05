@@ -225,13 +225,17 @@ int main(void) {
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(promoted_queries(vkGetInstanceProcAddr, instance, physical) == 0);
-    const char* promotedExts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",   "VK_KHR_map_memory2",
-                                  "VK_KHR_driver_properties",        "VK_KHR_copy_commands2", "VK_KHR_maintenance3",
-                                  "VK_KHR_synchronization2"};
-    dci.enabledExtensionCount = 7;
+    const char* promotedExts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",      "VK_KHR_map_memory2",
+                                  "VK_KHR_driver_properties",        "VK_KHR_copy_commands2",    "VK_KHR_maintenance3",
+                                  "VK_KHR_synchronization2",         "VK_KHR_timeline_semaphore"};
+    dci.enabledExtensionCount = 8;
     dci.ppEnabledExtensionNames = promotedExts;
-    VkPhysicalDeviceSynchronization2Features sync2 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .synchronization2 = VK_TRUE};
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE};
+    VkPhysicalDeviceSynchronization2Features sync2 = {.sType =
+                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+                                                      .pNext = &timeline,
+                                                      .synchronization2 = VK_TRUE};
     VkPhysicalDeviceFeatures2 requested = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
     dci.pNext = &requested;
 #endif

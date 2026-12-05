@@ -5,6 +5,7 @@
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
 #include "sync2-probe.h"
+#include "timeline-probe.h"
 #endif
 static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, uint32_t family, int instanceFd) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
@@ -467,6 +468,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(sync2_probe(loader, device, queue, pool, buffers, memory[1], flags[1]) == 0);
+    CHECK(timeline_probe(loader, device, queue, pool, buffers, memory[1], flags[1]) == 0);
 #endif
     vkDestroyCommandPool(device, pool, NULL);
     for (unsigned i = 0; i < 2; ++i) {
