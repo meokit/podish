@@ -8,7 +8,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxDeferredSubmits = 16;
     private sealed record DeferredSubmit(CommandBuffer? Command, ulong Fence,
         ulong[] WaitTokens, ulong[] WaitValues, ulong[] WaitStages,
-        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2)
+        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources)
     {
         internal ulong NativeFence;
         internal bool Submitted;
@@ -25,12 +25,71 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal bool ExtensionQueueBusy => DeferredSubmits.Count != 0;
     }
 
+    // Resource mutation is admitted by the ordinary per-object validators
+    // below. Graphics/image/descriptor management is still outside the
+    // async domain, so the queue cannot acquire new shared backing or
+    // execute commands with unprojected layout, event or shader state.
     private static bool AsyncDeviceOperationAllowed(ulong operation) =>
         (DirectVulkanOperation)operation is DirectVulkanOperation.DestroyDevice or
         DirectVulkanOperation.GetSemaphoreCounterValue or DirectVulkanOperation.SignalSemaphore or
         DirectVulkanOperation.WaitSemaphores or DirectVulkanOperation.GetFenceStatus or
         DirectVulkanOperation.WaitForFences or DirectVulkanOperation.DeviceWaitIdle or
-        DirectVulkanOperation.GetDeviceQueue;
+        DirectVulkanOperation.GetDeviceQueue or DirectVulkanOperation.CreateBuffer or
+        DirectVulkanOperation.DestroyBuffer or DirectVulkanOperation.GetBufferMemoryRequirements or
+        DirectVulkanOperation.GetBufferMemoryRequirements2 or DirectVulkanOperation.AllocateMemory or
+        DirectVulkanOperation.FreeMemory or DirectVulkanOperation.BindBufferMemory or
+        DirectVulkanOperation.BindBufferMemory2 or DirectVulkanOperation.MapMemory or
+        DirectVulkanOperation.UnmapMemory or DirectVulkanOperation.MapMemory2 or DirectVulkanOperation.UnmapMemory2 or
+        DirectVulkanOperation.FlushMappedMemoryRanges or DirectVulkanOperation.InvalidateMappedMemoryRanges or
+        DirectVulkanOperation.CreateCommandPool or DirectVulkanOperation.DestroyCommandPool or
+        DirectVulkanOperation.ResetCommandPool or DirectVulkanOperation.AllocateCommandBuffers or
+        DirectVulkanOperation.FreeCommandBuffers or DirectVulkanOperation.CreateFence or
+        DirectVulkanOperation.DestroyFence or DirectVulkanOperation.ResetFences or
+        DirectVulkanOperation.CreateSemaphore or DirectVulkanOperation.DestroySemaphore;
+
+    private static bool AsyncCommandOperationAllowed(ulong operation) =>
+        (DirectVulkanOperation)operation is DirectVulkanOperation.BeginCommandBuffer or
+        DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer or
+        DirectVulkanOperation.CmdFillBuffer or DirectVulkanOperation.CmdUpdateBuffer or
+        DirectVulkanOperation.CmdCopyBuffer or DirectVulkanOperation.CmdCopyBuffer2 or
+        DirectVulkanOperation.CmdPipelineBarrier or DirectVulkanOperation.CmdPipelineBarrier2;
+
+    private static int RejectDeferredCommand(CommandBuffer command)
+    {
+        // Void command operations must never be silently dropped into a
+        // recording that later appears executable. A pending command is
+        // immutable, even if guest attempts an unsupported command on it.
+        if (command.State == CommandState.Recording) command.State = CommandState.Invalid;
+        return FeatureNotPresent;
+    }
+
+    // Pending refs are immutable snapshots of validated native recording
+    // identities. All accesses occur under the existing owner gate; FIFO
+    // length and command ranges are bounded, so no refcount can underflow.
+    private static bool PendingBuffer(Device d, ulong token) =>
+        d.DeferredSubmits.Any(item => item.Resources.Any(range => range.BufferToken == token));
+    private static bool PendingMemory(Device d, ulong token) =>
+        d.DeferredSubmits.Any(item => item.Resources.Any(range => range.MemoryToken == token));
+    private static bool PendingPool(Device d, ulong token) =>
+        d.DeferredSubmits.Any(item => item.Command?.PoolToken == token);
+    private static bool PendingSync(Device d, ulong token) =>
+        d.DeferredSubmits.Any(item => item.Fence == token ||
+            item.WaitTokens.Contains(token) || item.SignalTokens.Contains(token));
+    private static bool PendingFenceWait(Device d, ulong token) =>
+        d.DeferredWaits.Any(wait => wait.Fences.Contains(token));
+
+    private static ResourceRange[] DeferredResources(CommandBuffer? command)
+    {
+        if (command == null) return [];
+        var refs = new List<ResourceRange>(command.Transfers.Count * 2 + command.BarrierRanges.Count);
+        foreach (var transfer in command.Transfers)
+        {
+            if (transfer.Read is { } read) refs.Add(read);
+            if (transfer.Write is { } write) refs.Add(write);
+        }
+        refs.AddRange(command.BarrierRanges);
+        return refs.ToArray();
+    }
 
     private static bool AsyncQueueOperationAllowed(ulong operation) =>
         (DirectVulkanOperation)operation is DirectVulkanOperation.QueueSubmit or
@@ -57,9 +116,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         // state can be retained by the first asynchronous transfer domain.
         if (!c.DeferredTransferOnly || c.Level != 0 || c.State != CommandState.Executable || c.NativeRecording ||
             c.ExecutedSecondary != null || c.QueryActions.Count != 0 || c.EventActions.Count != 0 ||
-            c.UsedImages.Count != 0 || c.ImageOperations != 0 || c.UsedGraphics.Count != 0 ||
+            c.UsedImages.Count != 0 || c.UsedGraphics.Count != 0 ||
             c.UsedDescriptorSets.Count != 0 || c.ShaderReads.Count != 0 || c.ComputeCount != 0 ||
-            c.Indices != null || c.Indirect != null || c.UsedBoundBuffers.Count != 0)
+            c.Indices != null || c.Indirect != null ||
+            c.UsedBoundBuffers.Any(token => !c.BarrierRanges.Any(range => range.BufferToken == token)))
             return false;
         foreach (var transfer in c.Transfers)
         {
@@ -67,6 +127,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                 transfer.Write is { } write && (!ValidResource(d, write) || d.Allocations[write.MemoryToken].Map != null))
                 return false;
         }
+        foreach (var range in c.BarrierRanges)
+            if (!ValidResource(d, range) || d.Allocations[range.MemoryToken].Map != null) return false;
         return true;
     }
 
@@ -88,7 +150,6 @@ internal sealed unsafe partial class DirectVulkanDevice
         ReadOnlySpan<ulong> signalTokens, ReadOnlySpan<ulong> signalValues, ReadOnlySpan<ulong> signalStages, bool sync2)
     {
         if (d.DeferredSubmits.Count >= MaxDeferredSubmits || !ValidDeferredCommand(d, command) ||
-            d.Allocations.Values.Any(memory => memory.Map != null) ||
             d.Images.Values.Any(image => image.Imported != null))
             return FeatureNotPresent;
         foreach (ulong token in waitTokens)
@@ -98,7 +159,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var item in d.DeferredSubmits)
             if (fence != 0 && item.Fence == fence) return InitializationFailed;
         var record = new DeferredSubmit(command, fence, waitTokens.ToArray(), waitValues.ToArray(), waitStages.ToArray(),
-            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2);
+            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(command));
         // Allocate the retirement capability before admitting native work.
         // A timer allocation failure cannot strand an already-submitted
         // native command. Future-only queues keep this timer disarmed.

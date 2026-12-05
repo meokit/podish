@@ -93,6 +93,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal uint ActiveQueryIndex;
         internal readonly List<EventAction> EventActions = new(MaxEventActions);
         internal readonly List<Transfer> Transfers = new(MaxTransfers);
+        internal readonly List<ResourceRange> BarrierRanges = [];
         internal readonly List<ImageUse> UsedImages = new(MaxImages);
         internal int ImageOperations;
         internal readonly List<ulong> UsedGraphics = new(MaxGraphicsObjects);
@@ -163,7 +164,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.DestroyCommandPool:
                 if (f[3] != 0) return InitializationFailed;
                 if (f[2] == 0) return Success;
-                if (!d.Pools.TryGetValue(f[2], out var pool)) return InitializationFailed;
+                if (PendingPool(d, f[2]) || !d.Pools.TryGetValue(f[2], out var pool)) return InitializationFailed;
                 DestroyPool(d, f[2], pool);
                 return Success;
             case DirectVulkanOperation.ResetCommandPool:
@@ -238,6 +239,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static void ClearCommand(CommandBuffer command)
     {
         command.Transfers.Clear();
+        command.BarrierRanges.Clear();
         command.QueryActions.Clear();
         command.ActiveQuery = 0; command.ActiveQueryIndex = 0;
         command.EventActions.Clear();
@@ -263,7 +265,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int ResetPool(Device d, ulong token, uint flags)
     {
-        if ((flags & ~1u) != 0 || !d.Pools.TryGetValue(token, out var pool)) return InitializationFailed;
+        if ((flags & ~1u) != 0 || PendingPool(d, token) || !d.Pools.TryGetValue(token, out var pool)) return InitializationFailed;
         int rc = ((delegate* unmanaged<nint, ulong, uint, int>)d.ResetPool)(d.Handle, pool.Handle, flags);
         if (rc == Success)
             foreach (var command in d.Commands.Values)
@@ -317,7 +319,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return InitializationFailed;
             tokens[i] = token;
             if (tokens[..i].Contains(tokens[i]) ||
-                !d.Commands.TryGetValue(tokens[i], out var command) || command.PoolToken != poolToken)
+                !d.Commands.TryGetValue(tokens[i], out var command) || command.PoolToken != poolToken || command.State == CommandState.Pending)
                 return InitializationFailed;
             handles[i] = command.Handle;
         }
@@ -335,10 +337,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int DispatchCommand(Session s, Device d, CommandBuffer command, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (d.Lost || d.Pending) return DeviceLost;
+        if (command.State == CommandState.Pending) return InitializationFailed;
         var op = (DirectVulkanOperation)f[0];
         if (op is not (DirectVulkanOperation.BeginCommandBuffer or DirectVulkanOperation.EndCommandBuffer or
             DirectVulkanOperation.ResetCommandBuffer or DirectVulkanOperation.CmdFillBuffer or
-            DirectVulkanOperation.CmdCopyBuffer or DirectVulkanOperation.CmdCopyBuffer2 or DirectVulkanOperation.CmdUpdateBuffer))
+            DirectVulkanOperation.CmdCopyBuffer or DirectVulkanOperation.CmdCopyBuffer2 or DirectVulkanOperation.CmdUpdateBuffer or
+            DirectVulkanOperation.CmdPipelineBarrier or DirectVulkanOperation.CmdPipelineBarrier2))
             command.DeferredTransferOnly = false;
         // Secondary profile is a genuine inherited render pass draw,
         // intentionally excluding resource/descriptor/compute/event/query
@@ -757,7 +761,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!ValidateComputeRanges(command)) return Poison(command);
 
             // Validate all recorded resources and guest mapping identities before
-            // calling the driver. No command can remain pending beyond this gate.
+            // entering the ordinary synchronous native submission path.
+            foreach (var range in command.BarrierRanges)
+                if (!ValidResource(d, range)) return Poison(command);
             foreach (var transfer in command.Transfers)
             {
                 if ((transfer.Write is { } write && !ValidResource(d, write)) ||

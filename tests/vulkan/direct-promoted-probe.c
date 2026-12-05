@@ -37,6 +37,7 @@ static int inflight_close(void* loader, VkPhysicalDevice physical, VkInstance in
     LOAD(vkCreateBuffer);
     LOAD(vkGetBufferMemoryRequirements);
     LOAD(vkAllocateMemory);
+    LOAD(vkMapMemory);
     LOAD(vkBindBufferMemory);
     LOAD(vkCreateCommandPool);
     LOAD(vkAllocateCommandBuffers);
@@ -107,6 +108,19 @@ static int inflight_close(void* loader, VkPhysicalDevice physical, VkInstance in
                            .commandBufferCount = 1,
                            .pCommandBuffers = &cmd};
     CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    // Unrelated mapped staging survives admission but must be detached
+    // on the fd-close thread, never by the native retirement timer.
+    uint32_t hostType = 0;
+    while (hostType < mp.memoryTypeCount &&
+           !(mp.memoryTypes[hostType].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+        hostType++;
+    CHECK(hostType < mp.memoryTypeCount);
+    VkMemoryAllocateInfo unrelated = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 16384, .memoryTypeIndex = hostType};
+    VkDeviceMemory staging;
+    CHECK(vkAllocateMemory(device, &unrelated, NULL, &staging) == VK_SUCCESS);
+    void* mapped = NULL;
+    CHECK(vkMapMemory(device, staging, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
     VkSemaphoreSignalInfo signalInfo = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = sem, .value = 1};
     CHECK(signalHost(device, &signalInfo) == VK_SUCCESS);
     extern int close(int);

@@ -121,3 +121,37 @@ Native results: one actual NOT_READY fd close and deferred destroy (19ms).
 SMP results: four independent devices all observed NOT_READY on fd close,
 and four matching deferred destroys 16–18ms later. No synthetic delay/fence,
 mock driver, or CPU copy. The workload is within existing native quotas.
+
+### Per-resource buffer retirement
+
+The blanket device freeze is replaced for buffer resources by bounded
+immutable snapshots of each admitted command's read/write and explicit
+buffer-barrier ranges. Queue entries own command/pool and typed semaphore/
+fence identities; pending queries scan the bounded FIFO under the same gate
+(no independent refcounts). Buffer destruction, allocation map/free/bind,
+pool reset/destroy, individual command reset/free, and sync reset/destroy
+consult exact pending identities. An allocation is protected as a whole
+while any referenced range is pending; unrelated allocations may be mapped.
+The guard is removed by actual fence retirement, even if a later item in the
+same FIFO remains blocked. No pending command can be changed in place.
+Ordinary unrelated buffer creation/binding, memory management and recording
+may proceed while the device has future work. Legacy explicit memory/buffer
+barriers and Synchronization2 memory/buffer barriers use validated native
+ranges; both transfer and barrier-only bounds are snapshotted. Unsupported
+recording while the queue is active invalidates that recording, never
+silently omits a void command.
+
+The actual stock/direct probe admits a fill, creates and maps an unrelated
+allocation and creates its own command pool while the first wait is unresolved;
+records fill/update, real legacy and Sync2 buffer barriers, and copy2;
+admits a second future wait. The first fence retires independently while
+the second is still NOT_READY. Its allocation maps and reads 4096 correct
+bytes, fence resets and command is freed. Its mapping stays active through
+the second native submission, whose readback verifies all 4096 bytes
+including the updated first word. Actual Native token, four-way SMP HAL and
+stock SMP all passed. The fd-close probe also keeps an unrelated staging
+mapping active; the close thread detaches it before handing native-only
+teardown to the timer.
+
+Imported images, graphics/compute/descriptor state and binary projected
+semaphores retain their prior conservative async boundary.

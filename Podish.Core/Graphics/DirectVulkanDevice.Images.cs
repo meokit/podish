@@ -350,7 +350,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         switch ((DirectVulkanOperation)f[0])
         {
             case DirectVulkanOperation.CmdPipelineBarrier:
-                return (uint)f[5] == 1 && (uint)f[8] == 0 && (uint)f[10] == 0
+                return (uint)f[10] == 0
                     ? BufferMemoryBarrier(d, c, task, f) : ImageBarrier(d, c, task, f);
             case DirectVulkanOperation.CmdClearColorImage: return ClearColor(d, c, task, f);
             case DirectVulkanOperation.CmdClearDepthStencilImage: return ClearDepthStencilImage(d, c, task, f);
@@ -371,21 +371,45 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint src = (uint)f[2], dst = (uint)f[3];
         if (!CanImageRecord(d, c) || (uint)f[4] != 0 || src != TransferStage ||
             dst is not (TransferStage or HostStage)) return Poison(c);
-        Span<byte> b = stackalloc byte[24]; Read(task, f[6], b);
-        uint source = U32(b, 16), target = U32(b, 20);
+        uint mc = (uint)f[5], bc = (uint)f[8];
+        if (mc > MaxSyncBatch || bc > MaxSyncBatch || mc + bc == 0) return Poison(c);
+        Span<byte> memories = stackalloc byte[(int)mc * 24], buffers = stackalloc byte[(int)bc * 56];
         uint allowed = dst == TransferStage ? TransferReadAccess | TransferWriteAccess : HostReadAccess;
-        if (!Header(b, 46) || source == 0 || (source & ~(TransferReadAccess | TransferWriteAccess)) != 0 ||
-            target == 0 || (target & ~allowed) != 0) return Poison(c);
-        var barrier = new MemoryBarrier { SType = 46, SourceAccess = source, DestinationAccess = target };
-        ((delegate* unmanaged<nint, uint, uint, uint, uint, MemoryBarrier*, uint, void*, uint, void*, void>)d.Barrier)
-            (c.Handle, src, dst, 0, 1, &barrier, 0, null, 0, null);
+        for (int i = 0; i < mc; i++)
+        {
+            var b = memories.Slice(i * 24, 24);
+            Read(task, GuestOffset(f[6], (ulong)i * 24), b);
+            uint source = U32(b, 16), target = U32(b, 20);
+            if (!Header(b, 46) || source == 0 || (source & ~(TransferReadAccess | TransferWriteAccess)) != 0 ||
+                target == 0 || (target & ~allowed) != 0) return Poison(c);
+        }
+        for (int i = 0; i < bc; i++)
+        {
+            var b = buffers.Slice(i * 56, 56);
+            Read(task, GuestOffset(f[9], (ulong)i * 56), b);
+            uint source = U32(b, 16), target = U32(b, 20);
+            ulong token = U64(b, 32), offset = U64(b, 40);
+            if (!Header(b, 44) || source == 0 || (source & ~(TransferReadAccess | TransferWriteAccess)) != 0 ||
+                target == 0 || (target & ~allowed) != 0 ||
+                U32(b, 24) != IgnoredFamily || U32(b, 28) != IgnoredFamily ||
+                !d.Buffers.TryGetValue(token, out var buffer) ||
+                !d.Allocations.TryGetValue(buffer.MemoryToken, out var allocation) ||
+                !RangeLength(buffer.Size, offset, U64(b, 48), out ulong length) ||
+                !Contains(allocation.Size, buffer.MemoryOffset + offset, length) || !TrackBoundBuffer(c, token))
+                return Poison(c);
+            c.BarrierRanges.Add(new(token, buffer.MemoryToken, buffer.MemoryOffset + offset, length));
+            Put64(b, 32, buffer.Handle); Put64(b, 48, length);
+        }
+        fixed (byte* m = memories, b = buffers)
+            ((delegate* unmanaged<nint, uint, uint, uint, uint, void*, uint, void*, uint, void*, void>)d.Barrier)
+                (c.Handle, src, dst, 0, mc, mc == 0 ? null : m, bc, bc == 0 ? null : b, 0, null);
         c.ImageOperations++;
         return Success;
     }
 
     private static int ImageBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
-        if (!CanImageRecord(d, c) || (uint)f[4] != 0 || (uint)f[5] != 0 || (uint)f[8] != 0 || (uint)f[10] != 1)
+        if (d.ExtensionQueueBusy || !CanImageRecord(d, c) || (uint)f[4] != 0 || (uint)f[5] != 0 || (uint)f[8] != 0 || (uint)f[10] != 1)
             return Poison(c);
         Span<byte> b = stackalloc byte[72];
         Read(task, f[11], b);

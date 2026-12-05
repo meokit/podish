@@ -174,6 +174,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (allocator != 0) return InitializationFailed;
         if (token == 0) return Success;
+        if (PendingSync(d, token) || PendingFenceWait(d, token)) return InitializationFailed;
         if (!TrySync(d, token, kind, out var obj))
         {
             if (kind != SyncKind.Semaphore || !TrySync(d, token, SyncKind.TimelineSemaphore, out obj)) return InitializationFailed;
@@ -228,7 +229,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         fixed (ulong* native = handles)
         {
             if (!wait)
+            {
+                foreach (ulong token in tokens[..(int)count])
+                    if (PendingSync(d, token) || PendingFenceWait(d, token)) return InitializationFailed;
                 return ((delegate* unmanaged<nint, uint, ulong*, int>)d.ResetFences)(d.Handle, count, native);
+            }
             // No other queue can progress under the synchronous owner gate.
             // Do not hold it indefinitely (or pretend an unsignaled fence is
             // signaled). Long waits are allowed only when already satisfied.

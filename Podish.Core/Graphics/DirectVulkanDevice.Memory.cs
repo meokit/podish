@@ -263,7 +263,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         out Buffer buffer, out Allocation memory)
     {
         memory = null!;
-        if (!d.Buffers.TryGetValue(bufferToken, out buffer!) || buffer.MemoryToken != 0 ||
+        if (!d.Buffers.TryGetValue(bufferToken, out buffer!) || buffer.MemoryToken != 0 || PendingMemory(d, memoryToken) ||
             !d.Allocations.TryGetValue(memoryToken, out memory!) || memory.ImageOnly) return false;
         var requirements = buffer.Requirements;
         if ((requirements.TypeBits & (1u << (int)memory.Type)) == 0 ||
@@ -294,7 +294,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (allocator != 0) return InitializationFailed;
         if (token == 0) return Success;
-        if (!d.Allocations.TryGetValue(token, out var memory)) return InitializationFailed;
+        if (PendingMemory(d, token) || !d.Allocations.TryGetValue(token, out var memory)) return InitializationFailed;
         // Restrict explicit free to allocations with no still-bound buffer.
         foreach (var buffer in d.Buffers.Values)
             if (buffer.MemoryToken == token) return InitializationFailed;
@@ -337,7 +337,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int Map(Device d, FiberTask task, ulong token, ulong offset, ulong requested, uint flags, ulong output)
     {
-        if (flags != 0 || !d.Allocations.TryGetValue(token, out var memory) ||
+        if (flags != 0 || PendingMemory(d, token) || !d.Allocations.TryGetValue(token, out var memory) ||
             memory.ImageOnly || memory.Map != null || (memory.Flags & HostVisible) == 0 ||
             !RangeLength(memory.Size, offset, requested, out ulong length)) return MemoryMapFailed;
 
@@ -422,7 +422,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int Unmap(Device d, FiberTask task, ulong token)
     {
-        if (!d.Allocations.TryGetValue(token, out var memory) || memory.Map is not { } mapping)
+        if (PendingMemory(d, token) || !d.Allocations.TryGetValue(token, out var memory) || memory.Map is not { } mapping)
             return InitializationFailed;
         try
         {
@@ -441,7 +441,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, info, bytes);
         ulong token = U64(bytes, 16), offset = U64(bytes, 24), requested = U64(bytes, 32);
         if (U32(bytes, 0) != 6 || U64(bytes, 8) != 0 ||
-            !d.Allocations.TryGetValue(token, out var memory) || memory.Map is not { } mapping ||
+            PendingMemory(d, token) || !d.Allocations.TryGetValue(token, out var memory) || memory.Map is not { } mapping ||
             !RangeLength(memory.Size, offset, requested, out ulong length) ||
             (offset & (d.AtomSize - 1)) != 0 ||
             ((length & (d.AtomSize - 1)) != 0 && length != memory.Size - offset) ||

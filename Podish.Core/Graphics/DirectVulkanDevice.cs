@@ -282,6 +282,17 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             {
                 // No future dependency was forwarded. Poll actual native
                 // retirement without waiting while holding the owner gate.
+                // Unrelated mappings may now coexist with pending buffer
+                // work. Detach guest VMAs on the closing thread; the timer
+                // must only touch native-owned resources during teardown.
+                foreach (var allocation in device.Allocations.Values)
+                {
+                    // ReleaseMap clears the association before touching
+                    // native/VMA state. A failed guest VMA detach cannot
+                    // strand or hand its mapping to the retirement thread.
+                    try { ReleaseMap(device, allocation); }
+                    catch (Exception ex) { _logger.LogWarning(ex, "Direct Vulkan closing unrelated staging mapping"); }
+                }
                 device.DeferredCloseSession = session;
                 _deferredCloseSessions.Add(session);
                 // PumpDeferred has just observed the actual native fence
@@ -487,7 +498,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 case DirectVulkanOperation.DestroyBuffer:
                     if (f[3] != 0) return InitializationFailed;
                     if (f[2] == 0) return Success;
-                    if (ReferencedByGraphics(device, f[2]) || ReferencedByDescriptors(device, f[2]) || !device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
+                    if (PendingBuffer(device, f[2]) || ReferencedByGraphics(device, f[2]) || ReferencedByDescriptors(device, f[2]) || !device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
                     InvalidateBufferCommands(device, f[2]);
                     ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
                     return Success;
@@ -513,7 +524,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (candidate.QueueToken == f[1])
                 return candidate.ExtensionQueueBusy && !AsyncQueueOperationAllowed(f[0]) ? FeatureNotPresent : candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchQueue(s, candidate, task, f));
             if (candidate.Commands.TryGetValue(f[1], out var command))
-                return candidate.ExtensionQueueBusy ? FeatureNotPresent : candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchCommand(s, candidate, command, task, f));
+                return candidate.ExtensionQueueBusy && !AsyncCommandOperationAllowed(f[0]) ? RejectDeferredCommand(command) : candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchCommand(s, candidate, command, task, f));
         }
 
         // Resolve opaque tokens only within the session that owns them.
