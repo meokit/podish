@@ -1,0 +1,125 @@
+// Valid Vulkan 1.0 transfer program using only public entrypoints of the
+// unmodified Android loader. The loader itself owns dispatch-word setup.
+static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, uint32_t family, int instanceFd) {
+    LOAD(vkGetPhysicalDeviceMemoryProperties);
+    LOAD(vkGetDeviceProcAddr);
+    LOAD(vkGetDeviceQueue);
+    LOAD(vkCreateBuffer);
+    LOAD(vkDestroyBuffer);
+    LOAD(vkGetBufferMemoryRequirements);
+    LOAD(vkAllocateMemory);
+    LOAD(vkFreeMemory);
+    LOAD(vkBindBufferMemory);
+    LOAD(vkMapMemory);
+    LOAD(vkUnmapMemory);
+    LOAD(vkInvalidateMappedMemoryRanges);
+    LOAD(vkCreateCommandPool);
+    LOAD(vkDestroyCommandPool);
+    LOAD(vkAllocateCommandBuffers);
+    LOAD(vkFreeCommandBuffers);
+    LOAD(vkBeginCommandBuffer);
+    LOAD(vkEndCommandBuffer);
+    LOAD(vkCmdFillBuffer);
+    LOAD(vkCmdCopyBuffer);
+    LOAD(vkCmdPipelineBarrier);
+    LOAD(vkCreateFence);
+    LOAD(vkDestroyFence);
+    LOAD(vkWaitForFences);
+    LOAD(vkQueueSubmit);
+    LOAD(vkQueueWaitIdle);
+    VkQueue queue = NULL;
+    vkGetDeviceQueue(device, family, 0, &queue);
+    CHECK(queue && HAL_WRAPPER_WORDS(queue)[0] && HAL_WRAPPER_WORDS(queue)[0] != PODISH_HAL_MAGIC);
+    CHECK(HAL_WRAPPER_FD(queue) == instanceFd);
+    CHECK(vkGetDeviceProcAddr(device, "vkCmdFillBuffer") && vkGetDeviceProcAddr(device, "vkQueueSubmit"));
+    VkPhysicalDeviceMemoryProperties mp = {0};
+    vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    VkBuffer buffers[2] = {0};
+    VkDeviceMemory memory[2] = {0};
+    VkMemoryPropertyFlags flags[2] = {0};
+    enum { Bytes = 4096 };
+    for (unsigned i = 0; i < 2; ++i) {
+        VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                 .size = Bytes,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        CHECK(vkCreateBuffer(device, &ci, NULL, &buffers[i]) == VK_SUCCESS);
+        VkMemoryRequirements req = {0};
+        vkGetBufferMemoryRequirements(device, buffers[i], &req);
+        uint32_t best = UINT32_MAX;
+        int rank = -1;
+        for (uint32_t j = 0; j < mp.memoryTypeCount; ++j) {
+            VkMemoryPropertyFlags f = mp.memoryTypes[j].propertyFlags;
+            if (!(req.memoryTypeBits & (1u << j)) || (f & ~0xfu) ||
+                (i == 1 && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
+                continue;
+            int score = i == 0 ? ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? 4 : 0) +
+                                     ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? 0 : 2)
+                               : ((f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? 2 : 1);
+            if (score > rank) {
+                best = j;
+                rank = score;
+            }
+        }
+        CHECK(best != UINT32_MAX);
+        flags[i] = mp.memoryTypes[best].propertyFlags;
+        VkMemoryAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = best};
+        CHECK(vkAllocateMemory(device, &ai, NULL, &memory[i]) == VK_SUCCESS);
+        CHECK(vkBindBufferMemory(device, buffers[i], memory[i], 0) == VK_SUCCESS);
+    }
+    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
+    VkCommandPool pool = 0;
+    CHECK(vkCreateCommandPool(device, &pci, NULL, &pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                       .commandPool = pool,
+                                       .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                       .commandBufferCount = 1};
+    VkCommandBuffer cmd = NULL;
+    CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS && cmd);
+    CHECK(HAL_WRAPPER_WORDS(cmd)[0] && HAL_WRAPPER_WORDS(cmd)[0] != PODISH_HAL_MAGIC);
+    CHECK(HAL_WRAPPER_FD(cmd) == instanceFd);
+    line("PASS: stock queue and command-buffer loader dispatch words");
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = 0;
+    CHECK(vkCreateFence(device, &fci, NULL, &fence) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    const uint32_t pattern = 0x51b7329e;
+    vkCmdFillBuffer(cmd, buffers[0], 0, Bytes, pattern);
+    VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                               .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL,
+                         0, NULL);
+    VkBufferCopy copy = {.size = Bytes};
+    vkCmdCopyBuffer(cmd, buffers[0], buffers[1], 1, &copy);
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0,
+                         NULL);
+    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    CHECK(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+    CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    void* map = NULL;
+    CHECK(vkMapMemory(device, memory[1], 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS && map);
+    if (!(flags[1] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory[1], .size = VK_WHOLE_SIZE};
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &range) == VK_SUCCESS);
+    }
+    for (unsigned i = 0; i < Bytes / 4; ++i)
+        CHECK(((const uint32_t*)map)[i] == pattern);
+    vkUnmapMemory(device, memory[1]);
+    vkDestroyFence(device, fence, NULL);
+    vkFreeCommandBuffers(device, pool, 1, &cmd);
+    vkDestroyCommandPool(device, pool, NULL);
+    for (unsigned i = 0; i < 2; ++i) {
+        vkDestroyBuffer(device, buffers[i], NULL);
+        vkFreeMemory(device, memory[i], NULL);
+    }
+    line("PASS: standard stock-loader native fenced GPU fill/copy, explicit transfer/host dependencies and 4096-byte "
+         "mapped readback");
+    return 0;
+}

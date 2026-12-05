@@ -47,6 +47,7 @@ static void result(const char* name, VkResult rc) {
 #define LOAD(name)                                                                                                     \
     PFN_##name name = (PFN_##name)dlsym(loader, #name);                                                                \
     CHECK(name)
+#include "android-stock-gpu-probe.h"
 // Stock loader selects only ro.hardware.vulkan / ro.board.platform; the
 // isolated rootfs has no init/property service. Use real Bionic's property
 // area APIs to create a test-only property, not an interposed loader API.
@@ -171,7 +172,12 @@ int main(void) {
         return 7;
     }
     line("PASS: stock logical device creation");
+    CHECK(HAL_WRAPPER_WORDS(device)[0] && HAL_WRAPPER_WORDS(device)[0] != PODISH_HAL_MAGIC);
+    int gpuResult = stock_gpu(loader, physical, device, family, instanceFd);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
+    CHECK(fcntl(instanceFd, 1) < 0);
+    CHECK(gpuResult == 0);
+    line("PASS: stock successful device/instance destruction closes descriptor");
     return 0;
 }

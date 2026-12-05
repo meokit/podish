@@ -319,7 +319,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         switch ((DirectVulkanOperation)f[0])
         {
-            case DirectVulkanOperation.CmdPipelineBarrier: return ImageBarrier(d, c, task, f);
+            case DirectVulkanOperation.CmdPipelineBarrier:
+                return (uint)f[5] == 1 && (uint)f[8] == 0 && (uint)f[10] == 0
+                    ? BufferMemoryBarrier(d, c, task, f) : ImageBarrier(d, c, task, f);
             case DirectVulkanOperation.CmdClearColorImage: return ClearColor(d, c, task, f);
             case DirectVulkanOperation.CmdClearDepthStencilImage: return ClearDepthStencilImage(d, c, task, f);
             case DirectVulkanOperation.CmdCopyImageToBuffer: return CopyImage(d, c, task, f);
@@ -329,6 +331,26 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdResolveImage: return ResolveColorImage(d, c, task, f);
             default: return DispatchGraphicsCommand(d, c, task, f);
         }
+    }
+
+    // Explicit ordinary transfer/host dependency, in addition to the
+    // bridge's conservative automatic barriers. Useful for fully legal
+    // stock-loader transfer programs; no arbitrary resource barrier ABI.
+    private static int BufferMemoryBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        uint src = (uint)f[2], dst = (uint)f[3];
+        if (!CanImageRecord(d, c) || (uint)f[4] != 0 || src != TransferStage ||
+            dst is not (TransferStage or HostStage)) return Poison(c);
+        Span<byte> b = stackalloc byte[24]; Read(task, f[6], b);
+        uint source = U32(b, 16), target = U32(b, 20);
+        uint allowed = dst == TransferStage ? TransferReadAccess | TransferWriteAccess : HostReadAccess;
+        if (!Header(b, 46) || source == 0 || (source & ~(TransferReadAccess | TransferWriteAccess)) != 0 ||
+            target == 0 || (target & ~allowed) != 0) return Poison(c);
+        var barrier = new MemoryBarrier { SType = 46, SourceAccess = source, DestinationAccess = target };
+        ((delegate* unmanaged<nint, uint, uint, uint, uint, MemoryBarrier*, uint, void*, uint, void*, void>)d.Barrier)
+            (c.Handle, src, dst, 0, 1, &barrier, 0, null, 0, null);
+        c.ImageOperations++;
+        return Success;
     }
 
     private static int ImageBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
