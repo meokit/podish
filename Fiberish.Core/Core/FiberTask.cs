@@ -2765,7 +2765,10 @@ public partial class FiberTask
     private ValueTask<int>? _observedSyscall;
     private ValueTask<long>? _observedWideSyscall;
 
-    private void HandleAsyncSyscall()
+    private void HandleAsyncSyscall() =>
+        ObservePendingSyscall(OperatingSystem.IsBrowser());
+
+    internal void ObservePendingSyscall(bool captureSchedulerContext)
     {
         if (_handlingAsyncSyscall)
         {
@@ -2780,23 +2783,41 @@ public partial class FiberTask
         var generation = Interlocked.Increment(ref _asyncSyscallGeneration);
 
         var completed = _asyncSyscallCompleted ??= OnAsyncSyscallCompleted;
-        if (PendingWideSyscall is { } wide)
+        // The single-threaded Browser runtime runs the kernel scheduler inside
+        // a synchronous worker call. A Task-backed ValueTask observed without
+        // a SynchronizationContext may queue its completion on the CLR
+        // ThreadPool, which cannot run while that worker waits on guest I/O.
+        // Capture the scheduler-wide context instead, not the per-task
+        // context: late results still need consuming after task retirement.
+        // Native continues to use the context-free observer.
+        var previousContext = captureSchedulerContext ? SynchronizationContext.Current : null;
+        if (captureSchedulerContext)
+            SynchronizationContext.SetSynchronizationContext(CommonKernel.AsyncSyscallCompletionContext);
+        try
         {
-            var awaiter = wide.ConfigureAwait(false).GetAwaiter();
-            if (!awaiter.IsCompleted)
+            if (PendingWideSyscall is { } wide)
             {
-                awaiter.UnsafeOnCompleted(completed);
-                return;
+                var awaiter = wide.ConfigureAwait(captureSchedulerContext).GetAwaiter();
+                if (!awaiter.IsCompleted)
+                {
+                    awaiter.UnsafeOnCompleted(completed);
+                    return;
+                }
+            }
+            else
+            {
+                var awaiter = PendingSyscall.Value.ConfigureAwait(captureSchedulerContext).GetAwaiter();
+                if (!awaiter.IsCompleted)
+                {
+                    awaiter.UnsafeOnCompleted(completed);
+                    return;
+                }
             }
         }
-        else
+        finally
         {
-            var awaiter = PendingSyscall.Value.ConfigureAwait(false).GetAwaiter();
-            if (!awaiter.IsCompleted)
-            {
-                awaiter.UnsafeOnCompleted(completed);
-                return;
-            }
+            if (captureSchedulerContext)
+                SynchronizationContext.SetSynchronizationContext(previousContext);
         }
 
         CommonKernel.CompleteAsyncSyscall(this, generation);

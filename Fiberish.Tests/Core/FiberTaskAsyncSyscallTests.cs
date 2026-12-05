@@ -154,7 +154,59 @@ public class FiberTaskAsyncSyscallTests
     }
 
     [Fact]
-    public async Task PendingSyscall_WideCompletionPreservesAllBits()
+    public void PendingSyscall_BrowserTaskCompletionPostsToScheduler()
+    {
+        var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(432, CreateFakeSyscallManager());
+        scheduler.RegisterProcess(process);
+        var engine = new MockEngine();
+        var task = new FiberTask(433, process, engine, scheduler);
+        var source = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        task.PendingSyscall = new ValueTask<int>(source.Task);
+
+        StartBrowserObserver(task);
+        source.SetResult(47);
+
+        // The CLR completion does not require a ThreadPool callback: Post
+        // publishes the work to the owning scheduler even with async
+        // continuations. Only consumption writes guest registers.
+        Assert.Equal(0u, engine.RegRead(Reg.EAX));
+        Assert.True(DrainSchedulerEvents(scheduler));
+        Assert.Null(task.PendingSyscall);
+        Assert.Equal(47u, engine.RegRead(Reg.EAX));
+    }
+
+    [Fact]
+    public void PendingSyscall_BrowserRetirementStillConsumesLateResult()
+    {
+        var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(434);
+        scheduler.RegisterProcess(process);
+        var engine = new MockEngine();
+        var task = new FiberTask(435, process, engine, scheduler);
+        var source = new TrackingSource<int>(runContinuationsAsynchronously: true);
+        task.PendingSyscall = source.ValueTask;
+
+        StartBrowserObserver(task);
+        Assert.Equal(ValueTaskSourceOnCompletedFlags.UseSchedulingContext, source.ObservedFlags);
+        Assert.Same(scheduler.AsyncSyscallCompletionContext, source.ObservedContext);
+        Assert.NotSame(task.GetOrCreateSynchronizationContext(), source.ObservedContext);
+        scheduler.DetachTask(task);
+        DrainSchedulerEvents(scheduler);
+
+        source.Complete(42);
+        Assert.Equal(0, source.Consumed);
+        DrainSchedulerEvents(scheduler);
+        Assert.Equal(1, source.Consumed);
+        Assert.Null(task.PendingSyscall);
+        Assert.Equal(FiberTaskStatus.Terminated, task.Status);
+        Assert.Equal(0u, engine.RegRead(Reg.EAX));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingSyscall_WideCompletionPreservesAllBits(bool captureSchedulerContext)
     {
         var scheduler = new KernelScheduler();
         var runtime = new TestRuntimeFactory();
@@ -168,7 +220,14 @@ public class FiberTaskAsyncSyscallTests
         var wide = new TrackingSource<long>();
         task.PendingSyscall = ValueTask.FromResult(0);
         task.PendingWideSyscall = wide.ValueTask;
-        StartObserver(task);
+        if (captureSchedulerContext)
+        {
+            StartBrowserObserver(task);
+            Assert.Equal(ValueTaskSourceOnCompletedFlags.UseSchedulingContext, wide.ObservedFlags);
+            Assert.Same(scheduler.AsyncSyscallCompletionContext, wide.ObservedContext);
+        }
+        else
+            StartObserver(task);
         const long result = 0x123456789abc;
         await Task.Run(() => wide.Complete(result));
         DrainSchedulerEvents(scheduler);
@@ -314,10 +373,30 @@ public class FiberTaskAsyncSyscallTests
             .Invoke(task, null);
     }
 
+    private static void StartBrowserObserver(FiberTask task)
+    {
+        var previous = SynchronizationContext.Current;
+        var taskContext = task.GetOrCreateSynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(taskContext);
+        try
+        {
+            task.ObservePendingSyscall(captureSchedulerContext: true);
+            Assert.Same(taskContext, SynchronizationContext.Current);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
     private sealed class TrackingSource<T> : IValueTaskSource<T>
     {
         private ManualResetValueTaskSourceCore<T> _source;
+        public TrackingSource(bool runContinuationsAsynchronously = false) =>
+            _source.RunContinuationsAsynchronously = runContinuationsAsynchronously;
         public int Consumed { get; private set; }
+        public ValueTaskSourceOnCompletedFlags ObservedFlags { get; private set; }
+        public SynchronizationContext? ObservedContext { get; private set; }
         public ValueTask<T> ValueTask => new(this, _source.Version);
         public void Complete(T value) => _source.SetResult(value);
         public ValueTaskSourceStatus GetStatus(short token) => _source.GetStatus(token);
@@ -327,7 +406,12 @@ public class FiberTaskAsyncSyscallTests
             return _source.GetResult(token);
         }
         public void OnCompleted(Action<object?> continuation, object? state, short token,
-            ValueTaskSourceOnCompletedFlags flags) => _source.OnCompleted(continuation, state, token, flags);
+            ValueTaskSourceOnCompletedFlags flags)
+        {
+            ObservedFlags = flags;
+            ObservedContext = SynchronizationContext.Current;
+            _source.OnCompleted(continuation, state, token, flags);
+        }
     }
 
     private static async Task InvokeAndDrainAsyncSyscall(FiberTask task, KernelScheduler scheduler)

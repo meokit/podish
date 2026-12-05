@@ -945,6 +945,11 @@ public partial class KernelScheduler : IDisposable
         return CurrentTask;
     }
 
+    // Completion observers are lifetime bookkeeping rather than guest-task
+    // continuations. The scheduler-wide context remains deliverable even
+    // when the observed guest task is retiring.
+    internal SynchronizationContext AsyncSyscallCompletionContext => _synchronizationContext;
+
     private SynchronizationContext GetSynchronizationContextFor(FiberTask? task)
     {
         return task?.GetOrCreateSynchronizationContext() ?? _synchronizationContext;
