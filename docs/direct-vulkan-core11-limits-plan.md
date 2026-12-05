@@ -1972,3 +1972,17 @@ reflects each typed read/write member separately; graphics-stage
 SSBO reads/writes remain outside this shader profile. The
 native-clamped 1025 layout count remains for the prior sparse array
 regression, not a claim that a shader consumes every declared slot.
+
+The array follow-up verifies 96 aggregate combined sampler/image
+descriptors (48 real statically indexed array elements consumed in
+each graphics stage). The SPIRV-Tools-backed policy reflects the
+root binding, statically constant element, declared count, view
+type and stages; native layout/recording checks the declared extent
+and every bound slot, and actual sampled views retain their exact
+subresources. No dynamically indexed or escaping opaque pointer,
+runtime array, or separate opaque array path is enabled. The
+96-slot mesh uses real GPU-uploaded texels from 16 layers and
+three sampler modes, mapping each element to a distinct layer
+and texel combination per stage; 576 pixels and background
+oracle pass. A dynamically indexed shader and a 47-element layout
+for a 48-element shader reject in the direct probe.

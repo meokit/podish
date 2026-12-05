@@ -685,7 +685,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         foreach (var texture in pipeline.TextureSamples)
         {
-            if (!TryBoundDescriptor(d, c, pipeline, false, texture.Image, 1,
+            if (!TryBoundDescriptor(d, c, pipeline, false, texture.Image, texture.ImageCount,
                     texture.Sampler.HasValue ? 2u : 1u, texture.Stages, out var imageRef)) return false;
             ulong samplerToken = imageRef.B;
             if (texture.Sampler is { } samplerAddress)

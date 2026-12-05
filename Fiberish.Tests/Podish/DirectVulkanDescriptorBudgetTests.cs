@@ -45,7 +45,7 @@ public sealed class DirectVulkanDescriptorBudgetTests
         var profile = Profile(stageResources: 4);
         var budget = new DirectVulkanDescriptorBudget(profile);
         Assert.True(budget.Add(1, 3, 16));
-        Assert.True(budget.Add(0, 13, 16));
+        Assert.True(budget.Add(0, 45, 16));
         Assert.True(budget.FragmentColorsFit(1));
         Assert.False(budget.FragmentColorsFit(2));
         Assert.False(budget.Add(0, 1, 16));

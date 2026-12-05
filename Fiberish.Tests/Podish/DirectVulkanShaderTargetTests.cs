@@ -541,11 +541,19 @@ public sealed class DirectVulkanShaderTargetTests
         foreach (Match module in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
         {
             var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u").Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
-            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
             string fixture = module.Groups[1].Value;
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (fixture.Contains("unsafe"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
             bool separate = fixture.Contains("separate"), vertex = fixture.EndsWith("_vert");
             uint stage = vertex ? 1u : 16u;
-            int count = separate && vertex ? 0 : 16;
+            bool array = fixture.Contains("array");
+            int count = array ? 48 : separate && vertex ? 0 : 16;
             Assert.Equal(count, shader!.Samples.Length);
             Assert.Equal(count, shader.Samples.Select(s => s.Image).Distinct().Count());
             Assert.All(shader.Samples, s =>
@@ -553,11 +561,24 @@ public sealed class DirectVulkanShaderTargetTests
                 Assert.Equal(stage, s.Stages);
                 Assert.Equal(separate, s.Sampler.HasValue);
                 Assert.Equal(1u, s.ViewType);
+                Assert.Equal(array ? 48u : 1u, s.ImageCount);
             });
+            if (array) Assert.Equal(Enumerable.Range(0, 48).Select(i => (uint)i), shader.Samples.Select(s => s.Image.Element).Order());
             if (separate && !vertex) Assert.Equal(16, shader.Samples.Select(s => s.Sampler).Distinct().Count());
             ++accepted;
         }
-        Assert.Equal(4, accepted);
+        Assert.Equal(6, accepted);
+    }
+
+    [Fact]
+    public void MergedSamplerArrayReflectionKeepsMaximumDeclaredCount()
+    {
+        var address = new DirectVulkanShaderValidator.DescriptorAddress(0, 3, 1);
+        var merged = Assert.Single(DirectVulkanShaderValidator.MergeSamples(
+            [new(address, null, 1, 1, 4)], [new(address, null, 1, 16, 48)]));
+        Assert.Equal(48u, merged.ImageCount);
+        Assert.Equal(17u, merged.Stages);
+        Assert.Equal(address, merged.Image);
     }
 
     [Fact]

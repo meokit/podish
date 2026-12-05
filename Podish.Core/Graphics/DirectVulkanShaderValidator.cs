@@ -43,14 +43,14 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal readonly record struct StorageImageRequirement(DescriptorAddress Address, bool Global, bool Read, bool Write);
-    internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType, uint Stages);
+    internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType, uint Stages, uint ImageCount = 1);
     internal static SampleRequirement[] MergeSamples(ReadOnlySpan<SampleRequirement> vertex, ReadOnlySpan<SampleRequirement> fragment)
     {
         var merged = new Dictionary<(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType), SampleRequirement>();
         void Add(SampleRequirement sample)
         {
             var key = (sample.Image, sample.Sampler, sample.ViewType);
-            if (merged.TryGetValue(key, out var prior)) sample = sample with { Stages = sample.Stages | prior.Stages };
+            if (merged.TryGetValue(key, out var prior)) sample = sample with { Stages = sample.Stages | prior.Stages, ImageCount = Math.Max(sample.ImageCount, prior.ImageCount) };
             merged[key] = sample;
         }
         foreach (var sample in vertex) Add(sample);
@@ -311,8 +311,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly Dictionary<uint, (uint Root, uint Element, uint Block, uint Member, bool Writable, uint MemberType, DirectVulkanComputeIndex? Index)> _resourcePointers = [];
         private readonly Dictionary<(uint Root, uint Element, uint Member), uint> _resourceAccesses = [];
         private readonly Dictionary<uint, uint> _imageLoads = [];
-        private readonly Dictionary<uint, (uint Image, uint Sampler)> _sampledValues = [];
-        private readonly HashSet<(uint Image, uint Sampler)> _samples = [];
+        private readonly Dictionary<uint, (uint Root, uint Element)> _opaquePointers = [];
+        private readonly Dictionary<uint, (uint Image, uint Sampler, uint Element)> _sampledValues = [];
+        private readonly HashSet<(uint Image, uint Sampler, uint Element)> _samples = [];
+        private const uint CombinedArrayCap = 48;
         private uint _model = None, _entryId;
         private byte[]? _entry;
         private uint[]? _interface;
@@ -682,7 +684,15 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
         private bool OpaqueType(uint id) => _types[id].Kind is Op.TypeImage or Op.TypeSampler or Op.TypeSampledImage;
 
-        // Only direct vertex/fragment loads from scalar descriptor variables,
+        private bool CombinedArray(Type type, out uint count)
+        {
+            count = 0;
+            return type.Kind == Op.TypeArray && _types[type.A].Kind == Op.TypeSampledImage &&
+                _constants.TryGetValue(type.B, out count) && count is > 0 and <= CombinedArrayCap;
+        }
+
+        // Only direct vertex/fragment loads from scalar descriptor variables
+        // or constant elements of a one-dimensional combined sampler array,
         // optional pairing of separate image/sampler, and normalized
         // 2D/2D-array/cube implicit sampling, scalar explicit LOD or
         // dimension-matched explicit gradients. The
@@ -692,6 +702,17 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             ReadOnlySpan<ParsedOperand> operands)
         {
             bool opaqueResult = typeId != 0 && OpaqueType(typeId);
+            if (typeId != 0 && _types[typeId].Kind == Op.TypePointer && _types[typeId].B == UniformConstant)
+            {
+                if (_model is not (Vertex or Fragment) || op is not (Op.AccessChain or Op.InBoundsAccessChain) ||
+                    w.Length != 5 || _variables[w[3]] is not { TypeId: not 0, Storage: UniformConstant } variable)
+                    return false;
+                var array = _types[_types[variable.TypeId].A];
+                if (!CombinedArray(array, out uint count) || !_constants.TryGetValue(w[4], out uint element) ||
+                    element >= count || _types[typeId].A != array.A) return false;
+                _opaquePointers.Add(resultId, (w[3], element));
+                return true;
+            }
             if (MultiCompute && (opaqueResult || op is Op.ImageRead or Op.ImageWrite))
             {
                 if (op == Op.Load && opaqueResult && _storageImageTypes.Contains(typeId) && w.Length == 4 &&
@@ -719,10 +740,18 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 switch (op)
                 {
                     case Op.Load:
-                        if (!opaqueResult || w.Length != 4 || _variables[w[3]] is not { TypeId: not 0, Storage: UniformConstant } variable ||
+                        if (!opaqueResult || w.Length != 4) return false;
+                        if (_opaquePointers.TryGetValue(w[3], out var pointer))
+                        {
+                            if (_types[typeId].Kind != Op.TypeSampledImage ||
+                                _types[_valueTypes[w[3]]].A != typeId) return false;
+                            _sampledValues.Add(resultId, (pointer.Root, 0, pointer.Element));
+                            return true;
+                        }
+                        if (_variables[w[3]] is not { TypeId: not 0, Storage: UniformConstant } variable ||
                             _types[variable.TypeId].A != typeId) return false;
                         if (_types[typeId].Kind == Op.TypeSampledImage)
-                            _sampledValues.Add(resultId, (w[3], 0));
+                            _sampledValues.Add(resultId, (w[3], 0, 0));
                         else _imageLoads.Add(resultId, w[3]);
                         return true;
                     case Op.SampledImage:
@@ -730,7 +759,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             !_imageLoads.TryGetValue(w[3], out uint image) || !_imageLoads.TryGetValue(w[4], out uint sampler) ||
                             _types[_valueTypes[w[3]]].Kind != Op.TypeImage || _types[_valueTypes[w[4]]].Kind != Op.TypeSampler ||
                             _types[typeId].A != _valueTypes[w[3]]) return false;
-                        _sampledValues.Add(resultId, (image, sampler));
+                        _sampledValues.Add(resultId, (image, sampler, 0));
                         return true;
                     case Op.ImageSampleImplicitLod:
                     case Op.ImageSampleExplicitLod:
@@ -748,7 +777,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         if (FloatInterfaceComponents(_valueTypes[w[4]]) != (viewType == 1 ? 2u : 3u) ||
                             explicitLod && !ExplicitSampleOperands(w, viewType)) return false;
                         _samples.Add(sample);
-                        return _samples.Count <= 16;
+                        return _samples.Count <= CombinedArrayCap;
                     default: return false;
                 }
             }
@@ -757,7 +786,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (operand.Kind != 1 || operand.WordCount != 1) continue;
                 uint id = w[operand.Offset];
                 if (_variables[id] is { TypeId: not 0, Storage: UniformConstant } ||
-                    OpaqueType(_valueTypes[id])) return false;
+                    _opaquePointers.ContainsKey(id) || OpaqueType(_valueTypes[id])) return false;
             }
             return true;
         }
@@ -808,7 +837,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             if (!_constants.TryGetValue(w[i], out uint member) || member >= t.Members!.Length) return false;
                             pointee = t.Members[member]; break;
                         case Op.TypeArray:
-                            if (DescriptorArray(t, out uint descriptors))
+                            if (DescriptorArray(t, out uint descriptors) || CombinedArray(t, out descriptors))
                             {
                                 if (!_constants.TryGetValue(w[i], out uint element) || element >= descriptors) return false;
                             }
@@ -914,7 +943,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (w.Length > 18) return false;
                     _types[resultId] = new Type(Op.TypeStruct, 0, 0, w[2..].ToArray()); return true;
                 case Op.TypePointer:
-                    if (!Storage(w[2]) || (w[2] == UniformConstant) != OpaqueType(w[3])) return false;
+                    if (!Storage(w[2]) || (w[2] == UniformConstant) != (OpaqueType(w[3]) || CombinedArray(_types[w[3]], out _))) return false;
                     _types[resultId] = new Type(Op.TypePointer, w[3], w[2]); return true;
                 case Op.TypeImage:
                     // float, 2D, 2D array or non-array cube, non-depth, single sample,
@@ -1260,7 +1289,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             for (uint id = 1; id < _types.Length; id++)
             {
                 var t = _types[id];
-                if (t.Kind is Op.TypeArray or Op.TypeStruct && StorageBytes(id) == 0) return null;
+                if (t.Kind is Op.TypeArray or Op.TypeStruct && StorageBytes(id) == 0 && !CombinedArray(t, out _)) return null;
             }
             int storage = 0, positions = 0, vertexBuiltins = 0;
             var inputs = new List<InterfaceVariable>();
@@ -1269,12 +1298,12 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             var uniforms = new List<UniformRequirement>();
             var storages = new List<StorageRequirement>();
             var storageImages = new List<StorageImageRequirement>();
-            var opaqueAddresses = new Dictionary<uint, DescriptorAddress>();
+            var opaqueAddresses = new Dictionary<uint, (DescriptorAddress Address, uint Count, uint ValueType)>();
             var resources = new HashSet<DescriptorAddress>();
             var declaredBindings = new HashSet<(uint Set, uint Binding)>();
-            const int storageCap = 25, opaqueCap = 32; // sixteen separate image + sampler pairs
+            const int storageCap = 25, opaqueCap = 96; // at most 48 image + sampler pairs
             const int bindingCap = (int)DirectVulkanPhysicalProfile.UniformDescriptorCap + storageCap + opaqueCap;
-            int storageResources = 0, opaqueResources = 0;
+            int storageResources = 0; uint opaqueResources = 0;
             bool storageWrites = false;
             uint pushBytes = 0, pushMask = 0;
             for (uint id = 1; id < _variables.Length; id++)
@@ -1285,13 +1314,19 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (pointer.Kind != Op.TypePointer || pointer.B != variable.Storage) return null;
                 if (variable.Storage == UniformConstant)
                 {
-                    if ((_model is not (Vertex or Fragment) && !(MultiCompute && _storageImageTypes.Contains(pointer.A))) || !OpaqueType(pointer.A) ||
+                    uint opaqueType = pointer.A, opaqueCount = 1;
+                    if (CombinedArray(_types[opaqueType], out uint arrayCount))
+                    {
+                        opaqueCount = arrayCount;
+                        opaqueType = _types[opaqueType].A;
+                    }
+                    if ((_model is not (Vertex or Fragment) && !(MultiCompute && opaqueCount == 1 && _storageImageTypes.Contains(opaqueType))) || !OpaqueType(opaqueType) ||
                         !_descriptorSets.TryGetValue(id, out uint sampleSet) || sampleSet >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
                         !_bindings.TryGetValue(id, out uint sampleBinding) || sampleBinding >= 32 ||
                         declaredBindings.Count >= bindingCap || !declaredBindings.Add((sampleSet, sampleBinding))) return null;
                     var address = new DescriptorAddress(sampleSet, sampleBinding, 0);
-                    if ((MultiCompute ? ++storageResources > storageCap : ++opaqueResources > opaqueCap) ||
-                        !resources.Add(address)) return null;
+                    if (!resources.Add(address)) return null;
+                    if (MultiCompute ? ++storageResources > storageCap : (opaqueResources += opaqueCount) > opaqueCap) return null;
                     if (MultiCompute)
                     {
                         if (!_storageImageAccesses.TryGetValue(id, out var access) ||
@@ -1299,7 +1334,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         storageImages.Add(new(address, access.Global, access.Read, access.Write));
                         storageWrites |= access.Write;
                     }
-                    else opaqueAddresses.Add(id, address);
+                    else opaqueAddresses.Add(id, (address, opaqueCount, opaqueType));
                     continue;
                 }
                 if (DescriptorArray(_types[pointer.A], out _) && variable.Storage is not (Uniform or StorageBuffer)) return null;
@@ -1467,17 +1502,17 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             var usedOpaque = new HashSet<uint>();
             foreach (var sample in _samples)
             {
-                if (!opaqueAddresses.TryGetValue(sample.Image, out var image)) return null;
+                if (!opaqueAddresses.TryGetValue(sample.Image, out var image) || sample.Element >= image.Count) return null;
                 usedOpaque.Add(sample.Image);
                 DescriptorAddress? sampler = null;
                 if (sample.Sampler != 0)
                 {
                     if (!opaqueAddresses.TryGetValue(sample.Sampler, out var address)) return null;
-                    usedOpaque.Add(sample.Sampler); sampler = address;
+                    usedOpaque.Add(sample.Sampler); sampler = address.Address;
                 }
-                uint imageType = _types[_variables[sample.Image].TypeId].A;
+                uint imageType = image.ValueType;
                 if (_types[imageType].Kind == Op.TypeSampledImage) imageType = _types[imageType].A;
-                samples.Add(new SampleRequirement(image, sampler, _types[imageType].B, _model == Vertex ? 1u : 16u));
+                samples.Add(new SampleRequirement(image.Address with { Element = sample.Element }, sampler, _types[imageType].B, _model == Vertex ? 1u : 16u, image.Count));
             }
             if (usedOpaque.Count != opaqueAddresses.Count || storageImages.Count != _storageImageAccesses.Count ||
                 _nonWritableImages.Count + _nonReadableImages.Count != storageImages.Count) return null;
