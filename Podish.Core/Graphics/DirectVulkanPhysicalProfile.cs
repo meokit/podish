@@ -22,6 +22,7 @@ internal sealed class DirectVulkanPhysicalProfile
         FramebufferWidth, FramebufferHeight, ViewportWidth, ViewportHeight, PushBytes, DescriptorSlots, DescriptorSets, ColorAttachments, FramebufferLayers, TexelElements, UniformRange, StorageRange;
     internal readonly uint VertexAttributes, VertexBindings, VertexStride, VertexAttributeOffset, MaxDrawIndex, VertexOutputComponents, FragmentInputComponents;
     internal readonly ulong AllocationBytes, BufferBytes;
+    internal readonly bool NativePointOne, NativeLineOne;
     internal uint NativeApi => U32(_nativeProperties, 0);
     internal ReadOnlySpan<byte> NativeProperties => _nativeProperties;
     internal ReadOnlySpan<byte> GuestProperties => _guestProperties;
@@ -61,12 +62,31 @@ internal sealed class DirectVulkanPhysicalProfile
         MaxDrawIndex = Clamp(556, VertexElementsCap - 1);
         VertexOutputComponents = Clamp(440, VaryingComponentCap);
         FragmentInputComponents = Clamp(496, VaryingComponentCap);
+        NativePointOne = UnitRange(properties, 740);
+        NativeLineOne = UnitRange(properties, 748);
+        if (NativePointOne) ClampUnitRange(740);
+        if (NativeLineOne) ClampUnitRange(748);
         Clamp(572, 1); // maxViewports
         FramebufferLayers = Clamp(668, ArrayLayers); // ordinary framebuffer layers (not multiview view count)
         ColorAttachments = Math.Min(ColorAttachmentCap, Math.Min(U32(properties, 688), Math.Min(U32(properties, 500), U32(properties, 508))));
         Clamp(688, ColorAttachments); // maxColorAttachments
         Clamp(500, ColorAttachments); // maxFragmentOutputAttachments
         BinaryPrimitives.WriteUInt32LittleEndian(_guestProperties, 1u << 22); // guest 1.0
+    }
+
+    private static bool UnitRange(ReadOnlySpan<byte> properties, int offset)
+    {
+        float min = BitConverter.UInt32BitsToSingle(U32(properties, offset)),
+            max = BitConverter.UInt32BitsToSingle(U32(properties, offset + 4));
+        return float.IsFinite(min) && float.IsFinite(max) && min <= 1 && max >= 1;
+    }
+
+    private void ClampUnitRange(int offset)
+    {
+        // largePoints/wideLines are not enabled in the guest base feature
+        // policy. Only the verified core size/width one is exposed.
+        BinaryPrimitives.WriteUInt32LittleEndian(_guestProperties.AsSpan(offset), 0x3f800000);
+        BinaryPrimitives.WriteUInt32LittleEndian(_guestProperties.AsSpan(offset + 4), 0x3f800000);
     }
 
     private static uint U32(ReadOnlySpan<byte> data, int offset) => BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);

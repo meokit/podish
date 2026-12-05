@@ -21,6 +21,8 @@ public sealed class DirectVulkanPhysicalProfileTests
         foreach (int offset in new[] {300, 576, 580, 660, 664}) Put(properties, offset, nativeSide);
         Put(properties, 424, 32); Put(properties, 428, 32); Put(properties, 432, 2047); Put(properties, 436, 2048); Put(properties, 556, uint.MaxValue); Put(properties, 440, 128); Put(properties, 496, 128);
         Put(properties, 360, 32); Put(properties, 500, fragmentOutputs); Put(properties, 508, combinedOutputs); Put(properties, 688, colors); Put(properties, 312, nativeLayers); Put(properties, 668, framebufferLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
+        Put(properties, 740, 0x3f800000); Put(properties, 744, BitConverter.SingleToUInt32Bits(511));
+        Put(properties, 748, 0x3f800000); Put(properties, 752, 0x3f800000);
         Put(properties, 316, uint.MaxValue); Put(properties, 320, uint.MaxValue); Put(properties, 324, uint.MaxValue);
         Put(memory, 0, 1); Put(memory, 4, 7); Put(memory, 260, 1);
         BinaryPrimitives.WriteUInt64LittleEndian(memory[264..], heapSize);
@@ -33,6 +35,9 @@ public sealed class DirectVulkanPhysicalProfileTests
     public void HigherNativeLimitsDoNotRaiseDefaultGuestLimits()
     {
         var profile = Profile();
+        Assert.True(profile.NativePointOne && profile.NativeLineOne);
+        Assert.Equal(0x3f800000u, Get(profile.GuestProperties, 744));
+        Assert.Equal(0x3f800000u, Get(profile.GuestProperties, 752));
         Assert.Equal(4096u, profile.NativeAllocationCount);
         Assert.Equal(2048u, profile.AllocationCount);
         Assert.Equal(2048u, profile.ImageSide);

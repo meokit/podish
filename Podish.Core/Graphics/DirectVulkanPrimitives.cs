@@ -4,13 +4,23 @@ namespace Podish.Core.Graphics;
 // reviewed complete primitive domains; no geometry/tessellation adjacency.
 internal static class DirectVulkanPrimitives
 {
-    internal const uint TriangleList = 3, TriangleStrip = 4, TriangleFan = 5;
+    internal const uint PointList = 0, LineList = 1, LineStrip = 2, TriangleList = 3, TriangleStrip = 4, TriangleFan = 5;
 
-    internal static bool Supported(uint topology, bool nativeTriangleFan) =>
-        topology is TriangleList or TriangleStrip || topology == TriangleFan && nativeTriangleFan;
+    internal static bool Supported(uint topology, bool nativeTriangleFan, bool nativeLineOne = false, bool nativePointOne = false) =>
+        topology switch
+        {
+            PointList => nativePointOne,
+            LineList or LineStrip => nativeLineOne,
+            TriangleList or TriangleStrip => true,
+            TriangleFan => nativeTriangleFan,
+            _ => false
+        };
 
     internal static bool ValidCount(uint topology, uint count) => topology switch
     {
+        PointList => count >= 1,
+        LineList => count >= 2 && count % 2 == 0,
+        LineStrip => count >= 2,
         TriangleList => count >= 3 && count % 3 == 0,
         TriangleStrip or TriangleFan => count >= 3,
         _ => false

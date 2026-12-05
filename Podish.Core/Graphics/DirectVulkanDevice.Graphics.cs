@@ -273,6 +273,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 drawParameters: (d.Extensions & GuestExtension.ShaderDrawParameters) != 0,
                 shaderViewportIndexLayer: (d.Extensions & GuestExtension.ShaderViewportIndexLayer) != 0);
             if (rc != Success || shader == null) return rc == Success ? FeatureNotPresent : rc;
+            if (shader.PointSizeOne && !d.Profile.NativePointOne) return FeatureNotPresent;
             if (shader.LayerIndex is uint layer && layer >= d.Profile.FramebufferLayers) return FeatureNotPresent;
             if (shader.Stage == 1 && (!DirectVulkanShaderValidator.InterfaceFits(shader.Outputs, d.Profile.VertexOutputComponents) ||
                     shader.Inputs.Any(input => input.Location >= d.Profile.VertexAttributes)) ||
@@ -603,7 +604,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                     (U32(properties, 20) & passSamples) == 0)) return FormatNotSupported;
         }
         if (!ReadStage(d, task, stages[..48], 1, out var vertexName, out var vertexShader) || !ReadStage(d, task, stages[48..], 16, out var fragmentName, out var fragmentShader) ||
-            !CreateHeader(assembly, 20) || !DirectVulkanPrimitives.Supported(U32(assembly, 20), d.NativeTriangleFan) || U32(assembly, 24) != 0 ||
+            !CreateHeader(assembly, 20) || !DirectVulkanPrimitives.Supported(U32(assembly, 20), d.NativeTriangleFan, d.Profile.NativeLineOne, d.Profile.NativePointOne) || U32(assembly, 24) != 0 ||
             !CreateHeader(viewport, 22) || U32(viewport, 20) != 1 || U32(viewport, 32) != 1 ||
             !CreateHeader(raster, 23) || U32(raster, 20) != 0 || U32(raster, 24) != 0 || U32(raster, 28) != 0 ||
             U32(raster, 32) != 0 || U32(raster, 36) > 1 || U32(raster, 40) > 1 || F32(raster, 56) != 1 ||
@@ -619,6 +620,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             return InitializationFailed;
         if (passViewMask != 0 && vertexLayout is { HasInstanceRate: true }) return FeatureNotPresent;
         if (topology != DirectVulkanPrimitives.TriangleList && vertexLayout == null) return FeatureNotPresent;
+        if (topology <= DirectVulkanPrimitives.LineStrip &&
+            (passSamples != 1 || passViewMask != 0 || vertexShader.LayerIndex != null ||
+             topology == DirectVulkanPrimitives.PointList && !vertexShader.PointSizeOne)) return FeatureNotPresent;
         if (!CompatiblePush(layout, fragmentShader!.PushBytes, 16) ||
             fragmentShader.FragmentOutputMask != (1u << (int)colorCount) - 1) return InitializationFailed;
         var uniform = fragmentShader.Uniforms;

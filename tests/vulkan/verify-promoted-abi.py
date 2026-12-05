@@ -54,6 +54,8 @@ for name, member, offset in [
     ("VkPhysicalDeviceProperties", "limits.maxVertexInputAttributeOffset", 432),
     ("VkPhysicalDeviceProperties", "limits.maxVertexInputBindingStride", 436),
     ("VkPhysicalDeviceProperties", "limits.maxDrawIndexedIndexValue", 556),
+    ("VkPhysicalDeviceProperties", "limits.pointSizeRange", 740),
+    ("VkPhysicalDeviceProperties", "limits.lineWidthRange", 748),
     ("VkPhysicalDeviceProperties", "limits.maxVertexOutputComponents", 440),
     ("VkPhysicalDeviceProperties", "limits.maxFragmentInputComponents", 496),
     ("VkPhysicalDeviceProperties", "limits.maxComputeWorkGroupCount", 516),

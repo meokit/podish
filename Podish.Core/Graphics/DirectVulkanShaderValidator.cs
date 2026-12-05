@@ -24,7 +24,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler);
     internal readonly record struct InterfaceVariable(uint Location, uint Components);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false, bool PointSizeOne = false);
 
     internal static bool VaryingsCompatible(ReadOnlySpan<InterfaceVariable> vertex, ReadOnlySpan<InterfaceVariable> fragment)
     {
@@ -262,7 +262,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private int _instructions, _functionCount, _labelCount;
         private readonly Dictionary<uint, uint> _layerOutputStores = [];
         private uint? _layerIndex;
-        private bool _writesViewportIndex;
+        private bool _writesViewportIndex, _pointSizeOne;
+        private readonly HashSet<uint> _pointSizePointers = [];
 
 
         private bool Storage(uint value) => value is UniformConstant or Input or Uniform or Output or Private or Function or PushConstant || storageClass && value == StorageBuffer;
@@ -270,19 +271,37 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             MemoryMarshal.AsBytes(words).StartsWith(expected) &&
             MemoryMarshal.AsBytes(words)[expected.Length..].IndexOfAnyExcept((byte)0) < 0;
 
-        private bool PositionOnlyBlockAccess(Op op, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
+        private bool WritePointSizeOne(Op op, uint id, ReadOnlySpan<uint> w)
+        {
+            if (_model != Vertex || _pointSizeOne || op != Op.Store || w.Length != 3 || w[1] != id ||
+                !_floatConstants.TryGetValue(w[2], out float size) || size != 1f) return false;
+            _pointSizeOne = true;
+            return true;
+        }
+
+        private bool PositionOnlyBlockAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
         {
             // gl_PerVertex can declare optional PointSize/ClipDistance/
             // CullDistance even when the associated features are disabled.
-            // Only a direct access chain to the Position member is allowed;
+            // Only Position or an explicit constant-one PointSize store is allowed;
             // copying/loading or aliasing the entire output block is not.
             // The official parser identifies actual ID operands (not literals).
             foreach (var operand in operands)
             {
                 if (operand.Kind != 1 || operand.WordCount != 1) continue; // SPV_OPERAND_TYPE_ID
                 uint id = w[operand.Offset];
+                if (_pointSizePointers.Contains(id))
+                {
+                    if (!WritePointSizeOne(op, id, w)) return false;
+                    continue;
+                }
                 var variable = _variables[id];
                 if (variable.TypeId == 0 || variable.Storage != Output) continue;
+                if (_decorations.TryGetValue(id, out var point) && point.Kind == BuiltIn && point.Value == PointSize)
+                {
+                    if (!WritePointSizeOne(op, id, w)) return false;
+                    continue;
+                }
                 if (_decorations.TryGetValue(id, out var output) && output.Kind == BuiltIn && output.Value is Layer or ViewportIndex)
                 {
                     // Direct constant stores only; no pointer aliasing or conditional
@@ -297,8 +316,15 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (_types[pointee].Kind != Op.TypeStruct) continue;
                 if (op is not (Op.AccessChain or Op.InBoundsAccessChain) || w.Length < 5 || w[3] != id ||
                     !_constants.TryGetValue(w[4], out uint member) ||
-                    !_memberBuiltIns.TryGetValue((pointee, member), out uint builtin) || builtin != Position)
+                    !_memberBuiltIns.TryGetValue((pointee, member), out uint builtin))
                     return false;
+                if (builtin == PointSize)
+                {
+                    if (_model != Vertex || w.Length != 5 || _types[typeId].Kind != Op.TypePointer ||
+                        _types[typeId].B != Output || !Float32(_types[typeId].A) ||
+                        !_pointSizePointers.Add(resultId)) return false;
+                }
+                else if (builtin != Position) return false;
             }
             return true;
         }
@@ -526,7 +552,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
         internal bool Visit(ushort opcode, uint typeId, uint resultId, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
         {
-            if (++_instructions > 4096 || (_insideFunction && (!PositionOnlyBlockAccess((Op)opcode, w, operands) ||
+            if (++_instructions > 4096 || (_insideFunction && (!PositionOnlyBlockAccess((Op)opcode, typeId, resultId, w, operands) ||
                 !UserInterfaceAccess((Op)opcode, typeId, resultId, w, operands) || !UniformAccess((Op)opcode, typeId, resultId, w, operands) || !SampleAccess((Op)opcode, typeId, resultId, w, operands) || !BoundedAggregateAccess((Op)opcode, w)))) return false;
             if (resultId != 0 && typeId != 0) _valueTypes[resultId] = typeId;
             if ((Op)opcode == Op.Load && w.Length == 4 && Int32(typeId) &&
@@ -783,6 +809,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     }
                     return true;
                 }
+                if (d.Kind == BuiltIn && d.Value == PointSize) return _pointSizeOne && Float32(pointee);
                 if (d.Kind != BuiltIn || d.Value != Position || !Float4(pointee)) return false;
                 positions++; return true;
             }
@@ -1013,10 +1040,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             // excludes VertexIndex (the separate procedural profile has a fixed
             // three-vertex proof). InstanceIndex is a value; aggregate accesses
             // using its old zero bound still require firstInstance=0,count=1.
+            if (_pointSizeOne && (_functionCount != 1 || _labelCount != 1)) return null;
             if (inputs.Count != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs != 0 && (fragmentOutputs & (fragmentOutputs + 1)) == 0 ||
                 _model == Compute && storageWrites
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), outputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex) : null;
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), outputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex, _pointSizeOne) : null;
         }
     }
 }

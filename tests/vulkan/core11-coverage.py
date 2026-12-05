@@ -177,13 +177,18 @@ def render():
         'Unknown minimum/implemented semantics remain blockers, even if the guest currently copies a native value.',
         '', '| Field | Host snapshot | Guest audit |', '|---|---:|---|']
     known = {n.removeprefix('limits.'): (m, g) for n, m, g, _ in LIMITS if n.startswith('limits.')}
+    raster_audit = {
+        'pointSizeRange': '1, 1: native unit point size, largePoints disabled',
+        'lineWidthRange': '1, 1: native unit line width, wideLines disabled',
+        'strictLines': 'native non-strict line behavior retained; unit line pixel domain verified',
+    }
     for member in VULKAN_INVENTORY['structures']['VkPhysicalDeviceLimits']['members']:
         field = member['name']
         values = [(k, v) for k, v in HOST.items() if k == 'limits.' + field or k.startswith('limits.' + field + '[')]
         assert values, f'Missing native measurement for {field}'
         measurements = ', '.join(v for _, v in values)
         audit = (f'minimum {known[field][0]}, implemented cap {known[field][1]}' if field in known
-                 else 'UNVERIFIED: native value is not evidence of guest support')
+                 else raster_audit.get(field, 'UNVERIFIED: native value is not evidence of guest support'))
         out.append(f'| {field} | {measurements} | {audit} |')
     out += ['', '## Complete 1.1 aggregate property inventory', '',
         '| Field | Host snapshot | Guest disposition |', '|---|---:|---|']

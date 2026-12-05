@@ -986,3 +986,26 @@ non-indexed triangle strip and indexed fan fixtures each render the
 same four-vertex quad, validating all 576 interpolated foreground
 and 448 background pixels on native token, stock Android SMP, and
 1.1-ceiling HAL. No new guest feature/version or budget is exposed.
+
+### Core unit-width lines and unit-size points
+
+The ordinary attribute pipeline now supports core line list/strip
+and point list with native unit line/point capability (the actual
+limit ranges must contain one). The guest advertises only range
+[1,1] for these operations; wideLines and largePoints remain
+disabled. Line rasterization retains the native default/non-strict
+behavior. Point-list pipelines require reflected explicit PointSize=1
+from the validated vertex module. Both standalone and gl_PerVertex
+member forms are constrained to a direct constant-one store with
+a single entry block; no larger or dynamic point size, pointer
+escape, geometry feature, point coordinate, MSAA or multiview
+small-primitive pipeline is introduced.
+
+Real Bionic line list draws two horizontal unit-width segments;
+indexed line strip draws a connected horizontal/vertical shape.
+Every interior pixel and the complete outside region are checked,
+allowing only the native non-strict endpoint convention. A real
+point-list fixture draws four exact single-pixel points and
+verifies the remaining 1020 pixels. Stock SMP, token and native
+1.1-ceiling HAL pass. The previous rejected point-size fixture
+now explicitly requests unsupported size two.

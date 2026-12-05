@@ -328,11 +328,11 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxCullDistances | 8 | UNVERIFIED: native value is not evidence of guest support |
 | maxCombinedClipAndCullDistances | 8 | UNVERIFIED: native value is not evidence of guest support |
 | discreteQueuePriorities | 2 | UNVERIFIED: native value is not evidence of guest support |
-| pointSizeRange | 1, 511 | UNVERIFIED: native value is not evidence of guest support |
-| lineWidthRange | 1, 1 | UNVERIFIED: native value is not evidence of guest support |
+| pointSizeRange | 1, 511 | 1, 1: native unit point size, largePoints disabled |
+| lineWidthRange | 1, 1 | 1, 1: native unit line width, wideLines disabled |
 | pointSizeGranularity | 0.0625 | UNVERIFIED: native value is not evidence of guest support |
 | lineWidthGranularity | 0 | UNVERIFIED: native value is not evidence of guest support |
-| strictLines | 0 | UNVERIFIED: native value is not evidence of guest support |
+| strictLines | 0 | native non-strict line behavior retained; unit line pixel domain verified |
 | standardSampleLocations | 1 | UNVERIFIED: native value is not evidence of guest support |
 | optimalBufferCopyOffsetAlignment | 1 | UNVERIFIED: native value is not evidence of guest support |
 | optimalBufferCopyRowPitchAlignment | 1 | UNVERIFIED: native value is not evidence of guest support |

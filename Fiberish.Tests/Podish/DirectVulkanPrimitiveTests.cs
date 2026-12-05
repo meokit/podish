@@ -12,10 +12,21 @@ public sealed class DirectVulkanPrimitiveTests
         Assert.True(DirectVulkanPrimitives.Supported(4, false));
         Assert.False(DirectVulkanPrimitives.Supported(5, false));
         Assert.True(DirectVulkanPrimitives.Supported(5, true));
-        Assert.False(DirectVulkanPrimitives.Supported(6, true)); // adjacency is not enabled
+        Assert.False(DirectVulkanPrimitives.Supported(6, true));
+        Assert.False(DirectVulkanPrimitives.Supported(0, true));
+        Assert.False(DirectVulkanPrimitives.Supported(1, true));
+        Assert.True(DirectVulkanPrimitives.Supported(0, true, true, true));
+        Assert.True(DirectVulkanPrimitives.Supported(1, true, true, true));
+        Assert.True(DirectVulkanPrimitives.Supported(2, true, true, true)); // adjacency is not enabled
     }
 
     [Theory]
+    [InlineData(0u, 1u, true)]
+    [InlineData(0u, 0u, false)]
+    [InlineData(1u, 4u, true)]
+    [InlineData(1u, 3u, false)]
+    [InlineData(2u, 3u, true)]
+    [InlineData(2u, 1u, false)]
     [InlineData(3u, 3u, true)]
     [InlineData(3u, 4u, false)]
     [InlineData(3u, 6u, true)]

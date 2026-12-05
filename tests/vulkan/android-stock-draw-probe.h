@@ -5,6 +5,7 @@
 #include "shaders/mip-chain-spirv.h"
 #include "shaders/multi-vertex-spirv.h"
 #include "shaders/packed-mesh-spirv.h"
+#include "shaders/primitive-position-spirv.h"
 #include "shaders/relaxed-block-spirv.h"
 #include "shaders/sample-texture-spirv.h"
 #include "shaders/triangle-spirv.h"
@@ -83,7 +84,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int multiDraw = viewportMode >= 20 && viewportMode <= 22, sharedIndices = viewportMode >= 21;
     const unsigned drawCount = viewportMode == 22 ? 4 : multiDraw ? 2 : 1;
     const int strip = viewportMode == 26, fan = viewportMode == 27, triangleTopology = strip || fan;
-    const int mesh = viewportMode >= 16, meshIndexed = viewportMode >= 17 && viewportMode != 25 && !strip;
+    const int lineList = viewportMode == 28, lineStrip = viewportMode == 29, point = viewportMode == 30,
+              smallPrimitive = lineList || lineStrip || point;
+    const int mesh = viewportMode >= 16,
+              meshIndexed = viewportMode >= 17 && viewportMode != 25 && !strip && !lineList && !point;
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
     const int chain = viewportMode >= 11 && viewportMode <= 15;
@@ -715,6 +719,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             meshAttrs[1] = (VkVertexInputAttributeDescription){1, 2, VK_FORMAT_R32G32_SFLOAT, 0};
             meshAttrs[2] = (VkVertexInputAttributeDescription){2, 2, VK_FORMAT_R8G8B8A8_UNORM, 8};
         }
+        if (smallPrimitive) {
+            bindingCount = 1;
+            attrCount = 1;
+            meshBindings[0] = (VkVertexInputBindingDescription){0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
+            meshAttrs[0] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32_SFLOAT, 4};
+        }
         for (unsigned i = 0; i < attrCount; i++) {
             VkFormatProperties fp;
             vkGetPhysicalDeviceFormatProperties(physical, meshAttrs[i].format, &fp);
@@ -787,7 +797,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         const uint16_t normalizedUV[2] = {32768, 16384};
         const uint8_t normalizedColor[4] = {64, 128, 192, 224};
         const int8_t normalizedNormal[4] = {-64, 127, 127, 127};
-        if (instanced) {
+        if (smallPrimitive) {
+            const float linePixels[4][2] = {{4.5f, 8.5f}, {27.5f, 8.5f}, {4.5f, 23.5f}, {27.5f, 23.5f}};
+            const float stripPixels[3][2] = {{8.5f, 8.5f}, {23.5f, 8.5f}, {23.5f, 23.5f}};
+            const float pointPixels[4][2] = {{5.5f, 5.5f}, {26.5f, 5.5f}, {5.5f, 26.5f}, {26.5f, 26.5f}};
+            for (unsigned i = 0; i < (lineStrip ? 3u : 4u); i++) {
+                const float* xy = lineStrip ? stripPixels[i] : point ? pointPixels[i] : linePixels[i];
+                float pos[2] = {xy[0] / 16 - 1, xy[1] / 16 - 1};
+                memcpy((uint8_t*)meshMaps[0] + meshOffsets[0] + (2 + i) * 32 + 4, pos, 8);
+            }
+        } else if (instanced) {
             // Per-vertex stream uses slots 2..5 (indexed) or 2..7
             // (non-indexed); instance records use slots 2..4.
             const float base[4][2] = {{-.25f, -.5f}, {.25f, -.5f}, {-.25f, .5f}, {.25f, .5f}};
@@ -850,6 +869,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                                   .topology = strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
                                                               : fan ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN
                                                                     : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    if (smallPrimitive)
+        asi.topology = point       ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                       : lineStrip ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP
+                                   : VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
     VkViewport viewport = {.width = side, .height = side, .maxDepth = 1};
     if (negativeViewport) {
         viewport.y = side;
@@ -895,6 +918,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = instanced_mesh_vert;
         sm.codeSize = sizeof(instanced_mesh_vert);
     }
+    if (smallPrimitive) {
+        sm.pCode = point ? primitive_point_vert : primitive_line_vert;
+        sm.codeSize = point ? sizeof(primitive_point_vert) : sizeof(primitive_line_vert);
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.codeSize = relaxed ? sizeof(relaxed_frag) : sizeof(triangle_frag);
     sm.pCode = relaxed ? relaxed_frag : triangle_frag;
@@ -921,6 +948,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     if (packed || instanced) {
         sm.codeSize = sizeof(packed_mesh_frag);
         sm.pCode = packed_mesh_frag;
+    }
+    if (smallPrimitive) {
+        sm.pCode = triangle_frag;
+        sm.codeSize = sizeof(triangle_frag);
     }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
@@ -956,7 +987,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) == VK_SUCCESS);
     VkPipeline checkPipeline = pipeline;
 #ifdef PODISH_VK_DIRECT_PROMOTED
-    if (varying && !uvTexture && !packed && !instanced) {
+    if (varying && !uvTexture && !packed && !instanced && !smallPrimitive) {
         VkShaderModule valid = stages[1].module, other = VK_NULL_HANDLE;
         sm.pCode = varying_mismatch_frag;
         sm.codeSize = sizeof(varying_mismatch_frag);
@@ -1115,7 +1146,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         if (meshIndexed) {
             // Partial binding calls at nonzero firstBinding; both required
             // streams must survive the firstBinding update.
-            if (drawCount == 4) {
+            if (smallPrimitive)
+                vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
+            else if (drawCount == 4) {
                 VkBuffer streams[3] = {meshBuffers[0], meshBuffers[0], meshBuffers[2]};
                 VkDeviceSize offsets[3] = {meshOffsets[0], meshOffsets[0], meshOffsets[2]};
                 vkCmdBindVertexBuffers(cmd, 0, 3, streams, offsets);
@@ -1124,7 +1157,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
             }
             vkCmdBindIndexBuffer(cmd, meshIndex, meshIndexOffset, VK_INDEX_TYPE_UINT16);
-            vkCmdDrawIndexed(cmd, fan ? 4 : varying ? 6 : 3, instanced ? 3 : 1, 1, -1, instanced ? 2 : 0);
+            vkCmdDrawIndexed(cmd,
+                             lineStrip ? 3
+                             : fan     ? 4
+                             : varying ? 6
+                                       : 3,
+                             instanced ? 3 : 1, 1, -1, instanced ? 2 : 0);
             for (unsigned draw = 1; draw < drawCount; draw++) {
                 // Rebind both streams and their offsets. One variant reuses
                 // the same index payload; the other uses a distinct range.
@@ -1144,7 +1182,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 vkCmdDrawIndexed(cmd, 6, 1, 1, sharedIndices ? -1 : 0, 0);
             }
         } else {
-            if (instanced || strip) {
+            if (smallPrimitive) {
+                vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
+                vkCmdDraw(cmd, 4, 1, 2, 0);
+            } else if (instanced || strip) {
                 vkCmdBindVertexBuffers(cmd, 2, 1, &meshBuffers[2], &meshOffsets[2]);
                 vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
                 if (strip)
@@ -1186,7 +1227,30 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         unsigned red = 0, topRed = 0;
         const uint32_t* pixels = map;
-        if (instanced) {
+        if (smallPrimitive) {
+            unsigned actual = 0;
+            for (unsigned y = 0; y < side; y++)
+                for (unsigned x = 0; x < side; x++) {
+                    uint32_t pixel = pixels[y * side + x];
+                    CHECK(pixel == 0xff0000ffu || pixel == 0xffff0000u);
+                    int allowed = 0, required = 0;
+                    if (point)
+                        allowed = required = (x == 5 || x == 26) && (y == 5 || y == 26);
+                    else if (lineList) {
+                        allowed = (y == 8 || y == 23) && x >= 4 && x <= 27;
+                        required = (y == 8 || y == 23) && x >= 5 && x <= 26;
+                    } else {
+                        allowed = (y == 8 && x >= 8 && x <= 23) || (x == 23 && y >= 8 && y <= 23);
+                        required = (y == 8 && x >= 9 && x <= 22) || (x == 23 && y >= 9 && y <= 22);
+                    }
+                    if (pixel == 0xff0000ffu) {
+                        CHECK(allowed);
+                        actual++;
+                    } else
+                        CHECK(!required);
+                }
+            CHECK(point ? actual == 4 : lineList ? actual >= 44 && actual <= 48 : actual >= 28 && actual <= 31);
+        } else if (instanced) {
             unsigned counts[3] = {0}, outside = 0;
             for (unsigned y = 0; y < side; y++)
                 for (unsigned x = 0; x < side; x++) {
@@ -1357,7 +1421,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
-    if (triangleTopology)
+    if (smallPrimitive)
+        line(point      ? "PASS: native size-one point list, four exact point pixels"
+             : lineList ? "PASS: native width-one line list, two exact interior scanlines"
+                        : "PASS: native indexed width-one line strip, connected horizontal/vertical pixel oracle");
+    else if (triangleTopology)
         line(strip ? "PASS: native nonindexed triangle strip, four vertices and 576 interpolated pixels"
                    : "PASS: native indexed triangle fan, four vertices and 576 interpolated pixels");
     else if (instanced)
