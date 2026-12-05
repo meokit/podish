@@ -10,9 +10,10 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxGraphicsObjects = 32;
     private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler, BufferView, ComputePipeline }
     private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
-        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement[]? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement[]? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, uint viewUsage = 0, uint depthAttachmentLayout = DepthLayout, uint viewMask = 0, bool requiresInstanceZero = false, ulong parentD = 0, bool hasDepthResolve = false, bool dynamicRendering = false, bool dispatchBase = false, ulong[]? setLayouts = null, DirectVulkanShaderValidator.SampleRequirement[]? textureSamples = null, uint viewType = 0, bool sampleAllowed = false, bool sampleLinear = false, ImageSelection viewSelection = default, ColorAttachmentMetadata[]? colors = null, ulong[]? colorViews = null, uint colorCount = 1, uint frameLayers = 1, uint? layerIndex = null)
+        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement[]? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement[]? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, uint viewUsage = 0, uint depthAttachmentLayout = DepthLayout, uint viewMask = 0, bool requiresInstanceZero = false, ulong parentD = 0, bool hasDepthResolve = false, bool dynamicRendering = false, bool dispatchBase = false, ulong[]? setLayouts = null, DirectVulkanShaderValidator.SampleRequirement[]? textureSamples = null, uint viewType = 0, bool sampleAllowed = false, bool sampleLinear = false, ImageSelection viewSelection = default, ColorAttachmentMetadata[]? colors = null, ulong[]? colorViews = null, uint colorCount = 1, uint frameLayers = 1, uint? layerIndex = null, uint topology = DirectVulkanPrimitives.TriangleList)
     {
         internal readonly uint? LayerIndex = layerIndex;
+        internal readonly uint Topology = topology;
         internal readonly GraphicsKind Kind = kind;
         internal readonly ulong Handle = handle, ParentA = parentA, ParentB = parentB, ParentC = parentC, ParentD = parentD;
         internal readonly ulong[] SetLayouts = setLayouts ?? [];
@@ -45,10 +46,16 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal ulong TexelAlignment;
         internal uint MaxTexelElements;
         internal readonly Dictionary<ulong, GraphicsObject> Graphics = [];
+        internal bool NativeTriangleFan;
     }
 
-    private static bool InitializeGraphics(Session s, Device d)
+    private bool InitializeGraphics(Session s, Device d)
     {
+        // Triangle fans are core, except a portability-subset implementation
+        // may omit them. This profile does not enable portability features;
+        // require a successful native extension query establishing absence.
+        d.NativeTriangleFan = TryNativeDeviceExtension(s.Instance, d.Physical, "VK_KHR_portability_subset\0"u8,
+            out bool portability) && !portability;
         d.CreateView = DeviceProc(s, d.Handle, "vkCreateImageView\0"u8);
         d.DestroyView = DeviceProc(s, d.Handle, "vkDestroyImageView\0"u8);
         d.CreateShader = DeviceProc(s, d.Handle, "vkCreateShaderModule\0"u8);
@@ -166,12 +173,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private int SaveGraphics(Device d, FiberTask task, ulong token, ulong output, GraphicsKind kind, ulong handle,
-        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement[]? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement[]? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, uint viewUsage = 0, uint depthAttachmentLayout = DepthLayout, uint viewMask = 0, bool requiresInstanceZero = false, ulong parentD = 0, bool hasDepthResolve = false, bool dynamicRendering = false, bool dispatchBase = false, ulong[]? setLayouts = null, DirectVulkanShaderValidator.SampleRequirement[]? textureSamples = null, uint viewType = 0, bool sampleAllowed = false, bool sampleLinear = false, ImageSelection viewSelection = default, ColorAttachmentMetadata[]? colors = null, ulong[]? colorViews = null, uint colorCount = 1, uint frameLayers = 1, uint? layerIndex = null)
+        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement[]? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement[]? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, uint viewUsage = 0, uint depthAttachmentLayout = DepthLayout, uint viewMask = 0, bool requiresInstanceZero = false, ulong parentD = 0, bool hasDepthResolve = false, bool dynamicRendering = false, bool dispatchBase = false, ulong[]? setLayouts = null, DirectVulkanShaderValidator.SampleRequirement[]? textureSamples = null, uint viewType = 0, bool sampleAllowed = false, bool sampleLinear = false, ImageSelection viewSelection = default, ColorAttachmentMetadata[]? colors = null, ulong[]? colorViews = null, uint colorCount = 1, uint frameLayers = 1, uint? layerIndex = null, uint topology = DirectVulkanPrimitives.TriangleList)
     {
         if (handle == 0) return InitializationFailed;
         try
         {
-            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage, pushBytes, pushStages, subpassCount, subpassIndex, samples, parentC, hasDepth, viewUsage, depthAttachmentLayout, viewMask, requiresInstanceZero, parentD, hasDepthResolve, dynamicRendering, dispatchBase, setLayouts, textureSamples, viewType, sampleAllowed, sampleLinear, viewSelection, colors, colorViews, colorCount, frameLayers, layerIndex));
+            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage, pushBytes, pushStages, subpassCount, subpassIndex, samples, parentC, hasDepth, viewUsage, depthAttachmentLayout, viewMask, requiresInstanceZero, parentD, hasDepthResolve, dynamicRendering, dispatchBase, setLayouts, textureSamples, viewType, sampleAllowed, sampleLinear, viewSelection, colors, colorViews, colorCount, frameLayers, layerIndex, topology));
             WriteToken(task, output, token);
         }
         catch
@@ -596,13 +603,14 @@ internal sealed unsafe partial class DirectVulkanDevice
                     (U32(properties, 20) & passSamples) == 0)) return FormatNotSupported;
         }
         if (!ReadStage(d, task, stages[..48], 1, out var vertexName, out var vertexShader) || !ReadStage(d, task, stages[48..], 16, out var fragmentName, out var fragmentShader) ||
-            !CreateHeader(assembly, 20) || U32(assembly, 20) != 3 || U32(assembly, 24) != 0 ||
+            !CreateHeader(assembly, 20) || !DirectVulkanPrimitives.Supported(U32(assembly, 20), d.NativeTriangleFan) || U32(assembly, 24) != 0 ||
             !CreateHeader(viewport, 22) || U32(viewport, 20) != 1 || U32(viewport, 32) != 1 ||
             !CreateHeader(raster, 23) || U32(raster, 20) != 0 || U32(raster, 24) != 0 || U32(raster, 28) != 0 ||
             U32(raster, 32) != 0 || U32(raster, 36) > 1 || U32(raster, 40) > 1 || F32(raster, 56) != 1 ||
             !CreateHeader(multisample, 24) || U32(multisample, 20) != passSamples || U32(multisample, 24) != 0 ||
             U64(multisample, 32) != 0 || U32(multisample, 40) != 0 || U32(multisample, 44) != 0 ||
             !CreateHeader(blend, 26) || U32(blend, 20) != 0 || U32(blend, 28) != colorCount) return InitializationFailed;
+        uint topology = U32(assembly, 20);
         Span<byte> vertexBinding = stackalloc byte[12 * (int)DirectVulkanPhysicalProfile.VertexBindingCap], vertexAttribute = stackalloc byte[16 * (int)DirectVulkanPhysicalProfile.VertexAttributeCap];
         if (passViewMask == 0 && (vertexShader!.Multiview || fragmentShader!.Multiview)) return FeatureNotPresent;
         if (vertexShader!.LayerIndex != null && (passViewMask != 0 || passSamples != 1)) return FeatureNotPresent;
@@ -610,6 +618,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!ReadVertexLayout(d, task, vertex, vertexShader.Inputs, vertexBinding, vertexAttribute, out var vertexLayout))
             return InitializationFailed;
         if (passViewMask != 0 && vertexLayout is { HasInstanceRate: true }) return FeatureNotPresent;
+        if (topology != DirectVulkanPrimitives.TriangleList && vertexLayout == null) return FeatureNotPresent;
         if (!CompatiblePush(layout, fragmentShader!.PushBytes, 16) ||
             fragmentShader.FragmentOutputMask != (1u << (int)colorCount) - 1) return InitializationFailed;
         var uniform = fragmentShader.Uniforms;
@@ -707,7 +716,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         else blendConstants.Clear();
 
-        InitHeader(vertex, 19); InitHeader(assembly, 20); Put32(assembly, 20, 3);
+        InitHeader(vertex, 19); InitHeader(assembly, 20); Put32(assembly, 20, topology);
         InitHeader(viewport, 22); Put32(viewport, 20, 1); Put32(viewport, 32, 1);
         InitHeader(raster, 23); Put32(raster, 36, front); Put32(raster, 56, 0x3f800000);
         Put32(raster, 40, depthBias ? 1u : 0u); Put32(raster, 44, BitConverter.SingleToUInt32Bits(biasConstant));
@@ -749,7 +758,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (handle != 0) DestroyGraphicsNative(d, GraphicsKind.Pipeline, handle);
             return rc;
         }
-        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, null, uniform, vertexLayout, dynamicMask, pushBytes: fragmentShader.PushBytes, pushStages: 16, subpassIndex: subpassIndex, viewMask: passViewMask, requiresInstanceZero: vertexShader.RequiresInstanceZero || fragmentShader.RequiresInstanceZero, samples: passSamples, hasDepth: passHasDepth, dynamicRendering: dynamicRendering, textureSamples: textures, colorCount: colorCount, layerIndex: vertexShader.LayerIndex);
+        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, null, uniform, vertexLayout, dynamicMask, pushBytes: fragmentShader.PushBytes, pushStages: 16, subpassIndex: subpassIndex, viewMask: passViewMask, requiresInstanceZero: vertexShader.RequiresInstanceZero || fragmentShader.RequiresInstanceZero, samples: passSamples, hasDepth: passHasDepth, dynamicRendering: dynamicRendering, textureSamples: textures, colorCount: colorCount, layerIndex: vertexShader.LayerIndex, topology: topology);
     }
 
     private static bool CanGraphicsRecord(Device d, CommandBuffer c) => (d.QueueFlags & 1) != 0 &&
@@ -991,8 +1000,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int DrawTriangle(Device d, CommandBuffer c, uint vertices, uint instances, uint firstVertex, uint firstInstance)
     {
         if (!CanGraphicsRecord(d, c) || !c.InRenderScope || c.BoundPipeline == 0 ||
-            vertices == 0 || vertices % 3 != 0 || vertices > DirectVulkanPhysicalProfile.VertexElementsCap ||
-            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline) || !RecordVertexRead(d, c, pipeline, firstVertex, vertices, firstInstance, instances) || !RecordGraphicsDescriptorReads(d, c, pipeline)) return Poison(c);
+            vertices > DirectVulkanPhysicalProfile.VertexElementsCap ||
+            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !DirectVulkanPrimitives.ValidCount(pipeline.Topology, vertices) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline) || !RecordVertexRead(d, c, pipeline, firstVertex, vertices, firstInstance, instances) || !RecordGraphicsDescriptorReads(d, c, pipeline)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, uint, void>)d.Draw)(c.Handle, vertices, instances, firstVertex, firstInstance);
         c.ImageOperations++;
         return Success;

@@ -82,7 +82,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int packed = viewportMode == 23, instanced = viewportMode == 24 || viewportMode == 25;
     const int multiDraw = viewportMode >= 20 && viewportMode <= 22, sharedIndices = viewportMode >= 21;
     const unsigned drawCount = viewportMode == 22 ? 4 : multiDraw ? 2 : 1;
-    const int mesh = viewportMode >= 16, meshIndexed = viewportMode >= 17 && viewportMode != 25;
+    const int strip = viewportMode == 26, fan = viewportMode == 27, triangleTopology = strip || fan;
+    const int mesh = viewportMode >= 16, meshIndexed = viewportMode >= 17 && viewportMode != 25 && !strip;
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
     const int chain = viewportMode >= 11 && viewportMode <= 15;
@@ -685,8 +686,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     if (mesh) {
         // Unordered/sparse binding descriptions and interleaved attributes
         // for indexed mode, four distinct buffers for non-indexed.
-        unsigned bindingCount = meshIndexed || instanced ? 2 : 4;
-        if (meshIndexed) {
+        unsigned bindingCount = meshIndexed || instanced || triangleTopology ? 2 : 4;
+        if (meshIndexed || triangleTopology) {
             meshBindings[0] = (VkVertexInputBindingDescription){2, 40, VK_VERTEX_INPUT_RATE_VERTEX};
             meshBindings[1] = (VkVertexInputBindingDescription){0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
             meshAttrs[1].binding = 0;
@@ -758,6 +759,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     ix[4] = 5;
                     ix[5] = 4;
                     ix[6] = 6;
+                    if (fan) {
+                        ix[1] = 3;
+                        ix[2] = 4;
+                        ix[3] = 6;
+                        ix[4] = 5;
+                    }
                     if (multiDraw && !sharedIndices) {
                         uint16_t* other = (uint16_t*)((uint8_t*)data + 24);
                         other[1] = 2;
@@ -840,7 +847,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vsi.pVertexAttributeDescriptions = meshAttrs;
     }
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+                                                  .topology = strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                                                              : fan ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN
+                                                                    : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkViewport viewport = {.width = side, .height = side, .maxDepth = 1};
     if (negativeViewport) {
         viewport.y = side;
@@ -1115,7 +1124,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
             }
             vkCmdBindIndexBuffer(cmd, meshIndex, meshIndexOffset, VK_INDEX_TYPE_UINT16);
-            vkCmdDrawIndexed(cmd, varying ? 6 : 3, instanced ? 3 : 1, 1, -1, instanced ? 2 : 0);
+            vkCmdDrawIndexed(cmd, fan ? 4 : varying ? 6 : 3, instanced ? 3 : 1, 1, -1, instanced ? 2 : 0);
             for (unsigned draw = 1; draw < drawCount; draw++) {
                 // Rebind both streams and their offsets. One variant reuses
                 // the same index payload; the other uses a distinct range.
@@ -1135,10 +1144,13 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 vkCmdDrawIndexed(cmd, 6, 1, 1, sharedIndices ? -1 : 0, 0);
             }
         } else {
-            if (instanced) {
+            if (instanced || strip) {
                 vkCmdBindVertexBuffers(cmd, 2, 1, &meshBuffers[2], &meshOffsets[2]);
                 vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
-                vkCmdDraw(cmd, 6, 3, 2, 2);
+                if (strip)
+                    vkCmdDraw(cmd, 4, 1, 2, 0);
+                else
+                    vkCmdDraw(cmd, 6, 3, 2, 2);
             } else {
                 if (mesh)
                     vkCmdBindVertexBuffers(cmd, 0, 4, meshBuffers, meshOffsets);
@@ -1345,7 +1357,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
-    if (instanced)
+    if (triangleTopology)
+        line(strip ? "PASS: native nonindexed triangle strip, four vertices and 576 interpolated pixels"
+                   : "PASS: native indexed triangle fan, four vertices and 576 interpolated pixels");
+    else if (instanced)
         line(meshIndexed
                  ? "PASS: native indexed mesh, instance-rate streams and InstanceIndex with firstInstance=2, 3x128 "
                    "pixels"

@@ -966,3 +966,23 @@ firstVertex=2. Token, stock Android SMP and native 1.1-ceiling HAL
 pass. Official validation tests reflect the ordinary instance
 shader and a legal attribute shader using an aggregate InstanceIndex
 zero proof; the bounded draw policy tests preserve that restriction.
+
+### Core triangle strip and fan topology
+
+Native graphics pipeline metadata now retains the requested core
+triangle topology. Triangle list keeps its complete three-element
+count rule; strip and fan accept bounded counts of at least three.
+Ordinary attribute-driven indexed and non-indexed draws share the
+existing exact fetch/instance and checked coherent snapshot rules.
+Procedural three-element shaders and indirect commands retain their
+previous triangle-list restriction. Primitive restart remains off
+in this slice. Adjacency/patch topologies are not enabled.
+
+Triangle strips are core; triangle fans are accepted only after a
+successful native extension enumeration establishes that the host
+is not a portability-subset implementation (which may omit fans).
+The measured KosmicKrisp has no VK_KHR_portability_subset. Real
+non-indexed triangle strip and indexed fan fixtures each render the
+same four-vertex quad, validating all 576 interpolated foreground
+and 448 background pixels on native token, stock Android SMP, and
+1.1-ceiling HAL. No new guest feature/version or budget is exposed.

@@ -46,8 +46,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         return path;
     }
 
-    private bool HasNativeDeviceExtension(nint instance, nint physical, ReadOnlySpan<byte> name)
+    private bool HasNativeDeviceExtension(nint instance, nint physical, ReadOnlySpan<byte> name) =>
+        TryNativeDeviceExtension(instance, physical, name, out bool found) && found;
+
+    private bool TryNativeDeviceExtension(nint instance, nint physical, ReadOnlySpan<byte> name, out bool found)
     {
+        found = false;
         var enumerate = (delegate* unmanaged<nint, byte*, uint*, void*, int>)Proc(instance, "vkEnumerateDeviceExtensionProperties\0"u8);
         uint count = 0;
         if (enumerate == null || enumerate(physical, null, &count, null) != Success || count is 0 or > 512)
@@ -57,8 +61,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         fixed (byte* p = list)
             if (enumerate(physical, null, &count, p) != Success || count > capacity) return false;
         for (int i = 0; i < count; i++)
-            if (list.AsSpan(i * 260, name.Length).SequenceEqual(name)) return true;
-        return false;
+            if (list.AsSpan(i * 260, name.Length).SequenceEqual(name)) { found = true; break; }
+        return true;
     }
 
     private int FeaturesPromoted(Session s, FiberTask task, nint physical, ulong output)

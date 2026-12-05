@@ -162,8 +162,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint firstIndex, int vertexOffset, uint firstInstance)
     {
         if (!CanGraphicsRecord(d, c) || !c.InRenderScope || c.BoundPipeline == 0 ||
-            indices == 0 || indices % 3 != 0 || indices > DirectVulkanPhysicalProfile.IndexElementsCap || c.IndexReads.Count >= MaxIndexedDraws ||
-            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || pipeline.Vertex == null || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline))
+            indices > DirectVulkanPhysicalProfile.IndexElementsCap || c.IndexReads.Count >= MaxIndexedDraws ||
+            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !DirectVulkanPrimitives.ValidCount(pipeline.Topology, indices) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || pipeline.Vertex == null || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline))
             return Poison(c);
         if (!RecordIndexedResources(d, c, pipeline, firstIndex, indices, vertexOffset, firstInstance, instances)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, int, uint, void>)d.DrawIndexed)
