@@ -1,7 +1,7 @@
 diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
 --- a/src/gallium/drivers/zink/zink_context.c
 +++ b/src/gallium/drivers/zink/zink_context.c
-@@ -5801,3 +5801,237 @@
+@@ -5801,3 +5801,241 @@
     if (emitted)
        VKCTX(CmdEndDebugUtilsLabelEXT)(cmdbuf);
  }
@@ -192,6 +192,10 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   default: return -2;
 +   }
 +
++   if (*format && *format != fourcc && *format != (fourcc == 0x34325258 ? 0x34325241 : 0x34324241))
++      return -2;
++   if (*format)
++      fourcc = *format;
 +   /* Same layout tracking, ordered command buffer, batch reference, and
 +    * completion machinery used by Zink's own image->buffer transfers. */
 +   int result = -6;
@@ -285,7 +289,7 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/platform_surfaceless.c
 --- a/src/egl/drivers/dri2/platform_surfaceless.c
 +++ b/src/egl/drivers/dri2/platform_surfaceless.c
-@@ -407,3 +407,18 @@
+@@ -407,3 +407,34 @@
     dri2_display_destroy(disp);
     return _eglError(EGL_NOT_INITIALIZED, err);
  }
@@ -302,5 +306,21 @@ diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/
 +   struct dri2_egl_display *dri2 = dri2_egl_display((_EGLDisplay *)dpy);
 +   return dri2 && dri2->dri_screen_render_gpu
 +      ? podish_zink_screen_linear_alignment(dri2->dri_screen_render_gpu->base.screen) : 0;
++}
++
++uint32_t podish_mesa_linear_android_format(EGLDisplay dpy, EGLConfig cfg);
++uint32_t
++podish_mesa_linear_android_format(EGLDisplay dpy, EGLConfig cfg)
++{
++   _EGLDisplay *disp = (_EGLDisplay *)dpy;
++   _EGLConfig *conf = _eglLookupConfig(cfg, disp);
++   if (!conf || !podish_mesa_linear_alignment(dpy))
++      return 0;
++   const struct dri_config *config = dri2_get_dri_config(dri2_egl_config(conf),
++                                                        EGL_PBUFFER_BIT, EGL_GL_COLORSPACE_LINEAR);
++   if (!config || config->modes.color_format != PIPE_FORMAT_B8G8R8A8_UNORM ||
++       dri2_image_format_for_pbuffer_config(dri2_egl_display(disp), config) != PIPE_FORMAT_B8G8R8A8_UNORM)
++      return 0;
++   return 5; /* HAL_PIXEL_FORMAT_BGRA_8888 */
 +}
 +#endif
