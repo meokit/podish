@@ -57,7 +57,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     };
     internal bool CanImportGpuBuffer(DrmScanoutBuffer buffer) => _renderer switch
     {
-        DesktopVulkanRenderer => buffer is VenusScanoutBuffer,
+        DesktopVulkanRenderer => buffer is LinearPrimeScanoutBuffer,
         AngleDisplayRenderer angle => angle.CanImport(buffer),
         _ => false
     };

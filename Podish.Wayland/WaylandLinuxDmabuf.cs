@@ -21,13 +21,13 @@ internal sealed class LinuxDmabufResource(WaylandClient client, uint objectId, u
                 if (Client.Server.GpuBuffersEnabled)
                     await ZwpLinuxDmabufV1EventWriter.ModifierAsync(Client, ObjectId, format,
                         (uint)(ImplicitModifier >> 32), unchecked((uint)ImplicitModifier));
-                if (Client.Server.VenusPrimeEnabled || Client.Server.VirglPrimeEnabled)
+                if (Client.Server.LinearPrimeEnabled || Client.Server.VirglPrimeEnabled)
                     await ZwpLinuxDmabufV1EventWriter.ModifierAsync(Client, ObjectId, format, 0, 0);
             }
             else if (Client.Server.GpuBuffersEnabled)
                 await ZwpLinuxDmabufV1EventWriter.FormatAsync(Client, ObjectId, format);
         }
-        if (Version >= 3 && Client.Server.VenusPrimeEnabled)
+        if (Version >= 3 && Client.Server.LinearPrimeEnabled)
         {
             await ZwpLinuxDmabufV1EventWriter.ModifierAsync(Client, ObjectId, DrmScanoutBuffer.Xbgr8888, 0, 0);
             await ZwpLinuxDmabufV1EventWriter.ModifierAsync(Client, ObjectId, DrmScanoutBuffer.Abgr8888, 0, 0);
@@ -112,13 +112,13 @@ internal sealed class LinuxBufferParamsResource(WaylandClient client, uint objec
             if (width <= 0 || height <= 0)
                 throw Error(ZwpLinuxBufferParamsV1Error.InvalidDimensions, "Positive buffer dimensions are required.");
             bool rgba = format is DrmScanoutBuffer.Xbgr8888 or DrmScanoutBuffer.Abgr8888;
-            bool venus = _modifier == LinuxDmabufResource.LinearModifier && Client.Server.VenusPrimeEnabled &&
-                         VirtioGpuNode.IsVenusPrimeFile(file);
-            if (!(format is LinuxDmabufResource.Xrgb8888 or LinuxDmabufResource.Argb8888 || rgba && venus) ||
+            bool linear = _modifier == LinuxDmabufResource.LinearModifier && Client.Server.LinearPrimeEnabled &&
+                         SharedGpuPrime.IsLinearPrimeFile(file);
+            if (!(format is LinuxDmabufResource.Xrgb8888 or LinuxDmabufResource.Argb8888 || rgba && linear) ||
                 (flags & ~ZwpLinuxBufferParamsV1Flags.YInvert) != 0)
                 throw Error(ZwpLinuxBufferParamsV1Error.InvalidFormat, "Unsupported PRIME format or flags.");
             DrmScanoutBuffer? buffer = null;
-            if (venus && flags == 0)
+            if (linear && flags == 0)
             {
                 ulong bytes = (ulong)_stride * (uint)(height - 1) + (ulong)width * 4;
                 if (_offset % 4 != 0 || _stride % 4 != 0 || _offset > int.MaxValue || _stride > int.MaxValue ||
@@ -126,7 +126,7 @@ internal sealed class LinuxBufferParamsResource(WaylandClient client, uint objec
                     bytes > int.MaxValue || bytes + _offset > (file.OpenedInode?.Size ?? 0))
                     throw Error(ZwpLinuxBufferParamsV1Error.OutOfBounds, "Linear plane bounds do not match the descriptor.");
 
-                buffer = explicitPrime = VirtioGpuNode.GetLinearPrimeBuffer(file, (uint)width, (uint)height,
+                buffer = explicitPrime = SharedGpuPrime.GetLinearBuffer(file, (uint)width, (uint)height,
                     _stride, _offset, format);
             }
             else if (_modifier == LinuxDmabufResource.LinearModifier && Client.Server.VirglPrimeEnabled &&

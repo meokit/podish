@@ -2,12 +2,12 @@ using Fiberish.VFS;
 
 namespace Podish.Core.Graphics;
 
-/// <summary>A Venus LINEAR PRIME plane whose backing remains open until the last display owner releases it.</summary>
-public sealed class VenusScanoutBuffer : DrmScanoutBuffer
+/// <summary>A backend-neutral LINEAR PRIME plane whose backing remains open until the last display owner releases it.</summary>
+public class LinearPrimeScanoutBuffer : DrmScanoutBuffer
 {
     private readonly Action _releaseResource;
 
-    internal VenusScanoutBuffer(uint width, uint height, uint pitch, uint offset, uint format,
+    internal LinearPrimeScanoutBuffer(uint width, uint height, uint pitch, uint offset, uint format,
         int hostFd, ulong backingSize, Action releaseResource)
         : base(width, height, pitch)
     {
@@ -27,4 +27,12 @@ public sealed class VenusScanoutBuffer : DrmScanoutBuffer
     // Wayland hands the backing to its GPU presenter after the acquire fence signals.
     public override bool Present() => false;
     protected override void Destroy() => _releaseResource();
+}
+
+/// <summary>Legacy type name retained for callers describing a Venus linear plane.</summary>
+public sealed class VenusScanoutBuffer : LinearPrimeScanoutBuffer
+{
+    internal VenusScanoutBuffer(uint width, uint height, uint pitch, uint offset, uint format,
+        int hostFd, ulong backingSize, Action releaseResource)
+        : base(width, height, pitch, offset, format, hostFd, backingSize, releaseResource) { }
 }

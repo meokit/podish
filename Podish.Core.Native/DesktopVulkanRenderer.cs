@@ -144,7 +144,7 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         nint texture;
         switch (frame.Buffer)
         {
-            case VenusScanoutBuffer source when !frame.YInverted:
+            case LinearPrimeScanoutBuffer source when !frame.YInverted:
                 if (source.PrimeFormat is DrmScanoutBuffer.Abgr8888 or DrmScanoutBuffer.Xbgr8888)
                     format = 2; // The shared-buffer shader reads RGBA channel order.
                 texture = _importTexture(_renderer, source.HostFd, source.BackingSize, source.Offset,

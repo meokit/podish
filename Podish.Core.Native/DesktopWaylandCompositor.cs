@@ -2117,7 +2117,7 @@ internal sealed class DesktopCompositorHost : IDisposable
     private bool CanImportGpu(DrmScanoutBuffer buffer)
     {
 #if PODISH_APPLE_VULKAN
-        return _renderer is DesktopVulkanRenderer renderer && (buffer is VenusScanoutBuffer ||
+        return _renderer is DesktopVulkanRenderer renderer && (buffer is LinearPrimeScanoutBuffer ||
             (buffer is VirglScanoutBuffer && renderer.SupportsVirglTextures));
 #else
         return (_renderer as DesktopAngleRenderer)?.CanImport(buffer) == true;
