@@ -115,7 +115,7 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
                                        .commandBufferCount = 1};
     VkCommandBuffer command = NULL;
     CHECK(vkAllocateCommandBuffers(device, &cai, &command) == VK_SUCCESS);
-    CHECK(run_descriptors(deviceGet, device, foreignDevice, queue, command, api, mp, atom, format) == 0);
+    CHECK(run_descriptors(deviceGet, device, foreignDevice, queue, command, api, mp, atom, format, seed) == 0);
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,

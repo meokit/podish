@@ -94,7 +94,7 @@ static int shared_descriptor_threads(PFN_vkGetDeviceProcAddr get, VkDevice devic
 
 static int run_descriptors(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkDevice foreignDevice, VkQueue queue,
                            VkCommandBuffer command, const struct api* api, const VkPhysicalDeviceMemoryProperties* mp,
-                           VkDeviceSize atom, VkFormatProperties format) {
+                           VkDeviceSize atom, VkFormatProperties format, unsigned seed) {
     LOAD(vkCreateDescriptorSetLayout);
     LOAD(vkDestroyDescriptorSetLayout);
     LOAD(vkCreateDescriptorPool);
@@ -286,6 +286,10 @@ static int run_descriptors(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, V
     req = (VkMemoryRequirements){0};
     api->requirements(device, storage.buffer, &req);
     CHECK(req.size >= Bytes);
+    if (seed == 4) {
+        line("PASS: abandon live native descriptor pool/set and referenced resources for owner teardown");
+        return 0;
+    }
     // Invalid nested pointer in a later write must reject the entire batch.
     VkDescriptorBufferInfo newInfo = {replacement.buffer, 0, 64};
     VkWriteDescriptorSet bad[2] = {writes[0], writes[1]};
@@ -346,8 +350,14 @@ static int run_descriptors(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, V
         api->freeMemory(device, texel.memory, NULL);
     }
     api->destroyBuffer(device, uniform.buffer, NULL);
+    req = (VkMemoryRequirements){0};
+    api->requirements(device, uniform.buffer, &req);
+    CHECK(!req.size);
     api->freeMemory(device, uniform.memory, NULL);
     api->destroyBuffer(device, storage.buffer, NULL);
+    req = (VkMemoryRequirements){0};
+    api->requirements(device, storage.buffer, &req);
+    CHECK(!req.size);
     api->freeMemory(device, storage.memory, NULL);
     line("PASS: real native descriptor buffer/image/sampler writes and copies, pool/set lifecycle (no shader "
          "consumption)");
