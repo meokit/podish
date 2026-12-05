@@ -11,8 +11,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const uint Undefined = 0, ColorLayout = 2, DepthLayout = 3, ShaderReadLayout = 5, TransferSrcLayout = 6, TransferDstLayout = 7;
     private const uint ColorStage = 0x400, ColorWrite = 0x100, TopStage = 1, DepthStage = 0x300, DepthAccess = 0x600;
     private const uint IgnoredFamily = uint.MaxValue;
-    private const int MaxImages = 8, MaxImageSide = 1024, FormatNotSupported = -11;
-    private const uint MaxImageArrayLayers = 6;
+    private const int MaxImages = 8, FormatNotSupported = -11;
+    private const uint MaxImageArrayLayers = DirectVulkanPhysicalProfile.ArrayLayerCap;
 
     private sealed class Image(ulong handle, uint width, uint height, uint usage, uint tiling, MemoryRequirements requirements, uint samples, uint format, uint layers = 1, DedicatedRequirements dedicated = default)
     {
@@ -109,7 +109,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int ImageFormat(nint proc, nint physical, uint usage, uint tiling, Span<byte> p, uint format = Rgba8)
+    private static int ImageFormat(DirectVulkanPhysicalProfile profile, nint proc, nint physical, uint usage, uint tiling, Span<byte> p, uint format = Rgba8)
     {
         if (proc == 0 || !ImageUsage(usage, format) || tiling > 1 || (format == DepthStencil && tiling != 0) || (tiling == 1 && (usage & ~(TransferSource | TransferDestination)) != 0)) return FormatNotSupported;
         p.Clear();
@@ -120,9 +120,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (rc != Success) return rc;
         if (U32(p, 0) == 0 || U32(p, 4) == 0 || U32(p, 8) == 0 || U32(p, 12) == 0 ||
             U32(p, 16) == 0 || (U32(p, 20) & 1) == 0) return FormatNotSupported;
-        Put32(p, 0, Math.Min(U32(p, 0), MaxImageSide)); Put32(p, 4, Math.Min(U32(p, 4), MaxImageSide));
-        Put32(p, 8, 1); Put32(p, 12, 1); Put32(p, 16, Math.Min(U32(p, 16), tiling == 1 ? 1u : MaxImageArrayLayers)); Put32(p, 20, U32(p, 20) & (tiling == 0 && ((usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 || format == DepthStencil && (usage & DepthAttachment) != 0) ? 5u : 1u));
-        Put64(p, 24, Math.Min(U64(p, 24), MaxAllocationBytes));
+        Put32(p, 0, Math.Min(U32(p, 0), profile.ImageSide)); Put32(p, 4, Math.Min(U32(p, 4), profile.ImageSide));
+        Put32(p, 8, 1); Put32(p, 12, 1); Put32(p, 16, Math.Min(U32(p, 16), tiling == 1 ? 1u : profile.ArrayLayers)); Put32(p, 20, U32(p, 20) & (tiling == 0 && ((usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 || format == DepthStencil && (usage & DepthAttachment) != 0) ? 5u : 1u));
+        Put64(p, 24, Math.Min(U64(p, 24), profile.AllocationBytes));
         return Success;
     }
 
@@ -131,7 +131,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if ((uint)f[2] is not (Rgba8 or DepthStencil) || (uint)f[3] != Image2D || (uint)f[4] > 1 || (uint)f[6] != 0)
             return FormatNotSupported;
         Span<byte> p = stackalloc byte[32];
-        int rc = ImageFormat(s.ImageFormatProperties, physical, (uint)f[5], (uint)f[4], p, (uint)f[2]);
+        int rc = ImageFormat(s.PhysicalProfiles[physical], s.ImageFormatProperties, physical, (uint)f[5], (uint)f[4], p, (uint)f[2]);
         if (rc == Success) Write(task, f[8], p);
         return rc;
     }
@@ -212,12 +212,12 @@ internal sealed unsafe partial class DirectVulkanDevice
             return d.ExtensionQueueBusy ? FeatureNotPresent : CreateNativeBufferImage(s, d, task, b, output);
         uint width = U32(b, 28), height = U32(b, 32), samples = U32(b, 48), format = U32(b, 24), usage = U32(b, 56), tiling = U32(b, 52), layers = U32(b, 44);
         if (!Header(b, 14) || U32(b, 16) != 0 || U32(b, 20) != Image2D || format is not (Rgba8 or DepthStencil) ||
-            width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(b, 36) != 1 ||
-            U32(b, 40) != 1 || layers is 0 or > MaxImageArrayLayers || samples is not (1 or 4) || tiling > 1 ||
+            width == 0 || width > d.Profile.ImageSide || height == 0 || height > d.Profile.ImageSide || U32(b, 36) != 1 ||
+            U32(b, 40) != 1 || layers == 0 || layers > d.Profile.ArrayLayers || samples is not (1 or 4) || tiling > 1 ||
             !ImageUsage(usage, format) || U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined)
             return FormatNotSupported;
         Span<byte> props = stackalloc byte[32];
-        int rc = ImageFormat(d.ImageFormatQuery, d.Physical, usage, tiling, props, format);
+        int rc = ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, usage, tiling, props, format);
         if (rc != Success) return rc;
         if (width > U32(props, 0) || height > U32(props, 4) || layers > U32(props, 16) || (U32(props, 20) & samples) == 0) return FormatNotSupported;
         WriteToken(task, output, 0);
@@ -241,7 +241,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                     (usage & TransientAttachment) != 0 && d.MemoryTypes[i].Flags == (1 | LazyMemory))
                     types |= 1u << i;
             req.TypeBits &= types;
-            if (req.Size == 0 || req.Size > MaxAllocationBytes || !IsPowerOfTwo(req.Alignment) || req.TypeBits == 0)
+            if (req.Size == 0 || req.Size > d.Profile.AllocationBytes || !IsPowerOfTwo(req.Alignment) || req.TypeBits == 0)
                 return FormatNotSupported;
             d.Images.Add(token, new Image(native, width, height, usage, tiling, req, samples, format, layers, dedicated));
             WriteToken(task, output, token);

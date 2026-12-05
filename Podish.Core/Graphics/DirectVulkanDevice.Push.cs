@@ -5,8 +5,6 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    // Vulkan 1.0 minimum maxPushConstantsSize, regardless of native limit.
-    private const uint MaxPushBytes = 128;
     private sealed partial class Device
     {
         internal nint PushConstants;

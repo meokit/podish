@@ -146,7 +146,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (format is Rgba8 or DepthStencil && type == Image2D && tiling <= 1 && U32(input, 32) == 0)
         {
             if (handle == 0)
-                rc = ImageFormat(s.ImageFormatProperties, physical, usage, tiling, properties, format);
+                rc = ImageFormat(s.PhysicalProfiles[physical], s.ImageFormatProperties, physical, usage, tiling, properties, format);
             else if (s.ImageFormatProperties2 != 0 && CoreExternalMemoryType(handle) && ImageUsage(usage, format))
             {
                 // Real native image capability query, with only local

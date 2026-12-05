@@ -30,6 +30,8 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     CHECK(maintenanceBits == 8191);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
+    QUERY(vkGetPhysicalDeviceProperties);
+    QUERY(vkGetPhysicalDeviceMemoryProperties);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);
     QUERY(vkGetPhysicalDeviceQueueFamilyProperties2KHR);
     QUERY(vkGetPhysicalDeviceFormatProperties2KHR);
@@ -106,9 +108,23 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
           properties.properties.limits.maxColorAttachments == 1 &&
           properties.properties.limits.maxBoundDescriptorSets == 1 &&
           properties.properties.limits.maxPushConstantsSize <= 128 && properties.properties.limits.maxViewports == 1);
+    CHECK(properties.properties.limits.maxStorageBufferRange <= 16u * 1024u * 1024u &&
+          properties.properties.limits.maxTexelBufferElements <= 4u * 1024u * 1024u);
+    VkPhysicalDeviceProperties coreProperties = {0};
+    vkGetPhysicalDeviceProperties(physical, &coreProperties);
+    CHECK(coreProperties.limits.maxImageDimension2D == properties.properties.limits.maxImageDimension2D &&
+          coreProperties.limits.maxMemoryAllocationCount == properties.properties.limits.maxMemoryAllocationCount &&
+          coreProperties.limits.maxStorageBufferRange == properties.properties.limits.maxStorageBufferRange);
     VkPhysicalDeviceMemoryProperties2 memory = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
     vkGetPhysicalDeviceMemoryProperties2KHR(physical, &memory);
     CHECK(memory.memoryProperties.memoryTypeCount > 0);
+    VkPhysicalDeviceMemoryProperties coreMemory = {0};
+    vkGetPhysicalDeviceMemoryProperties(physical, &coreMemory);
+    CHECK(coreMemory.memoryTypeCount == memory.memoryProperties.memoryTypeCount &&
+          coreMemory.memoryHeapCount == memory.memoryProperties.memoryHeapCount);
+    for (unsigned i = 0; i < coreMemory.memoryHeapCount; i++)
+        CHECK(coreMemory.memoryHeaps[i].size == memory.memoryProperties.memoryHeaps[i].size);
+    line("PASS: consistent physical capability profile across standard and Properties2 / MemoryProperties2 queries");
     uint32_t count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties2KHR(physical, &count, NULL);
     CHECK(count > 0);

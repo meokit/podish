@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int MaxDescriptorLayouts = 16, MaxDescriptorPools = 8, MaxDescriptorSets = 32;
-    private const int MaxBindings = 8, MaxSlots = 16, MaxDescriptorBatch = 8, DescriptorTypes = 8;
+    private const int MaxBindings = 8, MaxSlots = (int)DirectVulkanPhysicalProfile.DescriptorSlotsCap, MaxDescriptorBatch = 8, DescriptorTypes = 8;
     private readonly record struct DescriptorBinding(uint Binding, uint Type, uint Count, int Start, uint Stages);
     private readonly record struct DescriptorRef(ulong A, ulong B, ulong Offset = 0, ulong Range = 0)
     {
@@ -154,7 +154,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (d.DescriptorLayouts.Count >= MaxDescriptorLayouts) return InitializationFailed;
         Span<byte> info = stackalloc byte[32], storage = stackalloc byte[MaxBindings * 24];
-        if (!ReadDescriptorLayout(task, address, info, storage, out var layouts, out var totals, out int slots))
+        if (!ReadDescriptorLayout(d.Profile, task, address, info, storage, out var layouts, out var totals, out int slots))
             return InitializationFailed;
         uint count = U32(info, 20);
         var native = storage[..((int)count * 24)];
@@ -174,7 +174,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static bool ReadDescriptorLayout(FiberTask task, ulong address, Span<byte> info, Span<byte> native,
+    private static bool ReadDescriptorLayout(DirectVulkanPhysicalProfile profile, FiberTask task, ulong address, Span<byte> info, Span<byte> native,
         out DescriptorBinding[] layouts, out uint[] totals, out int slots)
     {
         layouts = []; totals = []; slots = 0;
@@ -189,7 +189,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             var b = native.Slice(i * 24, 24);
             uint binding = U32(b, 0), type = U32(b, 4), n = U32(b, 8), stages = U32(b, 12);
             if (binding >= 32 || !DescriptorType(type) || n is 0 or > 4 || stages == 0 || (stages & ~0x31u) != 0 ||
-                U64(b, 16) != 0 || slots + n > MaxSlots) return false;
+                U64(b, 16) != 0 || slots + n > profile.DescriptorSlots) return false;
             for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return false;
             totals[type] += n;
             if (totals[type] > 4) return false;
@@ -205,7 +205,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> info = stackalloc byte[32], storage = stackalloc byte[MaxBindings * 24];
         Span<byte> support = stackalloc byte[24];
         InitHeader(support, (uint)DirectVulkanStruct.DescriptorSetLayoutSupport);
-        if (ReadDescriptorLayout(task, address, info, storage, out _, out _, out _))
+        if (ReadDescriptorLayout(d.Profile, task, address, info, storage, out _, out _, out _))
         {
             uint count = U32(info, 20);
             InitHeader(info, 32); Put32(info, 20, count);

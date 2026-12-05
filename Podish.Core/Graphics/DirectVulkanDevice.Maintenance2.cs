@@ -20,8 +20,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         s.Maintenance2Capabilities ??= [];
         if (s.Maintenance2Capabilities.TryGetValue(physical, out var path)) return path;
-        Span<byte> properties = stackalloc byte[824]; properties.Clear();
-        fixed (byte* p = properties) ((delegate* unmanaged<nint, void*, void>)s.Properties)(physical, p);
+        var properties = s.PhysicalProfiles[physical].NativeProperties;
         uint api = U32(properties, 0);
         bool extension = Math.Min(s.NativeApi, api) < Version11 &&
             HasNativeDeviceExtension(s.Instance, physical, Maintenance2Name);

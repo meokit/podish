@@ -28,8 +28,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             NativeMaintenance2(s, physical) == NativeMaintenance2Path.None) return NativeRenderPass2Path.None;
         s.RenderPass2Capabilities ??= [];
         if (s.RenderPass2Capabilities.TryGetValue(physical, out var path)) return path;
-        Span<byte> properties = stackalloc byte[824]; properties.Clear();
-        fixed (byte* p = properties) ((delegate* unmanaged<nint, void*, void>)s.Properties)(physical, p);
+        var properties = s.PhysicalProfiles[physical].NativeProperties;
         uint api = U32(properties, 0);
         bool extension = Math.Min(api, s.NativeApi) < Version12 && HasNativeDeviceExtension(s.Instance, physical, RenderPass2Name);
         path = DirectVulkanCapabilityPolicy.RenderPass2(s.NativeApi, api, extension);
@@ -40,15 +39,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private bool AnyRenderPass2(Session s)
     {
         if (s.AnyRenderPass2 is bool known) return known;
-        var enumerate = (delegate* unmanaged<nint, uint*, nint*, int>)s.Enumerate;
-        uint count = 0;
-        if (enumerate(s.Instance, &count, null) != Success || count is 0 or > MaxPhysicalDevices) return false;
-        Span<nint> physical = stackalloc nint[(int)count];
-        uint capacity = count;
-        fixed (nint* p = physical)
-            if (enumerate(s.Instance, &count, p) != Success || count > capacity) return false;
+        if (EnsurePhysicalDevices(s) != Success) return false;
         bool available = false;
-        foreach (nint device in physical[..(int)count])
+        foreach (nint device in s.PhysicalDevices!)
             if (NativeRenderPass2(s, device) != NativeRenderPass2Path.None) { available = true; break; }
         return (s.AnyRenderPass2 = available).Value;
     }

@@ -56,8 +56,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         s.TimelineCapabilities ??= [];
         if (s.TimelineCapabilities.TryGetValue(physical, out var known)) return known;
-        Span<byte> properties = stackalloc byte[824]; properties.Clear();
-        fixed (byte* p = properties) ((delegate* unmanaged<nint, void*, void>)s.Properties)(physical, p);
+        var properties = s.PhysicalProfiles[physical].NativeProperties;
         var value = QueryNativeTimeline(s.Instance, s.NativeApi, physical, U32(properties, 0));
         s.TimelineCapabilities.Add(physical, value);
         return value;

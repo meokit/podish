@@ -289,7 +289,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (initial == PresentLayout) Put32(attachment, 28, ColorLayout);
         if (final == PresentLayout) Put32(attachment, 32, ColorLayout);
         Span<byte> formatProperties = stackalloc byte[32];
-        if (ImageFormat(d.ImageFormatQuery, d.Physical, ColorAttachment, 0, formatProperties) != Success ||
+        if (ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, ColorAttachment, 0, formatProperties) != Success ||
             (U32(formatProperties, 20) & samples) == 0) return FormatNotSupported;
         if (hasDepth)
         {
@@ -300,7 +300,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (samples != (attachmentCount == 3 ? 4u : 1u) || U32(depth, 0) != 0 || U32(depth, 4) != DepthStencil || U32(depth, 8) != samples ||
                 U32(depth, 12) != 0 || U32(depth, 16) != 0 || U32(depth, 20) != 0 || U32(depth, 24) != 0 ||
                 !ValidDepthLayout(d, depthLayout) || U32(depth, 32) != depthLayout ||
-                ImageFormat(d.ImageFormatQuery, d.Physical, DepthAttachment, 0, formatProperties, DepthStencil) != Success || (U32(formatProperties, 20) & samples) == 0)
+                ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, DepthAttachment, 0, formatProperties, DepthStencil) != Success || (U32(formatProperties, 20) & samples) == 0)
                 return FormatNotSupported;
             if (attachmentCount == 3)
             {
@@ -407,7 +407,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> b = stackalloc byte[64]; Read(task, address, b);
         ulong passToken = U64(b, 24);
         uint width = U32(b, 48), height = U32(b, 52);
-        if (!CreateHeader(b, 37) || U32(b, 56) != 1 ||
+        if (!CreateHeader(b, 37) || U32(b, 56) != 1 || width > d.Profile.FramebufferWidth || height > d.Profile.FramebufferHeight ||
             !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass) || U32(b, 32) != (pass.HasDepthResolve ? 3u : pass.HasDepth ? 2u : 1u)) return InitializationFailed;
         Span<byte> a = stackalloc byte[pass.HasDepthResolve ? 24 : pass.HasDepth ? 16 : 8]; Read(task, U64(b, 40), a);
         ulong viewToken = U64(a, 0);
@@ -458,7 +458,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             Read(task, U64(b, 40), push);
             pushStages = U32(push, 0); pushBytes = U32(push, 8);
             if (U32(push, 4) != 0 || pushStages == 0 || (pushStages & ~0x31u) != 0 ||
-                pushBytes is 0 or > MaxPushBytes || (pushBytes & 3) != 0) return InitializationFailed;
+                pushBytes == 0 || pushBytes > d.Profile.PushBytes || (pushBytes & 3) != 0) return InitializationFailed;
         }
         ulong token = 0, native = 0;
         if (count != 0)
@@ -532,9 +532,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             passSamples = U32(multisample, 20);
             Span<byte> properties = stackalloc byte[32];
             if (passSamples is not (1 or 4) ||
-                ImageFormat(d.ImageFormatQuery, d.Physical, ColorAttachment, 0, properties) != Success ||
+                ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, ColorAttachment, 0, properties) != Success ||
                 (U32(properties, 20) & passSamples) == 0 ||
-                passHasDepth && (ImageFormat(d.ImageFormatQuery, d.Physical, DepthAttachment, 0, properties, DepthStencil) != Success ||
+                passHasDepth && (ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, DepthAttachment, 0, properties, DepthStencil) != Success ||
                     (U32(properties, 20) & passSamples) == 0)) return FormatNotSupported;
         }
         if (!ReadStage(d, task, stages[..48], 1, out var vertexName, out var vertexShader) || !ReadStage(d, task, stages[48..], 16, out var fragmentName, out var fragmentShader) ||
@@ -608,14 +608,14 @@ internal sealed unsafe partial class DirectVulkanDevice
         if ((dynamicMask & DynamicViewport) == 0)
         {
             Read(task, U64(viewport, 24), vp);
-            if (!ViewportBounds(vp, d.Maintenance1Enabled, out width, out height) || F32(vp, 0) != 0 ||
+            if (!ViewportBounds(d.Profile, vp, d.Maintenance1Enabled, out width, out height) || F32(vp, 0) != 0 ||
                 MathF.Min(F32(vp, 4), F32(vp, 4) + F32(vp, 12)) != 0)
                 return InitializationFailed;
         }
         if ((dynamicMask & DynamicScissor) == 0)
         {
             Read(task, U64(viewport, 40), scissor);
-            if (!ScissorBounds(scissor, out uint sw, out uint sh) || U32(scissor, 0) != 0 || U32(scissor, 4) != 0 ||
+            if (!ScissorBounds(d.Profile, scissor, out uint sw, out uint sh) || U32(scissor, 0) != 0 || U32(scissor, 4) != 0 ||
                 width != 0 && (width != sw || height != sh)) return InitializationFailed;
             width = sw; height = sh;
         }
@@ -749,7 +749,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if ((aspect & 4) == 0) Put32(attachment, 12, 0);
             attachment[16..].Clear();
         }
-        if (!ScissorBounds(rectangle, out uint right, out uint bottom) || right > width || bottom > height ||
+        if (!ScissorBounds(d.Profile, rectangle, out uint right, out uint bottom) || right > width || bottom > height ||
             U32(rectangle, 16) != 0 || U32(rectangle, 20) != 1) return Poison(c);
         fixed (byte* att = attachment, rect = rectangle)
             ((delegate* unmanaged<nint, uint, void*, uint, void*, void>)d.ClearAttachments)(c.Handle, 1, att, 1, rect);

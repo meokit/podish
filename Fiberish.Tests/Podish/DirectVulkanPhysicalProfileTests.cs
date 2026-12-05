@@ -1,0 +1,75 @@
+using System.Buffers.Binary;
+using Podish.Core.Graphics;
+using Xunit;
+
+namespace Fiberish.Tests.Podish;
+
+public sealed class DirectVulkanPhysicalProfileTests
+{
+    private static void Put(Span<byte> data, int offset, uint value) =>
+        BinaryPrimitives.WriteUInt32LittleEndian(data[offset..], value);
+    private static uint Get(ReadOnlySpan<byte> data, int offset) =>
+        BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);
+
+    internal static DirectVulkanPhysicalProfile Profile(uint nativeCount = 4096, ulong allocationSize = 1UL << 30,
+        uint nativeSide = 4096, uint nativeLayers = 256, uint slots = 1024, ulong heapSize = 1UL << 30)
+    {
+        Span<byte> properties = stackalloc byte[824], memory = stackalloc byte[520];
+        properties.Clear(); memory.Clear();
+        Put(properties, 0, (1u << 22) | (1u << 12));
+        foreach (int offset in new[] {300, 576, 580, 660, 664}) Put(properties, offset, nativeSide);
+        Put(properties, 312, nativeLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
+        Put(properties, 316, uint.MaxValue); Put(properties, 320, uint.MaxValue); Put(properties, 324, uint.MaxValue);
+        Put(memory, 0, 1); Put(memory, 4, 7); Put(memory, 260, 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(memory[264..], heapSize);
+        Assert.True(DirectVulkanPhysicalProfile.TryCreate(properties, memory, slots, allocationSize, out var profile));
+        properties.Clear(); memory.Clear(); // profile owns independent immutable snapshots
+        return profile;
+    }
+
+    [Fact]
+    public void HigherNativeLimitsDoNotRaiseDefaultGuestLimits()
+    {
+        var profile = Profile();
+        Assert.Equal(4096u, profile.NativeAllocationCount);
+        Assert.Equal(64u, profile.AllocationCount);
+        Assert.Equal(1024u, profile.ImageSide);
+        Assert.Equal(6u, profile.ArrayLayers);
+        Assert.Equal(16u, profile.DescriptorSlots);
+        Assert.Equal(32UL * 1024 * 1024, profile.AllocationBytes);
+        Assert.Equal(16UL * 1024 * 1024, profile.BufferBytes);
+        Assert.Equal(64u, Get(profile.GuestProperties, 332));
+        Assert.Equal(4096u, Get(profile.NativeProperties, 332));
+        Assert.Equal((uint)profile.BufferBytes, Get(profile.GuestProperties, 324));
+        Assert.Equal((uint)(profile.BufferBytes / 4), Get(profile.GuestProperties, 316));
+        Assert.Equal(1UL << 30, profile.MemoryTypes[0].HeapSize);
+    }
+
+    [Fact]
+    public void LowerNativeLimitsAlsoConstrainCreationProfile()
+    {
+        var profile = Profile(nativeCount: 12, allocationSize: 8UL * 1024 * 1024,
+            nativeSide: 512, nativeLayers: 4, slots: 8);
+        Assert.Equal(12u, profile.AllocationCount);
+        Assert.Equal(512u, profile.ImageSide);
+        Assert.Equal(512u, profile.ViewportWidth);
+        Assert.Equal(512u, profile.FramebufferHeight);
+        Assert.Equal(4u, profile.ArrayLayers);
+        Assert.Equal(8u, profile.DescriptorSlots);
+        Assert.Equal(8UL * 1024 * 1024, profile.AllocationBytes);
+        Assert.Equal(profile.AllocationBytes, profile.BufferBytes);
+        Assert.Equal(profile.ImageSide, Get(profile.GuestProperties, 300));
+        Assert.Equal(profile.ArrayLayers, Get(profile.GuestProperties, 312));
+    }
+
+    [Fact]
+    public void IncompleteNativeSnapshotIsRejected()
+    {
+        var good = Profile();
+        Assert.False(DirectVulkanPhysicalProfile.TryCreate(good.NativeProperties, good.NativeMemoryProperties, 0, 1024, out _));
+        Assert.False(DirectVulkanPhysicalProfile.TryCreate(good.NativeProperties, good.NativeMemoryProperties, 16, 0, out _));
+        byte[] memory = good.NativeMemoryProperties.ToArray();
+        Put(memory, 8, 1); // invalid heap index
+        Assert.False(DirectVulkanPhysicalProfile.TryCreate(good.NativeProperties, memory, 16, 1024, out _));
+    }
+}

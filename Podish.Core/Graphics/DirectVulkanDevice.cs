@@ -554,7 +554,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             return DispatchPromotedPhysical(s, task, physical, f);
         switch ((DirectVulkanOperation)f[0])
         {
-            case DirectVulkanOperation.GetPhysicalDeviceProperties: Query(task, s.Properties, physical, f[2], 824); return Success;
+            case DirectVulkanOperation.GetPhysicalDeviceProperties: Write(task, f[2], s.PhysicalProfiles[physical].GuestProperties); return Success;
             case DirectVulkanOperation.GetPhysicalDeviceFeatures:
                 Span<byte> features = stackalloc byte[220];
                 GuestBaseFeatures(s, physical, features);
@@ -564,7 +564,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 return FormatProperties(s, task, physical, (uint)f[2], f[3]);
             case DirectVulkanOperation.GetPhysicalDeviceImageFormatProperties:
                 return QueryImageFormat(s, task, physical, f);
-            case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties: Query(task, s.Memory, physical, f[2], 520); return Success;
+            case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties: Write(task, f[2], s.PhysicalProfiles[physical].NativeMemoryProperties); return Success;
             case DirectVulkanOperation.GetPhysicalDeviceQueueFamilyProperties: return Queues(s, task, physical, f[2], f[3]);
             case DirectVulkanOperation.CreateDevice:
                 return CreateLogicalDevice(s, task, physical, f[2], f[3], f[4]);
@@ -706,8 +706,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             }
             if (count > physical.Length) return InitializationFailed;
             Array.Resize(ref physical, (int)count);
+            var profiles = new Dictionary<nint, DirectVulkanPhysicalProfile>((int)count);
+            foreach (nint device in physical)
+                if (device == 0 || !ReadPhysicalProfile(s, device, out var profile) || !profiles.TryAdd(device, profile))
+                    return InitializationFailed;
             var tokens = new ulong[count];
             for (int i = 0; i < tokens.Length; i++) tokens[i] = Token((uint)s.Token);
+            s.PhysicalProfiles = profiles;
             s.PhysicalTokens = tokens;
             s.PhysicalDevices = physical;
         }
@@ -739,37 +744,6 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         WriteCount(task, countAddress, written);
         return written < available ? Incomplete : Success;
     }
-
-    private static void Query(FiberTask task, nint proc, nint physical, ulong output, int size)
-    {
-        Span<byte> bytes = stackalloc byte[size];
-        bytes.Clear();
-        fixed (byte* pointer = bytes)
-            ((delegate* unmanaged<nint, void*, void>)proc)(physical, pointer);
-        if (size == 824)
-        {
-            Put32(bytes, 0, Version10);
-            // Expose the smaller native/implemented bounds for the reviewed
-            // LP64 limits. Alignment and native resource requirements stay
-            // native. This is still not a conformant core feature/limit set.
-            ClampProperty(bytes, 300, MaxImageSide); // maxImageDimension2D
-            ClampProperty(bytes, 312, MaxImageArrayLayers); // maxImageArrayLayers
-            ClampProperty(bytes, 328, MaxPushBytes);
-            ClampProperty(bytes, 332, MaxAllocations);
-            ClampProperty(bytes, 360, 1); // maxBoundDescriptorSets
-            ClampProperty(bytes, 572, 1); // maxViewports
-            ClampProperty(bytes, 576, MaxImageSide); // maxViewportDimensions[0]
-            ClampProperty(bytes, 580, MaxImageSide); // maxViewportDimensions[1]
-            ClampProperty(bytes, 660, MaxImageSide); // maxFramebufferWidth
-            ClampProperty(bytes, 664, MaxImageSide); // maxFramebufferHeight
-            ClampProperty(bytes, 668, 1); // maxFramebufferLayers
-            ClampProperty(bytes, 688, 1); // maxColorAttachments
-        }
-        Write(task, output, bytes);
-    }
-
-    private static void ClampProperty(Span<byte> bytes, int offset, uint limit) =>
-        Put32(bytes, offset, Math.Min(U32(bytes, offset), limit));
 
     private static int Queues(Session s, FiberTask task, nint physical, ulong countAddress, ulong output)
     {
@@ -945,8 +919,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
         if (destroy == 0) return InitializationFailed;
         Device device;
-        try { device = new Device(handle, destroy) { Extensions = enabled, RobustBufferAccess = robust, Storage16 = storage16,
-            ShaderTarget = DirectVulkanCapabilityPolicy.ShaderEnvironment(s.GuestApi, s.NativeApi, _hostMinimumPhysicalVersion), DepthResolveCapability = depthResolveCapability, MultiviewCapability = multiview ? multiviewCapability : default }; }
+        try { device = new Device(handle, destroy) { Profile = s.PhysicalProfiles[physical], Extensions = enabled, RobustBufferAccess = robust, Storage16 = storage16,
+            ShaderTarget = DirectVulkanCapabilityPolicy.ShaderEnvironment(s.GuestApi, s.NativeApi, s.PhysicalProfiles[physical].NativeApi), DepthResolveCapability = depthResolveCapability, MultiviewCapability = multiview ? multiviewCapability : default }; }
         catch
         {
             ((delegate* unmanaged<nint, void*, void>)destroy)(handle, null);
@@ -1014,7 +988,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         // Vulkan 1.0 core usage only; exclusive sharing, no sparse/external
         // memory or other extensions. Limit resource size in this prototype.
         if (U32(bytes, 0) != 12 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 ||
-            size == 0 || size > 16 * 1024 * 1024 || usage == 0 || (usage & ~0x1ffu) != 0 ||
+            size == 0 || size > device.Profile.BufferBytes || usage == 0 || (usage & ~0x1ffu) != 0 ||
             U32(bytes, 36) != 0 || U32(bytes, 40) != 0)
             return InitializationFailed;
         bytes[..8].Clear();
@@ -1038,7 +1012,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if ((device.MemoryTypes[i].Flags & ~0xfu) == 0)
                 supportedTypes |= 1u << i;
         requirements.TypeBits &= supportedTypes;
-        if (requirements.Size < size || !IsPowerOfTwo(requirements.Alignment) || requirements.TypeBits == 0)
+        if (requirements.Size < size || requirements.Size > device.Profile.AllocationBytes || !IsPowerOfTwo(requirements.Alignment) || requirements.TypeBits == 0)
         {
             ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer, null);
             return InitializationFailed;

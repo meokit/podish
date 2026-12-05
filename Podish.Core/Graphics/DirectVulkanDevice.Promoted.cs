@@ -44,10 +44,10 @@ internal sealed unsafe partial class DirectVulkanDevice
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) |
         (NativeDrawParameters(s, physical) ? GuestExtension.ShaderDrawParameters : GuestExtension.None) |
-        (DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, _hostMinimumPhysicalVersion, _shaderValidator != null)
+        (DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, s.PhysicalProfiles[physical].NativeApi, _shaderValidator != null)
             ? GuestExtension.RelaxedBlockLayout : GuestExtension.None) |
         (NativeStorage16(s, physical) ? GuestExtension.Storage16 : GuestExtension.None) |
-        (DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, _hostMinimumPhysicalVersion, _shaderValidator != null)
+        (DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, s.PhysicalProfiles[physical].NativeApi, _shaderValidator != null)
             ? GuestExtension.StorageBufferStorageClass : GuestExtension.None) |
         (NativeDeviceGroup(s, physical) ? GuestExtension.DeviceGroup : GuestExtension.None) |
         (NativeDynamicRendering(s, physical) != NativeDynamicRenderingPath.None ? GuestExtension.DynamicRendering : GuestExtension.None) |
@@ -187,7 +187,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return PropertiesPromoted(s, task, physical, f[2]);
             case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties2:
                 if (!PlainPromotedOutput(task, f[2], DirectVulkanStruct.PhysicalDeviceMemoryProperties2)) return InitializationFailed;
-                Query(task, s.Memory, physical, GuestOffset(f[2], 16), 520);
+                Write(task, GuestOffset(f[2], 16), s.PhysicalProfiles[physical].NativeMemoryProperties);
                 return Success;
             case DirectVulkanOperation.GetPhysicalDeviceFormatProperties2:
                 if (!PlainPromotedOutput(task, f[3], DirectVulkanStruct.FormatProperties2)) return InitializationFailed;
@@ -264,8 +264,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             else if (type == DirectVulkanStruct.PhysicalDeviceMaintenance3Properties)
             {
-                Put32(native, 16, Math.Min(U32(native, 16), MaxSlots));
-                Put64(native, 24, Math.Min(U64(native, 24), MaxAllocationBytes));
+                Put32(native, 16, s.PhysicalProfiles[physical].DescriptorSlots);
+                Put64(native, 24, s.PhysicalProfiles[physical].AllocationBytes);
             }
             else if (type == DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreProperties)
                 Put64(native, 16, NativeTimeline(s, physical).MaxDifference);
@@ -284,7 +284,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return InitializationFailed;
             Write(task, GuestOffset(nodes[i], 16), native.Slice(16, DirectVulkanAbi.StructureSize(type) - 16));
         }
-        Query(task, s.Properties, physical, GuestOffset(output, 16), 824);
+        Write(task, GuestOffset(output, 16), s.PhysicalProfiles[physical].GuestProperties);
         return Success;
     }
 

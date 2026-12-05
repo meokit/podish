@@ -49,24 +49,24 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     // Restricted viewport: finite integer-valued dimensions, negative
     // height only when native maintenance1 was enabled for this device.
-    private static bool ViewportBounds(ReadOnlySpan<byte> b, bool negativeHeight, out uint right, out uint bottom)
+    private static bool ViewportBounds(DirectVulkanPhysicalProfile profile, ReadOnlySpan<byte> b, bool negativeHeight, out uint right, out uint bottom)
     {
         right = bottom = 0;
         float x = F32(b, 0), y = F32(b, 4), w = F32(b, 8), h = F32(b, 12);
         if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(w) || !float.IsFinite(h) ||
             x < 0 || y < 0 || w < 1 || h == 0 || (h < 0 && !negativeHeight) ||
-            x + w > MaxImageSide || MathF.Min(y, y + h) < 0 || MathF.Max(y, y + h) > MaxImageSide ||
+            x + w > profile.ViewportWidth || MathF.Min(y, y + h) < 0 || MathF.Max(y, y + h) > profile.ViewportHeight ||
             x != MathF.Truncate(x) || y != MathF.Truncate(y) || w != MathF.Truncate(w) || h != MathF.Truncate(h) ||
             F32(b, 16) != 0 || F32(b, 20) != 1) return false;
         right = (uint)(x + w); bottom = (uint)MathF.Max(y, y + h);
         return true;
     }
 
-    private static bool ScissorBounds(ReadOnlySpan<byte> b, out uint right, out uint bottom)
+    private static bool ScissorBounds(DirectVulkanPhysicalProfile profile, ReadOnlySpan<byte> b, out uint right, out uint bottom)
     {
         right = bottom = 0;
         uint x = U32(b, 0), y = U32(b, 4), w = U32(b, 8), h = U32(b, 12);
-        if (w == 0 || h == 0 || (ulong)x + w > MaxImageSide || (ulong)y + h > MaxImageSide) return false;
+        if (w == 0 || h == 0 || (ulong)x + w > profile.FramebufferWidth || (ulong)y + h > profile.FramebufferHeight) return false;
         right = x + w; bottom = y + h;
         return true;
     }
@@ -76,7 +76,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanGraphicsRecord(d, c) || (uint)f[2] != 0 || (uint)f[3] != 1) return Poison(c);
         Span<byte> b = stackalloc byte[viewport ? 24 : 16];
         Read(task, f[4], b);
-        if (!(viewport ? ViewportBounds(b, d.Maintenance1Enabled, out uint right, out uint bottom) : ScissorBounds(b, out right, out bottom)))
+        if (!(viewport ? ViewportBounds(d.Profile, b, d.Maintenance1Enabled, out uint right, out uint bottom) : ScissorBounds(d.Profile, b, out right, out bottom)))
             return Poison(c);
         fixed (byte* p = b)
             ((delegate* unmanaged<nint, uint, uint, void*, void>)(viewport ? d.SetViewport : d.SetScissor))(c.Handle, 0, 1, p);

@@ -25,8 +25,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (NativeDepthResolve(s, physical).Path == NativeDepthResolvePath.None) return NativeDynamicRenderingPath.None;
         s.DynamicRenderingCapabilities ??= [];
         if (s.DynamicRenderingCapabilities.TryGetValue(physical, out var path)) return path;
-        Span<byte> properties = stackalloc byte[824]; properties.Clear();
-        fixed (byte* p = properties) ((delegate* unmanaged<nint, void*, void>)s.Properties)(physical, p);
+        var properties = s.PhysicalProfiles[physical].NativeProperties;
         uint api = U32(properties, 0);
         bool extension = Math.Min(api, s.NativeApi) < Version13 && HasNativeDeviceExtension(s.Instance, physical, DynamicRenderingName);
         if (Math.Min(api, s.NativeApi) < Version13 && !extension) return NativeDynamicRenderingPath.None;
@@ -47,15 +46,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private bool AnyDynamicRendering(Session s)
     {
         if (s.AnyDynamicRendering is bool known) return known;
-        var enumerate = (delegate* unmanaged<nint, uint*, nint*, int>)s.Enumerate;
-        uint count = 0;
-        if (enumerate(s.Instance, &count, null) != Success || count is 0 or > MaxPhysicalDevices) return false;
-        Span<nint> physical = stackalloc nint[(int)count];
-        uint capacity = count;
-        fixed (nint* p = physical)
-            if (enumerate(s.Instance, &count, p) != Success || count > capacity) return false;
+        if (EnsurePhysicalDevices(s) != Success) return false;
         bool available = false;
-        foreach (nint device in physical[..(int)count])
+        foreach (nint device in s.PhysicalDevices!)
             if (NativeDynamicRendering(s, device) != NativeDynamicRenderingPath.None) { available = true; break; }
         return (s.AnyDynamicRendering = available).Value;
     }
@@ -138,6 +131,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             U32(root, 16) != 0 || U32(root, 20) != 0 || U32(root, 24) != 0 || U32(root, 36) != 1 ||
             U32(root, 44) != 1 || (U64(root, 56) == 0) != (U64(root, 64) == 0)) return Poison(c);
         uint width = U32(root, 28), height = U32(root, 32), mask = U32(root, 40);
+        if (width > d.Profile.FramebufferWidth || height > d.Profile.FramebufferHeight) return Poison(c);
         Span<byte> group = stackalloc byte[32], groupRect = stackalloc byte[16];
         bool hasGroup = U64(root, 8) != 0;
         if (hasGroup && !ReadGroupRenderBegin(d, task, U64(root, 8), group, groupRect, width, height)) return Poison(c);

@@ -10,10 +10,8 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int OutOfHostMemory = -1, OutOfDeviceMemory = -2, MemoryMapFailed = -5;
-    private const ulong MaxAllocationBytes = 32 * 1024 * 1024;
     private const ulong MaxDeviceMemoryBytes = 64 * 1024 * 1024;
     private const ulong MaxContainerMemoryBytes = 256 * 1024 * 1024;
-    private const int MaxAllocations = 64;
     private const uint HostVisible = 2, HostCoherent = 4, LazyMemory = 0x10;
     private ulong _liveMemoryBytes;
 
@@ -52,7 +50,6 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal ulong MemoryToken, MemoryOffset;
     }
 
-    private readonly record struct MemoryType(uint Flags, ulong HeapSize);
 
     private sealed class Allocation(ulong handle, ulong size, uint type, uint flags, ulong dedicatedToken = 0)
     {
@@ -91,7 +88,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal ulong QueueToken;
         internal uint QueueFamily, QueueFlags;
         internal ulong MapAlignment, AtomSize, MemoryBytes;
-        internal MemoryType[] MemoryTypes = [];
+        internal ReadOnlySpan<DirectVulkanPhysicalProfile.MemoryType> MemoryTypes => Profile.MemoryTypes;
         internal readonly Dictionary<ulong, Allocation> Allocations = [];
         internal bool Lost, Pending;
     }
@@ -129,34 +126,19 @@ internal sealed unsafe partial class DirectVulkanDevice
 
         // These fixed offsets are Vulkan LP64 layouts, checked by the native
         // and guest ABI probes. Never pass a guest VkPhysicalDevice pointer.
-        Span<byte> properties = stackalloc byte[824];
-        properties.Clear();
-        fixed (byte* p = properties)
-            ((delegate* unmanaged<nint, void*, void>)s.Properties)(physical, p);
+        var properties = d.Profile.NativeProperties;
         d.MapAlignment = U64(properties, 600);
         d.MaxDispatchX = U32(properties, 516); d.MaxDispatchY = U32(properties, 520); d.MaxDispatchZ = U32(properties, 524);
         d.TexelAlignment = U64(properties, 608);
-        d.MaxTexelElements = U32(properties, 316);
+        d.MaxTexelElements = d.Profile.TexelElements;
         d.UniformAlignment = U64(properties, 616);
         d.StorageAlignment = U64(properties, 624);
-        d.MaxUniformRange = U32(properties, 320);
-        d.MaxStorageRange = U32(properties, 324);
+        d.MaxUniformRange = d.Profile.UniformRange;
+        d.MaxStorageRange = d.Profile.StorageRange;
         d.AtomSize = U64(properties, 792);
         if (!IsPowerOfTwo(d.MapAlignment) || d.MapAlignment > 1024 * 1024 ||
-            !IsPowerOfTwo(d.AtomSize) || d.AtomSize > MaxAllocationBytes) return false;
+            !IsPowerOfTwo(d.AtomSize) || d.AtomSize > d.Profile.AllocationBytes) return false;
 
-        Span<byte> memory = stackalloc byte[520];
-        memory.Clear();
-        fixed (byte* p = memory) ((delegate* unmanaged<nint, void*, void>)s.Memory)(physical, p);
-        uint types = U32(memory, 0), heaps = U32(memory, 260);
-        if (types is 0 or > 32 || heaps is 0 or > 16) return false;
-        d.MemoryTypes = new MemoryType[types];
-        for (int i = 0; i < d.MemoryTypes.Length; i++)
-        {
-            uint flags = U32(memory, 4 + i * 8), heap = U32(memory, 8 + i * 8);
-            if (heap >= heaps) return false;
-            d.MemoryTypes[i] = new MemoryType(flags, U64(memory, 264 + (int)heap * 16));
-        }
         d.QueueFamily = family;
         d.QueueFlags = queueFlags & ~8u;
         nint queue = 0;
@@ -239,19 +221,19 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int Allocate(Session s, Device d, FiberTask task, ulong info, ulong allocator, ulong output)
     {
-        if (allocator != 0 || d.Allocations.Count >= MaxAllocations) return InitializationFailed;
+        if (allocator != 0 || d.Allocations.Count >= d.Profile.AllocationCount) return InitializationFailed;
         Span<byte> bytes = stackalloc byte[32];
         Read(task, info, bytes);
         ulong size = U64(bytes, 16);
         uint type = U32(bytes, 24);
         if (U32(bytes, 0) != 5 || size == 0 || type >= d.MemoryTypes.Length)
             return InitializationFailed;
-        var properties = d.MemoryTypes[type];
+        var properties = d.MemoryTypes[(int)type];
         // Lazy DEVICE_LOCAL memory is a genuine Vulkan allocation type,
         // bound only to validated transient color attachments (never mapped).
         // Protected, device-coherent or unknown extension flags stay excluded.
         if (!SupportedMemoryType(properties.Flags)) return FeatureNotPresent;
-        if (size > MaxAllocationBytes || size > properties.HeapSize ||
+        if (size > d.Profile.AllocationBytes || size > properties.HeapSize ||
             size > MaxDeviceMemoryBytes - d.MemoryBytes || size > MaxContainerMemoryBytes - _liveMemoryBytes)
             return OutOfDeviceMemory;
 

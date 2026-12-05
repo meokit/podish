@@ -124,3 +124,26 @@ KosmicKrisp token/HAL/stock loader, Wayland/PGR1 and Wasm/ANGLE build
 regression at each step. CTS is the eventual conformance evidence;
 the bounded probes are integration evidence and do not substitute
 for it.
+
+### Implemented first slice: shared physical profile
+
+A session snapshots actual native core Properties2, Maintenance3
+properties and native memory properties once for each enumerated
+physical device; the device stores the exact profile of its selected
+physical handle. The snapshot is independent of the guest and has no
+writable aliases. Core and KHR Properties2 queries use the same clipped
+properties. Image-format limits and ordinary/imported image creation,
+buffer creation/requirements, viewport/scissor/framebuffer/dynamic
+render extent, push ranges, descriptor-layout slots and memory
+allocation limits use that same profile. Max storage/uniform buffer
+ranges and texel-buffer elements cannot exceed the existing buffer
+resource cap. Native format-specific queries remain authoritative.
+
+Default maxima have not been raised: 1024 side, six layers, 64 guest
+allocations, 32 MiB allocation, 16 MiB buffer, 16 descriptor slots,
+128 push bytes. Smaller actual host values further constrain the profile.
+Only reviewed limits are clamped; unimplemented general Vulkan
+semantics and other limits remain explicitly unverified in the matrix.
+Memory heap size is a measured physical property, not a reservation
+or a promise of available memory. Device/container budget accounting
+is separate from the physical snapshot.

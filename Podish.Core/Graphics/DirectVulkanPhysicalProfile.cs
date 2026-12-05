@@ -1,0 +1,90 @@
+using System.Buffers.Binary;
+
+namespace Podish.Core.Graphics;
+
+// Immutable, reviewed LP64 physical-device capability snapshot. Per-resource
+// limits are not reservations and are independent of device/container quotas.
+internal sealed class DirectVulkanPhysicalProfile
+{
+    internal const uint ImageSideCap = 1024, ArrayLayerCap = 6, AllocationCountCap = 64,
+        PushBytesCap = 128, DescriptorSlotsCap = 16;
+    internal const ulong AllocationBytesCap = 32UL * 1024 * 1024, BufferBytesCap = 16UL * 1024 * 1024;
+
+    internal readonly record struct MemoryType(uint Flags, uint HeapIndex, ulong HeapSize);
+
+    private readonly byte[] _nativeProperties, _guestProperties, _memory;
+    private readonly MemoryType[] _memoryTypes;
+    internal ReadOnlySpan<MemoryType> MemoryTypes => _memoryTypes;
+    internal readonly uint NativeAllocationCount, AllocationCount, ImageSide, ArrayLayers,
+        FramebufferWidth, FramebufferHeight, ViewportWidth, ViewportHeight, PushBytes, DescriptorSlots, TexelElements, UniformRange, StorageRange;
+    internal readonly ulong AllocationBytes, BufferBytes;
+    internal uint NativeApi => U32(_nativeProperties, 0);
+    internal ReadOnlySpan<byte> NativeProperties => _nativeProperties;
+    internal ReadOnlySpan<byte> GuestProperties => _guestProperties;
+    internal ReadOnlySpan<byte> NativeMemoryProperties => _memory;
+
+    private DirectVulkanPhysicalProfile(ReadOnlySpan<byte> properties, ReadOnlySpan<byte> memory,
+        uint nativeDescriptorSlots, ulong nativeAllocationBytes, MemoryType[] types)
+    {
+        _nativeProperties = properties.ToArray();
+        _guestProperties = properties.ToArray();
+        _memory = memory.ToArray();
+        _memoryTypes = types;
+        NativeAllocationCount = U32(properties, 332);
+        AllocationCount = Clamp(332, AllocationCountCap);
+        ImageSide = Clamp(300, ImageSideCap);
+        ArrayLayers = Clamp(312, ArrayLayerCap);
+        PushBytes = Clamp(328, PushBytesCap);
+        DescriptorSlots = Math.Min(nativeDescriptorSlots, DescriptorSlotsCap);
+        AllocationBytes = Math.Min(nativeAllocationBytes, AllocationBytesCap);
+        BufferBytes = Math.Min(AllocationBytes, BufferBytesCap);
+        TexelElements = Clamp(316, (uint)(BufferBytes / 4));
+        UniformRange = Clamp(320, (uint)BufferBytes);
+        StorageRange = Clamp(324, (uint)BufferBytes);
+        FramebufferWidth = Clamp(660, ImageSide);
+        FramebufferHeight = Clamp(664, ImageSide);
+        ViewportWidth = Clamp(576, ImageSide);
+        ViewportHeight = Clamp(580, ImageSide);
+        Clamp(360, 1); // maxBoundDescriptorSets
+        Clamp(572, 1); // maxViewports
+        Clamp(668, 1); // maxFramebufferLayers
+        Clamp(688, 1); // maxColorAttachments
+        BinaryPrimitives.WriteUInt32LittleEndian(_guestProperties, 1u << 22); // guest 1.0
+    }
+
+    private static uint U32(ReadOnlySpan<byte> data, int offset) => BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);
+    private static ulong U64(ReadOnlySpan<byte> data, int offset) => BinaryPrimitives.ReadUInt64LittleEndian(data[offset..]);
+    private uint Clamp(int offset, uint cap)
+    {
+        uint value = Math.Min(U32(_nativeProperties, offset), cap);
+        BinaryPrimitives.WriteUInt32LittleEndian(_guestProperties.AsSpan(offset), value);
+        return value;
+    }
+
+    internal static bool TryCreate(ReadOnlySpan<byte> properties, ReadOnlySpan<byte> memory,
+        uint nativeDescriptorSlots, ulong nativeAllocationBytes, out DirectVulkanPhysicalProfile profile)
+    {
+        profile = null!;
+        if (properties.Length != 824 || memory.Length != 520 ||
+            U32(properties, 0) < ((1u << 22) | (1u << 12)) ||
+            nativeDescriptorSlots == 0 || nativeAllocationBytes == 0 ||
+            U32(properties, 300) == 0 || U32(properties, 312) == 0 ||
+            U32(properties, 328) == 0 || U32(properties, 332) == 0 ||
+            U32(properties, 576) == 0 || U32(properties, 580) == 0 ||
+            U32(properties, 660) == 0 || U32(properties, 664) == 0)
+            return false;
+        uint types = U32(memory, 0), heaps = U32(memory, 260);
+        if (types is 0 or > 32 || heaps is 0 or > 16) return false;
+        var values = new MemoryType[types];
+        for (int i = 0; i < values.Length; i++)
+        {
+            uint flags = U32(memory, 4 + i * 8), heap = U32(memory, 8 + i * 8);
+            if (heap >= heaps) return false;
+            ulong size = U64(memory, 264 + (int)heap * 16);
+            if (size == 0) return false;
+            values[i] = new(flags, heap, size);
+        }
+        profile = new(properties, memory, nativeDescriptorSlots, nativeAllocationBytes, values);
+        return true;
+    }
+}

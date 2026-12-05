@@ -75,7 +75,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, void*, void>)properties)(physical, p);
         }
         ulong alignment = U64(host, 16);
-        if (!IsPowerOfTwo(alignment) || alignment > (ulong)Environment.SystemPageSize || alignment > MaxAllocationBytes ||
+        if (!IsPowerOfTwo(alignment) || alignment > (ulong)Environment.SystemPageSize || alignment > s.PhysicalProfiles[physical].AllocationBytes ||
             U32(props, 16) < Version11 || !NativeExternalBuffer(query, physical))
             return 0;
         return alignment;
@@ -98,7 +98,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             (usage & (ColorAttachment | TransferDestination)) == 0 ||
             (usage & ColorAttachment) != 0 && (d.QueueFlags & 1) == 0) return false;
         Span<byte> properties = stackalloc byte[32];
-        return ImageFormat(d.ImageFormatQuery, d.Physical, usage | TransferSource | TransferDestination, 0, properties) == Success &&
+        return ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, usage | TransferSource | TransferDestination, 0, properties) == Success &&
             U32(properties, 0) >= width && U32(properties, 4) >= height;
     }
 
@@ -121,7 +121,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.NativeBufferAlignment == 0 || !NativeBufferMode(s)) return ExtensionNotPresent;
         uint width = U32(b, 28), height = U32(b, 32), usage = U32(b, 56);
         if (U32(b, 0) != 14 || U32(b, 16) != 0 || U32(b, 20) != Image2D || U32(b, 24) != Rgba8 ||
-            width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(b, 36) != 1 ||
+            width == 0 || width > d.Profile.ImageSide || height == 0 || height > d.Profile.ImageSide || U32(b, 36) != 1 ||
             U32(b, 40) != 1 || U32(b, 44) != 1 || U32(b, 48) != 1 || U32(b, 52) != 0 ||
             U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined) return FormatNotSupported;
         bool render = (usage & ColorAttachment) != 0;
@@ -192,9 +192,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             uint allowed = U32(props, 16) & req.TypeBits;
             uint type = 0;
             while (type < d.MemoryTypes.Length && ((allowed & (1u << (int)type)) == 0 ||
-                (d.MemoryTypes[type].Flags & (HostVisible | HostCoherent)) != (HostVisible | HostCoherent) ||
-                (d.MemoryTypes[type].Flags & ~0xfu) != 0)) type++;
-            if (type == d.MemoryTypes.Length || size > d.MemoryTypes[type].HeapSize) return InvalidExternalHandle;
+                (d.MemoryTypes[(int)type].Flags & (HostVisible | HostCoherent)) != (HostVisible | HostCoherent) ||
+                (d.MemoryTypes[(int)type].Flags & ~0xfu) != 0)) type++;
+            if (type == d.MemoryTypes.Length || size > d.MemoryTypes[(int)type].HeapSize) return InvalidExternalHandle;
             Span<byte> import = stackalloc byte[32], allocation = stackalloc byte[32];
             InitHeader(import, 1000178000); Put32(import, 16, ForeignHostMemory); Put64(import, 24, (ulong)lease.Pointer);
             InitHeader(allocation, 5); Put64(allocation, 16, size); Put32(allocation, 24, type);
@@ -220,13 +220,13 @@ internal sealed unsafe partial class DirectVulkanDevice
             req = default;
             ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)d.ImageRequirements)(d.Handle, optimal, &req);
             optimalSize = req.Size;
-            if (optimalSize == 0 || optimalSize > MaxAllocationBytes || !IsPowerOfTwo(req.Alignment) ||
+            if (optimalSize == 0 || optimalSize > d.Profile.AllocationBytes || !IsPowerOfTwo(req.Alignment) ||
                 optimalSize > MaxDeviceMemoryBytes - d.MemoryBytes - size ||
                 optimalSize > MaxContainerMemoryBytes - _liveMemoryBytes - size) return OutOfDeviceMemory;
             type = 0;
             while (type < d.MemoryTypes.Length && ((req.TypeBits & (1u << (int)type)) == 0 ||
-                (d.MemoryTypes[type].Flags & 1) == 0 || (d.MemoryTypes[type].Flags & ~0xfu) != 0)) type++;
-            if (type == d.MemoryTypes.Length || optimalSize > d.MemoryTypes[type].HeapSize) return FeatureNotPresent;
+                (d.MemoryTypes[(int)type].Flags & 1) == 0 || (d.MemoryTypes[(int)type].Flags & ~0xfu) != 0)) type++;
+            if (type == d.MemoryTypes.Length || optimalSize > d.MemoryTypes[(int)type].HeapSize) return FeatureNotPresent;
             InitHeader(allocation, 5); Put64(allocation, 16, optimalSize); Put32(allocation, 24, type);
             fixed (byte* p = allocation)
                 rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.AllocateMemory)(d.Handle, p, null, &optimalMemory);

@@ -202,17 +202,17 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 
 | Limit | Core minimum | Host measured | Guest cap | Status | Implementation |
 |---|---:|---:|---:|---|---|
-| limits.maxImageDimension2D | 4096 | 32768 | 1024 | BLOCKER | MaxImageSide |
-| limits.maxImageArrayLayers | 256 | 2048 | 6 | BLOCKER | MaxImageArrayLayers |
-| limits.maxMemoryAllocationCount | 4096 | 4096 | 64 | BLOCKER | MaxAllocations |
+| limits.maxImageDimension2D | 4096 | 32768 | 1024 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
+| limits.maxImageArrayLayers | 256 | 2048 | 6 | BLOCKER | PhysicalProfile.ArrayLayers |
+| limits.maxMemoryAllocationCount | 4096 | 4096 | 64 | BLOCKER | PhysicalProfile.AllocationCount |
 | limits.maxBoundDescriptorSets | 4 | 32 | 1 | BLOCKER | Query + CreateLayout |
-| limits.maxFramebufferWidth | 4096 | 16384 | 1024 | BLOCKER | MaxImageSide |
-| limits.maxFramebufferHeight | 4096 | 16384 | 1024 | BLOCKER | MaxImageSide |
+| limits.maxFramebufferWidth | 4096 | 16384 | 1024 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
+| limits.maxFramebufferHeight | 4096 | 16384 | 1024 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferLayers | 256 | 2048 | 1 | BLOCKER | whole-array framebuffer profile |
 | limits.maxColorAttachments | 4 | 8 | 1 | BLOCKER | attachment profile |
-| limits.maxPushConstantsSize | 128 | 256 | 128 | PASS | MaxPushBytes |
-| core11Properties.maxPerSetDescriptors | 1024 | 4294967295 | 16 | BLOCKER | MaxSlots |
-| core11Properties.maxMemoryAllocationSize | 1073741824 | 41747087360 | 33554432 | BLOCKER | MaxAllocationBytes |
+| limits.maxPushConstantsSize | 128 | 256 | 128 | PASS | PhysicalProfile.PushBytes |
+| core11Properties.maxPerSetDescriptors | 1024 | 4294967295 | 16 | BLOCKER | PhysicalProfile.DescriptorSlots |
+| core11Properties.maxMemoryAllocationSize | 1073741824 | 41747087360 | 33554432 | BLOCKER | PhysicalProfile.AllocationBytes |
 | core11Properties.maxMultiviewViewCount | 6 | 32 | 6 | PASS | multiview negotiated |
 | core11Properties.maxMultiviewInstanceIndex | 134217727 | 4294967295 | 134217727 | PASS | multiview negotiated |
 

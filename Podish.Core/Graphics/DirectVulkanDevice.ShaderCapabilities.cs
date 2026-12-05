@@ -19,13 +19,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         // The guest extension requires Properties2 + storage-buffer class.
         // Production native API floor is 1.1, so no native KHR name needed.
         if ((s.InstanceExtensions & GuestExtension.Properties2) == 0 ||
-            !DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, _hostMinimumPhysicalVersion, _shaderValidator != null))
+            !DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, s.PhysicalProfiles[physical].NativeApi, _shaderValidator != null))
             return false;
         return NativeSingleFeature(s, physical, 1000083000, s.Storage16Capabilities);
     }
 
     private bool NativeDrawParameters(Session s, nint physical) =>
-        DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, _hostMinimumPhysicalVersion, _shaderValidator != null) &&
+        DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, s.PhysicalProfiles[physical].NativeApi, _shaderValidator != null) &&
             NativeSingleFeature(s, physical, 1000063000, s.DrawParameterCapabilities);
 
     private bool NativeSingleFeature(Session s, nint physical, uint structureType, Dictionary<nint, bool> cache)

@@ -26,8 +26,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (_shaderValidator == null || (s.InstanceExtensions & GuestExtension.Properties2) == 0) return default;
         s.MultiviewCapabilities ??= [];
         if (s.MultiviewCapabilities.TryGetValue(physical, out var capability)) return capability;
-        Span<byte> properties = stackalloc byte[824]; properties.Clear();
-        fixed (byte* p = properties) ((delegate* unmanaged<nint, void*, void>)s.Properties)(physical, p);
+        var properties = s.PhysicalProfiles[physical].NativeProperties;
         uint physicalApi = U32(properties, 0);
         nint features = Proc(s.Instance, "vkGetPhysicalDeviceFeatures2\0"u8);
         if (features == 0 || s.Properties2 == 0) return default;
@@ -52,9 +51,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Verify real color and depth/stencil array attachment capacity in
         // the supported native formats and profile, not just maxViewCount.
         Span<byte> format = stackalloc byte[32];
-        uint layers = ImageFormat(s.ImageFormatProperties, physical,
+        uint layers = ImageFormat(s.PhysicalProfiles[physical], s.ImageFormatProperties, physical,
             ColorAttachment | TransferSource | TransferDestination, 0, format) == Success ? U32(format, 16) : 0;
-        uint depthLayers = ImageFormat(s.ImageFormatProperties, physical, DepthAttachment | TransferDestination, 0, format, DepthStencil)
+        uint depthLayers = ImageFormat(s.PhysicalProfiles[physical], s.ImageFormatProperties, physical, DepthAttachment | TransferDestination, 0, format, DepthStencil)
             == Success ? U32(format, 16) : 0;
         capability = DirectVulkanCapabilityPolicy.Multiview(s.NativeApi, physicalApi, extension,
             U32(feature, 16) == 1, U32(node, 16), U32(node, 20),
