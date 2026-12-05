@@ -33,7 +33,7 @@ public sealed class DirectVulkanPhysicalProfileTests
     {
         var profile = Profile();
         Assert.Equal(4096u, profile.NativeAllocationCount);
-        Assert.Equal(1024u, profile.AllocationCount);
+        Assert.Equal(2048u, profile.AllocationCount);
         Assert.Equal(2048u, profile.ImageSide);
         Assert.Equal(256u, profile.ArrayLayers);
         Assert.Equal(256u, profile.FramebufferLayers);
@@ -42,7 +42,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(8u, profile.ColorAttachments);
         Assert.Equal(32UL * 1024 * 1024, profile.AllocationBytes);
         Assert.Equal(16UL * 1024 * 1024, profile.BufferBytes);
-        Assert.Equal(1024u, Get(profile.GuestProperties, 332));
+        Assert.Equal(2048u, Get(profile.GuestProperties, 332));
         Assert.Equal(4096u, Get(profile.NativeProperties, 332));
         Assert.Equal((uint)profile.BufferBytes, Get(profile.GuestProperties, 324));
         Assert.Equal((uint)(profile.BufferBytes / 4), Get(profile.GuestProperties, 316));

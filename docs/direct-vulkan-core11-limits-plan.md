@@ -761,3 +761,22 @@ native token and stock SMP runs fill the actual advertised count,
 recycle half, bind and fill/read back first/middle/last, and free
 every allocation. The existing maximum-size and byte-exhaustion
 test still runs separately at its established 64 MiB peak.
+
+The 2048-guest-slot step was verified only after rechecking actual
+native 4096-slot capability and available host memory (64 GiB RAM,
+more than 17 GiB free pages at 16 KiB/page). Its single-device
+fixture holds 2048 × 16 KiB = 32 MiB of actual native allocations,
+with the same replacement/first-middle-last GPU lifecycle checks.
+The token and stock SMP loader runs both complete. The independent
+container object quota is 4128 (two full 2048+16 profiles), with
+the same simulated quota and release/retry test. No four-device
+full-count stress or larger per-resource allocation is performed.
+
+4096 remains a numeric blocker: the actual native limit counts
+bridge-owned allocations as well. Reserving the sixteen internal
+slots on this driver would cap the guest at 4080 even if that
+many were verified; 4096 × 16 KiB would also consume the entire
+existing device byte budget before backing allocations. Neither
+4080 nor 4096 is advertised or exercised here. Vulkan core version,
+32 MiB per-allocation cap, 64/256 MiB byte budgets and shared backing
+ABI remain unchanged.
