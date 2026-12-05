@@ -258,6 +258,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
         device.Buffers.Clear();
         CloseMemories(device);
+        if (device.MemoryBudget.Objects != 0 || device.MemoryBudget.Bytes != 0)
+            _logger.LogError("Direct Vulkan native memory ledger not empty after resource destruction: objects={Objects} bytes={Bytes}",
+                device.MemoryBudget.Objects, device.MemoryBudget.Bytes);
         ((delegate* unmanaged<nint, void*, void>)device.Destroy)(device.Handle, null);
         return true;
     }
@@ -312,7 +315,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 _deferredCloseSessions.Add(session);
                 // PumpDeferred has just observed the actual native fence
                 // as VK_NOT_READY under this same lifetime gate.
-                _logger.LogInformation("Direct Vulkan owner closed with native fence NOT_READY; retirement deferred (device {DeviceToken})", token);
+                _logger.LogInformation("Direct Vulkan owner closed with native fence NOT_READY; retirement deferred (device {DeviceToken}); native memory objects={Objects} bytes={Bytes}",
+                    token, device.MemoryBudget.Objects, device.MemoryBudget.Bytes);
                 ScheduleRetirement(device);
                 continue;
             }
@@ -341,7 +345,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (CloseDevice(device))
         {
             session.Devices.Remove(token);
-            _logger.LogInformation("Direct Vulkan deferred native device retired and destroyed (device {DeviceToken})", token);
+            _logger.LogInformation("Direct Vulkan deferred native device retired and destroyed (device {DeviceToken}); native memory objects={Objects} bytes={Bytes}",
+                token, device.MemoryBudget.Objects, device.MemoryBudget.Bytes);
         }
         else Quarantine(device);
         if (session.Devices.Values.Any(d => d.DeferredCloseSession != null)) return;

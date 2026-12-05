@@ -96,6 +96,8 @@ if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
     # Match every observed in-flight close to retirement of the same
     # opaque device token; do not infer success from an unrelated close.
     sed -n 's/.*owner closed with native fence NOT_READY.*(device \([0-9]*\)).*/\1/p' "$tmp/engine.log" | sort > "$tmp/closed"
-    sed -n 's/.*deferred native device retired and destroyed (device \([0-9]*\)).*/\1/p' "$tmp/engine.log" | sort > "$tmp/retired"
+    sed -n 's/.*owner closed with native fence NOT_READY.*(device \([0-9]*\)); native memory objects=3 bytes=[1-9][0-9]*.*/\1/p' "$tmp/engine.log" | sort > "$tmp/charged"
+    diff -u "$tmp/closed" "$tmp/charged"
+    sed -n 's/.*deferred native device retired and destroyed (device \([0-9]*\)); native memory objects=0 bytes=0.*/\1/p' "$tmp/engine.log" | sort > "$tmp/retired"
     diff -u "$tmp/closed" "$tmp/retired"
 fi

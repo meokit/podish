@@ -237,3 +237,11 @@ advertised limit is attempted. The current native memory type is
 host-visible/coherent (flags 0xf); explicit coherent flush is tested,
 but noncoherent native memory cannot be tested on this host. The
 existing noncoherent atom/range semantics remain in place.
+
+Actual native in-flight retirement is also verified by the existing
+opt-in HAL close probe. For each of four concurrent devices the driver
+reported a genuine NOT_READY fence at owner fd close, with three native
+allocation charges totaling 33,570,816 bytes. Only after actual native
+retirement/destruction did the same device log zero objects and zero
+bytes. The runner matches device identities and both counter states;
+it cannot pass merely because another device happened to retire.
