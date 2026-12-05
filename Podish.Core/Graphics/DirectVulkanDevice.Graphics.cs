@@ -8,7 +8,7 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int MaxGraphicsObjects = 32;
-    private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler }
+    private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler, BufferView }
     private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
         uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null)
     {
@@ -23,6 +23,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal nint CreateView, DestroyView, CreateShader, DestroyShader, CreateRenderPass, DestroyRenderPass;
         internal nint CreateFramebuffer, DestroyFramebuffer, CreateLayout, DestroyLayout, CreatePipeline, DestroyPipeline;
         internal nint BeginRenderPass, EndRenderPass, BindPipeline, Draw;
+        internal nint CreateBufferView, DestroyBufferView;
+        internal ulong TexelAlignment;
+        internal uint MaxTexelElements;
         internal readonly Dictionary<ulong, GraphicsObject> Graphics = [];
     }
 
@@ -44,10 +47,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.EndRenderPass = DeviceProc(s, d.Handle, "vkCmdEndRenderPass\0"u8);
         d.BindPipeline = DeviceProc(s, d.Handle, "vkCmdBindPipeline\0"u8);
         d.Draw = DeviceProc(s, d.Handle, "vkCmdDraw\0"u8);
+        d.CreateBufferView = DeviceProc(s, d.Handle, "vkCreateBufferView\0"u8);
+        d.DestroyBufferView = DeviceProc(s, d.Handle, "vkDestroyBufferView\0"u8);
         return d.CreateView != 0 && d.DestroyView != 0 && d.CreateShader != 0 && d.DestroyShader != 0 &&
             d.CreateRenderPass != 0 && d.DestroyRenderPass != 0 && d.CreateFramebuffer != 0 && d.DestroyFramebuffer != 0 &&
             d.CreateLayout != 0 && d.DestroyLayout != 0 && d.CreatePipeline != 0 && d.DestroyPipeline != 0 &&
-            d.BeginRenderPass != 0 && d.EndRenderPass != 0 && d.BindPipeline != 0 && d.Draw != 0;
+            d.BeginRenderPass != 0 && d.EndRenderPass != 0 && d.BindPipeline != 0 && d.Draw != 0 && d.CreateBufferView != 0 && d.DestroyBufferView != 0;
     }
 
     private static bool GetGraphics(Device d, ulong token, GraphicsKind kind, out GraphicsObject obj)
@@ -62,7 +67,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         GraphicsKind.View => d.DestroyView, GraphicsKind.Shader => d.DestroyShader,
         GraphicsKind.RenderPass => d.DestroyRenderPass, GraphicsKind.Framebuffer => d.DestroyFramebuffer,
         GraphicsKind.Layout => d.DestroyLayout, GraphicsKind.Pipeline => d.DestroyPipeline,
-        GraphicsKind.Cache => d.DestroyCache, GraphicsKind.Sampler => d.DestroySampler,
+        GraphicsKind.Cache => d.DestroyCache, GraphicsKind.Sampler => d.DestroySampler, GraphicsKind.BufferView => d.DestroyBufferView,
         _ => 0
     };
 
@@ -92,7 +97,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         // No native command is in flight. Reverse dependency order.
         Span<GraphicsKind> order = [GraphicsKind.Pipeline, GraphicsKind.Framebuffer, GraphicsKind.Layout,
-            GraphicsKind.Shader, GraphicsKind.RenderPass, GraphicsKind.View, GraphicsKind.Cache, GraphicsKind.Sampler];
+            GraphicsKind.Shader, GraphicsKind.RenderPass, GraphicsKind.View, GraphicsKind.Cache, GraphicsKind.Sampler, GraphicsKind.BufferView];
         foreach (var kind in order)
             foreach (var obj in d.Graphics.Values)
                 if (obj.Kind == kind) DestroyGraphicsNative(d, kind, obj.Handle);
@@ -105,6 +110,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             return DispatchCache(s, d, task, f);
         switch ((DirectVulkanOperation)f[0])
         {
+            case DirectVulkanOperation.DestroyBufferView: return DestroyGraphics(d, GraphicsKind.BufferView, f[2], f[3]);
+            case DirectVulkanOperation.CreateBufferView:
+                if (d.Lost) return DeviceLost;
+                if (f[3] != 0 || d.Graphics.Count >= MaxGraphicsObjects) return InitializationFailed;
+                return CreateBufferView(s, d, task, f[2], f[4]);
             case DirectVulkanOperation.DestroyImageView: return DestroyGraphics(d, GraphicsKind.View, f[2], f[3]);
             case DirectVulkanOperation.DestroyShaderModule: return DestroyGraphics(d, GraphicsKind.Shader, f[2], f[3]);
             case DirectVulkanOperation.DestroyRenderPass: return DestroyGraphics(d, GraphicsKind.RenderPass, f[2], f[3]);
@@ -158,6 +168,25 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool CreateHeader(ReadOnlySpan<byte> b, uint type) => Header(b, type) && U32(b, 16) == 0;
     private static void InitHeader(Span<byte> b, uint type) { b.Clear(); Put32(b, 0, type); }
     private static void PutPointer(Span<byte> b, int offset, void* ptr) => Put64(b, offset, (ulong)ptr);
+
+    private int CreateBufferView(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        Span<byte> b = stackalloc byte[56]; Read(task, address, b);
+        ulong token = U64(b, 24), offset = U64(b, 40), requested = U64(b, 48);
+        if (!CreateHeader(b, 13) || U32(b, 32) != Rgba8 ||
+            !d.Buffers.TryGetValue(token, out var buffer) || buffer.MemoryToken == 0 ||
+            offset >= buffer.Size || !IsPowerOfTwo(d.TexelAlignment) || offset % d.TexelAlignment != 0)
+            return InitializationFailed;
+        uint usage = buffer.Usage & 12u; // uniform/storage texel
+        if (usage == 0 || (usage & 4) != 0 && (d.BufferFormatFeatures & 8) == 0 ||
+            (usage & 8) != 0 && (d.BufferFormatFeatures & 16) == 0) return FormatNotSupported;
+        ulong range = requested == ulong.MaxValue ? (buffer.Size - offset) & ~3UL : requested;
+        if (range == 0 || (range & 3) != 0 || !Contains(buffer.Size, offset, range) || range / 4 > d.MaxTexelElements)
+            return InitializationFailed;
+        InitHeader(b, 13); Put64(b, 24, buffer.Handle); Put32(b, 32, Rgba8); Put64(b, 40, offset); Put64(b, 48, range);
+        fixed (byte* ptr = b)
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.BufferView, d.CreateBufferView, ptr, token);
+    }
 
     private int CreateView(Session s, Device d, FiberTask task, ulong address, ulong output)
     {

@@ -68,11 +68,9 @@ struct resource {
 };
 enum { Bytes = 4096 };
 
-static int make_resource(const struct api* a, VkDevice device, const VkPhysicalDeviceMemoryProperties* mp,
-                         VkDeviceSize atom, int cpu, struct resource* r) {
-    VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                             .size = Bytes,
-                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+static int make_resource_usage(const struct api* a, VkDevice device, const VkPhysicalDeviceMemoryProperties* mp,
+                               VkDeviceSize atom, int cpu, VkBufferUsageFlags usage, struct resource* r) {
+    VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = Bytes, .usage = usage};
     CHECK(a->createBuffer(device, &ci, NULL, &r->buffer) == VK_SUCCESS && r->buffer);
     VkMemoryRequirements req = {0};
     a->requirements(device, r->buffer, &req);
@@ -109,6 +107,11 @@ static int make_resource(const struct api* a, VkDevice device, const VkPhysicalD
     CHECK(a->allocate(device, &ai, NULL, &r->memory) == VK_SUCCESS && r->memory);
     CHECK(a->bind(device, r->buffer, r->memory, r->bindOffset) == VK_SUCCESS);
     return 0;
+}
+static int make_resource(const struct api* a, VkDevice device, const VkPhysicalDeviceMemoryProperties* mp,
+                         VkDeviceSize atom, int cpu, struct resource* r) {
+    return make_resource_usage(a, device, mp, atom, cpu,
+                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, r);
 }
 static VkMappedMemoryRange whole_range(const struct resource* r) {
     return (VkMappedMemoryRange){

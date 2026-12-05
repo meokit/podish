@@ -6,6 +6,7 @@ _Static_assert(sizeof(VkBufferImageCopy) == 56, "LP64 image copy");
 _Static_assert(sizeof(VkImageFormatProperties) == 32, "LP64 image format");
 _Static_assert(offsetof(VkImageMemoryBarrier, image) == 40, "image handle offset");
 
+#include "direct-resource-view-probe.h"
 #include "direct-transfer-probe.h"
 #ifdef PODISH_VK_DRAW
 #include "direct-draw-probe.h"
@@ -42,6 +43,8 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
     VkFormatProperties format = {0};
     vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
     CHECK(format.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    CHECK(run_resource_views(vkGetPhysicalDeviceImageFormatProperties, physical, deviceGet, device, foreignDevice, api,
+                             mp, atom, format) == 0);
     VkImageFormatProperties ip = {0};
     CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                                                    VK_IMAGE_TILING_OPTIMAL, usage, 0, &ip) == VK_SUCCESS &&

@@ -13,10 +13,10 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const uint IgnoredFamily = uint.MaxValue;
     private const int MaxImages = 8, MaxImageSide = 1024, FormatNotSupported = -11;
 
-    private sealed class Image(ulong handle, uint width, uint height, uint usage, MemoryRequirements requirements)
+    private sealed class Image(ulong handle, uint width, uint height, uint usage, uint tiling, MemoryRequirements requirements)
     {
         internal readonly ulong Handle = handle;
-        internal readonly uint Width = width, Height = height, Usage = usage;
+        internal readonly uint Width = width, Height = height, Usage = usage, Tiling = tiling;
         internal readonly MemoryRequirements Requirements = requirements;
         internal ulong MemoryToken;
         internal uint Layout;
@@ -36,8 +36,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         internal nint CreateImage, DestroyImage, ImageRequirements, BindImage, ClearImage, CopyImageToBuffer;
         internal nint ImageFormatQuery, Physical;
-        internal nint CopyBufferToImage, CopyImageRegion, BlitImage;
-        internal uint OptimalFormatFeatures;
+        internal nint CopyBufferToImage, CopyImageRegion, BlitImage, ImageSubresourceLayout;
+        internal uint OptimalFormatFeatures, LinearFormatFeatures, BufferFormatFeatures;
         internal readonly Dictionary<ulong, Image> Images = [];
     }
 
@@ -71,21 +71,21 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (s.FormatProperties != 0 && format == Rgba8)
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint optimal = U32(p, 4) & 0xcc80u;
-            p.Clear(); Put32(p, 4, optimal);
+            uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xcc80u, buffer = U32(p, 8) & 0x18u;
+            p.Clear(); Put32(p, 0, linear); Put32(p, 4, optimal); Put32(p, 8, buffer);
         }
         Write(task, output, p);
         return Success;
     }
 
-    private static int ImageFormat(nint proc, nint physical, uint usage, Span<byte> p)
+    private static int ImageFormat(nint proc, nint physical, uint usage, uint tiling, Span<byte> p)
     {
-        if (proc == 0 || !ImageUsage(usage)) return FormatNotSupported;
+        if (proc == 0 || !ImageUsage(usage) || tiling > 1 || (tiling == 1 && (usage & ~(TransferSource | TransferDestination)) != 0)) return FormatNotSupported;
         p.Clear();
         int rc;
         fixed (byte* ptr = p)
             rc = ((delegate* unmanaged<nint, uint, uint, uint, uint, uint, void*, int>)proc)
-                (physical, Rgba8, Image2D, 0, usage, 0, ptr);
+                (physical, Rgba8, Image2D, tiling, usage, 0, ptr);
         if (rc != Success) return rc;
         if (U32(p, 0) == 0 || U32(p, 4) == 0 || U32(p, 8) == 0 || U32(p, 12) == 0 ||
             U32(p, 16) == 0 || (U32(p, 20) & 1) == 0) return FormatNotSupported;
@@ -97,10 +97,10 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int QueryImageFormat(Session s, FiberTask task, nint physical, ReadOnlySpan<ulong> f)
     {
-        if ((uint)f[2] != Rgba8 || (uint)f[3] != Image2D || (uint)f[4] != 0 || (uint)f[6] != 0)
+        if ((uint)f[2] != Rgba8 || (uint)f[3] != Image2D || (uint)f[4] > 1 || (uint)f[6] != 0)
             return FormatNotSupported;
         Span<byte> p = stackalloc byte[32];
-        int rc = ImageFormat(s.ImageFormatProperties, physical, (uint)f[5], p);
+        int rc = ImageFormat(s.ImageFormatProperties, physical, (uint)f[5], (uint)f[4], p);
         if (rc == Success) Write(task, f[8], p);
         return rc;
     }
@@ -118,20 +118,25 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.CopyBufferToImage = DeviceProc(s, d.Handle, "vkCmdCopyBufferToImage\0"u8);
         d.CopyImageRegion = DeviceProc(s, d.Handle, "vkCmdCopyImage\0"u8);
         d.BlitImage = DeviceProc(s, d.Handle, "vkCmdBlitImage\0"u8);
+        d.ImageSubresourceLayout = DeviceProc(s, d.Handle, "vkGetImageSubresourceLayout\0"u8);
         Span<byte> features = stackalloc byte[12]; features.Clear();
         if (s.FormatProperties == 0) return false;
         fixed (byte* p = features)
             ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, Rgba8, p);
         d.OptimalFormatFeatures = U32(features, 4);
+        d.LinearFormatFeatures = U32(features, 0);
+        d.BufferFormatFeatures = U32(features, 8);
         return d.ImageFormatQuery != 0 && d.CreateImage != 0 && d.DestroyImage != 0 && d.ImageRequirements != 0 &&
             d.BindImage != 0 && d.ClearImage != 0 && d.CopyImageToBuffer != 0 &&
-            d.CopyBufferToImage != 0 && d.CopyImageRegion != 0 && d.BlitImage != 0;
+            d.CopyBufferToImage != 0 && d.CopyImageRegion != 0 && d.BlitImage != 0 && d.ImageSubresourceLayout != 0;
     }
 
     private int DispatchImages(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
         switch ((DirectVulkanOperation)f[0])
         {
+            case DirectVulkanOperation.GetImageSubresourceLayout:
+                return d.Lost ? DeviceLost : GetSubresourceLayout(d, task, f[2], f[3], f[4]);
             case DirectVulkanOperation.CreateImage:
                 return d.Lost ? DeviceLost : CreateImage(s, d, task, f[2], f[3], f[4]);
             case DirectVulkanOperation.DestroyImage:
@@ -166,21 +171,21 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (allocator != 0 || d.Images.Count >= MaxImages) return InitializationFailed;
         Span<byte> b = stackalloc byte[88];
         Read(task, address, b);
-        uint width = U32(b, 28), height = U32(b, 32), usage = U32(b, 56);
+        uint width = U32(b, 28), height = U32(b, 32), usage = U32(b, 56), tiling = U32(b, 52);
         if (!Header(b, 14) || U32(b, 16) != 0 || U32(b, 20) != Image2D || U32(b, 24) != Rgba8 ||
             width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(b, 36) != 1 ||
-            U32(b, 40) != 1 || U32(b, 44) != 1 || U32(b, 48) != 1 || U32(b, 52) != 0 ||
+            U32(b, 40) != 1 || U32(b, 44) != 1 || U32(b, 48) != 1 || tiling > 1 ||
             !ImageUsage(usage) || U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined)
             return FormatNotSupported;
         Span<byte> props = stackalloc byte[32];
-        int rc = ImageFormat(d.ImageFormatQuery, d.Physical, usage, props);
+        int rc = ImageFormat(d.ImageFormatQuery, d.Physical, usage, tiling, props);
         if (rc != Success) return rc;
         if (width > U32(props, 0) || height > U32(props, 4)) return FormatNotSupported;
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token);
         b.Clear(); Put32(b, 0, 14); Put32(b, 20, Image2D); Put32(b, 24, Rgba8);
         Put32(b, 28, width); Put32(b, 32, height); Put32(b, 36, 1);
-        Put32(b, 40, 1); Put32(b, 44, 1); Put32(b, 48, 1); Put32(b, 56, usage);
+        Put32(b, 40, 1); Put32(b, 44, 1); Put32(b, 48, 1); Put32(b, 52, tiling); Put32(b, 56, usage);
         ulong native = 0;
         fixed (byte* ptr = b)
             rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.CreateImage)(d.Handle, ptr, null, &native);
@@ -196,7 +201,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             req.TypeBits &= types;
             if (req.Size == 0 || req.Size > MaxAllocationBytes || !IsPowerOfTwo(req.Alignment) || req.TypeBits == 0)
                 return FormatNotSupported;
-            d.Images.Add(token, new Image(native, width, height, usage, req));
+            d.Images.Add(token, new Image(native, width, height, usage, tiling, req));
             WriteToken(task, output, token);
             native = 0;
             return Success;
@@ -211,9 +216,25 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
     }
 
+    private static int GetSubresourceLayout(Device d, FiberTask task, ulong token, ulong subresource, ulong output)
+    {
+        if (!d.Images.TryGetValue(token, out var image) || image.Tiling != 1) return InitializationFailed;
+        Span<byte> sub = stackalloc byte[12]; Read(task, subresource, sub);
+        if (U32(sub, 0) != 1 || U32(sub, 4) != 0 || U32(sub, 8) != 0) return InitializationFailed;
+        Span<byte> data = stackalloc byte[40]; data.Clear();
+        fixed (byte* p = sub, layout = data)
+            ((delegate* unmanaged<nint, ulong, void*, void*, void>)d.ImageSubresourceLayout)(d.Handle, image.Handle, p, layout);
+        ulong offset = U64(data, 0), size = U64(data, 8), pitch = U64(data, 16);
+        if (pitch < (ulong)image.Width * 4 || !Contains(image.Requirements.Size, offset, size) ||
+            pitch > image.Requirements.Size || (ulong)(image.Height - 1) * pitch + image.Width * 4 > size)
+            return InitializationFailed;
+        Write(task, output, data);
+        return Success;
+    }
+
     private static int BindImage(Device d, ulong token, ulong memoryToken, ulong offset)
     {
-        // Optimal tiled images use exclusive, unmappable allocations to avoid
+        // Images (including the linear query-only CPU layout path) use exclusive, unmappable allocations to avoid
         // bufferImageGranularity aliasing and raw tiled image CPU access.
         if (offset != 0 || !d.Images.TryGetValue(token, out var image) || image.MemoryToken != 0 ||
             !d.Allocations.TryGetValue(memoryToken, out var memory) || memory.Map != null ||
@@ -387,7 +408,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (blit)
         {
             // Nearest-neighbor, whole single-layer color images, no flips.
-            if ((d.QueueFlags & 1) == 0 || (d.OptimalFormatFeatures & 0xc00u) != 0xc00u || (uint)f[9] != 0 ||
+            uint srcFeatures = src.Tiling == 0 ? d.OptimalFormatFeatures : d.LinearFormatFeatures;
+            uint dstFeatures = dst.Tiling == 0 ? d.OptimalFormatFeatures : d.LinearFormatFeatures;
+            if ((d.QueueFlags & 1) == 0 || (srcFeatures & 0x400u) == 0 || (dstFeatures & 0x800u) == 0 || (uint)f[9] != 0 ||
                 !ColorLayers(b) || !ZeroOffset(b[16..]) || !FullExtent(b[28..], src) ||
                 !ColorLayers(b[40..]) || !ZeroOffset(b[56..]) || !FullExtent(b[68..], dst)) return Poison(c);
         }

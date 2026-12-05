@@ -130,6 +130,9 @@ _VULKAN_POLICY = (
     ("vkCmdCopyBufferToImage", 91, "borrow", "device"),
     ("vkCmdCopyImage", 92, "borrow", "device"),
     ("vkCmdBlitImage", 93, "borrow", "device"),
+    ("vkCreateBufferView", 94, "borrow", "device"),
+    ("vkDestroyBufferView", 95, "borrow", "device"),
+    ("vkGetImageSubresourceLayout", 96, "borrow", "device"),
 )
 
 # Current thunk supports integer/pointer AAPCS64 arguments only. Refuse to

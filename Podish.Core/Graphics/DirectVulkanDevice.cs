@@ -330,7 +330,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 case DirectVulkanOperation.DestroyBuffer:
                     if (f[3] != 0) return InitializationFailed;
                     if (f[2] == 0) return Success;
-                    if (!device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
+                    if (ReferencedByGraphics(device, f[2]) || !device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
                     InvalidateBufferCommands(device, f[2]);
                     ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
                     return Success;
