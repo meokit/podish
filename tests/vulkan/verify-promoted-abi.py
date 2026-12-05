@@ -188,6 +188,7 @@ for name, member, offset in [
     ("VkPhysicalDeviceProperties", "limits.maxDescriptorSetStorageBuffersDynamic", 408),
     ("VkPhysicalDeviceProperties", "limits.maxDescriptorSetSampledImages", 412),
     ("VkPhysicalDeviceProperties", "limits.maxDescriptorSetStorageImages", 416),
+    ("VkPhysicalDeviceProperties", "limits.maxDescriptorSetInputAttachments", 420),
     ("VkPhysicalDeviceProperties", "limits.maxViewports", 572),
     ("VkPhysicalDeviceProperties", "limits.maxViewportDimensions[0]", 576),
     ("VkPhysicalDeviceProperties", "limits.maxViewportDimensions[1]", 580),

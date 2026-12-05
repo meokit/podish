@@ -94,6 +94,21 @@ public sealed class DirectVulkanDescriptorBudgetTests
     }
 
     [Fact]
+    public void MixedStageResourceCountIsIndependentOfTypeTotals()
+    {
+        var budget = new DirectVulkanDescriptorBudget(Profile(stageResources: 128));
+        Assert.True(budget.Add(6, 36, 32));
+        Assert.True(budget.Add(6, 36, 32));
+        Assert.True(budget.Add(7, 55, 32));
+        Assert.True(budget.Add(7, 1, 32));
+        Assert.False(budget.Add(7, 1, 32));
+        budget = new(Profile(stageResources: 127));
+        Assert.True(budget.Add(6, 72, 32));
+        Assert.True(budget.Add(7, 55, 32));
+        Assert.False(budget.Add(7, 1, 32));
+    }
+
+    [Fact]
     public void LargeSparseStorageArrayAndOutputRetainReviewedLayoutCapacity()
     {
         var budget = new DirectVulkanDescriptorBudget(Profile());

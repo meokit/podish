@@ -105,6 +105,9 @@ LIMITS = [
     ('limits.maxDescriptorSetStorageImages', 24, 2, 'two typed compute storage images'),
     ('limits.maxPerStageDescriptorInputAttachments', 4, 0, 'input attachments not supported'),
     ('limits.maxDescriptorSetInputAttachments', 4, 0, 'input attachments not supported'),
+    ('limits.maxPerStageDescriptorStorageBuffers', 4, 1025, 'layout cap 1025; 4/25/56 actual native compute descriptors; graphics read blocker'),
+    ('limits.maxDescriptorSetStorageBuffers', 24, 1025, '1025 declared sparse-layout support; 56 distinctly consumed across sets; graphics read blocker'),
+    ('limits.maxPerStageResources', 128, 1025, '128 active compute resources (72 UBO + 56 SSBO); 1025 declared sparse-layout capacity'),
     ('limits.maxDescriptorSetUniformBuffersDynamic', 8, 8, 'PhysicalProfile.DynamicUniforms / ordered offset snapshots'),
     ('limits.maxDescriptorSetStorageBuffersDynamic', 4, 4, 'PhysicalProfile.DynamicStorages / typed compute readback'),
     ('limits.maxComputeSharedMemorySize', 16384, 1024, 'native 16x8 shared arrays and uniform workgroup barriers'),
@@ -197,9 +200,6 @@ def render():
         'lineWidthRange': '1, 1: native unit line width, wideLines disabled',
         'strictLines': 'native non-strict line behavior retained; unit line pixel domain verified',
         'maxComputeWorkGroupSize': 'reviewed 16,8,1 caps; only 1x1, 8x1, 4x4 and 16x8 shapes',
-        'maxPerStageDescriptorStorageBuffers': 'layout cap 1025; 4/25 distinct active native compute descriptors; graphics storage read blocker',
-        'maxDescriptorSetStorageBuffers': 'layout aggregate cap 1025; minimum 24 verified with 25 active compute descriptors across four sets; graphics blocker',
-        'maxPerStageResources': 'layout cap 1025 (verified sparse array + output); simultaneous full shader resource consumption pending',
         'maxComputeWorkGroupCount': 'BLOCKER: direct dispatch bounded to 64 invocations for old profiles and 256 for 16x8; native limit retained for legacy singleton DispatchBase',
     }
     for member in VULKAN_INVENTORY['structures']['VkPhysicalDeviceLimits']['members']:

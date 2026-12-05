@@ -1986,3 +1986,19 @@ three sampler modes, mapping each element to a distinct layer
 and texel combination per stage; 576 pixels and background
 oracle pass. A dynamically indexed shader and a 47-element layout
 for a 48-element shader reject in the direct probe.
+
+A final mixed-resource compute dispatch consumes **128 actual**
+resources: 72 uniforms, 55 storage inputs and one storage output
+in a four-set layout, with three bounded buffers. Their distinct
+weighted integer-exact float outputs and full guards are checked
+by GPU readback. Compute resource interval records now use the
+same 128 overall record ceiling, not a larger command/transfer or
+byte budget. Pure lower-host tests show aggregate stage-resource
+count is independently enforced even when both descriptor type
+limits permit another element. The documented 1025 layout cap
+remains necessary for the existing sparse active-element tests;
+it does not imply 1025 active resource records. Input attachments,
+broader storage image formats/counts, graphics SSBO access,
+compute sampled images, separate opaque arrays and dynamic/nonuniform
+descriptor indexing remain distinct semantic blockers. No core
+version or optional descriptor feature bits are raised.

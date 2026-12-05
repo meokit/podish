@@ -218,6 +218,9 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxDescriptorSetStorageImages | 24 | 1048576 | 2 | BLOCKER | two typed compute storage images |
 | limits.maxPerStageDescriptorInputAttachments | 4 | 1048576 | 0 | BLOCKER | input attachments not supported |
 | limits.maxDescriptorSetInputAttachments | 4 | 1048576 | 0 | BLOCKER | input attachments not supported |
+| limits.maxPerStageDescriptorStorageBuffers | 4 | 1048576 | 1025 | PASS | layout cap 1025; 4/25/56 actual native compute descriptors; graphics read blocker |
+| limits.maxDescriptorSetStorageBuffers | 24 | 1048576 | 1025 | PASS | 1025 declared sparse-layout support; 56 distinctly consumed across sets; graphics read blocker |
+| limits.maxPerStageResources | 128 | 4294967295 | 1025 | PASS | 128 active compute resources (72 UBO + 56 SSBO); 1025 declared sparse-layout capacity |
 | limits.maxDescriptorSetUniformBuffersDynamic | 8 | 32 | 8 | PASS | PhysicalProfile.DynamicUniforms / ordered offset snapshots |
 | limits.maxDescriptorSetStorageBuffersDynamic | 4 | 32 | 4 | PASS | PhysicalProfile.DynamicStorages / typed compute readback |
 | limits.maxComputeSharedMemorySize | 16384 | 32768 | 1024 | BLOCKER | native 16x8 shared arrays and uniform workgroup barriers |
@@ -262,15 +265,15 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxBoundDescriptorSets | 32 | minimum 4, implemented cap 4 |
 | maxPerStageDescriptorSamplers | 1048576 | minimum 16, implemented cap 48 |
 | maxPerStageDescriptorUniformBuffers | 1048576 | minimum 12, implemented cap 72 |
-| maxPerStageDescriptorStorageBuffers | 1048576 | layout cap 1025; 4/25 distinct active native compute descriptors; graphics storage read blocker |
+| maxPerStageDescriptorStorageBuffers | 1048576 | minimum 4, implemented cap 1025 |
 | maxPerStageDescriptorSampledImages | 1048576 | minimum 16, implemented cap 48 |
 | maxPerStageDescriptorStorageImages | 1048576 | minimum 4, implemented cap 2 |
 | maxPerStageDescriptorInputAttachments | 1048576 | minimum 4, implemented cap 0 |
-| maxPerStageResources | 4294967295 | layout cap 1025 (verified sparse array + output); simultaneous full shader resource consumption pending |
+| maxPerStageResources | 4294967295 | minimum 128, implemented cap 1025 |
 | maxDescriptorSetSamplers | 1048576 | minimum 96, implemented cap 96 |
 | maxDescriptorSetUniformBuffers | 1048576 | minimum 72, implemented cap 72 |
 | maxDescriptorSetUniformBuffersDynamic | 32 | minimum 8, implemented cap 8 |
-| maxDescriptorSetStorageBuffers | 1048576 | layout aggregate cap 1025; minimum 24 verified with 25 active compute descriptors across four sets; graphics blocker |
+| maxDescriptorSetStorageBuffers | 1048576 | minimum 24, implemented cap 1025 |
 | maxDescriptorSetStorageBuffersDynamic | 32 | minimum 4, implemented cap 4 |
 | maxDescriptorSetSampledImages | 1048576 | minimum 96, implemented cap 96 |
 | maxDescriptorSetStorageImages | 1048576 | minimum 24, implemented cap 2 |

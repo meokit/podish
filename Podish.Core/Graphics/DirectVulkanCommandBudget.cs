@@ -5,7 +5,7 @@ namespace Podish.Core.Graphics;
 // 16 vertex streams, its index range and shader resources.
 internal static class DirectVulkanCommandBudget
 {
-    internal const int OperationCap = 16, TransferRowCap = 16, ComputeResourceCap = 96;
+    internal const int OperationCap = 16, TransferRowCap = 16, ComputeResourceCap = 128;
     internal const int ResourceRecordCap = 128;
 
     internal static bool CanAddResources(int existing, int count) =>
