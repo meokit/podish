@@ -210,9 +210,9 @@ int main(void) {
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(promoted_queries(vkGetInstanceProcAddr, instance, physical) == 0);
-    const char* promotedExts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2", "VK_KHR_map_memory2",
-                                  "VK_KHR_driver_properties"};
-    dci.enabledExtensionCount = 4;
+    const char* promotedExts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",   "VK_KHR_map_memory2",
+                                  "VK_KHR_driver_properties",        "VK_KHR_copy_commands2", "VK_KHR_maintenance3"};
+    dci.enabledExtensionCount = 6;
     dci.ppEnabledExtensionNames = promotedExts;
     VkPhysicalDeviceFeatures2 requested = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     dci.pNext = &requested;

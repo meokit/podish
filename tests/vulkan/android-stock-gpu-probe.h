@@ -46,6 +46,31 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     EXT(vkBindBufferMemory2KHR);
     EXT(vkMapMemory2KHR);
     EXT(vkUnmapMemory2KHR);
+    EXT(vkCmdCopyBuffer2KHR);
+    EXT(vkCmdCopyImage2KHR);
+    EXT(vkCmdCopyBufferToImage2KHR);
+    EXT(vkCmdCopyImageToBuffer2KHR);
+    EXT(vkCmdBlitImage2KHR);
+    EXT(vkCmdResolveImage2KHR);
+    EXT(vkGetDescriptorSetLayoutSupportKHR);
+    LOAD(vkCreateDescriptorSetLayout);
+    LOAD(vkDestroyDescriptorSetLayout);
+    VkDescriptorSetLayoutBinding binding = {.binding = 0,
+                                            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                            .descriptorCount = 1,
+                                            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT};
+    VkDescriptorSetLayoutCreateInfo layoutInfo = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding};
+    VkDescriptorSetLayoutSupport support = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT};
+    vkGetDescriptorSetLayoutSupportKHR(device, &layoutInfo, &support);
+    CHECK(support.supported);
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    CHECK(vkCreateDescriptorSetLayout(device, &layoutInfo, NULL, &layout) == VK_SUCCESS && layout);
+    vkDestroyDescriptorSetLayout(device, layout, NULL);
+    binding.descriptorCount = 5; // Exceeds the restricted bridge's per-type cap.
+    vkGetDescriptorSetLayoutSupportKHR(device, &layoutInfo, &support);
+    CHECK(!support.supported);
+    line("PASS: native maintenance3 properties/descriptor layout support and actual creation");
     VkBindBufferMemoryInfo bindings[2] = {0};
 #endif
     VkQueue queue = NULL;
@@ -142,6 +167,21 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     VkBindImageMemoryInfo ib = {
         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = image, .memory = imageMemory};
     CHECK(vkBindImageMemory2KHR(device, 1, &ib) == VK_SUCCESS);
+    VkImage other[4] = {0};
+    VkDeviceMemory otherMemory[4] = {0};
+    for (unsigned i = 0; i < 4; ++i) {
+        ici.samples = i == 2 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    (i == 2 ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+        CHECK(vkCreateImage(device, &ici, NULL, &other[i]) == VK_SUCCESS);
+        vkGetImageMemoryRequirements(device, other[i], &old);
+        ia.allocationSize = old.size;
+        CHECK(old.memoryTypeBits & (1u << index));
+        CHECK(vkAllocateMemory(device, &ia, NULL, &otherMemory[i]) == VK_SUCCESS);
+        ib.image = other[i];
+        ib.memory = otherMemory[i];
+        CHECK(vkBindImageMemory2KHR(device, 1, &ib) == VK_SUCCESS);
+    }
     VkImageSparseMemoryRequirementsInfo2 sri = {.sType = VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
                                                 .image = image};
     uint32_t sparse = 99;
@@ -191,8 +231,91 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
                          &ibar);
-    VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {32, 32, 1}};
-    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffers[0], 1, &region);
+    VkBufferImageCopy2 region = {.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+                                 .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                 .imageExtent = {32, 32, 1}};
+    VkCopyImageToBufferInfo2 readImage = {.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+                                          .srcImage = image,
+                                          .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                          .dstBuffer = buffers[0],
+                                          .regionCount = 1,
+                                          .pRegions = &region};
+    vkCmdCopyImageToBuffer2KHR(cmd, &readImage);
+    ibar.image = other[0];
+    ibar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.srcAccessMask = 0;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    VkCopyBufferToImageInfo2 upload = {.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+                                       .srcBuffer = buffers[0],
+                                       .dstImage = other[0],
+                                       .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       .regionCount = 1,
+                                       .pRegions = &region};
+    vkCmdCopyBufferToImage2KHR(cmd, &upload);
+    ibar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ibar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    ibar.image = other[1];
+    ibar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.srcAccessMask = 0;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    VkImageCopy2 pair = {.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+                         .srcSubresource = region.imageSubresource,
+                         .dstSubresource = region.imageSubresource,
+                         .extent = region.imageExtent};
+    VkCopyImageInfo2 imageCopy = {.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+                                  .srcImage = other[0],
+                                  .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  .dstImage = other[1],
+                                  .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  .regionCount = 1,
+                                  .pRegions = &pair};
+    vkCmdCopyImage2KHR(cmd, &imageCopy);
+    ibar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ibar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    ibar.image = other[3];
+    ibar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.srcAccessMask = 0;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    VkImageBlit2 blitRegion = {.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+                               .srcSubresource = region.imageSubresource,
+                               .dstSubresource = region.imageSubresource,
+                               .srcOffsets = {{0, 0, 0}, {32, 32, 1}},
+                               .dstOffsets = {{0, 0, 0}, {32, 32, 1}}};
+    VkBlitImageInfo2 blit = {.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+                             .srcImage = other[1],
+                             .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             .dstImage = other[3],
+                             .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             .regionCount = 1,
+                             .pRegions = &blitRegion,
+                             .filter = VK_FILTER_NEAREST};
+    vkCmdBlitImage2KHR(cmd, &blit);
+    ibar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ibar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    vkCmdFillBuffer(cmd, buffers[0], 0, Bytes, 0xdeadbeef);
+    readImage.srcImage = other[3];
+    vkCmdCopyImageToBuffer2KHR(cmd, &readImage);
 #else
     vkCmdFillBuffer(cmd, buffers[0], 0, Bytes, pattern);
 #endif
@@ -202,7 +325,17 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, NULL,
                          0, NULL);
     VkBufferCopy copy = {.size = Bytes};
+#ifdef PODISH_VK_STOCK_PROMOTED
+    VkBufferCopy2 copyRegion = {.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2, .size = copy.size};
+    VkCopyBufferInfo2 copyInfo = {.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+                                  .srcBuffer = buffers[0],
+                                  .dstBuffer = buffers[1],
+                                  .regionCount = 1,
+                                  .pRegions = &copyRegion};
+    vkCmdCopyBuffer2KHR(cmd, &copyInfo);
+#else
     vkCmdCopyBuffer(cmd, buffers[0], buffers[1], 1, &copy);
+#endif
     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0,
                          NULL);
@@ -232,9 +365,82 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
 #ifdef PODISH_VK_STOCK_PROMOTED
     VkMemoryUnmapInfo unmapInfo = {.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO, .memory = memory[1]};
     CHECK(vkUnmapMemory2KHR(device, &unmapInfo) == VK_SUCCESS);
+    line("PASS: actual copy_commands2 buffer/image upload/copy/blit/readback");
+    vkFreeCommandBuffers(device, pool, 1, &cmd);
+    CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    ibar.image = other[2];
+    ibar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.srcAccessMask = 0;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    VkClearColorValue green = {.float32 = {0, 1, 0, 1}};
+    vkCmdClearColorImage(cmd, other[2], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &green, 1, &ibar.subresourceRange);
+    ibar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ibar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    ibar.image = image;
+    ibar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    VkImageResolve2 resolveRegion = {.sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+                                     .srcSubresource = region.imageSubresource,
+                                     .dstSubresource = region.imageSubresource,
+                                     .extent = region.imageExtent};
+    VkResolveImageInfo2 resolve = {.sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2,
+                                   .srcImage = other[2],
+                                   .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   .dstImage = image,
+                                   .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   .regionCount = 1,
+                                   .pRegions = &resolveRegion};
+    vkCmdResolveImage2KHR(cmd, &resolve);
+    ibar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ibar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ibar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ibar);
+    readImage.srcImage = image;
+    readImage.dstBuffer = buffers[1];
+    vkCmdCopyImageToBuffer2KHR(cmd, &readImage);
+    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    CHECK(vkMapMemory2KHR(device, &mapInfo, &map) == VK_SUCCESS && map);
+    if (!(flags[1] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory[1], .size = VK_WHOLE_SIZE};
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &range) == VK_SUCCESS);
+    }
+    for (unsigned i = 0; i < Bytes / 4; ++i)
+        CHECK(((const uint32_t*)map)[i] == 0xff00ff00u);
+    CHECK(vkUnmapMemory2KHR(device, &unmapInfo) == VK_SUCCESS);
+    line("PASS: actual 4x MSAA resolve2 green pixels");
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    vkFreeCommandBuffers(device, pool, 1, &cmd);
+    CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    copyRegion.pNext = &copyRegion;
+    vkCmdCopyBuffer2KHR(cmd, &copyInfo);
+    CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
+    line("PASS: copy2 rejects cyclic nested pNext and invalidates recording");
+#endif
+    for (unsigned i = 0; i < 4; ++i) {
+        vkDestroyImage(device, other[i], NULL);
+        vkFreeMemory(device, otherMemory[i], NULL);
+    }
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
-    line("PASS: requirements2, native buffer/image bind2, map_memory2 GPU clear/image-copy readback (1024 red pixels)");
+    line("PASS: requirements2, native buffer/image bind2, map_memory2 readback (1024 red + 1024 green pixels)");
 #else
     vkUnmapMemory(device, memory[1]);
 #endif

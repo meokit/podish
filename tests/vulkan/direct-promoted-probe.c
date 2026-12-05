@@ -65,13 +65,13 @@ static int run_promoted(void) {
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority};
-    const char* exts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2", "VK_KHR_map_memory2",
-                          "VK_KHR_driver_properties"};
+    const char* exts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",   "VK_KHR_map_memory2",
+                          "VK_KHR_driver_properties",        "VK_KHR_copy_commands2", "VK_KHR_maintenance3"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 4,
+                              .enabledExtensionCount = 6,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
