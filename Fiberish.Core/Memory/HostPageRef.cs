@@ -193,19 +193,34 @@ internal sealed class OwnerRmapTracker
 {
     private readonly record struct OwnerRmapPageBucketKey(uint PageIndex, IntPtr HostPagePtr);
 
+    // Owner kind and page index are common to an owner's page bucket. HostPageRef
+    // validates the owner's binding (kind/index) before forwarding a mutation
+    // here. The index only needs the varying (address-space, VMA) identity;
+    // keep the full entry snapshot and the existing visitor ABI.
+    private readonly record struct AliasIndexKey(VMAManager Mm, VmArea Vma)
+    {
+        public bool Equals(AliasIndexKey other) => ReferenceEquals(Mm, other.Mm) && ReferenceEquals(Vma, other.Vma);
+
+        public override int GetHashCode() => HashCode.Combine(RuntimeHelpers.GetHashCode(Mm),
+            RuntimeHelpers.GetHashCode(Vma));
+    }
+
     private struct OwnerRmapPageBucket
     {
         private const int SmallEntryThreshold = 4;
         private int _count;
         private HostPageRmapRef _singleEntry;
         private HostPageRmapRef[]? _entries;
-        private Dictionary<HostPageRmapKey, int>? _entryIndices;
+        private Dictionary<AliasIndexKey, int>? _entryIndices;
 
         public bool IsEmpty => _count == 0;
 
         public void AddOrUpdate(HostPageRmapRef entry, out HostPageRmapRef previous, out bool existed)
         {
             var key = entry.GetKey();
+            System.Diagnostics.Debug.Assert(_count == 0 ||
+                (_count == 1 ? _singleEntry.OwnerKind == entry.OwnerKind && _singleEntry.PageIndex == entry.PageIndex
+                    : MatchesBucket(key)));
             if (_count == 0)
             {
                 _singleEntry = entry;
@@ -252,7 +267,7 @@ internal sealed class OwnerRmapTracker
 
             if (_entryIndices != null)
             {
-                _entryIndices.Add(key, insertIndex);
+                _entryIndices.Add(new AliasIndexKey(key.Mm, key.Vma), insertIndex);
                 return;
             }
 
@@ -284,7 +299,7 @@ internal sealed class OwnerRmapTracker
             int index;
             if (_entryIndices != null)
             {
-                if (!_entryIndices.Remove(key, out index))
+                if (!MatchesBucket(key) || !_entryIndices.Remove(new AliasIndexKey(key.Mm, key.Vma), out index))
                 {
                     removed = default;
                     return false;
@@ -315,6 +330,7 @@ internal sealed class OwnerRmapTracker
             }
 
             var newKey = newEntry.GetKey();
+            System.Diagnostics.Debug.Assert(oldKey.OwnerKind == newKey.OwnerKind && oldKey.PageIndex == newKey.PageIndex);
             if (_count == 1)
             {
                 if (!_singleEntry.GetKey().Equals(oldKey))
@@ -331,7 +347,7 @@ internal sealed class OwnerRmapTracker
             int index;
             if (_entryIndices != null)
             {
-                if (!_entryIndices.TryGetValue(oldKey, out index))
+                if (!MatchesBucket(oldKey) || !_entryIndices.TryGetValue(new AliasIndexKey(oldKey.Mm, oldKey.Vma), out index))
                 {
                     previous = default;
                     return false;
@@ -339,8 +355,8 @@ internal sealed class OwnerRmapTracker
 
                 if (!oldKey.Equals(newKey))
                 {
-                    _entryIndices.Remove(oldKey);
-                    _entryIndices[newKey] = index;
+                    _entryIndices.Remove(new AliasIndexKey(oldKey.Mm, oldKey.Vma));
+                    _entryIndices[new AliasIndexKey(newKey.Mm, newKey.Vma)] = index;
                 }
             }
             else if (!TryGetIndexLinear(oldKey, out index))
@@ -413,9 +429,22 @@ internal sealed class OwnerRmapTracker
             }
 
             if (_entryIndices != null)
-                return _entryIndices.TryGetValue(key, out index);
+            {
+                if (!MatchesBucket(key))
+                {
+                    index = -1;
+                    return false;
+                }
+                return _entryIndices.TryGetValue(new AliasIndexKey(key.Mm, key.Vma), out index);
+            }
 
             return TryGetIndexLinear(key, out index);
+        }
+
+        private readonly bool MatchesBucket(HostPageRmapKey key)
+        {
+            ref readonly var entry = ref _entries![0];
+            return key.PageIndex == entry.PageIndex && key.OwnerKind == entry.OwnerKind;
         }
 
         private bool TryGetIndexLinear(HostPageRmapKey key, out int index)
@@ -450,10 +479,10 @@ internal sealed class OwnerRmapTracker
 
         private void PromoteToIndexed()
         {
-            var entryIndices = new Dictionary<HostPageRmapKey, int>(_count);
+            var entryIndices = new Dictionary<AliasIndexKey, int>(_count);
             var entries = _entries!;
             for (var i = 0; i < _count; i++)
-                entryIndices.Add(entries[i].GetKey(), i);
+                entryIndices.Add(new AliasIndexKey(entries[i].Mm, entries[i].Vma), i);
 
             _entryIndices = entryIndices;
         }
@@ -467,7 +496,7 @@ internal sealed class OwnerRmapTracker
                 var swapped = entries[lastIndex];
                 entries[index] = swapped;
                 if (_entryIndices != null)
-                    _entryIndices[swapped.GetKey()] = index;
+                    _entryIndices[new AliasIndexKey(swapped.Mm, swapped.Vma)] = index;
             }
 
             entries[lastIndex] = default;
@@ -506,6 +535,7 @@ internal sealed class OwnerRmapTracker
     public void AddOrUpdate(uint pageIndex, IntPtr hostPagePtr, HostPageRmapRef entry, out HostPageRmapRef previous,
         out bool existed)
     {
+        System.Diagnostics.Debug.Assert(pageIndex == entry.PageIndex);
         ref var pageBucket = ref GetOrAddPageBucketRef(pageIndex, hostPagePtr);
         pageBucket.AddOrUpdate(entry, out previous, out existed);
     }

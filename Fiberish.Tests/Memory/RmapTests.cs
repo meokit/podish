@@ -8,7 +8,8 @@ namespace Fiberish.Tests.Memory;
 
 public class RmapTests
 {
-    private const int SmallEntryThreshold = 4;
+    private const int IndexPromotionThreshold = 4;
+    private const int IndexDemotionThreshold = 4;
 
     [Fact]
     public void SharedFilePage_RmapReturnsAllHoldingVmas()
@@ -230,8 +231,15 @@ public class RmapTests
         Assert.Single(secondHitsAfterSplit);
     }
 
-    [Fact]
-    public void SharedFilePage_RmapPromotesToIndexedBucketWhenAliasCountExceedsThreshold()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(8)]
+    [InlineData(16)]
+    [InlineData(64)]
+    public void SharedFilePage_RmapTracksAliasesAcrossStorageTransitions(int count)
     {
         var runtime = new TestRuntimeFactory();
         using var fixture = new TmpfsFileFixture(runtime.MemoryContext, new byte[LinuxConstants.PageSize]);
@@ -241,10 +249,10 @@ public class RmapTests
 
         try
         {
-            var mappings = MapSharedAliases(fixture, engine, mm, SmallEntryThreshold + 1, files);
+            var mappings = MapSharedAliases(fixture, engine, mm, count, files);
             var hits = ResolveHits(runtime.MemoryContext.HostPages, mappings.HostPagePtr);
 
-            Assert.Equal(SmallEntryThreshold + 1, hits.Count);
+            Assert.Equal(count, hits.Count);
             AssertHitsMatch(hits, mm, mappings.Vmas);
         }
         finally
@@ -263,16 +271,17 @@ public class RmapTests
         var mm = runtime.CreateAddressSpace();
         var files = new List<LinuxFile>();
 
-        var mappings = MapSharedAliases(fixture, engine, mm, SmallEntryThreshold + 1, files);
+        var mappings = MapSharedAliases(fixture, engine, mm, IndexPromotionThreshold + 1, files);
 
-        mm.Munmap(mappings.Addresses[^1], LinuxConstants.PageSize, engine);
-        var remainingVmas = mappings.Vmas.Take(SmallEntryThreshold).ToArray();
+        for (var i = IndexDemotionThreshold; i < mappings.Addresses.Length; i++)
+            mm.Munmap(mappings.Addresses[i], LinuxConstants.PageSize, engine);
+        var remainingVmas = mappings.Vmas.Take(IndexDemotionThreshold).ToArray();
         var hitsAtThreshold = ResolveHits(runtime.MemoryContext.HostPages, mappings.HostPagePtr);
-        Assert.Equal(SmallEntryThreshold, hitsAtThreshold.Count);
+        Assert.Equal(IndexDemotionThreshold, hitsAtThreshold.Count);
         AssertHitsMatch(hitsAtThreshold, mm, remainingVmas);
         Assert.DoesNotContain(hitsAtThreshold, hit => ReferenceEquals(hit.Vma, mappings.Vmas[^1]));
 
-        for (var i = 1; i < SmallEntryThreshold; i++)
+        for (var i = 1; i < IndexDemotionThreshold; i++)
             mm.Munmap(mappings.Addresses[i], LinuxConstants.PageSize, engine);
 
         var singleHit = Assert.Single(ResolveHits(runtime.MemoryContext.HostPages, mappings.HostPagePtr));
@@ -281,6 +290,44 @@ public class RmapTests
 
         mm.Munmap(mappings.Addresses[0], LinuxConstants.PageSize, engine);
         Assert.Empty(ResolveHits(runtime.MemoryContext.HostPages, mappings.HostPagePtr));
+    }
+
+    [Fact]
+    public void HighFanoutSharedPageTracksLatentExecutableAliasBeforeFaultAndAfterRemoval()
+    {
+        var runtime = new TestRuntimeFactory();
+        using var fixture = new TmpfsFileFixture(runtime.MemoryContext, new byte[LinuxConstants.PageSize]);
+        using var engine = runtime.CreateEngine();
+        var mm = runtime.CreateAddressSpace();
+        var files = new List<LinuxFile>();
+        try
+        {
+            var mappings = MapSharedAliases(fixture, engine, mm, 64, files);
+            Assert.True(runtime.MemoryContext.HostPages.TryLookup(mappings.HostPagePtr, out var backing));
+            Assert.False(backing.GetTbCohExecSummary().HasExecPeer);
+            const uint rxAddress = 0x57000000;
+            var file = fixture.Open();
+            files.Add(file);
+            Assert.Equal(rxAddress, mm.Mmap(rxAddress, LinuxConstants.PageSize, Protection.Read | Protection.Exec,
+                MapFlags.Shared | MapFlags.Fixed, file, 0, "latent-rx-alias", engine));
+            // Check the candidate reverse map without installing a native PTE.
+            Assert.Equal(IntPtr.Zero, engine.GetPhysicalAddressSafe(rxAddress, false));
+            var latent = Assert.IsType<VmArea>(mm.FindVmArea(rxAddress));
+            Assert.Equal(65, ResolveHits(runtime.MemoryContext.HostPages, mappings.HostPagePtr).Count);
+            Assert.Contains(ResolveHits(runtime.MemoryContext.HostPages, mappings.HostPagePtr),
+                hit => ReferenceEquals(hit.Vma, latent) && hit.GuestPageStart == rxAddress);
+            Assert.True(backing.GetTbCohExecSummary().HasExecPeer);
+            mm.Munmap(rxAddress, LinuxConstants.PageSize, engine);
+            Assert.False(backing.GetTbCohExecSummary().HasExecPeer);
+            Assert.Equal(64, ResolveHits(runtime.MemoryContext.HostPages, mappings.HostPagePtr).Count);
+            foreach (var address in mappings.Addresses)
+                mm.Munmap(address, LinuxConstants.PageSize, engine);
+            Assert.Empty(ResolveHits(runtime.MemoryContext.HostPages, mappings.HostPagePtr));
+        }
+        finally
+        {
+            foreach (var file in files) file.Close();
+        }
     }
 
     [Fact]
