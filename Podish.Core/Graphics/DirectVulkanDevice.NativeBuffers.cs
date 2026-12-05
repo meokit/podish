@@ -11,6 +11,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private readonly bool _nativeBuffersRequested;
     private const uint PresentLayout = 1000001002, NativeBufferType = 1000010000,
         ForeignHostMemory = 0x100, Version11 = Version10 | (1u << 12);
+    // Ordinary texture/framebuffer extent promotion does not implicitly
+    // expand Android PGR1 imports or the shared allocator contract.
+    private const uint NativeBufferSideCap = 1024;
     private const int InvalidExternalHandle = -1000072003;
     private const uint AllCommandsStage = 0x10000, MemoryWriteAccess = 0x10000;
     private static ReadOnlySpan<byte> AndroidNativeBufferName => "VK_ANDROID_native_buffer\0"u8;
@@ -123,7 +126,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.NativeBufferAlignment == 0 || !NativeBufferMode(s)) return ExtensionNotPresent;
         uint width = U32(b, 28), height = U32(b, 32), usage = U32(b, 56);
         if (U32(b, 0) != 14 || U32(b, 16) != 0 || U32(b, 20) != Image2D || U32(b, 24) != Rgba8 ||
-            width == 0 || width > d.Profile.ImageSide || height == 0 || height > d.Profile.ImageSide || U32(b, 36) != 1 ||
+            width == 0 || width > Math.Min(d.Profile.ImageSide, NativeBufferSideCap) || height == 0 || height > Math.Min(d.Profile.ImageSide, NativeBufferSideCap) || U32(b, 36) != 1 ||
             U32(b, 40) != 1 || U32(b, 44) != 1 || U32(b, 48) != 1 || U32(b, 52) != 0 ||
             U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined) return FormatNotSupported;
         bool render = (usage & ColorAttachment) != 0;

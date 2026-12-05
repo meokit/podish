@@ -292,3 +292,17 @@ each actual NOT_READY close reports exactly 256 native objects and
 objects/bytes. The original 16 MiB buffer, 32 MiB per-allocation,
 64/256 MiB byte budgets are unchanged. No large-host-pressure test
 or core version promotion was needed.
+
+### Ordinary image extent
+
+The ordinary 2D image/viewport/framebuffer cap is now 2048 (clamped
+to actual native limits). The opt-in `PODISH_VK_IMAGE_LIMITS_PROBE=1`
+draw probe creates a native 2048×2048 RGBA8 optimal image and framebuffer,
+renders the original SPIR-V triangle over the full extent, and transfers
+all 16 MiB of pixels into a native readback buffer. The probe checks
+1,179,648 red and 3,014,656 blue pixels, including positional checks.
+It remains within the unchanged 64 MiB device budget and the existing
+16 MiB buffer/32 MiB allocation caps. Extent does not imply that every
+combination of extent, layers, format and sample count fits the allocation
+or runtime budget. PGR1 import retains its independent 1024-side cap;
+the shared allocation ABI and presentation epochs are unchanged.

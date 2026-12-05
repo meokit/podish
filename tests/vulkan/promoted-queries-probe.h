@@ -99,11 +99,11 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     CHECK(clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY);
     CHECK(maintenance.maxPerSetDescriptors == 16 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);
     CHECK(properties.properties.apiVersion == VK_API_VERSION_1_0 && driver.driverID == 28 && driver.driverName[0]);
-    CHECK(properties.properties.limits.maxImageDimension2D <= 1024 &&
+    CHECK(properties.properties.limits.maxImageDimension2D == 2048 &&
           properties.properties.limits.maxImageArrayLayers == 6 &&
           properties.properties.limits.maxMemoryAllocationCount == 256 &&
-          properties.properties.limits.maxFramebufferWidth <= 1024 &&
-          properties.properties.limits.maxFramebufferHeight <= 1024 &&
+          properties.properties.limits.maxFramebufferWidth == 2048 &&
+          properties.properties.limits.maxFramebufferHeight == 2048 &&
           properties.properties.limits.maxFramebufferLayers == 1 &&
           properties.properties.limits.maxColorAttachments == 1 &&
           properties.properties.limits.maxBoundDescriptorSets == 1 &&

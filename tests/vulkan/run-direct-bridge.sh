@@ -57,6 +57,7 @@ if [[ ${PODISH_VK_PROMOTED:-0} == 1 ]]; then
     if [[ ${PODISH_VK_STOCK_DRAW:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_DRAW); fi
 fi
 if [[ ${PODISH_VK_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_LIMITS_PROBE); fi
+if [[ ${PODISH_VK_IMAGE_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_IMAGE_LIMITS_PROBE); fi
 if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_INFLIGHT_CLOSE)
     if [[ ${PODISH_VK_CARDINALITY_CLOSE:-0} == 1 ]]; then extra+=(-DPODISH_VK_CARDINALITY_CLOSE); fi

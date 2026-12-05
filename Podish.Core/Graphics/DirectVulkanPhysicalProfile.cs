@@ -6,7 +6,7 @@ namespace Podish.Core.Graphics;
 // limits are not reservations and are independent of device/container quotas.
 internal sealed class DirectVulkanPhysicalProfile
 {
-    internal const uint ImageSideCap = 1024, ArrayLayerCap = 6, AllocationCountCap = 256,
+    internal const uint ImageSideCap = 2048, ArrayLayerCap = 6, AllocationCountCap = 256,
         PushBytesCap = 128, DescriptorSlotsCap = 16;
     internal const ulong AllocationBytesCap = 32UL * 1024 * 1024, BufferBytesCap = 16UL * 1024 * 1024;
 

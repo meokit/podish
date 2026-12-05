@@ -202,12 +202,12 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 
 | Limit | Core minimum | Host measured | Guest cap | Status | Implementation |
 |---|---:|---:|---:|---|---|
-| limits.maxImageDimension2D | 4096 | 32768 | 1024 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
+| limits.maxImageDimension2D | 4096 | 32768 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxImageArrayLayers | 256 | 2048 | 6 | BLOCKER | PhysicalProfile.ArrayLayers |
 | limits.maxMemoryAllocationCount | 4096 | 4096 | 256 | BLOCKER | PhysicalProfile.AllocationCount |
 | limits.maxBoundDescriptorSets | 4 | 32 | 1 | BLOCKER | Query + CreateLayout |
-| limits.maxFramebufferWidth | 4096 | 16384 | 1024 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
-| limits.maxFramebufferHeight | 4096 | 16384 | 1024 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
+| limits.maxFramebufferWidth | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
+| limits.maxFramebufferHeight | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferLayers | 256 | 2048 | 1 | BLOCKER | whole-array framebuffer profile |
 | limits.maxColorAttachments | 4 | 8 | 1 | BLOCKER | attachment profile |
 | limits.maxPushConstantsSize | 128 | 256 | 128 | PASS | PhysicalProfile.PushBytes |
@@ -223,7 +223,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | Field | Host snapshot | Guest audit |
 |---|---:|---|
 | maxImageDimension1D | 32768 | UNVERIFIED: native value is not evidence of guest support |
-| maxImageDimension2D | 32768 | minimum 4096, implemented cap 1024 |
+| maxImageDimension2D | 32768 | minimum 4096, implemented cap 2048 |
 | maxImageDimension3D | 2048 | UNVERIFIED: native value is not evidence of guest support |
 | maxImageDimensionCube | 32768 | UNVERIFIED: native value is not evidence of guest support |
 | maxImageArrayLayers | 2048 | minimum 256, implemented cap 6 |
@@ -299,8 +299,8 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | minInterpolationOffset | -0.5 | UNVERIFIED: native value is not evidence of guest support |
 | maxInterpolationOffset | 0.4375 | UNVERIFIED: native value is not evidence of guest support |
 | subPixelInterpolationOffsetBits | 4 | UNVERIFIED: native value is not evidence of guest support |
-| maxFramebufferWidth | 16384 | minimum 4096, implemented cap 1024 |
-| maxFramebufferHeight | 16384 | minimum 4096, implemented cap 1024 |
+| maxFramebufferWidth | 16384 | minimum 4096, implemented cap 2048 |
+| maxFramebufferHeight | 16384 | minimum 4096, implemented cap 2048 |
 | maxFramebufferLayers | 2048 | minimum 256, implemented cap 1 |
 | framebufferColorSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
 | framebufferDepthSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |

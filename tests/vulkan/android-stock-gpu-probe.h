@@ -592,13 +592,53 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     vkDestroyFence(device, fence, NULL);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
 #ifdef PODISH_VK_STOCK_DRAW
-    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 0) == 0);
+#ifdef PODISH_VK_IMAGE_LIMITS_PROBE
+    {
+        // Separate opt-in maximum extent check: 16 MiB color image plus
+        // 16 MiB readback buffer, no increase to the old device budget.
+        LOAD(vkGetPhysicalDeviceProperties);
+        LOAD(vkGetPhysicalDeviceImageFormatProperties);
+        VkPhysicalDeviceProperties properties;
+        vkGetPhysicalDeviceProperties(physical, &properties);
+        CHECK(properties.limits.maxImageDimension2D == 2048 && properties.limits.maxFramebufferWidth == 2048 &&
+              properties.limits.maxFramebufferHeight == 2048);
+        VkImageFormatProperties fp;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &fp) == VK_SUCCESS);
+        CHECK(fp.maxExtent.width == 2048 && fp.maxExtent.height == 2048 && fp.maxResourceSize >= 16u * 1024u * 1024u);
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                 .size = 2048u * 2048u * 4u,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VkBuffer largeReadback;
+        CHECK(vkCreateBuffer(device, &bi, NULL, &largeReadback) == VK_SUCCESS);
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device, largeReadback, &req);
+        uint32_t type = 0;
+        while (type < mp.memoryTypeCount &&
+               (!(req.memoryTypeBits & (1u << type)) ||
+                !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
+            type++;
+        CHECK(type < mp.memoryTypeCount);
+        CHECK(mp.memoryHeaps[mp.memoryTypes[type].heapIndex].size >= 64u * 1024u * 1024u);
+        VkMemoryAllocateInfo mi = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+        VkDeviceMemory largeMemory;
+        CHECK(vkAllocateMemory(device, &mi, NULL, &largeMemory) == VK_SUCCESS);
+        CHECK(vkBindBufferMemory(device, largeReadback, largeMemory, 0) == VK_SUCCESS);
+        CHECK(stock_draw(loader, physical, device, queue, pool, largeReadback, largeMemory,
+                         mp.memoryTypes[type].propertyFlags, 0, 2048) == 0);
+        vkDestroyBuffer(device, largeReadback, NULL);
+        vkFreeMemory(device, largeMemory, NULL);
+    }
+#endif
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 0, 32) == 0);
 #ifdef PODISH_VK_STOCK_PROMOTED
-    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 1) == 0);
-    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 2) == 0);
-    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 3) == 0);
-    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 4) == 0);
-    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 5) == 0);
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 1, 32) == 0);
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 2, 32) == 0);
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 3, 32) == 0);
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 4, 32) == 0);
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 5, 32) == 0);
 #endif
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED

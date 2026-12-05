@@ -5,7 +5,8 @@
 #include "shaders/triangle-spirv.h"
 #include <string.h>
 static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
-                      VkBuffer readback, VkDeviceMemory memory, VkMemoryPropertyFlags flags, unsigned viewportMode) {
+                      VkBuffer readback, VkDeviceMemory memory, VkMemoryPropertyFlags flags, unsigned viewportMode,
+                      unsigned side) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkCreateImage);
     LOAD(vkDestroyImage);
@@ -56,7 +57,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkUpdateDescriptorSets);
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdPushConstants);
-    enum { Side = 32 };
+    CHECK(side == 32 || (side == 2048 && viewportMode == 0));
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
     const int negativeViewport = viewportMode == 1 || viewportMode == 2;
@@ -65,7 +66,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                              .imageType = VK_IMAGE_TYPE_2D,
                              .format = VK_FORMAT_R8G8B8A8_UNORM,
-                             .extent = {Side, Side, 1},
+                             .extent = {side, side, 1},
                              .mipLevels = 1,
                              .arrayLayers = 1,
                              .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -169,8 +170,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                    .renderPass = pass,
                                    .attachmentCount = mixed ? 2 : 1,
                                    .pAttachments = views,
-                                   .width = Side,
-                                   .height = Side,
+                                   .width = side,
+                                   .height = side,
                                    .layers = 1};
     VkFramebuffer frame = 0;
 #ifdef PODISH_VK_DIRECT_PROMOTED
@@ -250,12 +251,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                   .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
-    VkViewport viewport = {.width = Side, .height = Side, .maxDepth = 1};
+    VkViewport viewport = {.width = side, .height = side, .maxDepth = 1};
     if (negativeViewport) {
-        viewport.y = Side;
-        viewport.height = -Side;
+        viewport.y = side;
+        viewport.height = -(float)side;
     }
-    VkRect2D scissor = {.extent = {Side, Side}};
+    VkRect2D scissor = {.extent = {side, side}};
     VkPipelineViewportStateCreateInfo vpi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
                                              .viewportCount = 1,
                                              .pViewports = &viewport,
@@ -410,7 +411,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         VkRenderPassBeginInfo rpbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                       .renderPass = pass,
                                       .framebuffer = frame,
-                                      .renderArea = {.extent = {Side, Side}},
+                                      .renderArea = {.extent = {side, side}},
                                       .clearValueCount = 1,
                                       .pClearValues = &clear};
         vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -431,7 +432,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                              NULL, 0, NULL, 1, &barrier);
         VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                  .imageExtent = {Side, Side, 1}};
+                                  .imageExtent = {side, side, 1}};
         vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
         VkMemoryBarrier hostBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -452,16 +453,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         unsigned red = 0, topRed = 0;
         const uint32_t* pixels = map;
-        for (unsigned i = 0; i < Side * Side; ++i) {
+        for (unsigned i = 0; i < side * side; ++i) {
             CHECK(pixels[i] == 0xff0000ffu || pixels[i] == 0xffff0000u);
             red += pixels[i] == 0xff0000ffu;
-            if (i < Side * Side / 2)
+            if (i < side * side / 2)
                 topRed += pixels[i] == 0xff0000ffu;
         }
-        unsigned expected = viewportMode == 4 && passNumber == 1 ? 0 : 288;
+        unsigned expected = viewportMode == 4 && passNumber == 1 ? 0 : 288u * (side / 32u) * (side / 32u);
         CHECK(red == expected && pixels[0] == 0xffff0000u);
         if (expected) {
-            CHECK(pixels[(Side / 2) * Side + Side / 2] == 0xff0000ffu);
+            CHECK(pixels[(side / 2) * side + side / 2] == 0xff0000ffu);
             CHECK(negativeViewport ? topRed < red / 2 : topRed > red / 2);
         }
         vkUnmapMemory(device, memory);
@@ -499,6 +500,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
              "(288+0 red)");
     else if (relaxed)
         line("PASS: relaxed native uniform and push constant vec3 at byte 4, 288 red pixels");
+    else if (side == 2048)
+        line("PASS: real ordinary 2048x2048 framebuffer/viewport SPIR-V GPU draw, 1179648 red and 3014656 blue pixels");
     else
         line("PASS: standard stock-loader real SPIR-V triangle GPU draw, 288 red + 736 blue pixels");
     return 0;

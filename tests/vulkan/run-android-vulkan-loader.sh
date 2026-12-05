@@ -81,6 +81,7 @@ extra=()
 if [[ ${PODISH_VK_STOCK_SYNC2_PRESENT:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_SYNC2_PRESENT); fi
 if [[ ${PODISH_VK_STOCK_PROMOTED:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_PROMOTED); fi
 if [[ ${PODISH_VK_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_LIMITS_PROBE); fi
+if [[ ${PODISH_VK_IMAGE_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_IMAGE_LIMITS_PROBE); fi
 extra_sources=()
 extra_libs=()
 if [[ ${PODISH_VK_STOCK_WINDOW:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_WINDOW); fi
