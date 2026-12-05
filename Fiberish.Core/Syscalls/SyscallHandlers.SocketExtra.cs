@@ -40,8 +40,8 @@ public partial class SyscallManager
         if (file.TryGetSocketOptionOps(out var ops))
         {
             var rc = ops.SetSocketOption(file, task, level, optname, optval);
-            Logger.LogTrace("[SysSetSockOpt] fd={Fd} inode={Inode} level={Level} optname={Optname} len={Len} rc={Rc}",
-                fd, file.OpenedInode?.GetType().Name, level, optname, optlen, rc);
+            Logger.LogTraceDeferred("[SysSetSockOpt] fd={Fd} inode={Inode} level={Level} optname={Optname} len={Len} rc={Rc}",
+                $"{fd}{file.OpenedInode?.GetType().Name}{level}{optname}{optlen}{rc}");
             return rc;
         }
 
@@ -79,9 +79,9 @@ public partial class SyscallManager
         if (file.TryGetSocketOptionOps(out var ops))
         {
             var rc = ops.GetSocketOption(file, task, level, optname, optval, out var written);
-            Logger.LogTrace(
+            Logger.LogTraceDeferred(
                 "[SysGetSockOpt] fd={Fd} inode={Inode} level={Level} optname={Optname} requestedLen={Len} rc={Rc} written={Written}",
-                fd, file.OpenedInode?.GetType().Name, level, optname, optlen, rc, written);
+                $"{fd}{file.OpenedInode?.GetType().Name}{level}{optname}{optlen}{rc}{written}");
             if (rc < 0) return rc;
 
             if (written > 0 && optvalPtr != 0)

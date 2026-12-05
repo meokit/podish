@@ -22,16 +22,16 @@ public partial class SyscallManager
         var inode = file.IoInode;
         if (inode != null)
         {
-            IoctlLogger.LogTrace("[IoctlDispatch] fd={Fd} req=0x{Request:X} arg=0x{Arg:X} inode={InodeType}",
-                fd, request, arg, inode.GetType().Name);
+            IoctlLogger.LogTraceDeferred("[IoctlDispatch] fd={Fd} req=0x{Request:X} arg=0x{Arg:X} inode={InodeType}",
+                $"{fd}{request}{arg}{inode.GetType().Name}");
             var task = engine.Owner as FiberTask;
             if (task == null)
                 return -(int)Errno.EPERM;
             var ret = inode is BinderDeviceInode binder
                 ? await binder.IoctlAsync(file, task, request, arg)
                 : inode.Ioctl(file, task, request, arg);
-            IoctlLogger.LogTrace("[IoctlDispatch] fd={Fd} req=0x{Request:X} inode={InodeType} ret={Ret}",
-                fd, request, inode.GetType().Name, ret);
+            IoctlLogger.LogTraceDeferred("[IoctlDispatch] fd={Fd} req=0x{Request:X} inode={InodeType} ret={Ret}",
+                $"{fd}{request}{inode.GetType().Name}{ret}");
             return ret;
         }
 

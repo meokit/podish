@@ -285,8 +285,8 @@ internal sealed class NativeDesktopSession : IDisposable
                         _vmSettings,
                         _touchMode);
                     registry.Spawn(controlDaemon, parentPid: parentPid, uts: uts);
-                    _logger.LogInformation("Spawned embedded Wayland daemon pid={Pid} at {Path}",
-                        proc.Process.TGID, waylandDaemon.UnixPath);
+                    _logger.LogInformationDeferred("Spawned embedded Wayland daemon pid={Pid} at {Path}",
+                        $"{proc.Process.TGID}{waylandDaemon.UnixPath}");
                 }
             };
 
@@ -308,7 +308,7 @@ internal sealed class NativeDesktopSession : IDisposable
         try
         {
             var exitCode = await task.ConfigureAwait(false);
-            _logger.LogInformation("Embedded Debian desktop session exited with code {Code}", exitCode);
+            _logger.LogInformationDeferred("Embedded Debian desktop session exited with code {Code}", $"{exitCode}");
             _callbacks.NotifyStatus(4, $"Session exited ({exitCode})");
         }
         catch (Exception ex)

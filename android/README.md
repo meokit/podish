@@ -67,7 +67,7 @@ The Linux export archives both ext4 images with numeric guest ownership and plac
 Run from the Podish checkout after building [`Podish.Cli` with AArch64 support](../docs/aarch64-guests.md). The command uses `JitMode=exact`, which requires building the CLI with `-p:AArch64Jit=ON`. ReDroid imports startup properties from init’s command line. `androidboot.podish=1` selects the guest’s single mount namespace and `androidboot.use_memfd=1` selects memfd for Android shared memory. The diagnostic uses a 320 × 540 display at 120 dpi and 8 fps.
 
 ```bash
-cli=Podish.Cli/bin/Release/net11.0/Podish.Cli.dll
+cli=Podish.Cli/bin/Release/net12.0/Podish.Cli.dll
 image=localhost/podish-android13:dev
 dotnet "$cli" import "$build_root/rootfs.tar" "$image"
 dotnet "$cli" run --rm --android-binder --network private \

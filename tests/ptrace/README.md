@@ -8,7 +8,7 @@ strace and GDB works.
 ```sh
 dotnet test Fiberish.Tests -c Release --filter FullyQualifiedName~PtraceSyscallTests
 tests/ptrace/run.sh /path/to/i386-rootfs /path/to/aarch64-rootfs \
-  dotnet "$PWD/Podish.Cli/bin/Release/net11.0/Podish.Cli.dll"
+  dotnet "$PWD/Podish.Cli/bin/Release/net12.0/Podish.Cli.dll"
 ```
 
 The smoke test uses guest strace to inspect syscall arguments and return values,

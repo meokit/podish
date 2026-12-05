@@ -4,7 +4,7 @@ Build Podish with AArch64 guest support and the `--android-binder` launch option
 
 ```sh
 python3 tests/android/boot-smoke.py --rootfs "$rootfs" -- \
-    dotnet Podish.Cli/bin/Debug/net11.0/Podish.Cli.dll
+    dotnet Podish.Cli/bin/Debug/net12.0/Podish.Cli.dll
 ```
 
 The runner launches Android's shell, starts Android's `servicemanager`, and checks that Android's `service list` discovers the manager through Binder. It terminates and reaps the manager before exiting. Use `--strace /absolute/path/to/boot.log` to retain the syscall trace.
@@ -30,7 +30,7 @@ docker pull --platform linux/arm64 "$image"
 )
 cp -a "$rootfs/system/apex/com.android.runtime" "$rootfs/apex/"
 
-cli=Podish.Cli/bin/Debug/net11.0/Podish.Cli.dll
+cli=Podish.Cli/bin/Debug/net12.0/Podish.Cli.dll
 dotnet "$cli" run --rm --rootfs "$rootfs" \
     /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig
 python3 tests/android/boot-smoke.py --rootfs "$rootfs" -- dotnet "$cli"

@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 11.0.x
+          global-json-file: global.json
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -54,4 +54,4 @@ jobs:
         # The test project builds the CLI and uses an in-process presenter without a native window.
         run: dotnet test Podish.Wayland.Tests -c Release -m:1 -p:FibercpuBakingPreset=custom -p:EnableSuperOpcodes=OFF
       - name: Exercise guest devices and headless SDL
-        run: python tests/media/run.py --cli Podish.Cli/bin/Release/net11.0/Podish.Cli.dll --fixture media-fixture --headless
+        run: python tests/media/run.py --cli Podish.Cli/bin/Release/net12.0/Podish.Cli.dll --fixture media-fixture --headless

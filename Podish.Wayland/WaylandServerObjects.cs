@@ -841,11 +841,9 @@ internal sealed class WlShmResource : WaylandResource
         if (request.Size <= 0)
             throw new WaylandProtocolException(ObjectId, 0, "wl_shm_pool size must be positive.");
 
-        Client.Server.Logger?.LogDebug(
+        Client.Server.Logger?.LogDebugDeferred(
             "Wayland shm create_pool poolObjectId={PoolObjectId} size={Size} fd={Fd}",
-            request.Id,
-            request.Size,
-            WaylandShmDebug.DescribeLinuxFile(request.Fd));
+            $"{request.Id}{request.Size}{WaylandShmDebug.DescribeLinuxFile(request.Fd)}");
 
         Client.Register(new WlShmPoolResource(Client, request.Id, 1, request.Fd, request.Size));
     }
@@ -1575,17 +1573,9 @@ internal sealed class WlShmPoolResource : WaylandResource
                 var request = WlShmPoolProtocol.DecodeCreateBuffer(message.Body, message.Fds);
                 if (request.Width <= 0 || request.Height <= 0 || request.Stride <= 0 || request.Offset < 0)
                     throw new WaylandProtocolException(ObjectId, 0, "wl_buffer parameters must be positive.");
-                Client.Server.Logger?.LogDebug(
+                Client.Server.Logger?.LogDebugDeferred(
                     "Wayland shm create_buffer poolObjectId={PoolObjectId} bufferObjectId={BufferObjectId} offset={Offset} width={Width} height={Height} stride={Stride} format={Format} size={PoolSize} fd={Fd}",
-                    ObjectId,
-                    request.Id,
-                    request.Offset,
-                    request.Width,
-                    request.Height,
-                    request.Stride,
-                    request.Format,
-                    Size,
-                    WaylandShmDebug.DescribeLinuxFile(Fd));
+                    $"{ObjectId}{request.Id}{request.Offset}{request.Width}{request.Height}{request.Stride}{request.Format}{Size}{WaylandShmDebug.DescribeLinuxFile(Fd)}");
                 Client.Register(new WlBufferResource(Client, request.Id, 1, this, request.Offset, request.Width,
                     request.Height, request.Stride, request.Format));
                 // wl_buffer retains the pool's backing after wl_shm_pool.destroy.
@@ -1665,17 +1655,9 @@ internal sealed class WlBufferResource : WaylandResource
         _synchronizedShm |= synchronized;
         ulong leaseToken = Client.Server.AllocateDisplayLeaseToken();
         _displayLeaseTokens.Add(leaseToken);
-        Client.Server.Logger?.LogDebug(
+        Client.Server.Logger?.LogDebugDeferred(
             "Wayland shm to_frame sceneSurfaceId={SceneSurfaceId} bufferObjectId={BufferObjectId} leaseToken={LeaseToken} offset={Offset} width={Width} height={Height} stride={Stride} format={Format} fd={Fd}",
-            sceneSurfaceId,
-            ObjectId,
-            leaseToken,
-            Offset,
-            Width,
-            Height,
-            Stride,
-            Format,
-            WaylandShmDebug.DescribeLinuxFile(File));
+            $"{sceneSurfaceId}{ObjectId}{leaseToken}{Offset}{Width}{Height}{Stride}{Format}{WaylandShmDebug.DescribeLinuxFile(File)}");
         return new WaylandShmFrame(sceneSurfaceId, leaseToken, File, Offset, Width, Height, Stride, Format);
     }
 

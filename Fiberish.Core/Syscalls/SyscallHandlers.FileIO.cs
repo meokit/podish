@@ -439,9 +439,8 @@ public partial class SyscallManager
         PathLocation startLoc, out ValueTask<int>? pending)
     {
         pending = null;
-        if (Logger.IsEnabled(LogLevel.Trace))
-            Logger.LogTrace("[Open] Path='{Path}' Flags={Flags} Mode={Mode}",
-                FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength)), flags, mode);
+        Logger.LogTraceDeferred("[Open] Path='{Path}' Flags={Flags} Mode={Mode}",
+            $"{FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength))}{flags}{mode}");
         const uint O_TMPFILE_MASK = 0x400000;
         var isPathOnly = ((FileFlags)flags & FileFlags.O_PATH) != 0;
         if (isPathOnly)
@@ -669,8 +668,8 @@ public partial class SyscallManager
         }
         catch (Exception ex)
         {
-            Logger.LogInformation(ex, "[Open] final open failed path='{Path}' flags={Flags} mode={Mode}",
-                FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength)), flags, mode);
+            Logger.LogInformationDeferred(ex, "[Open] final open failed path='{Path}' flags={Flags} mode={Mode}",
+                $"{FsEncoding.DecodeUtf8Lossy(pathBytes.AsSpan(0, pathLength))}{flags}{mode}");
             return MapSyscallExceptionToErrno(ex);
         }
     }
@@ -1187,8 +1186,7 @@ public partial class SyscallManager
             var forRead = _forRead;
             var task = _task;
             var token = _token;
-            Logger.LogTrace("[IOAwaiter] OnCompleted fd wait start forRead={ForRead} flags=0x{Flags:X}", forRead,
-                (int)file.Flags);
+            Logger.LogTraceDeferred("[IOAwaiter] OnCompleted fd wait start forRead={ForRead} flags=0x{Flags:X}", $"{forRead}{(int)file.Flags}");
 
             if (!task.TryEnterAsyncOperation(token, out var operation) || operation == null)
                 return;
@@ -1209,7 +1207,7 @@ public partial class SyscallManager
 
             // ArmSignalSafetyNet: registers the continuation AND atomically re-checks for
             // signals that arrived before BeginWaitToken was called (TOCTOU-safe).
-            Logger.LogTrace("[IOAwaiter] RegisterWait armed forRead={ForRead}, arming safety net", forRead);
+            Logger.LogTraceDeferred("[IOAwaiter] RegisterWait armed forRead={ForRead}, arming safety net", $"{forRead}");
             task.ArmInterruptingSignalSafetyNet(token, wakeHandler.OnSignal);
         }
 
@@ -1241,7 +1239,7 @@ public partial class SyscallManager
 
             public void OnIoReady()
             {
-                Logger.LogTrace("[IOAwaiter] RegisterWait callback fired forRead={ForRead}", _forRead);
+                Logger.LogTraceDeferred("[IOAwaiter] RegisterWait callback fired forRead={ForRead}", $"{_forRead}");
                 _operation.TryComplete(WakeReason.IO);
             }
 

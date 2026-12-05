@@ -2377,12 +2377,12 @@ LocResolvedUtimens64:
         if (pathErr != 0) return pathErr;
         using var pathLease = path;
 
-        Logger.LogInformation("[Stat64] Path='{Path}'", FsEncoding.DecodeUtf8Lossy(path.Span));
+        Logger.LogInformationDeferred("[Stat64] Path='{Path}'", $"{FsEncoding.DecodeUtf8Lossy(path.Span)}");
         var loc = sm.PathWalker.PathWalk(path.UnsafeBuffer, path.Length,
             followLink ? LookupFlags.FollowSymlink : LookupFlags.None);
         if (!loc.IsValid || loc.Dentry!.Inode == null)
         {
-            Logger.LogWarning("[Stat64] PathWalk failed for '{Path}'", FsEncoding.DecodeUtf8Lossy(path.Span));
+            Logger.LogWarningDeferred("[Stat64] PathWalk failed for '{Path}'", $"{FsEncoding.DecodeUtf8Lossy(path.Span)}");
             return -(int)Errno.ENOENT;
         }
 

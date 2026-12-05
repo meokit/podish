@@ -52,10 +52,9 @@ internal sealed unsafe class SdlAudioSink : ManagedAudioSink
                     $"SDL open audio device failed: {Marshal.PtrToStringUTF8((nint)_sdl.GetError())}");
 
             var driver = Marshal.PtrToStringUTF8((nint)_sdl.GetCurrentAudioDriver());
-            _logger.LogInformation(
+            _logger.LogInformationDeferred(
                 "{Prefix} opened default SDL audio device driver={Driver} id={DeviceId} format={Format} channels={Channels} rate={Rate} samples={Samples}",
-                PulseServerLogging.Audio, driver, _deviceId, DefaultSampleSpec.Format, obtained.Channels,
-                obtained.Freq, obtained.Samples);
+                $"{PulseServerLogging.Audio}{driver}{_deviceId}{DefaultSampleSpec.Format}{obtained.Channels}{obtained.Freq}{obtained.Samples}");
             _sdl.PauseAudioDevice(_deviceId, 0);
         }
     }
@@ -65,7 +64,7 @@ internal sealed unsafe class SdlAudioSink : ManagedAudioSink
         if (_deviceId != 0)
         {
             _sdl.CloseAudioDevice(_deviceId);
-            _logger.LogDebug("{Prefix} closed SDL audio device id={DeviceId}", PulseServerLogging.Audio, _deviceId);
+            _logger.LogDebugDeferred("{Prefix} closed SDL audio device id={DeviceId}", $"{PulseServerLogging.Audio}{_deviceId}");
             _deviceId = 0;
         }
 

@@ -30,15 +30,14 @@ internal sealed class PodishPulseVirtualDaemon : IVirtualDaemon
 
     public void OnSignal(VirtualDaemonContext context, int signo)
     {
-        _logger.LogDebug("{Prefix} virtual Pulse daemon received signal {Signal}", PulseServerLogging.Connection, signo);
+        _logger.LogDebugDeferred("{Prefix} virtual Pulse daemon received signal {Signal}", $"{PulseServerLogging.Connection}{signo}");
         context.Exit(128 + signo);
     }
 
     public void OnStop(VirtualDaemonContext context)
     {
         _serverState.Dispose();
-        _logger.LogDebug("{Prefix} virtual Pulse daemon stopping path={Path}", PulseServerLogging.Connection,
-            UnixPath);
+        _logger.LogDebugDeferred("{Prefix} virtual Pulse daemon stopping path={Path}", $"{PulseServerLogging.Connection}{UnixPath}");
     }
 
     private void ScheduleAcceptLoop(VirtualDaemonContext context)
@@ -51,9 +50,9 @@ internal sealed class PodishPulseVirtualDaemon : IVirtualDaemon
             {
                 if (OwnerExited(ctx))
                 {
-                    _logger.LogDebug(
+                    _logger.LogDebugDeferred(
                         "{Prefix} virtual Pulse daemon exiting because owner pid={OwnerPid} is gone",
-                        PulseServerLogging.Connection, _ownerPid);
+                        $"{PulseServerLogging.Connection}{_ownerPid}");
                     ctx.Exit(0);
                     return;
                 }
@@ -68,7 +67,7 @@ internal sealed class PodishPulseVirtualDaemon : IVirtualDaemon
                 }
                 if (rc != 0 || connection == null)
                 {
-                    _logger.LogDebug("{Prefix} accept returned rc={Rc}", PulseServerLogging.Connection, rc);
+                    _logger.LogDebugDeferred("{Prefix} accept returned rc={Rc}", $"{PulseServerLogging.Connection}{rc}");
                     return;
                 }
 
@@ -107,7 +106,7 @@ internal sealed class PodishPulseVirtualDaemon : IVirtualDaemon
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "{Prefix} client handler failed", PulseServerLogging.Connection);
+            _logger.LogErrorDeferred(ex, "{Prefix} client handler failed", $"{PulseServerLogging.Connection}");
             throw;
         }
         finally

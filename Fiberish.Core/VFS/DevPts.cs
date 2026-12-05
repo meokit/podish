@@ -407,7 +407,7 @@ public class PtmxInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
             return;
 
         linuxFile.PrivateData = pair;
-        _logger.LogInformation("[PtmxInode] Opened ptmx, allocated PTY index={Index}", pair.Index);
+        _logger.LogInformationDeferred("[PtmxInode] Opened ptmx, allocated PTY index={Index}", $"{pair.Index}");
     }
 
     public override void Release(LinuxFile linuxFile)
@@ -415,7 +415,7 @@ public class PtmxInode : Inode, ITaskWaitSource, IDispatcherWaitSource, IDispatc
         if (linuxFile.PrivateData is PtyPair pair)
         {
             pair.CloseMaster();
-            _logger.LogInformation("[PtmxInode] Closed ptmx for PTY index={Index}", pair.Index);
+            _logger.LogInformationDeferred("[PtmxInode] Closed ptmx for PTY index={Index}", $"{pair.Index}");
         }
     }
 
@@ -460,7 +460,7 @@ public class DevPtsSuperBlock : SuperBlock
         var dentry = new Dentry(FsName.FromString(index.ToString()), slaveInode, Root, this);
         Root.CacheChild(dentry, "DevPtsSuperBlock.OnPtyCreated");
         _slaveDentries[index] = dentry;
-        _logger.LogInformation("[DevPts] Created slave dentry for PTY index={Index}", index);
+        _logger.LogInformationDeferred("[DevPts] Created slave dentry for PTY index={Index}", $"{index}");
     }
 
     private void OnPtyDestroyed(int index)
@@ -468,7 +468,7 @@ public class DevPtsSuperBlock : SuperBlock
         if (_slaveDentries.Remove(index, out var dentry))
         {
             _ = Root.TryUncacheChild(index.ToString(), "DevPtsSuperBlock.OnPtyDestroyed", out _);
-            _logger.LogInformation("[DevPts] Removed slave dentry for PTY index={Index}", index);
+            _logger.LogInformationDeferred("[DevPts] Removed slave dentry for PTY index={Index}", $"{index}");
         }
     }
 }

@@ -134,8 +134,7 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
         _hideSystemCursor = options.HideSystemCursor;
         _restoreCursorVisibility = _hideSystemCursor && _sdl.ShowCursor(-1) == 1;
         UpdateCursorVisibility();
-        _logger.LogInformation("Opened SDL display output {Width}x{Height} vsync={VSync}", options.Width, options.Height,
-            options.VSyncMode);
+        _logger.LogInformationDeferred("Opened SDL display output {Width}x{Height} vsync={VSync}", $"{options.Width}{options.Height}{options.VSyncMode}");
     }
 
     public int Width { get; private set; }
@@ -180,7 +179,7 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
         Event ev = default;
         while (_sdl.PollEvent(&ev) != 0)
         {
-            _logger.LogDebug("SDL event type={Type}", (EventType)ev.Type);
+            _logger.LogDebugDeferred("SDL event type={Type}", $"{(EventType)ev.Type}");
             switch ((EventType)ev.Type)
             {
                 case EventType.Quit:
@@ -188,7 +187,7 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
                     _isClosed = true;
                     break;
                 case EventType.Mousemotion:
-                    _logger.LogDebug("SDL mouse motion x={X} y={Y} timestamp={Timestamp}", ev.Motion.X, ev.Motion.Y, ev.Motion.Timestamp);
+                    _logger.LogDebugDeferred("SDL mouse motion x={X} y={Y} timestamp={Timestamp}", $"{ev.Motion.X}{ev.Motion.Y}{ev.Motion.Timestamp}");
                     _pendingInputEvents.Add(new DisplayInputEvent(
                         DisplayInputEventKind.PointerMotion,
                         ev.Motion.X,
@@ -212,17 +211,12 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
                 case EventType.Mousebuttondown:
                 case EventType.Mousebuttonup:
                 {
-                    _logger.LogDebug(
+                    _logger.LogDebugDeferred(
                         "SDL mouse button type={Type} button={Button} x={X} y={Y} clicks={Clicks} timestamp={Timestamp}",
-                        (EventType)ev.Type,
-                        ev.Button.Button,
-                        ev.Button.X,
-                        ev.Button.Y,
-                        ev.Button.Clicks,
-                        ev.Button.Timestamp);
+                        $"{(EventType)ev.Type}{ev.Button.Button}{ev.Button.X}{ev.Button.Y}{ev.Button.Clicks}{ev.Button.Timestamp}");
                     if (!TryMapPointerButton(ev.Button.Button, out DisplayPointerButton button))
                     {
-                        _logger.LogDebug("SDL mouse button ignored unmapped button={Button}", ev.Button.Button);
+                        _logger.LogDebugDeferred("SDL mouse button ignored unmapped button={Button}", $"{ev.Button.Button}");
                         break;
                     }
                     _pendingInputEvents.Add(new DisplayInputEvent(
@@ -238,14 +232,9 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
                 case EventType.Keyup:
                 {
                     uint? key = TryMapKeyboardScancodeToEvdev((int)ev.Key.Keysym.Scancode);
-                    _logger.LogDebug(
+                    _logger.LogDebugDeferred(
                         "SDL keyboard type={Type} scancode={Scancode} sym={Sym} mod={Mod} repeat={Repeat} mappedKey={MappedKey}",
-                        (EventType)ev.Type,
-                        (int)ev.Key.Keysym.Scancode,
-                        (int)ev.Key.Keysym.Sym,
-                        (int)ev.Key.Keysym.Mod,
-                        ev.Key.Repeat,
-                        key);
+                        $"{(EventType)ev.Type}{(int)ev.Key.Keysym.Scancode}{(int)ev.Key.Keysym.Sym}{(int)ev.Key.Keysym.Mod}{ev.Key.Repeat}{key}");
                     if (key is not uint mappedKey)
                         break;
 
@@ -288,8 +277,8 @@ internal sealed unsafe class SdlDisplayOutput : IDisplayOutput
                     break;
                 }
                 case EventType.Windowevent when ev.Window.WindowID == _windowId:
-                    _logger.LogDebug("SDL window event event={Event} data1={Data1} data2={Data2} timestamp={Timestamp}",
-                        (WindowEventID)ev.Window.Event, ev.Window.Data1, ev.Window.Data2, ev.Window.Timestamp);
+                    _logger.LogDebugDeferred("SDL window event event={Event} data1={Data1} data2={Data2} timestamp={Timestamp}",
+                        $"{(WindowEventID)ev.Window.Event}{ev.Window.Data1}{ev.Window.Data2}{ev.Window.Timestamp}");
                     switch ((WindowEventID)ev.Window.Event)
                     {
                         case WindowEventID.Hidden:
@@ -686,8 +675,7 @@ internal sealed unsafe class SdlDisplayRenderer : IDisplayRenderer
             ? DisplayRendererKind.Accelerated
             : ((flags & RendererFlags.Accelerated) != 0 ? DisplayRendererKind.Accelerated : DisplayRendererKind.Software);
 
-        _logger.LogInformation("Opened SDL renderer kind={Kind} vsync={VSync}", Kind,
-            (rendererFlags & (uint)RendererFlags.Presentvsync) != 0);
+        _logger.LogInformationDeferred("Opened SDL renderer kind={Kind} vsync={VSync}", $"{Kind}{(rendererFlags & (uint)RendererFlags.Presentvsync) != 0}");
     }
 
     public DisplayRendererKind Kind { get; }
@@ -703,7 +691,7 @@ internal sealed unsafe class SdlDisplayRenderer : IDisplayRenderer
     public void SetLogicalSize(int width, int height)
     {
         ThrowIfFailed(_sdl.RenderSetLogicalSize(_renderer, width, height), "set logical size");
-        _logger.LogDebug("Configured SDL renderer logical size {Width}x{Height}", width, height);
+        _logger.LogDebugDeferred("Configured SDL renderer logical size {Width}x{Height}", $"{width}{height}");
     }
 
     public IDisplayTexture CreateTexture(DisplayTextureDescriptor descriptor)

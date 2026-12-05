@@ -107,7 +107,7 @@ public class PtyManager
         var pair = new PtyPair(index, this, _logger, scheduler);
         _ptyPairs[index] = pair;
 
-        _logger.LogInformation("[PtyManager] Allocated PTY index={Index}", index);
+        _logger.LogInformationDeferred("[PtyManager] Allocated PTY index={Index}", $"{index}");
 
         // Notify listeners (e.g., devpts) about the new PTY
         OnPtyCreated?.Invoke(index, pair);
@@ -122,7 +122,7 @@ public class PtyManager
     {
         if (_ptyPairs.TryRemove(index, out _))
         {
-            _logger.LogInformation("[PtyManager] Released PTY index={Index}", index);
+            _logger.LogInformationDeferred("[PtyManager] Released PTY index={Index}", $"{index}");
             OnPtyDestroyed?.Invoke(index);
         }
     }
@@ -197,7 +197,7 @@ public class PtyPair
     public void Unlock()
     {
         IsLocked = false;
-        _logger.LogInformation("[PtyPair] PTY index={Index} unlocked", Index);
+        _logger.LogInformationDeferred("[PtyPair] PTY index={Index} unlocked", $"{Index}");
     }
 
     /// <summary>
@@ -205,7 +205,7 @@ public class PtyPair
     /// </summary>
     public void CloseMaster()
     {
-        _logger.LogInformation("[PtyPair] Master closed for PTY index={Index}", Index);
+        _logger.LogInformationDeferred("[PtyPair] Master closed for PTY index={Index}", $"{Index}");
         Slave.Discipline?.Hangup();
         _manager.ReleasePty(Index);
     }

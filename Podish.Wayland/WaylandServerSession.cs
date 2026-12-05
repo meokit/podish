@@ -18,9 +18,9 @@ public sealed class WaylandServerSession
         {
             WaylandMessageHeader header = WaylandMessageHeader.Decode(message.Buffer);
             var (interfaceName, messageName) = DescribeOutgoing(header);
-            _logger.LogDebug(
+            _logger.LogDebugDeferred(
                 "Wayland send object={ObjectId} interface={Interface} opcode={Opcode} message={Message} size={Size} fds={FdCount}",
-                header.ObjectId, interfaceName, header.Opcode, messageName, header.Size, message.Fds?.Count ?? 0);
+                $"{header.ObjectId}{interfaceName}{header.Opcode}{messageName}{header.Size}{message.Fds?.Count ?? 0}");
             return _connection.SendAsync(message);
         }, connection.Task);
         _client.OnClosed += () =>
@@ -56,17 +56,17 @@ public sealed class WaylandServerSession
                 message = message with { Fds = _connection.TakePendingFds(expectedFdCount) };
 
             var (interfaceName, messageName) = DescribeIncoming(message.Header);
-            _logger.LogDebug(
+            _logger.LogDebugDeferred(
                 "Wayland recv object={ObjectId} interface={Interface} opcode={Opcode} message={Message} size={Size} fds={FdCount}",
-                message.Header.ObjectId, interfaceName, message.Header.Opcode, messageName, message.Header.Size, message.Fds.Count);
+                $"{message.Header.ObjectId}{interfaceName}{message.Header.Opcode}{messageName}{message.Header.Size}{message.Fds.Count}");
 
             if (string.Equals(interfaceName, WlRegistryProtocol.InterfaceName, StringComparison.Ordinal) &&
                 message.Header.Opcode == 0)
             {
                 var bind = WlRegistryProtocol.DecodeBind(message.Body, message.Fds);
-                _logger.LogDebug(
+                _logger.LogDebugDeferred(
                     "Wayland registry bind global={GlobalName} interface={BindInterface} version={Version} newId={NewId}",
-                    bind.Name, bind.Interface, bind.Version, bind.Id);
+                    $"{bind.Name}{bind.Interface}{bind.Version}{bind.Id}");
             }
 
             try
@@ -74,12 +74,12 @@ public sealed class WaylandServerSession
                 await _client.ProcessMessageAsync(message);
                 if (afterDispatch != null)
                     await afterDispatch();
-                _logger.LogDebug("Wayland dispatch completed object={ObjectId} interface={Interface} opcode={Opcode} message={Message}",
-                    message.Header.ObjectId, interfaceName, message.Header.Opcode, messageName);
+                _logger.LogDebugDeferred("Wayland dispatch completed object={ObjectId} interface={Interface} opcode={Opcode} message={Message}",
+                    $"{message.Header.ObjectId}{interfaceName}{message.Header.Opcode}{messageName}");
             }
             catch (WaylandProtocolException ex)
             {
-                _logger.LogWarning(ex, "Wayland protocol error object={ObjectId} code={Code}", ex.ObjectId, ex.ErrorCode);
+                _logger.LogWarningDeferred(ex, "Wayland protocol error object={ObjectId} code={Code}", $"{ex.ObjectId}{ex.ErrorCode}");
                 await _client.SendProtocolErrorAsync(ex.ObjectId, ex.ErrorCode, ex.Message);
                 return;
             }

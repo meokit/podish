@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 PROJ="$ROOT_DIR/Podish.Core.Native/Podish.Core.Native.csproj"
 NETSTACK_MANIFEST="$ROOT_DIR/Fiberish.Netstack/Cargo.toml"
-TFM="net11.0"
+TFM="net12.0"
 BACKEND="${PODISH_GRAPHICS_BACKEND:-vulkan}"
 case "$BACKEND" in
   vulkan|gles) ;;

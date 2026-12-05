@@ -19,7 +19,7 @@
     <FibercpuResolvedWasmBakingPreset>$(FibercpuWasmBakingPreset)</FibercpuResolvedWasmBakingPreset>
     <FibercpuResolvedWasmBakingPreset Condition="'$(FibercpuWasmBakingPreset)' == '1.75m'">1.5m</FibercpuResolvedWasmBakingPreset>
     <FibercpuResolvedWasmBakingPreset Condition="'$(FibercpuWasmBakingPreset)' == '3.5m'">3m</FibercpuResolvedWasmBakingPreset>
-    <FibercpuWasmNativeBuildDir>build_native/browser-wasm/net11.0</FibercpuWasmNativeBuildDir>
+    <FibercpuWasmNativeBuildDir>build_native/browser-wasm/net12.0</FibercpuWasmNativeBuildDir>
     <FibercpuWasmNativeBuildDir Condition="'$(FibercpuResolvedWasmBakingPreset)' == '1.5m' Or '$(FibercpuResolvedWasmBakingPreset)' == '10m'">$(FibercpuWasmNativeBuildDir)/$(FibercpuResolvedWasmBakingPreset)</FibercpuWasmNativeBuildDir>
     <FibercpuWasmNativeBuildDir>$(FibercpuWasmNativeBuildDir)$(FibercpuGuestSuffix)</FibercpuWasmNativeBuildDir>
     <FibercpuResolvedBakingPreset>$(FibercpuBakingPreset)</FibercpuResolvedBakingPreset>

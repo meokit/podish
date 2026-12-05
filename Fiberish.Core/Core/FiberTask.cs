@@ -576,7 +576,7 @@ public partial class FiberTask
 
     private void EngineLogHandler(Engine engine, int level, string msg)
     {
-        Logger.Log((LogLevel)level, "[Native] {Message}", msg);
+        Logger.LogDeferred((LogLevel)level, "[Native] {Message}", $"{msg}");
     }
 
     private sealed record FilePageFault(VMAManager Memory, ulong Address, NativeFaultAccess Access,
@@ -595,9 +595,9 @@ public partial class FiberTask
             if (depth > 1)
             {
                 // Avoid recursive fault diagnostics causing stack overflow.
-                Logger.LogWarning(
+                Logger.LogWarningDeferred(
                     "Re-entrant page fault at 0x{Addr:X} ({Mode}); delivering SIGSEGV with minimal diagnostics.",
-                    addr, isWrite ? "Write" : "Read");
+                    $"{addr}{(isWrite ? "Write" : "Read")}");
                 PostSignal((int)Signal.SIGSEGV);
                 _pendingMemoryFaultSignal = Signal.SIGSEGV;
                 _pendingFaultFromInterrupt = true;
@@ -610,9 +610,9 @@ public partial class FiberTask
                 return true;
             if (faultResult == FaultResult.Oom)
             {
-                Logger.LogError(
+                Logger.LogErrorDeferred(
                     "Page Fault at 0x{Addr:X} ({Mode}) failed due to OOM. Simulating OOM killer with SIGKILL.",
-                    addr, isWrite ? "Write" : "Read");
+                    $"{addr}{(isWrite ? "Write" : "Read")}");
                 TerminateBySignal((int)Signal.SIGKILL, false);
                 _pendingFaultFromInterrupt = true;
                 CPU.Yield();
@@ -621,10 +621,10 @@ public partial class FiberTask
 
             var fatalSignal = faultResult == FaultResult.BusError ? Signal.SIGBUS : Signal.SIGSEGV;
             var mapped = Process.Mem.FindVmArea(addr) != null;
-            Logger.LogInformation("Page Fault at 0x{Addr:X} ({Mode}) could not be resolved. Posting {Signal}.",
-                addr, isWrite ? "Write" : "Read", fatalSignal);
-            if (!CPU.IsAArch64) Logger.LogInformation("Segment bases: FS=0x{Fs:X} GS=0x{Gs:X}",
-                CPU.GetSegBase(Seg.FS), CPU.GetSegBase(Seg.GS));
+            Logger.LogInformationDeferred("Page Fault at 0x{Addr:X} ({Mode}) could not be resolved. Posting {Signal}.",
+                $"{addr}{(isWrite ? "Write" : "Read")}{fatalSignal}");
+            if (!CPU.IsAArch64) Logger.LogInformationDeferred("Segment bases: FS=0x{Fs:X} GS=0x{Gs:X}",
+                $"{CPU.GetSegBase(Seg.FS)}{CPU.GetSegBase(Seg.GS)}");
 
             LogGuestExecutionDiagnostics($"page fault at 0x{addr:X8} ({(isWrite ? "write" : "read")})", addr);
             Process.Mem.LogVmAreas();
@@ -699,7 +699,7 @@ public partial class FiberTask
         }
         catch (Exception ex)
         {
-            Logger.LogWarning(ex, "Could not read mapped file page at 0x{Address:x}", fault.Address);
+            Logger.LogWarningDeferred(ex, "Could not read mapped file page at 0x{Address:x}", $"{fault.Address}");
         }
 
         CommonKernel.RunIngress(() =>
@@ -752,7 +752,7 @@ public partial class FiberTask
         var sig = info.Signo;
         if (sig < 1 || sig > 64) return;
 
-        Logger.LogInformation("[PostSignalInfo] Posting signal {Sig}", sig);
+        Logger.LogInformationDeferred("[PostSignalInfo] Posting signal {Sig}", $"{sig}");
 
         var mask = 1UL << (sig - 1);
         var isIgnored = false;
@@ -778,12 +778,11 @@ public partial class FiberTask
             // is blocked, sigwaitinfo(2)/sigtimedwait(2) can still consume it.
             if (isIgnored && !isBlocked)
             {
-                Logger.LogDebug("[PostSignalInfo] Signal {Sig} is ignored. Discarding.", sig);
+                Logger.LogDebugDeferred("[PostSignalInfo] Signal {Sig} is ignored. Discarding.", $"{sig}");
                 return;
             }
 
-            Logger.LogDebug("[PostSignalInfo] Setting PendingSignals to {1} from {2}", PendingSignals | mask,
-                PendingSignals);
+            Logger.LogDebugDeferred("[PostSignalInfo] Setting PendingSignals to {1} from {2}", $"{PendingSignals | mask}{PendingSignals}");
             PendingSignals |= mask;
 
             info.QueueOwnerUid = Process.UID;
@@ -813,9 +812,9 @@ public partial class FiberTask
             if (!isBlocked)
                 InterruptingSignal = sig;
             else
-                Logger.LogDebug(
+                Logger.LogDebugDeferred(
                     "[PostSignal] Signal {Sig} received but currently masked by SignalMask (0x{Mask:X}). Added to pending.",
-                    sig, SignalMask);
+                    $"{sig}{SignalMask}");
         }
 
         SignalPosted?.Invoke(sig);
@@ -905,9 +904,8 @@ public partial class FiberTask
                 // Check blocked
                 if ((SignalMask & mask) != 0 && i != 9 && i != 19)
                 {
-                    Logger.LogDebug(
-                        "[CheckPendingSignals] Signal {Sig} is currently blocked by SignalMask (0x{Mask:X})", i,
-                        SignalMask);
+                    Logger.LogDebugDeferred(
+                        "[CheckPendingSignals] Signal {Sig} is currently blocked by SignalMask (0x{Mask:X})", $"{i}{SignalMask}");
                     continue;
                 }
 
@@ -967,8 +965,8 @@ public partial class FiberTask
                 Restorer = action.Restorer,
                 Mask = action.Mask
             };
-            Logger.LogDebug("[{Source}] Reset handler for signal {Sig} to SIG_DFL due to SA_RESETHAND",
-                source, sig);
+            Logger.LogDebugDeferred("[{Source}] Reset handler for signal {Sig} to SIG_DFL due to SA_RESETHAND",
+                $"{source}{sig}");
         }
 
         var handlerMask = action.Mask;
@@ -976,8 +974,8 @@ public partial class FiberTask
         if (autoBlockSelf)
             handlerMask |= signalBit;
 
-        Logger.LogDebug("[{Source}] Setting SignalMask to {Mask} from {SignalMask}",
-            source, SignalMask, SignalMask | handlerMask);
+        Logger.LogDebugDeferred("[{Source}] Setting SignalMask to {Mask} from {SignalMask}",
+            $"{source}{SignalMask}{SignalMask | handlerMask}");
         SignalMask |= handlerMask;
     }
 
@@ -1216,15 +1214,14 @@ public partial class FiberTask
     // Prepare stack frame for signal handler
     private void DeliverSignal(int sig, SigAction action, bool hasAction, ulong oldMask, SigInfo info)
     {
-        Logger.LogInformation("[DeliverSignal] Delivering Signal {Sig}, EIP=0x{Eip:X}, ESP=0x{Esp:X}", sig, CPU.InstructionPointer,
-            CPU.StackPointer);
+        Logger.LogInformationDeferred("[DeliverSignal] Delivering Signal {Sig}, EIP=0x{Eip:X}, ESP=0x{Esp:X}", $"{sig}{CPU.InstructionPointer}{CPU.StackPointer}");
 
         // 1. Check if ignored
         if (hasAction)
         {
             if (action.Handler == 1) // SIG_IGN
             {
-                Logger.LogInformation("[DeliverSignal] Signal {Sig} is ignored (SIG_IGN)", sig);
+                Logger.LogInformationDeferred("[DeliverSignal] Signal {Sig} is ignored (SIG_IGN)", $"{sig}");
                 return;
             }
 
@@ -1235,8 +1232,8 @@ public partial class FiberTask
             }
 
             // 2. Setup frame for handler
-            Logger.LogInformation("[DeliverSignal] Setting up signal frame for signal {Sig}, handler=0x{Handler:X}",
-                sig, action.Handler);
+            Logger.LogInformationDeferred("[DeliverSignal] Setting up signal frame for signal {Sig}, handler=0x{Handler:X}",
+                $"{sig}{action.Handler}");
 
             // Push SigContext/StackFrame
             if (CPU.IsAArch64)
@@ -1249,8 +1246,8 @@ public partial class FiberTask
             // Check altstack
             if (AltStackSize != 0 && (action.Flags & LinuxConstants.SA_ONSTACK) != 0 && !IsOnAltStack(sp))
             {
-                Logger.LogInformation("[DeliverSignal] Using altstack: sp=0x{AltStackSp:X}+0x{AltStackSize:X}",
-                    AltStackSp, AltStackSize);
+                Logger.LogInformationDeferred("[DeliverSignal] Using altstack: sp=0x{AltStackSp:X}+0x{AltStackSize:X}",
+                    $"{AltStackSp}{AltStackSize}");
                 sp = (uint)(AltStackSp + AltStackSize);
             }
             // If SA_ONSTACK is requested but sigaltstack(2) has not installed an alternate
@@ -1290,21 +1287,20 @@ public partial class FiberTask
             if (((uint)AltStackFlags & LinuxConstants.SS_AUTODISARM) != 0)
                 ResetAltStack();
 
-            Logger.LogTrace(
+            Logger.LogTraceDeferred(
                 "[DeliverSignal] flags=0x{Flags:X} restorer=0x{Restorer:X} retAddr=0x{RetAddr:X} sigreturn=0x{SigRet:X} rtsigreturn=0x{RtSigRet:X}",
-                action.Flags, action.Restorer, retAddr, Process.Syscalls.SigReturnAddr,
-                Process.Syscalls.RtSigReturnAddr);
+                $"{action.Flags}{action.Restorer}{retAddr}{Process.Syscalls.SigReturnAddr}{Process.Syscalls.RtSigReturnAddr}");
 
-            Logger.LogInformation(
+            Logger.LogInformationDeferred(
                 "[DeliverSignal] Signal frame setup complete: ESP changed from 0x{OldSp:X} to 0x{NewSp:X}, EIP set to 0x{Handler:X}",
-                sp, frameEsp, action.Handler);
+                $"{sp}{frameEsp}{action.Handler}");
             CPU.RegWrite(Reg.ESP, frameEsp);
             CPU.Eip = (uint)action.Handler;
         }
         else
         {
             // No action registered = SIG_DFL
-            Logger.LogInformation("[DeliverSignal] Signal {Sig} has no registered action (SIG_DFL)", sig);
+            Logger.LogInformationDeferred("[DeliverSignal] Signal {Sig} has no registered action (SIG_DFL)", $"{sig}");
             ApplyDefaultSignalAction(sig, GetDefaultSignalAction(sig));
         }
     }
@@ -1372,14 +1368,14 @@ public partial class FiberTask
         switch (action)
         {
             case DefaultSignalAction.Ignore:
-                Logger.LogInformation("[DeliverSignal] Signal {Sig} default action: ignore", sig);
+                Logger.LogInformationDeferred("[DeliverSignal] Signal {Sig} default action: ignore", $"{sig}");
                 break;
             case DefaultSignalAction.Terminate:
-                Logger.LogInformation("[DeliverSignal] Signal {Sig} default action: terminate", sig);
+                Logger.LogInformationDeferred("[DeliverSignal] Signal {Sig} default action: terminate", $"{sig}");
                 TerminateBySignal(sig, false);
                 break;
             case DefaultSignalAction.Core:
-                Logger.LogInformation("[DeliverSignal] Signal {Sig} default action: core/terminate", sig);
+                Logger.LogInformationDeferred("[DeliverSignal] Signal {Sig} default action: core/terminate", $"{sig}");
                 LogGuestExecutionDiagnostics($"default action for fatal signal {sig}");
                 var canDumpCore = Process.Dumpable != 0 &&
                                   Process.TryGetResourceLimit(LinuxConstants.RLIMIT_CORE, out var coreLim) &&
@@ -1387,11 +1383,11 @@ public partial class FiberTask
                 TerminateBySignal(sig, canDumpCore);
                 break;
             case DefaultSignalAction.Stop:
-                Logger.LogInformation("[DeliverSignal] Signal {Sig} default action: stop", sig);
+                Logger.LogInformationDeferred("[DeliverSignal] Signal {Sig} default action: stop", $"{sig}");
                 StopBySignal(sig);
                 break;
             case DefaultSignalAction.Continue:
-                Logger.LogInformation("[DeliverSignal] Signal {Sig} default action: continue", sig);
+                Logger.LogInformationDeferred("[DeliverSignal] Signal {Sig} default action: continue", $"{sig}");
                 ContinueBySignal();
                 break;
         }
@@ -1717,7 +1713,7 @@ public partial class FiberTask
         CPU.RegWrite(Reg.EDX, BinaryPrimitives.ReadUInt32LittleEndian(s[36..]));
         CPU.RegWrite(Reg.ECX, BinaryPrimitives.ReadUInt32LittleEndian(s[40..]));
         CPU.RegWrite(Reg.EAX, BinaryPrimitives.ReadUInt32LittleEndian(s[44..]));
-        Logger.LogInformation("[RestoreSigContext] addr=0x{Addr:x} EAX=0x{EAX:X}", addr, CPU.RegRead(Reg.EAX));
+        Logger.LogInformationDeferred("[RestoreSigContext] addr=0x{Addr:x} EAX=0x{EAX:X}", $"{addr}{CPU.RegRead(Reg.EAX)}");
 
         // IP, Flags, SP
         CPU.Eip = BinaryPrimitives.ReadUInt32LittleEndian(s[56..]);
@@ -1731,8 +1727,7 @@ public partial class FiberTask
             // uc_sigmask (RT frame). cr2 is a fault address, never mask storage.
             var oldSignalMask = SignalMask;
             SignalMask = BinaryPrimitives.ReadUInt32LittleEndian(s[80..]);
-            Logger.LogDebug("[RestoreSigContext] Restored SignalMask {SignalMask}, before {OldSignalMask}", SignalMask,
-                oldSignalMask);
+            Logger.LogDebugDeferred("[RestoreSigContext] Restored SignalMask {SignalMask}, before {OldSignalMask}", $"{SignalMask}{oldSignalMask}");
         }
 
         return true;
@@ -1763,7 +1758,7 @@ public partial class FiberTask
             BinaryPrimitives.WriteUInt32LittleEndian(s[36..], CPU.RegRead(Reg.EDX));
             BinaryPrimitives.WriteUInt32LittleEndian(s[40..], CPU.RegRead(Reg.ECX));
             BinaryPrimitives.WriteUInt32LittleEndian(s[44..], CPU.RegRead(Reg.EAX));
-            Logger.LogInformation("[WriteSigContext] addr=0x{Addr:x} EAX=0x{EAX:X}", addr, CPU.RegRead(Reg.EAX));
+            Logger.LogInformationDeferred("[WriteSigContext] addr=0x{Addr:x} EAX=0x{EAX:X}", $"{addr}{CPU.RegRead(Reg.EAX)}");
 
             BinaryPrimitives.WriteUInt32LittleEndian(s[48..], info.TrapNumber);
             BinaryPrimitives.WriteUInt32LittleEndian(s[52..], info.TrapError);
@@ -1868,9 +1863,9 @@ public partial class FiberTask
                 }
                 catch (Exception ex)
                 {
-                    Logger.LogError(ex,
+                    Logger.LogErrorDeferred(ex,
                         "[RunSlice] Continuation crashed. Terminating task TID={Tid} PID={Pid} mode={Mode}",
-                        TID, PID, ExecutionMode);
+                        $"{TID}{PID}{ExecutionMode}");
                     TerminateBySignal((int)Signal.SIGSEGV, false);
                     return;
                 }
@@ -1956,7 +1951,7 @@ public partial class FiberTask
 #endif
             // ── Phase 4: Execute guest instructions ───────────────────────────────────
             if (Process.Syscalls?.Strace == true)
-                Logger.LogTrace("[RunSlice] Enter Run, PC=0x{Pc:X} result=0x{Result:X}", CPU.InstructionPointer, CPU.ReturnValue);
+                Logger.LogTraceDeferred("[RunSlice] Enter Run, PC=0x{Pc:X} result=0x{Result:X}", $"{CPU.InstructionPointer}{CPU.ReturnValue}");
 
 #if !FIBER_AARCH64_SMP && !FIBER_I386_SMP
             var stepping = Ptrace?.SingleStep == true;
@@ -2075,7 +2070,7 @@ public partial class FiberTask
     {
 #endif
             if (Process.Syscalls?.Strace == true)
-                Logger.LogTrace("[RunSlice] Exit Run, PC=0x{Pc:X} result=0x{Result:X}", CPU.InstructionPointer, CPU.ReturnValue);
+                Logger.LogTraceDeferred("[RunSlice] Exit Run, PC=0x{Pc:X} result=0x{Result:X}", $"{CPU.InstructionPointer}{CPU.ReturnValue}");
 
             if (Exited)
             {
@@ -2204,8 +2199,8 @@ public partial class FiberTask
             _ => $"Vector {vector}"
         };
 
-        Logger.LogWarning("CPU Fault detected: {FaultName} at PC=0x{EIP:X}. Delivering {Sig}.",
-            faultName, CPU.InstructionPointer, sig);
+        Logger.LogWarningDeferred("CPU Fault detected: {FaultName} at PC=0x{EIP:X}. Delivering {Sig}.",
+            $"{faultName}{CPU.InstructionPointer}{sig}");
         LogGuestExecutionDiagnostics($"cpu fault {faultName}");
 
         if (ForceDefaultForSynchronousFault((int)sig)) return;
@@ -2218,12 +2213,12 @@ public partial class FiberTask
             {
                 var hex = BitConverter.ToString(bytes).Replace("-", " ");
                 var vma = Process.Mem.FindVmArea(ip);
-                Logger.LogInformation("#UD bytes @0x{EIP:X}: {Bytes} (VMA={Vma}, range=0x{Start:X}-0x{End:X})",
-                    ip, hex, vma?.Name ?? "<unknown>", vma?.Start ?? 0, vma?.End ?? 0);
+                Logger.LogInformationDeferred("#UD bytes @0x{EIP:X}: {Bytes} (VMA={Vma}, range=0x{Start:X}-0x{End:X})",
+                    $"{ip}{hex}{vma?.Name ?? "<unknown>"}{vma?.Start ?? 0}{vma?.End ?? 0}");
             }
             else
             {
-                Logger.LogInformation("#UD bytes @0x{EIP:X}: <unreadable>", ip);
+                Logger.LogInformationDeferred("#UD bytes @0x{EIP:X}: <unreadable>", $"{ip}");
             }
         }
 
@@ -2256,7 +2251,7 @@ public partial class FiberTask
             return false;
         }
 
-        Logger.LogWarning("Synchronous fault signal {Sig} is blocked or ignored; forcing default action.", signal);
+        Logger.LogWarningDeferred("Synchronous fault signal {Sig} is blocked or ignored; forcing default action.", $"{signal}");
         ApplyDefaultSignalAction(signal, GetDefaultSignalAction(signal));
         return true;
     }
@@ -2286,28 +2281,28 @@ public partial class FiberTask
         {
             if (depth > 1)
             {
-                Logger.LogWarning("[FaultDiag] Re-entrant guest fault diagnostics suppressed for TID={Tid}", TID);
+                Logger.LogWarningDeferred("[FaultDiag] Re-entrant guest fault diagnostics suppressed for TID={Tid}", $"{TID}");
                 return;
             }
 
             if (CPU.IsAArch64)
             {
-                Logger.LogInformation("[FaultDiag] TID={Tid} {Reason} PC={Pc:X} SP={Sp:X} LR={Lr:X}",
-                    TID, reason, CPU.InstructionPointer, CPU.StackPointer, CPU.ReadArmRegister(30));
+                Logger.LogInformationDeferred("[FaultDiag] TID={Tid} {Reason} PC={Pc:X} SP={Sp:X} LR={Lr:X}",
+                    $"{TID}{reason}{CPU.InstructionPointer}{CPU.StackPointer}{CPU.ReadArmRegister(30)}");
                 LogInstructionBytes(CPU.InstructionPointer);
                 return;
             }
             var eip = CPU.Eip;
             var esp = CPU.RegRead(Reg.ESP);
             var ebp = CPU.RegRead(Reg.EBP);
-            Logger.LogInformation("[FaultDiag] TID={Tid} PID={Pid} reason={Reason}", TID, PID, reason);
+            Logger.LogInformationDeferred("[FaultDiag] TID={Tid} PID={Pid} reason={Reason}", $"{TID}{PID}{reason}");
             if (focusAddr.HasValue)
-                Logger.LogInformation("[FaultDiag] Focus address: 0x{Addr:X8}", focusAddr.Value);
+                Logger.LogInformationDeferred("[FaultDiag] Focus address: 0x{Addr:X8}", $"{focusAddr.Value}");
 
-            Logger.LogInformation("CPU State: {CPU}", CPU.ToString());
+            Logger.LogInformationDeferred("CPU State: {CPU}", $"{CPU.ToString()}");
             var stats = CPU.DumpStats();
             if (!string.IsNullOrEmpty(stats))
-                Logger.LogInformation("Native Stats:\n{Stats}", stats);
+                Logger.LogInformationDeferred("Native Stats:\n{Stats}", $"{stats}");
 
             LogAddressContext("EIP", eip);
             LogAddressContext("ESP", esp);
@@ -2329,12 +2324,12 @@ public partial class FiberTask
         var copied = CPU.CopyFromUserNoFault(eip, bytes);
         if (copied <= 0)
         {
-            Logger.LogInformation("[FaultDiag] Code bytes @EIP=0x{Eip:X8}: <unreadable>", eip);
+            Logger.LogInformationDeferred("[FaultDiag] Code bytes @EIP=0x{Eip:X8}: <unreadable>", $"{eip}");
             return;
         }
 
         var hex = BitConverter.ToString(bytes, 0, copied).Replace("-", " ");
-        Logger.LogInformation("[FaultDiag] Code bytes @EIP=0x{Eip:X8}: {Bytes}", eip, hex);
+        Logger.LogInformationDeferred("[FaultDiag] Code bytes @EIP=0x{Eip:X8}: {Bytes}", $"{eip}{hex}");
     }
 
     private void LogStackWords(uint esp)
@@ -2343,7 +2338,7 @@ public partial class FiberTask
         var copied = CPU.CopyFromUserNoFault(esp, stackBuf);
         if (copied <= 0)
         {
-            Logger.LogInformation("[FaultDiag] Stack words @ESP=0x{Esp:X8}: <unreadable>", esp);
+            Logger.LogInformationDeferred("[FaultDiag] Stack words @ESP=0x{Esp:X8}: <unreadable>", $"{esp}");
             return;
         }
 
@@ -2355,7 +2350,7 @@ public partial class FiberTask
             parts[i] = $"[{i}]={value:X8}";
         }
 
-        Logger.LogInformation("[FaultDiag] Stack words @ESP=0x{Esp:X8}: {Words}", esp, string.Join(", ", parts));
+        Logger.LogInformationDeferred("[FaultDiag] Stack words @ESP=0x{Esp:X8}: {Words}", $"{esp}{string.Join(", ", parts)}");
     }
 
     private void LogStackReturnCandidates(uint esp)
@@ -2370,9 +2365,9 @@ public partial class FiberTask
             if (vma == null || (vma.Perms & Protection.Exec) == 0)
                 continue;
 
-            Logger.LogInformation(
+            Logger.LogInformationDeferred(
                 "[FaultDiag] Stack return candidate #{Index}: 0x{Addr:X8} -> {VmaName} [0x{Start:X8}-0x{End:X8}) perms={Perms}",
-                i, candidate, FormatVmaName(vma), vma.Start, vma.End, vma.Perms);
+                $"{i}{candidate}{FormatVmaName(vma)}{vma.Start}{vma.End}{vma.Perms}");
         }
     }
 
@@ -2391,30 +2386,30 @@ public partial class FiberTask
             var copied = CPU.CopyFromUserNoFault(ebp, buf);
             if (copied < buf.Length)
             {
-                Logger.LogInformation(
+                Logger.LogInformationDeferred(
                     "[FaultDiag] Frame #{Frame}: EBP=0x{Ebp:X8} <unreadable {Copied}/{Total} bytes>",
-                    frame, ebp, copied, buf.Length);
+                    $"{frame}{ebp}{copied}{buf.Length}");
                 break;
             }
 
             var nextEbp = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(0, 4));
             var returnAddress = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(4, 4));
             var vma = Process.Mem.FindVmArea(returnAddress);
-            Logger.LogInformation(
+            Logger.LogInformationDeferred(
                 "[FaultDiag] Frame #{Frame}: EBP=0x{Ebp:X8} RET=0x{Ret:X8} -> {Location}",
-                frame, ebp, returnAddress, FormatAddressLocation(vma, returnAddress));
+                $"{frame}{ebp}{returnAddress}{FormatAddressLocation(vma, returnAddress)}");
 
             if (nextEbp == 0)
             {
-                Logger.LogInformation("[FaultDiag] Frame #{Frame}: end of EBP chain", frame);
+                Logger.LogInformationDeferred("[FaultDiag] Frame #{Frame}: end of EBP chain", $"{frame}");
                 break;
             }
 
             if (nextEbp <= ebp || nextEbp == previousEbp)
             {
-                Logger.LogInformation(
+                Logger.LogInformationDeferred(
                     "[FaultDiag] Frame #{Frame}: invalid next EBP 0x{NextEbp:X8}, stopping unwind",
-                    frame, nextEbp);
+                    $"{frame}{nextEbp}");
                 break;
             }
 
@@ -2426,8 +2421,8 @@ public partial class FiberTask
     private void LogAddressContext(string label, uint address)
     {
         var vma = Process.Mem.FindVmArea(address);
-        Logger.LogInformation("[FaultDiag] {Label}=0x{Addr:X8} -> {Location}",
-            label, address, FormatAddressLocation(vma, address));
+        Logger.LogInformationDeferred("[FaultDiag] {Label}=0x{Addr:X8} -> {Location}",
+            $"{label}{address}{FormatAddressLocation(vma, address)}");
     }
 
     private static string FormatAddressLocation(VmArea? vma, uint address)
@@ -2669,12 +2664,12 @@ public partial class FiberTask
                 var vforkEvent = new AsyncWaitQueue(CommonKernel);
                 child.VforkDoneEvent = vforkEvent;
                 child.VforkParent = this;
-                Logger.LogInformation(
+                Logger.LogInformationDeferred(
                     "[Clone] CLONE_VFORK: parent TID={ParentTid} suspending until child TID={ChildTid} does exec/exit",
-                    TID, child.TID);
+                    $"{TID}{child.TID}");
                 await vforkEvent.WaitAsync(this);
-                Logger.LogInformation("[Clone] CLONE_VFORK: parent TID={ParentTid} resumed after child TID={ChildTid}",
-                    TID, child.TID);
+                Logger.LogInformationDeferred("[Clone] CLONE_VFORK: parent TID={ParentTid} resumed after child TID={ChildTid}",
+                    $"{TID}{child.TID}");
                 if (Ptrace is { } trace && (trace.Options & PtraceOptions.VforkDone) != 0)
                     trace.Stop(PtraceStop.Event, (int)Signal.SIGTRAP, PtraceEvent.VforkDone, (uint)child.TID);
             }
@@ -2746,9 +2741,9 @@ public partial class FiberTask
     {
         if (VforkDoneEvent != null)
         {
-            Logger.LogInformation(
+            Logger.LogInformationDeferred(
                 "[SignalVforkDone] Child TID={ChildTid} signaling parent TID={ParentTid} that vfork is done",
-                TID, VforkParent?.TID);
+                $"{TID}{VforkParent?.TID}");
             VforkDoneEvent.Set();
             VforkDoneEvent = null; // Clear the event after signaling
             VforkParent = null; // Clear parent reference
@@ -3286,8 +3281,8 @@ public partial class FiberTask
         if (!CPU.CopyFromUser(head, entryBuf)) return;
         var entry = BinaryPrimitives.ReadUInt32LittleEndian(entryBuf);
 
-        Logger.LogTrace("[ExitRobustList] FutexOffset={Offset} PendingObj={Pending:X8} FirstEntry={Entry:X8}",
-            futexOffset, pendingObj, entry);
+        Logger.LogTraceDeferred("[ExitRobustList] FutexOffset={Offset} PendingObj={Pending:X8} FirstEntry={Entry:X8}",
+            $"{futexOffset}{pendingObj}{entry}");
 
         var sm = Process.Syscalls;
 
@@ -3306,7 +3301,7 @@ public partial class FiberTask
 
         if (pendingObj != 0)
         {
-            Logger.LogTrace("[ExitRobustList] Handling death for pending {Uaddr:X8}", pendingObj + futexOffset);
+            Logger.LogTraceDeferred("[ExitRobustList] Handling death for pending {Uaddr:X8}", $"{pendingObj + futexOffset}");
             HandleFutexDeath(sm, (uint)(pendingObj + futexOffset), true);
         }
     }

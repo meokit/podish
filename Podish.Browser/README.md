@@ -1,6 +1,6 @@
 # Podish on CoreCLR WebAssembly
 
-`Podish.Browser` targets `net11.0` and uses the CoreCLR `browser-wasm` runtime. The
+`Podish.Browser` targets `net12.0` and uses the CoreCLR `browser-wasm` runtime with CoreCLR ReadyToRun (R2R) enabled for publish. The
 .NET SDK links the Emscripten build of `libfibercpu` into the Wasm runtime and
 produces the fingerprinted and compressed assets used by the browser frontend.
 On Emscripten, the i386 engine enables the hand-written single-block WebAssembly
@@ -12,11 +12,15 @@ symbol tables (`FIBERCPU_ENABLE_HANDLER_REFLECTION=OFF`). Set
 
 ## Build and serve
 
-Install the .NET 11 SDK, Node.js 24, CMake, Ninja, and Python 3. The .NET workload
+Install the SDK pinned in `global.json`, Node.js 24, CMake, Ninja, and Python 3. The .NET workload
 supplies the matching Emscripten compiler used to build and link `libfibercpu`.
+Use the exact preview SDK version in `global.json` and its matching workload
+packs (the preview NuGet source is configured in `NuGet.Config`). Publish into a
+fresh output directory when changing SDK versions or R2R settings. The default
+publish is R2R; pass `-p:PublishReadyToRun=false` for interpreter comparison.
 
 ```sh
-dotnet workload install wasm-tools
+dotnet workload install wasm-tools --skip-manifest-update
 dotnet publish Podish.Browser -c Release
 python3 scripts/serve_browserwasm.py
 ```

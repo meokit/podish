@@ -243,9 +243,9 @@ public class TtyDiscipline
         var bgCheck = CheckBackgroundJob(task, true);
         if (bgCheck < 0) return bgCheck;
 
-        _logger.LogTrace(
+        _logger.LogTraceDeferred(
             "[TTY] Read: Called with buffer len={BufferLen}, flags={Flags}, _inq.Count={InqCount}, _canonBuffer.Count={CanonCount}",
-            buffer.Length, flags, _inq.Count, _canonBuffer.Count);
+            $"{buffer.Length}{flags}{_inq.Count}{_canonBuffer.Count}");
 
         ProcessPendingInput(task);
 
@@ -346,8 +346,8 @@ public class TtyDiscipline
         if (result != -(int)Errno.EAGAIN)
             ClearPendingBlockingRead(task);
 
-        _logger.LogTrace("[TTY] Read: _inq.Read returned {Result}, buffer contents=[{BufferContents}]",
-            result, string.Join(", ", buffer.Slice(0, Math.Max(0, result)).ToArray().Select(b => $"0x{b:X2}")));
+        _logger.LogTraceDeferred("[TTY] Read: _inq.Read returned {Result}, buffer contents=[{BufferContents}]",
+            $"{result}{string.Join(", ", buffer.Slice(0, Math.Max(0, result)).ToArray().Select(b => $"0x{b:X2}"))}");
 
         // Race condition check
         if (Device.HasInterrupt && _inq.Count > 0)
@@ -656,16 +656,15 @@ public class TtyDiscipline
     /// </summary>
     public void ProcessPendingInput(FiberTask? task = null)
     {
-        _logger.LogTrace(
+        _logger.LogTraceDeferred(
             "[TTY] ProcessPendingInput: Device.HasInterrupt={HasInterrupt}, _inq.Count={InqCount}, _canonBuffer.Count={CanonCount}",
-            Device.HasInterrupt, _inq.Count, _canonBuffer.Count);
+            $"{Device.HasInterrupt}{_inq.Count}{_canonBuffer.Count}");
 
         // Handle Resize first
         var resize = Device.ConsumeResize();
         if (resize.HasValue)
         {
-            _logger.LogTrace("[TTY] ProcessPendingInput: Resize event detected {Rows}x{Cols}", resize.Value.Rows,
-                resize.Value.Cols);
+            _logger.LogTraceDeferred("[TTY] ProcessPendingInput: Resize event detected {Rows}x{Cols}", $"{resize.Value.Rows}{resize.Value.Cols}");
             HandleResize((ushort)resize.Value.Rows, (ushort)resize.Value.Cols, task);
         }
 
@@ -673,18 +672,18 @@ public class TtyDiscipline
         var inputs = Device.ConsumeAll();
         if (inputs != null)
         {
-            _logger.LogTrace("[TTY] ProcessPendingInput: Processing {Chunks} input chunks from device",
-                inputs.Count);
+            _logger.LogTraceDeferred("[TTY] ProcessPendingInput: Processing {Chunks} input chunks from device",
+                $"{inputs.Count}");
             foreach (var inputData in inputs)
             {
-                _logger.LogTrace("[TTY] ProcessPendingInput: Processing {Count} bytes: [{Data}]",
-                    inputData.Length, string.Join(", ", inputData.Select(b => $"0x{b:X2}")));
+                _logger.LogTraceDeferred("[TTY] ProcessPendingInput: Processing {Count} bytes: [{Data}]",
+                    $"{inputData.Length}{string.Join(", ", inputData.Select(b => $"0x{b:X2}"))}");
                 foreach (var b in inputData) InputByte(b, task);
             }
 
-            _logger.LogTrace(
+            _logger.LogTraceDeferred(
                 "[TTY] ProcessPendingInput: Done processing, _inq.Count={InqCount}, _canonBuffer.Count={CanonCount}",
-                _inq.Count, _canonBuffer.Count);
+                $"{_inq.Count}{_canonBuffer.Count}");
         }
     }
 
@@ -722,9 +721,9 @@ public class TtyDiscipline
     {
         if (_rows != rows || _cols != cols)
         {
-            _logger.LogTrace(
+            _logger.LogTraceDeferred(
                 "[TTY] HandleResize: Window size changing from {OldRows}x{OldCols} to {Rows}x{Cols}, sending SIGWINCH",
-                _rows, _cols, rows, cols);
+                $"{_rows}{_cols}{rows}{cols}");
             _rows = rows;
             _cols = cols;
             SendSignal((int)Signal.SIGWINCH, task);
@@ -733,14 +732,14 @@ public class TtyDiscipline
 
     private void InputByte(byte b, FiberTask? task)
     {
-        _logger.LogTrace(
+        _logger.LogTraceDeferred(
             "[TTY] InputByte: {Char} (0x{Hex}), _canonBuffer.Count={CanonCount}, _inq.Count={InqCount}",
-            (char)b, b.ToString("X2"), _canonBuffer.Count, _inq.Count);
+            $"{(char)b}{b.ToString("X2")}{_canonBuffer.Count}{_inq.Count}");
 
         // Handle LNEXT (literal next) - this character should be treated literally
         if (_lnextPending)
         {
-            _logger.LogTrace("[TTY] InputByte: LNEXT pending, treating 0x{Hex} literally", b.ToString("X2"));
+            _logger.LogTraceDeferred("[TTY] InputByte: LNEXT pending, treating 0x{Hex} literally", $"{b.ToString("X2")}");
             _lnextPending = false;
             ProcessRegularChar(b);
             return;
@@ -898,9 +897,9 @@ public class TtyDiscipline
 
     private void ProcessRegularChar(byte b)
     {
-        _logger.LogTrace(
+        _logger.LogTraceDeferred(
             "[TTY] ProcessRegularChar: 0x{Hex} ({Char}), ICANON={IsCanon}, _canonBuffer.Count={CanonCount}",
-            b.ToString("X2"), (char)b, (_lflag & ICANON) != 0, _canonBuffer.Count);
+            $"{b.ToString("X2")}{(char)b}{(_lflag & ICANON) != 0}{_canonBuffer.Count}");
 
         // Canonical Mode
         if ((_lflag & ICANON) != 0)
@@ -949,8 +948,8 @@ public class TtyDiscipline
                 if (_canonBuffer.Count < 4096)
                 {
                     _canonBuffer.Add(b);
-                    _logger.LogTrace("[TTY] ProcessRegularChar: Added 0x{Hex} to canon buffer, new count={Count}",
-                        b.ToString("X2"), _canonBuffer.Count);
+                    _logger.LogTraceDeferred("[TTY] ProcessRegularChar: Added 0x{Hex} to canon buffer, new count={Count}",
+                        $"{b.ToString("X2")}{_canonBuffer.Count}");
                     // Echo
                     if ((_lflag & ECHO) != 0) EchoByte(TtyEndpointKind.Stdout, b);
                 }
@@ -965,8 +964,8 @@ public class TtyDiscipline
         else
         {
             // Raw mode
-            _logger.LogTrace("[TTY] ProcessRegularChar: Raw mode, writing 0x{Hex} directly to input queue",
-                b.ToString("X2"));
+            _logger.LogTraceDeferred("[TTY] ProcessRegularChar: Raw mode, writing 0x{Hex} directly to input queue",
+                $"{b.ToString("X2")}");
             _inq.Write(b);
             if ((_lflag & ECHO) != 0) EchoByte(TtyEndpointKind.Stdout, b);
         }
@@ -984,8 +983,8 @@ public class TtyDiscipline
 
     private void FlushCanonical(bool eof)
     {
-        _logger.LogTrace("[TTY] FlushCanonical: count={Count}, eof={Eof}, buffer contents=[{BufferContents}]",
-            _canonBuffer.Count, eof, string.Join(", ", _canonBuffer.Select(b => $"0x{b:X2}")));
+        _logger.LogTraceDeferred("[TTY] FlushCanonical: count={Count}, eof={Eof}, buffer contents=[{BufferContents}]",
+            $"{_canonBuffer.Count}{eof}{string.Join(", ", _canonBuffer.Select(b => $"0x{b:X2}"))}");
 
         // If empty and NOT eof, nothing to flush.
         // But if EOF, we must flush (even empty) to signal the reader (0 bytes read).
@@ -1000,8 +999,8 @@ public class TtyDiscipline
         // If we have NO data and EOF, we push empty write to signal 0-read.
 
         var dataToWrite = _canonBuffer.ToArray();
-        _logger.LogTrace("[TTY] FlushCanonical: Writing {Count} bytes to input queue: [{Data}]",
-            dataToWrite.Length, string.Join(", ", dataToWrite.Select(b => $"0x{b:X2}")));
+        _logger.LogTraceDeferred("[TTY] FlushCanonical: Writing {Count} bytes to input queue: [{Data}]",
+            $"{dataToWrite.Length}{string.Join(", ", dataToWrite.Select(b => $"0x{b:X2}"))}");
         _inq.Write(dataToWrite, true);
         _canonBuffer.Clear();
 
@@ -1243,19 +1242,18 @@ public class TtyDiscipline
 
     private void SendSignal(int sig, FiberTask? task)
     {
-        _logger.LogTrace(
+        _logger.LogTraceDeferred(
             "[TTY] SendSignal: sig={Sig}, ForegroundPgrp={Pgrp}, _inq.Count={InqCount}, _canonBuffer.Count={CanonCount}",
-            sig, ForegroundPgrp, _inq.Count, _canonBuffer.Count);
+            $"{sig}{ForegroundPgrp}{_inq.Count}{_canonBuffer.Count}");
 
         if (ForegroundPgrp > 0)
         {
-            _logger.LogTrace("[TTY] SendSignal: Signaling process group {Pgrp} with signal {Sig}", ForegroundPgrp,
-                sig);
+            _logger.LogTraceDeferred("[TTY] SendSignal: Signaling process group {Pgrp} with signal {Sig}", $"{ForegroundPgrp}{sig}");
             _broadcaster.SignalProcessGroup(task, ForegroundPgrp, sig);
         }
         else
         {
-            _logger.LogTrace("[TTY] SendSignal: Signaling foreground task with signal {Sig}", sig);
+            _logger.LogTraceDeferred("[TTY] SendSignal: Signaling foreground task with signal {Sig}", $"{sig}");
             _broadcaster.SignalForegroundTask(task, sig);
         }
 

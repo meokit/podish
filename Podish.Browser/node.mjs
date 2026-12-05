@@ -14,7 +14,7 @@ if (rootfs === '--help') {
         const appDir = process.env.PODISH_WASM_APP_DIR;
         const loader = appDir
             ? pathToFileURL(resolve(appDir, '_framework/dotnet.js'))
-            : new URL('bin/Release/net11.0/publish/wwwroot/_framework/dotnet.js', import.meta.url);
+            : new URL('bin/Release/net12.0/publish/wwwroot/_framework/dotnet.js', import.meta.url);
         const tar = await readFile(rootfs);
         const {dotnet} = await import(loader.href);
         const runtime = await dotnet.create();

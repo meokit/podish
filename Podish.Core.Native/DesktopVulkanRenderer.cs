@@ -55,8 +55,8 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         _renderer = create(layer, pixelSize.Width, pixelSize.Height);
         if (_renderer == 0)
             throw Failure("Create compositor");
-        logger.LogInformation("Apple Wayland DiligentCore Vulkan compositor {Width}x{Height}",
-            pixelSize.Width, pixelSize.Height);
+        logger.LogInformationDeferred("Apple Wayland DiligentCore Vulkan compositor {Width}x{Height}",
+            $"{pixelSize.Width}{pixelSize.Height}");
 
         nint Symbol(string name) => NativeLibrary.GetExport(library, "podish_compositor_" + name);
     }
@@ -160,8 +160,8 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
 
         if (texture == 0)
         {
-            _logger.LogWarning("Failed to import {BufferType} {Width}x{Height} stride={Stride}: {Error}",
-                frame.Buffer.GetType().Name, descriptor.Width, descriptor.Height, frame.Buffer.Pitch, ErrorMessage());
+            _logger.LogWarningDeferred("Failed to import {BufferType} {Width}x{Height} stride={Stride}: {Error}",
+                $"{frame.Buffer.GetType().Name}{descriptor.Width}{descriptor.Height}{frame.Buffer.Pitch}{ErrorMessage()}");
             return null;
         }
 

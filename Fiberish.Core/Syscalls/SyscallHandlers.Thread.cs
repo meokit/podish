@@ -238,10 +238,9 @@ public partial class SyscallManager
 
             var woke = Futex.Wake(unlockKey, 1);
 
-            if (Logger.IsEnabled(LogLevel.Trace))
-                Logger.LogTrace(
-                    "[SysFutex UNLOCK_PI] TID={TID} released uaddr=0x{Uaddr:x} queuedWaiters={Waiters} woke={Woke}",
-                    task.TID, uaddr, queuedWaiters, woke);
+            Logger.LogTraceDeferred(
+                "[SysFutex UNLOCK_PI] TID={TID} released uaddr=0x{Uaddr:x} queuedWaiters={Waiters} woke={Woke}",
+                $"{task.TID}{uaddr}{queuedWaiters}{woke}");
             return new ValueTask<int>(0);
         }
 
@@ -298,16 +297,13 @@ public partial class SyscallManager
         ITaskAsyncRegistration registration, int? timeoutMs, string opName, ulong uaddr, uint expectedValue,
         uint bitsetMask, bool isPrivate)
     {
-        if (Logger.IsEnabled(LogLevel.Trace))
-            Logger.LogTrace(
-                "[SysFutex {Op}] TID={TID} uaddr=0x{Uaddr:x} val={Val} bitset=0x{Bitset:x8} isPrivate={IsPrivate} key={KeyKind}:{PageValue:x}:{Offset} WakeReason={WR} PendingSig=0x{PS:x}",
-                opName, task.TID, uaddr, expectedValue, bitsetMask, isPrivate, waitKey.Kind, waitKey.PageValue,
-                waitKey.OffsetWithinPage, task.WakeReason, task.PendingSignals);
+        Logger.LogTraceDeferred(
+            "[SysFutex {Op}] TID={TID} uaddr=0x{Uaddr:x} val={Val} bitset=0x{Bitset:x8} isPrivate={IsPrivate} key={KeyKind}:{PageValue:x}:{Offset} WakeReason={WR} PendingSig=0x{PS:x}",
+            $"{opName}{task.TID}{uaddr}{expectedValue}{bitsetMask}{isPrivate}{waitKey.Kind}{waitKey.PageValue}{waitKey.OffsetWithinPage}{task.WakeReason}{task.PendingSignals}");
         var result = await new FutexAwaitable(waiter, task, registration, timeoutMs);
-        if (Logger.IsEnabled(LogLevel.Trace))
-            Logger.LogTrace(
-                "[SysFutex {Op}] TID={TID} awaiter result={Result} WakeReason={WR} PendingSig=0x{PS:x}",
-                opName, task.TID, result, task.WakeReason, task.PendingSignals);
+        Logger.LogTraceDeferred(
+            "[SysFutex {Op}] TID={TID} awaiter result={Result} WakeReason={WR} PendingSig=0x{PS:x}",
+            $"{opName}{task.TID}{result}{task.WakeReason}{task.PendingSignals}");
         if (result == FutexWaitOutcome.Interrupted)
         {
             Futex.CancelWait(waitKey, waiter);
@@ -340,10 +336,8 @@ public partial class SyscallManager
                 if (hasWaiters || queuedWaiters > 0) nextVal |= LinuxConstants.FUTEX_WAITERS;
                 if (!TryWriteUserUInt32(engine, uaddr, nextVal)) return -(int)Errno.EFAULT;
 
-                if (Logger.IsEnabled(LogLevel.Trace))
-                    Logger.LogTrace("[SysFutex {Op}] TID={TID} acquired uaddr=0x{Uaddr:x} waiters={Waiters}",
-                        opCode == LinuxConstants.FUTEX_LOCK_PI ? "LOCK_PI" : "TRYLOCK_PI",
-                        task.TID, uaddr, queuedWaiters);
+                Logger.LogTraceDeferred("[SysFutex {Op}] TID={TID} acquired uaddr=0x{Uaddr:x} waiters={Waiters}",
+                    $"{(opCode == LinuxConstants.FUTEX_LOCK_PI ? "LOCK_PI" : "TRYLOCK_PI")}{task.TID}{uaddr}{queuedWaiters}");
                 return 0;
             }
 
@@ -359,10 +353,9 @@ public partial class SyscallManager
             var waiter = Futex.PrepareWait(lockKey);
             var registration = Futex.CreateWaitRegistration(lockKey, waiter);
 
-            if (Logger.IsEnabled(LogLevel.Trace))
-                Logger.LogTrace(
-                    "[SysFutex LOCK_PI] TID={TID} waiting uaddr=0x{Uaddr:x} owner={Owner} isPrivate={IsPrivate} key={KeyKind}:{PageValue:x}:{Offset}",
-                    task.TID, uaddr, owner, isPrivate, lockKey.Kind, lockKey.PageValue, lockKey.OffsetWithinPage);
+            Logger.LogTraceDeferred(
+                "[SysFutex LOCK_PI] TID={TID} waiting uaddr=0x{Uaddr:x} owner={Owner} isPrivate={IsPrivate} key={KeyKind}:{PageValue:x}:{Offset}",
+                $"{task.TID}{uaddr}{owner}{isPrivate}{lockKey.Kind}{lockKey.PageValue}{lockKey.OffsetWithinPage}");
             var result = await new FutexAwaitable(waiter, task, registration, null);
             if (result == FutexWaitOutcome.Interrupted)
             {

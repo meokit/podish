@@ -65,12 +65,12 @@ internal sealed class WaylandDisplayServerState : IDisposable
 
             IReadOnlyList<DisplayInputEvent> inputEvents = _host.PumpInputEvents();
             if (inputEvents.Count > 0)
-                Logger.LogDebug("Wayland host drained input events count={Count}", inputEvents.Count);
+                Logger.LogDebugDeferred("Wayland host drained input events count={Count}", $"{inputEvents.Count}");
 
             foreach (DisplayInputEvent inputEvent in inputEvents)
             {
-                Logger.LogDebug("Wayland host input kind={Kind} x={X} y={Y} button={Button} key={Key} pressed={Pressed} ts={Timestamp}",
-                    inputEvent.Kind, inputEvent.X, inputEvent.Y, inputEvent.Button, inputEvent.Key, inputEvent.Pressed, inputEvent.Timestamp);
+                Logger.LogDebugDeferred("Wayland host input kind={Kind} x={X} y={Y} button={Button} key={Key} pressed={Pressed} ts={Timestamp}",
+                    $"{inputEvent.Kind}{inputEvent.X}{inputEvent.Y}{inputEvent.Button}{inputEvent.Key}{inputEvent.Pressed}{inputEvent.Timestamp}");
                 ingressBridge.Post(new WaylandDisplayIngressEvent(WaylandDisplayIngressKind.Input, inputEvent));
             }
 

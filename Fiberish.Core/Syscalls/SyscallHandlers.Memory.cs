@@ -268,7 +268,7 @@ public partial class SyscallManager
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "[SysMmap2] Unexpected exception during mmap: {Message}", ex.Message);
+            Logger.LogErrorDeferred(ex, "[SysMmap2] Unexpected exception during mmap: {Message}", $"{ex.Message}");
             return -(int)Errno.ENOMEM;
         }
         finally

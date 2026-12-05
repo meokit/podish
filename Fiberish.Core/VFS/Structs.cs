@@ -4826,14 +4826,14 @@ public static partial class VfsDebugTrace
 
     public static void FailInvariant(string message)
     {
-        Logger.LogError("[VFS-Invariant] {Message}", message);
+        Logger.LogErrorDeferred("[VFS-Invariant] {Message}", $"{message}");
         if (StrictInvariants)
             throw new InvalidOperationException(message);
     }
 
     public static void Warn(string message)
     {
-        Logger.LogWarning("[VFS-Invariant] {Message}", message);
+        Logger.LogWarningDeferred("[VFS-Invariant] {Message}", $"{message}");
     }
 }
 

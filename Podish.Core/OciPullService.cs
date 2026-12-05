@@ -220,9 +220,7 @@ public class OciPullService
             var repository = parsed.Repository;
             var tag = parsed.Tag;
 
-            _logger.LogInformation("Pulling {Registry}/{Repository}:{Tag} into {OutputDir}...", registry, repository,
-                tag,
-                outputDirectory);
+            _logger.LogInformationDeferred("Pulling {Registry}/{Repository}:{Tag} into {OutputDir}...", $"{registry}{repository}{tag}{outputDirectory}");
 
             try
             {
@@ -243,7 +241,7 @@ public class OciPullService
                 var (layers, _, _, _) = await ResolveImageLayersAsync(registry, repository, token, manifestDoc,
                     manifestStr, architecture);
 
-                _logger.LogInformation("Found {Count} layers to download.", layers.Count);
+                _logger.LogInformationDeferred("Found {Count} layers to download.", $"{layers.Count}");
 
                 // 3. Download and Extract each layer (sequentially for simplicity, or in parallel)
                 Directory.CreateDirectory(outputDirectory);
@@ -254,18 +252,18 @@ public class OciPullService
                     var mediaType = layer.MediaType;
                     var size = layer.Size;
 
-                    _logger.LogInformation("Downloading layer {Digest} ({Size} bytes) type {MediaType}...",
-                        digest[..15] + "...", size, mediaType);
+                    _logger.LogInformationDeferred("Downloading layer {Digest} ({Size} bytes) type {MediaType}...",
+                        $"{digest[..15] + "..."}{size}{mediaType}");
                     await DownloadAndExtractLayerAsync(registry, repository, digest, token, outputDirectory);
                 }
 
-                _logger.LogInformation(
+                _logger.LogInformationDeferred(
                     "Successfully pulled and extracted {Registry}/{Repository}:{Tag} to {OutputDir}",
-                    registry, repository, tag, outputDirectory);
+                    $"{registry}{repository}{tag}{outputDirectory}");
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to pull image {ImageReference}: {Message}", imageReference, ex.Message);
+                _logger.LogErrorDeferred(ex, "Failed to pull image {ImageReference}: {Message}", $"{imageReference}{ex.Message}");
                 throw;
             }
         });
@@ -290,9 +288,7 @@ public class OciPullService
             var repository = parsed.Repository;
             var tag = parsed.Tag;
 
-            _logger.LogInformation("Pulling {Registry}/{Repository}:{Tag} into OCI store {StoreDir}...", registry,
-                repository,
-                tag, storeDirectory);
+            _logger.LogInformationDeferred("Pulling {Registry}/{Repository}:{Tag} into OCI store {StoreDir}...", $"{registry}{repository}{tag}{storeDirectory}");
             EmitPullProgress(imageReference, "resolving", $"Resolving image {imageReference}");
 
             try
@@ -406,8 +402,8 @@ public class OciPullService
                 await File.WriteAllTextAsync(Path.Combine(storeDirectory, "image.json"),
                     JsonSerializer.Serialize(image, PodishJsonContext.Default.OciStoredImage));
 
-                _logger.LogInformation("Stored image {ImageReference} in OCI store {StoreDir} with {LayerCount} layers",
-                    imageReference, storeDirectory, storedLayers.Count);
+                _logger.LogInformationDeferred("Stored image {ImageReference} in OCI store {StoreDir} with {LayerCount} layers",
+                    $"{imageReference}{storeDirectory}{storedLayers.Count}");
                 EmitPullProgress(imageReference, "completed", $"Finished pulling {imageReference}",
                     overallTotalBytes, overallTotalBytes, null, null, layers.Count, layers.Count);
                 return image;
@@ -431,9 +427,9 @@ public class OciPullService
             catch (Exception ex) when (attempt < NetworkPermissionRetryDelays.Length && IsRetryableInitialNetworkFailure(ex))
             {
                 var delay = NetworkPermissionRetryDelays[attempt];
-                _logger.LogWarning(ex,
+                _logger.LogWarningDeferred(ex,
                     "Initial network access failed while pulling {ImageReference}; retrying in {DelaySeconds}s",
-                    imageReference, delay.TotalSeconds);
+                    $"{imageReference}{delay.TotalSeconds}");
                 EmitPullProgress(
                     imageReference,
                     "resolving",
@@ -611,15 +607,13 @@ public class OciPullService
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogWarning("Failed to create symlink {Link} -> {Target}: {Msg}", targetPath,
-                            entry.LinkName, ex.Message);
+                        _logger.LogWarningDeferred("Failed to create symlink {Link} -> {Target}: {Msg}", $"{targetPath}{entry.LinkName}{ex.Message}");
                     }
 
                     break;
                 default:
                     // Soft skip other types like BlockDevice, CharacterDevice, etc for local extraction
-                    _logger.LogDebug("Skipping unhandled tar entry type: {Type} for {Name}", entry.EntryType,
-                        entry.Name);
+                    _logger.LogDebugDeferred("Skipping unhandled tar entry type: {Type} for {Name}", $"{entry.EntryType}{entry.Name}");
                     break;
             }
         }
@@ -687,8 +681,8 @@ public class OciPullService
             layerTotalBytes,
             layerIndex,
             layerCount);
-        _logger.LogInformation("{Payload}",
-            PullProgressMarker + JsonSerializer.Serialize(payload, PodishJsonContext.Default.ImagePullProgressMessage));
+        _logger.LogInformationDeferred("{Payload}",
+            $"{PullProgressMarker + JsonSerializer.Serialize(payload, PodishJsonContext.Default.ImagePullProgressMessage)}");
     }
 
     private async Task<(List<LayerDescriptor> Layers, string ManifestDigest, OciStoredImageRuntimeConfig? RuntimeConfig,
@@ -714,8 +708,8 @@ public class OciPullService
                     ? "This image does not provide a Linux manifest supported by this guest build."
                     : $"This image does not provide a linux/{architecture} manifest.");
 
-            _logger.LogInformation("Found linux/{Architecture} manifest at digest {Digest}. Fetching it...",
-                targetArchitecture, targetDigest);
+            _logger.LogInformationDeferred("Found linux/{Architecture} manifest at digest {Digest}. Fetching it...",
+                $"{targetArchitecture}{targetDigest}");
             var resolvedManifest = await GetManifestAsync(registry, repository, targetDigest, token);
             using var resolvedDoc = JsonDocument.Parse(resolvedManifest);
             return await ReadManifestAsync(resolvedDoc.RootElement, targetDigest, targetArchitecture);

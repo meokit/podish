@@ -63,18 +63,15 @@ internal sealed class PulseServerSession
 
                 if (descriptorRead != _descriptorBuffer.Length)
                 {
-                    _logger.LogWarning(
+                    _logger.LogWarningDeferred(
                         "{Prefix} descriptor short read expected={Expected} actual={Actual}",
-                        PulseServerLogging.Connection,
-                        _descriptorBuffer.Length,
-                        descriptorRead);
+                        $"{PulseServerLogging.Connection}{_descriptorBuffer.Length}{descriptorRead}");
                     throw new InvalidProtocolMessageException("Unexpected EOF while reading descriptor");
                 }
 
                 var descriptor = DescriptorIO.Read(_descriptorBuffer);
-                _logger.LogDebug("{Prefix} len={Length} channel={Channel} offset={Offset} flags={Flags}",
-                    PulseServerLogging.Descriptor, descriptor.Length, descriptor.Channel, descriptor.Offset,
-                    descriptor.Flags);
+                _logger.LogDebugDeferred("{Prefix} len={Length} channel={Channel} offset={Offset} flags={Flags}",
+                    $"{PulseServerLogging.Descriptor}{descriptor.Length}{descriptor.Channel}{descriptor.Offset}{descriptor.Flags}");
 
                 EnsurePayloadCapacity((int)descriptor.Length);
                 var payloadLength = (int)descriptor.Length;
@@ -83,12 +80,9 @@ internal sealed class PulseServerSession
                     var payloadRead = await ReadExactAsync(_payloadBuffer, payloadLength);
                     if (payloadRead != payloadLength)
                     {
-                        _logger.LogWarning(
+                        _logger.LogWarningDeferred(
                             "{Prefix} payload short read expected={Expected} actual={Actual} channel={Channel}",
-                            PulseServerLogging.Connection,
-                            payloadLength,
-                            payloadRead,
-                            descriptor.Channel);
+                            $"{PulseServerLogging.Connection}{payloadLength}{payloadRead}{descriptor.Channel}");
                         throw new InvalidProtocolMessageException("Unexpected EOF while reading payload");
                     }
                 }
@@ -110,7 +104,7 @@ internal sealed class PulseServerSession
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "{Prefix} client session failed", PulseServerLogging.Connection);
+            _logger.LogErrorDeferred(ex, "{Prefix} client session failed", $"{PulseServerLogging.Connection}");
             throw;
         }
         finally
@@ -119,7 +113,7 @@ internal sealed class PulseServerSession
             CleanupPlaybackStreams();
             DisposePendingAncillaryFds();
             DisposeRegisteredMemfds();
-            _logger.LogInformation("{Prefix} client session stopped", PulseServerLogging.Connection);
+            _logger.LogInformationDeferred("{Prefix} client session stopped", $"{PulseServerLogging.Connection}");
         }
     }
 
@@ -236,17 +230,16 @@ internal sealed class PulseServerSession
     public ValueTask SendAckAsync(uint sequence, string? summary = null)
     {
         if (!string.IsNullOrEmpty(summary))
-            _logger.LogDebug("{Prefix} reply seq={Sequence} ack {Summary}",
-                PulseServerLogging.Control, sequence, summary);
+            _logger.LogDebugDeferred("{Prefix} reply seq={Sequence} ack {Summary}",
+                $"{PulseServerLogging.Control}{sequence}{summary}");
 
         return SendRawAsync(ProtocolMessageIO.EncodeAck(sequence, ClientProtocolVersion));
     }
 
     public ValueTask SendErrorAsync(uint sequence, PulseError error, string? summary = null)
     {
-        _logger.LogDebug("{Prefix} reply seq={Sequence} error={Error}{SummarySuffix}",
-            PulseServerLogging.Control, sequence, error,
-            string.IsNullOrEmpty(summary) ? string.Empty : $" {summary}");
+        _logger.LogDebugDeferred("{Prefix} reply seq={Sequence} error={Error}{SummarySuffix}",
+            $"{PulseServerLogging.Control}{sequence}{error}{(string.IsNullOrEmpty(summary) ? string.Empty : $" {summary}")}");
         return SendRawAsync(ProtocolMessageIO.EncodeError(sequence, error, ClientProtocolVersion));
     }
 
@@ -254,8 +247,8 @@ internal sealed class PulseServerSession
         string? summary = null)
     {
         if (!string.IsNullOrEmpty(summary))
-            _logger.LogDebug("{Prefix} reply seq={Sequence} {Summary}",
-                PulseServerLogging.Control, sequence, summary);
+            _logger.LogDebugDeferred("{Prefix} reply seq={Sequence} {Summary}",
+                $"{PulseServerLogging.Control}{sequence}{summary}");
 
         return SendRawAsync(ProtocolMessageIO.EncodeReply(sequence, reply, writerAction, ClientProtocolVersion));
     }
@@ -275,14 +268,9 @@ internal sealed class PulseServerSession
 
             if (stream.PendingRequestedBytes >= stream.RequestBytesHint)
             {
-                _logger.LogTrace(
+                _logger.LogTraceDeferred(
                     "{Prefix} suppress request stream={ChannelIndex} outputEstimate={OutputEstimate} buffered={Buffered} pending={Pending} hint={Hint}",
-                    PulseServerLogging.Stream,
-                    stream.ChannelIndex,
-                    stream.QueuedOutputEstimateBytes,
-                    stream.BufferedBytes,
-                    stream.PendingRequestedBytes,
-                    stream.RequestBytesHint);
+                    $"{PulseServerLogging.Stream}{stream.ChannelIndex}{stream.QueuedOutputEstimateBytes}{stream.BufferedBytes}{stream.PendingRequestedBytes}{stream.RequestBytesHint}");
                 return;
             }
 
@@ -290,10 +278,9 @@ internal sealed class PulseServerSession
                               (stream.BufferedBytes + stream.PendingRequestedBytes);
             var requestBytes = Math.Max(stream.RequestBytesHint, bytesNeeded);
             stream.RecordRequest(requestBytes);
-            _logger.LogDebug(
+            _logger.LogDebugDeferred(
                 "{Prefix} request stream={ChannelIndex} requestBytes={RequestBytes} buffered={Buffered} outputEstimate={OutputEstimate} pending={Pending}",
-                PulseServerLogging.Stream, stream.ChannelIndex, requestBytes, stream.BufferedBytes,
-                stream.QueuedOutputEstimateBytes, stream.PendingRequestedBytes);
+                $"{PulseServerLogging.Stream}{stream.ChannelIndex}{requestBytes}{stream.BufferedBytes}{stream.QueuedOutputEstimateBytes}{stream.PendingRequestedBytes}");
             var request = ProtocolMessage.Create(CommandTag.Request, uint.MaxValue, writer =>
                 {
                     writer.WriteU32(stream.ChannelIndex);
@@ -331,8 +318,7 @@ internal sealed class PulseServerSession
         var stream = GetPlaybackStreamByChannelIndex(descriptor.Channel);
         if (stream == null)
         {
-            _logger.LogWarning("{Prefix} dropping packet for unknown channel={Channel}", PulseServerLogging.Stream,
-                descriptor.Channel);
+            _logger.LogWarningDeferred("{Prefix} dropping packet for unknown channel={Channel}", $"{PulseServerLogging.Stream}{descriptor.Channel}");
             return;
         }
 
@@ -343,15 +329,15 @@ internal sealed class PulseServerSession
         {
             if ((flags & FlagShmDataMemfdBlock) == 0)
             {
-                _logger.LogWarning("{Prefix} dropping posix-shm packet for channel={Channel}",
-                    PulseServerLogging.Stream, descriptor.Channel);
+                _logger.LogWarningDeferred("{Prefix} dropping posix-shm packet for channel={Channel}",
+                    $"{PulseServerLogging.Stream}{descriptor.Channel}");
                 return;
             }
 
             if (payloadLength < ShmInfoSize)
             {
-                _logger.LogWarning("{Prefix} dropping short memfd packet for channel={Channel} payload={PayloadLength}",
-                    PulseServerLogging.Stream, descriptor.Channel, payloadLength);
+                _logger.LogWarningDeferred("{Prefix} dropping short memfd packet for channel={Channel} payload={PayloadLength}",
+                    $"{PulseServerLogging.Stream}{descriptor.Channel}{payloadLength}");
                 return;
             }
 
@@ -363,19 +349,19 @@ internal sealed class PulseServerSession
 
             if (!TryAppendMemfdPayload(stream, shmId, memfdIndex, dataLength, out var buffered))
             {
-                _logger.LogWarning("{Prefix} dropping unresolved memfd packet for channel={Channel} shmId={ShmId}",
-                    PulseServerLogging.Stream, descriptor.Channel, shmId);
+                _logger.LogWarningDeferred("{Prefix} dropping unresolved memfd packet for channel={Channel} shmId={ShmId}",
+                    $"{PulseServerLogging.Stream}{descriptor.Channel}{shmId}");
                 return;
             }
 
-            _logger.LogDebug("{Prefix} stream={ChannelIndex} appended={Bytes} buffered={Buffered}",
-                PulseServerLogging.Stream, descriptor.Channel, dataLength, buffered);
+            _logger.LogDebugDeferred("{Prefix} stream={ChannelIndex} appended={Bytes} buffered={Buffered}",
+                $"{PulseServerLogging.Stream}{descriptor.Channel}{dataLength}{buffered}");
         }
         else
         {
             var buffered = stream.Append(data[..dataLength]);
-            _logger.LogDebug("{Prefix} stream={ChannelIndex} appended={Bytes} buffered={Buffered}",
-                PulseServerLogging.Stream, descriptor.Channel, dataLength, buffered);
+            _logger.LogDebugDeferred("{Prefix} stream={ChannelIndex} appended={Bytes} buffered={Buffered}",
+                $"{PulseServerLogging.Stream}{descriptor.Channel}{dataLength}{buffered}");
         }
 
         if (stream.TryMarkStarted())
@@ -417,8 +403,8 @@ internal sealed class PulseServerSession
 
             if (read <= 0)
             {
-                _logger.LogTrace("{Prefix} recv terminating read={Read} total={Total} target={Target}",
-                    PulseServerLogging.Connection, read, total, bytesNeeded);
+                _logger.LogTraceDeferred("{Prefix} recv terminating read={Read} total={Total} target={Target}",
+                    $"{PulseServerLogging.Connection}{read}{total}{bytesNeeded}");
                 return total;
             }
         }
@@ -550,8 +536,8 @@ internal sealed class PulseServerSession
             return;
 
         var descriptor = DescriptorIO.Read(payload);
-        _logger.LogDebug("{Prefix} outgoing len={Length} channel={Channel} offset={Offset} flags={Flags}",
-            PulseServerLogging.Descriptor, descriptor.Length, descriptor.Channel, descriptor.Offset, descriptor.Flags);
+        _logger.LogDebugDeferred("{Prefix} outgoing len={Length} channel={Channel} offset={Offset} flags={Flags}",
+            $"{PulseServerLogging.Descriptor}{descriptor.Length}{descriptor.Channel}{descriptor.Offset}{descriptor.Flags}");
 
         var payloadLength = Math.Max(0, payload.Length - DescriptorSize);
         if (descriptor.Channel != uint.MaxValue)
@@ -560,13 +546,13 @@ internal sealed class PulseServerSession
         try
         {
             var message = ProtocolMessageIO.Decode(payload, ClientProtocolVersion);
-            _logger.LogDebug("{Prefix} outgoing seq={Sequence} cmd={Command} payloadLen={PayloadLen}",
-                PulseServerLogging.Control, message.Sequence, message.CommandTag, message.Payload.Length);
+            _logger.LogDebugDeferred("{Prefix} outgoing seq={Sequence} cmd={Command} payloadLen={PayloadLen}",
+                $"{PulseServerLogging.Control}{message.Sequence}{message.CommandTag}{message.Payload.Length}");
         }
         catch (Exception ex)
         {
-            _logger.LogTrace(ex, "{Prefix} failed to decode outgoing control packet",
-                PulseServerLogging.Control);
+            _logger.LogTraceDeferred(ex, "{Prefix} failed to decode outgoing control packet",
+                $"{PulseServerLogging.Control}");
         }
     }
 

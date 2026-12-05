@@ -131,8 +131,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
         _glBlendFunc(1 /* GL_ONE */, 0x0303 /* GL_ONE_MINUS_SRC_ALPHA */);
         CheckGl("initialize the compositor");
         scanout.SetGpuBuffers(_scanout[0], _scanout[1]);
-        logger.LogInformation("Wayland GLES3 compositor renderer: {Renderer}, {Version}", renderer,
-            Marshal.PtrToStringUTF8(_glGetString(0x1F02 /* GL_VERSION */)));
+        logger.LogInformationDeferred("Wayland GLES3 compositor renderer: {Renderer}, {Version}", $"{renderer}{Marshal.PtrToStringUTF8(_glGetString(0x1F02 /* GL_VERSION */))}");
     }
 
     private void BindScanout(ScanoutBuffer buffer)
@@ -171,8 +170,8 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
         if (_previewSize != previewSize)
         {
             _previewSize = previewSize;
-            _logger?.LogInformation("Wayland EGL preview {Width}x{Height} pixels for {ScanoutWidth}x{ScanoutHeight} scanout",
-                width, height, _size.Width, _size.Height);
+            _logger?.LogInformationDeferred("Wayland EGL preview {Width}x{Height} pixels for {ScanoutWidth}x{ScanoutHeight} scanout",
+                $"{width}{height}{_size.Width}{_size.Height}");
         }
 
         BindScanout(scanout);

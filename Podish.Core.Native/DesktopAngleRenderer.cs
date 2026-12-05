@@ -469,8 +469,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
         _glBlendFunc(1 /* GL_ONE */, 0x0303 /* GL_ONE_MINUS_SRC_ALPHA */);
         CheckGl("initialize the compositor");
         scanout.SetGpuBuffers(_scanout[0], _scanout[1]);
-        logger.LogInformation("Apple Wayland ANGLE compositor: {Renderer}, {Version}", renderer,
-            Marshal.PtrToStringUTF8(_glGetString(0x1F02)));
+        logger.LogInformationDeferred("Apple Wayland ANGLE compositor: {Renderer}, {Version}", $"{renderer}{Marshal.PtrToStringUTF8(_glGetString(0x1F02))}");
     }
 
     public void Resize(DisplaySize logicalSize, DisplaySize pixelSize)
@@ -504,7 +503,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
         var source = (KmsEglOutput.TextureBo)buffer;
         if (!source.WaitForProducer())
         {
-            _logger?.LogWarning("UploadGpuBuffer failed: producer fence wait failed (eglError=0x{Err:X})", _angle.GetError());
+            _logger?.LogWarningDeferred("UploadGpuBuffer failed: producer fence wait failed (eglError=0x{Err:X})", $"{_angle.GetError()}");
             return false;
         }
 
@@ -520,8 +519,8 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
             uint preErr = _glGetError();
             if (preErr != 0 || readStatus != FramebufferComplete || drawStatus != FramebufferComplete)
             {
-                _logger?.LogWarning("UploadGpuBuffer failed: glErr=0x{Err:X} readStatus=0x{R:X} drawStatus=0x{D:X}",
-                    preErr, readStatus, drawStatus);
+                _logger?.LogWarningDeferred("UploadGpuBuffer failed: glErr=0x{Err:X} readStatus=0x{R:X} drawStatus=0x{D:X}",
+                    $"{preErr}{readStatus}{drawStatus}");
                 return false;
             }
 
@@ -531,7 +530,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
             uint blitErr = _glGetError();
             if (blitErr != 0)
             {
-                _logger?.LogWarning("UploadGpuBuffer blit failed: glErr=0x{Err:X}", blitErr);
+                _logger?.LogWarningDeferred("UploadGpuBuffer blit failed: glErr=0x{Err:X}", $"{blitErr}");
                 return false;
             }
             destination.NativeRgba = true;
@@ -621,8 +620,8 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
         if (_previewSize != previewSize)
         {
             _previewSize = previewSize;
-            _logger?.LogInformation("Wayland EGL Metal drawable {Width}x{Height} for {ScanoutWidth}x{ScanoutHeight} scanout",
-                width, height, scanout.CurrentSize.Width, scanout.CurrentSize.Height);
+            _logger?.LogInformationDeferred("Wayland EGL Metal drawable {Width}x{Height} for {ScanoutWidth}x{ScanoutHeight} scanout",
+                $"{width}{height}{scanout.CurrentSize.Width}{scanout.CurrentSize.Height}");
         }
 
         BindScanout(scanout);

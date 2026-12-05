@@ -164,14 +164,14 @@ public sealed class VirtualDaemonRuntime
             var logger = Scheduler.LoggerFactory.CreateLogger<VirtualDaemonRuntime>();
             try
             {
-                logger.LogInformation(
+                logger.LogInformationDeferred(
                     "Virtual daemon exiting name={Name} pid={Pid} ppid={ParentPid} exitCode={ExitCode}",
-                    Daemon.Name, Process.TGID, Process.PPID, exitCode);
+                    $"{Daemon.Name}{Process.TGID}{Process.PPID}{exitCode}");
                 Daemon.OnStop(CreateContext(Task));
             }
             finally
             {
-                logger.LogDebug("Virtual daemon finalize exit name={Name} pid={Pid}", Daemon.Name, Process.TGID);
+                logger.LogDebugDeferred("Virtual daemon finalize exit name={Name} pid={Pid}", $"{Daemon.Name}{Process.TGID}");
                 SyscallManager.FinalizeProcessExit(Task, exitCode, false, 0, false);
             }
         }, Task);

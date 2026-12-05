@@ -778,9 +778,9 @@ public partial class SyscallManager
             var argsRaw = new byte[argCount * 4];
             if (!engine.CopyFromUser(argsPtr, argsRaw))
             {
-                Logger.LogWarning(
+                Logger.LogWarningDeferred(
                     "[Socket] socketcall failed to read args call={Call} argsPtr=0x{ArgsPtr:X8} argCount={ArgCount}",
-                    call, argsPtr, argCount);
+                    $"{call}{argsPtr}{argCount}");
                 return -(int)Errno.EFAULT;
             }
 

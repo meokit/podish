@@ -36,7 +36,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 11.0.x
+          global-json-file: global.json
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -68,7 +68,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 11.0.x
+          global-json-file: global.json
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -92,7 +92,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 11.0.x
+          global-json-file: global.json
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -105,7 +105,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: podishcli-win-x64-nativeaot-publish
-          path: Podish.Cli/bin/Release/net11.0/win-x64/publish/**
+          path: Podish.Cli/bin/Release/net12.0/win-x64/publish/**
 
   publish-linux:
     name: Publish Linux PodishCli NativeAOT
@@ -118,7 +118,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 11.0.x
+          global-json-file: global.json
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -136,7 +136,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: podishcli-linux-x64-nativeaot-publish
-          path: Podish.Cli/bin/Release/net11.0/linux-x64/publish/**
+          path: Podish.Cli/bin/Release/net12.0/linux-x64/publish/**
 
   build-macos:
     name: Build macOS full solution
@@ -149,7 +149,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 11.0.x
+          global-json-file: global.json
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -159,10 +159,15 @@ jobs:
           brew install cmake ninja
 
       - name: Install WebAssembly workload
-        run: dotnet workload install wasm-tools
+        run: dotnet workload install wasm-tools --skip-manifest-update
 
       - name: Build full solution
         run: dotnet build Podish.slnx -c Debug -m:1
+
+      - name: Publish Android browser with CoreCLR R2R
+        run: |
+          dotnet publish Podish.Browser -c Release -m:1 -p:FiberGuestI386=false -p:FibercpuBakingPreset=1.5m -p:WasmBlockJit=ON -o "$RUNNER_TEMP/podish-browser"
+          find "$RUNNER_TEMP/podish-browser/wwwroot/_framework" -name 'Podish.Browser.r2r.*.wasm' -print | grep -q .
 
   publish-macos:
     name: Publish macOS PodishCli NativeAOT
@@ -175,7 +180,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 11.0.x
+          global-json-file: global.json
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -191,4 +196,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: podishcli-osx-arm64-nativeaot-publish
-          path: Podish.Cli/bin/Release/net11.0/osx-arm64/publish/**
+          path: Podish.Cli/bin/Release/net12.0/osx-arm64/publish/**

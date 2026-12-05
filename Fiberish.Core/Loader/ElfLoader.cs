@@ -264,8 +264,7 @@ public class ElfLoader
 
         var randPtr = PushBytes(randBytes);
         if (Logger.IsEnabled(LogLevel.Information))
-            Logger.LogInformation("Pushing AT_RANDOM to guest stack at 0x{Ptr:X}: {Bytes}", randPtr,
-                BitConverter.ToString(randBytes));
+            Logger.LogInformationDeferred("Pushing AT_RANDOM to guest stack at 0x{Ptr:X}: {Bytes}", $"{randPtr}{BitConverter.ToString(randBytes)}");
 
         Span<ulong> auxv = stackalloc ulong[]
         {
@@ -324,9 +323,9 @@ public class ElfLoader
             Layout = layout
         };
         if (Logger.IsEnabled(LogLevel.Information))
-            Logger.LogInformation(
+            Logger.LogInformationDeferred(
                 "ElfLoader Entry=0x{Entry:x} SP=0x{SP:x} Brk=0x{Brk:x} InitialStackLen={StackLen} InterpBase=0x{InterpBase:x}",
-                res.Entry, res.SP, res.BrkAddr, res.InitialStack.Count, interpBase);
+                $"{res.Entry}{res.SP}{res.BrkAddr}{res.InitialStack.Count}{interpBase}");
         return res;
     }
 
@@ -495,11 +494,9 @@ public class ElfLoader
                 ? firstLoadVaddr.Value + elf.ElfHeaderSize
                 : 0u);
 
-        if (Logger.IsEnabled(LogLevel.Debug))
-            Logger.LogDebug(
-                "ElfLoader: [{FileDesc}] loadBase=0x{LoadBase:x} phdrAddr=0x{PhdrAddr:x} phnum={PhNum} entry=0x{Entry:x} brk=0x{Brk:x}",
-                FsEncoding.DecodeUtf8Lossy(fileDescRaw), loadBase, info.PhdrAddr, info.PhNum, info.EntryPoint,
-            info.BrkAddr);
+        Logger.LogDebugDeferred(
+            "ElfLoader: [{FileDesc}] loadBase=0x{LoadBase:x} phdrAddr=0x{PhdrAddr:x} phnum={PhNum} entry=0x{Entry:x} brk=0x{Brk:x}",
+            $"{FsEncoding.DecodeUtf8Lossy(fileDescRaw)}{loadBase}{info.PhdrAddr}{info.PhNum}{info.EntryPoint}{info.BrkAddr}");
 
         return info;
     }

@@ -400,7 +400,7 @@ public sealed class ContainerRuntimeService
                 var parts = vol.Split(':');
                 if (parts.Length < 2)
                 {
-                    _logger.LogWarning("Invalid volume format: {Volume}. Expected /host/path:/guest/path[:ro]", vol);
+                    _logger.LogWarningDeferred("Invalid volume format: {Volume}. Expected /host/path:/guest/path[:ro]", $"{vol}");
                     continue;
                 }
 
@@ -410,7 +410,7 @@ public sealed class ContainerRuntimeService
 
                 if (!Directory.Exists(hostPath) && !File.Exists(hostPath))
                 {
-                    _logger.LogWarning("Host path does not exist, skipping mount: {HostPath}", hostPath);
+                    _logger.LogWarningDeferred("Host path does not exist, skipping mount: {HostPath}", $"{hostPath}");
                     continue;
                 }
 
@@ -422,8 +422,7 @@ public sealed class ContainerRuntimeService
                         hostPath = resolved.FullName;
                 }
 
-                _logger.LogInformation("Mounting {HostPath} at {GuestPath} (ro: {ReadOnly})", hostPath, guestPath,
-                    readOnly);
+                _logger.LogInformationDeferred("Mounting {HostPath} at {GuestPath} (ro: {ReadOnly})", $"{hostPath}{guestPath}{readOnly}");
                 runtime.Syscalls.MountHostfs(hostPath, guestPath, readOnly);
             }
 
@@ -606,25 +605,22 @@ public sealed class ContainerRuntimeService
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-start", request.ContainerId,
                 request.Image));
 
-            _logger.LogDebug(
+            _logger.LogDebugDeferred(
                 "Starting scheduler run containerId={ContainerId} exe={Exe} args={Args} tty={UseTty} volumes={VolumeCount} logDriver={LogDriver} publishedPortCount={PublishedPortCount}",
-                request.ContainerId, request.Exe, string.Join(" ", request.ExeArgs), request.UseTty,
-                request.Volumes.Length,
-                request.LogDriver, publishedPorts.Count);
+                $"{request.ContainerId}{request.Exe}{string.Join(" ", request.ExeArgs)}{request.UseTty}{request.Volumes.Length}{request.LogDriver}{publishedPorts.Count}");
             scheduler.Run();
-            _logger.LogDebug(
+            _logger.LogDebugDeferred(
                 "Scheduler run returned containerId={ContainerId} mainExited={MainExited}",
-                request.ContainerId, mainTask.Exited);
+                $"{request.ContainerId}{mainTask.Exited}");
 
             memoryContext.FinishCpuRun();
             TryExportGuestStats(runtime, request);
 
             if (!mainTask.Exited)
             {
-                _logger.LogError(
+                _logger.LogErrorDeferred(
                     "KernelScheduler returned but main task has not exited. status={Status} mode={Mode} pendingSyscall={HasPendingSyscall} continuation={HasContinuation}",
-                    mainTask.Status, mainTask.ExecutionMode, mainTask.PendingSyscall != null,
-                    mainTask.Continuation != null);
+                    $"{mainTask.Status}{mainTask.ExecutionMode}{mainTask.PendingSyscall != null}{mainTask.Continuation != null}");
                 request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit",
                     request.ContainerId, request.Image, 1,
                     "scheduler returned before main task exited"));
@@ -643,9 +639,9 @@ public sealed class ContainerRuntimeService
             var message = initProcessStarted
                 ? $"ENOMEM: container ran out of memory while running '{actualExe}'."
                 : $"ENOMEM: container startup failed before init process was ready (phase={startupPhase}, exe='{actualExe}').";
-            _logger.LogError(ex,
+            _logger.LogErrorDeferred(ex,
                 "Container OOM. containerId={ContainerId} initStarted={InitStarted} phase={Phase} exe={Exe}",
-                request.ContainerId, initProcessStarted, startupPhase, actualExe);
+                $"{request.ContainerId}{initProcessStarted}{startupPhase}{actualExe}");
             Console.Error.WriteLine($"[Podish OOM] {message}");
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
                 request.Image, 1, message));
@@ -653,7 +649,7 @@ public sealed class ContainerRuntimeService
         }
         catch (ContainerConfigurationException ex)
         {
-            _logger.LogWarning(ex, "Container configuration failed during startup phase {Phase}", startupPhase);
+            _logger.LogWarningDeferred(ex, "Container configuration failed during startup phase {Phase}", $"{startupPhase}");
             Console.Error.WriteLine($"[Podish Config] {ex.Message}");
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
                 request.Image, 125, ex.Message));
@@ -672,7 +668,7 @@ public sealed class ContainerRuntimeService
         {
             request.CompositorScanout?.Detach();
             request.KmsInput?.Detach();
-            _logger.LogDebug("Container teardown starting containerId={ContainerId}", request.ContainerId);
+            _logger.LogDebugDeferred("Container teardown starting containerId={ContainerId}", $"{request.ContainerId}");
             // ConsoleTtyDriver writes and flushes headless output synchronously.
             if (OperatingSystem.IsBrowser())
             {
@@ -684,20 +680,20 @@ public sealed class ContainerRuntimeService
                 Task.Delay(50).Wait();
             }
 
-            _logger.LogTrace("Container teardown flushing stdio containerId={ContainerId}", request.ContainerId);
+            _logger.LogTraceDeferred("Container teardown flushing stdio containerId={ContainerId}", $"{request.ContainerId}");
             Console.Out.Flush();
             Console.Error.Flush();
 
             if (inputCts != null)
             {
-                _logger.LogTrace("Container teardown cancelling input loop containerId={ContainerId}",
-                    request.ContainerId);
+                _logger.LogTraceDeferred("Container teardown cancelling input loop containerId={ContainerId}",
+                    $"{request.ContainerId}");
                 inputCts.Cancel();
                 if (inputTask != null)
                     try
                     {
-                        _logger.LogTrace("Container teardown waiting for input loop containerId={ContainerId}",
-                            request.ContainerId);
+                        _logger.LogTraceDeferred("Container teardown waiting for input loop containerId={ContainerId}",
+                            $"{request.ContainerId}");
                         if (OperatingSystem.IsBrowser()) await Task.WhenAny(inputTask, Task.Delay(100));
                         else Task.WhenAny(inputTask, Task.Delay(100)).Wait();
                     }
@@ -708,20 +704,20 @@ public sealed class ContainerRuntimeService
                 inputCts.Dispose();
             }
 
-            _logger.LogTrace("Container teardown disposing SIGWINCH registration containerId={ContainerId}",
-                request.ContainerId);
+            _logger.LogTraceDeferred("Container teardown disposing SIGWINCH registration containerId={ContainerId}",
+                $"{request.ContainerId}");
             sigwinch?.Dispose();
             if (driver is IDisposable driverDisposable)
             {
-                _logger.LogTrace("Container teardown disposing tty driver type={DriverType} containerId={ContainerId}",
-                    driver.GetType().Name, request.ContainerId);
+                _logger.LogTraceDeferred("Container teardown disposing tty driver type={DriverType} containerId={ContainerId}",
+                    $"{driver.GetType().Name}{request.ContainerId}");
                 driverDisposable.Dispose();
             }
 
             try
             {
-                _logger.LogTrace("Container teardown closing guest syscall managers containerId={ContainerId}",
-                    request.ContainerId);
+                _logger.LogTraceDeferred("Container teardown closing guest syscall managers containerId={ContainerId}",
+                    $"{request.ContainerId}");
                 CloseProcessSyscalls(scheduler);
                 runtime?.Syscalls.Close();
             }
@@ -740,19 +736,19 @@ public sealed class ContainerRuntimeService
 
             if (rawModeEnabled)
             {
-                _logger.LogTrace("Container teardown disabling raw mode containerId={ContainerId}",
-                    request.ContainerId);
+                _logger.LogTraceDeferred("Container teardown disabling raw mode containerId={ContainerId}",
+                    $"{request.ContainerId}");
                 HostTermios.DisableRawMode(0);
                 rawModeEnabled = false;
                 if (OperatingSystem.IsWindows())
                     Console.TreatControlCAsInput = false;
             }
 
-            _logger.LogTrace("Container teardown disposing stdin stream containerId={ContainerId}",
-                request.ContainerId);
+            _logger.LogTraceDeferred("Container teardown disposing stdin stream containerId={ContainerId}",
+                $"{request.ContainerId}");
             stdinStream?.Dispose();
 
-            _logger.LogTrace("Container teardown unbinding controller containerId={ContainerId}", request.ContainerId);
+            _logger.LogTraceDeferred("Container teardown unbinding controller containerId={ContainerId}", $"{request.ContainerId}");
             request.ProcessController?.Unbind();
 
             if (networkContext != null)
@@ -765,9 +761,9 @@ public sealed class ContainerRuntimeService
                 }
                 else
                 {
-                    _logger.LogCritical(
+                    _logger.LogCriticalDeferred(
                         "Port forwarding loop failed to stop gracefully for container {ContainerId}. Leaking network resources to prevent memory corruption.",
-                        request.ContainerId);
+                        $"{request.ContainerId}");
                 }
             }
 
@@ -795,7 +791,7 @@ public sealed class ContainerRuntimeService
                 _logger.LogWarning(ex, "Failed to dispose scheduler during container teardown");
             }
 
-            _logger.LogDebug("Container teardown finished containerId={ContainerId}", request.ContainerId);
+            _logger.LogDebugDeferred("Container teardown finished containerId={ContainerId}", $"{request.ContainerId}");
         }
     }
 
@@ -983,9 +979,9 @@ public sealed class ContainerRuntimeService
                     File.WriteAllText(indexPath,
                         JsonSerializer.Serialize(persistedEntries,
                             PodishJsonContext.Default.ListLayerIndexEntry));
-                    _logger.LogWarning(
+                    _logger.LogWarningDeferred(
                         "Rebuilt missing layer index '{IndexPath}' from blob '{BlobPath}' for digest {Digest}",
-                        indexPath, blobPath, layer.Digest);
+                        $"{indexPath}{blobPath}{layer.Digest}");
                     metadataChanged = true;
                 }
                 catch (Exception ex)
@@ -1040,7 +1036,7 @@ public sealed class ContainerRuntimeService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to persist repaired OCI image metadata at {ImagePath}", imagePath);
+                _logger.LogWarningDeferred(ex, "Failed to persist repaired OCI image metadata at {ImagePath}", $"{imagePath}");
             }
 
         var merged = OciLayerIndexMerger.Merge(layerIndexes);
@@ -1196,8 +1192,8 @@ public sealed class ContainerRuntimeService
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Failed to inspect network interface {Name} for DNS discovery.",
-                    networkInterface.Name);
+                _logger.LogDebugDeferred(ex, "Failed to inspect network interface {Name} for DNS discovery.",
+                    $"{networkInterface.Name}");
                 continue;
             }
 
@@ -1401,13 +1397,13 @@ public sealed class ContainerRuntimeService
                 JsonSerializer.Serialize(writer, summary, PodishJsonContext.Default.GuestStatsSummary);
             }
 
-            _logger.LogInformation("Exported guest stats for container {ContainerId} to {ExportDir}",
-                request.ContainerId, exportDir);
+            _logger.LogInformationDeferred("Exported guest stats for container {ContainerId} to {ExportDir}",
+                $"{request.ContainerId}{exportDir}");
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to export guest stats for container {ContainerId}",
-                request.ContainerId);
+            _logger.LogWarningDeferred(ex, "Failed to export guest stats for container {ContainerId}",
+                $"{request.ContainerId}");
         }
     }
 

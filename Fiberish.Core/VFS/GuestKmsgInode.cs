@@ -25,7 +25,7 @@ internal sealed class GuestKmsgInode : Inode
         if (_logger.IsEnabled(LogLevel.Information) && !buffer.IsEmpty)
         {
             var message = Encoding.UTF8.GetString(buffer).TrimEnd('\r', '\n');
-            _logger.LogInformation("[guest kmsg] {Message}", message);
+            _logger.LogInformationDeferred("[guest kmsg] {Message}", $"{message}");
         }
         return buffer.Length;
     }

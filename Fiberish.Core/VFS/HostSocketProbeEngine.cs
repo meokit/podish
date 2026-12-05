@@ -93,7 +93,7 @@ internal sealed class HostSocketProbeEngine : IDisposable
     public IDisposable? RegisterWaitHandle(LinuxFile file, IReadyDispatcher dispatcher, Action callback, short events)
     {
         if (!dispatcher.CanDispatch) return null;
-        _logger.LogTrace("Host socket RegisterWait ino={Ino} events=0x{Events:X}", _owner.Ino, events);
+        _logger.LogTraceDeferred("Host socket RegisterWait ino={Ino} events=0x{Events:X}", $"{_owner.Ino}{events}");
 
         IDisposable? regIn = null;
         IDisposable? regOut = null;

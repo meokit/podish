@@ -388,7 +388,7 @@ public partial class SyscallManager
         task.DeferSignalMaskRestore(oldMask);
 
         // Log
-        if (Strace) Logger.LogTrace(" [rt_sigsuspend] Mask set to {Mask:X}, waiting...", mask);
+        if (Strace) Logger.LogTraceDeferred(" [rt_sigsuspend] Mask set to {Mask:X}, waiting...", $"{mask}");
 
         // Pre-set EAX to -EINTR so if signal handler runs (even with SA_RESTART), it saves -EINTR
         task.CPU.RegWrite(Reg.EAX, unchecked((uint)-(int)Errno.EINTR));

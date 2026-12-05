@@ -86,7 +86,7 @@ internal sealed unsafe partial class KmsEglOutput : IDisposable
             // until process exit so that destructor still has valid code.
             if (OperatingSystem.IsLinux() && renderer?.Contains("Dozen", StringComparison.OrdinalIgnoreCase) == true)
                 _ = WslD3d12Core.Value;
-            _logger.LogInformation("KMS EGL renderer: {Renderer}", renderer);
+            _logger.LogInformationDeferred("KMS EGL renderer: {Renderer}", $"{renderer}");
             Require(angle.MakeCurrent(angle.Display, 0, 0, 0) != 0, "unbind KMS output EGL context");
         }
         catch
@@ -174,7 +174,7 @@ internal sealed unsafe partial class KmsEglOutput : IDisposable
             {
                 DestroyFence(fence);
             }
-            _logger.LogDebug("KMS EGL presented a GPU frame {Width}x{Height}", width, height);
+            _logger.LogDebugDeferred("KMS EGL presented a GPU frame {Width}x{Height}", $"{width}{height}");
             return true;
         }
         finally

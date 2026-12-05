@@ -1038,7 +1038,7 @@ public class OverlayInode : MappingBackedInode
         {
             _ = upperParent.Inode!.Unlink(upperName.Bytes);
             Logging.CreateLogger<OverlayInode>()
-                .LogWarning("CopyUp failed for {Name}: rc={Result}", upperName.ToDebugString(), copyPayloadRc);
+                .LogWarningDeferred("CopyUp failed for {Name}: rc={Result}", $"{upperName.ToDebugString()}{copyPayloadRc}");
             return copyPayloadRc;
         }
 

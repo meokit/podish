@@ -2583,9 +2583,9 @@ public partial class VMAManager
             TargetPages);
         if (result.MadeProgress)
         {
-            Logger.LogDebug(
+            Logger.LogDebugDeferred(
                 "[FaultPressure] source={Source} fault=0x{FaultAddr:x} unmappedPages={UnmappedPages} reclaimedBytes={ReclaimedBytes}",
-                source, faultAddr, result.UnmappedPages, result.ReclaimedBytes);
+                $"{source}{faultAddr}{result.UnmappedPages}{result.ReclaimedBytes}");
             return true;
         }
 
@@ -3252,7 +3252,7 @@ public partial class VMAManager
     {
         if (isWrite && (vma.Perms & Protection.Write) == 0)
         {
-            Logger.LogTrace("Write fault on read-only VMA: {VmaName} at 0x{Addr:x}", vma.Name, addr);
+            Logger.LogTraceDeferred("Write fault on read-only VMA: {VmaName} at 0x{Addr:x}", $"{vma.Name}{addr}");
             return FaultResult.Segv;
         }
 
@@ -3297,7 +3297,7 @@ public partial class VMAManager
             // A write fault on a populated private page must terminate, not be
             // "handled" by reinstalling the same read-only permissions (which
             // makes the instruction fault again forever).
-            Logger.LogTrace("Write fault on read-only private VMA: {VmaName} at 0x{Addr:x}", vma.Name, pageStart);
+            Logger.LogTraceDeferred("Write fault on read-only private VMA: {VmaName} at 0x{Addr:x}", $"{vma.Name}{pageStart}");
             return FaultResult.Segv;
         }
 
@@ -3544,7 +3544,7 @@ public partial class VMAManager
         var vma = FindVmArea(addr) ?? TryExpandGrowDownVma(addr);
         if (vma == null)
         {
-            Logger.LogWarning("No VmArea found for address 0x{Addr:x}", addr);
+            Logger.LogWarningDeferred("No VmArea found for address 0x{Addr:x}", $"{addr}");
             return FaultResult.Segv;
         }
 
@@ -4206,8 +4206,7 @@ public partial class VMAManager
     {
         Logger.LogInformation("Memory Map:");
         foreach (var vma in _vmas)
-            Logger.LogInformation("0x{Start:x8}-0x{End:x8} {Perms} {Flags} {Name}", vma.Start, vma.End, vma.Perms,
-                vma.Flags, vma.Name);
+            Logger.LogInformationDeferred("0x{Start:x8}-0x{End:x8} {Perms} {Flags} {Name}", $"{vma.Start}{vma.End}{vma.Perms}{vma.Flags}{vma.Name}");
     }
 
     private readonly struct LockedGuestPageEntry : IEquatable<LockedGuestPageEntry>

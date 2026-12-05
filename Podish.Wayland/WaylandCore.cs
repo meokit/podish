@@ -1008,8 +1008,7 @@ public sealed partial class WaylandServer
 
         if (added != 0)
         {
-            _logger?.LogDebug("Wayland frame callback queued count={Count} pending={Pending}", added,
-                _pendingFrameCallbacks.Count);
+            _logger?.LogDebugDeferred("Wayland frame callback queued count={Count} pending={Pending}", $"{added}{_pendingFrameCallbacks.Count}");
         }
     }
 
@@ -1028,15 +1027,15 @@ public sealed partial class WaylandServer
 
         var callbacks = _pendingFrameCallbacks.GetRange(0, count);
         _pendingFrameCallbacks.RemoveRange(0, count);
-        _logger?.LogDebug("Wayland frame callback flush count={Count} timeMs={TimeMs}", count, timeMs);
+        _logger?.LogDebugDeferred("Wayland frame callback flush count={Count} timeMs={TimeMs}", $"{count}{timeMs}");
 
         foreach (var (callback, _) in callbacks)
         {
             if (callback.Destroyed)
                 continue;
 
-            _logger?.LogTrace("Wayland frame callback done clientHash={ClientHash} callbackObjectId={ObjectId} timeMs={TimeMs}",
-                callback.Client.GetHashCode(), callback.ObjectId, timeMs);
+            _logger?.LogTraceDeferred("Wayland frame callback done clientHash={ClientHash} callbackObjectId={ObjectId} timeMs={TimeMs}",
+                $"{callback.Client.GetHashCode()}{callback.ObjectId}{timeMs}");
             await callback.SendDoneAndDisposeAsync(timeMs);
         }
     }

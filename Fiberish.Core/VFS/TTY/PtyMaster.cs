@@ -95,7 +95,7 @@ public class PtyMaster
                 var index = (uint)_pair.Index;
                 if (!engine.CopyToUser(arg, BitConverter.GetBytes(index)))
                     return -(int)Errno.EFAULT;
-                _logger.LogInformation("[PtyMaster] TIOCGPTN: returning index={Index}", _pair.Index);
+                _logger.LogInformationDeferred("[PtyMaster] TIOCGPTN: returning index={Index}", $"{_pair.Index}");
                 return 0;
 
             case LinuxConstants.TIOCSPTLCK:
@@ -104,7 +104,7 @@ public class PtyMaster
                 if (!engine.CopyFromUser(arg, lockBuffer))
                     return -(int)Errno.EFAULT;
                 _pair.SetLocked(lockBuffer[0] != 0);
-                _logger.LogInformation("[PtyMaster] TIOCSPTLCK: locked={Locked}", _pair.IsLocked);
+                _logger.LogInformationDeferred("[PtyMaster] TIOCSPTLCK: locked={Locked}", $"{_pair.IsLocked}");
                 return 0;
 
             case LinuxConstants.TIOCGPTLCK:
@@ -115,7 +115,7 @@ public class PtyMaster
                 return 0;
 
             default:
-                _logger.LogWarning("[PtyMaster] Unknown ioctl request: 0x{Request:X}", request);
+                _logger.LogWarningDeferred("[PtyMaster] Unknown ioctl request: 0x{Request:X}", $"{request}");
                 return -(int)Errno.ENOTTY;
         }
     }

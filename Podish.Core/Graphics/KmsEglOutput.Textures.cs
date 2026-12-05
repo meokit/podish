@@ -146,7 +146,7 @@ internal sealed unsafe partial class KmsEglOutput
             {
                 DestroyFence(fence);
             }
-            _logger.LogDebug("KMS EGL presented a compositor texture {Width}x{Height}", width, height);
+            _logger.LogDebugDeferred("KMS EGL presented a compositor texture {Width}x{Height}", $"{width}{height}");
             return true;
         }
         finally
@@ -196,7 +196,7 @@ internal sealed unsafe partial class KmsEglOutput
             }
             // The GLES client can start rendering into this pbuffer again after the copy.
             if (!WaitForFence(buffer.ProducerFence)) return false;
-            _logger.LogDebug("Wayland EGL submitted a GPU buffer {Width}x{Height}", buffer.Width, buffer.Height);
+            _logger.LogDebugDeferred("Wayland EGL submitted a GPU buffer {Width}x{Height}", $"{buffer.Width}{buffer.Height}");
             return true;
         }
         finally

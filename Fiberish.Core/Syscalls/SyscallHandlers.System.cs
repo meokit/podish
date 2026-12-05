@@ -533,13 +533,9 @@ public partial class SyscallManager
         BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(8, 8), nsecs);
 
         if (Strace)
-            Logger.LogTrace(
+            Logger.LogTraceDeferred(
                 "[SysClockGetTime64] clockId={ClockId} tsPtr=0x{TsPtr:X} secs={Secs} nsecs={Nsecs} bytes={Bytes}",
-                clockId,
-                tsPtr,
-                secs,
-                nsecs,
-                Convert.ToHexString(buf));
+                $"{clockId}{tsPtr}{secs}{nsecs}{Convert.ToHexString(buf)}");
 
         if (!engine.CopyToUser(tsPtr, buf)) return -(int)Errno.EFAULT;
 
@@ -558,8 +554,8 @@ public partial class SyscallManager
         if (sec < 0 || nsec < 0 || nsec >= 1_000_000_000) return ValueTask.FromResult(-(int)Errno.EINVAL);
 
         if (engine.Owner is FiberTask ownerTask)
-            Logger.LogInformation("[SysNanosleep] pid={Pid} tid={Tid} req={{sec={Sec}, nsec={Nsec}}}",
-                ownerTask.Process.TGID, ownerTask.TID, sec, nsec);
+            Logger.LogInformationDeferred("[SysNanosleep] pid={Pid} tid={Tid} req={{sec={Sec}, nsec={Nsec}}}",
+                $"{ownerTask.Process.TGID}{ownerTask.TID}{sec}{nsec}");
 
         if (engine.Owner is not FiberTask fiberTask) return ValueTask.FromResult(-(int)Errno.EPERM);
         if (!TryConvertTimespecToTimeoutMs(sec, nsec, out var totalMs, out var timeoutErr))

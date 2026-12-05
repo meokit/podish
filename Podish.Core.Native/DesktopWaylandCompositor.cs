@@ -573,7 +573,7 @@ internal sealed class DesktopApplicationIcons(SyscallManager syscalls, ILogger l
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "Could not resolve icon for {AppId}", appId);
+            logger.LogDebugDeferred(ex, "Could not resolve icon for {AppId}", $"{appId}");
             return null;
         }
     }
@@ -746,7 +746,7 @@ internal sealed class DesktopDisplayPolicy
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to parse compositor config at {Path}", ConfigPath);
+                _logger.LogWarningDeferred(ex, "Failed to parse compositor config at {Path}", $"{ConfigPath}");
             }
         }
 
@@ -1038,7 +1038,7 @@ internal sealed class DesktopControlDaemon : IVirtualDaemon
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Invalid control command: {Cmd}", line);
+            _logger.LogWarningDeferred(ex, "Invalid control command: {Cmd}", $"{line}");
             return """{"ok":false,"error":"invalid json"}""";
         }
     }
@@ -1212,7 +1212,7 @@ internal sealed class DesktopWaylandDaemon : IVirtualDaemon
                     }
                     catch (WaylandProtocolException ex)
                     {
-                        _logger.LogWarning(ex, "Wayland protocol error obj={Obj} code={Code}", ex.ObjectId, ex.ErrorCode);
+                        _logger.LogWarningDeferred(ex, "Wayland protocol error obj={Obj} code={Code}", $"{ex.ObjectId}{ex.ErrorCode}");
                         await client.SendProtocolErrorAsync(ex.ObjectId, ex.ErrorCode, ex.Message);
                         return;
                     }
@@ -2932,7 +2932,7 @@ internal sealed class DesktopCompositorHost : IDisposable
         var tex = reuse ? state.Texture! : _renderer!.CreateTexture(descriptor);
         if (!((DesktopAngleRenderer)_renderer!).UploadGpuBuffer(tex, frame.Buffer, frame.YInverted, frame.LeaseToken))
         {
-            _logger.LogWarning("UpsertGpuSurface rejected buffer id={Id} {W}x{H} bounds={Bounds}", id, w, h, bounds);
+            _logger.LogWarningDeferred("UpsertGpuSurface rejected buffer id={Id} {W}x{H} bounds={Bounds}", $"{id}{w}{h}{bounds}");
             if (!reuse) tex.Dispose();
             return false;
         }

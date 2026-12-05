@@ -434,8 +434,7 @@ public partial class SyscallManager
                         _ => file.IoInode!.Poll(file, pfd.Events)
                     };
                     revents &= (short)(pfd.Events | PollEvents.POLLERR | PollEvents.POLLHUP | PollEvents.POLLNVAL);
-                    Logger.LogTrace("[ScanPoll] FD={Fd} Events={Events} Revents={Revents} Type={Type}", pfd.Fd,
-                        pfd.Events, revents, file.OpenedInode!.GetType().Name);
+                    Logger.LogTraceDeferred("[ScanPoll] FD={Fd} Events={Events} Revents={Revents} Type={Type}", $"{pfd.Fd}{pfd.Events}{revents}{file.OpenedInode!.GetType().Name}");
 
                     if (revents != 0)
                     {
@@ -445,14 +444,14 @@ public partial class SyscallManager
                 }
                 else
                 {
-                    Logger.LogTrace("[ScanPoll] FD={Fd} (INVALID)", pfd.Fd);
+                    Logger.LogTraceDeferred("[ScanPoll] FD={Fd} (INVALID)", $"{pfd.Fd}");
                     pfd.Revents = PollEvents.POLLNVAL;
                     readyCount++;
                 }
             }
             else
             {
-                Logger.LogTrace("[ScanPoll] FD={Fd} (IGNORED)", pfd.Fd);
+                Logger.LogTraceDeferred("[ScanPoll] FD={Fd} (IGNORED)", $"{pfd.Fd}");
             }
 
             WriteStruct(engine, itemAddr, pfd);

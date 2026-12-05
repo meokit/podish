@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <TargetFramework>net11.0</TargetFramework>
+        <TargetFramework>net12.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -41,7 +41,7 @@
         <!-- Keep generated inputs outside the CMake tree: changing toolchains may recreate that tree. -->
         <SuperOpcodeGenerationDir>$([System.IO.Path]::Combine('$(MSBuildThisFileDirectory)', '$(BaseIntermediateOutputPath)', 'superopcode'))</SuperOpcodeGenerationDir>
         <SuperOpcodeSource Condition="'$(SuperOpcodeManifest)' != '' And '$(SuperOpcodeSource)' == ''">$(SuperOpcodeGenerationDir)/superopcodes.generated.cpp</SuperOpcodeSource>
-        <SuperOpcodeGeneratorDll>$(MSBuildThisFileDirectory)../Podish.PerfTools/bin/Release/net11.0/Podish.PerfTools.dll</SuperOpcodeGeneratorDll>
+        <SuperOpcodeGeneratorDll>$(MSBuildThisFileDirectory)../Podish.PerfTools/bin/Release/net12.0/Podish.PerfTools.dll</SuperOpcodeGeneratorDll>
          <FibercpuWasmDownloadUrl Condition="'$(FibercpuWasmDownloadUrl)' == ''"></FibercpuWasmDownloadUrl>
          <LibFibercpuSourceDir>$(MSBuildThisFileDirectory)../libfibercpu</LibFibercpuSourceDir>
          <LibFibercpuSourceExists Condition="Exists('$(LibFibercpuSourceDir)/CMakeLists.txt')">true</LibFibercpuSourceExists>
@@ -52,9 +52,9 @@
      </PropertyGroup>
 
     <ImportGroup Condition="'$(IsBrowserWasm)' == 'true' And '$(EmscriptenToolchainFile)' == ''">
-        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Node.net11"/>
-        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Sdk.net11"/>
-        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Cache.net11"/>
+        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Node.net12"/>
+        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Sdk.net12"/>
+        <Import Project="Sdk.props" Sdk="Microsoft.NET.Runtime.Emscripten.Cache.net12"/>
     </ImportGroup>
 
     <PropertyGroup Condition="'$(IsBrowserWasm)' == 'true'">

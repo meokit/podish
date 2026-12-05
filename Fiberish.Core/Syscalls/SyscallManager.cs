@@ -439,7 +439,7 @@ public partial class SyscallManager
             var devMount = CreateDetachedMount(devSb, "devtmpfs", "devtmpfs", 0);
             var attachRc = AttachDetachedMount(devMount, devLoc);
             if (attachRc != 0)
-                Logger.LogWarning("Failed to mount devtmpfs at /dev: rc={Rc}", attachRc);
+                Logger.LogWarningDeferred("Failed to mount devtmpfs at /dev: rc={Rc}", $"{attachRc}");
         }
         else
         {
@@ -459,7 +459,7 @@ public partial class SyscallManager
             var devptsMount = CreateDetachedMount(devptsSb, "devpts", "devpts", 0, "gid=5,mode=620");
             var attachRc = AttachDetachedMount(devptsMount, ptsLoc);
             if (attachRc != 0)
-                Logger.LogWarning("Failed to mount devpts at /dev/pts: rc={Rc}", attachRc);
+                Logger.LogWarningDeferred("Failed to mount devpts at /dev/pts: rc={Rc}", $"{attachRc}");
         }
         else
         {
@@ -505,7 +505,7 @@ public partial class SyscallManager
             var procMount = CreateDetachedMount(procSb, "proc", "proc", 0);
             var attachRc = AttachDetachedMount(procMount, procLoc);
             if (attachRc != 0)
-                Logger.LogWarning("Failed to mount procfs at /proc: rc={Rc}", attachRc);
+                Logger.LogWarningDeferred("Failed to mount procfs at /proc: rc={Rc}", $"{attachRc}");
         }
         else
         {
@@ -527,7 +527,7 @@ public partial class SyscallManager
                 LinuxConstants.MS_NOSUID | LinuxConstants.MS_NODEV);
             var attachRc = AttachDetachedMount(shmMount, shmLoc);
             if (attachRc != 0)
-                Logger.LogWarning("Failed to mount tmpfs at /dev/shm: rc={Rc}", attachRc);
+                Logger.LogWarningDeferred("Failed to mount tmpfs at /dev/shm: rc={Rc}", $"{attachRc}");
         }
         else
         {
@@ -564,7 +564,7 @@ public partial class SyscallManager
             LinuxConstants.MS_NOSUID | LinuxConstants.MS_NODEV);
         var attachRc = AttachDetachedMount(runMount, runLoc);
         if (attachRc != 0)
-            Logger.LogWarning("Failed to mount tmpfs at /run: rc={Rc}", attachRc);
+            Logger.LogWarningDeferred("Failed to mount tmpfs at /run: rc={Rc}", $"{attachRc}");
     }
 
     internal void SetupVDSO()
@@ -612,8 +612,7 @@ public partial class SyscallManager
             throw new InvalidOperationException($"Failed to reprotect vDSO page: rc={mprotectRc}");
 
         if (Logger.IsEnabled(LogLevel.Information))
-            Logger.LogInformation("vDSO mapped at 0x{Addr:x}, sigreturn=0x{S:x}, rt_sigreturn=0x{R:x}", vdsoAddr,
-                SigReturnAddr, RtSigReturnAddr);
+            Logger.LogInformationDeferred("vDSO mapped at 0x{Addr:x}, sigreturn=0x{S:x}, rt_sigreturn=0x{R:x}", $"{vdsoAddr}{SigReturnAddr}{RtSigReturnAddr}");
     }
 
     private static PathLocation EnsureDirectory(PathLocation parent, FsName name)
@@ -630,7 +629,7 @@ public partial class SyscallManager
             if (mkdirRc < 0)
             {
                 var nameText = name.ToDebugString();
-                Logger.LogWarning("Failed to create directory {Name}: rc={Rc}", nameText, mkdirRc);
+                Logger.LogWarningDeferred("Failed to create directory {Name}: rc={Rc}", $"{nameText}{mkdirRc}");
                 throw new IOException($"Failed to create directory {nameText}: rc={mkdirRc}");
             }
         }
@@ -661,7 +660,7 @@ public partial class SyscallManager
             var createRc = parentDentry.Inode.Create(dentry, 0x1FF, 0, 0); // 777
             if (createRc < 0)
             {
-                Logger.LogWarning("Failed to create file mount point {Name}: rc={Rc}", name.ToDebugString(), createRc);
+                Logger.LogWarningDeferred("Failed to create file mount point {Name}: rc={Rc}", $"{name.ToDebugString()}{createRc}");
                 dentry.Instantiate(new PlaceholderInode(parentDentry.SuperBlock));
             }
         }
@@ -693,7 +692,7 @@ public partial class SyscallManager
             if (createRc < 0)
             {
                 var nameText = name.ToDebugString();
-                Logger.LogWarning("Failed to create file {Name}: rc={Rc}", nameText, createRc);
+                Logger.LogWarningDeferred("Failed to create file {Name}: rc={Rc}", $"{nameText}{createRc}");
                 throw new IOException($"Failed to create file {nameText}: rc={createRc}");
             }
         }

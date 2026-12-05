@@ -120,7 +120,7 @@ public sealed class PortForwardLoop : IDisposable
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Failed to poll namespace for container {Id}", ctx.ContainerId);
+                    _logger.LogErrorDeferred(ex, "Failed to poll namespace for container {Id}", $"{ctx.ContainerId}");
                 }
 
             // 3. Process Sessions (Relay logic)
@@ -166,7 +166,7 @@ public sealed class PortForwardLoop : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error processing loop event {Type}", ev.Type);
+            _logger.LogErrorDeferred(ex, "Error processing loop event {Type}", $"{ev.Type}");
         }
     }
 
@@ -193,15 +193,14 @@ public sealed class PortForwardLoop : IDisposable
                 tuple.ports.Add((spec, listener));
             }
 
-            _logger.LogInformation("Started port forward: host {HostPort} -> container {ContainerPort} (ID: {Id})",
-                spec.HostPort, spec.ContainerPort, context.ContainerId);
+            _logger.LogInformationDeferred("Started port forward: host {HostPort} -> container {ContainerPort} (ID: {Id})",
+                $"{spec.HostPort}{spec.ContainerPort}{context.ContainerId}");
 
             BeginAccept(listener, context, spec);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to start published port {Port} for container {Id}", spec.HostPort,
-                context.ContainerId);
+            _logger.LogErrorDeferred(ex, "Failed to start published port {Port} for container {Id}", $"{spec.HostPort}{context.ContainerId}");
         }
     }
 
@@ -237,7 +236,7 @@ public sealed class PortForwardLoop : IDisposable
             var session = _sessions[i];
             if (session.Context == context)
             {
-                _logger.LogDebug("Closing relay session {Id} due to port forward stop", session.Id);
+                _logger.LogDebugDeferred("Closing relay session {Id} due to port forward stop", $"{session.Id}");
                 session.Dispose();
                 _sessions.RemoveAt(i);
             }
@@ -277,7 +276,7 @@ public sealed class PortForwardLoop : IDisposable
 
         if (args.SocketError == SocketError.Success && accepted != null)
         {
-            _logger.LogDebug("Accepted host connection for port {Port}", spec.HostPort);
+            _logger.LogDebugDeferred("Accepted host connection for port {Port}", $"{spec.HostPort}");
 
             try
             {
@@ -305,7 +304,7 @@ public sealed class PortForwardLoop : IDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to establish relay for port {Port}", spec.HostPort);
+                _logger.LogErrorDeferred(ex, "Failed to establish relay for port {Port}", $"{spec.HostPort}");
                 try
                 {
                     accepted.Dispose();
@@ -340,7 +339,7 @@ public sealed class PortForwardLoop : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogDebug("Host receive failed: {Message}", ex.Message);
+            _logger.LogDebugDeferred("Host receive failed: {Message}", $"{ex.Message}");
             session.HostReadClosed = true;
             session.HostReceivePending = false;
             try
@@ -411,7 +410,7 @@ public sealed class PortForwardLoop : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogDebug("Host send failed: {Message}", ex.Message);
+            _logger.LogDebugDeferred("Host send failed: {Message}", $"{ex.Message}");
             session.HostWriteClosed = true;
             session.HostSendPending = false;
             WakeLoop();
@@ -455,7 +454,7 @@ public sealed class PortForwardLoop : IDisposable
                 {
                     if (session.GuestStream.MayRead || session.GuestStream.MayWrite)
                     {
-                        _logger.LogDebug("Guest stream connected for session {Id}", session.Id);
+                        _logger.LogDebugDeferred("Guest stream connected for session {Id}", $"{session.Id}");
                         session.GuestConnected = true;
                         BeginHostReceive(session);
                         active = true;
@@ -463,7 +462,7 @@ public sealed class PortForwardLoop : IDisposable
                     else if (session.GuestStream is PrivateNetstackStream ps &&
                              ps.IsClosed) // Assuming we add IsClosed or check MayRead/Write
                     {
-                        _logger.LogWarning("Guest connection failed for session {Id}", session.Id);
+                        _logger.LogWarningDeferred("Guest connection failed for session {Id}", $"{session.Id}");
                         session.Dispose();
                         _sessions.RemoveAt(i);
                         continue;
@@ -528,7 +527,7 @@ public sealed class PortForwardLoop : IDisposable
                 if (session.HostReadClosed && session.GuestReadClosed && session.HostToGuestCount == 0 &&
                     session.GuestToHostCount == 0)
                 {
-                    _logger.LogDebug("Closing relay session {Id}", session.Id);
+                    _logger.LogDebugDeferred("Closing relay session {Id}", $"{session.Id}");
                     session.Dispose();
                     _sessions.RemoveAt(i);
                 }
@@ -539,7 +538,7 @@ public sealed class PortForwardLoop : IDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Exception in relay session {Id}. Closing session.", session.Id);
+                _logger.LogDebugDeferred(ex, "Exception in relay session {Id}. Closing session.", $"{session.Id}");
                 try
                 {
                     session.Dispose();

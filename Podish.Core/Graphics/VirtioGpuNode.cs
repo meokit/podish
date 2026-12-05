@@ -123,7 +123,7 @@ internal sealed partial class VirtioGpuNode : Inode
                 MapBlob or GetParam or ResourceInfo or WaitBlob or GetCaps or CreateBlob or CreateBlobWithHints or InitContext or
                 Create3D or TransferFromHost or TransferToHost))
         {
-            _logger.LogDebug("Unsupported virtio-gpu ioctl 0x{Request:x8}", request);
+            _logger.LogDebugDeferred("Unsupported virtio-gpu ioctl 0x{Request:x8}", $"{request}");
             return -(int)Errno.ENOTTY;
         }
 
@@ -285,7 +285,7 @@ internal sealed partial class VirtioGpuNode : Inode
         if (rc != 0) return rc;
         if (!context.Renderer.CreateResource(context.Id, U64(data, 40), size, flags, out var id, out var fd))
         {
-            _logger.LogDebug("Venus rejected a {Size}-byte blob with flags {Flags}", size, flags);
+            _logger.LogDebugDeferred("Venus rejected a {Size}-byte blob with flags {Flags}", $"{size}{flags}");
             return Invalid;
         }
 
@@ -293,8 +293,8 @@ internal sealed partial class VirtioGpuNode : Inode
         if (((flags & Mappable) != 0 && fd < 0) ||
             (fd >= 0 && !resource.CreateBacking(task.Process.Syscalls)))
         {
-            _logger.LogDebug("Could not map Venus blob {Id} of {Size} bytes, host fd {Fd}",
-                id, size, fd);
+            _logger.LogDebugDeferred("Could not map Venus blob {Id} of {Size} bytes, host fd {Fd}",
+                $"{id}{size}{fd}");
             resource.Release();
             return Invalid;
         }

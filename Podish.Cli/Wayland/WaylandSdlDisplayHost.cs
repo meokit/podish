@@ -122,8 +122,8 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         _output.StopTextInput();
         output.Show();
         pixels = Scanout is { } scanout ? new DisplaySize(scanout.Width, scanout.Height) : output.GetPixelSize();
-        _logger.LogInformation("Wayland desktop {Width}x{Height} logical, {PixelWidth}x{PixelHeight} output, scale={Scale}/120",
-            logical.Width, logical.Height, pixels.Width, pixels.Height, Scale120);
+        _logger.LogInformationDeferred("Wayland desktop {Width}x{Height} logical, {PixelWidth}x{PixelHeight} output, scale={Scale}/120",
+            $"{logical.Width}{logical.Height}{pixels.Width}{pixels.Height}{Scale120}");
     }
 
     internal static uint ResolveOutputScale(double displayScale, int width, int height, string? scaleOverride = null)
@@ -326,7 +326,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
             return false;
 
         bool presented = buffer!.Present();
-        _logger.LogDebug("Presented virtual KMS GPU page flip at {Timestamp} ms", timestamp);
+        _logger.LogDebugDeferred("Presented virtual KMS GPU page flip at {Timestamp} ms", $"{timestamp}");
         return presented;
     }
 
@@ -340,14 +340,14 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
                 continue;
             if (surface.Hidden)
             {
-                _logger.LogDebug("Wayland SDL host skip hidden sceneSurfaceId={SceneSurfaceId}", sceneSurfaceId);
+                _logger.LogDebugDeferred("Wayland SDL host skip hidden sceneSurfaceId={SceneSurfaceId}", $"{sceneSurfaceId}");
                 continue;
             }
 
             if (surface.Texture == null)
             {
-                _logger.LogDebug("Wayland SDL host skip missing texture sceneSurfaceId={SceneSurfaceId}",
-                    sceneSurfaceId);
+                _logger.LogDebugDeferred("Wayland SDL host skip missing texture sceneSurfaceId={SceneSurfaceId}",
+                    $"{sceneSurfaceId}");
                 continue;
             }
 
@@ -356,7 +356,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
             presented++;
         }
 
-        _logger.LogDebug("Wayland SDL host presented surfaces={Count}", presented);
+        _logger.LogDebugDeferred("Wayland SDL host presented surfaces={Count}", $"{presented}");
     }
 
     private void UpsertSurface(ulong sceneSurfaceId, WaylandShmFrame frame, WaylandSurfaceBounds bounds)
@@ -391,7 +391,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
             : UploadAngleGpuBuffer(state, frame, descriptor);
         if (texture == null)
         {
-            _logger.LogWarning("Could not import the GPU buffer for Wayland surface {Surface}", sceneSurfaceId);
+            _logger.LogWarningDeferred("Could not import the GPU buffer for Wayland surface {Surface}", $"{sceneSurfaceId}");
             return false;
         }
         if (!ReferenceEquals(texture, state.Texture))
@@ -405,7 +405,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         state.UsesImportedTexture = UsesVulkan;
         PlacePresentedSurface(sceneSurfaceId, state, bounds);
         state.Mapping = frame.Mapping;
-        _logger.LogDebug("Composited a Wayland GPU buffer {Width}x{Height}", frame.Buffer.Width, frame.Buffer.Height);
+        _logger.LogDebugDeferred("Composited a Wayland GPU buffer {Width}x{Height}", $"{frame.Buffer.Width}{frame.Buffer.Height}");
         return true;
     }
 
@@ -583,9 +583,9 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         catch (Exception ex)
         {
             _loggerFactory.CreateLogger<WaylandSdlDisplayHost>()
-                .LogWarning(ex,
+                .LogWarningDeferred(ex,
                     "Failed to bridge Wayland cursor sceneSurfaceId={SceneSurfaceId}; ignoring cursor update",
-                    cursor.SceneSurfaceId);
+                    $"{cursor.SceneSurfaceId}");
         }
     }
 

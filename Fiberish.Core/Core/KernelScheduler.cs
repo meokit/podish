@@ -325,6 +325,15 @@ public partial class KernelScheduler : IDisposable
         AssertSchedulerThread();
         if (process.MemoryReleased) return true;
 
+        // The before/after diagnostic must snapshot across the release, so keep
+        // one guard around its preparation rather than computing it unconditionally.
+        if (!Logger.IsEnabled(LogLevel.Debug))
+        {
+            process.Mem.ReleaseSharedRef(engine);
+            process.MemoryReleased = true;
+            return true;
+        }
+
         var beforeBytes = process.Mem.MemoryContext.GetTotalTrackedBytes();
         var beforeByClass = process.Mem.MemoryContext.GetAllocationClassStatsSummary();
         var (cowFirstBefore, cowReplaceBefore) = VMAManager.GetCowAllocationCounters();
@@ -334,15 +343,13 @@ public partial class KernelScheduler : IDisposable
         var afterBytes = process.Mem.MemoryContext.GetTotalTrackedBytes();
         var afterByClass = process.Mem.MemoryContext.GetAllocationClassStatsSummary();
         var (cowFirstAfter, cowReplaceAfter) = VMAManager.GetCowAllocationCounters();
-        Logger.LogDebug(
+        Logger.LogDebugDeferred(
             "[MemRelease] PID={Pid} released VM pages bytesBefore={BeforeBytes} bytesAfter={AfterBytes} " +
             "classesBefore=[{BeforeByClass}] classesAfter=[{AfterByClass}] " +
             "refsBefore={RefsBefore} refsAfter={RefsAfter} " +
             "cowCountersBefore=first:{CowFirstBefore},replace:{CowReplaceBefore} " +
             "cowCountersAfter=first:{CowFirstAfter},replace:{CowReplaceAfter}",
-            process.TGID, beforeBytes, afterBytes, beforeByClass, afterByClass,
-            refsBefore, refsAfter,
-            cowFirstBefore, cowReplaceBefore, cowFirstAfter, cowReplaceAfter);
+            $"{process.TGID}{beforeBytes}{afterBytes}{beforeByClass}{afterByClass}{refsBefore}{refsAfter}{cowFirstBefore}{cowReplaceBefore}{cowFirstAfter}{cowReplaceAfter}");
         return true;
     }
 
@@ -672,9 +679,9 @@ public partial class KernelScheduler : IDisposable
 
             if (!RunQueueContainsTask(task))
             {
-                Logger.LogWarning(
+                Logger.LogWarningDeferred(
                     "Ready-queue token state drift detected for TID={Tid}: IsReadyQueued=true but task missing from run queue. Re-enqueuing.",
-                    task.TID);
+                    $"{task.TID}");
                 EnqueueReadyTask(task);
                 AssertReadyQueueInvariant(task, "EnqueueTask.repair");
                 EnqueueWake();
@@ -959,12 +966,9 @@ public partial class KernelScheduler : IDisposable
         var earliestTick = _timerSystem.CurrentTick + 1;
         if (targetTick < earliestTick) targetTick = earliestTick;
 
-        if (Logger.IsEnabled(LogLevel.Trace))
-        {
-            Logger.LogTrace(
-                "[Scheduler] ScheduleTimer delayMs={DelayMs} currentTick={CurrentTick} elapsedMs={ElapsedMs} targetTick={TargetTick}",
-                delayMs, _timerSystem.CurrentTick, elapsedMs, targetTick);
-        }
+        Logger.LogTraceDeferred(
+            "[Scheduler] ScheduleTimer delayMs={DelayMs} currentTick={CurrentTick} elapsedMs={ElapsedMs} targetTick={TargetTick}",
+            $"{delayMs}{_timerSystem.CurrentTick}{elapsedMs}{targetTick}");
         var timer = _timerSystem.ScheduleAbsolute(targetTick, callback);
         // If this timer is the new earliest one, or if we were sleeping, we should wake up
         // to re-evaluate our wait time.
@@ -1171,8 +1175,7 @@ public partial class KernelScheduler : IDisposable
             }
 
             SynchronizationContext.SetSynchronizationContext(previousSyncContext);
-            Logger.LogInformation("KernelScheduler stopped. reason={Reason} running={Running} tick={Tick}", exitReason,
-                Running, CurrentTick);
+            Logger.LogInformationDeferred("KernelScheduler stopped. reason={Reason} running={Running} tick={Tick}", $"{exitReason}{Running}{CurrentTick}");
         }
     }
 

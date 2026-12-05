@@ -529,9 +529,9 @@ internal class Program
                 return;
             }
 
-            Logger.LogInformation("Running image/rootfs: {Image}", imageRef);
-            Logger.LogInformation("Executing: {Exe} {Args}", spec.Exe, string.Join(" ", spec.ExeArgs));
-            Logger.LogInformation("Env: {Envs}", string.Join(", ", spec.Env));
+            Logger.LogInformationDeferred("Running image/rootfs: {Image}", $"{imageRef}");
+            Logger.LogInformationDeferred("Executing: {Exe} {Args}", $"{spec.Exe}{string.Join(" ", spec.ExeArgs)}");
+            Logger.LogInformationDeferred("Env: {Envs}", $"{string.Join(", ", spec.Env)}");
 
             var now = DateTimeOffset.UtcNow;
             var metadata = new PodishContainerMetadata
@@ -775,10 +775,10 @@ internal class Program
                 return;
             }
 
-            Logger.LogInformation("Starting existing container {ContainerId}", containerId);
+            Logger.LogInformationDeferred("Starting existing container {ContainerId}", $"{containerId}");
             if (hasEntrypointOverride)
             {
-                Logger.LogInformation("Overriding entrypoint: {Exe} {Args}", exeOverride, string.Join(" ", exeArgsOverride));
+                Logger.LogInformationDeferred("Overriding entrypoint: {Exe} {Args}", $"{exeOverride}{string.Join(" ", exeArgsOverride)}");
             }
             metadata.State = "running";
             metadata.Running = true;
@@ -1778,7 +1778,7 @@ internal class Program
         if (enableWaylandServer && (waylandDesktopOptions.Width is < 1 or > FramebufferDevice.DimensionLimit ||
                                     waylandDesktopOptions.Height is < 1 or > FramebufferDevice.DimensionLimit))
         {
-            Logger.LogError("Virtual KMS desktop dimensions must be between 1 and {Limit}", FramebufferDevice.DimensionLimit);
+            Logger.LogErrorDeferred("Virtual KMS desktop dimensions must be between 1 and {Limit}", $"{FramebufferDevice.DimensionLimit}");
             return 125;
         }
 
@@ -1807,7 +1807,7 @@ internal class Program
             }
             catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
             {
-                Logger.LogError("KMSDRM display initialization failed. {Message}", ex.Message);
+                Logger.LogErrorDeferred("KMSDRM display initialization failed. {Message}", $"{ex.Message}");
                 return 125;
             }
             using var kmsOutput = kmsWindow;
@@ -1821,9 +1821,9 @@ internal class Program
                                        or BadImageFormatException)
             {
                 if (enableWaylandServer && framebufferHost == null)
-                    Logger.LogError("Built-in Wayland compositor initialization failed. {Message}", ex.Message);
+                    Logger.LogErrorDeferred("Built-in Wayland compositor initialization failed. {Message}", $"{ex.Message}");
                 else
-                    Logger.LogError("Host display initialization failed. {Message}", ex.Message);
+                    Logger.LogErrorDeferred("Host display initialization failed. {Message}", $"{ex.Message}");
                 return 125;
             }
             var runtimeTask = runtimeThread.Start(new ContainerRunRequest
@@ -1958,8 +1958,8 @@ internal class Program
             var pulseDaemon = new PodishPulseVirtualDaemon(ContainerRunRequest.PulseServerSocketPath,
                 ownerPid, pulseServerState);
             var pulseRuntime = registry.Spawn(pulseDaemon, parentPid: ownerPid, uts: uts);
-            Logger.LogInformation("Registered Podish virtual Pulse daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
-                pulseRuntime.Process.TGID, ownerPid, pulseDaemon.UnixPath);
+            Logger.LogInformationDeferred("Registered Podish virtual Pulse daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
+                $"{pulseRuntime.Process.TGID}{ownerPid}{pulseDaemon.UnixPath}");
         }
 
         if (enableWaylandServer)
@@ -1977,8 +1977,8 @@ internal class Program
                 scale120: waylandDisplayState?.Scale120 ?? 120,
                 enableVenusPrime: waylandDisplayState?.UsesVulkan == true);
             var waylandRuntime = registry.Spawn(waylandDaemon, parentPid: ownerPid, uts: uts);
-            Logger.LogInformation("Registered Podish virtual Wayland daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
-                waylandRuntime.Process.TGID, ownerPid, waylandDaemon.UnixPath);
+            Logger.LogInformationDeferred("Registered Podish virtual Wayland daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
+                $"{waylandRuntime.Process.TGID}{ownerPid}{waylandDaemon.UnixPath}");
         }
     }
 
@@ -1992,7 +1992,7 @@ internal class Program
         }
         catch (Exception ex)
         {
-            Logger.LogDebug(ex, "Failed to delete stale host socket path {Path}", hostSocketPath);
+            Logger.LogDebugDeferred(ex, "Failed to delete stale host socket path {Path}", $"{hostSocketPath}");
         }
 
         var existing = runtime.Syscalls.PathWalk(unixPath);

@@ -62,13 +62,13 @@ internal sealed class PodishWaylandVirtualDaemon : IVirtualDaemon
 
     public void OnSignal(VirtualDaemonContext context, int signo)
     {
-        _logger.LogDebug("Wayland daemon received signal {Signal}", signo);
+        _logger.LogDebugDeferred("Wayland daemon received signal {Signal}", $"{signo}");
         context.Exit(128 + signo);
     }
 
     public void OnStop(VirtualDaemonContext context)
     {
-        _logger.LogDebug("Wayland daemon stopping path={Path}", UnixPath);
+        _logger.LogDebugDeferred("Wayland daemon stopping path={Path}", $"{UnixPath}");
         _server.ShutdownAsync().AsTask().GetAwaiter().GetResult();
     }
 
@@ -97,11 +97,11 @@ internal sealed class PodishWaylandVirtualDaemon : IVirtualDaemon
 
                 if (rc != 0 || connection == null)
                 {
-                    _logger.LogDebug("Wayland accept returned rc={Rc}", rc);
+                    _logger.LogDebugDeferred("Wayland accept returned rc={Rc}", $"{rc}");
                     return;
                 }
 
-                _logger.LogInformation("Wayland accepted client connection path={Path}", UnixPath);
+                _logger.LogInformationDeferred("Wayland accepted client connection path={Path}", $"{UnixPath}");
 
                 if (connection.File.OpenedInode is UnixSocketInode acceptedSocket)
                 {
@@ -113,7 +113,7 @@ internal sealed class PodishWaylandVirtualDaemon : IVirtualDaemon
                 ctx.ScheduleChild(childCtx =>
                 {
                     connection.BindTask(childCtx.Task);
-                    _logger.LogDebug("Wayland scheduling child task tid={Tid}", childCtx.Task.TID);
+                    _logger.LogDebugDeferred("Wayland scheduling child task tid={Tid}", $"{childCtx.Task.TID}");
                     return new ValueTask(HandleClientAsync(connection));
                 });
             }
@@ -194,8 +194,8 @@ internal sealed class PodishWaylandVirtualDaemon : IVirtualDaemon
             inputEvent.Kind is DisplayInputEventKind.PointerMotion or DisplayInputEventKind.PointerButton)
         {
             if (sceneView.TryGetSurfaceAt(inputEvent.X, inputEvent.Y, out WaylandSurfaceHit hit))
-                _logger.LogDebug("Wayland input kind={Kind} x={X} y={Y} hit sceneSurfaceId={SceneSurfaceId} sx={SurfaceX} sy={SurfaceY} button={Button} pressed={Pressed}",
-                    inputEvent.Kind, inputEvent.X, inputEvent.Y, hit.SceneSurfaceId, hit.SurfaceX, hit.SurfaceY, inputEvent.Button, inputEvent.Pressed);
+                _logger.LogDebugDeferred("Wayland input kind={Kind} x={X} y={Y} hit sceneSurfaceId={SceneSurfaceId} sx={SurfaceX} sy={SurfaceY} button={Button} pressed={Pressed}",
+                    $"{inputEvent.Kind}{inputEvent.X}{inputEvent.Y}{hit.SceneSurfaceId}{hit.SurfaceX}{hit.SurfaceY}{inputEvent.Button}{inputEvent.Pressed}");
             else
             {
                 if (_server.FramePresenter is IWaylandSceneDebugView debugView &&
@@ -203,20 +203,20 @@ internal sealed class PodishWaylandVirtualDaemon : IVirtualDaemon
                 {
                     string surfaces = string.Join(", ", debugView.SnapshotSurfaceBounds()
                         .Select(entry => $"#{entry.SceneSurfaceId}@({entry.Bounds.X},{entry.Bounds.Y},{entry.Bounds.Width}x{entry.Bounds.Height})"));
-                    _logger.LogDebug("Wayland input kind={Kind} x={X} y={Y} hit none button={Button} pressed={Pressed} scene=[{Scene}]",
-                        inputEvent.Kind, inputEvent.X, inputEvent.Y, inputEvent.Button, inputEvent.Pressed, surfaces);
+                    _logger.LogDebugDeferred("Wayland input kind={Kind} x={X} y={Y} hit none button={Button} pressed={Pressed} scene=[{Scene}]",
+                        $"{inputEvent.Kind}{inputEvent.X}{inputEvent.Y}{inputEvent.Button}{inputEvent.Pressed}{surfaces}");
                 }
                 else
                 {
-                    _logger.LogDebug("Wayland input kind={Kind} x={X} y={Y} hit none button={Button} pressed={Pressed}",
-                        inputEvent.Kind, inputEvent.X, inputEvent.Y, inputEvent.Button, inputEvent.Pressed);
+                    _logger.LogDebugDeferred("Wayland input kind={Kind} x={X} y={Y} hit none button={Button} pressed={Pressed}",
+                        $"{inputEvent.Kind}{inputEvent.X}{inputEvent.Y}{inputEvent.Button}{inputEvent.Pressed}");
                 }
             }
         }
         else
         {
-            _logger.LogDebug("Wayland input kind={Kind} x={X} y={Y} button={Button} key={Key} pressed={Pressed}",
-                inputEvent.Kind, inputEvent.X, inputEvent.Y, inputEvent.Button, inputEvent.Key, inputEvent.Pressed);
+            _logger.LogDebugDeferred("Wayland input kind={Kind} x={X} y={Y} button={Button} key={Key} pressed={Pressed}",
+                $"{inputEvent.Kind}{inputEvent.X}{inputEvent.Y}{inputEvent.Button}{inputEvent.Key}{inputEvent.Pressed}");
         }
 
         switch (inputEvent.Kind)

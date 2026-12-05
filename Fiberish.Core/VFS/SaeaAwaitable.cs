@@ -32,17 +32,17 @@ internal sealed class SaeaOperation : SocketAsyncEventArgs, INotifyCompletion
         if (_task == null && _scheduler == null)
             throw new InvalidOperationException(
                 "SaeaOperation requires BeginWait to be called with a FiberTask before awaiting.");
-        Logger.LogTrace(
+        Logger.LogTraceDeferred(
             "[SaeaAwaitable] OnCompleted register: task={TaskId} scheduler={HasScheduler} isCompleted={IsCompleted} bytes={Bytes} error={Error}",
-            _task?.TID, _scheduler != null, _isCompleted, BytesTransferred, SocketError);
+            $"{_task?.TID}{_scheduler != null}{_isCompleted}{BytesTransferred}{SocketError}");
 
         var prev = Interlocked.CompareExchange(ref _continuation, continuation, null);
         _operationHandle?.TryInitialize(continuation);
         if (ReferenceEquals(prev, CompletedSentinel))
         {
-            Logger.LogTrace(
+            Logger.LogTraceDeferred(
                 "[SaeaAwaitable] OnCompleted saw CompletedSentinel, scheduling continuation immediately: task={TaskId}",
-                _task?.TID);
+                $"{_task?.TID}");
             _operationHandle?.TryComplete(_waitToken != null ? WakeReason.IO : null);
             return;
         }
@@ -51,14 +51,14 @@ internal sealed class SaeaOperation : SocketAsyncEventArgs, INotifyCompletion
         // arrived before BeginWait() was called — TOCTOU-safe.
         if (_enableSignalSafetyNet && _task != null && _waitToken != null)
         {
-            Logger.LogTrace("[SaeaAwaitable] Arming signal safety net: task={TaskId}", _task.TID);
+            Logger.LogTraceDeferred("[SaeaAwaitable] Arming signal safety net: task={TaskId}", $"{_task.TID}");
             _task.ArmInterruptingSignalSafetyNet(_waitToken, OnSignalSafetyNet);
         }
         else
         {
-            Logger.LogTrace(
+            Logger.LogTraceDeferred(
                 "[SaeaAwaitable] OnCompleted stored continuation (no token): task={TaskId}",
-                _task?.TID);
+                $"{_task?.TID}");
         }
     }
 
@@ -74,16 +74,16 @@ internal sealed class SaeaOperation : SocketAsyncEventArgs, INotifyCompletion
     private void OnCompletedEvent(object? sender, SocketAsyncEventArgs e)
     {
         _isCompleted = true;
-        Logger.LogTrace(
+        Logger.LogTraceDeferred(
             "[SaeaAwaitable] Completed callback: bytes={Bytes} error={Error} socketFlags=0x{Flags:X} remote={Remote}",
-            BytesTransferred, SocketError, (int)SocketFlags, RemoteEndPoint?.ToString());
+            $"{BytesTransferred}{SocketError}{(int)SocketFlags}{RemoteEndPoint?.ToString()}");
         var c = Interlocked.Exchange(ref _continuation, CompletedSentinel);
         if (c != null && !ReferenceEquals(c, CompletedSentinel))
             _operationHandle?.TryComplete(_waitToken != null ? WakeReason.IO : null);
         else
-            Logger.LogTrace(
+            Logger.LogTraceDeferred(
                 "[SaeaAwaitable] Completed without continuation yet (or already consumed): hasContinuation={HasCont}",
-                c != null);
+                $"{c != null}");
     }
 
     /// <summary>

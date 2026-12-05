@@ -26,7 +26,7 @@ To verify the render node on macOS, build the framework with `bash scripts/apple
 rootfs=$(mktemp -d)
 zig cc -target aarch64-linux-musl -static -O2 tests/vulkan/venus-uapi-probe.c -o "$rootfs/probe"
 renderer="$PWD/PodishApp/artifacts/venus/vulkan/macosx/PodishVenus.framework/PodishVenus"
-dotnet Podish.Cli/bin/Debug/net11.0/Podish.Cli.dll run --rm --rootfs "$rootfs" \
+dotnet Podish.Cli/bin/Debug/net12.0/Podish.Cli.dll run --rm --rootfs "$rootfs" \
     --venus-renderer "$renderer" --kmsdrm-devices-only /probe --kms --direct
 ```
 

@@ -32,13 +32,13 @@ internal sealed class WaylandApplicationIcons(SyscallManager syscalls, ILogger l
             result ??= FindIcon(name);
             if (result == null && shortName != name)
                 result = FindIcon(shortName);
-            logger.LogDebug("Wayland application icon app_id={AppId} icon={Icon} loaded={Loaded}",
-                appId, icon ?? name, result != null);
+            logger.LogDebugDeferred("Wayland application icon app_id={AppId} icon={Icon} loaded={Loaded}",
+                $"{appId}{icon ?? name}{result != null}");
             return result;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            logger.LogDebug(ex, "Could not read the guest icon for {AppId}", appId);
+            logger.LogDebugDeferred(ex, "Could not read the guest icon for {AppId}", $"{appId}");
             return null;
         }
     }
