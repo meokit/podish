@@ -72,14 +72,15 @@ internal sealed class DirectVulkanPhysicalProfile
         if (NativeLineOne) ClampUnitRange(748);
         // The compute profile validates only these reviewed local shapes;
         // no larger native size or invocation count is exposed.
-        Clamp(512, DirectVulkanWorkgroupArrayState.ByteCap); // maxComputeSharedMemorySize
         uint nativeInvocations = U32(properties, 528), nativeX = U32(properties, 532),
             nativeY = U32(properties, 536), nativeZ = U32(properties, 540);
         bool lineCompute = new DirectVulkanComputeWorkgroup(8, 1, 1).FitsNative(nativeInvocations, nativeX, nativeY, nativeZ);
         bool tileCompute = new DirectVulkanComputeWorkgroup(4, 4, 1).FitsNative(nativeInvocations, nativeX, nativeY, nativeZ);
-        Clamp(528, tileCompute ? 16u : lineCompute ? 8u : 1u); // maxComputeWorkGroupInvocations
-        Clamp(532, lineCompute ? 8u : tileCompute ? 4u : 1u); // maxComputeWorkGroupSize[0]
-        Clamp(536, tileCompute ? 4u : 1u); Clamp(540, 1);
+        bool wideCompute = new DirectVulkanComputeWorkgroup(16, 8, 1).FitsNative(nativeInvocations, nativeX, nativeY, nativeZ);
+        Clamp(512, wideCompute ? DirectVulkanWorkgroupArrayState.WideByteCap : DirectVulkanWorkgroupArrayState.SmallByteCap);
+        Clamp(528, wideCompute ? 128u : tileCompute ? 16u : lineCompute ? 8u : 1u); // maxComputeWorkGroupInvocations
+        Clamp(532, wideCompute ? 16u : lineCompute ? 8u : tileCompute ? 4u : 1u); // maxComputeWorkGroupSize[0]
+        Clamp(536, wideCompute ? 8u : tileCompute ? 4u : 1u); Clamp(540, 1);
         Clamp(572, 1); // maxViewports
         FramebufferLayers = Clamp(668, ArrayLayers); // ordinary framebuffer layers (not multiview view count)
         ColorAttachments = Math.Min(ColorAttachmentCap, Math.Min(U32(properties, 688), Math.Min(U32(properties, 500), U32(properties, 508))));

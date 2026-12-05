@@ -21,6 +21,21 @@ public sealed class DirectVulkanComputeDomainTests
     }
 
     [Fact]
+    public void WideWorkgroupUsesReviewedArrayAndDispatchDomainOnly()
+    {
+        var wide = new DirectVulkanComputeWorkgroup(16, 8, 1);
+        Assert.True(wide.FitsNative(128, 16, 8, 1));
+        Assert.False(wide.FitsNative(64, 16, 8, 1));
+        Assert.False(wide.FitsNative(128, 16, 4, 1));
+        var domain = new DirectVulkanComputeDomain(wide, [new(new(true, 1, 32), 256)]);
+        Assert.True(domain.Allows(2, 1, 1));
+        Assert.False(domain.Allows(1, 2, 1)); // 256 invocations, but indices exceed the array
+        Assert.False(domain.Allows(3, 1, 1)); // total cap
+        Assert.False((domain with { HasImages = true }).Allows(1, 1, 1)); // old image cap
+        Assert.False((domain with { Workgroup = new(4, 4, 1) }).Allows(2, 3, 1)); // small shape cap
+    }
+
+    [Fact]
     public void FlattenedGridUsesActualWidthHeightAndAllArrayLengths()
     {
         var domain = new DirectVulkanComputeDomain(new(4, 4, 1), [new(new(true, 1, 8), 64)]);

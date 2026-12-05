@@ -97,8 +97,8 @@ LIMITS = [
     ('limits.maxBoundDescriptorSets', 4, 4, 'Query + CreateLayout'),
     ('limits.maxDescriptorSetUniformBuffersDynamic', 8, 8, 'PhysicalProfile.DynamicUniforms / ordered offset snapshots'),
     ('limits.maxDescriptorSetStorageBuffersDynamic', 4, 4, 'PhysicalProfile.DynamicStorages / typed compute readback'),
-    ('limits.maxComputeSharedMemorySize', 16384, 128, 'native uniform workgroup barriers and fixed shared arrays'),
-    ('limits.maxComputeWorkGroupInvocations', 128, 16, 'ComputeDomain / native 8x1 and 4x4 workgroups'),
+    ('limits.maxComputeSharedMemorySize', 16384, 1024, 'native 16x8 shared arrays and uniform workgroup barriers'),
+    ('limits.maxComputeWorkGroupInvocations', 128, 128, 'ComputeDomain / native 16x8 workgroup; other shapes remain restricted'),
     ('limits.maxVertexInputAttributes', 16, 4, 'typed float vector inputs, native SFLOAT/normalized fetch'),
     ('limits.maxVertexInputBindings', 16, 4, 'per-binding vertex/instance owner and range validation'),
     ('limits.maxVertexInputAttributeOffset', 2047, 248, 'bounded aligned native attribute offset'),
@@ -186,10 +186,10 @@ def render():
         'pointSizeRange': '1, 1: native unit point size, largePoints disabled',
         'lineWidthRange': '1, 1: native unit line width, wideLines disabled',
         'strictLines': 'native non-strict line behavior retained; unit line pixel domain verified',
-        'maxComputeWorkGroupSize': 'reviewed 8,4,1 caps; only 1x1, 8x1 and 4x4 shapes',
+        'maxComputeWorkGroupSize': 'reviewed 16,8,1 caps; only 1x1, 8x1, 4x4 and 16x8 shapes',
         'maxPerStageDescriptorStorageImages': 'BLOCKER: reviewed scalar compute RGBA8 storage images; broader shader/format/count domain unverified',
         'maxDescriptorSetStorageImages': 'BLOCKER: native typed compute descriptor layouts; complete capacity/consumption domain unverified',
-        'maxComputeWorkGroupCount': 'BLOCKER: direct dispatch proven for bounded 64-invocation grids; native limit retained for legacy singleton DispatchBase',
+        'maxComputeWorkGroupCount': 'BLOCKER: direct dispatch bounded to 64 invocations for old profiles and 256 for 16x8; native limit retained for legacy singleton DispatchBase',
     }
     for member in VULKAN_INVENTORY['structures']['VkPhysicalDeviceLimits']['members']:
         field = member['name']

@@ -45,11 +45,16 @@ public sealed class DirectVulkanWorkgroupMemoryTests
     {
         var line = new DirectVulkanComputeWorkgroup(8, 1, 1);
         var tile = new DirectVulkanComputeWorkgroup(4, 4, 1);
+        var wide = new DirectVulkanComputeWorkgroup(16, 8, 1);
         Assert.True(DirectVulkanWorkgroupArrayState.IsLaneIndex(line, new(false, 1, 0)));
         Assert.True(DirectVulkanWorkgroupArrayState.IsLaneIndex(tile, new(false, 1, 4)));
         Assert.False(DirectVulkanWorkgroupArrayState.IsLaneIndex(tile, new(false, 1, 0)));
         Assert.False(DirectVulkanWorkgroupArrayState.IsLaneIndex(tile, new(false, 1, 8)));
         Assert.False(DirectVulkanWorkgroupArrayState.IsLaneIndex(line, new(true, 1, 0)));
         Assert.False(DirectVulkanWorkgroupArrayState.IsLaneIndex(line, new(false, 0, 0)));
+        Assert.True(DirectVulkanWorkgroupArrayState.IsLaneIndex(wide, new(false, 1, 16)));
+        Assert.False(DirectVulkanWorkgroupArrayState.IsLaneIndex(wide, new(false, 1, 8)));
+        Assert.Equal(128u, DirectVulkanWorkgroupArrayState.ByteCap(tile));
+        Assert.Equal(1024u, DirectVulkanWorkgroupArrayState.ByteCap(wide));
     }
 }

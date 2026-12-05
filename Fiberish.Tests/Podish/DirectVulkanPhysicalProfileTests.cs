@@ -98,6 +98,8 @@ public sealed class DirectVulkanPhysicalProfileTests
     [InlineData(1024u, 1024u, 2u, 8u, 8u, 1u)]
     [InlineData(1024u, 4u, 4u, 16u, 4u, 4u)]
     [InlineData(4u, 1024u, 1024u, 1u, 1u, 1u)]
+    [InlineData(1024u, 1024u, 1024u, 128u, 16u, 8u)]
+    [InlineData(64u, 1024u, 1024u, 16u, 8u, 4u)]
     public void ComputeLocalSizeCapsRemainBoundedByNativeProperties(
         uint nativeInvocations, uint nativeX, uint nativeY, uint invocations, uint x, uint y)
     {
@@ -113,13 +115,16 @@ public sealed class DirectVulkanPhysicalProfileTests
     }
 
     [Theory]
-    [InlineData(64u, 64u)]
-    [InlineData(32768u, 128u)]
-    public void SharedComputeMemoryCapIntersectsNativeLimit(uint native, uint expected)
+    [InlineData(64u, false, 64u)]
+    [InlineData(32768u, false, 128u)]
+    [InlineData(512u, true, 512u)]
+    [InlineData(32768u, true, 1024u)]
+    public void SharedComputeMemoryCapIntersectsNativeLimit(uint native, bool wide, uint expected)
     {
         var original = Profile();
         var props = original.NativeProperties.ToArray();
         Put(props, 512, native);
+        if (wide) { Put(props, 528, 128); Put(props, 532, 16); Put(props, 536, 8); Put(props, 540, 1); }
         Assert.True(DirectVulkanPhysicalProfile.TryCreate(props, original.NativeMemoryProperties, 1024, 1UL << 30, out var profile));
         Assert.Equal(expected, Get(profile.GuestProperties, 512));
         Assert.Equal(native, Get(profile.NativeProperties, 512));

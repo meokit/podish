@@ -1861,3 +1861,36 @@ lanes), old untouched content, input and guards are checked. The
 direct and reflection tests reject oversized/data-dependent bounds,
 nonunit steps, extra counter mutation and an invocation index that
 changes across the backedge.
+
+### Native 16x8 compute and 1 KiB workgroup memory
+
+A distinct reviewed 16x8x1 shape is now gated on actual native workgroup
+dimensions and 128 local invocations. Its buffer-only dispatch cap is
+256 invocations, and explicit stride-four scalar32 storage arrays may
+have at most 256 elements in a 1024-byte reviewed block. The exact
+typed array extent, reflected index proof, actual grid and resource
+ownership checks still apply. Expanded aggregate bounds are used only
+for proven storage/shared access pointers, not arbitrary private
+array indexing. The previous smaller shapes keep the 64-invocation,
+256-byte block and 128-byte shared domains; storage images still
+use the old 64-invocation domain. For 16x8, two fixed 128-cell shared
+arrays now fit the reviewed 1024-byte limit. The same native
+workgroup barrier and phase proof applies. All native shape and
+shared memory limits are intersected with these reviewed caps.
+
+The genuine 16x8 shader uses two workgroups along X, 256 elements,
+and a flattened 32-wide global index. A second shader uses two
+128-element shared arrays (1 KiB), two uniform barriers, and reads
+the first/last lanes of each group's array to produce interdependent
+results. All 256 outputs, inputs and guards are checked. Direct
+tests reject excess declaration sizes, large arrays on the old
+small shape, too much shared memory, truncated descriptors, aliased
+writes and a 1x2 grid whose 256 invocations would nevertheless
+exceed the 32-stride resource range. No allocation or staging budget
+increase; this is a small shader-semantic/resource extent test.
+
+The numeric local-invocation cap reaches the core minimum on this
+host, not the complete core compute requirements. Only the reviewed
+shapes are supported; maxComputeWorkGroupSize/Count, shared memory,
+general control flow, descriptors and other mandatory semantics
+remain blockers. Core version and PGR1 ABI remain unchanged.

@@ -550,7 +550,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         {
             var t = _types[id]; count = 0; element = t.A;
             return MultiCompute && t.Kind == Op.TypeArray && (Int32(t.A) || Float32(t.A)) &&
-                ArrayLength(t, out count) && count == _localSize.X * _localSize.Y * _localSize.Z;
+                _constants.TryGetValue(t.B, out count) && count == _localSize.X * _localSize.Y * _localSize.Z;
         }
 
         private bool WorkgroupAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
@@ -812,10 +812,16 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             {
                                 if (!_constants.TryGetValue(w[i], out uint element) || element >= descriptors) return false;
                             }
-                            else if (!ArrayLength(t, out uint count) ||
-                                !BoundedIndex(w[i], count) && !(i == w.Length - 1 &&
-                                    (_resourcePointers.TryGetValue(w[2], out var resource) && resource.Index != null ||
-                                     _sharedPointers.TryGetValue(w[2], out var shared) && shared.Lane))) return false;
+                            else
+                            {
+                                bool resourceIndex = i == w.Length - 1 &&
+                                    _resourcePointers.TryGetValue(w[2], out var resource) && resource.Index != null;
+                                bool sharedPointer = _sharedPointers.TryGetValue(w[2], out var shared) && i == w.Length - 1;
+                                if (!(ArrayLength(t, out uint count) ||
+                                      resourceIndex && ComputeArray(pointee, out count) ||
+                                      sharedPointer && SharedArrayType(pointee, out count, out _)) ||
+                                    !BoundedIndex(w[i], count) && !resourceIndex && !(sharedPointer && shared.Lane)) return false;
+                            }
                             pointee = t.A; break;
                         case Op.TypeVector: case Op.TypeMatrix:
                             if (!BoundedIndex(w[i], t.B)) return false;
@@ -965,7 +971,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (w[3] == Workgroup)
                     {
                         if (w.Length != 4 || _insideFunction || !SharedArrayType(_types[typeId].A, out uint count, out _) ||
-                            count * 4 > DirectVulkanWorkgroupArrayState.ByteCap - _sharedBytes) return false;
+                            count * 4 > DirectVulkanWorkgroupArrayState.ByteCap(_localSize) - _sharedBytes) return false;
                         _sharedBytes += count * 4;
                         _sharedArrays.Add(resultId, new());
                     }
@@ -1090,7 +1096,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             count = 0;
             var t = _types[id];
             return MultiCompute && t.Kind == Op.TypeArray && (Int32(t.A) || Float32(t.A)) &&
-                _arrayStrides.GetValueOrDefault(id) == 4 && ArrayLength(t, out count);
+                _arrayStrides.GetValueOrDefault(id) == 4 && _constants.TryGetValue(t.B, out count) &&
+                count > 0 && count <= _localSize.DispatchCap;
         }
         private bool ArrayLength(Type t, out uint count) => _constants.TryGetValue(t.B, out count) && count is > 0 and <= 64;
         // Bound aggregate storage without implementing arbitrary recursive type
@@ -1106,7 +1113,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 int column = SimpleBytes(t.A);
                 return column > 0 ? column * (int)t.B : 0;
             }
-            if (t.Kind == Op.TypeArray && (Scalar(t.A) || _types[t.A].Kind == Op.TypeVector) && ArrayLength(t, out uint count))
+            if (t.Kind == Op.TypeArray && (Scalar(t.A) || _types[t.A].Kind == Op.TypeVector) &&
+                (ArrayLength(t, out uint count) || ComputeArray(id, out count) || SharedArrayType(id, out count, out _)))
             {
                 int element = SimpleBytes(t.A);
                 return element > 0 ? element * (int)count : 0;
@@ -1327,6 +1335,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         !_descriptorSets.TryGetValue(id, out uint set) || set >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
                         !_bindings.TryGetValue(id, out uint binding) || binding >= 32 || declaredBindings.Count >= 8 || !declaredBindings.Add((set, binding))) return null;
                     uint required = 0;
+                    uint blockLimit = writable && _localSize.Wide && block.Members.Any(member => ComputeArray(member, out uint elements) && elements > 64)
+                        ? 1024u : 256u;
                     bool robustEligible = true;
                     var lengths = new uint[block.Members.Length];
                     var offsets = new uint[block.Members.Length];
@@ -1334,7 +1344,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     {
                         uint length = MemberBytes(blockId, member, block.Members[member], writable, false);
                         if (!_offsets.TryGetValue((blockId, member), out uint offset) ||
-                            !MemberOffset(block.Members[member], offset, length, 256)) return null;
+                            !MemberOffset(block.Members[member], offset, length, blockLimit)) return null;
                         lengths[member] = length; offsets[member] = offset;
                         robustEligible &= length == 16 && (offset & 15) == 0 && !ComputeArray(block.Members[member], out _);
                         required = Math.Max(required, offset + length);

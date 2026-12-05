@@ -28,8 +28,10 @@ internal readonly record struct DirectVulkanComputeIndex(bool Global, uint X, ui
 
 internal readonly record struct DirectVulkanComputeWorkgroup(uint X, uint Y, uint Z)
 {
-    internal const uint InvocationsCap = 64, GroupAxisCap = 8;
-    internal bool Reviewed => (X, Y, Z) is (1, 1, 1) or (8, 1, 1) or (4, 4, 1);
+    internal const uint SmallInvocationsCap = 64, InvocationsCap = 256, GroupAxisCap = 8;
+    internal bool Wide => (X, Y, Z) == (16u, 8u, 1u);
+    internal bool Reviewed => (X, Y, Z) is (1, 1, 1) or (8, 1, 1) or (4, 4, 1) || Wide;
+    internal uint DispatchCap => Wide ? InvocationsCap : SmallInvocationsCap;
     internal bool Multi => X != 1 || Y != 1 || Z != 1;
     internal bool FitsNative(uint invocations, uint x, uint y, uint z) =>
         Reviewed && X <= x && Y <= y && Z <= z && X * Y * Z <= invocations;
@@ -60,7 +62,7 @@ internal sealed record DirectVulkanComputeDomain(DirectVulkanComputeWorkgroup Wo
         if (!Multi) return x == 1 && y == 1;
         if (Arrays.Length == 0 && !HasImages || x > DirectVulkanComputeWorkgroup.GroupAxisCap || y > DirectVulkanComputeWorkgroup.GroupAxisCap) return false;
         uint width = Workgroup.X * x, height = Workgroup.Y * y;
-        if (width * height > DirectVulkanComputeWorkgroup.InvocationsCap) return false;
+        if (width * height > (HasImages ? DirectVulkanComputeWorkgroup.SmallInvocationsCap : Workgroup.DispatchCap)) return false;
         foreach (var array in Arrays)
             if (!array.Allows(width, height, x, y)) return false;
         return true;

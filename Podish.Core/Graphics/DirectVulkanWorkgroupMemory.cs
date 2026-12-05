@@ -5,7 +5,8 @@ namespace Podish.Core.Graphics;
 // barriers separate these phases; a memory-only barrier is insufficient.
 internal sealed class DirectVulkanWorkgroupArrayState
 {
-    internal const uint ByteCap = 128;
+    internal const uint SmallByteCap = 128, WideByteCap = 1024;
+    internal static uint ByteCap(DirectVulkanComputeWorkgroup local) => local.Wide ? WideByteCap : SmallByteCap;
     internal const int BarrierCap = 4;
     internal bool Defined { get; private set; }
     internal bool ReadThisPhase { get; private set; }

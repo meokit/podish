@@ -10,6 +10,43 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsWideWorkgroupStorageAndSharedCaps()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("ComputeWideShaderFixtures")!);
+        int accepted = 0;
+        foreach (Match m in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(m.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(w => Convert.ToUInt32(w.Groups[1].Value, 16)).ToArray();
+            string name = m.Groups[1].Value;
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (name.Contains("unsafe"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            accepted++;
+            Assert.Equal(new DirectVulkanComputeWorkgroup(16, 8, 1), shader!.ComputeDomain!.Workgroup);
+            Assert.True(shader.ComputeDomain.Allows(2, 1, 1));
+            Assert.False(shader.ComputeDomain.Allows(1, 2, 1));
+            Assert.Equal(name.Contains("shared") ? 1024u : 0u, shader.SharedBytes);
+            Assert.All(shader.Storages, s =>
+            {
+                Assert.Equal(1024u, s.MinimumBytes);
+                Assert.False(s.RobustEligible);
+                Assert.Equal(1024u, Assert.Single(s.Accesses).Length);
+            });
+        }
+        Assert.Equal(2, accepted);
+    }
+
+    [Fact]
     public void PinnedValidatorAcceptsConstantLoopsAndRejectsUnprovedTerminationOrIndex()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
