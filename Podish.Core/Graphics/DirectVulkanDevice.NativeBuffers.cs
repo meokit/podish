@@ -168,9 +168,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (U32(anb, 0) != NativeBufferType || (U32(anb, 32) & 0x4000u) != 0) return InitializationFailed;
         if (render)
         {
-            // GPU texture consumption/render target only. Protected and
-            // arbitrary producer flags are not in this profile.
-            if ((U64(anb, 40) & ~0x100UL) != 0 || (U64(anb, 48) & ~0x200UL) != 0)
+            // The real Android allocator/mapper may preserve read-only
+            // CPU consumer usage (AHardwareBuffer/AImageReader). Validate
+            // the exact Android gralloc0 -> gralloc1 conversion. CPU
+            // writes, protected and unknown usages remain unsupported;
+            // this grants no CPU relay or externally writable preservation.
+            uint legacy = U32(anb, 32), cpuRead = legacy & 3u;
+            if ((legacy & ~0x303u) != 0 || (legacy & 0x200u) == 0 || cpuRead == 1)
+                return FeatureNotPresent;
+            ulong convertedRead = cpuRead == 3 ? 6u : cpuRead;
+            if (U64(anb, 40) != ((legacy & 0x100u) | convertedRead) ||
+                U64(anb, 48) != ((legacy & 0x200u) | convertedRead))
                 return FeatureNotPresent;
         }
         // Android 13 stock CreateSwapchainKHR always appends this struct,
