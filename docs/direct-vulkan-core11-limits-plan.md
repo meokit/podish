@@ -1270,3 +1270,26 @@ intermediate nonlinear sRGB channels (one-byte quantization tolerance).
 Every format checks 288 foreground and 736 background pixels. Token,
 stock SMP and four concurrent 1.1-ceiling HAL lifetimes pass, along with
 the pure block-size/alignment tests.
+
+### EAC R11 and R11G11 UNORM/SNORM
+
+Four EAC formats complete the ten-format ETC2/EAC individual-format
+sampling inventory. R11 uses 4x4/8-byte blocks; RG11 uses 4x4/16-byte
+blocks with the R block preceding G. Both signed and unsigned formats
+retain exact native view format and use the same checked block footprint,
+upload/readback and authoritative per-cell image state.
+
+The fixture uses base codewords, table 0 and multiplier 1 to produce five
+distinct legal 11-bit values per format. Its independently calculated
+oracle also checks default G/B/A components for R11 and B/A for RG11.
+For SNORM a real validated fragment shader maps signed R/G to [0,1]
+before conversion into the UNORM render target, distinguishing negative,
+zero-near and positive values rather than losing the sign to clamping.
+Each format verifies the five raw compressed blocks and all 288
+foreground pixels plus 736 background pixels using legacy base copy
+and KHR Copy2 edge mip. Token, stock SMP, native 1.1 ceiling four
+concurrent HAL lifetimes pass.
+
+The complete feature bit remains disabled: individual sampled formats
+are supported, but compressed blit-source and the whole standard
+textureCompressionETC2 requirement have not been implemented/verified.

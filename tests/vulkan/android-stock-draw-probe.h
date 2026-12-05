@@ -5,6 +5,7 @@
 #include "shaders/array-sample-spirv.h"
 #include "shaders/compressed-fixtures.h"
 #include "shaders/cube-sample-spirv.h"
+#include "shaders/eac-signed-edge-spirv.h"
 #include "shaders/etc2-edge-spirv.h"
 #include "shaders/instanced-mesh-spirv.h"
 #include "shaders/interpolation-spirv.h"
@@ -1197,8 +1198,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = address_sample_frag;
     }
     if (compressedTexture) {
-        sm.codeSize = sizeof(etc2_edge_frag);
-        sm.pCode = etc2_edge_frag;
+        sm.codeSize = compressed->signedChannels ? sizeof(eac_signed_edge_frag) : sizeof(etc2_edge_frag);
+        sm.pCode = compressed->signedChannels ? eac_signed_edge_frag : etc2_edge_frag;
     }
     if (varying) {
         sm.codeSize = uvTexture ? sizeof(varying_texture_frag) : sizeof(varying_color_frag);

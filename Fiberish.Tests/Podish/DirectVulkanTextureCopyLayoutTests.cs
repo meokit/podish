@@ -39,6 +39,10 @@ public sealed class DirectVulkanTextureCopyLayoutTests
     [InlineData(150u, 4u, 8u)]
     [InlineData(151u, 4u, 16u)]
     [InlineData(152u, 4u, 16u)]
+    [InlineData(153u, 4u, 8u)]
+    [InlineData(154u, 4u, 8u)]
+    [InlineData(155u, 4u, 16u)]
+    [InlineData(156u, 4u, 16u)]
     public void ReviewedCompressedFormatExactBlockSizes(uint format, uint side, uint bytes)
     {
         Assert.True(DirectVulkanTextureCopyLayout.TryLayout(format, out var layout));

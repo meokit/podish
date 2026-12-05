@@ -175,7 +175,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         CHECK(image.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
         input.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
-    for (VkFormat compressed = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK; compressed <= VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK;
+    for (VkFormat compressed = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK; compressed <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK;
          compressed++) {
         input.format = compressed;
         CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
