@@ -14,12 +14,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxImages = 8, MaxImageSide = 1024, FormatNotSupported = -11;
     private const uint MaxImageArrayLayers = 6;
 
-    private sealed class Image(ulong handle, uint width, uint height, uint usage, uint tiling, MemoryRequirements requirements, uint samples, uint format, uint layers = 1)
+    private sealed class Image(ulong handle, uint width, uint height, uint usage, uint tiling, MemoryRequirements requirements, uint samples, uint format, uint layers = 1, DedicatedRequirements dedicated = default)
     {
         internal readonly ulong Handle = handle;
         internal readonly uint Width = width, Height = height, Usage = usage, Tiling = tiling, Samples = samples, Format = format, Layers = layers;
         internal uint Aspect => Format == DepthStencil ? 6u : 1u;
         internal readonly MemoryRequirements Requirements = requirements;
+        internal readonly DedicatedRequirements Dedicated = dedicated;
         internal ulong MemoryToken;
         internal ImportedImage? Imported;
         internal bool Bound => MemoryToken != 0 || Imported != null;
@@ -231,8 +232,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (native == 0) return InitializationFailed;
         try
         {
-            MemoryRequirements req = default;
-            ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)d.ImageRequirements)(d.Handle, native, &req);
+            if (!QueryDedicatedRequirements(d, native, true, out var req, out var dedicated) ||
+                dedicated.Required && (d.Extensions & GuestExtension.DedicatedAllocation) == 0)
+                return FormatNotSupported;
             uint types = 0;
             for (int i = 0; i < d.MemoryTypes.Length; i++)
                 if ((d.MemoryTypes[i].Flags & ~0xfu) == 0 ||
@@ -241,7 +243,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             req.TypeBits &= types;
             if (req.Size == 0 || req.Size > MaxAllocationBytes || !IsPowerOfTwo(req.Alignment) || req.TypeBits == 0)
                 return FormatNotSupported;
-            d.Images.Add(token, new Image(native, width, height, usage, tiling, req, samples, format, layers));
+            d.Images.Add(token, new Image(native, width, height, usage, tiling, req, samples, format, layers, dedicated));
             WriteToken(task, output, token);
             native = 0;
             return Success;
@@ -280,6 +282,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         image = null!; memory = null!;
         if (offset != 0 || PendingMemory(d, memoryToken) || !d.Images.TryGetValue(token, out image!) || image.Bound ||
             !d.Allocations.TryGetValue(memoryToken, out memory!) || memory.Map != null ||
+            !DedicatedBinding(memory, token, offset, image.Dedicated) ||
             (image.Requirements.TypeBits & (1u << (int)memory.Type)) == 0 || image.Requirements.Size > memory.Size)
             return false;
         foreach (var other in d.Buffers.Values) if (other.MemoryToken == memoryToken) return false;

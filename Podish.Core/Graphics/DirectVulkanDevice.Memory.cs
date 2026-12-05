@@ -29,6 +29,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private struct MemoryAllocateInfo
     {
         [FieldOffset(0)] public uint SType;
+        [FieldOffset(8)] public void* Next;
         [FieldOffset(16)] public ulong Size;
         [FieldOffset(24)] public uint TypeIndex;
     }
@@ -42,19 +43,20 @@ internal sealed unsafe partial class DirectVulkanDevice
         [FieldOffset(32)] public ulong Size;
     }
 
-    private sealed class Buffer(ulong handle, ulong size, uint usage, MemoryRequirements requirements)
+    private sealed class Buffer(ulong handle, ulong size, uint usage, MemoryRequirements requirements, DedicatedRequirements dedicated = default)
     {
         internal readonly ulong Handle = handle, Size = size;
         internal readonly uint Usage = usage;
         internal readonly MemoryRequirements Requirements = requirements;
+        internal readonly DedicatedRequirements Dedicated = dedicated;
         internal ulong MemoryToken, MemoryOffset;
     }
 
     private readonly record struct MemoryType(uint Flags, ulong HeapSize);
 
-    private sealed class Allocation(ulong handle, ulong size, uint type, uint flags)
+    private sealed class Allocation(ulong handle, ulong size, uint type, uint flags, ulong dedicatedToken = 0)
     {
-        internal readonly ulong Handle = handle, Size = size;
+        internal readonly ulong Handle = handle, Size = size, DedicatedToken = dedicatedToken;
         internal readonly uint Type = type, Flags = flags;
         internal Mapping? Map;
         internal bool ImageOnly;
@@ -220,7 +222,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, info, bytes);
         ulong size = U64(bytes, 16);
         uint type = U32(bytes, 24);
-        if (U32(bytes, 0) != 5 || U64(bytes, 8) != 0 || size == 0 || type >= d.MemoryTypes.Length)
+        if (U32(bytes, 0) != 5 || size == 0 || type >= d.MemoryTypes.Length)
             return InitializationFailed;
         var properties = d.MemoryTypes[type];
         // Lazy DEVICE_LOCAL memory is a genuine Vulkan allocation type,
@@ -231,18 +233,28 @@ internal sealed unsafe partial class DirectVulkanDevice
             size > MaxDeviceMemoryBytes - d.MemoryBytes || size > MaxContainerMemoryBytes - _liveMemoryBytes)
             return OutOfDeviceMemory;
 
+        Span<byte> dedicated = stackalloc byte[32];
+        ulong dedicatedToken = 0;
+        bool imageOnly = false;
+        if (U64(bytes, 8) != 0 && !ReadDedicatedAllocation(d, task, U64(bytes, 8), size, type, dedicated, out dedicatedToken, out imageOnly))
+            return InitializationFailed;
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token);
         var ci = new MemoryAllocateInfo { SType = 5, Size = size, TypeIndex = type };
         ulong handle = 0;
-        int rc = ((delegate* unmanaged<nint, MemoryAllocateInfo*, void*, ulong*, int>)d.AllocateMemory)
-            (d.Handle, &ci, null, &handle);
+        int rc;
+        fixed (byte* node = dedicated)
+        {
+            ci.Next = dedicatedToken != 0 ? node : null;
+            rc = ((delegate* unmanaged<nint, MemoryAllocateInfo*, void*, ulong*, int>)d.AllocateMemory)
+                (d.Handle, &ci, null, &handle);
+        }
         if (rc != Success) return rc;
         if (handle == 0) return InitializationFailed;
         Allocation? allocation = null;
         try
         {
-            allocation = new Allocation(handle, size, type, properties.Flags);
+            allocation = new Allocation(handle, size, type, properties.Flags, dedicatedToken) { ImageOnly = imageOnly };
             d.Allocations.Add(token, allocation);
             d.MemoryBytes += size;
             _liveMemoryBytes += size;
@@ -265,6 +277,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         memory = null!;
         if (!d.Buffers.TryGetValue(bufferToken, out buffer!) || buffer.MemoryToken != 0 || PendingMemory(d, memoryToken) ||
             !d.Allocations.TryGetValue(memoryToken, out memory!) || memory.ImageOnly) return false;
+        if (!DedicatedBinding(memory, bufferToken, offset, buffer.Dedicated)) return false;
         var requirements = buffer.Requirements;
         if ((requirements.TypeBits & (1u << (int)memory.Type)) == 0 ||
             (offset & (requirements.Alignment - 1)) != 0 || !Contains(memory.Size, offset, requirements.Size))

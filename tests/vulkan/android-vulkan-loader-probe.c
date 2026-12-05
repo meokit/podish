@@ -238,8 +238,9 @@ int main(void) {
                                   "VK_KHR_multiview",
                                   "VK_KHR_create_renderpass2",
                                   "VK_KHR_depth_stencil_resolve",
-                                  "VK_KHR_dynamic_rendering"};
-    dci.enabledExtensionCount = 14;
+                                  "VK_KHR_dynamic_rendering",
+                                  "VK_KHR_dedicated_allocation"};
+    dci.enabledExtensionCount = 15;
     dci.ppEnabledExtensionNames = promotedExts;
     VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = VK_TRUE};

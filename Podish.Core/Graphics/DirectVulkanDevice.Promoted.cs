@@ -10,6 +10,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static readonly ExtensionDefinition[] GuestExtensions =
     [
         new(GuestExtension.Properties2, "VK_KHR_get_physical_device_properties2\0"u8.ToArray(), 2),
+        new(GuestExtension.DedicatedAllocation, "VK_KHR_dedicated_allocation\0"u8.ToArray(), 3),
         new(GuestExtension.Requirements2, "VK_KHR_get_memory_requirements2\0"u8.ToArray(), 1),
         new(GuestExtension.BindMemory2, "VK_KHR_bind_memory2\0"u8.ToArray(), 1),
         new(GuestExtension.MapMemory2, "VK_KHR_map_memory2\0"u8.ToArray(), 1),
@@ -352,10 +353,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!ReadPromotedInput(task, f[2], type, input)) return InitializationFailed;
         ulong token = U64(input, 16);
         MemoryRequirements requirements;
+        DedicatedRequirements dedicated;
+        bool imported = false;
         if (op == DirectVulkanOperation.GetBufferMemoryRequirements2)
         {
             if (!d.Buffers.TryGetValue(token, out var buffer)) return InitializationFailed;
-            requirements = buffer.Requirements;
+            requirements = buffer.Requirements; dedicated = buffer.Dedicated;
         }
         else
         {
@@ -365,9 +368,18 @@ internal sealed unsafe partial class DirectVulkanDevice
                 WriteCount(task, f[3], 0); // all accepted images are non-sparse
                 return Success;
             }
-            requirements = image.Requirements;
+            requirements = image.Requirements; dedicated = image.Dedicated; imported = image.Imported != null;
         }
-        if (!PlainPromotedOutput(task, f[3], DirectVulkanStruct.MemoryRequirements2)) return InitializationFailed;
+        if (!ReadPromotedOutput(task, f[3], DirectVulkanStruct.MemoryRequirements2, out ulong next)) return InitializationFailed;
+        if (next != 0)
+        {
+            if ((d.Extensions & GuestExtension.DedicatedAllocation) == 0 || imported || Overlap(next, 24, f[3], 40) ||
+                !PlainPromotedOutput(task, next, DirectVulkanStruct.MemoryDedicatedRequirements)) return InitializationFailed;
+            Span<byte> flags = stackalloc byte[8];
+            Put32(flags, 0, dedicated.Preferred ? 1u : 0u);
+            Put32(flags, 4, dedicated.Required ? 1u : 0u);
+            Write(task, GuestOffset(next, 16), flags);
+        }
         Span<byte> data = stackalloc byte[24]; data.Clear();
         Put64(data, 0, requirements.Size); Put64(data, 8, requirements.Alignment); Put32(data, 16, requirements.TypeBits);
         Write(task, GuestOffset(f[3], 16), data);

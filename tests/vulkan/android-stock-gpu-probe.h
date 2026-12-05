@@ -130,8 +130,12 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
 #ifdef PODISH_VK_STOCK_PROMOTED
         VkBufferMemoryRequirementsInfo2 ri = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
                                               .buffer = buffers[i]};
-        VkMemoryRequirements2 req2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        VkMemoryDedicatedRequirements dedicatedReq = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+                                                      .prefersDedicatedAllocation = UINT32_MAX,
+                                                      .requiresDedicatedAllocation = UINT32_MAX};
+        VkMemoryRequirements2 req2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicatedReq};
         vkGetBufferMemoryRequirements2KHR(device, &ri, &req2);
+        CHECK(dedicatedReq.prefersDedicatedAllocation <= 1 && dedicatedReq.requiresDedicatedAllocation <= 1);
         CHECK(req2.memoryRequirements.size == req.size && req2.memoryRequirements.alignment == req.alignment &&
               req2.memoryRequirements.memoryTypeBits == req.memoryTypeBits);
 #endif
@@ -154,6 +158,20 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
         flags[i] = mp.memoryTypes[best].propertyFlags;
         VkMemoryAllocateInfo ai = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = best};
+#ifdef PODISH_VK_STOCK_PROMOTED
+        VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                                   .buffer = buffers[i]};
+        ai.pNext = &dedicated;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+        VkDeviceMemory rejected = VK_NULL_HANDLE;
+        ai.allocationSize += req.alignment;
+        CHECK(vkAllocateMemory(device, &ai, NULL, &rejected) != VK_SUCCESS && !rejected);
+        ai.allocationSize = req.size;
+        dedicated.image = (VkImage)buffers[i]; // wrong typed handle + two resources
+        CHECK(vkAllocateMemory(device, &ai, NULL, &rejected) != VK_SUCCESS && !rejected);
+        dedicated.image = VK_NULL_HANDLE;
+#endif
+#endif
         CHECK(vkAllocateMemory(device, &ai, NULL, &memory[i]) == VK_SUCCESS);
 #ifdef PODISH_VK_STOCK_PROMOTED
         bindings[i] = (VkBindBufferMemoryInfo){
@@ -166,6 +184,10 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
 #ifdef PODISH_VK_DIRECT_PROMOTED
     VkBindBufferMemoryInfo duplicate[2] = {bindings[0], bindings[0]};
     CHECK(vkBindBufferMemory2KHR(device, 2, duplicate) != VK_SUCCESS);
+    VkBindBufferMemoryInfo wrong = bindings[0];
+    wrong.memory = bindings[1].memory;
+    CHECK(vkBindBufferMemory2KHR(device, 1, &wrong) != VK_SUCCESS);
+    CHECK(vkBindBufferMemory(device, wrong.buffer, wrong.memory, 0) != VK_SUCCESS);
 #endif
     CHECK(vkBindBufferMemory2KHR(device, 2, bindings) == VK_SUCCESS);
     VkImage image = VK_NULL_HANDLE;
@@ -181,10 +203,14 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
                              .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     CHECK(vkCreateImage(device, &ici, NULL, &image) == VK_SUCCESS);
     VkImageMemoryRequirementsInfo2 iri = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = image};
-    VkMemoryRequirements2 ir = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    VkMemoryDedicatedRequirements imageDedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+                                                    .prefersDedicatedAllocation = UINT32_MAX,
+                                                    .requiresDedicatedAllocation = UINT32_MAX};
+    VkMemoryRequirements2 ir = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &imageDedicated};
     VkMemoryRequirements old = {0};
     vkGetImageMemoryRequirements(device, image, &old);
     vkGetImageMemoryRequirements2KHR(device, &iri, &ir);
+    CHECK(imageDedicated.prefersDedicatedAllocation <= 1 && imageDedicated.requiresDedicatedAllocation <= 1);
     CHECK(ir.memoryRequirements.size == old.size && ir.memoryRequirements.alignment == old.alignment &&
           ir.memoryRequirements.memoryTypeBits == old.memoryTypeBits);
     uint32_t index = 0;
@@ -194,7 +220,15 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(index < mp.memoryTypeCount);
     VkMemoryAllocateInfo ia = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = old.size, .memoryTypeIndex = index};
+    VkMemoryDedicatedAllocateInfo dedicatedImage = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                                    .image = image};
+    ia.pNext = &dedicatedImage;
     CHECK(vkAllocateMemory(device, &ia, NULL, &imageMemory) == VK_SUCCESS);
+    ia.pNext = NULL; // following ordinary images preserve legacy allocation coverage
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    void* invalidMap = NULL;
+    CHECK(vkMapMemory(device, imageMemory, 0, VK_WHOLE_SIZE, 0, &invalidMap) != VK_SUCCESS && !invalidMap);
+#endif
     VkBindImageMemoryInfo ib = {
         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = image, .memory = imageMemory};
     CHECK(vkBindImageMemory2KHR(device, 1, &ib) == VK_SUCCESS);
@@ -514,7 +548,8 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     }
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
-    line("PASS: requirements2, native buffer/image bind2, map_memory2 readback (1024 red + 1024 green pixels)");
+    line("PASS: requirements2, dedicated buffer/image allocation, native bind2, map_memory2 readback (1024 red + 1024 "
+         "green pixels)");
 #else
     vkUnmapMemory(device, memory[1]);
 #endif

@@ -16,8 +16,9 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_create_renderpass2") ? 8 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_depth_stencil_resolve") ? 16 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_dynamic_rendering") ? 32 : 0;
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_dedicated_allocation") ? 64 : 0;
     }
-    CHECK(maintenanceBits == 63);
+    CHECK(maintenanceBits == 127);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);

@@ -571,3 +571,36 @@ execute real native GPU passes and readback checks. See
 [maintenance/rendering gates](direct-vulkan-maintenance-rendering.md)
 for supported attachment, synchronization, per-view and resolve domains
 and explicit restrictions. Not Vulkan 1.1/1.2/1.3/1.4 conformance.
+
+### Core 1.1 coverage audit and dedicated allocation
+
+The generated [Vulkan 1.1 coverage matrix](direct-vulkan-core11-coverage.md)
+covers all 28 added core commands, promoted groups, registry types and
+conditional feature requirements. It explicitly tracks inherited mandatory
+1.0 blockers (including robustBufferAccess and limits) and the core 1.1
+SPIR-V/subgroup semantics. Run `python3 tests/vulkan/core11-coverage.py --check`.
+Current known mandatory limits are not satisfied by the resource quotas.
+Core version remains 1.0.
+
+`VK_KHR_dedicated_allocation` v3 is now supported for the ordinary owned
+buffer/image domain, requiring the guest Requirements2 extension and
+native API >=1.1. At resource creation, actual native requirements2 queries
+snapshot the preferred/required booleans and memory requirements before
+masking unsupported memory type bits. Resources requiring dedicated
+allocation cannot be created on a guest device without that extension.
+Guest requirements2 accepts exactly one reviewed dedicated-requirements
+output node for these owned resources. Imported PGR1 images retain their
+private backing/ownership path.
+
+Native allocation receives a translated dedicated node naming the exact
+native resource, with exact native allocation size/type and single owned
+unbound buffer or image, never guest-supplied handles or host pointers.
+The immutable allocation-to-resource identity is checked at both legacy
+bind and bind2, with offset zero, so it cannot be rebound to another
+resource. Dedicated images cannot be mapped even before bind.
+Normal owner teardown, quotas and pending resource checks remain in force.
+The actual Bionic GPU probe allocates dedicated buffers and an image,
+queries real dedicated requirements, binds them and verifies native
+fill/copy and image readback. Direct negative cases include mismatched
+size/type, crossing dedicated memory between buffers, malformed resource
+identity, mapping a dedicated image, and missing extension dependency.

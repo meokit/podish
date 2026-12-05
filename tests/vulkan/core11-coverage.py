@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic registry coverage audit, not a Vulkan conformance assertion."""
 import argparse
-import json
-import re
 from pathlib import Path
 import sys
 
@@ -46,7 +44,7 @@ COMMANDS = {
 GROUPS = {
     'VK_KHR_16bit_storage': 'disabled: validator + typed 16-bit storage required',
     'VK_KHR_bind_memory2': 'bounded batches; device-group/plane pNext absent',
-    'VK_KHR_dedicated_allocation': 'missing native requirements and dedicated binding',
+    'VK_KHR_dedicated_allocation': 'native dedicated requirements and typed dedicated binding; ordinary owned resources',
     'VK_KHR_descriptor_update_template': 'missing typed template snapshot and lifetime',
     'VK_KHR_device_group': 'missing single-device mask, submit/bind chains, DispatchBase; WSI separate',
     'VK_KHR_device_group_creation': 'missing actual group query and device-create chain',
@@ -56,7 +54,7 @@ GROUPS = {
     'VK_KHR_external_memory_capabilities': 'missing zero-support buffer/image query / ID properties',
     'VK_KHR_external_semaphore': 'disabled: no guest native external handles',
     'VK_KHR_external_semaphore_capabilities': 'missing zero-support query / ID properties',
-    'VK_KHR_get_memory_requirements2': 'bounded native object queries; dedicated/plane chains absent',
+    'VK_KHR_get_memory_requirements2': 'bounded native object queries; dedicated chain implemented, plane absent',
     'VK_KHR_get_physical_device_properties2': 'bounded core and selected chains; ID/subgroup/protected/external absent',
     'VK_KHR_maintenance1': 'native trim, negative viewport, transfer queries; restricted limits',
     'VK_KHR_maintenance2': 'view usage + mixed depth/stencil; tessellation/input attachment absent',

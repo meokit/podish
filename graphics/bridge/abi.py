@@ -250,6 +250,8 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkPhysicalDeviceMemoryProperties2", 1000059006, 536),
     ("VkPhysicalDeviceSparseImageFormatInfo2", 1000059008, 40),
     ("VkMemoryRequirements2", 1000146003, 40),
+    ("VkMemoryDedicatedRequirements", 1000127000, 24),
+    ("VkMemoryDedicatedAllocateInfo", 1000127001, 32),
     ("VkBufferMemoryRequirementsInfo2", 1000146000, 24),
     ("VkImageMemoryRequirementsInfo2", 1000146001, 24),
     ("VkImageSparseMemoryRequirementsInfo2", 1000146002, 24),

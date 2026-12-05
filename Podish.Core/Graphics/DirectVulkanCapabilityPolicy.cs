@@ -7,7 +7,7 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384, DynamicRendering = 32768,
+    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384, DynamicRendering = 32768, DedicatedAllocation = 65536,
 }
 
 internal enum NativeSync2Path { None, Core, Khr }
@@ -118,7 +118,7 @@ internal static class DirectVulkanCapabilityPolicy
         const uint v11 = (1u << 22) | (1u << 12), v12 = (1u << 22) | (2u << 12);
         uint api = Math.Min(hostInstanceApi, hostPhysicalApi);
         var result = GuestExtension.Requirements2 | GuestExtension.MapMemory2;
-        if (api >= v11) result |= GuestExtension.BindMemory2;
+        if (api >= v11) result |= GuestExtension.BindMemory2 | GuestExtension.DedicatedAllocation;
         // Guest core is 1.0: the extension dependency is the enabled
         // properties2 instance extension, not the *native* core version.
         if ((guestInstance & GuestExtension.Properties2) != 0)

@@ -822,6 +822,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             return ExtensionNotPresent;
         if ((enabled & GuestExtension.DepthStencilResolve) != 0 && (enabled & GuestExtension.RenderPass2) == 0) return ExtensionNotPresent;
         if ((enabled & GuestExtension.DynamicRendering) != 0 && (enabled & GuestExtension.DepthStencilResolve) == 0) return ExtensionNotPresent;
+        if ((enabled & GuestExtension.DedicatedAllocation) != 0 && (enabled & GuestExtension.Requirements2) == 0) return ExtensionNotPresent;
         var depthResolveCapability = (enabled & GuestExtension.DepthStencilResolve) != 0 ? NativeDepthResolve(s, physical) : default;
         var renderPass2Path = (enabled & GuestExtension.RenderPass2) != 0 ? NativeRenderPass2(s, physical) : NativeRenderPass2Path.None;
         var maintenance2Path = (enabled & GuestExtension.Maintenance2) != 0 ? NativeMaintenance2(s, physical) : NativeMaintenance2Path.None;
@@ -913,7 +914,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             device.DestroyBuffer = DeviceProc(s, handle, "vkDestroyBuffer\0"u8);
             device.BufferRequirements = DeviceProc(s, handle, "vkGetBufferMemoryRequirements\0"u8);
             initialized = device.CreateBuffer != 0 && device.DestroyBuffer != 0 && device.BufferRequirements != 0 &&
-                InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) &&
+                InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) && InitializeDedicatedAllocation(s, device) &&
                 InitializeCommands(s, device) && InitializeSync(s, device, U32(queues, (int)family * 24 + 8)) && InitializeImages(s, device, physical) && InitializeGraphics(s, device) && InitializeCache(s, device) && InitializeDescriptors(s, device) && InitializeVertex(s, device) && InitializeDynamic(s, device) && InitializeCompute(s, device) && InitializeIndirect(s, device) && InitializePush(s, device);
             if (initialized && (enabled & GuestExtension.BindMemory2) != 0)
             {
@@ -974,8 +975,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         int rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)device.CreateBuffer)(device.Handle, &ci, null, &buffer);
         if (rc != Success) return rc;
         if (buffer == 0) return InitializationFailed;
-        MemoryRequirements requirements = default;
-        ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)device.BufferRequirements)(device.Handle, buffer, &requirements);
+        if (!QueryDedicatedRequirements(device, buffer, false, out var requirements, out var dedicated) ||
+            dedicated.Required && (device.Extensions & GuestExtension.DedicatedAllocation) == 0)
+        {
+            ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer, null);
+            return FeatureNotPresent;
+        }
         // Keep the driver's original memory type indices while masking out
         // types this bridge cannot allocate. This does not alter native bind ABI.
         uint supportedTypes = 0;
@@ -990,7 +995,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         }
         try
         {
-            device.Buffers.Add(token, new Buffer(buffer, size, usage, requirements));
+            device.Buffers.Add(token, new Buffer(buffer, size, usage, requirements, dedicated));
             BinaryPrimitives.WriteUInt64LittleEndian(bytes, token);
             Write(task, output, bytes[..8]);
         }
