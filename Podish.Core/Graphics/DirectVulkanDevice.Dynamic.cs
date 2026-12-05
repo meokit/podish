@@ -5,11 +5,11 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    private const uint DynamicViewport = 1, DynamicScissor = 2, DynamicLineWidth = 4;
+    private const uint DynamicViewport = 1, DynamicScissor = 2, DynamicLineWidth = 4, DynamicBlendConstants = 16;
 
     private sealed partial class Device
     {
-        internal nint SetViewport, SetScissor, SetLineWidth;
+        internal nint SetViewport, SetScissor, SetLineWidth, SetBlendConstants;
     }
 
     private static bool InitializeDynamic(Session s, Device d)
@@ -17,7 +17,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.SetViewport = DeviceProc(s, d.Handle, "vkCmdSetViewport\0"u8);
         d.SetScissor = DeviceProc(s, d.Handle, "vkCmdSetScissor\0"u8);
         d.SetLineWidth = DeviceProc(s, d.Handle, "vkCmdSetLineWidth\0"u8);
-        return d.SetViewport != 0 && d.SetScissor != 0 && d.SetLineWidth != 0;
+        d.SetBlendConstants = DeviceProc(s, d.Handle, "vkCmdSetBlendConstants\0"u8);
+        return d.SetBlendConstants != 0 && d.SetViewport != 0 && d.SetScissor != 0 && d.SetLineWidth != 0;
     }
 
     private static bool ReadDynamicState(FiberTask task, ulong address, Span<byte> info, Span<byte> states, out uint mask)
@@ -27,12 +28,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (address == 0) return true;
         Read(task, address, info);
         uint count = U32(info, 20);
-        if (!CreateHeader(info, 27) || count is 0 or > 3) return false;
+        if (!CreateHeader(info, 27) || count is 0 or > 4) return false;
         Read(task, U64(info, 24), states[..((int)count * 4)]);
         for (int i = 0; i < count; i++)
         {
             uint state = U32(states, 4 * i);
-            if (state > 2 || (mask & (1u << (int)state)) != 0) return false;
+            if (state is not (0 or 1 or 2 or 4) || (mask & (1u << (int)state)) != 0) return false;
             mask |= 1u << (int)state;
         }
         InitHeader(info, 27); Put32(info, 20, count);
@@ -91,6 +92,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanGraphicsRecord(d, c) || width != 1) return Poison(c);
         ((delegate* unmanaged<nint, float, void>)d.SetLineWidth)(c.Handle, width);
         c.DynamicSet |= DynamicLineWidth; c.ImageOperations++;
+        return Success;
+    }
+
+    private static int SetBlendConstants(Device d, CommandBuffer c, FiberTask task, ulong address)
+    {
+        if (!CanGraphicsRecord(d, c)) return Poison(c);
+        Span<byte> values = stackalloc byte[16]; Read(task, address, values);
+        if (!ColorValue(values)) return Poison(c);
+        fixed (byte* p = values)
+            ((delegate* unmanaged<nint, void*, void>)d.SetBlendConstants)(c.Handle, p);
+        c.DynamicSet |= DynamicBlendConstants; c.ImageOperations++;
         return Success;
     }
 

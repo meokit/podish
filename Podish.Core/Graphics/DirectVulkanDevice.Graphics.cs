@@ -28,7 +28,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         internal nint CreateView, DestroyView, CreateShader, DestroyShader, CreateRenderPass, DestroyRenderPass;
         internal nint CreateFramebuffer, DestroyFramebuffer, CreateLayout, DestroyLayout, CreatePipeline, DestroyPipeline;
-        internal nint BeginRenderPass, EndRenderPass, NextSubpass, BindPipeline, Draw;
+        internal nint BeginRenderPass, EndRenderPass, NextSubpass, BindPipeline, Draw, ClearAttachments;
         internal nint CreateBufferView, DestroyBufferView;
         internal ulong TexelAlignment;
         internal uint MaxTexelElements;
@@ -56,7 +56,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.Draw = DeviceProc(s, d.Handle, "vkCmdDraw\0"u8);
         d.CreateBufferView = DeviceProc(s, d.Handle, "vkCreateBufferView\0"u8);
         d.DestroyBufferView = DeviceProc(s, d.Handle, "vkDestroyBufferView\0"u8);
-        return d.CreateView != 0 && d.DestroyView != 0 && d.CreateShader != 0 && d.DestroyShader != 0 &&
+        d.ClearAttachments = DeviceProc(s, d.Handle, "vkCmdClearAttachments\0"u8);
+        return d.ClearAttachments != 0 && d.CreateView != 0 && d.DestroyView != 0 && d.CreateShader != 0 && d.DestroyShader != 0 &&
             d.CreateRenderPass != 0 && d.DestroyRenderPass != 0 && d.CreateFramebuffer != 0 && d.DestroyFramebuffer != 0 &&
             d.CreateLayout != 0 && d.DestroyLayout != 0 && d.CreatePipeline != 0 && d.DestroyPipeline != 0 &&
             d.BeginRenderPass != 0 && d.EndRenderPass != 0 && d.NextSubpass != 0 && d.BindPipeline != 0 && d.Draw != 0 && d.CreateBufferView != 0 && d.DestroyBufferView != 0;
@@ -384,7 +385,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             (!d.DescriptorLayouts.TryGetValue(layout.ParentA, out var descriptorLayout) ||
              !descriptorLayout.Find(requirement.Binding, 0, 1, out var binding) ||
              binding.Count != 1 || binding.Type != 6 || (binding.Stages & 16) == 0)) return InitializationFailed;
-        Span<byte> dynamicInfo = stackalloc byte[32], dynamicStates = stackalloc byte[12];
+        Span<byte> dynamicInfo = stackalloc byte[32], dynamicStates = stackalloc byte[16];
         if (!ReadDynamicState(task, U64(b, 96), dynamicInfo, dynamicStates, out uint dynamicMask)) return InitializationFailed;
         Span<byte> vp = stackalloc byte[24], scissor = stackalloc byte[16], blendAtt = stackalloc byte[32];
         Read(task, U64(blend, 32), blendAtt);
@@ -402,13 +403,29 @@ internal sealed unsafe partial class DirectVulkanDevice
                 width != 0 && (width != sw || height != sh)) return InitializationFailed;
             width = sw; height = sh;
         }
-        if (U32(blendAtt, 0) != 0 || U32(blendAtt, 28) != 15) return InitializationFailed;
+        if (U32(blendAtt, 0) > 1 || (U32(blendAtt, 28) & ~15u) != 0) return InitializationFailed;
+        if (U32(blendAtt, 0) != 0)
+        {
+            // No dual-source blending, logic operations or extensions.
+            if ((d.OptimalFormatFeatures & 0x100u) == 0 || U32(blendAtt, 4) > 13 ||
+                U32(blendAtt, 8) > 13 || U32(blendAtt, 12) > 4 ||
+                U32(blendAtt, 16) > 13 || U32(blendAtt, 20) > 13 || U32(blendAtt, 24) > 4)
+                return FeatureNotPresent;
+        }
+        else blendAtt[4..28].Clear();
+        Span<byte> blendConstants = stackalloc byte[16];
+        if ((dynamicMask & DynamicBlendConstants) == 0)
+        {
+            blend[40..56].CopyTo(blendConstants);
+            if (!ColorValue(blendConstants)) return InitializationFailed;
+        }
+        else blendConstants.Clear();
 
         InitHeader(vertex, 19); InitHeader(assembly, 20); Put32(assembly, 20, 3);
         InitHeader(viewport, 22); Put32(viewport, 20, 1); Put32(viewport, 32, 1);
         InitHeader(raster, 23); Put32(raster, 36, front); Put32(raster, 56, 0x3f800000);
         InitHeader(multisample, 24); Put32(multisample, 20, 1);
-        InitHeader(blend, 26); Put32(blend, 28, 1); blendAtt.Clear(); Put32(blendAtt, 28, 15);
+        InitHeader(blend, 26); Put32(blend, 28, 1); blendConstants.CopyTo(blend[40..]);
         InitHeader(b, 28); Put32(b, 20, 2); Put64(b, 104, layout.Handle); Put64(b, 112, pass.Handle); Put32(b, 120, subpassIndex); Put32(b, 136, uint.MaxValue);
         WriteToken(task, f[6], 0);
         ulong token = Token((uint)s.Token), handle = 0;
@@ -465,6 +482,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdSetViewport: return SetViewportOrScissor(d, c, task, f, true);
             case DirectVulkanOperation.CmdSetScissor: return SetViewportOrScissor(d, c, task, f, false);
             case DirectVulkanOperation.CmdSetLineWidth: return SetLineWidth(d, c, f[2]);
+            case DirectVulkanOperation.CmdSetBlendConstants: return SetBlendConstants(d, c, task, f[2]);
+            case DirectVulkanOperation.CmdClearAttachments: return ClearRenderAttachments(d, c, task, f);
             case DirectVulkanOperation.CmdBindVertexBuffers: return BindVertexBuffer(d, c, task, f);
             case DirectVulkanOperation.CmdBindIndexBuffer: return BindIndex(d, c, f[2], f[3], (uint)f[4]);
             case DirectVulkanOperation.CmdDrawIndexed: return DrawIndexedTriangle(d, c, (uint)f[2], (uint)f[3], (uint)f[4], unchecked((int)f[5]), (uint)f[6]);
@@ -472,6 +491,22 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdDraw: return DrawTriangle(d, c, (uint)f[2], (uint)f[3], (uint)f[4], (uint)f[5]);
             default: return InitializationFailed;
         }
+    }
+
+    private static int ClearRenderAttachments(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || (uint)f[2] != 1 ||
+            (uint)f[4] != 1 || !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame))
+            return Poison(c);
+        Span<byte> attachment = stackalloc byte[24], rectangle = stackalloc byte[24];
+        Read(task, f[3], attachment); Read(task, f[5], rectangle);
+        if (U32(attachment, 0) != 1 || U32(attachment, 4) != 0 || !ColorValue(attachment[8..]) ||
+            !ScissorBounds(rectangle, out uint right, out uint bottom) || right > frame.Width || bottom > frame.Height ||
+            U32(rectangle, 16) != 0 || U32(rectangle, 20) != 1) return Poison(c);
+        fixed (byte* att = attachment, rect = rectangle)
+            ((delegate* unmanaged<nint, uint, void*, uint, void*, void>)d.ClearAttachments)(c.Handle, 1, att, 1, rect);
+        c.ImageOperations++;
+        return Success;
     }
 
     private static int BeginRender(Device d, CommandBuffer c, FiberTask task, ulong address, uint contents)
