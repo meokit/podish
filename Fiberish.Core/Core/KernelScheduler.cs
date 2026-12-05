@@ -846,6 +846,14 @@ public partial class KernelScheduler : IDisposable
         ScheduleFromAnyThread(action, context, urgent);
     }
 
+    internal void CompleteAsyncSyscall(FiberTask task, long generation)
+    {
+        if (IsSchedulerThread && CurrentTask == task)
+            task.CompletePendingSyscall(generation);
+        else
+            EnqueueWorkItem(SchedulerWorkItem.CompleteAsyncSyscall(task, generation));
+    }
+
     public void Schedule(Action continuation, FiberTask? context = null)
     {
         if (IsSchedulerThread)
@@ -1336,6 +1344,9 @@ public partial class KernelScheduler : IDisposable
                         item.SendRequest?.SetCompleted();
                     }
 
+                    break;
+                case SchedulerWorkItemKind.CompleteAsyncSyscall:
+                    item.Task?.CompletePendingSyscall(item.AsyncSyscallGeneration);
                     break;
                 case SchedulerWorkItemKind.FinalizeTaskRetirement:
                     item.Task?.TryFinalizeTaskRetirement();

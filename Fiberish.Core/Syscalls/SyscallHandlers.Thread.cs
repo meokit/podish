@@ -287,6 +287,9 @@ public partial class SyscallManager
             return new ValueTask<int>(-(int)Errno.ETIMEDOUT);
         }
 
+        if (!Logger.IsEnabled(LogLevel.Trace) && task.TryWaitFutex(waiter, registration, timeoutMs, out var pending))
+            return pending;
+
         return AwaitFutexWait(task, waitKey, waiter, registration, timeoutMs, opName, uaddr, expectedValue,
             bitsetMask, isPrivate);
     }

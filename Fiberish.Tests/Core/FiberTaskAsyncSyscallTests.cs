@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks.Sources;
 using Fiberish.Core;
 using Fiberish.Core.VFS.TTY;
 using Fiberish.Memory;
@@ -118,6 +119,215 @@ public class FiberTaskAsyncSyscallTests
         Assert.Same(task, dequeued);
         Assert.False(task.IsReadyQueued);
         Assert.Equal(123u, engine.RegRead(Reg.EAX));
+    }
+
+    [Fact]
+    public async Task PendingSyscall_ExternalCompletionConsumesOnceOnScheduler()
+    {
+        var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(430, CreateFakeSyscallManager());
+        scheduler.RegisterProcess(process);
+        var engine = new MockEngine();
+        var task = new FiberTask(431, process, engine, scheduler);
+        var source = new TrackingSource<int>();
+        task.PendingSyscall = source.ValueTask;
+        StartObserver(task);
+        await Task.Run(() => source.Complete(42));
+
+        // The foreign thread only queues a completion; it cannot write guest state.
+        Assert.Equal(0, source.Consumed);
+        Assert.Equal(0u, engine.RegRead(Reg.EAX));
+        DrainSchedulerEvents(scheduler);
+        Assert.Equal(1, source.Consumed);
+        Assert.Null(task.PendingSyscall);
+        Assert.Equal(42u, engine.RegRead(Reg.EAX));
+
+        var second = new TrackingSource<int>();
+        task.PendingSyscall = second.ValueTask;
+        StartObserver(task);
+        await Task.Run(() => second.Complete(43));
+        task.CompletePendingSyscall(1); // delayed work item for the first syscall
+        Assert.Equal(0, second.Consumed);
+        DrainSchedulerEvents(scheduler);
+        Assert.Equal(1, second.Consumed);
+        Assert.Equal(43u, engine.RegRead(Reg.EAX));
+    }
+
+    [Fact]
+    public async Task PendingSyscall_WideCompletionPreservesAllBits()
+    {
+        var scheduler = new KernelScheduler();
+        var runtime = new TestRuntimeFactory();
+        var engine = runtime.CreateEngine();
+        engine.SelectArchitecture(GuestArchitecture.AArch64);
+        var memory = runtime.CreateAddressSpace();
+        var syscalls = new SyscallManager(engine, memory, 0);
+        var process = new Process(440, memory, syscalls);
+        scheduler.RegisterProcess(process);
+        var task = new FiberTask(441, process, engine, scheduler);
+        var wide = new TrackingSource<long>();
+        task.PendingSyscall = ValueTask.FromResult(0);
+        task.PendingWideSyscall = wide.ValueTask;
+        StartObserver(task);
+        const long result = 0x123456789abc;
+        await Task.Run(() => wide.Complete(result));
+        DrainSchedulerEvents(scheduler);
+        Assert.Equal(1, wide.Consumed);
+        Assert.Equal((ulong)result, engine.ReturnValue);
+        Assert.Null(task.PendingWideSyscall);
+        scheduler.DetachTask(task);
+        DrainSchedulerEvents(scheduler);
+    }
+
+    [Fact]
+    public async Task PendingSyscall_RetirementConsumesLateExternalResultWithoutResuming()
+    {
+        var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(450);
+        scheduler.RegisterProcess(process);
+        var engine = new MockEngine();
+        var task = new FiberTask(451, process, engine, scheduler);
+        var source = new TrackingSource<int>();
+        task.PendingSyscall = source.ValueTask;
+        StartObserver(task);
+        scheduler.DetachTask(task);
+        DrainSchedulerEvents(scheduler);
+
+        await Task.Run(() => source.Complete(42));
+        DrainSchedulerEvents(scheduler);
+        Assert.Equal(1, source.Consumed);
+        Assert.Null(task.PendingSyscall);
+        Assert.Equal(FiberTaskStatus.Terminated, task.Status);
+        Assert.Equal(0u, engine.RegRead(Reg.EAX));
+    }
+
+    [Fact]
+    public void PendingSyscall_PtraceStopsAtDeferredSyscallExit()
+    {
+        var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(460, CreateFakeSyscallManager());
+        var tracerProcess = TestRuntimeFactory.CreateProcess(470);
+        scheduler.RegisterProcess(process);
+        scheduler.RegisterProcess(tracerProcess);
+        var engine = new MockEngine();
+        var task = new FiberTask(461, process, engine, scheduler);
+        var tracer = new FiberTask(471, tracerProcess, new MockEngine(), scheduler);
+        PtraceState.Attach(tracer, task, true, PtraceOptions.Sysgood);
+        task.Ptrace!.SyscallTracing = true;
+        var source = new TrackingSource<int>();
+        task.PendingSyscall = source.ValueTask;
+        StartObserver(task);
+        source.Complete(44);
+        DrainSchedulerEvents(scheduler);
+        Assert.Null(task.PendingSyscall);
+        Assert.Equal(44u, engine.RegRead(Reg.EAX));
+        Assert.Equal(PtraceStop.SyscallExit, task.Ptrace.StopKind);
+        Assert.Equal(FiberTaskStatus.Waiting, task.Status);
+    }
+
+    [Fact]
+    public async Task SimpleFutex_WakeWinsPendingSignalAndOldTimerCannotResumeNextWait()
+    {
+        var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(480);
+        scheduler.RegisterProcess(process);
+        var task = new FiberTask(481, process, new MockEngine(), scheduler);
+        var futex = new FutexManager();
+        var key = FutexKey.Private(process.Mem, 0x1000, 0);
+        var waiter = futex.PrepareWait(key);
+        Assert.True(task.TryWaitFutex(waiter, futex.CreateWaitRegistration(key, waiter), 20, out var first));
+        Assert.True(task.TrySetActiveWaitReason(WakeReason.Signal));
+        Assert.Equal(1, futex.Wake(key, 1));
+        DrainSchedulerEvents(scheduler);
+        Assert.True(first.IsCompleted);
+        Assert.Equal(0, await first);
+
+        waiter = futex.PrepareWait(key);
+        Assert.True(task.TryWaitFutex(waiter, futex.CreateWaitRegistration(key, waiter), null, out var second));
+        var wheel = (TimeWheel)typeof(KernelScheduler).GetField("_timerSystem",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(scheduler)!;
+        wheel.Advance(wheel.CurrentTick + 100);
+        DrainSchedulerEvents(scheduler);
+        Assert.False(second.IsCompleted);
+        Assert.Equal(1, futex.GetWaiterCount(key));
+        Assert.True(task.TrySetActiveWaitReason(WakeReason.Signal));
+        DrainSchedulerEvents(scheduler);
+        Assert.True(second.IsCompleted);
+        Assert.Equal(-(int)Errno.ERESTARTSYS, await second);
+        Assert.Equal(0, futex.GetWaiterCount(key));
+    }
+
+    [Fact]
+    public async Task SimpleFutex_SignalAndTimeoutRespectFirstWaitReason()
+    {
+        var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(485);
+        scheduler.RegisterProcess(process);
+        var task = new FiberTask(486, process, new MockEngine(), scheduler);
+        var futex = new FutexManager();
+        var key = FutexKey.Private(process.Mem, 0x1000, 0);
+        var wheel = (TimeWheel)typeof(KernelScheduler).GetField("_timerSystem",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(scheduler)!;
+
+        var waiter = futex.PrepareWait(key);
+        Assert.True(task.TryWaitFutex(waiter, futex.CreateWaitRegistration(key, waiter), 1, out var pending));
+        Assert.True(task.TrySetActiveWaitReason(WakeReason.Signal));
+        wheel.Advance(wheel.CurrentTick + 100);
+        DrainSchedulerEvents(scheduler);
+        Assert.True(pending.IsCompleted);
+        Assert.Equal(-(int)Errno.ERESTARTSYS, await pending);
+        Assert.Equal(0, futex.GetWaiterCount(key));
+
+        waiter = futex.PrepareWait(key);
+        Assert.True(task.TryWaitFutex(waiter, futex.CreateWaitRegistration(key, waiter), 1, out pending));
+        wheel.Advance(wheel.CurrentTick + 100);
+        Assert.False(task.TrySetActiveWaitReason(WakeReason.Signal));
+        DrainSchedulerEvents(scheduler);
+        Assert.True(pending.IsCompleted);
+        Assert.Equal(-(int)Errno.ETIMEDOUT, await pending);
+        Assert.Equal(0, futex.GetWaiterCount(key));
+    }
+
+    [Fact]
+    public void SimpleFutex_RetirementDetachesWaiterAndTimer()
+    {
+        var scheduler = new KernelScheduler();
+        var process = TestRuntimeFactory.CreateProcess(490);
+        scheduler.RegisterProcess(process);
+        var task = new FiberTask(491, process, new MockEngine(), scheduler);
+        var futex = new FutexManager();
+        var key = FutexKey.Private(process.Mem, 0x1000, 0);
+        var waiter = futex.PrepareWait(key);
+        Assert.True(task.TryWaitFutex(waiter, futex.CreateWaitRegistration(key, waiter), 20, out var pending));
+        task.PendingSyscall = pending;
+        StartObserver(task);
+        scheduler.DetachTask(task);
+        DrainSchedulerEvents(scheduler);
+        Assert.Equal(0, futex.GetWaiterCount(key));
+        Assert.Null(task.PendingSyscall);
+        Assert.Equal(FiberTaskStatus.Terminated, task.Status);
+    }
+
+    private static void StartObserver(FiberTask task)
+    {
+        typeof(FiberTask).GetMethod("HandleAsyncSyscall", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(task, null);
+    }
+
+    private sealed class TrackingSource<T> : IValueTaskSource<T>
+    {
+        private ManualResetValueTaskSourceCore<T> _source;
+        public int Consumed { get; private set; }
+        public ValueTask<T> ValueTask => new(this, _source.Version);
+        public void Complete(T value) => _source.SetResult(value);
+        public ValueTaskSourceStatus GetStatus(short token) => _source.GetStatus(token);
+        public T GetResult(short token)
+        {
+            Consumed++;
+            return _source.GetResult(token);
+        }
+        public void OnCompleted(Action<object?> continuation, object? state, short token,
+            ValueTaskSourceOnCompletedFlags flags) => _source.OnCompleted(continuation, state, token, flags);
     }
 
     private static async Task InvokeAndDrainAsyncSyscall(FiberTask task, KernelScheduler scheduler)

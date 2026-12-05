@@ -321,6 +321,11 @@ public partial class FiberTask
 
     internal void CancelAsyncSyscallForRetirement()
     {
+        if (_simpleSyscallWait?.CancelForRetirement() == true)
+        {
+            _observedSyscall = null;
+            _observedWideSyscall = null;
+        }
         PendingSyscall = null;
         PendingWideSyscall = null;
         _pendingFilePage = null;
@@ -1903,7 +1908,7 @@ public partial class FiberTask
                 if (!_handlingAsyncSyscall)
                 {
                     FiberTaskLog.RunSliceStartHandleAsyncPhase2(Logger, TID);
-                    _ = HandleAsyncSyscallAsync();
+                    HandleAsyncSyscall();
                 }
                 else
                 {
@@ -2113,7 +2118,7 @@ public partial class FiberTask
                     if (!_handlingAsyncSyscall)
                     {
                         FiberTaskLog.RunSliceStartHandleAsyncYield(Logger, TID);
-                        _ = HandleAsyncSyscallAsync();
+                        HandleAsyncSyscall();
                     }
                     else
                     {
@@ -2752,40 +2757,83 @@ public partial class FiberTask
 
     private bool _handlingAsyncSyscall;
 
-    private ValueTask HandleAsyncSyscallAsync()
+    // A pending syscall owns exactly one observer until its result is consumed on
+    // the scheduler thread. Cache the callback rather than wrapping the handler's
+    // ValueTask in another async state machine.
+    private Action? _asyncSyscallCompleted;
+    private long _asyncSyscallGeneration;
+    private ValueTask<int>? _observedSyscall;
+    private ValueTask<long>? _observedWideSyscall;
+
+    private void HandleAsyncSyscall()
     {
         if (_handlingAsyncSyscall)
         {
             FiberTaskLog.HandleAsyncSyscallReentry(Logger);
-            return ValueTask.CompletedTask;
+            return;
         }
 
+        if (PendingSyscall == null) return;
         _handlingAsyncSyscall = true;
-        if (PendingSyscall == null)
+        _observedSyscall = PendingSyscall;
+        _observedWideSyscall = PendingWideSyscall;
+        var generation = Interlocked.Increment(ref _asyncSyscallGeneration);
+
+        var completed = _asyncSyscallCompleted ??= OnAsyncSyscallCompleted;
+        if (PendingWideSyscall is { } wide)
         {
-            _handlingAsyncSyscall = false;
-            return ValueTask.CompletedTask;
+            var awaiter = wide.ConfigureAwait(false).GetAwaiter();
+            if (!awaiter.IsCompleted)
+            {
+                awaiter.UnsafeOnCompleted(completed);
+                return;
+            }
+        }
+        else
+        {
+            var awaiter = PendingSyscall.Value.ConfigureAwait(false).GetAwaiter();
+            if (!awaiter.IsCompleted)
+            {
+                awaiter.UnsafeOnCompleted(completed);
+                return;
+            }
         }
 
-        // Keep PendingSyscall set until completion is finalized on scheduler thread.
-        var pending = PendingSyscall;
-        return HandleAsyncSyscallBackgroundAsync(pending!.Value, PendingWideSyscall);
+        CommonKernel.CompleteAsyncSyscall(this, generation);
     }
 
-    private async ValueTask HandleAsyncSyscallBackgroundAsync(ValueTask<int> pending, ValueTask<long>? wide)
+    private void OnAsyncSyscallCompleted()
     {
+        // An external completion never reads or mutates the task's pending
+        // ValueTask fields. Retirement and result consumption are serialized
+        // by the scheduler, including a completion racing retirement.
+        CommonKernel.CompleteAsyncSyscall(this, Volatile.Read(ref _asyncSyscallGeneration));
+    }
+
+    internal void CompletePendingSyscall(long generation)
+    {
+        if (generation != _asyncSyscallGeneration || _observedSyscall is not { } pending) return;
+        var wide = _observedWideSyscall;
+        if (!(wide?.IsCompleted ?? pending.IsCompleted)) return;
+
+        // Keep the observed value separate from PendingSyscall: an external
+        // completion can race task retirement, and a ValueTaskSource may need
+        // GetResult for reclamation even if the guest task has already exited.
+        _observedSyscall = null;
+        _observedWideSyscall = null;
         long result = 0;
         Exception? error = null;
         try
         {
-            result = wide.HasValue ? await wide.Value : await pending;
+            result = wide is { } wideResult ? wideResult.GetAwaiter().GetResult() : pending.GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
             error = ex;
         }
 
-        CommonKernel.RunIngress(() => FinalizeAsyncSyscall(result, error), this);
+        if (!IsRetiring)
+            FinalizeAsyncSyscall(result, error);
     }
 
     // Runs on scheduler thread; all mutable task/signal/cpu state transitions happen here.
