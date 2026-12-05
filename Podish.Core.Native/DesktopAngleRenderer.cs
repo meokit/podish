@@ -503,7 +503,10 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
         var source = (KmsEglOutput.TextureBo)buffer;
         if (!source.WaitForProducer())
         {
-            _logger?.LogWarningDeferred("UploadGpuBuffer failed: producer fence wait failed (eglError=0x{Err:X})", $"{_angle.GetError()}");
+            // eglGetError clears the thread's error state. Preserve the read when
+            // a logger is present, independently of the warning filter.
+            var eglError = _logger is null ? 0 : _angle.GetError();
+            _logger?.LogWarningDeferred("UploadGpuBuffer failed: producer fence wait failed (eglError=0x{Err:X})", $"{eglError}");
             return false;
         }
 
