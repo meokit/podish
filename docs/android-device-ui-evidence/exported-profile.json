@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "name": "Pocket Arcade",
+  "imagePath": "/missing/image.json",
+  "memoryMiB": 2048,
+  "orientation": "portrait",
+  "fps": 15
+}

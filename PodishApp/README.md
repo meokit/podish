@@ -10,6 +10,16 @@ Podish embeds a complete i386 Debian Trixie graphical desktop directly inside a 
 - **Apple graphics builds.** The Vulkan build uses DiligentCore and KosmicKrisp, uses a separate shared GPU allocator, and currently uses distro software GL for the Linux desktop until direct Host GL integration is selected. The GLES build uses ANGLE Metal and the original guest EGL and GLES devices.
 - **Storage (`tarfs` + `silkfs`)**: The read-only Debian rootfs is mounted directly from an indexed `.tar` inside the app bundle (`PodishRootfs/blobs/rootfs.tar`) using `layerfs`, overlaid with a persistent writable `silkfs` SQLite-backed upper layer in `Application Support/Podish`.
 
+## Android device profile preview
+
+The macOS **Desktop → Android Device Library (Preview)** menu and the
+expanded iOS floating toolbar's **Android** button open a shared
+SwiftUI profile editor. It is configuration-only: it saves a local
+profile and exports the browser/CLI-compatible JSON contract. The
+existing Debian session remains running; an Android image/runtime
+presenter is not wired to the Apple app. See the
+[product design](../docs/android-emulator-product.md).
+
 ## Build and package
 
 Install Xcode, the .NET SDK matching the repository target, Rust with the Apple targets, Python 3, and a container engine for the i386 Linux build. The Vulkan build also uses CMake, Meson, Ninja, `glslc`, and LLVM/Clang 21.1 for the native Mesa shader tools. Meson needs Python with Mako, Packaging, and PyYAML. Run from the repository root.

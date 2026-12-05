@@ -125,16 +125,30 @@ with explicit native image (private networking; no wasm property); CLI and
 browser sources are deliberately not interchangeable. Use a prepared
 Android 13 image containing the software Wayland HWC for visible output.
 
-Initial commits: design/contract first; then browser product entry
-`?devices=android`, React local device editor + managed typed config path
-+ actual worker/canvas/stop/exit, native CLI equivalent, tests. Native UI
-integration boundary: additional SwiftUI device library reachable from
-`DesktopRootView`, a future Android-specific session adapter through
-native JSON create/start+real Wayland presenter; no Start until that adapter
-exists. Shared SwiftUI on macOS/iOS; separate capability resolver rather
-than duplicated launch commands. Verify source entry, NativeAOT ABI and
-Apple package targets before enabling it. Browser at narrow viewport is
-the working mobile-layout reference, not proof of native iOS Android boot.
+Implemented: browser product entry `?devices=android` (also linked from
+the existing console), React local multi-profile library, independent
+managed validation, actual worker/canvas, stop/cancel/exit and bounded
+diagnostics; `podish android-run --config FILE --image IMAGE [--dry-run]`.
+The exported profile name is a UI label, not an arbitrary host or guest
+hostname. The native CLI uses the existing Wayland display path, which
+may require trusted packaged host ANGLE libraries even with a guest
+software renderer, and an AArch64 JIT build for this fixed reference
+profile. `--dry-run` prints an argument array, never a shell command.
+
+Native Apple now has a shared SwiftUI **configuration-only** preview,
+available under the macOS Desktop menu and the expanded iOS floating
+toolbar. It saves one portable profile in app preferences and exports
+the same JSON; the policy is generated from the authoritative contract
+(`scripts/android/generate-device-contract-swift.py --check`). The
+browser image path is a portable source hint, **not** a native file
+location. The future Android-specific native adapter needs the generic
+JSON create/start path plus an actual Wayland presenter, device
+capability qualification, and a dedicated Android image. No Start
+button in the preview. Debian remains the running app session.
+Browser narrow view is functional; the native iOS screenshot is the
+SwiftUI prototype, not an Android runtime.
+
+See [reproduction, current evidence and remaining gates](android-device-ui-verification.md).
 
 Subsequent gates: actual fresh software launcher/input/APK test on each
 supported platform; durable /data identity and reset semantics; device

@@ -29,6 +29,20 @@ Open `http://127.0.0.1:8081/?import=1` to upload a rootfs archive. To serve the
 default streamed rootfs, use `build-rootfs.sh` to prepare `image.json`,
 `indexes/`, and `blobs/` under `frontend/public/rootfs/` before publishing.
 
+## Android device library preview
+
+Visit `?devices=android` to create and save a local Android 13 ARM64
+profile, select a prepared same-origin `image.json`, adjust the guest
+budget/display, and explicitly start a temporary software-rendered
+session. The profile can be exported as JSON for the native CLI.
+The legacy `?android=...` and Linux console/import routes remain.
+No APK installation, touch input, pause, persistent guest storage or
+hardware rendering is exposed in this preview. The guest's first
+Wayland frame is not proof that Android has finished booting.
+
+See the [product design](../docs/android-emulator-product.md) and
+[smoke tests and known limitations](../docs/android-device-ui-verification.md).
+
 ## Boot an Android 13 image
 
 Use the [Android 13 arm64 image](../android/README.md) with `hwcomposer.podish.so`
