@@ -28,6 +28,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkBeginCommandBuffer);
     LOAD(vkEndCommandBuffer);
     LOAD(vkCmdPipelineBarrier);
+    LOAD(vkCmdClearDepthStencilImage);
+    LOAD(vkGetDeviceProcAddr);
     LOAD(vkCmdBeginRenderPass);
     LOAD(vkCmdEndRenderPass);
     LOAD(vkCmdBindPipeline);
@@ -40,6 +42,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkUnmapMemory);
     LOAD(vkInvalidateMappedMemoryRanges);
     enum { Side = 32 };
+    const int mixed = viewportMode >= 3;
+    const int negativeViewport = viewportMode == 1 || viewportMode == 2;
+    VkImageLayout depthLayout = viewportMode == 3 ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
+                                                  : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
     VkImageCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                              .imageType = VK_IMAGE_TYPE_2D,
                              .format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -48,6 +54,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                              .arrayLayers = 1,
                              .samples = VK_SAMPLE_COUNT_1_BIT,
                              .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    if (mixed)
+        ici.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     VkImage image = 0;
     CHECK(vkCreateImage(device, &ici, NULL, &image) == VK_SUCCESS);
     VkPhysicalDeviceMemoryProperties mp = {0};
@@ -70,8 +78,46 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                 .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                 .format = VK_FORMAT_R8G8B8A8_UNORM,
                                 .subresourceRange = range};
+    VkImageViewUsageCreateInfo viewUsage = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                                            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+    if (mixed)
+        vi.pNext = &viewUsage;
     VkImageView view = 0;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    VkImageView sampledOnly = VK_NULL_HANDLE;
+    if (mixed) {
+        viewUsage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        CHECK(vkCreateImageView(device, &vi, NULL, &view) != VK_SUCCESS);
+        viewUsage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        CHECK(vkCreateImageView(device, &vi, NULL, &sampledOnly) == VK_SUCCESS);
+        viewUsage.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+#endif
     CHECK(vkCreateImageView(device, &vi, NULL, &view) == VK_SUCCESS);
+    VkImage depth = VK_NULL_HANDLE;
+    VkDeviceMemory depthMemory = VK_NULL_HANDLE;
+    VkImageView depthView = VK_NULL_HANDLE;
+    VkImageSubresourceRange depthRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    if (mixed) {
+        ici.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        CHECK(vkCreateImage(device, &ici, NULL, &depth) == VK_SUCCESS);
+        vkGetImageMemoryRequirements(device, depth, &req);
+        type = 0;
+        while (type < mp.memoryTypeCount &&
+               (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu)))
+            type++;
+        CHECK(type < mp.memoryTypeCount);
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        CHECK(vkAllocateMemory(device, &ai, NULL, &depthMemory) == VK_SUCCESS);
+        CHECK(vkBindImageMemory(device, depth, depthMemory, 0) == VK_SUCCESS);
+        vi.image = depth;
+        vi.format = ici.format;
+        vi.subresourceRange = depthRange;
+        viewUsage.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        CHECK(vkCreateImageView(device, &vi, NULL, &depthView) == VK_SUCCESS);
+    }
     VkAttachmentDescription attachment = {.format = VK_FORMAT_R8G8B8A8_UNORM,
                                           .samples = VK_SAMPLE_COUNT_1_BIT,
                                           .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -80,24 +126,45 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                           .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                           .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                           .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentDescription attachments[2] = {attachment,
+                                              {.format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                               .samples = VK_SAMPLE_COUNT_1_BIT,
+                                               .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                               .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                               .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                               .initialLayout = depthLayout,
+                                               .finalLayout = depthLayout}};
     VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkSubpassDescription sub = {
-        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &ref};
+    VkAttachmentReference depthRef = {1, depthLayout};
+    VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                .colorAttachmentCount = 1,
+                                .pColorAttachments = &ref,
+                                .pDepthStencilAttachment = mixed ? &depthRef : NULL};
     VkRenderPassCreateInfo rci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-                                  .attachmentCount = 1,
-                                  .pAttachments = &attachment,
+                                  .attachmentCount = mixed ? 2 : 1,
+                                  .pAttachments = attachments,
                                   .subpassCount = 1,
                                   .pSubpasses = &sub};
     VkRenderPass pass = 0;
     CHECK(vkCreateRenderPass(device, &rci, NULL, &pass) == VK_SUCCESS);
+    VkImageView views[2] = {view, depthView};
     VkFramebufferCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
                                    .renderPass = pass,
-                                   .attachmentCount = 1,
-                                   .pAttachments = &view,
+                                   .attachmentCount = mixed ? 2 : 1,
+                                   .pAttachments = views,
                                    .width = Side,
                                    .height = Side,
                                    .layers = 1};
     VkFramebuffer frame = 0;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    if (mixed) {
+        views[0] = sampledOnly;
+        CHECK(vkCreateFramebuffer(device, &fci, NULL, &frame) != VK_SUCCESS);
+        views[0] = view;
+        vkDestroyImageView(device, sampledOnly, NULL);
+    }
+#endif
     CHECK(vkCreateFramebuffer(device, &fci, NULL, &frame) == VK_SUCCESS);
     VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     VkPipelineLayout layout = 0;
@@ -106,7 +173,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                   .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkViewport viewport = {.width = Side, .height = Side, .maxDepth = 1};
-    if (viewportMode) {
+    if (negativeViewport) {
         viewport.y = Side;
         viewport.height = -Side;
     }
@@ -142,6 +209,21 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     sm.codeSize = sizeof(triangle_frag);
     sm.pCode = triangle_frag;
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
+    VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
+                                .depthFailOp = VK_STENCIL_OP_KEEP,
+                                .passOp = viewportMode == 3 ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP,
+                                .compareOp = viewportMode == 3 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_EQUAL,
+                                .compareMask = 255,
+                                .writeMask = 255,
+                                .reference = viewportMode == 3 ? 5 : 3};
+    VkPipelineDepthStencilStateCreateInfo depthState = {.sType =
+                                                            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                                                        .depthTestEnable = VK_TRUE,
+                                                        .depthWriteEnable = viewportMode == 4,
+                                                        .depthCompareOp = VK_COMPARE_OP_LESS,
+                                                        .stencilTestEnable = VK_TRUE,
+                                                        .front = stencil,
+                                                        .back = stencil};
     VkGraphicsPipelineCreateInfo gpi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
                                         .stageCount = 2,
                                         .pStages = stages,
@@ -151,12 +233,33 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                         .pRasterizationState = &rsi,
                                         .pMultisampleState = &msi,
                                         .pColorBlendState = &cbi,
+                                        .pDepthStencilState = mixed ? &depthState : NULL,
                                         .pDynamicState = viewportMode == 2 ? &dynamic : NULL,
                                         .layout = layout,
                                         .renderPass = pass,
                                         .basePipelineIndex = -1};
     VkPipeline pipeline = 0;
     CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) == VK_SUCCESS);
+    VkPipeline checkPipeline = pipeline;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    if (mixed) {
+        VkPipeline invalid = VK_NULL_HANDLE;
+        if (viewportMode == 3) {
+            depthState.depthWriteEnable = VK_TRUE;
+            CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &invalid) != VK_SUCCESS);
+            depthState.depthWriteEnable = VK_FALSE;
+        } else {
+            depthState.front.passOp = depthState.back.passOp = VK_STENCIL_OP_REPLACE;
+            CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &invalid) != VK_SUCCESS);
+            depthState.front.passOp = depthState.back.passOp = VK_STENCIL_OP_KEEP;
+        }
+    }
+#endif
+    if (viewportMode == 3) {
+        depthState.front.compareOp = depthState.back.compareOp = VK_COMPARE_OP_EQUAL;
+        depthState.front.passOp = depthState.back.passOp = VK_STENCIL_OP_KEEP;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &checkPipeline) == VK_SUCCESS);
+    }
     vkDestroyShaderModule(device, stages[0].module, NULL);
     vkDestroyShaderModule(device, stages[1].module, NULL);
     VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -164,73 +267,134 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
                                        .commandBufferCount = 1};
     VkCommandBuffer cmd = NULL;
-    CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
-    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
-    VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                                    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                                    .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .image = image,
-                                    .subresourceRange = range};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
-                         NULL, 0, NULL, 1, &barrier);
-    VkClearValue clear = {.color = {.float32 = {0, 0, 1, 1}}};
-    VkRenderPassBeginInfo rpbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-                                  .renderPass = pass,
-                                  .framebuffer = frame,
-                                  .renderArea = {.extent = {Side, Side}},
-                                  .clearValueCount = 1,
-                                  .pClearValues = &clear};
-    vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    if (viewportMode == 2)
-        vkCmdSetViewport(cmd, 0, 1, &viewport);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRenderPass(cmd);
-    barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL,
-                         0, NULL, 1, &barrier);
-    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {Side, Side, 1}};
-    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
-    VkMemoryBarrier hostBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                                   .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hostBarrier, 0, NULL,
-                         0, NULL);
-    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
-    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
-    CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
-    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
-    void* map = NULL;
-    CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS && map);
-    if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-        VkMappedMemoryRange r = {
-            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory, .size = VK_WHOLE_SIZE};
-        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    for (unsigned passNumber = 0; passNumber < (mixed ? 2u : 1u); passNumber++) {
+        CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        if (mixed) {
+            const VkPipelineStageFlags depthStage =
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            const VkAccessFlags depthAccess =
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            VkImageMemoryBarrier ds = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                       .srcAccessMask = passNumber ? depthAccess : 0,
+                                       .dstAccessMask = passNumber ? depthAccess : VK_ACCESS_TRANSFER_WRITE_BIT,
+                                       .oldLayout = passNumber ? depthLayout : VK_IMAGE_LAYOUT_UNDEFINED,
+                                       .newLayout = passNumber ? depthLayout : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .image = depth,
+                                       .subresourceRange = depthRange};
+            if (passNumber) {
+                PFN_vkCmdPipelineBarrier2KHR barrier2 =
+                    (PFN_vkCmdPipelineBarrier2KHR)vkGetDeviceProcAddr(device, "vkCmdPipelineBarrier2KHR");
+                CHECK(barrier2);
+                VkImageMemoryBarrier2 b2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                            .srcStageMask = depthStage,
+                                            .srcAccessMask = depthAccess,
+                                            .dstStageMask = depthStage,
+                                            .dstAccessMask = depthAccess,
+                                            .oldLayout = depthLayout,
+                                            .newLayout = depthLayout,
+                                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                            .image = depth,
+                                            .subresourceRange = depthRange};
+                VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                               .imageMemoryBarrierCount = 1,
+                                               .pImageMemoryBarriers = &b2};
+                barrier2(cmd, &dependency);
+            } else
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL,
+                                     0, NULL, 1, &ds);
+            if (!passNumber) {
+                VkClearDepthStencilValue clearDs = {.depth = 0.5f, .stencil = 3};
+                vkCmdClearDepthStencilImage(cmd, depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearDs, 1, &depthRange);
+                ds.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                ds.newLayout = depthLayout;
+                ds.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                ds.dstAccessMask = depthAccess;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, depthStage, 0, 0, NULL, 0, NULL, 1, &ds);
+            }
+        }
+        VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                        .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = image,
+                                        .subresourceRange = range};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        VkClearValue clear = {.color = {.float32 = {0, 0, 1, 1}}};
+        VkRenderPassBeginInfo rpbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                      .renderPass = pass,
+                                      .framebuffer = frame,
+                                      .renderArea = {.extent = {Side, Side}},
+                                      .clearValueCount = 1,
+                                      .pClearValues = &clear};
+        vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, passNumber ? checkPipeline : pipeline);
+        if (viewportMode == 2)
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+        barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             NULL, 0, NULL, 1, &barrier);
+        VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                  .imageExtent = {Side, Side, 1}};
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+        VkMemoryBarrier hostBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                       .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hostBarrier, 0,
+                             NULL, 0, NULL);
+        CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VkSubmitInfo submit = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+        CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        void* map = NULL;
+        CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS && map);
+        if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange r = {
+                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory, .size = VK_WHOLE_SIZE};
+            CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+        }
+        unsigned red = 0, topRed = 0;
+        const uint32_t* pixels = map;
+        for (unsigned i = 0; i < Side * Side; ++i) {
+            CHECK(pixels[i] == 0xff0000ffu || pixels[i] == 0xffff0000u);
+            red += pixels[i] == 0xff0000ffu;
+            if (i < Side * Side / 2)
+                topRed += pixels[i] == 0xff0000ffu;
+        }
+        unsigned expected = viewportMode == 4 && passNumber == 1 ? 0 : 288;
+        CHECK(red == expected && pixels[0] == 0xffff0000u);
+        if (expected) {
+            CHECK(pixels[(Side / 2) * Side + Side / 2] == 0xff0000ffu);
+            CHECK(negativeViewport ? topRed < red / 2 : topRed > red / 2);
+        }
+        vkUnmapMemory(device, memory);
+        vkFreeCommandBuffers(device, pool, 1, &cmd);
     }
-    unsigned red = 0, topRed = 0;
-    const uint32_t* pixels = map;
-    for (unsigned i = 0; i < Side * Side; ++i) {
-        CHECK(pixels[i] == 0xff0000ffu || pixels[i] == 0xffff0000u);
-        red += pixels[i] == 0xff0000ffu;
-        if (i < Side * Side / 2)
-            topRed += pixels[i] == 0xff0000ffu;
-    }
-    CHECK(red == 288 && pixels[0] == 0xffff0000u && pixels[(Side / 2) * Side + Side / 2] == 0xff0000ffu);
-    CHECK(viewportMode ? topRed < red / 2 : topRed > red / 2);
-    vkUnmapMemory(device, memory);
-    vkFreeCommandBuffers(device, pool, 1, &cmd);
+    if (checkPipeline != pipeline)
+        vkDestroyPipeline(device, checkPipeline, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyFramebuffer(device, frame, NULL);
     vkDestroyRenderPass(device, pass, NULL);
+    if (mixed) {
+        vkDestroyImageView(device, depthView, NULL);
+        vkDestroyImage(device, depth, NULL);
+        vkFreeMemory(device, depthMemory, NULL);
+    }
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
@@ -238,6 +402,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         line("PASS: maintenance1 native negative static viewport, inverted triangle 288 red pixels");
     else if (viewportMode == 2)
         line("PASS: maintenance1 native negative dynamic viewport, inverted triangle 288 red pixels");
+    else if (viewportMode == 3)
+        line("PASS: maintenance2 native read-only depth / writable stencil, preserved depth and stencil write verified "
+             "by 288+288 red pixels");
+    else if (viewportMode == 4)
+        line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
+             "(288+0 red)");
     else
         line("PASS: standard stock-loader real SPIR-V triangle GPU draw, 288 red + 736 blue pixels");
     return 0;

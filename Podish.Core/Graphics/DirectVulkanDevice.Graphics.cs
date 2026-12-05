@@ -10,7 +10,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxGraphicsObjects = 32;
     private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler, BufferView, ComputePipeline }
     private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
-        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, bool colorStored = true, uint colorInitial = ColorLayout, uint colorFinal = ColorLayout, bool colorLoad = false)
+        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, bool colorStored = true, uint colorInitial = ColorLayout, uint colorFinal = ColorLayout, bool colorLoad = false, uint viewUsage = 0, uint depthAttachmentLayout = DepthLayout)
     {
         internal readonly GraphicsKind Kind = kind;
         internal readonly ulong Handle = handle, ParentA = parentA, ParentB = parentB, ParentC = parentC;
@@ -24,6 +24,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly uint SubpassCount = subpassCount, SubpassIndex = subpassIndex, Samples = samples;
         internal readonly bool HasDepth = hasDepth, ColorStored = colorStored, ColorLoad = colorLoad;
         internal readonly uint ColorInitial = colorInitial, ColorFinal = colorFinal;
+        internal readonly uint ViewUsage = viewUsage, DepthAttachmentLayout = depthAttachmentLayout;
     }
 
     private sealed partial class Device
@@ -156,12 +157,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private int SaveGraphics(Device d, FiberTask task, ulong token, ulong output, GraphicsKind kind, ulong handle,
-        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, bool colorStored = true, uint colorInitial = ColorLayout, uint colorFinal = ColorLayout, bool colorLoad = false)
+        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, bool colorStored = true, uint colorInitial = ColorLayout, uint colorFinal = ColorLayout, bool colorLoad = false, uint viewUsage = 0, uint depthAttachmentLayout = DepthLayout)
     {
         if (handle == 0) return InitializationFailed;
         try
         {
-            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage, pushBytes, pushStages, subpassCount, subpassIndex, samples, parentC, hasDepth, colorStored, colorInitial, colorFinal, colorLoad));
+            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage, pushBytes, pushStages, subpassCount, subpassIndex, samples, parentC, hasDepth, colorStored, colorInitial, colorFinal, colorLoad, viewUsage, depthAttachmentLayout));
             WriteToken(task, output, token);
         }
         catch
@@ -175,12 +176,12 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int CreateGraphicsObject(Session s, Device d, FiberTask task, ulong output, GraphicsKind kind, nint proc,
         void* info, ulong parentA = 0, ulong parentB = 0, uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null,
-        uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint samples = 1, ulong parentC = 0, bool hasDepth = false, bool colorStored = true, uint colorInitial = ColorLayout, uint colorFinal = ColorLayout, bool colorLoad = false)
+        uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint samples = 1, ulong parentC = 0, bool hasDepth = false, bool colorStored = true, uint colorInitial = ColorLayout, uint colorFinal = ColorLayout, bool colorLoad = false, uint viewUsage = 0, uint depthAttachmentLayout = DepthLayout)
     {
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token), handle = 0;
         int rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)proc)(d.Handle, info, null, &handle);
-        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, shader, pushBytes: pushBytes, pushStages: pushStages, subpassCount: subpassCount, samples: samples, parentC: parentC, hasDepth: hasDepth, colorStored: colorStored, colorInitial: colorInitial, colorFinal: colorFinal, colorLoad: colorLoad) : rc;
+        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, shader, pushBytes: pushBytes, pushStages: pushStages, subpassCount: subpassCount, samples: samples, parentC: parentC, hasDepth: hasDepth, colorStored: colorStored, colorInitial: colorInitial, colorFinal: colorFinal, colorLoad: colorLoad, viewUsage: viewUsage, depthAttachmentLayout: depthAttachmentLayout) : rc;
     }
 
     private static bool CreateHeader(ReadOnlySpan<byte> b, uint type) => Header(b, type) && U32(b, 16) == 0;
@@ -210,12 +211,28 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         Span<byte> b = stackalloc byte[80]; Read(task, address, b);
         ulong token = U64(b, 24);
-        if (!CreateHeader(b, 15) || U32(b, 32) != 1 || b[40..56].IndexOfAnyExcept((byte)0) >= 0 ||
-            !d.Images.TryGetValue(token, out var image) || !image.Bound || U32(b, 36) != image.Format || !WholeRange(b[56..], image.Aspect) ||
-            (image.Usage & (ColorAttachment | SampledImage | DepthAttachment)) == 0) return InitializationFailed;
+        if (U32(b, 0) != 15 || U32(b, 16) != 0 || U32(b, 32) != 1 || b[40..56].IndexOfAnyExcept((byte)0) >= 0 ||
+            !d.Images.TryGetValue(token, out var image) || !image.Bound || U32(b, 36) != image.Format ||
+            !WholeRange(b[56..], image.Aspect)) return InitializationFailed;
+        uint usage = image.Usage;
+        Span<byte> extension = stackalloc byte[24]; extension.Clear();
+        bool hasUsage = U64(b, 8) != 0;
+        if (hasUsage)
+        {
+            if (!d.Maintenance2Enabled ||
+                !ReadPromotedInput(task, U64(b, 8), DirectVulkanStruct.ImageViewUsageCreateInfo, extension))
+                return FeatureNotPresent;
+            usage = U32(extension, 16);
+            if ((usage & ~image.Usage) != 0) return InitializationFailed;
+        }
+        if ((usage & (ColorAttachment | SampledImage | DepthAttachment)) == 0) return InitializationFailed;
         InitHeader(b, 15); Put64(b, 24, image.Handle); Put32(b, 32, 1); Put32(b, 36, image.Format); ImageRange(b[56..], image.Aspect);
-        fixed (byte* ptr = b)
-            return CreateGraphicsObject(s, d, task, output, GraphicsKind.View, d.CreateView, ptr, token, width: image.Width, height: image.Height);
+        fixed (byte* ptr = b, ext = extension)
+        {
+            if (hasUsage) PutPointer(b, 8, ext);
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.View, d.CreateView, ptr, token,
+                width: image.Width, height: image.Height, viewUsage: usage);
+        }
     }
 
     private int CreateShader(Session s, Device d, FiberTask task, ulong address, ulong output)
@@ -248,6 +265,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> b = stackalloc byte[64]; Read(task, address, b);
         uint subpassCount = U32(b, 32), dependencyCount = U32(b, 48), attachmentCount = U32(b, 20);
         bool hasDepth = attachmentCount == 2;
+        uint depthLayout = DepthLayout;
         if (!CreateHeader(b, 38) || attachmentCount is not (1 or 2) || subpassCount is 0 or > 2 || hasDepth && subpassCount != 1 ||
             dependencyCount != subpassCount - 1 && !(subpassCount == 1 && dependencyCount == 1)) return InitializationFailed;
         Span<byte> attachment = stackalloc byte[(int)attachmentCount * 36], subpasses = stackalloc byte[(int)subpassCount * 72],
@@ -270,11 +288,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (hasDepth)
         {
             var depth = attachment[36..];
+            depthLayout = U32(depth, 28);
             // Both aspects pre-cleared and loaded/stored, no implicit
             // ownership/content transitions or DS-only subpass.
             if (samples != 1 || U32(depth, 0) != 0 || U32(depth, 4) != DepthStencil || U32(depth, 8) != 1 ||
                 U32(depth, 12) != 0 || U32(depth, 16) != 0 || U32(depth, 20) != 0 || U32(depth, 24) != 0 ||
-                U32(depth, 28) != DepthLayout || U32(depth, 32) != DepthLayout ||
+                !ValidDepthLayout(d, depthLayout) || U32(depth, 32) != depthLayout ||
                 ImageFormat(d.ImageFormatQuery, d.Physical, DepthAttachment, 0, formatProperties, DepthStencil) != Success)
                 return FormatNotSupported;
         }
@@ -289,7 +308,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (hasDepth)
             {
                 Read(task, U64(sub, 48), depthReference);
-                if (U32(depthReference, 0) != 1 || U32(depthReference, 4) != DepthLayout) return InitializationFailed;
+                if (U32(depthReference, 0) != 1 || U32(depthReference, 4) != depthLayout) return InitializationFailed;
             }
             sub.Clear(); Put32(sub, 24, 1);
         }
@@ -320,7 +339,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             PutPointer(b, 24, att); PutPointer(b, 40, sub);
             if (dependencyCount != 0) PutPointer(b, 56, dep);
             return CreateGraphicsObject(s, d, task, output, GraphicsKind.RenderPass, d.CreateRenderPass, ptr,
-                subpassCount: subpassCount, samples: samples, hasDepth: hasDepth, colorStored: U32(attachment, 16) == 0, colorInitial: initial, colorFinal: final, colorLoad: load);
+                subpassCount: subpassCount, samples: samples, hasDepth: hasDepth, colorStored: U32(attachment, 16) == 0, colorInitial: initial, colorFinal: final, colorLoad: load, depthAttachmentLayout: depthLayout);
         }
     }
 
@@ -335,7 +354,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong viewToken = U64(a, 0);
         if (!GetGraphics(d, viewToken, GraphicsKind.View, out var view) || width != view.Width || height != view.Height ||
             !d.Images.TryGetValue(view.ParentA, out var image) ||
-            (pass.ColorInitial == PresentLayout || pass.ColorFinal == PresentLayout) && image.Imported is not { RenderTarget: true } || (image.Usage & ColorAttachment) == 0 || image.Samples != pass.Samples || (image.Usage & TransientAttachment) != 0 && (pass.ColorStored || pass.HasDepth))
+            (pass.ColorInitial == PresentLayout || pass.ColorFinal == PresentLayout) && image.Imported is not { RenderTarget: true } || (view.ViewUsage & ColorAttachment) == 0 || image.Samples != pass.Samples || (image.Usage & TransientAttachment) != 0 && (pass.ColorStored || pass.HasDepth))
             return InitializationFailed;
         ulong depthToken = 0;
         Put64(a, 0, view.Handle);
@@ -344,7 +363,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             depthToken = U64(a, 8);
             if (!GetGraphics(d, depthToken, GraphicsKind.View, out var depthView) || width != depthView.Width || height != depthView.Height ||
                 !d.Images.TryGetValue(depthView.ParentA, out var depthImage) || depthImage.Format != DepthStencil ||
-                depthImage.Samples != 1 || (depthImage.Usage & DepthAttachment) == 0) return InitializationFailed;
+                depthImage.Samples != 1 || (depthView.ViewUsage & DepthAttachment) == 0) return InitializationFailed;
             Put64(a, 8, depthView.Handle);
         }
         InitHeader(b, 37); Put64(b, 24, pass.Handle); Put32(b, 32, pass.HasDepth ? 2u : 1u);
@@ -353,7 +372,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             PutPointer(b, 40, views);
             return CreateGraphicsObject(s, d, task, output, GraphicsKind.Framebuffer, d.CreateFramebuffer, ptr, passToken,
-                viewToken, width, height, parentC: depthToken, hasDepth: pass.HasDepth);
+                viewToken, width, height, parentC: depthToken, hasDepth: pass.HasDepth, depthAttachmentLayout: pass.DepthAttachmentLayout);
         }
     }
 
@@ -453,12 +472,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             Read(task, depthAddress, dsInfo);
             if (!CreateHeader(dsInfo, 25) || U32(dsInfo, 20) > 1 || U32(dsInfo, 24) > 1 || U32(dsInfo, 28) > 7 ||
-                U32(dsInfo, 32) != 0 || U32(dsInfo, 36) > 1) return FeatureNotPresent;
+                U32(dsInfo, 32) != 0 || U32(dsInfo, 36) > 1 ||
+                pass.DepthAttachmentLayout == DepthReadOnlyStencilLayout && U32(dsInfo, 24) != 0) return FeatureNotPresent;
             // No separate per-face stencil settings in this bounded profile.
             var frontState = dsInfo[40..68]; var backState = dsInfo[68..96];
             if (U32(dsInfo, 36) != 0)
             {
                 for (int i = 0; i < 16; i += 4) if (U32(frontState, i) > 7) return InitializationFailed;
+                // For read-only stencil require KEEP on all operations.
+                // This remains safe even when dynamic write masks change.
+                if (pass.DepthAttachmentLayout == DepthStencilReadOnlyLayout &&
+                    (U32(frontState, 0) != 0 || U32(frontState, 4) != 0 || U32(frontState, 8) != 0))
+                    return FeatureNotPresent;
                 for (int i = 16; i < 28; i += 4)
                 {
                     uint bit = 1u << (i / 4 + 2);
@@ -604,7 +629,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, f[3], attachment); Read(task, f[5], rectangle);
         uint aspect = U32(attachment, 0);
         if (aspect == 1 ? U32(attachment, 4) != 0 || !ColorValue(attachment[8..]) :
-            !frame.HasDepth || aspect is not (2 or 4 or 6) || !DepthStencilValue(attachment[8..], aspect)) return Poison(c);
+            !frame.HasDepth || aspect is not (2 or 4 or 6) || !AspectWritable(frame.DepthAttachmentLayout, aspect) || !DepthStencilValue(attachment[8..], aspect)) return Poison(c);
         if (aspect != 1)
         {
             Put32(attachment, 4, 0);
@@ -644,7 +669,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!GetGraphics(d, frame.ParentC, GraphicsKind.View, out var depthView) ||
                 !d.Images.TryGetValue(depthView.ParentA, out var depthImage) || depthImage.MemoryToken == 0)
                 return Poison(c);
-            var depthUse = UseImage(d, c, depthImage, depthView.ParentA, DepthLayout);
+            var depthUse = UseImage(d, c, depthImage, depthView.ParentA, pass.DepthAttachmentLayout);
             if (depthUse == null || !depthUse.Defined || !depthUse.DepthReady || depthUse.Rendered) return Poison(c);
             depthUse.Rendered = true;
             UseGraphics(c, frame.ParentC);

@@ -379,7 +379,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (type is 1 or 2)
         {
             if (U32(b, 16) != ShaderReadLayout || !GetGraphics(d, imageToken, GraphicsKind.View, out var view) ||
-                !d.Images.TryGetValue(view.ParentA, out var resource) || (resource.Usage & SampledImage) == 0) return false;
+                !d.Images.TryGetValue(view.ParentA, out var resource) || (view.ViewUsage & SampledImage) == 0) return false;
             image = view.Handle;
         }
         b.Clear(); Put64(b, 0, sampler); Put64(b, 8, image); Put32(b, 16, type == 0 ? 0 : ShaderReadLayout);

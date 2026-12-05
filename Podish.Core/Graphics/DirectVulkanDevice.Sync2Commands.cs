@@ -132,9 +132,9 @@ internal sealed unsafe partial class DirectVulkanDevice
                 args[2] = release ? stage : TopStage; args[3] = release ? 0x2000u : stage;
                 return NativePresentBarrier(d, c, image, U64(b, 64), legacy, args);
             }
-            if (!LayoutAccess(old, out uint ss, out uint sa, out uint su) ||
+            if (!d.Maintenance2Enabled && (MixedDepthLayout(old) || MixedDepthLayout(next)) || !LayoutAccess(old, out uint ss, out uint sa, out uint su) ||
                 !LayoutAccess(next, out uint ds, out uint da, out uint du) ||
-                next == Undefined || (old == next && old != DepthLayout) ||
+                next == Undefined || (old == next && !AttachmentDepthLayout(old)) ||
                 !LayoutStage2(U64(b, 16), U64(b, 24), ss, sa) ||
                 !LayoutStage2(U64(b, 32), U64(b, 40), ds, da) ||
                 (image.Usage & (su | du)) != (su | du)) return Poison(c);
@@ -149,7 +149,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             PutPointer(info, 56, ic == 0 ? null : i);
             ((delegate* unmanaged<nint, void*, void>)d.Barrier2)(c.Handle, p);
         }
-        if (use != null) { use.Layout = next; use.DepthReady = next == DepthLayout; }
+        if (use != null) { use.Layout = next; use.DepthReady = AttachmentDepthLayout(next); }
         c.ImageOperations++;
         return Success;
     }

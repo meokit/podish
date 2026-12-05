@@ -23,6 +23,8 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
                   f'_Static_assert({constant} == {stype}, "{name} sType");',
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 for name, member, offset in [
+    ("VkPhysicalDevicePointClippingProperties", "pointClippingBehavior", 16),
+    ("VkImageViewUsageCreateInfo", "usage", 16),
     ("VkPhysicalDeviceTimelineSemaphoreFeatures", "timelineSemaphore", 16),
     ("VkPhysicalDeviceTimelineSemaphoreProperties", "maxTimelineSemaphoreValueDifference", 16),
     ("VkSemaphoreTypeCreateInfo", "semaphoreType", 16), ("VkSemaphoreTypeCreateInfo", "initialValue", 24),

@@ -346,7 +346,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             TransferDstLayout => (TransferStage, TransferWriteAccess, TransferDestination),
             TransferSrcLayout => (TransferStage, TransferReadAccess, TransferSource),
             ColorLayout => (ColorStage, ColorWrite, ColorAttachment),
-            DepthLayout => (DepthStage, DepthAccess, DepthAttachment),
+            DepthLayout or DepthReadOnlyStencilLayout or DepthStencilReadOnlyLayout => (DepthStage, DepthAccess, DepthAttachment),
             ShaderReadLayout => (0x80u, 0x20u, SampledImage),
             _ => (0u, 0u, 0u)
         };
@@ -425,12 +425,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong token = U64(b, 40);
         if (old == PresentLayout || next == PresentLayout)
             return d.Images.TryGetValue(token, out var presented) ? NativePresentBarrier(d, c, presented, token, b, f) : Poison(c);
-        if (!Header(b, 45) || !LayoutAccess(old, out uint srcStage, out uint srcAccess, out uint srcUsage) ||
-            !LayoutAccess(next, out uint dstStage, out uint dstAccess, out uint dstUsage) || next == Undefined || (old == next && old != DepthLayout) ||
+        if (!Header(b, 45) || !d.Maintenance2Enabled && (MixedDepthLayout(old) || MixedDepthLayout(next)) || !LayoutAccess(old, out uint srcStage, out uint srcAccess, out uint srcUsage) ||
+            !LayoutAccess(next, out uint dstStage, out uint dstAccess, out uint dstUsage) || next == Undefined || (old == next && !AttachmentDepthLayout(old)) ||
             (uint)f[2] != srcStage || (uint)f[3] != dstStage || U32(b, 16) != srcAccess || U32(b, 20) != dstAccess ||
             U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily || !d.Images.TryGetValue(token, out var image) || !image.Bound || !WholeRange(b[48..], image.Aspect) ||
             (image.Usage & (srcUsage | dstUsage)) != (srcUsage | dstUsage) ||
-            ((old is ColorLayout or ShaderReadLayout or DepthLayout || next is ColorLayout or ShaderReadLayout or DepthLayout) && (d.QueueFlags & 1) == 0)) return Poison(c);
+            ((old is ColorLayout or ShaderReadLayout || next is ColorLayout or ShaderReadLayout || AttachmentDepthLayout(old) || AttachmentDepthLayout(next)) && (d.QueueFlags & 1) == 0)) return Poison(c);
         var use = UseImage(d, c, image, token, old);
         if (use == null) return Poison(c);
         b.Clear(); Put32(b, 0, 45); Put32(b, 16, srcAccess); Put32(b, 20, dstAccess);
@@ -440,7 +440,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, uint, uint, uint, uint, void*, uint, void*, uint, void*, void>)d.Barrier)
                 (c.Handle, srcStage, dstStage, 0, 0, null, 0, null, 1, ptr);
         use.Layout = next;
-        use.DepthReady = next == DepthLayout;
+        use.DepthReady = AttachmentDepthLayout(next);
         c.ImageOperations++;
         return Success;
     }

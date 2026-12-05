@@ -164,14 +164,21 @@ static int run_promoted(void) {
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority};
-    const char* exts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",       "VK_KHR_map_memory2",
-                          "VK_KHR_driver_properties",        "VK_KHR_copy_commands2",     "VK_KHR_maintenance3",
-                          "VK_KHR_synchronization2",         "VK_KHR_timeline_semaphore", "VK_KHR_maintenance1"};
+    const char* exts[] = {"VK_KHR_get_memory_requirements2",
+                          "VK_KHR_bind_memory2",
+                          "VK_KHR_map_memory2",
+                          "VK_KHR_driver_properties",
+                          "VK_KHR_copy_commands2",
+                          "VK_KHR_maintenance3",
+                          "VK_KHR_synchronization2",
+                          "VK_KHR_timeline_semaphore",
+                          "VK_KHR_maintenance1",
+                          "VK_KHR_maintenance2"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 9,
+                              .enabledExtensionCount = 10,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
@@ -189,7 +196,7 @@ static int run_promoted(void) {
     features.pNext = &sync2;
     dci.enabledExtensionCount = 6;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 9;
+    dci.enabledExtensionCount = 10;
     sync2.synchronization2 = 2;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     // An extension can be enabled without enabling its optional device bit.
@@ -215,9 +222,10 @@ static int run_promoted(void) {
     device = NULL;
     sync2.synchronization2 = VK_TRUE;
     timeline.timelineSemaphore = VK_TRUE;
-    dci.enabledExtensionCount = 9;
+    dci.enabledExtensionCount = 10;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
+    CHECK(!vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
 #if defined(PODISH_VK_INFLIGHT_CLOSE) && defined(PODISH_VK_HAL_WRAPPERS)
     CHECK(inflight_close(loader, physical, instance, device) == 0);
     CHECK(hal->common.close((struct hal_device_common*)hal) == 0);

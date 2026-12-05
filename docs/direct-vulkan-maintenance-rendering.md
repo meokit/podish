@@ -38,3 +38,91 @@ in the opposite half; original positive viewport still passes. Descriptor
 pool exhaustion returns OUT_OF_POOL_MEMORY. Real trim is exercised while
 future transfer commands are admitted, then actual copy/blit/resolve and
 readback complete. Core/extension resolver disabled when not enabled.
+
+## Maintenance2
+
+`VK_KHR_maintenance2` has no new commands and no dependency in the fixed
+registry. Advertise only actual native core 1.1 or real KHR driver extension.
+`VkPhysicalDevicePointClippingProperties` uses a bounded Properties2 node
+and the real native enumerated property (KosmicKrisp USER_CLIP_PLANES_ONLY).
+`VkImageViewUsageCreateInfo` accepts a single reviewed pNext node on an
+enabled device, exact nonzero view-capable usage subset of the owned image,
+and propagates it to actual vkCreateImageView. The authoritative view usage
+also gates framebuffer attachments and descriptor image binding. Arbitrary
+pNext, usage expansion and wrong type are rejected.
+
+Both mixed depth/stencil layouts are enabled for actual owned D32S8
+attachments, with whole-image legacy and Sync2 transitions. A render pass
+keeps its exact mixed layout in native depth attachment and reference.
+Read-only depth forbids depth writes; read-only stencil requires KEEP
+operations even when dynamic write masks are used. ClearAttachments rejects
+writes to a read-only aspect. The existing bound full-image preclear/LOAD/
+STORE and depth synchronization rules are retained. No input attachments,
+tessellation, sampled depth or per-aspect subresource projection added.
+
+Native GPU tests use two passes on each mixed layout:
+* Read-only depth / writable stencil: clear depth .5/stencil 3, first draw
+  writes stencil 5 but not depth, second uses EQUAL stencil 5 and LESS depth;
+  288 red pixels in each pass, verifying actual stencil persistence and
+  unchanged depth.
+* Writable depth / read-only stencil: initial stencil 3 permits the first
+  LESS depth test and writes depth; second pass has zero red because the
+  depth is now equal, proving writable depth persisted.
+* Actual color-only and sampled-only image views restrict host usage;
+  direct probe rejects a sampled-only view as framebuffer, as well as
+  an out-of-subset usage or pipeline writes to read-only aspect. Stock
+  loader renders the valid restricted view and mixed layouts.
+* Both native legacy and Sync2 barrier paths are used. No asynchronous
+  graphics, no PGR1 behavior or version changes.
+
+## Dynamic rendering dependency topology (next gates)
+
+Exact entries in the pinned registry:
+- Dynamic rendering requires ((Properties2 or Vulkan 1.1) +
+  depth_stencil_resolve) OR Vulkan 1.2.
+- Depth/stencil resolve requires create_renderpass2 OR Vulkan 1.2.
+- Create_renderpass2 requires (multiview + maintenance2) OR Vulkan 1.1.
+- Multiview requires Properties2 OR Vulkan 1.1 and **requires** the
+  multiview feature. It must not be advertised as a false optional bit.
+
+For the current Vulkan 1.0 guest the shortest path is therefore **actual
+maintenance2, multiview, RenderPass2, depth/stencil resolve, dynamic
+rendering**, enabling each chain in the guest device. Properties2 already
+exists. Native capability snapshot: KosmicKrisp advertises all five KHR
+device extensions, multiview=1 (geometry/tessellation multiview feature
+bits false), maxMultiviewViewCount=32; supported native depth resolve
+modes=47 and stencil=45. Native core13 dynamicRendering=1. Native 1.3 path
+uses core negotiation; a native ceiling 1.1 KHR path will have to enable
+the actual native RenderPass2 + depth/stencil resolve dependencies as well.
+
+Do **not** bump the guest core to bypass this. The registry has 28 new 1.1
+commands; 15 have an implemented spelling (including version enumeration
+and KHR aliases), 13 remain: DispatchBase, SetDeviceMask, descriptor update
+template create/destroy/update, sampler YCbCr conversion create/destroy,
+physical device groups enumeration, device group peer memory features,
+GetDeviceQueue2, external buffer/fence/semaphore properties. Coverage of
+commands alone does not prove 1.1: required multiview and relevant shader
+draw parameters, storage/capability/limit semantics are not present.
+Vulkan 1.2 would add significantly more. Keep the core at 1.0.
+
+Multiview gate: implement real bounded array-layer images/views and
+whole-array transfer/layout tracking; current maxImageArrayLayers=1 and
+whole-image definition rules cannot support multiview. Enable actual
+host multiview feature only when requested; verify the Vulkan minimum
+view-count domain, native properties, render-pass view masks, layered
+attachments, actual shader ViewIndex and two distinct layer color patterns
+via GPU readback. Keep optional geometry/tessellation false. Only then
+advertise multiview. Next, real registry-backed RenderPass2 marshalling and
+begin/subpass/end commands, reusing existing render-pass semantics, followed
+by real depth/stencil resolve and its native mode/property validation.
+
+Dynamic backend design: pipeline with renderPass=NULL and owned native
+PipelineRenderingCreateInfo formats/view mask; separate typed active
+rendering scope instead of invented framebuffer handles; validate color/
+depth/stencil attachment views/usage/layout/ownership, extent/samples,
+load/store/resolve and pipeline compatibility. Native feature negotiation
+must enable only requested supported feature. Use ordinary synchronous
+graphics completion initially (existing PGR1 epochs and pending refs remain
+authoritative). Host native availability alone does not advertise the KHR
+extension; no private guest API/extension, no synthetic dependency support.
+

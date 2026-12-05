@@ -3,6 +3,18 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
 #define QUERY(name)                                                                                                    \
     PFN_##name name = (PFN_##name)get(instance, #name);                                                                \
     CHECK(name)
+    QUERY(vkEnumerateDeviceExtensionProperties);
+    VkExtensionProperties extensions[32];
+    uint32_t extensionCount = 32;
+    CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &extensionCount, extensions) == VK_SUCCESS);
+    unsigned maintenanceBits = 0;
+    extern int strcmp(const char*, const char*);
+    for (uint32_t i = 0; i < extensionCount; i++) {
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_maintenance1") ? 1 : 0;
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_maintenance2") ? 2 : 0;
+        CHECK(strcmp(extensions[i].extensionName, "VK_KHR_dynamic_rendering"));
+    }
+    CHECK(maintenanceBits == 3);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);
@@ -19,8 +31,10 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     vkGetPhysicalDeviceFeatures2KHR(physical, &features);
     CHECK(!features.features.geometryShader && !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
           timeline.timelineSemaphore == VK_TRUE);
+    VkPhysicalDevicePointClippingProperties clipping = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES};
     VkPhysicalDeviceTimelineSemaphoreProperties timelineProps = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES, .pNext = &clipping};
     VkPhysicalDeviceMaintenance3Properties maintenance = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES, .pNext = &timelineProps};
     VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
@@ -29,6 +43,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
                                               .pNext = &driver};
     vkGetPhysicalDeviceProperties2KHR(physical, &properties);
     CHECK(timelineProps.maxTimelineSemaphoreValueDifference >= UINT32_MAX);
+    CHECK(clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY);
     CHECK(maintenance.maxPerSetDescriptors == 16 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);
     CHECK(properties.properties.apiVersion == VK_API_VERSION_1_0 && driver.driverID == 28 && driver.driverName[0]);
     CHECK(properties.properties.limits.maxImageDimension2D <= 1024 &&

@@ -818,6 +818,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         uint extensionCount = U32(bytes, 48);
         if (!TryExtensions(task, extensionCount, U64(bytes, 56), AvailableDeviceExtensions(s, physical), out var enabled))
             return ExtensionNotPresent;
+        var maintenance2Path = (enabled & GuestExtension.Maintenance2) != 0 ? NativeMaintenance2(s, physical) : NativeMaintenance2Path.None;
         var maintenance1Path = (enabled & GuestExtension.Maintenance1) != 0 ? NativeMaintenance1(s, physical) : NativeMaintenance1Path.None;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
         if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline))
@@ -858,10 +859,11 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         Put32(nativeFeature, 16, sync2 ? 1u : 0u);
         InitHeader(nativeTimeline, (uint)DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures);
         Put32(nativeTimeline, 16, timeline ? 1u : 0u);
-        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name,
+        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name,
             feature = nativeFeature, timelineFeature = nativeTimeline)
         {
-            byte** nativeExtensions = stackalloc byte*[4];
+            byte** nativeExtensions = stackalloc byte*[5];
+            if (maintenance2Path == NativeMaintenance2Path.Khr) nativeExtensions[ci.ExtensionCount++] = maintenance2Ext;
             if (maintenance1Path == NativeMaintenance1Path.Khr) nativeExtensions[ci.ExtensionCount++] = maintenance1Ext;
             if (nativeBufferAlignment != 0) nativeExtensions[ci.ExtensionCount++] = extension;
             if (sync2Path == NativeSync2Path.Khr) nativeExtensions[ci.ExtensionCount++] = syncExt;

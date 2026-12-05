@@ -536,3 +536,13 @@ Vulkan 1.0, not a complete conformant promoted feature set.
   pixels, maintenance3, Sync2, stock PGR1 3-frame GPU presentation and
   actual retire/reacquire, 37×29 backing reimport GPU roundtrip with
   1073 green pixels preserved all pass; **PGR1 ABI unchanged**.
+
+### Maintenance1/2 and dynamic rendering dependency gate
+
+Actual maintenance1 native trim, negative static/dynamic viewport,
+transfer query and out-of-pool memory semantics, plus maintenance2
+view usage/point clipping and mixed depth/stencil layouts now advance the
+restricted 1.0 profile. See [maintenance and rendering gates](direct-vulkan-maintenance-rendering.md)
+for measured GPU results and pinned-registry dependency topology. Dynamic
+rendering is not advertised: real multiview, RenderPass2 and depth/stencil
+resolve remain required prerequisites while guest core is 1.0.

@@ -279,6 +279,8 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkTimelineSemaphoreSubmitInfo", 1000207003, 48),
     ("VkSemaphoreWaitInfo", 1000207004, 40),
     ("VkSemaphoreSignalInfo", 1000207005, 32),
+    ("VkPhysicalDevicePointClippingProperties", 1000117000, 24),
+    ("VkImageViewUsageCreateInfo", 1000117002, 24),
 )
 
 def vulkan_canonical_name(name):

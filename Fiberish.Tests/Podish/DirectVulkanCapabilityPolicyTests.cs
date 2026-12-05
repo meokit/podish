@@ -23,6 +23,13 @@ public sealed class DirectVulkanCapabilityPolicyTests
     }
 
     [Theory]
+    [InlineData(1, 4, false, 1)]
+    [InlineData(4, 0, true, 2)]
+    [InlineData(0, 4, false, 0)]
+    public void Maintenance2RequiresActualCoreOrExtension(int instance, int physical, bool extension, int expected) =>
+        Assert.Equal(expected, (int)DirectVulkanCapabilityPolicy.Maintenance2(Api(instance), Api(physical), extension));
+
+    [Theory]
     [InlineData(1, 4, false, false, 1)]
     [InlineData(4, 0, true, false, 2)]
     [InlineData(0, 4, false, false, 0)]

@@ -63,16 +63,12 @@ owner gate would prevent the host signal itself.
 
 ## Next capability gates
 
-Maintenance1 includes negative viewport height, command pool trimming and
-transfer-only queue/image transfer/format semantics; the current restricted
-viewport/queue profile cannot advertise it merely by adding TrimCommandPool.
-Dynamic rendering requires native feature negotiation, rendering attachment
-and resolve/depth/stencil marshalling, pipeline rendering compatibility (no
-render pass), and command begin/end state/epoch tracking. Neither extension
-should be advertised until its supported domain and actual GPU regression
-are established. Other promoted groups remain independent of the guest core
-version.
-
+Maintenance1 and maintenance2 have since been implemented within the
+restricted profile. See [maintenance/rendering gates](direct-vulkan-maintenance-rendering.md)
+for actual native results and the required multiview, RenderPass2,
+depth/stencil resolve dependency topology. Dynamic rendering is still not
+advertised; neither host native support nor a test probe bypasses guest
+dependencies.
 
 ## Actual acceptance
 
