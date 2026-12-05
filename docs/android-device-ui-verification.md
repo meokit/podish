@@ -35,19 +35,20 @@ daemon, Wayland socket/SHM, Wasm memory and browser canvas; it is **not**
 Android's init, SurfaceFlinger, Launcher3, an APK or a fake UI image.
 The fixture provides a tiny independent gate for the GUI transport.
 
-The fixture's default `nonblocking` mode generates a test-only copy of
-`android/hwc/wayland.c` with nonblocking receive and guest yielding,
-because blocking poll/read did not resume in this baseline. No
-production HWC code is altered. Use `blocking` mode to reproduce the
-original handshake issue and `exit` to verify real zero exit status
-without a display. The UI smoke imposes a timeout and closes its browser.
+The original product-layer baseline used `nonblocking` mode (a test-only
+copy of the HWC client) because its normal blocking poll/read stalled.
+The [async syscall observer follow-up](browser-blocking-io.md) fixes
+the kernel completion path; the default `blocking` fixture now uses
+`android/hwc/wayland.c` unchanged. `exit` verifies the real zero exit
+status without a display. The UI smoke imposes a timeout and closes
+its browser.
 
 ```sh
 dotnet build Podish.Cli -c Release -p:FiberGuestI386=false \
     -p:FibercpuBakingPreset=1.5m -p:AArch64Jit=ON
 cli="$PWD/Podish.Cli/bin/1.5m/Release/net12.0/Podish.Cli.dll"
 # Requires zig, Python 3, Playwright + a compatible Chromium.
-tests/android/build-browser-device-fixture.sh "$cli" /tmp/device-probe nonblocking
+tests/android/build-browser-device-fixture.sh "$cli" /tmp/device-probe blocking
 tests/android/build-browser-device-fixture.sh "$cli" /tmp/device-exit exit
 ln -s /tmp/device-probe/.fiberpod/oci/images/arm64@localhost_podish-device-probe_test \
     /tmp/podish-device-web/wwwroot/probe
@@ -96,9 +97,9 @@ python3 scripts/android/generate-device-contract-swift.py --check
 | Apple prototype | All Swift app sources typecheck on macOS 26 and iOS 26 simulator targets; isolated preview compiled and rendered on macOS and dedicated iPhone 17 Pro iOS 26.2 simulator. No NativeAOT app package claimed; no actual Android session on Apple |
 | Additional existing .NET tests | With ARM64-only build, 6 legacy ContainerLaunchSpecResolver/ContainerMemoryLimits tests failed (i386 fixture/default platform assumptions); not presented as a green full regression suite |
 
-## Outstanding Android boot and hardware gates
+## Historical product-layer Android boot and hardware gates
 
-A prepared stock ReDroid diagnostic image from the existing test fixtures
+At the original GUI baseline, a prepared stock ReDroid diagnostic image from the existing test fixtures
 was started through the new device UI with 1.5 GiB/540×320. It entered
 the actual guest session but emitted no frame in a 12-minute observation
 window. Stop re-enabled configuration and cancel worked. The original
@@ -110,7 +111,9 @@ Both blocking `poll` and blocking `read` trials stalled; nonblocking
 receive/yield produced exact frames. This narrows the problem to the
 existing guest wait/resume path but does not establish its underlying
 kernel cause. No change to the kernel, Host GL or hardware graphics
-is included here.
+was included in the original product slice. The follow-up
+[blocking I/O investigation](browser-blocking-io.md) reports the actual
+scheduler fix and subsequent boot results.
 
 Do not market the preview as a working Android game emulator until
 actual full Android cold boot, first Launcher3 frame, repeated frames,

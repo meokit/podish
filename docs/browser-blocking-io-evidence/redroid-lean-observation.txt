@@ -1,0 +1,7 @@
+T+0s Preparing runtime: Starting a new, temporary guest.
+T+2s Session started · waiting for display: Guest session created. Android cold boot can take several minutes.
+CONSOLE info [podish/android] first Wayland shm frame 540x320
+T+34s First frame received: Observed a 540 × 320 Wayland frame. Android boot completion and input are not verified.
+T+34s real guest frame captured
+RESULT first_frame_seconds=34 final_status=First frame received
+STOP Stop did not acknowledge; worker terminated. Temporary guest data discarded.
