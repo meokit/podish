@@ -123,7 +123,9 @@ dotnet "$cli" run --rm --android-binder --network private \
 
 The explicit direct profile fails if required devices or HALs are absent.
 The actual generated HAL uses `/dev/podish-vulkan-direct`; gralloc and
-HWC allocate/transfer independent PGR1 through `/dev/podish-gpu`. The
+HWC allocate/transfer independent PGR1 through `/dev/podish-gpu`. The allocator and HWC use the same
+[backend-neutral PGR1 layout](../docs/pgr1-linear-layout.md) for native GL
+and Vulkan, without a guest Vulkan layout device. The
 shared backing contract enforces actual GPU consumer retirement before
 the next producer write. The direct HWC path has no CPU pixel fallback.
 The default software boot and explicit WebGPU profile do not use this path.

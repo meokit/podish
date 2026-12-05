@@ -1,5 +1,10 @@
 # Direct Android native-buffer Vulkan and presentation
 
+> **Current shared layout:** [PGR1 backend-neutral ABI](pgr1-linear-layout.md).
+> PGR1 no longer depends on guest Vulkan layout discovery; Direct Vulkan
+> imports the backing as an external VkBuffer and copies to/from its own
+> optimal VkImage. Older linear-image import evidence below is historical.
+
 > **Current backend policy:** Only the pinned, packaged KosmicKrisp host ICD is
 > supported. Historical multi-driver results below describe earlier experiments,
 > not supported configurations. Use `PODISH_KOSMICKRISP_LIBRARY`; see
