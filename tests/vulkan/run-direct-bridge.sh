@@ -25,7 +25,11 @@ done
 extra=()
 run_extra=()
 probe=direct-discovery-probe.c
-if [[ ${PODISH_VK_HAL_MODULE:-0} == 1 ]]; then
+if [[ ${PODISH_VK_NATIVE_BUFFER:-0} == 1 ]]; then
+    probe=direct-native-buffer-probe.c
+    export PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1
+    run_extra=(--venus-renderer "${PODISH_VK_VENUS_RENDERER:?required Venus renderer for PRIME backing}")
+elif [[ ${PODISH_VK_HAL_MODULE:-0} == 1 ]]; then
     probe=direct-hal-probe.c
     export PODISH_DIRECT_VULKAN_HAL=1
 elif [[ ${PODISH_VK_SHADER_DISABLED:-0} == 1 ]]; then
@@ -58,7 +62,7 @@ if [[ ${PODISH_VK_PREFER_NONCOHERENT:-0} == 1 ]]; then
 fi
 if [[ ${PODISH_VK_SMP:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_SMP -mno-outline-atomics)
-    run_extra=(--vcpus 4)
+    run_extra+=(--vcpus 4)
 fi
 cat > "$tmp/start.S" <<'ASM'
 .text

@@ -452,7 +452,7 @@ public sealed class ContainerRuntimeService
             {
                 try
                 {
-                    directVulkan = new DirectVulkanDevice(directLibrary, _logger);
+                    directVulkan = new DirectVulkanDevice(directLibrary, _logger, nativeBufferBackingAvailable: venus != null);
                 }
                 catch (Exception ex) when (venus != null &&
                                            ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)

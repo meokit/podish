@@ -34,10 +34,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private int _liveInstances;
     private bool _disposed, _retainLibrary;
 
-    internal DirectVulkanDevice(string path, ILogger logger)
+    internal DirectVulkanDevice(string path, ILogger logger, bool nativeBufferBackingAvailable = false)
     {
         if (OperatingSystem.IsBrowser() || !Environment.Is64BitProcess)
             throw new PlatformNotSupportedException("Direct Vulkan requires a native 64-bit host.");
+        _nativeBuffersRequested = nativeBufferBackingAvailable && OperatingSystem.IsMacOS() &&
+            Environment.GetEnvironmentVariable("PODISH_DIRECT_VULKAN_NATIVE_BUFFER") == "1";
         _library = NativeLibrary.Load(path);
         try
         {
@@ -326,6 +328,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                     if (!CloseDevice(device)) return DeviceLost;
                     s.Devices.Remove(f[1]);
                     return Success;
+                case DirectVulkanOperation.GetSwapchainGrallocUsageANDROID:
+                    return GrallocUsage(device, task, f, false);
+                case DirectVulkanOperation.GetSwapchainGrallocUsage2ANDROID:
+                    return GrallocUsage(device, task, f, true);
+                case DirectVulkanOperation.AcquireImageANDROID:
+                    return Track(device, AcquireNativeBuffer(device, task, f));
                 case DirectVulkanOperation.CreateBuffer:
                     return device.Lost ? -4 : Track(device, CreateBuffer(s, device, task, f[2], f[3], f[4]));
                 case DirectVulkanOperation.DestroyBuffer:
@@ -394,8 +402,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 return Success;
             case DirectVulkanOperation.EnumerateDeviceExtensionProperties:
                 if (f[2] != 0) return LayerNotPresent;
-                WriteCount(task, f[3], 0);
-                return Success;
+                return EnumerateNativeBufferExtension(s, task, physical, f[3], f[4]);
             default: return InitializationFailed;
         }
     }
@@ -460,7 +467,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         emptyHandle.Clear();
         Write(task, output, emptyHandle);
         ulong token = Token(fd);
-        var application = new ApplicationInfo { SType = 0, ApiVersion = Version10 };
+        var application = new ApplicationInfo { SType = 0, ApiVersion = NativeBufferMode(s) ? Version11 : Version10 };
         var createInfo = new InstanceInfo { SType = 1, Application = &application };
         nint instance = 0;
         int rc = _create(&createInfo, null, &instance);
@@ -585,6 +592,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         [FieldOffset(0)] public uint SType;
         [FieldOffset(20)] public uint QueueCount;
         [FieldOffset(24)] public QueueCreateInfo* Queues;
+        [FieldOffset(48)] public uint ExtensionCount;
+        [FieldOffset(56)] public byte** Extensions;
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 56)]
@@ -609,7 +618,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             U32(bytes, 20) != 1)
             return InitializationFailed;
         if (U32(bytes, 32) != 0) return LayerNotPresent;
-        if (U32(bytes, 48) != 0) return ExtensionNotPresent;
+        uint extensionCount = U32(bytes, 48);
+        ulong nativeBufferAlignment = 0;
+        if (extensionCount != 0)
+        {
+            nativeBufferAlignment = RequestedNativeBufferAlignment(s, task, physical, extensionCount, U64(bytes, 56));
+            if (nativeBufferAlignment == 0) return ExtensionNotPresent;
+        }
         ulong enabledFeatures = U64(bytes, 64);
         if (enabledFeatures != 0)
         {
@@ -643,7 +658,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var queue = new QueueCreateInfo { SType = 2, Family = family, Count = 1, Priorities = &priority };
         var ci = new DeviceCreateInfo { SType = 3, QueueCount = 1, Queues = &queue };
         nint handle = 0;
-        int rc = ((delegate* unmanaged<nint, void*, void*, nint*, int>)s.CreateDevice)(physical, &ci, null, &handle);
+        int rc;
+        fixed (byte* extension = ExternalMemoryHostName)
+        {
+            byte* nativeExtension = extension;
+            if (nativeBufferAlignment != 0) { ci.ExtensionCount = 1; ci.Extensions = &nativeExtension; }
+            rc = ((delegate* unmanaged<nint, void*, void*, nint*, int>)s.CreateDevice)(physical, &ci, null, &handle);
+        }
         if (rc != Success) return rc;
         if (handle == 0) return InitializationFailed;
         // The Vulkan loader/driver exports destruction even if a device-specific
@@ -668,6 +689,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             initialized = device.CreateBuffer != 0 && device.DestroyBuffer != 0 && device.BufferRequirements != 0 &&
                 InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) &&
                 InitializeCommands(s, device) && InitializeSync(s, device, U32(queues, (int)family * 24 + 8)) && InitializeImages(s, device, physical) && InitializeGraphics(s, device) && InitializeCache(s, device) && InitializeDescriptors(s, device) && InitializeVertex(s, device) && InitializeDynamic(s, device) && InitializeCompute(s, device) && InitializeIndirect(s, device) && InitializePush(s, device);
+            if (initialized && nativeBufferAlignment != 0)
+            {
+                device.GetHostPointerProperties = DeviceProc(s, handle, "vkGetMemoryHostPointerPropertiesEXT\0"u8);
+                device.NativeImageFormatQuery = Proc(s.Instance, "vkGetPhysicalDeviceImageFormatProperties2\0"u8);
+                initialized = device.GetHostPointerProperties != 0 && device.NativeImageFormatQuery != 0;
+                device.NativeBufferAlignment = nativeBufferAlignment;
+            }
         }
         catch { CloseDevice(device); throw; }
         if (!initialized)

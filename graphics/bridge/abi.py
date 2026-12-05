@@ -38,6 +38,17 @@ VULKAN_WRAPPER_FD_OFFSET = 16
 # Registry records signatures for supported and deferred commands alike.
 VULKAN_REGISTRY = json.loads(Path(__file__).with_name("vulkan_registry.json").read_text())["commands"]
 
+# Private Android loader/HAL ABI, from the same pinned vk.xml disabled
+# VK_ANDROID_native_buffer block. Keep this distinct from Vulkan 1.0 registry
+# and from the token ELF. Android extension structures are host-decoded.
+_ANDROID_REGISTRY = {
+    "vkGetSwapchainGrallocUsageANDROID": ["VkResult", [["VkDevice device", "VkDevice"], ["VkFormat format", "VkFormat"], ["VkImageUsageFlags imageUsage", "VkImageUsageFlags"], ["int* grallocUsage", "int"]]],
+    "vkGetSwapchainGrallocUsage2ANDROID": ["VkResult", [["VkDevice device", "VkDevice"], ["VkFormat format", "VkFormat"], ["VkImageUsageFlags imageUsage", "VkImageUsageFlags"], ["VkSwapchainImageUsageFlagsANDROID swapchainImageUsage", "VkSwapchainImageUsageFlagsANDROID"], ["uint64_t* grallocConsumerUsage", "uint64_t"], ["uint64_t* grallocProducerUsage", "uint64_t"]]],
+    "vkAcquireImageANDROID": ["VkResult", [["VkDevice device", "VkDevice"], ["VkImage image", "VkImage"], ["int nativeFenceFd", "int"], ["VkSemaphore semaphore", "VkSemaphore"], ["VkFence fence", "VkFence"]]],
+    "vkQueueSignalReleaseImageANDROID": ["VkResult", [["VkQueue queue", "VkQueue"], ["uint32_t waitSemaphoreCount", "uint32_t"], ["const VkSemaphore* pWaitSemaphores", "VkSemaphore"], ["VkImage image", "VkImage"], ["int* pNativeFenceFd", "int"]]],
+}
+_ALL_VULKAN_REGISTRY = VULKAN_REGISTRY | _ANDROID_REGISTRY
+
 # Reviewed forwarding policy: name, wire opcode, descriptor lifetime, resolver scope.
 _VULKAN_POLICY = (
     ("vkCreateInstance", 1, "create", "global"),
@@ -187,7 +198,7 @@ def vulkan_argument_locations(name):
     """
     integer = floating = stack = 0
     locations = []
-    for decl, typ in VULKAN_REGISTRY[name][1]:
+    for decl, typ in _ALL_VULKAN_REGISTRY[name][1]:
         if typ in ("float", "double") and "*" not in decl and "[" not in decl:
             if floating < 8:
                 locations.append(("s" if typ == "float" else "d", floating))
@@ -215,13 +226,20 @@ def vulkan_entry(policy):
 
 
 VULKAN = tuple(map(vulkan_entry, _VULKAN_POLICY))
+VULKAN_ANDROID = tuple(map(vulkan_entry, (
+    ("vkGetSwapchainGrallocUsageANDROID", 137, "borrow", "device"),
+    ("vkGetSwapchainGrallocUsage2ANDROID", 138, "borrow", "device"),
+    ("vkAcquireImageANDROID", 139, "borrow", "device"),
+    ("vkQueueSignalReleaseImageANDROID", 140, "borrow", "device"),
+)))
+VULKAN_HAL = VULKAN + VULKAN_ANDROID
 
 
 def vulkan_dispatch_kind(entry):
     name, _, _, lifetime, _ = entry
     if lifetime in ("create", "temporary"):
         return "None"
-    declaration, type_name = VULKAN_REGISTRY[name][1][0]
+    declaration, type_name = _ALL_VULKAN_REGISTRY[name][1][0]
     assert "*" not in declaration and type_name in (
         "VkInstance", "VkPhysicalDevice", "VkDevice", "VkQueue", "VkCommandBuffer")
     return type_name[2:]

@@ -14,8 +14,9 @@ internal sealed partial class VirtioGpuNode
         private readonly Context _owner;
         private int _refs = 1;
         private volatile Fence? _lastFence;
+        private int _directProducer;
 
-        internal Resource(Context context, uint id, ulong size, int fd, VirglResourceShape? virgl = null)
+        internal Resource(Context context, uint id, ulong size, int fd, VirglResourceShape? virgl = null, bool standaloneShared = false)
         {
             _owner = context;
             context.Retain();
@@ -23,8 +24,12 @@ internal sealed partial class VirtioGpuNode
             Size = size;
             HostFd = fd;
             Virgl = virgl;
+            StandaloneShared = standaloneShared;
         }
 
+        internal bool StandaloneShared { get; }
+        internal bool TryClaimDirectProducer() => Interlocked.CompareExchange(ref _directProducer, 1, 0) == 0;
+        internal void ReleaseDirectProducer() => Volatile.Write(ref _directProducer, 0);
         internal uint Id { get; }
         internal ulong Size { get; }
         internal ulong MappedSize => (Size + LinuxConstants.PageOffsetMask) & ~(ulong)LinuxConstants.PageOffsetMask;
@@ -140,7 +145,7 @@ internal sealed partial class VirtioGpuNode
         private static extern nint Mmap(nint address, nuint size, int protection, int flags, int fd, long offset);
 
         [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "munmap")]
-        private static extern int Unmap(nint address, nuint size);
+        internal static extern int Unmap(nint address, nuint size);
     }
 
     private static LinuxFile MakeFile(SyscallManager syscalls, Inode inode, string name, FileFlags flags) =>
@@ -197,6 +202,54 @@ internal sealed partial class VirtioGpuNode
         resource.Retain();
         open.Handles.Add(handle, new Handle(resource, imported));
         return 0;
+    }
+
+    // Only an independent, emulator-created mappable Venus SHM blob is
+    // eligible. Retain the Resource and its Context; no guest mmap address
+    // or arbitrary host fd/pointer may cross this boundary.
+    internal sealed class DirectPrimeLease(nint pointer, ulong size, Action release) : IDisposable
+    {
+        private Action? _release = release;
+        internal nint Pointer { get; } = pointer;
+        internal ulong Size { get; } = size;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _release, null) is not { } done) return;
+            BlobMemory.Unmap(Pointer, (nuint)Size);
+            done();
+        }
+    }
+
+    internal static DirectPrimeLease? AcquireDirectPrime(LinuxFile file, ulong size, ulong alignment)
+    {
+        if (!OperatingSystem.IsMacOS() || (file.Flags & FileFlags.O_ACCMODE) != FileFlags.O_RDWR ||
+            file.OpenedInode is not PrimeInode { Resource: { IsVirgl: false, StandaloneShared: true, HostFd: >= 0, Backing: not null } resource } ||
+            size == 0 || size != resource.Size || size > resource.HostSize || alignment == 0 ||
+            (alignment & (alignment - 1)) != 0 || size % alignment != 0 ||
+            !resource.TryClaimDirectProducer()) return null;
+        resource.Retain();
+        nint pointer = BlobMemory.Map(resource.HostFd, (nuint)size);
+        bool leased = false;
+        try
+        {
+            if (pointer == -1 || pointer == 0 || (ulong)pointer % alignment != 0) return null;
+            var lease = new DirectPrimeLease(pointer, size, () =>
+            {
+                resource.ReleaseDirectProducer();
+                resource.Release();
+            });
+            leased = true;
+            return lease;
+        }
+        finally
+        {
+            if (!leased)
+            {
+                if (pointer != -1) BlobMemory.Unmap(pointer, (nuint)size);
+                resource.ReleaseDirectProducer();
+                resource.Release();
+            }
+        }
     }
 
     internal static bool IsVenusPrimeFile(LinuxFile file) => file.OpenedInode is PrimeInode { Resource.IsVirgl: false };

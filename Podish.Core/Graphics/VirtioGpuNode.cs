@@ -289,7 +289,8 @@ internal sealed partial class VirtioGpuNode : Inode
             return Invalid;
         }
 
-        var resource = new Resource(context, id, size, fd);
+        var resource = new Resource(context, id, size, fd,
+            standaloneShared: U64(data, 40) == 0 && U32(data, 28) == 0 && (flags & Mappable) != 0);
         if (((flags & Mappable) != 0 && fd < 0) ||
             (fd >= 0 && !resource.CreateBacking(task.Process.Syscalls)))
         {

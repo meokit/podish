@@ -1,0 +1,354 @@
+#if PODISH_NATIVE_VULKAN
+using System.Runtime.InteropServices;
+using Fiberish.Core;
+
+namespace Podish.Core.Graphics;
+
+internal sealed unsafe partial class DirectVulkanDevice
+{
+    // Experimental transfer-only Android native buffer profile. It does not
+    // enable the host's WSI or pass an Android handle/guest pointer to it.
+    private readonly bool _nativeBuffersRequested;
+    private const uint PresentLayout = 1000001002, NativeBufferType = 1000010000,
+        ForeignHostMemory = 0x100, Version11 = Version10 | (1u << 12);
+    private const int InvalidExternalHandle = -1000072003;
+    private static ReadOnlySpan<byte> AndroidNativeBufferName => "VK_ANDROID_native_buffer\0"u8;
+    private static ReadOnlySpan<byte> ExternalMemoryHostName => "VK_EXT_external_memory_host\0"u8;
+
+    private sealed class ImportedImage(VirtioGpuNode.DirectPrimeLease lease, ulong memory)
+    {
+        internal readonly VirtioGpuNode.DirectPrimeLease Lease = lease;
+        internal readonly ulong Memory = memory;
+        internal bool Acquired;
+        internal ulong Epoch;
+    }
+
+    private sealed partial class Device
+    {
+        internal ulong NativeBufferAlignment;
+        internal nint GetHostPointerProperties, NativeImageFormatQuery;
+    }
+
+    private bool NativeBufferMode(Session s) => _nativeBuffersRequested && s.Mode == SessionMode.HalInstance;
+
+    private ulong NativeBufferCapability(Session s, nint physical)
+    {
+        if (!NativeBufferMode(s)) return 0;
+        nint enumerate = Proc(s.Instance, "vkEnumerateDeviceExtensionProperties\0"u8);
+        nint properties = Proc(s.Instance, "vkGetPhysicalDeviceProperties2\0"u8);
+        nint query = Proc(s.Instance, "vkGetPhysicalDeviceImageFormatProperties2\0"u8);
+        if (enumerate == 0 || properties == 0 || query == 0) return 0;
+        uint count = 0;
+        var extProc = (delegate* unmanaged<nint, byte*, uint*, void*, int>)enumerate;
+        if (extProc(physical, null, &count, null) != Success || count is 0 or > 512) return 0;
+        byte[] extensions = new byte[(int)count * 260];
+        uint capacity = count;
+        fixed (byte* p = extensions)
+            if (extProc(physical, null, &count, p) != Success || count > capacity) return 0;
+        bool found = false;
+        for (int i = 0; i < count; i++)
+            if (extensions.AsSpan(i * 260, ExternalMemoryHostName.Length).SequenceEqual(ExternalMemoryHostName))
+                { found = true; break; }
+        if (!found) return 0;
+        Span<byte> host = stackalloc byte[24], props = stackalloc byte[840];
+        InitHeader(host, 1000178002); InitHeader(props, 1000059001);
+        fixed (byte* h = host, p = props)
+        {
+            PutPointer(props, 8, h);
+            ((delegate* unmanaged<nint, void*, void>)properties)(physical, p);
+        }
+        ulong alignment = U64(host, 16);
+        if (!IsPowerOfTwo(alignment) || alignment > MaxAllocationBytes ||
+            U32(props, 16) < Version11 || !NativeBufferFormat(query, physical, TransferDestination | TransferSource))
+            return 0;
+        return alignment;
+    }
+
+    private static bool NativeBufferFormat(nint query, nint physical, uint usage)
+    {
+        if (query == 0 || (usage & TransferDestination) == 0 || (usage & ~(TransferSource | TransferDestination)) != 0)
+            return false;
+        Span<byte> external = stackalloc byte[24], info = stackalloc byte[40],
+            externalProps = stackalloc byte[32], props = stackalloc byte[48];
+        InitHeader(external, 1000071000); Put32(external, 16, ForeignHostMemory);
+        InitHeader(info, 1000059004); Put32(info, 16, Rgba8); Put32(info, 20, Image2D);
+        Put32(info, 24, 1); Put32(info, 28, usage); // LINEAR
+        InitHeader(externalProps, 1000071001); InitHeader(props, 1000059003);
+        fixed (byte* ex = external, i = info, outEx = externalProps, p = props)
+        {
+            PutPointer(info, 8, ex); PutPointer(props, 8, outEx);
+            if (((delegate* unmanaged<nint, void*, void*, int>)query)(physical, i, p) != Success) return false;
+        }
+        // Importable, not dedicated-only; handle type compatible.
+        return (U32(externalProps, 16) & 5u) == 4u && (U32(externalProps, 24) & ForeignHostMemory) != 0 &&
+            U32(props, 16) != 0 && U32(props, 20) != 0 && (U32(props, 36) & 1) != 0;
+    }
+
+    private int EnumerateNativeBufferExtension(Session s, FiberTask task, nint physical, ulong countAddress, ulong output)
+    {
+        uint supported = NativeBufferCapability(s, physical) == 0 ? 0u : 1u;
+        if (output == 0) { WriteCount(task, countAddress, supported); return Success; }
+        uint capacity = ReadCount(task, countAddress);
+        if (supported != 0 && capacity != 0)
+        {
+            Span<byte> property = stackalloc byte[260]; property.Clear();
+            AndroidNativeBufferName.CopyTo(property);
+            // v7: CreateImage native-handle import, usage2, acquire/release.
+            // v8 deferred BindImageMemory2/shared-image support is absent.
+            Put32(property, 256, 7);
+            Write(task, output, property);
+            WriteCount(task, countAddress, 1);
+            return Success;
+        }
+        WriteCount(task, countAddress, 0);
+        return supported == 0 ? Success : Incomplete;
+    }
+
+    private ulong RequestedNativeBufferAlignment(Session s, FiberTask task, nint physical, uint count, ulong names)
+    {
+        if (count != 1 || !NativeBufferMode(s)) return 0;
+        Span<byte> address = stackalloc byte[8], name = stackalloc byte[AndroidNativeBufferName.Length];
+        Read(task, names, address); Read(task, U64(address, 0), name);
+        return name.SequenceEqual(AndroidNativeBufferName) ? NativeBufferCapability(s, physical) : 0;
+    }
+
+    private static int GrallocUsage(Device d, FiberTask task, ReadOnlySpan<ulong> f, bool usage2)
+    {
+        if (d.NativeBufferAlignment == 0 || d.Lost) return FeatureNotPresent;
+        if ((uint)f[2] != Rgba8 || ((uint)f[3] & TransferDestination) == 0 ||
+            ((uint)f[3] & ~(TransferSource | TransferDestination)) != 0 || usage2 && (uint)f[4] != 0 ||
+            !NativeBufferFormat(d.NativeImageFormatQuery, d.Physical, (uint)f[3]))
+            return FormatNotSupported;
+        // Android gralloc0 HW_RENDER/HW_TEXTURE map to the corresponding
+        // GPU_RENDER_TARGET/GPU_TEXTURE gralloc1 usage bits.
+        uint consumer = ((uint)f[3] & TransferSource) != 0 ? 0x100u : 0u;
+        if (usage2) { WriteToken(task, f[5], consumer); WriteToken(task, f[6], 0x200); }
+        else WriteCount(task, f[4], consumer | 0x200);
+        return Success;
+    }
+
+    private int CreateNativeBufferImage(Session s, Device d, FiberTask task, Span<byte> b, ulong output)
+    {
+        if (d.NativeBufferAlignment == 0 || !NativeBufferMode(s)) return ExtensionNotPresent;
+        uint width = U32(b, 28), height = U32(b, 32), usage = U32(b, 56);
+        if (U32(b, 0) != 14 || U32(b, 16) != 0 || U32(b, 20) != Image2D || U32(b, 24) != Rgba8 ||
+            width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(b, 36) != 1 ||
+            U32(b, 40) != 1 || U32(b, 44) != 1 || U32(b, 48) != 1 || U32(b, 52) > 1 ||
+            (usage & TransferDestination) == 0 || (usage & ~(TransferDestination | TransferSource)) != 0 ||
+            U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined) return FormatNotSupported;
+        if (!NativeBufferFormat(Proc(s.Instance, "vkGetPhysicalDeviceImageFormatProperties2\0"u8), d.Physical, usage))
+            return FormatNotSupported;
+        Span<byte> anb = stackalloc byte[40], handle = stackalloc byte[48];
+        Read(task, U64(b, 8), anb);
+        if (U32(anb, 0) != NativeBufferType || (U32(anb, 32) & 0x4000u) != 0) return InitializationFailed;
+        // Android 13 stock CreateSwapchainKHR always appends this struct,
+        // even for ordinary (not shared/persistent) swapchain images.
+        if (U64(anb, 8) != 0)
+        {
+            Span<byte> swap = stackalloc byte[24]; Read(task, U64(anb, 8), swap);
+            if (!Header(swap, NativeBufferType + 1) || U32(swap, 16) != 0) return FeatureNotPresent;
+        }
+        Read(task, U64(anb, 16), handle);
+        uint stride = U32(handle, 36), format = U32(handle, 28), size = U32(handle, 44);
+        int fd = unchecked((int)U32(handle, 12));
+        // Exact PGR1 gralloc native_handle_t, not a guessed generic fd.
+        if (U32(handle, 0) != 12 || U32(handle, 4) != 1 || U32(handle, 8) != 8 || U32(handle, 16) != 0x50475231 ||
+            U32(handle, 20) != width || U32(handle, 24) != height || format is not (1 or 2) || U32(anb, 28) != format ||
+            stride < width * 4 || stride % 4 != 0 || U32(handle, 32) != stride / 4 || U32(anb, 24) != stride / 4 ||
+            U32(handle, 40) != 0 || size == 0 || size > MaxAllocationBytes ||
+            (ulong)stride * (height - 1) + width * 4 > size || size > MaxDeviceMemoryBytes - d.MemoryBytes ||
+            size > MaxContainerMemoryBytes - _liveMemoryBytes) return InvalidExternalHandle;
+        WriteToken(task, output, 0);
+        ulong token = Token((uint)s.Token);
+        var file = task.Process.Syscalls.PinFD(fd, task);
+        if (file == null) return InvalidExternalHandle;
+        VirtioGpuNode.DirectPrimeLease? lease;
+        try { lease = VirtioGpuNode.AcquireDirectPrime(file, size, d.NativeBufferAlignment); }
+        finally { file.Close(); }
+        if (lease == null) return InvalidExternalHandle;
+        ulong native = 0, memory = 0;
+        bool saved = false;
+        try
+        {
+            Span<byte> external = stackalloc byte[24];
+            InitHeader(external, 1000072001); Put32(external, 16, ForeignHostMemory);
+            InitHeader(b, 14); Put32(b, 20, Image2D); Put32(b, 24, Rgba8);
+            Put32(b, 28, width); Put32(b, 32, height); Put32(b, 36, 1);
+            Put32(b, 40, 1); Put32(b, 44, 1); Put32(b, 48, 1); Put32(b, 52, 1); Put32(b, 56, usage);
+            int rc;
+            fixed (byte* ptr = b, ext = external)
+            {
+                PutPointer(b, 8, ext);
+                rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.CreateImage)(d.Handle, ptr, null, &native);
+            }
+            if (rc != Success || native == 0) return rc == Success ? InitializationFailed : rc;
+            MemoryRequirements req = default;
+            ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)d.ImageRequirements)(d.Handle, native, &req);
+            Span<byte> sub = stackalloc byte[12], layout = stackalloc byte[40]; sub.Clear(); layout.Clear(); Put32(sub, 0, 1);
+            fixed (byte* sr = sub, ly = layout)
+                ((delegate* unmanaged<nint, ulong, void*, void*, void>)d.ImageSubresourceLayout)(d.Handle, native, sr, ly);
+            // Require exact native layout, not just compatible dimensions.
+            if (req.Size == 0 || req.Size > size || U64(layout, 0) != 0 || U64(layout, 16) != stride ||
+                U64(layout, 8) > size || U64(layout, 8) < (ulong)stride * (height - 1) + width * 4) return InvalidExternalHandle;
+            Span<byte> props = stackalloc byte[24]; InitHeader(props, 1000178001);
+            fixed (byte* p = props)
+                rc = ((delegate* unmanaged<nint, uint, nint, void*, int>)d.GetHostPointerProperties)
+                    (d.Handle, ForeignHostMemory, lease.Pointer, p);
+            if (rc != Success) return rc;
+            uint allowed = U32(props, 16) & req.TypeBits;
+            uint type = 0;
+            while (type < d.MemoryTypes.Length && ((allowed & (1u << (int)type)) == 0 ||
+                (d.MemoryTypes[type].Flags & (HostVisible | HostCoherent)) != (HostVisible | HostCoherent) ||
+                (d.MemoryTypes[type].Flags & ~0xfu) != 0)) type++;
+            if (type == d.MemoryTypes.Length) return InvalidExternalHandle;
+            Span<byte> import = stackalloc byte[32], allocation = stackalloc byte[32];
+            InitHeader(import, 1000178000); Put32(import, 16, ForeignHostMemory); Put64(import, 24, (ulong)lease.Pointer);
+            InitHeader(allocation, 5); Put64(allocation, 16, size); Put32(allocation, 24, type);
+            fixed (byte* i = import, a = allocation)
+            {
+                PutPointer(allocation, 8, i);
+                rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.AllocateMemory)(d.Handle, a, null, &memory);
+            }
+            if (rc != Success || memory == 0) return rc == Success ? InitializationFailed : rc;
+            rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindImage)(d.Handle, native, memory, 0);
+            if (rc != Success) return rc;
+            req.TypeBits &= allowed; // report actual imported-compatible requirements; image is already bound
+            d.Images.Add(token, new Image(native, width, height, usage, 1, req, 1, Rgba8)
+            {
+                Imported = new ImportedImage(lease, memory)
+            });
+            WriteToken(task, output, token);
+            d.MemoryBytes += size; _liveMemoryBytes += size;
+            saved = true;
+            return Success;
+        }
+        finally
+        {
+            if (!saved)
+            {
+                d.Images.Remove(token);
+                if (native != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, native, null);
+                if (memory != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, memory, null);
+                lease.Dispose();
+            }
+        }
+    }
+
+    private static int CompleteNativeBufferSubmit(Device d, SubmitInfo* submit, ulong fence)
+    {
+        int rc = ((delegate* unmanaged<nint, uint, SubmitInfo*, ulong, int>)d.QueueSubmit)(d.Queue, 1, submit, fence);
+        if (rc != Success) return rc;
+        d.Pending = true;
+        rc = WaitQueue(d);
+        if (d.Pending) rc = WaitDevice(d);
+        if (rc != Success) d.Lost = true;
+        return rc;
+    }
+
+    private static int AcquireNativeBuffer(Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (d.NativeBufferAlignment == 0 || d.Lost) return FeatureNotPresent;
+        int fd = unchecked((int)f[3]);
+        if (fd != -1)
+        {
+            var syscalls = task.Process.Syscalls;
+            var file = syscalls.PinFD(fd, task);
+            if (file == null) return InvalidExternalHandle;
+            try
+            {
+                var ready = VirtioGpuNode.GetFence(file);
+                if (!syscalls.TryFreeMatchingFD(fd, file, task) || ready == null) return InvalidExternalHandle;
+                // Require completed external ownership before submitting. A
+                // future guest HWC signal could deadlock this synchronous gate.
+                if (!ready.Signaled) return FeatureNotPresent;
+            }
+            finally { file.Close(); }
+        }
+        if (!d.Images.TryGetValue(f[2], out var image) || image.Imported is not { Acquired: false } imported)
+            return InitializationFailed;
+        ulong signal = 0, fence = 0;
+        if (f[4] != 0)
+        {
+            if (!TrySync(d, f[4], SyncKind.Semaphore, out var sem) || sem.Signaled) return InitializationFailed;
+            signal = sem.Handle;
+        }
+        if (f[5] != 0)
+        {
+            if (!TrySync(d, f[5], SyncKind.Fence, out var obj) ||
+                ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, obj.Handle) != NotReady)
+                return InitializationFailed;
+            fence = obj.Handle;
+        }
+        var submit = new SubmitInfo { SType = 4, SignalCount = signal == 0 ? 0u : 1u, SignalSemaphores = &signal };
+        int rc = CompleteNativeBufferSubmit(d, &submit, fence);
+        if (rc != Success) return rc;
+        if (f[4] != 0) d.SyncObjects[f[4]].Signaled = true;
+        imported.Acquired = true; imported.Epoch++;
+        return Success;
+    }
+
+    private static int ReleaseNativeBuffer(Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (d.NativeBufferAlignment == 0 || d.Lost || d.Pending) return FeatureNotPresent;
+        if (!d.Images.TryGetValue(f[4], out var image) || image.Imported is not { Acquired: true } imported ||
+            image.Layout != PresentLayout || !image.Defined) return InitializationFailed;
+        uint count = (uint)f[2];
+        Span<ulong> tokens = stackalloc ulong[MaxSyncBatch], handles = stackalloc ulong[MaxSyncBatch];
+        uint* stages = stackalloc uint[MaxSyncBatch];
+        if (!TranslateSyncArray(d, task, f[3], count, SyncKind.Semaphore, tokens, handles)) return InitializationFailed;
+        for (int i = 0; i < count; i++)
+        {
+            if (!d.SyncObjects[tokens[i]].Signaled) return InitializationFailed;
+            stages[i] = 0x10000; // ALL_COMMANDS
+        }
+        WriteCount(task, f[5], uint.MaxValue);
+        int rc;
+        fixed (ulong* waits = handles)
+        {
+            var submit = new SubmitInfo { SType = 4, WaitCount = count, WaitSemaphores = waits, WaitStages = stages };
+            rc = CompleteNativeBufferSubmit(d, &submit, 0);
+        }
+        if (rc != Success) return rc;
+        foreach (ulong token in tokens[..(int)count]) d.SyncObjects[token].Signaled = false;
+        imported.Acquired = false;
+        // Actual native queue completion precedes this already-signaled
+        // emulator sync-file; HWC/Wayland may transfer it with SCM_RIGHTS.
+        int fd = VirtioGpuNode.CreateFenceFd(task, null);
+        if (fd < 0) return Success; // -1 is a valid release fence after completed GPU work
+        try { WriteCount(task, f[5], (uint)fd); }
+        catch { task.Process.Syscalls.TryFreeFD(fd, task); throw; }
+        return Success;
+    }
+
+    private static int NativePresentBarrier(Device d, CommandBuffer c, Image image, ulong token,
+        Span<byte> b, ReadOnlySpan<ulong> f)
+    {
+        uint old = U32(b, 24), next = U32(b, 28);
+        if (image.Imported is not { Acquired: true } || !WholeColorRange(b[48..]) ||
+            !Header(b, 45) || U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily)
+            return Poison(c);
+        bool release = old == TransferDstLayout && next == PresentLayout;
+        bool acquire = old == PresentLayout && next == TransferDstLayout;
+        if (!release && !acquire) return Poison(c);
+        if (release ? (uint)f[2] != TransferStage || (uint)f[3] != 0x2000 || U32(b, 16) != TransferWriteAccess || U32(b, 20) != 0
+                    : (uint)f[2] != 1 || (uint)f[3] != TransferStage || U32(b, 16) != 0 || U32(b, 20) != TransferWriteAccess)
+            return Poison(c);
+        var use = UseImage(c, image, token, old);
+        if (use == null || release && !use.Defined) return Poison(c);
+        // PRESENT_SRC_KHR is guest-only: the host has no WSI swapchain.
+        // Native GENERAL + transfer/host memory dependency on shared pages.
+        InitHeader(b, 45);
+        Put32(b, 16, release ? TransferWriteAccess : HostReadAccess);
+        Put32(b, 20, release ? HostReadAccess : TransferWriteAccess);
+        Put32(b, 24, release ? TransferDstLayout : 1u);
+        Put32(b, 28, release ? 1u : TransferDstLayout);
+        Put32(b, 32, IgnoredFamily); Put32(b, 36, IgnoredFamily);
+        Put64(b, 40, image.Handle); ColorRange(b[48..]);
+        fixed (byte* ptr = b)
+            ((delegate* unmanaged<nint, uint, uint, uint, uint, void*, uint, void*, uint, void*, void>)d.Barrier)
+                (c.Handle, release ? TransferStage : HostStage, release ? HostStage : TransferStage, 0, 0, null, 0, null, 1, ptr);
+        use.Layout = next; c.ImageOperations++;
+        return Success;
+    }
+}
+#endif

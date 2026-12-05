@@ -1,0 +1,435 @@
+// Actual Bionic + generated private Android HAL entry points. The gralloc
+// fixture creates a real PGR1/PRIME allocation via the existing Venus node.
+// Producer uses native GPU copy only; mmap is a test-only final observation.
+#include "direct-hal-abi.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+#ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
+#include "wayland.h"
+#endif
+
+extern void* dlopen(const char*, int);
+extern void* dlsym(void*, const char*);
+extern int dlclose(void*);
+extern int open(const char*, int, ...);
+extern int ioctl(int, unsigned long, ...);
+extern int fcntl(int, int, ...);
+extern int dup(int);
+extern int close(int);
+extern long write(int, const void*, unsigned long);
+extern void* mmap(void*, size_t, int, int, int, long);
+extern int munmap(void*, size_t);
+struct pollfd {
+    int fd;
+    short events, revents;
+};
+extern int poll(struct pollfd*, unsigned long, int);
+
+#define NB_TYPE ((VkStructureType)1000010000)
+#define PRESENT_LAYOUT VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+#define NATIVE_EXT "VK_ANDROID_native_buffer"
+typedef struct {
+    VkStructureType sType;
+    const void* pNext;
+    const void* handle;
+    int stride, format, usage;
+    struct {
+        uint64_t consumer, producer;
+    } usage2;
+} NativeBuffer;
+typedef VkResult (*PFN_vkGetSwapchainGrallocUsageANDROID)(VkDevice, VkFormat, VkImageUsageFlags, int*);
+typedef VkResult (*PFN_vkGetSwapchainGrallocUsage2ANDROID)(VkDevice, VkFormat, VkImageUsageFlags, uint32_t, uint64_t*,
+                                                           uint64_t*);
+typedef VkResult (*PFN_vkAcquireImageANDROID)(VkDevice, VkImage, int, VkSemaphore, VkFence);
+typedef VkResult (*PFN_vkQueueSignalReleaseImageANDROID)(VkQueue, uint32_t, const VkSemaphore*, VkImage, int*);
+struct pgr1 {
+    int version, numFds, numInts, data[9];
+};
+_Static_assert(offsetof(NativeBuffer, handle) == 16 && offsetof(NativeBuffer, stride) == 24,
+               "Android LP64 NativeBuffer");
+_Static_assert(sizeof(struct pgr1) == 48, "PGR1 wire layout");
+struct parameter {
+    uint64_t key, value;
+};
+struct context {
+    uint32_t count, padding;
+    uint64_t parameters;
+};
+struct blob {
+    uint32_t memory, flags, handle, resource;
+    uint64_t size;
+    uint32_t padding, command_size;
+    uint64_t command, id;
+};
+struct prime {
+    uint32_t handle, flags;
+    int fd;
+};
+#define IOCTL_VERSION 0x8004b700UL
+#define IOCTL_INIT 0xc010b74bUL
+#define IOCTL_PARAM 0xc010b743UL
+#define IOCTL_BLOB 0xc030b74aUL
+#define IOCTL_EXPORT 0xc00cb72dUL
+#define FENCE_CREATE 0x8004b701UL
+#define FENCE_SIGNAL 0x4004b702UL
+enum { Width = 32, Height = 32 };
+static void line(const char* s) {
+    size_t n = 0;
+    while (s[n])
+        ++n;
+    write(1, s, n);
+    write(1, "\n", 1);
+}
+#define CHECK(c)                                                                                                       \
+    do {                                                                                                               \
+        if (!(c)) {                                                                                                    \
+            line("FAIL: " #c);                                                                                         \
+            return 1;                                                                                                  \
+        }                                                                                                              \
+    } while (0)
+#define INSTANCE(n)                                                                                                    \
+    PFN_##n n = (PFN_##n)get(instance, #n);                                                                            \
+    CHECK(n)
+#define LOAD(n)                                                                                                        \
+    PFN_##n n = (PFN_##n)vkGetDeviceProcAddr(device, #n);                                                              \
+    CHECK(n)
+
+static void transition(PFN_vkCmdPipelineBarrier barrier, VkCommandBuffer cmd, VkImage image, VkImageLayout old,
+                       VkImageLayout next) {
+    VkPipelineStageFlags src = old == VK_IMAGE_LAYOUT_UNDEFINED || old == PRESENT_LAYOUT
+                                   ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                   : VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkPipelineStageFlags dst =
+        next == PRESENT_LAYOUT ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkImageMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = old == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL   ? VK_ACCESS_TRANSFER_WRITE_BIT
+                         : old == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? VK_ACCESS_TRANSFER_READ_BIT
+                                                                       : 0,
+        .dstAccessMask = next == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL   ? VK_ACCESS_TRANSFER_WRITE_BIT
+                         : next == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? VK_ACCESS_TRANSFER_READ_BIT
+                                                                        : 0,
+        .oldLayout = old,
+        .newLayout = next,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    barrier(cmd, src, dst, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+int main(void) {
+    void* lib = dlopen("/run/podish-vulkan-direct/vulkan.podish-direct.so", 2);
+    CHECK(lib);
+    struct hal_module* module = dlsym(lib, "HMI");
+    struct hal_device* hal = NULL;
+    CHECK(module && !module->methods->open(module, "vk0", (struct hal_device_common**)&hal));
+    PFN_vkGetInstanceProcAddr get = hal->get;
+    PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    VkInstance instance = NULL;
+    CHECK(create(&ci, NULL, &instance) == VK_SUCCESS);
+    INSTANCE(vkDestroyInstance);
+    INSTANCE(vkEnumeratePhysicalDevices);
+    INSTANCE(vkEnumerateDeviceExtensionProperties);
+    INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
+    INSTANCE(vkGetPhysicalDeviceMemoryProperties);
+    INSTANCE(vkCreateDevice);
+    INSTANCE(vkGetDeviceProcAddr);
+    uint32_t n = 1;
+    VkPhysicalDevice physical = NULL;
+    CHECK(vkEnumeratePhysicalDevices(instance, &n, &physical) >= VK_SUCCESS && physical);
+    n = 1;
+    VkExtensionProperties extension = {0};
+    CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &n, &extension) == VK_SUCCESS && n == 1);
+    for (size_t i = 0; i < sizeof(NATIVE_EXT); ++i)
+        CHECK(extension.extensionName[i] == NATIVE_EXT[i]);
+    line("PASS: capability-gated Android native buffer extension");
+    VkQueueFamilyProperties families[256];
+    n = 256;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, families);
+    uint32_t family = 0;
+    while (family < n && !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        ++family;
+    CHECK(family < n);
+    float priority = 1;
+    VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                   .queueFamilyIndex = family,
+                                   .queueCount = 1,
+                                   .pQueuePriorities = &priority};
+    const char* name = NATIVE_EXT;
+    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                              .queueCreateInfoCount = 1,
+                              .pQueueCreateInfos = &qci,
+                              .enabledExtensionCount = 1,
+                              .ppEnabledExtensionNames = &name};
+    VkDevice device = NULL;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS);
+    LOAD(vkDestroyDevice);
+    LOAD(vkGetDeviceQueue);
+    LOAD(vkGetSwapchainGrallocUsageANDROID);
+    LOAD(vkGetSwapchainGrallocUsage2ANDROID);
+    LOAD(vkAcquireImageANDROID);
+    LOAD(vkQueueSignalReleaseImageANDROID);
+    LOAD(vkCreateImage);
+    LOAD(vkDestroyImage);
+    LOAD(vkGetImageMemoryRequirements);
+    LOAD(vkGetImageSubresourceLayout);
+    LOAD(vkAllocateMemory);
+    LOAD(vkFreeMemory);
+    LOAD(vkBindImageMemory);
+    LOAD(vkCreateSemaphore);
+    LOAD(vkDestroySemaphore);
+    LOAD(vkCreateFence);
+    LOAD(vkDestroyFence);
+    LOAD(vkGetFenceStatus);
+    LOAD(vkResetFences);
+    LOAD(vkCreateCommandPool);
+    LOAD(vkDestroyCommandPool);
+    LOAD(vkAllocateCommandBuffers);
+    LOAD(vkBeginCommandBuffer);
+    LOAD(vkEndCommandBuffer);
+    LOAD(vkResetCommandBuffer);
+    LOAD(vkCmdPipelineBarrier);
+    LOAD(vkCmdClearColorImage);
+    LOAD(vkCmdCopyImage);
+    LOAD(vkQueueSubmit);
+    VkQueue queue = NULL;
+    vkGetDeviceQueue(device, family, 0, &queue);
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    int gu = 0;
+    uint64_t consumer = 0, producer = 0;
+    CHECK(vkGetSwapchainGrallocUsageANDROID(device, VK_FORMAT_R8G8B8A8_UNORM, usage, &gu) == VK_SUCCESS && gu == 0x300);
+    CHECK(vkGetSwapchainGrallocUsage2ANDROID(device, VK_FORMAT_R8G8B8A8_UNORM, usage, 0, &consumer, &producer) ==
+              VK_SUCCESS &&
+          consumer == 0x100 && producer == 0x200);
+    CHECK(vkGetSwapchainGrallocUsageANDROID(device, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                            &gu) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    CHECK(vkGetSwapchainGrallocUsage2ANDROID(device, VK_FORMAT_R8G8B8A8_UNORM, usage, 1, &consumer, &producer) ==
+          VK_ERROR_FORMAT_NOT_SUPPORTED);
+    VkImageCreateInfo imageInfo = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                   .imageType = VK_IMAGE_TYPE_2D,
+                                   .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                   .extent = {Width, Height, 1},
+                                   .mipLevels = 1,
+                                   .arrayLayers = 1,
+                                   .samples = VK_SAMPLE_COUNT_1_BIT,
+                                   .tiling = VK_IMAGE_TILING_LINEAR,
+                                   .usage = usage};
+    VkImage layoutImage = 0;
+    CHECK(vkCreateImage(device, &imageInfo, NULL, &layoutImage) == VK_SUCCESS);
+    VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+    VkSubresourceLayout layout = {0};
+    vkGetImageSubresourceLayout(device, layoutImage, &sub, &layout);
+    VkMemoryRequirements req = {0};
+    vkGetImageMemoryRequirements(device, layoutImage, &req);
+    CHECK(layout.rowPitch >= Width * 4 && layout.offset == 0 && req.size > 0);
+    vkDestroyImage(device, layoutImage, NULL);
+    int render = open("/dev/podish-vulkan", 0x80002);
+    CHECK(render >= 0);
+    uint32_t version = 0, alignment = 0;
+    CHECK(!ioctl(render, IOCTL_VERSION, &version) && version == 1);
+    struct parameter capset = {1, 4}, param = {9, (uintptr_t)&alignment};
+    struct context ctx = {1, 0, (uintptr_t)&capset};
+    CHECK(!ioctl(render, IOCTL_INIT, &ctx) && !ioctl(render, IOCTL_PARAM, &param));
+    CHECK(alignment && !(alignment & (alignment - 1)));
+    struct blob blob = {.memory = 2, .flags = 1, .size = (req.size + alignment - 1) & ~((uint64_t)alignment - 1)};
+    CHECK(!ioctl(render, IOCTL_BLOB, &blob));
+    struct prime prime = {.handle = blob.handle, .flags = 0x80002, .fd = -1};
+    CHECK(!ioctl(render, IOCTL_EXPORT, &prime) && prime.fd >= 0);
+    struct pgr1 handle = {
+        12,
+        1,
+        8,
+        {prime.fd, 0x50475231, Width, Height, 1, (int)(layout.rowPitch / 4), (int)layout.rowPitch, 0, (int)blob.size}};
+    struct {
+        VkStructureType sType;
+        const void* pNext;
+        uint32_t usage;
+    } swap = {.sType = (VkStructureType)(1000010001)};
+    NativeBuffer anb = {
+        .sType = NB_TYPE, .pNext = &swap, .handle = &handle, .stride = handle.data[5], .format = 1, .usage = gu};
+    imageInfo.pNext = &anb;
+    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    VkImage image = 0, invalid = 0;
+    ++handle.data[6];
+    CHECK(vkCreateImage(device, &imageInfo, NULL, &invalid) != VK_SUCCESS);
+    --handle.data[6];
+    int realFd = handle.data[0];
+    handle.data[0] = render;
+    CHECK(vkCreateImage(device, &imageInfo, NULL, &invalid) != VK_SUCCESS);
+    handle.data[0] = realFd;
+    CHECK(vkCreateImage(device, &imageInfo, NULL, &image) == VK_SUCCESS && image);
+    CHECK(vkCreateImage(device, &imageInfo, NULL, &invalid) != VK_SUCCESS); // exclusive direct producer lease
+    line("PASS: actual PGR1 host-mapped linear image import; invalid layout/fd and duplicate producer rejected");
+    VkImage images[2] = {image, 0};
+    int primeFds[2] = {prime.fd, -1};
+#ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
+    struct blob secondBlob = {.memory = 2, .flags = 1, .size = blob.size};
+    CHECK(!ioctl(render, IOCTL_BLOB, &secondBlob));
+    struct prime secondPrime = {.handle = secondBlob.handle, .flags = 0x80002, .fd = -1};
+    CHECK(!ioctl(render, IOCTL_EXPORT, &secondPrime));
+    handle.data[0] = secondPrime.fd;
+    CHECK(vkCreateImage(device, &imageInfo, NULL, &images[1]) == VK_SUCCESS);
+    primeFds[1] = secondPrime.fd;
+    CHECK(podish_wayland_ready() && podish_wayland_has_dmabuf());
+#endif
+    imageInfo.pNext = NULL;
+    VkImage source = 0;
+    CHECK(vkCreateImage(device, &imageInfo, NULL, &source) == VK_SUCCESS);
+    vkGetImageMemoryRequirements(device, source, &req);
+    VkPhysicalDeviceMemoryProperties mp = {0};
+    vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    uint32_t type = 0;
+    while (type < mp.memoryTypeCount &&
+           (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu)))
+        ++type;
+    CHECK(type < mp.memoryTypeCount);
+    VkMemoryAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+    VkDeviceMemory memory = 0;
+    CHECK(vkAllocateMemory(device, &ai, NULL, &memory) == VK_SUCCESS &&
+          vkBindImageMemory(device, source, memory, 0) == VK_SUCCESS);
+    CHECK(vkBindImageMemory(device, image, memory, 0) != VK_SUCCESS);
+    VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphore available = 0, complete = 0;
+    CHECK(vkCreateSemaphore(device, &sci, NULL, &available) == VK_SUCCESS &&
+          vkCreateSemaphore(device, &sci, NULL, &complete) == VK_SUCCESS);
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = 0;
+    CHECK(vkCreateFence(device, &fci, NULL, &fence) == VK_SUCCESS);
+    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                                   .queueFamilyIndex = family};
+    VkCommandPool pool = 0;
+    CHECK(vkCreateCommandPool(device, &pci, NULL, &pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo cai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+    VkCommandBuffer cmd = NULL;
+    CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    // Reject use before acquire.
+    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    transition(vkCmdPipelineBarrier, cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
+    CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+    int pending = -1;
+    CHECK(!ioctl(render, FENCE_CREATE, &pending));
+    CHECK(vkAcquireImageANDROID(device, image, pending, available, fence) != VK_SUCCESS);
+    CHECK(fcntl(pending, 1) < 0); // recognized input fence consumed even if not ready
+    int release = -1;
+#ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
+    int retire[2] = {-1, -1};
+    const unsigned frames = 3;
+#else
+    const unsigned frames = 2;
+#endif
+    for (unsigned frame = 0; frame < frames; ++frame) {
+        unsigned buffer = 0, reused = frame != 0;
+        int ready = -1;
+#ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
+        buffer = frame % 2;
+        reused = frame >= 2;
+        if (reused) {
+            ready = retire[buffer];
+            struct pollfd p = {ready, 1, 0};
+            CHECK(poll(&p, 1, 5000) == 1 && (p.revents & 1));
+        }
+#endif
+        image = images[buffer];
+        if (ready < 0)
+            CHECK(!ioctl(render, FENCE_CREATE, &ready) && !ioctl(render, FENCE_SIGNAL, &ready));
+
+        CHECK(vkAcquireImageANDROID(device, image, ready, available, fence) == VK_SUCCESS);
+        CHECK(fcntl(ready, 1) < 0 && vkGetFenceStatus(device, fence) == VK_SUCCESS);
+        CHECK(vkAcquireImageANDROID(device, image, -1, 0, 0) != VK_SUCCESS);
+        CHECK(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        transition(vkCmdPipelineBarrier, cmd, source,
+                   frame ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkClearColorValue color = {.float32 = {frame == 0 ? 1 : 0, frame == 1 ? 1 : 0, frame == 2 ? 1 : 0, 1}};
+        VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+        transition(vkCmdPipelineBarrier, cmd, source, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        transition(vkCmdPipelineBarrier, cmd, image, reused ? PRESENT_LAYOUT : VK_IMAGE_LAYOUT_UNDEFINED,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy copy = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .extent = {Width, Height, 1}};
+        vkCmdCopyImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &copy);
+        transition(vkCmdPipelineBarrier, cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, PRESENT_LAYOUT);
+        CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                               .waitSemaphoreCount = 1,
+                               .pWaitSemaphores = &available,
+                               .pWaitDstStageMask = &stage,
+                               .commandBufferCount = 1,
+                               .pCommandBuffers = &cmd,
+                               .signalSemaphoreCount = 1,
+                               .pSignalSemaphores = &complete};
+        CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+        CHECK(vkQueueSignalReleaseImageANDROID(queue, 1, &complete, image, &release) == VK_SUCCESS && release >= 0);
+        struct pollfd p = {release, 1, 0};
+        CHECK(poll(&p, 1, 0) == 1 && (p.revents & 1));
+        int badRelease = -1;
+        CHECK(vkQueueSignalReleaseImageANDROID(queue, 1, &complete, image, &badRelease) != VK_SUCCESS);
+#ifndef PODISH_VK_NATIVE_BUFFER_PRESENT
+        // Final test-only observation of shared backing. A renderer never reads
+        // these bytes via CPU; HWC forwards fd/fence to the GPU compositor.
+        void* map = mmap(NULL, blob.size, 1, 1, primeFds[buffer], 0);
+        CHECK(map != (void*)-1);
+        for (unsigned y = 0; y < Height; ++y)
+            for (unsigned x = 0; x < Width; ++x)
+                CHECK(*(const uint32_t*)((const unsigned char*)map + y * layout.rowPitch + x * 4) ==
+                      (frame == 0   ? 0xff0000ffu
+                       : frame == 1 ? 0xff00ff00u
+                                    : 0xffff0000u));
+        CHECK(!munmap(map, blob.size));
+#endif
+#ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
+        retire[buffer] = podish_wayland_present_dmabuf(primeFds[buffer], Width, Height, (uint32_t)layout.rowPitch, 0,
+                                                       0x34324241, release);
+        CHECK(retire[buffer] >= 0);
+#endif
+        close(release);
+        release = -1;
+        CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+    }
+#ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
+    struct pollfd retired = {retire[1], 1, 0};
+    CHECK(poll(&retired, 1, 5000) == 1 && (retired.revents & 1));
+    CHECK(podish_wayland_ready());
+    line("PASS: native producer -> existing HWC Wayland dmabuf/explicit-sync path, two buffers, compositor retirement "
+         "and reacquire");
+    podish_wayland_close();
+    for (unsigned i = 0; i < 2; ++i)
+        if (retire[i] >= 0)
+            close(retire[i]);
+#else
+    line("PASS: native GPU optimal-to-linear PRIME copy, two acquisitions, actual native semaphore/fence and ready "
+         "sync-file, shared 1024 pixels red then green");
+#endif
+    vkDestroyCommandPool(device, pool, NULL);
+    vkDestroyFence(device, fence, NULL);
+    vkDestroySemaphore(device, available, NULL);
+    vkDestroySemaphore(device, complete, NULL);
+    vkDestroyImage(device, source, NULL);
+    vkFreeMemory(device, memory, NULL);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (images[i])
+            vkDestroyImage(device, images[i], NULL);
+        if (primeFds[i] >= 0)
+            close(primeFds[i]);
+    }
+    close(render);
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(instance, NULL);
+    CHECK(!hal->common.close(&hal->common));
+    dlclose(lib);
+    return 0;
+}

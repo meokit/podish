@@ -164,11 +164,11 @@ public partial class SyscallManager
             }
         }
 
-        public LinuxFile? Remove(int fd)
+        public LinuxFile? Remove(int fd, LinuxFile? expected = null)
         {
             lock (_writers)
             {
-                if (!_slots.TryGetValue(fd, out var slot)) return null;
+                if (!_slots.TryGetValue(fd, out var slot) || expected != null && !ReferenceEquals(slot.File, expected)) return null;
                 Publish(_slots.Remove(fd));
                 return slot.File;
             }

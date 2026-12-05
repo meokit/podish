@@ -20,15 +20,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal uint Aspect => Format == DepthStencil ? 6u : 1u;
         internal readonly MemoryRequirements Requirements = requirements;
         internal ulong MemoryToken;
+        internal ImportedImage? Imported;
+        internal bool Bound => MemoryToken != 0 || Imported != null;
         internal uint Layout;
         internal bool Defined;
     }
 
-    private sealed class ImageUse(ulong token, uint initialLayout, bool initialDefined)
+    private sealed class ImageUse(ulong token, uint initialLayout, bool initialDefined, ulong epoch)
     {
         internal readonly ulong Token = token;
         internal readonly uint InitialLayout = initialLayout;
         internal readonly bool InitialDefined = initialDefined;
+        internal readonly ulong Epoch = epoch;
         internal uint Layout = initialLayout;
         internal bool Defined = initialDefined, Rendered, DepthReady;
     }
@@ -197,6 +200,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (allocator != 0 || d.Images.Count >= MaxImages) return InitializationFailed;
         Span<byte> b = stackalloc byte[88];
         Read(task, address, b);
+        if (U64(b, 8) != 0) return CreateNativeBufferImage(s, d, task, b, output);
         uint width = U32(b, 28), height = U32(b, 32), samples = U32(b, 48), format = U32(b, 24), usage = U32(b, 56), tiling = U32(b, 52);
         if (!Header(b, 14) || U32(b, 16) != 0 || U32(b, 20) != Image2D || format is not (Rgba8 or DepthStencil) ||
             width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(b, 36) != 1 ||
@@ -264,7 +268,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         // Images (including the linear query-only CPU layout path) use exclusive, unmappable allocations to avoid
         // bufferImageGranularity aliasing and raw tiled image CPU access.
-        if (offset != 0 || !d.Images.TryGetValue(token, out var image) || image.MemoryToken != 0 ||
+        if (offset != 0 || !d.Images.TryGetValue(token, out var image) || image.Bound ||
             !d.Allocations.TryGetValue(memoryToken, out var memory) || memory.Map != null ||
             (image.Requirements.TypeBits & (1u << (int)memory.Type)) == 0 || image.Requirements.Size > memory.Size)
             return InitializationFailed;
@@ -275,10 +279,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         return rc;
     }
 
-    private static void DestroyImage(Device d, Image image) =>
+    private void DestroyImage(Device d, Image image)
+    {
         ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, image.Handle, null);
+        if (image.Imported is { } imported)
+        {
+            ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, imported.Memory, null);
+            d.MemoryBytes -= imported.Lease.Size; _liveMemoryBytes -= imported.Lease.Size;
+            imported.Lease.Dispose();
+        }
+    }
 
-    private static void CloseImages(Device d)
+    private void CloseImages(Device d)
     {
         foreach (var image in d.Images.Values) DestroyImage(d, image);
         d.Images.Clear();
@@ -288,6 +300,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static ImageUse? UseImage(CommandBuffer command, Image image, ulong token, uint layout)
     {
+        if (image.Imported is { Acquired: false }) return null;
         foreach (var use in command.UsedImages)
             if (use.Token == token)
             {
@@ -295,7 +308,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return use.Layout == layout ? use : null;
             }
         if (layout != Undefined && image.Layout != layout) return null;
-        var created = new ImageUse(token, layout, layout != Undefined && image.Defined);
+        var created = new ImageUse(token, layout, layout != Undefined && image.Defined, image.Imported?.Epoch ?? 0);
         command.UsedImages.Add(created);
         return created;
     }
@@ -361,10 +374,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, f[11], b);
         uint old = U32(b, 24), next = U32(b, 28);
         ulong token = U64(b, 40);
+        if (old == PresentLayout || next == PresentLayout)
+            return d.Images.TryGetValue(token, out var presented) ? NativePresentBarrier(d, c, presented, token, b, f) : Poison(c);
         if (!Header(b, 45) || !LayoutAccess(old, out uint srcStage, out uint srcAccess, out uint srcUsage) ||
             !LayoutAccess(next, out uint dstStage, out uint dstAccess, out uint dstUsage) || next == Undefined || (old == next && old != DepthLayout) ||
             (uint)f[2] != srcStage || (uint)f[3] != dstStage || U32(b, 16) != srcAccess || U32(b, 20) != dstAccess ||
-            U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily || !d.Images.TryGetValue(token, out var image) || image.MemoryToken == 0 || !WholeRange(b[48..], image.Aspect) ||
+            U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily || !d.Images.TryGetValue(token, out var image) || !image.Bound || !WholeRange(b[48..], image.Aspect) ||
             (image.Usage & (srcUsage | dstUsage)) != (srcUsage | dstUsage) ||
             ((old is ColorLayout or ShaderReadLayout or DepthLayout || next is ColorLayout or ShaderReadLayout or DepthLayout) && (d.QueueFlags & 1) == 0)) return Poison(c);
         var use = UseImage(c, image, token, old);
@@ -388,7 +403,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int ClearDepthStencilImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (!CanImageRecord(d, c) || (d.QueueFlags & 1) == 0 || (uint)f[3] != TransferDstLayout || (uint)f[5] != 1 ||
-            !d.Images.TryGetValue(f[2], out var image) || image.MemoryToken == 0 || image.Format != DepthStencil ||
+            !d.Images.TryGetValue(f[2], out var image) || !image.Bound || image.Format != DepthStencil ||
             (image.Usage & TransferDestination) == 0) return Poison(c);
         Span<byte> value = stackalloc byte[8], range = stackalloc byte[20];
         Read(task, f[4], value); Read(task, f[6], range);
@@ -407,7 +422,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int ClearColor(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (!CanImageRecord(d, c) || (uint)f[3] != TransferDstLayout || (uint)f[5] != 1 ||
-            !d.Images.TryGetValue(f[2], out var image) || image.MemoryToken == 0 || image.Format != Rgba8 || (image.Usage & TransferDestination) == 0)
+            !d.Images.TryGetValue(f[2], out var image) || !image.Bound || image.Format != Rgba8 || (image.Usage & TransferDestination) == 0)
             return Poison(c);
         Span<byte> color = stackalloc byte[16]; Span<byte> range = stackalloc byte[20];
         Read(task, f[4], color); Read(task, f[6], range);
@@ -427,7 +442,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int CopyImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (!CanImageRecord(d, c) || (uint)f[3] != TransferSrcLayout || (uint)f[5] != 1 ||
-            !d.Images.TryGetValue(f[2], out var image) || image.MemoryToken == 0 || image.Format != Rgba8 || (image.Usage & TransferSource) == 0)
+            !d.Images.TryGetValue(f[2], out var image) || !image.Bound || image.Format != Rgba8 || (image.Usage & TransferSource) == 0)
             return Poison(c);
         Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
         ulong offset = U64(b, 0), length = (ulong)image.Width * image.Height * 4;
@@ -455,7 +470,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int CopyBufferImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (!CanImageRecord(d, c) || (uint)f[4] != TransferDstLayout || (uint)f[5] != 1 ||
-            !d.Images.TryGetValue(f[3], out var image) || image.MemoryToken == 0 || image.Format != Rgba8 || (image.Usage & TransferDestination) == 0)
+            !d.Images.TryGetValue(f[3], out var image) || !image.Bound || image.Format != Rgba8 || (image.Usage & TransferDestination) == 0)
             return Poison(c);
         Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
         if (image.Samples != 1 || !WholeBufferImageRegion(b, image) ||
@@ -478,7 +493,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanImageRecord(d, c) || f[2] == f[4] || (uint)f[3] != TransferSrcLayout ||
             (uint)f[5] != TransferDstLayout || (uint)f[6] != 1 ||
             !d.Images.TryGetValue(f[2], out var src) || !d.Images.TryGetValue(f[4], out var dst) ||
-            src.MemoryToken == 0 || dst.MemoryToken == 0 || src.Format != Rgba8 || dst.Format != Rgba8 || src.Samples != 1 || dst.Samples != 1 ||
+            !src.Bound || !dst.Bound || src.Format != Rgba8 || dst.Format != Rgba8 || src.Samples != 1 || dst.Samples != 1 ||
             (src.Usage & TransferSource) == 0 || (dst.Usage & TransferDestination) == 0)
             return Poison(c);
         Span<byte> b = stackalloc byte[blit ? 80 : 68]; Read(task, f[8], b);
@@ -517,7 +532,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanImageRecord(d, c) || (d.QueueFlags & 1) == 0 || f[2] == f[4] ||
             (uint)f[3] != TransferSrcLayout || (uint)f[5] != TransferDstLayout || (uint)f[6] != 1 ||
             !d.Images.TryGetValue(f[2], out var src) || !d.Images.TryGetValue(f[4], out var dst) ||
-            src.MemoryToken == 0 || dst.MemoryToken == 0 || src.Format != Rgba8 || dst.Format != Rgba8 ||
+            !src.Bound || !dst.Bound || src.Format != Rgba8 || dst.Format != Rgba8 ||
             src.Samples != 4 || dst.Samples != 1 || dst.Tiling != 0 || (d.OptimalFormatFeatures & 0x80u) == 0 ||
             (src.Usage & TransferSource) == 0 || (dst.Usage & TransferDestination) == 0 ||
             src.Width != dst.Width || src.Height != dst.Height) return Poison(c);

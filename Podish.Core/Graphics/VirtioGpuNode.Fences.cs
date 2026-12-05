@@ -192,7 +192,7 @@ internal sealed partial class VirtioGpuNode
         return 0;
     }
 
-    private static int CreateFenceFd(FiberTask task, Fence? fence, bool guestSignal = false, byte[]? name = null)
+    internal static int CreateFenceFd(FiberTask task, Fence? fence, bool guestSignal = false, byte[]? name = null)
     {
         var syscalls = task.Process.Syscalls;
         var inode = new FenceInode(syscalls.MemfdSuperBlock, fence ?? new Fence(task.CommonKernel, signaled: true),

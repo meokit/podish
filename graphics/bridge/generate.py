@@ -3,7 +3,7 @@
 import argparse
 import pathlib
 
-from abi import (VULKAN, VULKAN_DEVICE, VULKAN_FRAME_WORDS,
+from abi import (VULKAN, VULKAN_HAL, VULKAN_DEVICE, VULKAN_FRAME_WORDS,
                  VULKAN_REQUEST as REQUEST, VULKAN_SONAME as SONAME,
                  VULKAN_EXTENDED_FRAME_WORDS, VULKAN_EXTENDED_REQUEST, VULKAN_LONG_FRAME_WORDS, VULKAN_LONG_REQUEST,
                  VULKAN_HAL_SONAME, VULKAN_HAL_REQUEST, VULKAN_HAL_EXTENDED_REQUEST, VULKAN_HAL_LONG_REQUEST,
@@ -45,7 +45,8 @@ def emit_vulkan_arguments(c, name):
 def thunks(hal=False):
     c = Code()
     symbols = []
-    for name, op, argc, lifetime, _ in VULKAN:
+    entries = VULKAN_HAL if hal else VULKAN
+    for name, op, argc, lifetime, _ in entries:
         c.label(name)
         if name in ("vkDestroyInstance", "vkDestroyDevice"):
             c.cbz(0, name + ":null", wide=True)
@@ -104,7 +105,7 @@ def thunks(hal=False):
     # Resolve only addresses inside this guest ELF. No host function pointers
     # are ever transmitted. A small unrolled string comparison per export.
     for name in ("vkGetInstanceProcAddr", "vkGetDeviceProcAddr"):
-        resolver(c, symbols, name)
+        resolver(c, symbols, name, entries)
     for symbol, _, _ in symbols:
         c.literal("str:" + symbol, symbol.encode() + b"\0")
     c.literal("device", DEVICE.encode() + b"\0")
@@ -181,14 +182,14 @@ def hal_image(c):
                objects=objects, relatives=relatives)
 
 
-def resolver(c, symbols, name):
+def resolver(c, symbols, name, entries):
     c.label(name)
     null = name + ":null"
     c.cbz(1, null, wide=True)
     device = name == "vkGetDeviceProcAddr"
     if device:
         c.cbz(0, null, wide=True)
-    for symbol, _, _, _, scope in (*VULKAN, ("vkGetInstanceProcAddr", 0, 2, "", "global"),
+    for symbol, _, _, _, scope in (*entries, ("vkGetInstanceProcAddr", 0, 2, "", "global"),
                                      ("vkGetDeviceProcAddr", 0, 2, "", "device")):
         if device and scope != "device":
             continue
@@ -272,7 +273,7 @@ def main():
                   f"    internal const int HalFdOffset = {VULKAN_HAL_FD_OFFSET};\n"
                   f"    internal const int WrapperFdOffset = {VULKAN_WRAPPER_FD_OFFSET};\n"
                   "    internal static int ExpectedFrameWords(ulong operation) => operation switch\n    {\n" +
-                  "".join(f"        {op} => {vulkan_frame_words(argc)},\n" for _, op, argc, *_ in VULKAN if argc > 6) +
+                  "".join(f"        {op} => {vulkan_frame_words(argc)},\n" for _, op, argc, *_ in VULKAN_HAL if argc > 6) +
                   "        _ => FrameWords\n    };\n"
                   "    internal static int RequestWords(uint request) => request switch\n    {\n"
                   "        Request or HalRequest => FrameWords,\n"
@@ -281,12 +282,12 @@ def main():
                   "        _ => 0\n    };\n"
                   "    internal static DirectVulkanDispatchKind HalDispatchKind(ulong operation) => operation switch\n    {\n" +
                   "".join(f"        {op} => DirectVulkanDispatchKind.{vulkan_dispatch_kind(entry)},\n"
-                          for entry in VULKAN for op in (entry[1],) if vulkan_dispatch_kind(entry) != "None") +
+                          for entry in VULKAN_HAL for op in (entry[1],) if vulkan_dispatch_kind(entry) != "None") +
                   "        _ => DirectVulkanDispatchKind.None\n    };\n"
                   "}\n"
                   "internal enum DirectVulkanDispatchKind : byte { None, Instance, PhysicalDevice, Device, Queue, CommandBuffer }\n"
                   "internal enum DirectVulkanOperation : ulong\n{\n" +
-                  "".join(f"    {name[2:]} = {op},\n" for name, op, *_ in VULKAN) +
+                  "".join(f"    {name[2:]} = {op},\n" for name, op, *_ in VULKAN_HAL) +
                   "}\n")
         write_if_changed(args.host, source.encode("utf-8"))
 

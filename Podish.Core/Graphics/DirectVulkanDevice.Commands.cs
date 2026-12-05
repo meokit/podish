@@ -584,6 +584,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             // no sparse-created resources. There is no valid call domain.
             // Reject before reading any nested bind arrays or passing handles.
             DirectVulkanOperation.QueueBindSparse => FeatureNotPresent,
+            DirectVulkanOperation.QueueSignalReleaseImageANDROID => ReleaseNativeBuffer(d, task, f),
             DirectVulkanOperation.QueueSubmit => d.Lost || d.Pending ? DeviceLost : Submit(s, d, task, (uint)f[2], f[3], f[4]),
             _ => InitializationFailed
         };
@@ -665,7 +666,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (ulong graphicsToken in command.UsedGraphics)
             if (!d.Graphics.ContainsKey(graphicsToken)) return Poison(command);
         foreach (var use in command.UsedImages)
-            if (!d.Images.TryGetValue(use.Token, out var image) || image.MemoryToken == 0 ||
+            if (!d.Images.TryGetValue(use.Token, out var image) || !image.Bound ||
+                image.Imported is { } imported && (!imported.Acquired || imported.Epoch != use.Epoch) ||
                 (use.InitialLayout != Undefined && (image.Layout != use.InitialLayout || image.Defined != use.InitialDefined)))
                 return Poison(command);
 
