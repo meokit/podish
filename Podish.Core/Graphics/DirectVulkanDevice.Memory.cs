@@ -14,7 +14,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const ulong MaxDeviceMemoryBytes = 64 * 1024 * 1024;
     private const ulong MaxContainerMemoryBytes = 256 * 1024 * 1024;
     private const int MaxAllocations = 64;
-    private const uint HostVisible = 2, HostCoherent = 4;
+    private const uint HostVisible = 2, HostCoherent = 4, LazyMemory = 0x10;
     private ulong _liveMemoryBytes;
 
     [StructLayout(LayoutKind.Explicit, Size = 24)]
@@ -58,6 +58,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly uint Type = type, Flags = flags;
         internal Mapping? Map;
         internal bool ImageOnly;
+        internal bool Lazy => (Flags & LazyMemory) != 0;
         internal bool Coherent => (Flags & HostCoherent) != 0;
     }
 
@@ -82,7 +83,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private sealed partial class Device
     {
-        internal nint AllocateMemory, FreeMemory, BindMemory, MapMemory, UnmapMemory, FlushRanges, InvalidateRanges;
+        internal nint AllocateMemory, FreeMemory, BindMemory, MapMemory, UnmapMemory, FlushRanges, InvalidateRanges, GetMemoryCommitment;
         internal nint GetQueue, QueueWaitIdle, DeviceWaitIdle;
         internal nint Queue;
         internal ulong QueueToken;
@@ -115,10 +116,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.UnmapMemory = DeviceProc(s, d.Handle, "vkUnmapMemory\0"u8);
         d.FlushRanges = DeviceProc(s, d.Handle, "vkFlushMappedMemoryRanges\0"u8);
         d.InvalidateRanges = DeviceProc(s, d.Handle, "vkInvalidateMappedMemoryRanges\0"u8);
+        d.GetMemoryCommitment = DeviceProc(s, d.Handle, "vkGetDeviceMemoryCommitment\0"u8);
         d.GetQueue = DeviceProc(s, d.Handle, "vkGetDeviceQueue\0"u8);
         d.QueueWaitIdle = DeviceProc(s, d.Handle, "vkQueueWaitIdle\0"u8);
         d.DeviceWaitIdle = DeviceProc(s, d.Handle, "vkDeviceWaitIdle\0"u8);
-        if (d.AllocateMemory == 0 || d.FreeMemory == 0 || d.BindMemory == 0 || d.MapMemory == 0 ||
+        if (d.GetMemoryCommitment == 0 || d.AllocateMemory == 0 || d.FreeMemory == 0 || d.BindMemory == 0 || d.MapMemory == 0 ||
             d.UnmapMemory == 0 || d.FlushRanges == 0 || d.InvalidateRanges == 0 ||
             d.GetQueue == 0 || d.QueueWaitIdle == 0 || d.DeviceWaitIdle == 0) return false;
 
@@ -152,7 +154,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             d.MemoryTypes[i] = new MemoryType(flags, U64(memory, 264 + (int)heap * 16));
         }
         d.QueueFamily = family;
-        d.QueueFlags = queueFlags;
+        d.QueueFlags = queueFlags & ~8u;
         nint queue = 0;
         ((delegate* unmanaged<nint, uint, uint, nint*, void>)d.GetQueue)(d.Handle, family, 0, &queue);
         if (queue == 0) return false;
@@ -168,6 +170,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             case DirectVulkanOperation.AllocateMemory:
                 return d.Lost ? -4 : Allocate(s, d, task, f[2], f[3], f[4]);
+            case DirectVulkanOperation.GetDeviceMemoryCommitment:
+                return d.Lost ? DeviceLost : MemoryCommitment(d, task, f[2], f[3]);
             case DirectVulkanOperation.FreeMemory:
                 return Free(d, f[2], f[3]);
             case DirectVulkanOperation.BindBufferMemory:
@@ -191,6 +195,21 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
     }
 
+    // VkGetDeviceMemoryCommitment is defined only for LAZILY_ALLOCATED
+    // memory. The void ABI discards error status; invalid calls must leave
+    // guest output untouched and never reach the native driver.
+    private static int MemoryCommitment(Device d, FiberTask task, ulong token, ulong output)
+    {
+        if (!d.Allocations.TryGetValue(token, out var memory) || !memory.Lazy) return InitializationFailed;
+        ulong committed = ulong.MaxValue;
+        ((delegate* unmanaged<nint, ulong, ulong*, void>)d.GetMemoryCommitment)(d.Handle, memory.Handle, &committed);
+        if (committed > memory.Size) return InitializationFailed;
+        WriteToken(task, output, committed);
+        return Success;
+    }
+
+    private static bool SupportedMemoryType(uint flags) => (flags & ~0xfu) == 0 || flags == (1 | LazyMemory);
+
     private static void WriteToken(FiberTask task, ulong address, ulong token) =>
         Write(task, address, MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in token)));
 
@@ -204,9 +223,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (U32(bytes, 0) != 5 || U64(bytes, 8) != 0 || size == 0 || type >= d.MemoryTypes.Length)
             return InitializationFailed;
         var properties = d.MemoryTypes[type];
-        // Do not expose lazily allocated, protected, device-coherent extension
-        // memory or unknown flags through this small core data plane.
-        if ((properties.Flags & ~0xfu) != 0) return InitializationFailed;
+        // Lazy DEVICE_LOCAL memory is a genuine Vulkan allocation type,
+        // bound only to validated transient color attachments (never mapped).
+        // Protected, device-coherent or unknown extension flags stay excluded.
+        if (!SupportedMemoryType(properties.Flags)) return FeatureNotPresent;
         if (size > MaxAllocationBytes || size > properties.HeapSize ||
             size > MaxDeviceMemoryBytes - d.MemoryBytes || size > MaxContainerMemoryBytes - _liveMemoryBytes)
             return OutOfDeviceMemory;

@@ -13,6 +13,7 @@ from elf import Code
 class GeneratedElfTests(unittest.TestCase):
     def test_registry_signatures(self):
         self.assertEqual(len(VULKAN_REGISTRY), 138)
+        self.assertEqual({e[0] for e in VULKAN} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}, set(VULKAN_REGISTRY))
         self.assertEqual(VULKAN_REGISTRY["vkWaitForFences"][1][-1], ["uint64_t timeout", "uint64_t"])
         self.assertEqual(len(VULKAN_REGISTRY["vkCmdWaitEvents"][1]), 11)
         self.assertEqual(vulkan_argument_locations("vkCmdSetLineWidth"), [("x", 0), ("s", 0)])
@@ -97,15 +98,15 @@ class GeneratedElfTests(unittest.TestCase):
     def test_shader_fixture_headers_and_validator_pin(self):
         root = pathlib.Path(__file__).resolve().parents[2]
         fixtures = []
-        for filename in ("triangle-spirv.h", "validation-spirv.h", "compute-spirv.h"):
+        for filename in ("triangle-spirv.h", "validation-spirv.h", "compute-spirv.h", "depth-spirv.h"):
             fixture = (root / "tests/vulkan/shaders" / filename).read_text()
             for body in re.findall(r"\[\] = \{(.*?)\};", fixture, re.S):
                 words = [int(word, 16) for word in re.findall(r"0x[0-9a-fA-F]+", body)]
                 self.assertEqual(words[:2], [0x07230203, 0x00010000])
                 self.assertLessEqual(len(words) * 4, 64 * 1024)
                 fixtures.append(tuple(words))
-        self.assertEqual(len(fixtures), 18)
-        self.assertEqual(len(set(fixtures)), 18)
+        self.assertEqual(len(fixtures), 19)
+        self.assertEqual(len(set(fixtures)), 19)
         host = (root / "Podish.Core/Graphics/DirectVulkanShaderValidator.cs").read_text()
         script = (root / "scripts/apple/prepare-kosmickrisp.sh").read_text()
         revision = re.search(r'Revision = "([0-9a-f]{40})"', host).group(1)

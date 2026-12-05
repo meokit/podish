@@ -561,6 +561,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             {
                 fixed (byte* pointer = bytes) query(physical, &count, pointer);
                 if (count > capacity) return InitializationFailed;
+                // sparseBinding disabled: never advertise a sparse queue bit.
+                for (int i = 0; i < count; i++) Put32(bytes, i * 24, U32(bytes, i * 24) & ~8u);
                 Write(task, output, bytes[..((int)count * 24)]);
             }
         }

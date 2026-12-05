@@ -10,7 +10,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxGraphicsObjects = 32;
     private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler, BufferView, ComputePipeline }
     private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
-        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false)
+        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, bool colorStored = true)
     {
         internal readonly GraphicsKind Kind = kind;
         internal readonly ulong Handle = handle, ParentA = parentA, ParentB = parentB, ParentC = parentC;
@@ -22,7 +22,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly DirectVulkanShaderValidator.StorageRequirement? Storage = storage;
         internal readonly uint PushBytes = pushBytes, PushStages = pushStages;
         internal readonly uint SubpassCount = subpassCount, SubpassIndex = subpassIndex, Samples = samples;
-        internal readonly bool HasDepth = hasDepth;
+        internal readonly bool HasDepth = hasDepth, ColorStored = colorStored;
     }
 
     private sealed partial class Device
@@ -155,12 +155,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private int SaveGraphics(Device d, FiberTask task, ulong token, ulong output, GraphicsKind kind, ulong handle,
-        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false)
+        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null, uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint subpassIndex = 0, uint samples = 1, ulong parentC = 0, bool hasDepth = false, bool colorStored = true)
     {
         if (handle == 0) return InitializationFailed;
         try
         {
-            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage, pushBytes, pushStages, subpassCount, subpassIndex, samples, parentC, hasDepth));
+            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage, pushBytes, pushStages, subpassCount, subpassIndex, samples, parentC, hasDepth, colorStored));
             WriteToken(task, output, token);
         }
         catch
@@ -174,12 +174,12 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int CreateGraphicsObject(Session s, Device d, FiberTask task, ulong output, GraphicsKind kind, nint proc,
         void* info, ulong parentA = 0, ulong parentB = 0, uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null,
-        uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint samples = 1, ulong parentC = 0, bool hasDepth = false)
+        uint pushBytes = 0, uint pushStages = 0, uint subpassCount = 1, uint samples = 1, ulong parentC = 0, bool hasDepth = false, bool colorStored = true)
     {
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token), handle = 0;
         int rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)proc)(d.Handle, info, null, &handle);
-        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, shader, pushBytes: pushBytes, pushStages: pushStages, subpassCount: subpassCount, samples: samples, parentC: parentC, hasDepth: hasDepth) : rc;
+        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, shader, pushBytes: pushBytes, pushStages: pushStages, subpassCount: subpassCount, samples: samples, parentC: parentC, hasDepth: hasDepth, colorStored: colorStored) : rc;
     }
 
     private static bool CreateHeader(ReadOnlySpan<byte> b, uint type) => Header(b, type) && U32(b, 16) == 0;
@@ -254,7 +254,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, U64(b, 24), attachment); Read(task, U64(b, 40), subpasses);
         uint samples = U32(attachment, 8);
         if (U32(attachment, 0) != 0 || U32(attachment, 4) != Rgba8 || samples is not (1 or 4) ||
-            U32(attachment, 12) != 1 || U32(attachment, 16) != 0 || U32(attachment, 20) != 2 || U32(attachment, 24) != 1 ||
+            U32(attachment, 12) != 1 || U32(attachment, 16) > 1 || U32(attachment, 20) != 2 || U32(attachment, 24) != 1 ||
             U32(attachment, 28) != ColorLayout || U32(attachment, 32) != ColorLayout) return InitializationFailed;
         Span<byte> formatProperties = stackalloc byte[32];
         if (ImageFormat(d.ImageFormatQuery, d.Physical, ColorAttachment, 0, formatProperties) != Success ||
@@ -303,7 +303,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             PutPointer(b, 24, att); PutPointer(b, 40, sub);
             if (dependencyCount != 0) PutPointer(b, 56, dep);
             return CreateGraphicsObject(s, d, task, output, GraphicsKind.RenderPass, d.CreateRenderPass, ptr,
-                subpassCount: subpassCount, samples: samples, hasDepth: hasDepth);
+                subpassCount: subpassCount, samples: samples, hasDepth: hasDepth, colorStored: U32(attachment, 16) == 0);
         }
     }
 
@@ -317,7 +317,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> a = stackalloc byte[pass.HasDepth ? 16 : 8]; Read(task, U64(b, 40), a);
         ulong viewToken = U64(a, 0);
         if (!GetGraphics(d, viewToken, GraphicsKind.View, out var view) || width != view.Width || height != view.Height ||
-            !d.Images.TryGetValue(view.ParentA, out var image) || (image.Usage & ColorAttachment) == 0 || image.Samples != pass.Samples)
+            !d.Images.TryGetValue(view.ParentA, out var image) || (image.Usage & ColorAttachment) == 0 || image.Samples != pass.Samples || (image.Usage & TransientAttachment) != 0 && (pass.ColorStored || pass.HasDepth))
             return InitializationFailed;
         ulong depthToken = 0;
         Put64(a, 0, view.Handle);
@@ -646,7 +646,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             !GetGraphics(d, frame.ParentA, GraphicsKind.RenderPass, out var pass) ||
             c.ActiveSubpass + 1 != pass.SubpassCount) return Poison(c);
         ((delegate* unmanaged<nint, void>)d.EndRenderPass)(c.Handle);
-        c.ActiveImage.Defined = true; // full render-area clear, plus optional draw
+        c.ActiveImage.Defined = pass.ColorStored; // full clear/draw only if actually stored
         c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0; c.ActiveSubpass = c.SubpassContents = 0;
         c.ImageOperations++;
         return Success;

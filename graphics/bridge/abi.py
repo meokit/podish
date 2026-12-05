@@ -174,6 +174,8 @@ _VULKAN_POLICY = (
     ("vkCmdSetStencilCompareMask", 132, "borrow", "device"),
     ("vkCmdSetStencilWriteMask", 133, "borrow", "device"),
     ("vkCmdSetStencilReference", 134, "borrow", "device"),
+    ("vkGetDeviceMemoryCommitment", 135, "borrow", "device"),
+    ("vkQueueBindSparse", 136, "borrow", "device"),
 )
 
 def vulkan_argument_locations(name):

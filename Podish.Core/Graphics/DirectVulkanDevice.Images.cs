@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    private const uint Rgba8 = 37, Image2D = 1, ColorAttachment = 16, SampledImage = 4, DepthStencil = 130, DepthAttachment = 32;
+    private const uint Rgba8 = 37, Image2D = 1, ColorAttachment = 16, SampledImage = 4, DepthStencil = 130, DepthAttachment = 32, TransientAttachment = 64;
     private const uint Undefined = 0, ColorLayout = 2, DepthLayout = 3, ShaderReadLayout = 5, TransferSrcLayout = 6, TransferDstLayout = 7;
     private const uint ColorStage = 0x400, ColorWrite = 0x100, TopStage = 1, DepthStage = 0x300, DepthAccess = 0x600;
     private const uint IgnoredFamily = uint.MaxValue;
@@ -58,7 +58,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool Header(ReadOnlySpan<byte> b, uint type) => U32(b, 0) == type && U64(b, 8) == 0;
     private static bool ImageUsage(uint usage, uint format) => format switch
     {
-        Rgba8 => usage != 0 && (usage & ~(TransferSource | TransferDestination | ColorAttachment | SampledImage)) == 0,
+        Rgba8 => usage == (ColorAttachment | TransientAttachment) ||
+            usage != 0 && (usage & ~(TransferSource | TransferDestination | ColorAttachment | SampledImage)) == 0,
         DepthStencil => (usage & DepthAttachment) != 0 && (usage & ~(DepthAttachment | TransferDestination)) == 0,
         _ => false
     };
@@ -109,7 +110,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (U32(p, 0) == 0 || U32(p, 4) == 0 || U32(p, 8) == 0 || U32(p, 12) == 0 ||
             U32(p, 16) == 0 || (U32(p, 20) & 1) == 0) return FormatNotSupported;
         Put32(p, 0, Math.Min(U32(p, 0), MaxImageSide)); Put32(p, 4, Math.Min(U32(p, 4), MaxImageSide));
-        Put32(p, 8, 1); Put32(p, 12, 1); Put32(p, 16, 1); Put32(p, 20, U32(p, 20) & (tiling == 0 && (usage & ColorAttachment) != 0 && (usage & SampledImage) == 0 ? 5u : 1u));
+        Put32(p, 8, 1); Put32(p, 12, 1); Put32(p, 16, 1); Put32(p, 20, U32(p, 20) & (tiling == 0 && (usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 ? 5u : 1u));
         Put64(p, 24, Math.Min(U64(p, 24), MaxAllocationBytes));
         return Success;
     }
@@ -222,7 +223,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)d.ImageRequirements)(d.Handle, native, &req);
             uint types = 0;
             for (int i = 0; i < d.MemoryTypes.Length; i++)
-                if ((d.MemoryTypes[i].Flags & ~0xfu) == 0) types |= 1u << i;
+                if ((d.MemoryTypes[i].Flags & ~0xfu) == 0 ||
+                    (usage & TransientAttachment) != 0 && d.MemoryTypes[i].Flags == (1 | LazyMemory))
+                    types |= 1u << i;
             req.TypeBits &= types;
             if (req.Size == 0 || req.Size > MaxAllocationBytes || !IsPowerOfTwo(req.Alignment) || req.TypeBits == 0)
                 return FormatNotSupported;

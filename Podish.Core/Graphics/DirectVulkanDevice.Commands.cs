@@ -580,6 +580,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         return (DirectVulkanOperation)f[0] switch
         {
             DirectVulkanOperation.QueueWaitIdle => WaitQueue(d),
+            // No sparseBinding feature, no queue advertising SPARSE_BINDING,
+            // no sparse-created resources. There is no valid call domain.
+            // Reject before reading any nested bind arrays or passing handles.
+            DirectVulkanOperation.QueueBindSparse => FeatureNotPresent,
             DirectVulkanOperation.QueueSubmit => d.Lost || d.Pending ? DeviceLost : Submit(s, d, task, (uint)f[2], f[3], f[4]),
             _ => InitializationFailed
         };
