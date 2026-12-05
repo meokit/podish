@@ -119,7 +119,7 @@ static void transition(PFN_vkCmdPipelineBarrier barrier, VkCommandBuffer cmd, Vk
     barrier(cmd, src, dst, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
-int main(void) {
+static int run_native_buffer(unsigned seed) {
     void* lib = dlopen("/run/podish-vulkan-direct/vulkan.podish-direct.so", 2);
     CHECK(lib);
     struct hal_module* module = dlsym(lib, "HMI");
@@ -317,7 +317,18 @@ int main(void) {
     int pending = -1;
     CHECK(!ioctl(render, FENCE_CREATE, &pending));
     CHECK(vkAcquireImageANDROID(device, image, pending, available, fence) != VK_SUCCESS);
-    CHECK(fcntl(pending, 1) < 0); // recognized input fence consumed even if not ready
+    if (seed == 0)
+        CHECK(fcntl(pending, 1) < 0); // FD numbers may be reused by other workers
+    int invalidFence = -1;
+    CHECK(!ioctl(render, FENCE_CREATE, &invalidFence) && !ioctl(render, FENCE_SIGNAL, &invalidFence));
+    CHECK(vkAcquireImageANDROID(device, source, invalidFence, available, fence) != VK_SUCCESS);
+    if (seed == 0)
+        CHECK(fcntl(invalidFence, 1) < 0); // even failed image validation consumes the input
+    int nonFence = dup(prime.fd);
+    CHECK(nonFence >= 0 && vkAcquireImageANDROID(device, image, nonFence, available, fence) != VK_SUCCESS);
+    if (seed == 0)
+        CHECK(fcntl(nonFence, 1) < 0);
+    CHECK(fcntl(prime.fd, 1) >= 0);
     int release = -1;
 #ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
     int retire[2] = {-1, -1};
@@ -342,9 +353,17 @@ int main(void) {
             CHECK(!ioctl(render, FENCE_CREATE, &ready) && !ioctl(render, FENCE_SIGNAL, &ready));
 
         CHECK(vkAcquireImageANDROID(device, image, ready, available, fence) == VK_SUCCESS);
-        CHECK(fcntl(ready, 1) < 0 && vkGetFenceStatus(device, fence) == VK_SUCCESS);
+        if (seed == 0)
+            CHECK(fcntl(ready, 1) < 0);
+        CHECK(vkGetFenceStatus(device, fence) == VK_SUCCESS);
         CHECK(vkAcquireImageANDROID(device, image, -1, 0, 0) != VK_SUCCESS);
         CHECK(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+        if (frame != 0) {
+            VkSubmitInfo stale = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+            CHECK(vkQueueSubmit(queue, 1, &stale, 0) != VK_SUCCESS); // previous acquisition epoch/ownership
+            CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+        }
         CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
         transition(vkCmdPipelineBarrier, cmd, source,
                    frame ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
@@ -398,7 +417,6 @@ int main(void) {
 #endif
         close(release);
         release = -1;
-        CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
     }
 #ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
     struct pollfd retired = {retire[1], 1, 0};
@@ -413,6 +431,20 @@ int main(void) {
 #else
     line("PASS: native GPU optimal-to-linear PRIME copy, two acquisitions, actual native semaphore/fence and ready "
          "sync-file, shared 1024 pixels red then green");
+#endif
+#ifdef PODISH_VK_SMP
+    if (seed == 4) {
+        // All PRIME descriptor/context owners are dropped; only the native
+        // image lease still holds backing. Close owner with live native objects.
+        close(primeFds[0]);
+        close(render);
+        CHECK(close(HAL_WRAPPER_FD(instance)) == 0);
+        CHECK(vkGetFenceStatus(device, fence) != VK_SUCCESS);
+        CHECK(!hal->common.close(&hal->common));
+        dlclose(lib);
+        line("PASS: SMP owner abandoned imported native image and independent backing retained until teardown");
+        return 0;
+    }
 #endif
     vkDestroyCommandPool(device, pool, NULL);
     vkDestroyFence(device, fence, NULL);
@@ -431,5 +463,33 @@ int main(void) {
     vkDestroyInstance(instance, NULL);
     CHECK(!hal->common.close(&hal->common));
     dlclose(lib);
+    return 0;
+}
+
+#ifdef PODISH_VK_SMP
+typedef long guest_pthread_t;
+extern int pthread_create(guest_pthread_t*, const void*, void* (*)(void*), void*);
+extern int pthread_join(guest_pthread_t, void**);
+extern int sched_yield(void);
+static int workers_ready;
+static void* worker(void* arg) {
+    __atomic_fetch_add(&workers_ready, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&workers_ready, __ATOMIC_SEQ_CST) != 4)
+        sched_yield();
+    return (void*)(uintptr_t)run_native_buffer((unsigned)(uintptr_t)arg);
+}
+#endif
+int main(void) {
+    CHECK(run_native_buffer(0) == 0);
+#ifdef PODISH_VK_SMP
+    guest_pthread_t threads[4];
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(pthread_create(&threads[i], NULL, worker, (void*)(uintptr_t)(i + 1)) == 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        void* result = (void*)1;
+        CHECK(pthread_join(threads[i], &result) == 0 && !result);
+    }
+    line("PASS: four concurrent PGR1 import/acquire/release lifetimes");
+#endif
     return 0;
 }

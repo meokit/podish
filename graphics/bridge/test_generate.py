@@ -5,7 +5,7 @@ import struct
 import tempfile
 import unittest
 
-from abi import VULKAN, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry, vulkan_argument_locations, vulkan_frame_words
+from abi import VULKAN, VULKAN_ANDROID, VULKAN_HAL, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry, vulkan_argument_locations, vulkan_frame_words
 from generate import PAGE, SONAME, elf, thunks, write_if_changed, emit_vulkan_arguments
 from elf import Code
 
@@ -13,6 +13,12 @@ from elf import Code
 class GeneratedElfTests(unittest.TestCase):
     def test_registry_signatures(self):
         self.assertEqual(len(VULKAN_REGISTRY), 138)
+        self.assertEqual(len(VULKAN_ANDROID), 4)
+        self.assertEqual(VULKAN_HAL, VULKAN + VULKAN_ANDROID)
+        self.assertEqual(vulkan_argument_locations("vkAcquireImageANDROID"), [("x", i) for i in range(5)])
+        self.assertEqual(vulkan_argument_locations("vkGetSwapchainGrallocUsage2ANDROID"), [("x", i) for i in range(6)])
+        self.assertIn(b"vkAcquireImageANDROID\0", thunks(hal=True))
+        self.assertNotIn(b"vkAcquireImageANDROID\0", thunks()[0])
         self.assertEqual({e[0] for e in VULKAN} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}, set(VULKAN_REGISTRY))
         self.assertEqual(VULKAN_REGISTRY["vkWaitForFences"][1][-1], ["uint64_t timeout", "uint64_t"])
         self.assertEqual(len(VULKAN_REGISTRY["vkCmdWaitEvents"][1]), 11)
