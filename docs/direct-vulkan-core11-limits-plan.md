@@ -541,3 +541,15 @@ images, a depth/stencil image, mixed LOAD/CLEAR and one four-color
 clear batch. Every attachment checks all 1024 actual GPU pixels.
 This meets the numerical four-output/four-color minimum, not the
 remaining broader mandatory rendering semantics.
+
+The third step reaches eight, the actual native color/output limit.
+All three scope variants create eight distinct 32×32 RGBA8 images,
+render eight shader outputs, clear eight independent rectangles and
+verify all 8192 readback pixels. The fixture checks that the summed
+actual native image/readback memory requirements are at most 2 MiB,
+well below the unchanged 64 MiB device budget. Eight images consume
+the current eight-image object quota, so the eight-color fixture has
+no depth image; two/four retain actual depth/stencil coverage. This
+is not an increase to the image or memory quotas. Multi-attachment
+depth beyond available object budget, independent blend, MSAA,
+multiview, resolves and secondary recording remain separate work.

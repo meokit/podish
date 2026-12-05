@@ -62,6 +62,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     CHECK(props.limits.maxColorAttachments >= count && props.limits.maxFragmentOutputAttachments >= count);
     enum { Side = 32, Pixels = Side * Side, Slice = Pixels * 4, Max = 8 };
     const unsigned depth = count < Max, total = count + depth;
+    VkDeviceSize charged = 0;
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
     VkImage images[Max + 1];
@@ -88,6 +89,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
         CHECK(vkCreateImage(device, &ci, NULL, &images[i]) == VK_SUCCESS);
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(device, images[i], &req);
+        charged += req.size;
         uint32_t type = 0;
         while (type < mp.memoryTypeCount &&
                (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu)))
@@ -124,6 +126,8 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     CHECK(vkCreateBuffer(device, &bi, NULL, &buffer) == VK_SUCCESS);
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device, buffer, &req);
+    charged += req.size;
+    CHECK(charged <= 2 * 1024 * 1024);
     uint32_t type = 0;
     while (type < mp.memoryTypeCount && (!(req.memoryTypeBits & (1u << type)) ||
                                          !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))

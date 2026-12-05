@@ -38,7 +38,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(16u, profile.ArrayLayers);
         Assert.Equal(1024u, profile.DescriptorSlots);
         Assert.Equal(4u, profile.DescriptorSets);
-        Assert.Equal(4u, profile.ColorAttachments);
+        Assert.Equal(8u, profile.ColorAttachments);
         Assert.Equal(32UL * 1024 * 1024, profile.AllocationBytes);
         Assert.Equal(16UL * 1024 * 1024, profile.BufferBytes);
         Assert.Equal(256u, Get(profile.GuestProperties, 332));
