@@ -75,6 +75,6 @@ if [[ ${PODISH_VK_SMP:-0} == 1 ]]; then
     run_extra=(--vcpus 4)
 fi
 if [[ ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} == 1 ]]; then
-    run_extra+=(--venus-renderer "${PODISH_VK_VENUS_RENDERER:?required Venus renderer for PRIME backing}")
+    export PODISH_VENUS_PROTOCOL=0
 fi
 PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private "${run_extra[@]}" --env LD_LIBRARY_PATH=/vendor/lib64/hw --rootfs "$root" -- /probe

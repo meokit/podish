@@ -27,6 +27,6 @@ extra=()
 if [[ -n "${PODISH_VK_PRESENT_LOG:-}" ]]; then
     extra+=(--log-file "$PODISH_VK_PRESENT_LOG")
 fi
-PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1 PODISH_DIRECT_VULKAN_LIBRARY="$driver" \
+PODISH_VENUS_PROTOCOL=0 PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1 PODISH_DIRECT_VULKAN_LIBRARY="$driver" \
     "${DOTNET:-dotnet}" "$cli" run --rm --network private --wayland-server --wayland-desktop-size 160x160 \
     --venus-renderer "$renderer" --log-level debug "${extra[@]}" --rootfs "$root" -- /probe

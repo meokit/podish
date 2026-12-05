@@ -28,7 +28,12 @@ probe=direct-discovery-probe.c
 if [[ ${PODISH_VK_NATIVE_BUFFER:-0} == 1 ]]; then
     probe=direct-native-buffer-probe.c
     export PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1
-    run_extra=(--venus-renderer "${PODISH_VK_VENUS_RENDERER:?required Venus renderer for PRIME backing}")
+    if [[ ${PODISH_VK_LEGACY_BACKING:-0} == 1 ]]; then
+        extra+=(-DPODISH_VK_LEGACY_BACKING)
+        run_extra=(--venus-renderer "${PODISH_VK_VENUS_RENDERER:?legacy renderer}")
+    else
+        export PODISH_VENUS_PROTOCOL=0
+    fi
 elif [[ ${PODISH_VK_HAL_MODULE:-0} == 1 ]]; then
     probe=direct-hal-probe.c
     export PODISH_DIRECT_VULKAN_HAL=1

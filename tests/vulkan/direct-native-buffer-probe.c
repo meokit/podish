@@ -1,5 +1,5 @@
 // Actual Bionic + generated private Android HAL entry points. The gralloc
-// fixture creates a real PGR1/PRIME allocation via the existing Venus node.
+// fixture creates real PGR1/PRIME backing independently (legacy mode optional).
 // Producer uses native GPU copy only; mmap is a test-only final observation.
 #include "direct-hal-abi.h"
 #include <stddef.h>
@@ -66,6 +66,11 @@ struct prime {
     uint32_t handle, flags;
     int fd;
 };
+struct shared_allocation {
+    uint64_t size;
+    uint32_t flags;
+    int fd;
+};
 #define IOCTL_VERSION 0x8004b700UL
 #define IOCTL_INIT 0xc010b74bUL
 #define IOCTL_PARAM 0xc010b743UL
@@ -88,6 +93,73 @@ static void line(const char* s) {
             return 1;                                                                                                  \
         }                                                                                                              \
     } while (0)
+#ifndef PODISH_VK_LEGACY_BACKING
+static int check_shared_lifetime(int render, uint32_t alignment) {
+    struct shared_allocation a = {0, 0, -1};
+    CHECK(ioctl(render, 0xc010b801UL, &a) < 0);
+    a.size = alignment + 1;
+    CHECK(ioctl(render, 0xc010b801UL, &a) < 0);
+    a.size = 64UL << 20;
+    CHECK(ioctl(render, 0xc010b801UL, &a) < 0);
+    a.size = alignment;
+    a.fd = 0;
+    CHECK(ioctl(render, 0xc010b801UL, &a) < 0);
+    int fds[128];
+    for (int i = 0; i < 128; ++i) {
+        a.fd = -1;
+        CHECK(!ioctl(render, 0xc010b801UL, &a) && a.fd >= 0);
+        fds[i] = a.fd;
+    }
+    a.fd = -1;
+    CHECK(ioctl(render, 0xc010b801UL, &a) < 0);
+    volatile unsigned char* map = mmap(NULL, alignment, 3, 1, fds[0], 0);
+    CHECK(map != (void*)-1 && map[0] == 0);
+    map[0] = 42;
+    close(fds[0]);
+    CHECK(map[0] == 42 && ioctl(render, 0xc010b801UL, &a) < 0);
+    CHECK(!munmap((void*)map, alignment));
+    CHECK(!ioctl(render, 0xc010b801UL, &a) && a.fd >= 0);
+    fds[0] = a.fd;
+    a.fd = -1;
+    CHECK(ioctl(render, 0xc010b801UL, &a) < 0);
+    for (int i = 0; i < 128; ++i)
+        close(fds[i]);
+    line("PASS: independent allocation validation, quota, mapping survives fd close and releases budget at unmap");
+    return 0;
+}
+static int check_shared_fences(int render, int prime) {
+    int a = -1, b = -1;
+    CHECK(!ioctl(render, FENCE_CREATE, &a) && !ioctl(render, FENCE_CREATE, &b));
+    struct {
+        char name[32];
+        int input, output;
+        uint32_t flags, padding;
+    } merge = {.name = "two-completions", .input = b, .output = -1};
+    CHECK(!ioctl(a, 0xc0303e03UL, &merge) && merge.output >= 0);
+    CHECK(ioctl(render, FENCE_SIGNAL, &merge.output) < 0);
+    struct {
+        uint32_t flags;
+        int fd;
+    } sync = {3, merge.output};
+    CHECK(!ioctl(prime, 0x40086203UL, &sync));
+    sync.fd = -1;
+    CHECK(!ioctl(prime, 0xc0086202UL, &sync) && sync.fd >= 0);
+    CHECK(ioctl(render, FENCE_SIGNAL, &sync.fd) < 0);
+    uint64_t flags = 1;
+    CHECK(ioctl(prime, 0x40086200UL, &flags) < 0);
+    struct pollfd pending = {sync.fd, 1, 0};
+    CHECK(!poll(&pending, 1, 0));
+    CHECK(!ioctl(render, FENCE_SIGNAL, &a) && !poll(&pending, 1, 0));
+    CHECK(!ioctl(render, FENCE_SIGNAL, &b) && poll(&pending, 1, 1000) == 1 && (pending.revents & 1));
+    CHECK(!ioctl(prime, 0x40086200UL, &flags));
+    close(a);
+    close(b);
+    close(merge.output);
+    close(sync.fd);
+    line("PASS: neutral sync-file merge, PRIME import/export, wait and distinct signal authority");
+    return 0;
+}
+#endif
 #define INSTANCE(n)                                                                                                    \
     PFN_##n n = (PFN_##n)get(instance, #n);                                                                            \
     CHECK(n)
@@ -226,6 +298,7 @@ static int run_native_buffer(unsigned seed) {
     vkGetImageMemoryRequirements(device, layoutImage, &req);
     CHECK(layout.rowPitch >= Width * 4 && layout.offset == 0 && req.size > 0);
     vkDestroyImage(device, layoutImage, NULL);
+#ifdef PODISH_VK_LEGACY_BACKING
     int render = open("/dev/podish-vulkan", 0x80002);
     CHECK(render >= 0);
     uint32_t version = 0, alignment = 0;
@@ -238,6 +311,24 @@ static int run_native_buffer(unsigned seed) {
     CHECK(!ioctl(render, IOCTL_BLOB, &blob));
     struct prime prime = {.handle = blob.handle, .flags = 0x80002, .fd = -1};
     CHECK(!ioctl(render, IOCTL_EXPORT, &prime) && prime.fd >= 0);
+#else
+    CHECK(open("/dev/podish-vulkan", 0x80002) < 0 && open("/dev/dri/renderD129", 0x80002) < 0);
+    int render = open("/dev/podish-gpu", 0x80002);
+    CHECK(render >= 0);
+    uint32_t version = 0, alignment = 0;
+    CHECK(!ioctl(render, 0x8004b800UL, &version) && version == 1);
+    CHECK(!ioctl(render, 0x8004b802UL, &alignment) && alignment && !(alignment & (alignment - 1)));
+    if (seed == 0)
+        CHECK(check_shared_lifetime(render, alignment) == 0);
+    struct blob blob = {.size = (req.size + alignment - 1) & ~((uint64_t)alignment - 1)};
+    struct shared_allocation allocation = {blob.size, 1, -1};
+    CHECK(ioctl(render, 0xc010b801UL, &allocation) < 0);
+    allocation.flags = 0;
+    CHECK(!ioctl(render, 0xc010b801UL, &allocation) && allocation.fd >= 0);
+    struct prime prime = {.fd = allocation.fd};
+    CHECK(check_shared_fences(render, prime.fd) == 0);
+    line("PASS: independent shared GPU allocator, no Venus guest protocol device");
+#endif
     struct pgr1 handle = {
         12,
         1,
@@ -266,10 +357,16 @@ static int run_native_buffer(unsigned seed) {
     VkImage images[2] = {image, 0};
     int primeFds[2] = {prime.fd, -1};
 #ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
+#ifdef PODISH_VK_LEGACY_BACKING
     struct blob secondBlob = {.memory = 2, .flags = 1, .size = blob.size};
     CHECK(!ioctl(render, IOCTL_BLOB, &secondBlob));
     struct prime secondPrime = {.handle = secondBlob.handle, .flags = 0x80002, .fd = -1};
     CHECK(!ioctl(render, IOCTL_EXPORT, &secondPrime));
+#else
+    allocation.fd = -1;
+    CHECK(!ioctl(render, 0xc010b801UL, &allocation) && allocation.fd >= 0);
+    struct prime secondPrime = {.fd = allocation.fd};
+#endif
     handle.data[0] = secondPrime.fd;
     CHECK(vkCreateImage(device, &imageInfo, NULL, &images[1]) == VK_SUCCESS);
     primeFds[1] = secondPrime.fd;

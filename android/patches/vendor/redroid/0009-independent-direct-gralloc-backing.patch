@@ -1,0 +1,62 @@
+diff --git a/gralloc-podish/gralloc.c b/gralloc-podish/gralloc.c
+index 5eda1a3..6c277b8 100644
+--- a/gralloc-podish/gralloc.c
++++ b/gralloc-podish/gralloc.c
+@@ -286,6 +286,47 @@ finish:
+     return result;
+ }
+ 
++/* The direct profile allocates emulator-owned backing without a Venus context. */
++static int create_shared_backing(VkDeviceSize size, int *allocation_size)
++{
++    int device = open("/dev/podish-gpu", O_RDWR | O_CLOEXEC);
++    if (device < 0)
++        return -errno;
++    uint32_t version = 0, alignment = 0;
++    int result;
++    if (ioctl(device, 0x8004b800UL, &version) < 0 ||
++        ioctl(device, 0x8004b802UL, &alignment) < 0) {
++        result = -errno;
++        goto finish;
++    }
++    if (version != 1 || !alignment || (alignment & (alignment - 1)) ||
++        !size || size > INT_MAX) {
++        result = -EINVAL;
++        goto finish;
++    }
++    struct {
++        uint64_t size;
++        uint32_t flags;
++        int32_t fd;
++    } allocation = {
++        .size = (size + alignment - 1) & ~((uint64_t)alignment - 1),
++        .fd = -1,
++    };
++    if (allocation.size > INT_MAX) {
++        result = -EOVERFLOW;
++        goto finish;
++    }
++    if (ioctl(device, 0xc010b801UL, &allocation) < 0) {
++        result = -errno;
++        goto finish;
++    }
++    *allocation_size = (int)allocation.size;
++    result = allocation.fd;
++finish:
++    close(device);
++    return result;
++}
++
+ static int allocate(alloc_device_t *device, int width, int height, int format,
+                     int usage, buffer_handle_t *out, int *stride)
+ {
+@@ -309,7 +350,8 @@ static int allocate(alloc_device_t *device, int width, int height, int format,
+         return -EINVAL;
+ 
+     int allocation_size;
+-    int fd = create_backing(size, &allocation_size);
++    int fd = podish->direct_transfer ? create_shared_backing(size, &allocation_size) :
++                                      create_backing(size, &allocation_size);
+     if (fd < 0) {
+         LOG_ERROR("cannot allocate shared Vulkan buffer for %dx%d, error=%d", width, height, fd);
+         return fd;
