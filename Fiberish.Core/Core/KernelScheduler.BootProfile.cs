@@ -83,6 +83,9 @@ public partial class KernelScheduler
                     t.BootProfileLocation(t.CPU.InstructionPointer),
                     t.CPU.IsAArch64 ? t.BootProfileLocation(t.CPU.ReadArmRegister(30)) : "-",
                     t.BootProfileProbeWaitDescription, stats.Slices, Ms(stats.SliceTicks), Ms(stats.ReadyTicks), Ms(stats.MaxReadyTicks));
+#if PODISH_AARCH64_HOT_PROFILE && FIBER_GUEST_AARCH64
+                Logger.LogWarning("[egl probe hot profile] pid={Pid} tid={Tid} {Stats}", t.PID, t.TID, t.CPU.DumpAArch64HotProfile());
+#endif
             }
             _probeDispatch.Clear();
             _probeLast = now;

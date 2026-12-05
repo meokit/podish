@@ -1141,6 +1141,19 @@ public partial class Engine : IGuestCpu, IDisposable
         X86Native.SetCodeCacheBudgetBytes(State, bytes);
     }
 
+#if PODISH_AARCH64_HOT_PROFILE && FIBER_GUEST_AARCH64
+    internal unsafe string? DumpAArch64HotProfile()
+    {
+        if (!IsAArch64) return null;
+        var buf = new byte[8192];
+        fixed (byte* p = buf)
+        {
+            var n = AArch64Native.DumpHotProfile(State, p, (nuint)buf.Length);
+            return n < 0 ? null : Encoding.UTF8.GetString(buf, 0, n);
+        }
+    }
+#endif
+
     public unsafe string? DumpStats()
     {
         var buf = new byte[2048];

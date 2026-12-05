@@ -503,6 +503,9 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
 #ifdef ENABLE_TLB_STATS
         if (auto* stats = memory.dispatch_stats) ++stats->block_lookup_hits;
 #endif
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        if (memory.hot_profile) ++memory.hot_profile->decode_hits;
+#endif
         return cached;
     }
 #if FIBERCPU_AARCH64_UNMANAGED_CACHE
@@ -511,6 +514,10 @@ const BasicBlock* DecodeBlock(uint64_t pc, const uint8_t* executable, const Prof
 
 #ifdef ENABLE_TLB_STATS
     if (auto* stats = memory.dispatch_stats) ++stats->block_lookup_misses;
+#endif
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    if (memory.hot_profile) ++memory.hot_profile->decode_misses;
+    DecodeTimingSample time_decode(memory.hot_profile);
 #endif
     const unsigned limit = std::min(BlockMax, (PageBytes - unsigned(pc & PageMask)) / 4);
     std::array<DecodedOpBinding, BlockMax> decoded;
@@ -816,6 +823,9 @@ static RunResult RunDispatch(State& state, const Memory& memory, uint64_t budget
 
         if (full_block) {
             state.last_block = block;
+#if FIBERCPU_AARCH64_HOT_PROFILE
+            ProfileEntry(state, *block, memory.hot_profile);
+#endif
             frame.SetExitLink(nullptr);
             const auto* slots = block->FirstOp();
 #if FIBERCPU_AARCH64_JIT

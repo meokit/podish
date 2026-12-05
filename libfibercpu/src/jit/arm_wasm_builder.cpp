@@ -1403,10 +1403,22 @@ class BlockEmitter {
         for (; slot != block_.Sentinel(); slot = slot->NextOp()) {
             const auto word = block_.Word(slot->GuestIndex());
             if (word == NopWord) continue;
-            if (!slot->Has(RetainsPage)) break;
+            if (!slot->Has(RetainsPage)) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+                stats.stop = 1;
+                stats.stop_word = word;
+#endif
+                break;
+            }
             auto op = DecodeFields(word);
             const auto emit = FindEmitter(op);
-            if (!emit) break;
+            if (!emit) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+                stats.stop = 2;
+                stats.stop_word = word;
+#endif
+                break;
+            }
             BindBlockOperands(op, block_.start_pc() + 4 * slot->GuestIndex());
             prefix[count++] = {slot, op, emit};
         }
@@ -1432,7 +1444,12 @@ class BlockEmitter {
             if (dead_flags) stats.dead_nzcv_mask |= bit;
             if (b.terminal) return true;
         }
-        if (!count || (slot == block_.Sentinel() && !block_.HasSentinel())) return false;
+        if (!count || (slot == block_.Sentinel() && !block_.HasSentinel())) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+            if (!stats.stop) stats.stop = 3;
+#endif
+            return false;
+        }
         Replay(slot, dirty_, dirty_vectors_);
         return true;
     }
@@ -1445,7 +1462,12 @@ public:
         w_.ResetAll(kArmHandlerParamCount);
         if (self_loop_) w_.Loop();
         ArmWasmCompileStats emitted;
-        if (!EmitBody(emitted)) return {};
+        if (!EmitBody(emitted)) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+            if (stats) *stats = emitted;
+#endif
+            return {};
+        }
         if (stats) *stats = emitted;
         if (self_loop_) {
             w_.End();

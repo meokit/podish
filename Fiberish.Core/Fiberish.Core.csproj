@@ -27,6 +27,7 @@
         <IsBrowserWasm Condition="'$(RuntimeIdentifier)' == 'browser-wasm' Or '$(FiberishForceBrowserWasm)' == 'true'">true</IsBrowserWasm>
 
         <DefineConstants Condition="'$(PodishBootProfile)' == 'true'">$(DefineConstants);PODISH_BOOT_PROFILE</DefineConstants>
+        <DefineConstants Condition="'$(PodishAArch64HotProfile)' == 'true' And '$(PodishBootProfile)' == 'true'">$(DefineConstants);PODISH_AARCH64_HOT_PROFILE</DefineConstants>
         <DefineConstants Condition="'$(PublishAot)' == 'true' Or '$(PodishStaticNative)' == 'true'">$(DefineConstants);PODISH_STATIC_NATIVE</DefineConstants>
         <!-- Debug builds default this on so holder-lifecycle tests can assert transient exec/file mappings without paying the cost in Release. -->
         <EnableVfsFileHolderTracking Condition="'$(EnableVfsFileHolderTracking)' == '' and '$(Configuration)' == 'Debug'">true</EnableVfsFileHolderTracking>

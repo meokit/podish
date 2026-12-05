@@ -67,6 +67,10 @@ struct State {
 
 enum class Access : uint8_t { Read, Write, Execute };
 
+#if FIBERCPU_AARCH64_HOT_PROFILE
+struct HotProfile;
+#endif
+
 struct Memory {
     void* context = nullptr;
     bool (*read)(void*, uint64_t, void*, size_t, Access) = nullptr;
@@ -94,6 +98,9 @@ struct Memory {
     mem::DispatchStats* dispatch_stats = nullptr;
 #endif
     detail::IndirectBranchCache* indirect_targets = nullptr;
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    HotProfile* hot_profile = nullptr;
+#endif
 #if FIBERCPU_AARCH64_HOST_ATOMICS
     // Resolves an aligned atomic operand as one host span, including faults and COW.
     void* (*resolve_atomic)(void*, uint64_t, bool read, bool write) = nullptr;

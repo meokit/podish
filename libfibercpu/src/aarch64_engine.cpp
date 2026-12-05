@@ -347,6 +347,9 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
     memory.stats = &engine.mmu.stats;
     memory.dispatch_stats = &engine.mmu.dispatch_stats;
 #endif
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    memory.hot_profile = engine.arm_hot_profile.get();
+#endif
     aarch64::Profile profile{};
 #if FIBERCPU_AARCH64_SMP
     profile.shared_memory = shared_memory;
@@ -468,6 +471,9 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #endif
             return aarch64::Run(cpu, memory, slice, profile, mode);
         }();
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        if (memory.hot_profile) memory.hot_profile->retired += result.executed;
+#endif
         remaining -= std::min(remaining, result.executed);
 #if FIBERCPU_AARCH64_SMP
         if constexpr (Cooperative) {
@@ -487,6 +493,9 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
             auto uncached = memory;
             uncached.executable_page = nullptr;
             result = aarch64::Run(cpu, uncached, 1, profile);
+#if FIBERCPU_AARCH64_HOT_PROFILE
+            if (memory.hot_profile) memory.hot_profile->retired += result.executed;
+#endif
             remaining -= result.executed;
         }
         if (engine.status != EmuStatus::Running) break;
@@ -570,6 +579,66 @@ int RunCooperativeArmRound(EmuState& state, uint64_t budget, bool shared_memory,
 }
 #endif
 }  // namespace fiberish
+
+int AArch64_DumpHotProfile(EmuState* state, char* buffer, size_t capacity) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    if (!state || !buffer || !capacity) return -1;
+    if (!state->arm_hot_profile) state->arm_hot_profile = std::make_shared<fiberish::aarch64::HotProfile>();
+    const auto& p = *state->arm_hot_profile;
+    std::string output;
+    const auto field = [&](const char* name, uint64_t value) {
+        output += name;
+        output += '=';
+        output += std::to_string(value);
+        output += ' ';
+    };
+    field("retired", p.retired);
+    field("entries", p.entries);
+    field("jit_entries", p.jit_entries);
+    field("decode_hits", p.decode_hits);
+    field("decode_misses", p.decode_misses);
+    field("decode_timing_samples", p.decode_timing_samples);
+    field("decode_sample_ns", p.decode_sample_ns);
+    field("eligible", p.eligible_blocks);
+    field("ineligible", p.ineligible_blocks);
+    field("attempts", p.attempts);
+    field("empty", p.empty);
+    field("denied", p.denied);
+    field("installs", p.installs);
+    field("install_failure", p.install_failure);
+    field("bytes", p.bytes);
+    field("build_ns", p.build_ns);
+    field("denied_build_ns", p.denied_build_ns);
+    field("install_ns", p.install_ns);
+    const auto array = [&](const char* name, const auto& counts) {
+        output += name;
+        output += '=';
+        for (unsigned i = 0; i < counts.size(); ++i) {
+            if (!counts[i]) continue;
+            output += std::to_string(i);
+            output += ':';
+            output += std::to_string(counts[i]);
+            output += ',';
+        }
+        output += ' ';
+    };
+    array("first_samples", p.first_samples);
+    array("jit_first_samples", p.jit_first_samples);
+    array("ineligible_kinds", p.ineligible);
+    array("stops", p.stops);
+    array("empty_stops", p.empty_stops);
+    array("unsupported_prefix", p.unsupported_prefix);
+    if (output.size() >= capacity) return -1;
+    std::memcpy(buffer, output.data(), output.size());
+    buffer[output.size()] = 0;
+    return int(output.size());
+#else
+    (void)state;
+    (void)buffer;
+    (void)capacity;
+    return -1;
+#endif
+}
 
 void AArch64_Reset(EmuState* state) {
     state->mmu.enable_arm_address_space();

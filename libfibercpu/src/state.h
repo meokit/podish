@@ -17,7 +17,8 @@ namespace fiberish {
 
 namespace aarch64 {
 struct State;
-}
+struct HotProfile;
+}  // namespace aarch64
 struct EmuState;
 
 #ifdef FIBERCPU_ENABLE_SEQUENCE_PROFILE
@@ -171,6 +172,9 @@ struct EmuState {
     alignas(16) std::array<uint8_t, 16> wasm_jit_scratch{};
     BasicBlock* jit_hot_block = nullptr;
     std::shared_ptr<aarch64::State> arm;
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    std::shared_ptr<aarch64::HotProfile> arm_hot_profile;
+#endif
     uint64_t arm_fault_address = 0;
 #if FIBERCPU_GUEST_AARCH64
     std::unique_ptr<mem::ArmMmuRuntime> arm_mmu;
