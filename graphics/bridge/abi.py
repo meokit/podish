@@ -133,6 +133,14 @@ _VULKAN_POLICY = (
     ("vkCreateBufferView", 94, "borrow", "device"),
     ("vkDestroyBufferView", 95, "borrow", "device"),
     ("vkGetImageSubresourceLayout", 96, "borrow", "device"),
+    ("vkCreateDescriptorSetLayout", 97, "borrow", "device"),
+    ("vkDestroyDescriptorSetLayout", 98, "borrow", "device"),
+    ("vkCreateDescriptorPool", 99, "borrow", "device"),
+    ("vkDestroyDescriptorPool", 100, "borrow", "device"),
+    ("vkResetDescriptorPool", 101, "borrow", "device"),
+    ("vkAllocateDescriptorSets", 102, "borrow", "device"),
+    ("vkFreeDescriptorSets", 103, "borrow", "device"),
+    ("vkUpdateDescriptorSets", 104, "borrow", "device"),
 )
 
 # Current thunk supports integer/pointer AAPCS64 arguments only. Refuse to

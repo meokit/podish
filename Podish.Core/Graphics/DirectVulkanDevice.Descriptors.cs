@@ -1,0 +1,404 @@
+#if PODISH_NATIVE_VULKAN
+using System.Runtime.InteropServices;
+using Fiberish.Core;
+
+namespace Podish.Core.Graphics;
+
+internal sealed unsafe partial class DirectVulkanDevice
+{
+    private const int MaxDescriptorLayouts = 16, MaxDescriptorPools = 8, MaxDescriptorSets = 32;
+    private const int MaxBindings = 8, MaxSlots = 16, MaxDescriptorBatch = 8, DescriptorTypes = 8;
+    private readonly record struct DescriptorBinding(uint Binding, uint Type, uint Count, int Start);
+    private readonly record struct DescriptorRef(ulong A, ulong B)
+    {
+        internal bool Initialized => A != 0;
+    }
+    private sealed class DescriptorLayout(ulong handle, DescriptorBinding[] bindings, uint[] counts, int slots)
+    {
+        internal readonly ulong Handle = handle;
+        internal readonly DescriptorBinding[] Bindings = bindings;
+        internal readonly uint[] Counts = counts;
+        internal readonly int Slots = slots;
+        internal bool Find(uint binding, uint first, uint count, out DescriptorBinding found)
+        {
+            foreach (var b in Bindings)
+                if (b.Binding == binding && first < b.Count && count != 0 && count <= b.Count - first)
+                { found = b; return true; }
+            found = default;
+            return false;
+        }
+    }
+    private sealed class DescriptorPool(ulong handle, uint flags, uint maxSets, uint[] capacity)
+    {
+        internal readonly ulong Handle = handle;
+        internal readonly uint Flags = flags, MaxSets = maxSets;
+        internal readonly uint[] Capacity = capacity, Used = new uint[DescriptorTypes];
+        internal uint Sets;
+    }
+    private sealed class DescriptorSet(ulong pool, ulong layoutToken, DescriptorLayout layout)
+    {
+        internal ulong Handle;
+        internal readonly ulong Pool = pool, LayoutToken = layoutToken;
+        internal readonly DescriptorLayout Layout = layout;
+        internal readonly DescriptorRef[] Slots = new DescriptorRef[layout.Slots];
+    }
+    private readonly record struct DescriptorChange(DescriptorSet Set, int Slot, DescriptorRef Value);
+
+    private sealed partial class Device
+    {
+        internal nint CreateDescriptorLayout, DestroyDescriptorLayout, CreateDescriptorPool, DestroyDescriptorPool,
+            ResetDescriptorPool, AllocateDescriptorSets, FreeDescriptorSets, UpdateDescriptorSets;
+        internal ulong UniformAlignment, StorageAlignment;
+        internal uint MaxUniformRange, MaxStorageRange;
+        internal readonly Dictionary<ulong, DescriptorLayout> DescriptorLayouts = [];
+        internal readonly Dictionary<ulong, DescriptorPool> DescriptorPools = [];
+        internal readonly Dictionary<ulong, DescriptorSet> DescriptorSets = [];
+    }
+
+    private static bool InitializeDescriptors(Session s, Device d)
+    {
+        d.CreateDescriptorLayout = DeviceProc(s, d.Handle, "vkCreateDescriptorSetLayout\0"u8);
+        d.DestroyDescriptorLayout = DeviceProc(s, d.Handle, "vkDestroyDescriptorSetLayout\0"u8);
+        d.CreateDescriptorPool = DeviceProc(s, d.Handle, "vkCreateDescriptorPool\0"u8);
+        d.DestroyDescriptorPool = DeviceProc(s, d.Handle, "vkDestroyDescriptorPool\0"u8);
+        d.ResetDescriptorPool = DeviceProc(s, d.Handle, "vkResetDescriptorPool\0"u8);
+        d.AllocateDescriptorSets = DeviceProc(s, d.Handle, "vkAllocateDescriptorSets\0"u8);
+        d.FreeDescriptorSets = DeviceProc(s, d.Handle, "vkFreeDescriptorSets\0"u8);
+        d.UpdateDescriptorSets = DeviceProc(s, d.Handle, "vkUpdateDescriptorSets\0"u8);
+        return d.CreateDescriptorLayout != 0 && d.DestroyDescriptorLayout != 0 && d.CreateDescriptorPool != 0 &&
+            d.DestroyDescriptorPool != 0 && d.ResetDescriptorPool != 0 && d.AllocateDescriptorSets != 0 &&
+            d.FreeDescriptorSets != 0 && d.UpdateDescriptorSets != 0;
+    }
+
+    // Basic non-dynamic descriptors; no immutable samplers, storage images,
+    // input attachments, descriptor indexing, mutation or push descriptors.
+    private static bool DescriptorType(uint type) => type < DescriptorTypes && type != 3;
+    private static bool ReferencedByDescriptors(Device d, ulong token)
+    {
+        foreach (var set in d.DescriptorSets.Values)
+            foreach (var slot in set.Slots)
+                if (slot.A == token || slot.B == token) return true;
+        return false;
+    }
+
+    private static void DestroyDescriptorNative(Device d, nint proc, ulong handle) =>
+        ((delegate* unmanaged<nint, ulong, void*, void>)proc)(d.Handle, handle, null);
+
+    private static void RemovePoolSets(Device d, ulong token)
+    {
+        Span<ulong> remove = stackalloc ulong[MaxDescriptorSets];
+        int count = 0;
+        foreach (var pair in d.DescriptorSets)
+            if (pair.Value.Pool == token) remove[count++] = pair.Key;
+        foreach (ulong key in remove[..count]) d.DescriptorSets.Remove(key);
+    }
+
+    private static void CloseDescriptors(Device d)
+    {
+        foreach (var pool in d.DescriptorPools.Values) DestroyDescriptorNative(d, d.DestroyDescriptorPool, pool.Handle);
+        d.DescriptorPools.Clear(); d.DescriptorSets.Clear();
+        foreach (var layout in d.DescriptorLayouts.Values) DestroyDescriptorNative(d, d.DestroyDescriptorLayout, layout.Handle);
+        d.DescriptorLayouts.Clear();
+    }
+
+    private int DispatchDescriptors(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        var op = (DirectVulkanOperation)f[0];
+        switch (op)
+        {
+            case DirectVulkanOperation.DestroyDescriptorSetLayout:
+                if (f[3] != 0) return InitializationFailed;
+                if (f[2] == 0) return Success;
+                foreach (var set in d.DescriptorSets.Values)
+                    if (set.LayoutToken == f[2]) return InitializationFailed;
+                if (!d.DescriptorLayouts.Remove(f[2], out var layout)) return InitializationFailed;
+                DestroyDescriptorNative(d, d.DestroyDescriptorLayout, layout.Handle);
+                return Success;
+            case DirectVulkanOperation.DestroyDescriptorPool:
+                if (f[3] != 0) return InitializationFailed;
+                if (f[2] == 0) return Success;
+                if (!d.DescriptorPools.Remove(f[2], out var pool)) return InitializationFailed;
+                DestroyDescriptorNative(d, d.DestroyDescriptorPool, pool.Handle);
+                RemovePoolSets(d, f[2]);
+                return Success;
+        }
+        if (d.Lost) return DeviceLost;
+        switch (op)
+        {
+            case DirectVulkanOperation.CreateDescriptorSetLayout:
+                return f[3] == 0 ? CreateDescriptorLayout(s, d, task, f[2], f[4]) : InitializationFailed;
+            case DirectVulkanOperation.CreateDescriptorPool:
+                return f[3] == 0 ? CreateDescriptorPool(s, d, task, f[2], f[4]) : InitializationFailed;
+            case DirectVulkanOperation.ResetDescriptorPool:
+                if (f[3] != 0 || !d.DescriptorPools.TryGetValue(f[2], out var resetPool)) return InitializationFailed;
+                int rc = ((delegate* unmanaged<nint, ulong, uint, int>)d.ResetDescriptorPool)(d.Handle, resetPool.Handle, 0);
+                if (rc == Success) { RemovePoolSets(d, f[2]); resetPool.Sets = 0; Array.Clear(resetPool.Used); }
+                return rc;
+            case DirectVulkanOperation.AllocateDescriptorSets: return AllocateDescriptorSets(s, d, task, f[2], f[3]);
+            case DirectVulkanOperation.FreeDescriptorSets: return FreeDescriptorSets(d, task, f[2], (uint)f[3], f[4]);
+            case DirectVulkanOperation.UpdateDescriptorSets: return UpdateDescriptorSets(d, task, (uint)f[2], f[3], (uint)f[4], f[5]);
+            default: return InitializationFailed;
+        }
+    }
+
+    private int CreateDescriptorLayout(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        if (d.DescriptorLayouts.Count >= MaxDescriptorLayouts) return InitializationFailed;
+        Span<byte> info = stackalloc byte[32]; Read(task, address, info);
+        uint count = U32(info, 20);
+        if (!CreateHeader(info, 32) || count > MaxBindings) return InitializationFailed;
+        Span<byte> native = stackalloc byte[(int)count * 24];
+        if (count != 0) Read(task, U64(info, 24), native);
+        var layouts = new DescriptorBinding[count]; var totals = new uint[DescriptorTypes];
+        int slots = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var b = native.Slice(i * 24, 24);
+            uint binding = U32(b, 0), type = U32(b, 4), n = U32(b, 8), stages = U32(b, 12);
+            if (binding >= 32 || !DescriptorType(type) || n is 0 or > 4 || stages == 0 || (stages & ~0x11u) != 0 ||
+                U64(b, 16) != 0 || slots + n > MaxSlots) return InitializationFailed;
+            for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return InitializationFailed;
+            totals[type] += n;
+            if (totals[type] > 4) return InitializationFailed;
+            layouts[i] = new(binding, type, n, slots); slots += (int)n;
+        }
+        WriteToken(task, output, 0);
+        ulong token = Token((uint)s.Token), handle = 0;
+        InitHeader(info, 32); Put32(info, 20, count);
+        int rc;
+        fixed (byte* p = info, b = native)
+        {
+            PutPointer(info, 24, b);
+            rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.CreateDescriptorLayout)(d.Handle, p, null, &handle);
+        }
+        if (rc != Success) return rc;
+        if (handle == 0) return InitializationFailed;
+        try { d.DescriptorLayouts.Add(token, new(handle, layouts, totals, slots)); WriteToken(task, output, token); }
+        catch { d.DescriptorLayouts.Remove(token); DestroyDescriptorNative(d, d.DestroyDescriptorLayout, handle); throw; }
+        return Success;
+    }
+
+    private int CreateDescriptorPool(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        if (d.DescriptorPools.Count >= MaxDescriptorPools) return InitializationFailed;
+        Span<byte> info = stackalloc byte[40]; Read(task, address, info);
+        uint flags = U32(info, 16), sets = U32(info, 20), count = U32(info, 24);
+        if (!Header(info, 33) || (flags & ~1u) != 0 || sets is 0 or > MaxDescriptorBatch || count is 0 or > DescriptorTypes)
+            return InitializationFailed;
+        Span<byte> native = stackalloc byte[(int)count * 8];
+        if (count != 0) Read(task, U64(info, 32), native);
+        uint[] capacity = new uint[DescriptorTypes];
+        for (int i = 0; i < count; i++)
+        {
+            uint type = U32(native, i * 8), n = U32(native, i * 8 + 4);
+            if (!DescriptorType(type) || n is 0 or > 64 || capacity[type] != 0) return InitializationFailed;
+            capacity[type] = n;
+        }
+        WriteToken(task, output, 0);
+        ulong token = Token((uint)s.Token), handle = 0;
+        InitHeader(info, 33); Put32(info, 16, flags); Put32(info, 20, sets); Put32(info, 24, count);
+        int rc;
+        fixed (byte* p = info, b = native)
+        {
+            PutPointer(info, 32, b);
+            rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.CreateDescriptorPool)(d.Handle, p, null, &handle);
+        }
+        if (rc != Success) return rc;
+        if (handle == 0) return InitializationFailed;
+        try { d.DescriptorPools.Add(token, new(handle, flags, sets, capacity)); WriteToken(task, output, token); }
+        catch { d.DescriptorPools.Remove(token); DestroyDescriptorNative(d, d.DestroyDescriptorPool, handle); throw; }
+        return Success;
+    }
+
+    private int AllocateDescriptorSets(Session s, Device d, FiberTask task, ulong address, ulong output)
+    {
+        Span<byte> info = stackalloc byte[40]; Read(task, address, info);
+        ulong poolToken = U64(info, 16); uint count = U32(info, 24);
+        if (!Header(info, 34) || count is 0 or > MaxDescriptorBatch || !d.DescriptorPools.TryGetValue(poolToken, out var pool))
+            return InitializationFailed;
+        if (count > pool.MaxSets - pool.Sets || count > MaxDescriptorSets - d.DescriptorSets.Count)
+            return OutOfDeviceMemory; // Vulkan 1.0, no maintenance1 advertised
+        Span<ulong> tokens = stackalloc ulong[(int)count], layouts = stackalloc ulong[(int)count], handles = stackalloc ulong[(int)count];
+        Read(task, U64(info, 32), MemoryMarshal.AsBytes(layouts));
+        var sets = new DescriptorSet[count]; Span<uint> needed = stackalloc uint[DescriptorTypes]; needed.Clear();
+        for (int i = 0; i < count; i++)
+        {
+            if (!d.DescriptorLayouts.TryGetValue(layouts[i], out var layout)) return InitializationFailed;
+            for (int j = 0; j < DescriptorTypes; j++) needed[j] += layout.Counts[j];
+            sets[i] = new(poolToken, layouts[i], layout); layouts[i] = layout.Handle; tokens[i] = Token((uint)s.Token);
+        }
+        for (int j = 0; j < DescriptorTypes; j++)
+            if (needed[j] > pool.Capacity[j] - pool.Used[j]) return OutOfDeviceMemory; // Vulkan 1.0, no maintenance1 advertised
+        // Preallocate host bookkeeping and check the whole guest output
+        // before native allocation. A later guest mapping race is rolled back.
+        handles.Clear(); Write(task, output, MemoryMarshal.AsBytes(handles));
+        d.DescriptorSets.EnsureCapacity(d.DescriptorSets.Count + (int)count);
+        InitHeader(info, 34); Put64(info, 16, pool.Handle); Put32(info, 24, count);
+        int rc;
+        fixed (byte* p = info)
+        fixed (ulong* l = layouts, h = handles)
+        {
+            PutPointer(info, 32, l);
+            rc = ((delegate* unmanaged<nint, void*, ulong*, int>)d.AllocateDescriptorSets)(d.Handle, p, h);
+        }
+        if (rc != Success) return rc;
+        pool.Sets += count;
+        for (int j = 0; j < DescriptorTypes; j++) pool.Used[j] += needed[j];
+        bool published = false;
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (handles[i] == 0) return InitializationFailed;
+                sets[i].Handle = handles[i]; d.DescriptorSets.Add(tokens[i], sets[i]);
+            }
+            Write(task, output, MemoryMarshal.AsBytes(tokens)); published = true;
+            return Success;
+        }
+        finally
+        {
+            if (!published)
+            {
+                foreach (ulong token in tokens) d.DescriptorSets.Remove(token);
+                // No-free pools cannot free a subset. Charge unreachable
+                // sets to that pool until its real reset/destroy (bounded).
+                if ((pool.Flags & 1) != 0 && !handles.Contains(0UL))
+                    fixed (ulong* h = handles)
+                        if (((delegate* unmanaged<nint, ulong, uint, ulong*, int>)d.FreeDescriptorSets)(d.Handle, pool.Handle, count, h) == Success)
+                        {
+                            pool.Sets -= count;
+                            for (int j = 0; j < DescriptorTypes; j++) pool.Used[j] -= needed[j];
+                        }
+            }
+        }
+    }
+
+    private static int FreeDescriptorSets(Device d, FiberTask task, ulong poolToken, uint count, ulong address)
+    {
+        if (!d.DescriptorPools.TryGetValue(poolToken, out var pool) || (pool.Flags & 1) == 0 || count is 0 or > MaxDescriptorBatch)
+            return InitializationFailed;
+        Span<ulong> tokens = stackalloc ulong[(int)count], handles = stackalloc ulong[(int)count];
+        Read(task, address, MemoryMarshal.AsBytes(tokens));
+        for (int i = 0; i < count; i++)
+        {
+            if (tokens[i] == 0) { handles[i] = 0; continue; }
+            if (tokens[..i].Contains(tokens[i]) || !d.DescriptorSets.TryGetValue(tokens[i], out var set) || set.Pool != poolToken)
+                return InitializationFailed;
+            handles[i] = set.Handle;
+        }
+        int rc;
+        fixed (ulong* h = handles)
+            rc = ((delegate* unmanaged<nint, ulong, uint, ulong*, int>)d.FreeDescriptorSets)(d.Handle, pool.Handle, count, h);
+        if (rc == Success)
+            foreach (ulong token in tokens)
+                if (d.DescriptorSets.Remove(token, out var set))
+                {
+                    pool.Sets--;
+                    for (int j = 0; j < DescriptorTypes; j++) pool.Used[j] -= set.Layout.Counts[j];
+                }
+        return rc;
+    }
+
+    private static DescriptorRef PendingSlot(List<DescriptorChange> changes, DescriptorSet set, int slot)
+    {
+        for (int i = changes.Count - 1; i >= 0; i--)
+            if (ReferenceEquals(changes[i].Set, set) && changes[i].Slot == slot) return changes[i].Value;
+        return set.Slots[slot];
+    }
+
+    private static bool TranslateDescriptor(Device d, uint type, Span<byte> b, out DescriptorRef reference)
+    {
+        reference = default;
+        ulong token = U64(b, 0);
+        if (type is 6 or 7)
+        {
+            if (!d.Buffers.TryGetValue(token, out var buffer)) return false;
+            ulong offset = U64(b, 8), range = U64(b, 16), alignment = type == 6 ? d.UniformAlignment : d.StorageAlignment;
+            if (offset >= buffer.Size || !IsPowerOfTwo(alignment) || offset % alignment != 0) return false;
+            if (range == ulong.MaxValue) range = buffer.Size - offset;
+            if (range > (type == 6 ? d.MaxUniformRange : d.MaxStorageRange) ||
+                !TryResourceRange(d, token, offset, range, type == 6 ? 16u : 32u, out _, out _)) return false;
+            Put64(b, 0, buffer.Handle); Put64(b, 16, range); reference = new(token, 0); return true;
+        }
+        if (type is 4 or 5)
+        {
+            if (!GetGraphics(d, token, GraphicsKind.BufferView, out var view) ||
+                !d.Buffers.TryGetValue(view.ParentA, out var buffer) ||
+                (buffer.Usage & (type == 4 ? 4u : 8u)) == 0) return false;
+            Put64(b, 0, view.Handle); reference = new(token, 0); return true;
+        }
+        ulong samplerToken = token, imageToken = U64(b, 8), sampler = 0, image = 0;
+        if (type is 0 or 1)
+        {
+            if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var obj)) return false;
+            sampler = obj.Handle;
+        }
+        if (type is 1 or 2)
+        {
+            if (U32(b, 16) != ShaderReadLayout || !GetGraphics(d, imageToken, GraphicsKind.View, out var view) ||
+                !d.Images.TryGetValue(view.ParentA, out var resource) || (resource.Usage & SampledImage) == 0) return false;
+            image = view.Handle;
+        }
+        b.Clear(); Put64(b, 0, sampler); Put64(b, 8, image); Put32(b, 16, type == 0 ? 0 : ShaderReadLayout);
+        reference = type == 0 ? new(samplerToken, 0) : type == 1 ? new(imageToken, samplerToken) : new(imageToken, 0);
+        return true;
+    }
+
+    private static int UpdateDescriptorSets(Device d, FiberTask task, uint writeCount, ulong writeAddress,
+        uint copyCount, ulong copyAddress)
+    {
+        if (writeCount > MaxDescriptorBatch || copyCount > MaxDescriptorBatch) return InitializationFailed;
+        Span<byte> writes = stackalloc byte[(int)writeCount * 64], copies = stackalloc byte[(int)copyCount * 56];
+        // At most four entries per binding and one binding per operation.
+        Span<byte> payload = stackalloc byte[MaxDescriptorBatch * 4 * 24];
+        var changes = new List<DescriptorChange>(MaxDescriptorBatch * 4 * 2);
+        if (writeCount != 0) Read(task, writeAddress, writes);
+        if (copyCount != 0) Read(task, copyAddress, copies);
+        fixed (byte* wp = writes, cp = copies, pp = payload)
+        {
+            int cursor = 0;
+            for (int i = 0; i < writeCount; i++)
+            {
+                var w = writes.Slice(i * 64, 64);
+                uint binding = U32(w, 24), first = U32(w, 28), count = U32(w, 32), type = U32(w, 36);
+                if (!Header(w, 35) || !d.DescriptorSets.TryGetValue(U64(w, 16), out var set) ||
+                    !set.Layout.Find(binding, first, count, out var b) || b.Type != type) return InitializationFailed;
+                int field = type is 6 or 7 ? 48 : type is 4 or 5 ? 56 : 40, size = field == 56 ? 8 : 24;
+                var data = payload.Slice(cursor, (int)count * size);
+                Read(task, U64(w, field), data);
+                for (int j = 0; j < count; j++)
+                {
+                    if (!TranslateDescriptor(d, type, data.Slice(j * size, size), out var reference)) return InitializationFailed;
+                    changes.Add(new(set, b.Start + (int)first + j, reference));
+                }
+                InitHeader(w, 35); Put64(w, 16, set.Handle); Put32(w, 24, binding); Put32(w, 28, first);
+                Put32(w, 32, count); Put32(w, 36, type); PutPointer(w, field, pp + cursor);
+                cursor += data.Length;
+            }
+            for (int i = 0; i < copyCount; i++)
+            {
+                var c = copies.Slice(i * 56, 56);
+                uint srcBinding = U32(c, 24), srcFirst = U32(c, 28), dstBinding = U32(c, 40), dstFirst = U32(c, 44), count = U32(c, 48);
+                if (!Header(c, 36) || !d.DescriptorSets.TryGetValue(U64(c, 16), out var src) ||
+                    !d.DescriptorSets.TryGetValue(U64(c, 32), out var dst) ||
+                    !src.Layout.Find(srcBinding, srcFirst, count, out var sb) || !dst.Layout.Find(dstBinding, dstFirst, count, out var db) ||
+                    sb.Type != db.Type || ReferenceEquals(src, dst) && srcBinding == dstBinding && Overlap(srcFirst, count, dstFirst, count))
+                    return InitializationFailed;
+                for (int j = 0; j < count; j++)
+                {
+                    var value = PendingSlot(changes, src, sb.Start + (int)srcFirst + j);
+                    if (!value.Initialized) return InitializationFailed;
+                    changes.Add(new(dst, db.Start + (int)dstFirst + j, value));
+                }
+                InitHeader(c, 36); Put64(c, 16, src.Handle); Put32(c, 24, srcBinding); Put32(c, 28, srcFirst);
+                Put64(c, 32, dst.Handle); Put32(c, 40, dstBinding); Put32(c, 44, dstFirst); Put32(c, 48, count);
+            }
+            // All nested arrays translated before the first native mutation.
+            ((delegate* unmanaged<nint, uint, void*, uint, void*, void>)d.UpdateDescriptorSets)
+                (d.Handle, writeCount, wp, copyCount, cp);
+        }
+        foreach (var change in changes) change.Set.Slots[change.Slot] = change.Value;
+        return Success;
+    }
+}
+#endif

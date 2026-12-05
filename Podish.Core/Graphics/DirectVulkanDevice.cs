@@ -153,6 +153,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         // Command pools own the native command buffers: destroy before resources.
         CloseCommandPools(device);
         CloseSyncObjects(device);
+        CloseDescriptors(device);
         CloseGraphics(device);
         CloseImages(device);
         foreach (var buffer in device.Buffers.Values)
@@ -330,7 +331,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 case DirectVulkanOperation.DestroyBuffer:
                     if (f[3] != 0) return InitializationFailed;
                     if (f[2] == 0) return Success;
-                    if (ReferencedByGraphics(device, f[2]) || !device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
+                    if (ReferencedByGraphics(device, f[2]) || ReferencedByDescriptors(device, f[2]) || !device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
                     InvalidateBufferCommands(device, f[2]);
                     ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
                     return Success;
@@ -345,7 +346,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                     Write(task, f[3], wire);
                     return Success;
                 default:
-                    return Track(device, DispatchMemory(s, device, task, f));
+                    return Track(device, (DirectVulkanOperation)f[0] is >= DirectVulkanOperation.CreateDescriptorSetLayout
+                        and <= DirectVulkanOperation.UpdateDescriptorSets
+                        ? DispatchDescriptors(s, device, task, f) : DispatchMemory(s, device, task, f));
             }
         }
 
@@ -662,7 +665,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             device.BufferRequirements = DeviceProc(s, handle, "vkGetBufferMemoryRequirements\0"u8);
             initialized = device.CreateBuffer != 0 && device.DestroyBuffer != 0 && device.BufferRequirements != 0 &&
                 InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) &&
-                InitializeCommands(s, device) && InitializeSync(s, device, U32(queues, (int)family * 24 + 8)) && InitializeImages(s, device, physical) && InitializeGraphics(s, device) && InitializeCache(s, device);
+                InitializeCommands(s, device) && InitializeSync(s, device, U32(queues, (int)family * 24 + 8)) && InitializeImages(s, device, physical) && InitializeGraphics(s, device) && InitializeCache(s, device) && InitializeDescriptors(s, device);
         }
         catch { CloseDevice(device); throw; }
         if (!initialized)

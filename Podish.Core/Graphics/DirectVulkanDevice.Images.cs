@@ -7,8 +7,8 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    private const uint Rgba8 = 37, Image2D = 1, ColorAttachment = 16;
-    private const uint Undefined = 0, ColorLayout = 2, TransferSrcLayout = 6, TransferDstLayout = 7;
+    private const uint Rgba8 = 37, Image2D = 1, ColorAttachment = 16, SampledImage = 4;
+    private const uint Undefined = 0, ColorLayout = 2, ShaderReadLayout = 5, TransferSrcLayout = 6, TransferDstLayout = 7;
     private const uint ColorStage = 0x400, ColorWrite = 0x100, TopStage = 1;
     private const uint IgnoredFamily = uint.MaxValue;
     private const int MaxImages = 8, MaxImageSide = 1024, FormatNotSupported = -11;
@@ -55,7 +55,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool Header(ReadOnlySpan<byte> b, uint type) => U32(b, 0) == type && U64(b, 8) == 0;
-    private static bool ImageUsage(uint usage) => usage != 0 && (usage & ~(TransferSource | TransferDestination | ColorAttachment)) == 0;
+    private static bool ImageUsage(uint usage) => usage != 0 && (usage & ~(TransferSource | TransferDestination | ColorAttachment | SampledImage)) == 0;
     private static bool WholeColorRange(ReadOnlySpan<byte> b) => U32(b, 0) == 1 && U32(b, 4) == 0 &&
         U32(b, 8) is 1 or uint.MaxValue && U32(b, 12) == 0 && U32(b, 16) is 1 or uint.MaxValue;
     private static void ColorRange(Span<byte> b)
@@ -71,7 +71,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (s.FormatProperties != 0 && format == Rgba8)
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xcc80u, buffer = U32(p, 8) & 0x18u;
+            uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xcc81u, buffer = U32(p, 8) & 0x18u;
             p.Clear(); Put32(p, 0, linear); Put32(p, 4, optimal); Put32(p, 8, buffer);
         }
         Write(task, output, p);
@@ -280,6 +280,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             TransferDstLayout => (TransferStage, TransferWriteAccess, TransferDestination),
             TransferSrcLayout => (TransferStage, TransferReadAccess, TransferSource),
             ColorLayout => (ColorStage, ColorWrite, ColorAttachment),
+            ShaderReadLayout => (0x80u, 0x20u, SampledImage),
             _ => (0u, 0u, 0u)
         };
         return stage != 0;
@@ -313,7 +314,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily || !WholeColorRange(b[48..]) ||
             !d.Images.TryGetValue(token, out var image) || image.MemoryToken == 0 ||
             (image.Usage & (srcUsage | dstUsage)) != (srcUsage | dstUsage) ||
-            ((old == ColorLayout || next == ColorLayout) && (d.QueueFlags & 1) == 0)) return Poison(c);
+            ((old is ColorLayout or ShaderReadLayout || next is ColorLayout or ShaderReadLayout) && (d.QueueFlags & 1) == 0)) return Poison(c);
         var use = UseImage(c, image, token, old);
         if (use == null) return Poison(c);
         b.Clear(); Put32(b, 0, 45); Put32(b, 16, srcAccess); Put32(b, 20, dstAccess);

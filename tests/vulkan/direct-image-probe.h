@@ -6,6 +6,7 @@ _Static_assert(sizeof(VkBufferImageCopy) == 56, "LP64 image copy");
 _Static_assert(sizeof(VkImageFormatProperties) == 32, "LP64 image format");
 _Static_assert(offsetof(VkImageMemoryBarrier, image) == 40, "image handle offset");
 
+#include "direct-descriptor-probe.h"
 #include "direct-resource-view-probe.h"
 #include "direct-transfer-probe.h"
 #ifdef PODISH_VK_DRAW
@@ -114,6 +115,7 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
                                        .commandBufferCount = 1};
     VkCommandBuffer command = NULL;
     CHECK(vkAllocateCommandBuffers(device, &cai, &command) == VK_SUCCESS);
+    CHECK(run_descriptors(deviceGet, device, foreignDevice, queue, command, api, mp, atom, format) == 0);
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,

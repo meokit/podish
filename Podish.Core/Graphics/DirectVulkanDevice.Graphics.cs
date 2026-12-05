@@ -85,7 +85,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (allocator != 0) return InitializationFailed;
         if (token == 0) return Success;
-        if (!GetGraphics(d, token, kind, out var obj) || ReferencedByGraphics(d, token)) return InitializationFailed;
+        if (!GetGraphics(d, token, kind, out var obj) || ReferencedByGraphics(d, token) || ReferencedByDescriptors(d, token)) return InitializationFailed;
         d.Graphics.Remove(token);
         foreach (var command in d.Commands.Values)
             if (command.UsedGraphics.Contains(token)) command.State = CommandState.Invalid;
@@ -175,7 +175,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong token = U64(b, 24), offset = U64(b, 40), requested = U64(b, 48);
         if (!CreateHeader(b, 13) || U32(b, 32) != Rgba8 ||
             !d.Buffers.TryGetValue(token, out var buffer) || buffer.MemoryToken == 0 ||
-            offset >= buffer.Size || !IsPowerOfTwo(d.TexelAlignment) || offset % d.TexelAlignment != 0)
+            offset >= buffer.Size || (offset & 3) != 0 || !IsPowerOfTwo(d.TexelAlignment) || offset % d.TexelAlignment != 0)
             return InitializationFailed;
         uint usage = buffer.Usage & 12u; // uniform/storage texel
         if (usage == 0 || (usage & 4) != 0 && (d.BufferFormatFeatures & 8) == 0 ||
@@ -194,7 +194,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong token = U64(b, 24);
         if (!CreateHeader(b, 15) || U32(b, 32) != 1 || U32(b, 36) != Rgba8 || b[40..56].IndexOfAnyExcept((byte)0) >= 0 ||
             !WholeColorRange(b[56..]) || !d.Images.TryGetValue(token, out var image) || image.MemoryToken == 0 ||
-            (image.Usage & ColorAttachment) == 0) return InitializationFailed;
+            (image.Usage & (ColorAttachment | SampledImage)) == 0) return InitializationFailed;
         InitHeader(b, 15); Put64(b, 24, image.Handle); Put32(b, 32, 1); Put32(b, 36, Rgba8); ColorRange(b[56..]);
         fixed (byte* ptr = b)
             return CreateGraphicsObject(s, d, task, output, GraphicsKind.View, d.CreateView, ptr, token, width: image.Width, height: image.Height);
@@ -256,7 +256,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass)) return InitializationFailed;
         Span<byte> a = stackalloc byte[8]; Read(task, U64(b, 40), a);
         ulong viewToken = U64(a, 0);
-        if (!GetGraphics(d, viewToken, GraphicsKind.View, out var view) || width != view.Width || height != view.Height)
+        if (!GetGraphics(d, viewToken, GraphicsKind.View, out var view) || width != view.Width || height != view.Height ||
+            !d.Images.TryGetValue(view.ParentA, out var image) || (image.Usage & ColorAttachment) == 0)
             return InitializationFailed;
         ulong handle = view.Handle;
         InitHeader(b, 37); Put64(b, 24, pass.Handle); Put32(b, 32, 1); Put32(b, 48, width); Put32(b, 52, height); Put32(b, 56, 1);

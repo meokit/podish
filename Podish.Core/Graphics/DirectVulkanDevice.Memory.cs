@@ -131,6 +131,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.MapAlignment = U64(properties, 600);
         d.TexelAlignment = U64(properties, 608);
         d.MaxTexelElements = U32(properties, 316);
+        d.UniformAlignment = U64(properties, 616);
+        d.StorageAlignment = U64(properties, 624);
+        d.MaxUniformRange = U32(properties, 320);
+        d.MaxStorageRange = U32(properties, 324);
         d.AtomSize = U64(properties, 792);
         if (!IsPowerOfTwo(d.MapAlignment) || d.MapAlignment > 1024 * 1024 ||
             !IsPowerOfTwo(d.AtomSize) || d.AtomSize > MaxAllocationBytes) return false;
