@@ -30,7 +30,7 @@ internal sealed class LinuxSurfaceSyncResource(
     WaylandClient client, uint objectId, uint version, WlSurfaceResource surface)
     : WaylandResource(client, objectId, version, ZwpLinuxSurfaceSynchronizationV1Protocol.InterfaceName)
 {
-    private VirtioGpuNode.Fence? _acquire;
+    private VirtualGpuFence? _acquire;
 
     public override IReadOnlyList<WaylandMessageMetadata> Requests =>
         ZwpLinuxSurfaceSynchronizationV1Protocol.Requests;
@@ -53,8 +53,8 @@ internal sealed class LinuxSurfaceSyncResource(
             var request = ZwpLinuxSurfaceSynchronizationV1Protocol.DecodeSetAcquireFence(message.Body, message.Fds);
             // The managed fence outlives the received descriptor. The renderer's
             // context retires it even after the sender and the connection close their fds.
-            _acquire = VirtioGpuNode.GetFence(request.Fd)
-                ?? throw Error(ZwpLinuxSurfaceSynchronizationV1Error.InvalidFence, "A virtio-gpu sync_file descriptor is required.");
+            _acquire = VirtualGpuSyncFile.GetFence(request.Fd)
+                ?? throw Error(ZwpLinuxSurfaceSynchronizationV1Error.InvalidFence, "A Podish GPU sync_file descriptor is required.");
         }
         else
         {

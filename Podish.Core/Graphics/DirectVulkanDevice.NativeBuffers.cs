@@ -266,7 +266,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (file == null) return InvalidExternalHandle;
             try
             {
-                var ready = VirtioGpuNode.GetFence(file);
+                var ready = VirtualGpuSyncFile.GetFence(file);
                 if (!syscalls.TryFreeMatchingFD(fd, file, task) || ready == null) return InvalidExternalHandle;
                 // Require completed external ownership before submitting. A
                 // future guest HWC signal could deadlock this synchronous gate.
@@ -325,7 +325,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         imported.Acquired = false;
         // Actual native queue completion precedes this already-signaled
         // emulator sync-file; HWC/Wayland may transfer it with SCM_RIGHTS.
-        int fd = VirtioGpuNode.CreateFenceFd(task, null);
+        int fd = VirtualGpuSyncFile.CreateFenceFd(task, null);
         if (fd < 0) return Success; // -1 is a valid release fence after completed GPU work
         try { WriteCount(task, f[5], (uint)fd); }
         catch { task.Process.Syscalls.TryFreeFD(fd, task); throw; }

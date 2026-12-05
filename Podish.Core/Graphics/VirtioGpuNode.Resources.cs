@@ -13,7 +13,7 @@ internal sealed partial class VirtioGpuNode
     {
         private readonly Context _owner;
         private int _refs = 1;
-        private volatile Fence? _lastFence;
+        private volatile VirtualGpuFence? _lastFence;
         private int _directProducer;
 
         internal Resource(Context context, uint id, ulong size, int fd, VirglResourceShape? virgl = null, bool standaloneShared = false)
@@ -38,7 +38,7 @@ internal sealed partial class VirtioGpuNode
         internal bool IsVirgl => _owner.IsVirgl;
         internal ulong HostSize { get; private set; }
         internal LinuxFile? Backing { get; private set; }
-        internal Fence? LastFence
+        internal VirtualGpuFence? LastFence
         {
             get => _lastFence;
             set => _lastFence = value;
@@ -342,11 +342,10 @@ internal sealed partial class VirtioGpuNode
 
             if (U32(data, 0) is 0 or > 3) return Invalid;
             if (request == 0xc0086202) // DMA_BUF_IOCTL_EXPORT_SYNC_FILE
-                return WriteFd(task, arg, data, 4, CreateFenceFd(task, Resource.LastFence));
+                return WriteFd(task, arg, data, 4, VirtualGpuSyncFile.CreateFenceFd(task, Resource.LastFence, legacyVenus: true));
 
             var input = task.Process.Syscalls.GetFD((int)U32(data, 4), task);
-            if (input?.OpenedInode is not FenceInode fenceFile) return Invalid;
-            var acquire = fenceFile.Fence;
+            if (VirtualGpuSyncFile.GetFence(input) is not { } acquire) return Invalid;
             if (acquire.Signaled) return 0;
             if (Resource.LastFence is { Signaled: false } previous && previous != acquire)
             {
