@@ -153,7 +153,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         Span<byte> p = stackalloc byte[12];
         p.Clear();
-        if (s.FormatProperties != 0 && VertexComponents(format) != 0)
+        if (s.FormatProperties != 0 && format != Rgba8 && DirectVulkanVertexFormats.TryGet(format, out _, out _))
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
             uint buffer = U32(p, 8) & 0x40u; p.Clear(); Put32(p, 8, buffer);
@@ -161,7 +161,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (s.FormatProperties != 0 && format == Rgba8)
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xdd81u, buffer = U32(p, 8) & 0x18u;
+            uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xdd81u, buffer = U32(p, 8) & 0x58u;
             p.Clear(); Put32(p, 0, linear); Put32(p, 4, optimal); Put32(p, 8, buffer);
         }
         else if (s.FormatProperties != 0 && format == DepthStencil)
@@ -230,12 +230,19 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.OptimalFormatFeatures = U32(features, 4);
         d.LinearFormatFeatures = U32(features, 0);
         d.BufferFormatFeatures = U32(features, 8);
-        for (uint components = 2; components <= 4; components++)
+        var vertexFormats = DirectVulkanVertexFormats.All;
+        for (int i = 0; i < vertexFormats.Length; i++)
         {
-            features.Clear();
-            fixed (byte* p = features)
-                ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, VertexFormat(components), p);
-            if ((U32(features, 8) & 0x40u) != 0) d.VertexFormatFeatures |= 1u << (int)components;
+            uint format = vertexFormats[i].Format;
+            uint bufferFeatures = d.BufferFormatFeatures;
+            if (format != Rgba8)
+            {
+                features.Clear();
+                fixed (byte* p = features)
+                    ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, p);
+                bufferFeatures = U32(features, 8);
+            }
+            if ((bufferFeatures & 0x40u) != 0) d.VertexFormatFeatures |= 1u << i;
         }
         return d.ImageFormatQuery != 0 && d.CreateImage != 0 && d.DestroyImage != 0 && d.ImageRequirements != 0 &&
             d.BindImage != 0 && d.ClearDepthStencil != 0 && d.ClearImage != 0 && d.CopyImageToBuffer != 0 &&

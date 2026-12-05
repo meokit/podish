@@ -901,3 +901,34 @@ distinctly colored quadrants. All 576 rendered and 448 background
 pixels are checked by token, stock SMP and 1.1-ceiling native HAL.
 Pure overlap tests cover identical, partial, disjoint and inconsistent
 snapshot bytes. No memory or transfer budget is increased.
+
+### Native normalized packed vertex fetch
+
+The vertex format table now separates SPIR-V float vector width from
+native buffer byte extent and component alignment. In addition to
+the three reviewed SFLOAT formats, it supports R8G8B8A8_UNORM,
+R8G8B8A8_SNORM and R16G16_UNORM when the actual physical device
+reports VERTEX_BUFFER support for that exact format. RGBA8 retains
+its previous image and texel capabilities and now also advertises
+the independently verified native vertex feature. Other formats
+remain excluded; no integer shader attribute support is implied.
+
+Binding/attribute/stride validation uses the actual format extent and
+alignment. Native binding offsets are captured without imposing a
+float-only alignment; each draw checks the corresponding pipeline
+binding's required maximum component alignment. The fetched interval
+therefore accounts for packed bytes rather than the expanded float
+values. The native driver performs normalization, with no CPU shader
+or vertex conversion.
+
+KosmicKrisp reports bufferFeatures=0x58 for all three normalized
+formats. The actual indexed quad uses float positions mixed with
+16-bit normalized UVs, plus a distinct byte-aligned RGBA8 UNORM/SNORM
+stream with odd 11-byte stride and binding offset 3. The native
+shader consumes these as float vectors and computes normalized
+RGBA values (including a negative SNORM component). Every one of
+576 covered pixels and 448 untouched background pixels is checked.
+Token, stock SMP and 1.1-ceiling native HAL pass. The direct test
+also rejects an aligned, standalone-supported vec2 format paired
+with the vec4 interface. Pure tests distinguish format feature bits
+even when their SPIR-V vector widths match.

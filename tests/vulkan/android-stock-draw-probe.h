@@ -3,6 +3,7 @@
 // dispatchable handles before reaching the HAL.
 #include "shaders/mip-chain-spirv.h"
 #include "shaders/multi-vertex-spirv.h"
+#include "shaders/packed-mesh-spirv.h"
 #include "shaders/relaxed-block-spirv.h"
 #include "shaders/sample-texture-spirv.h"
 #include "shaders/triangle-spirv.h"
@@ -77,6 +78,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdPushConstants);
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
     const int varying = viewportMode >= 18, uvTexture = viewportMode == 19;
+    const int packed = viewportMode == 23;
     const int multiDraw = viewportMode >= 20 && viewportMode <= 22, sharedIndices = viewportMode >= 21;
     const unsigned drawCount = viewportMode == 22 ? 4 : multiDraw ? 2 : 1;
     const int mesh = viewportMode >= 16, meshIndexed = viewportMode >= 17;
@@ -691,10 +693,19 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             meshAttrs[3].binding = 2;
             meshAttrs[3].offset = 24;
         }
-        unsigned attrCount = varying ? 3 : 4;
+        unsigned attrCount = varying && !packed ? 3 : 4;
         if (varying) {
             meshAttrs[1] = (VkVertexInputAttributeDescription){1, 0, VK_FORMAT_R32G32_SFLOAT, 16};
             meshAttrs[2] = (VkVertexInputAttributeDescription){2, 2, VK_FORMAT_R32G32B32_SFLOAT, 4};
+        }
+        if (packed) {
+            // Mixed float/16-bit UV stream, byte-aligned normalized 8-bit
+            // color/normal stream. Its stride and binding offset are odd.
+            meshBindings[0].stride = 11;
+            meshOffsets[2] = 3;
+            meshAttrs[1] = (VkVertexInputAttributeDescription){1, 0, VK_FORMAT_R16G16_UNORM, 14};
+            meshAttrs[2] = (VkVertexInputAttributeDescription){2, 2, VK_FORMAT_R8G8B8A8_UNORM, 1};
+            meshAttrs[3] = (VkVertexInputAttributeDescription){3, 2, VK_FORMAT_R8G8B8A8_SNORM, 6};
         }
         for (unsigned i = 0; i < attrCount; i++) {
             VkFormatProperties fp;
@@ -759,6 +770,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         const float coords[3][2] = {{-.75f, -.75f}, {.75f, -.75f}, {0, .75f}};
         const float shift[3] = {.125f, .25f, .25f}, transform[4] = {-.25f, -.125f, -.25f, 1},
                     extra[2] = {.125f, -.125f};
+        const uint16_t normalizedUV[2] = {32768, 16384};
+        const uint8_t normalizedColor[4] = {64, 128, 192, 224};
+        const int8_t normalizedNormal[4] = {-64, 127, 127, 127};
         for (unsigned draw = 0; draw < drawCount; draw++)
             for (unsigned i = 0; i < (varying ? 4u : 3u); i++) {
                 unsigned slot = 2 + (meshIndexed && !varying ? (i + 2) % 3 : i);
@@ -776,7 +790,13 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                       : varying ? colors[i]
                                                 : transform,
                                       extra};
-                const unsigned bytes[4] = {8, varying ? 8u : 12u, varying ? 12u : 16u, 8};
+                unsigned bytes[4] = {8, varying ? 8u : 12u, varying ? 12u : 16u, 8};
+                if (packed) {
+                    src[1] = normalizedUV;
+                    src[2] = normalizedColor;
+                    src[3] = normalizedNormal;
+                    bytes[1] = bytes[2] = bytes[3] = 4;
+                }
                 for (unsigned j = 0; j < attrCount; j++) {
                     unsigned binding = meshAttrs[j].binding, stride = 0;
                     for (unsigned k = 0; k < bindingCount; k++)
@@ -833,6 +853,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                    .pCode = varying ? varying_mesh_vert
                                             : mesh  ? multi_vertex_vert
                                                     : triangle_vert};
+    if (packed) {
+        sm.codeSize = sizeof(packed_mesh_vert);
+        sm.pCode = packed_mesh_vert;
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.codeSize = relaxed ? sizeof(relaxed_frag) : sizeof(triangle_frag);
     sm.pCode = relaxed ? relaxed_frag : triangle_frag;
@@ -855,6 +879,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     if (varying) {
         sm.codeSize = uvTexture ? sizeof(varying_texture_frag) : sizeof(varying_color_frag);
         sm.pCode = uvTexture ? varying_texture_frag : varying_color_frag;
+    }
+    if (packed) {
+        sm.codeSize = sizeof(packed_mesh_frag);
+        sm.pCode = packed_mesh_frag;
     }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
@@ -890,7 +918,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) == VK_SUCCESS);
     VkPipeline checkPipeline = pipeline;
 #ifdef PODISH_VK_DIRECT_PROMOTED
-    if (varying && !uvTexture) {
+    if (varying && !uvTexture && !packed) {
         VkShaderModule valid = stages[1].module, other = VK_NULL_HANDLE;
         sm.pCode = varying_mismatch_frag;
         sm.codeSize = sizeof(varying_mismatch_frag);
@@ -900,6 +928,17 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &mismatch) != VK_SUCCESS && !mismatch);
         stages[1].module = valid;
         vkDestroyShaderModule(device, other, NULL);
+    }
+    if (packed) {
+        VkVertexInputAttributeDescription original = meshAttrs[2];
+        // Legal native format, wrong float vector width for this profile.
+        meshAttrs[2].format = VK_FORMAT_R16G16_UNORM;
+        meshAttrs[2].offset = 2;
+        meshBindings[0].stride = 12; // valid byte alignment, but wrong shader vector width
+        VkPipeline invalid = VK_NULL_HANDLE;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &invalid) != VK_SUCCESS && !invalid);
+        meshAttrs[2] = original;
+        meshBindings[0].stride = 11;
     }
     if (mixed) {
         VkPipeline invalid = VK_NULL_HANDLE;
@@ -1118,6 +1157,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     } else {
                         float fx = ((float)x + .5f - 4) / 24, fy = ((float)y + .5f - 4) / 24;
                         float expected[4] = {fx * 255, fy * 255, (.25f + .25f * (1 - fx)) * 255, 255};
+                        if (packed) {
+                            expected[0] = 64 * 32768.0f / 65535;
+                            expected[1] = 128 * 16384.0f / 65535;
+                            expected[2] = 192 * (1 - 64.0f / 127) * .5f;
+                            expected[3] = 224;
+                        }
                         if (multiDraw) {
                             expected[0] = (x < 16 ? .25f : 0) * 255;
                             expected[1] = (x < 16 ? 0 : .875f) * 255;
@@ -1237,7 +1282,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
-    if (multiDraw)
+    if (packed)
+        line(
+            "PASS: native RGBA8 UNORM/SNORM and R16G16 UNORM vertex fetch, odd stride/offset, exact normalized pixels");
+    else if (multiDraw)
         line(drawCount == 4 ? "PASS: four native indexed draws, reused indices, distinct rebound streams and offsets"
              : sharedIndices
                  ? "PASS: two native indexed draws, shared coherent indices and independent rebound streams"

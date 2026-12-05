@@ -207,7 +207,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxImageArrayLayers | 256 | 2048 | 256 | PASS | PhysicalProfile.ArrayLayers |
 | limits.maxMemoryAllocationCount | 4096 | 4096 | 2048 | BLOCKER | PhysicalProfile.AllocationCount |
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
-| limits.maxVertexInputAttributes | 16 | 32 | 4 | BLOCKER | typed float vector vertex attributes |
+| limits.maxVertexInputAttributes | 16 | 32 | 4 | BLOCKER | typed float vector inputs, native SFLOAT/normalized fetch |
 | limits.maxVertexInputBindings | 16 | 32 | 4 | BLOCKER | per-binding owner and range validation |
 | limits.maxVertexInputAttributeOffset | 2047 | 2047 | 248 | BLOCKER | bounded aligned native attribute offset |
 | limits.maxVertexInputBindingStride | 2048 | 2048 | 256 | BLOCKER | bounded per-vertex stride |

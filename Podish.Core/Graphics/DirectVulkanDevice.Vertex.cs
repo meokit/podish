@@ -9,9 +9,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 {
     private const uint VertexUsage = 128, IndexUsage = 64;
     private const int MaxIndexedDraws = 4;
-    private static uint VertexComponents(uint format) => format switch { 103 => 2, 106 => 3, 109 => 4, _ => 0 };
-    private static uint VertexFormat(uint components) => 103 + (components - 2) * 3;
-    private readonly record struct VertexBinding(uint Binding, uint Stride, uint FirstByte, uint EndByte);
+    private readonly record struct VertexBinding(uint Binding, uint Stride, uint FirstByte, uint EndByte, uint Alignment);
     private sealed record VertexLayout(VertexBinding[] Bindings, uint AttributeCount);
     private readonly record struct BoundVertexBuffer(ulong Token, ulong Offset);
     private readonly record struct VertexFetch(ResourceRange Range, uint Stride, uint Extent);
@@ -44,32 +42,36 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, U64(info, 24), binding[..((int)bindings * 12)]);
         Read(task, U64(info, 40), attribute[..((int)attributes * 16)]);
         Span<uint> strides = stackalloc uint[(int)DirectVulkanPhysicalProfile.VertexBindingCap];
-        Span<uint> first = stackalloc uint[strides.Length], end = stackalloc uint[strides.Length];
-        strides.Clear(); first.Fill(uint.MaxValue); end.Clear();
+        Span<uint> first = stackalloc uint[strides.Length], end = stackalloc uint[strides.Length], align = stackalloc uint[strides.Length];
+        strides.Clear(); first.Fill(uint.MaxValue); end.Clear(); align.Clear();
         for (int i = 0; i < bindings; i++)
         {
             var b = binding.Slice(i * 12, 12);
             uint index = U32(b, 0), stride = U32(b, 4);
             if (index >= d.Profile.VertexBindings || strides[(int)index] != 0 || U32(b, 8) != 0 ||
-                stride < 8 || stride > d.Profile.VertexStride || (stride & 3) != 0) return false;
+                stride == 0 || stride > d.Profile.VertexStride) return false;
             strides[(int)index] = stride;
         }
         uint locations = 0;
         for (int i = 0; i < attributes; i++)
         {
             var a = attribute.Slice(i * 16, 16);
-            uint location = U32(a, 0), index = U32(a, 4), components = VertexComponents(U32(a, 8)), offset = U32(a, 12);
+            uint location = U32(a, 0), index = U32(a, 4), offset = U32(a, 12);
             if (location >= d.Profile.VertexAttributes || (locations & (1u << (int)location)) != 0 ||
-                index >= d.Profile.VertexBindings || components == 0 || (d.VertexFormatFeatures & (1u << (int)components)) == 0 ||
-                (offset & 3) != 0 || offset > d.Profile.VertexAttributeOffset ||
-                strides[(int)index] < 4 * components || offset > strides[(int)index] - components * 4) return false;
+                index >= d.Profile.VertexBindings ||
+                !DirectVulkanVertexFormats.TryGet(U32(a, 8), out var format, out uint formatBit) ||
+                (d.VertexFormatFeatures & formatBit) == 0 ||
+                offset % format.Alignment != 0 || offset > d.Profile.VertexAttributeOffset ||
+                strides[(int)index] % format.Alignment != 0 ||
+                strides[(int)index] < format.Bytes || offset > strides[(int)index] - format.Bytes) return false;
             bool matched = false;
             foreach (var input in required)
-                if (input.Location == location && input.Components == components) { matched = true; break; }
+                if (input.Location == location && input.Components == format.Components) { matched = true; break; }
             if (!matched) return false;
             locations |= 1u << (int)location;
             first[(int)index] = Math.Min(first[(int)index], offset);
-            end[(int)index] = Math.Max(end[(int)index], offset + 4 * components);
+            end[(int)index] = Math.Max(end[(int)index], offset + format.Bytes);
+            align[(int)index] = Math.Max(align[(int)index], format.Alignment);
         }
         var result = new VertexBinding[bindings];
         int cursor = 0;
@@ -77,7 +79,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             if (strides[(int)i] == 0) continue;
             if (end[(int)i] == 0) return false; // unused bindings stay outside this profile
-            result[cursor++] = new(i, strides[(int)i], first[(int)i], end[(int)i]);
+            result[cursor++] = new(i, strides[(int)i], first[(int)i], end[(int)i], align[(int)i]);
         }
         layout = new(result, attributes);
         return true;
@@ -108,7 +110,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, f[4], MemoryMarshal.AsBytes(tokens)); Read(task, f[5], MemoryMarshal.AsBytes(offsets));
         for (int i = 0; i < count; i++)
         {
-            if ((offsets[i] & 3) != 0 || !BindableBuffer(d, tokens[i], offsets[i], VertexUsage, out var buffer) ||
+            if (!BindableBuffer(d, tokens[i], offsets[i], VertexUsage, out var buffer) ||
                 !TrackBoundBuffer(c, tokens[i])) return Poison(c);
             handles[i] = buffer.Handle;
         }
@@ -138,7 +140,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var binding in vertex.Bindings)
         {
             var bound = c.BoundVertices[binding.Binding];
-            if (!TryResourceRange(d, bound.Token, bound.Offset + (ulong)first * binding.Stride + binding.FirstByte,
+            if (bound.Offset % binding.Alignment != 0 || !TryResourceRange(d, bound.Token, bound.Offset + (ulong)first * binding.Stride + binding.FirstByte,
                     (ulong)(count - 1) * binding.Stride + binding.EndByte - binding.FirstByte, VertexUsage, out _, out var read))
                 return false;
             c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
@@ -177,7 +179,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var binding in vertex.Bindings)
         {
             var bound = c.BoundVertices[binding.Binding];
-            if (!BindableBuffer(d, bound.Token, bound.Offset, VertexUsage, out var buffer) ||
+            if (bound.Offset % binding.Alignment != 0 || !BindableBuffer(d, bound.Token, bound.Offset, VertexUsage, out var buffer) ||
                 binding.EndByte > buffer.Size - bound.Offset) return false;
             limit = (uint)Math.Min(limit, 1 + (buffer.Size - bound.Offset - binding.EndByte) / binding.Stride);
         }
