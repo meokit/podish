@@ -43,7 +43,7 @@ COMMANDS = {
 # Status of all promoted groups. Extension advertising is NOT a promise of
 # core completeness. The registry's extension extras are noted separately.
 GROUPS = {
-    'VK_KHR_16bit_storage': 'disabled: validator + typed 16-bit storage required',
+    'VK_KHR_16bit_storage': 'native-gated storageBuffer16BitAccess; flat bounded scalar/vector storage; other three bits disabled',
     'VK_KHR_bind_memory2': 'bounded batches; device-group/plane pNext absent',
     'VK_KHR_dedicated_allocation': 'native dedicated requirements and typed dedicated binding; ordinary owned resources',
     'VK_KHR_descriptor_update_template': 'native template, typed snapshot and lifetime; no push descriptors',
@@ -131,7 +131,7 @@ def matrix():
             continue
         requirements = [req['depends'] or 'unconditional' for req in CORE['featureRequirements']
                         if any(f['name'] == field for f in req['features'])]
-        features.append((field, HOST['core11Features.' + field], '1 (gated)' if field == 'multiview' else '0',
+        features.append((field, HOST['core11Features.' + field], '1 (gated)' if field in ('multiview', 'storageBuffer16BitAccess') else '0',
                          '; '.join(requirements) if requirements else 'optional'))
     return rows, type_rows, features
 

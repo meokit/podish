@@ -5,6 +5,7 @@
 #include "shaders/device-group-compute-spirv.h"
 #include "shaders/robust-buffer-spirv.h"
 #include "shaders/storage-class-compute-spirv.h"
+#include "shaders/storage16-compute-spirv.h"
 #include <string.h>
 _Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");
 static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
@@ -366,6 +367,51 @@ static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, Vk
     vkFreeCommandBuffers(device, pool, 1, &robustCmd);
     vkDestroyPipeline(device, robustPipeline, NULL);
     line("PASS: real native robustBufferAccess, bounded dedicated storage read and GPU result");
+    // Exact 18-byte descriptor, actual 8-byte vec4 and 2-byte scalar writes.
+    // Padding is not part of the shader's resource domain.
+    uint16_t* half = maps[0];
+    for (unsigned j = 0; j < 32; j++)
+        half[j] = (uint16_t)(j < 4 ? 100 + j : 0xbeef);
+    if (!(flags[0] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[0], .size = VK_WHOLE_SIZE};
+        CHECK(vkFlushMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    }
+    shortRange.range = 18;
+    vkUpdateDescriptorSets(device, 1, &shortWrite, 0, NULL);
+    sm.codeSize = sizeof(storage16_compute);
+    sm.pCode = storage16_compute;
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_SUCCESS);
+    ci.stage.module = shader;
+    VkPipeline halfPipeline;
+    CHECK(vkCreateComputePipelines(device, 0, 1, &ci, NULL, &halfPipeline) == VK_SUCCESS);
+    vkDestroyShaderModule(device, shader, NULL);
+    VkCommandBuffer halfCmd;
+    CHECK(vkAllocateCommandBuffers(device, &ca, &halfCmd) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(halfCmd, &begin) == VK_SUCCESS);
+    vkCmdBindPipeline(halfCmd, VK_PIPELINE_BIND_POINT_COMPUTE, halfPipeline);
+    vkCmdBindDescriptorSets(halfCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, NULL);
+    vkCmdDispatch(halfCmd, 1, 1, 1);
+    CHECK(vkEndCommandBuffer(halfCmd) == VK_SUCCESS);
+    VkSubmitInfo halfSubmit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &halfCmd};
+    CHECK(vkQueueSubmit(queue, 1, &halfSubmit, 0) == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    if (!(flags[0] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[0], .size = VK_WHOLE_SIZE};
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    }
+    const uint16_t expectedHalf[] = {103, 106, 109, 114, 0x4321};
+    CHECK(!memcmp(half + 4, expectedHalf, sizeof(expectedHalf)));
+    for (unsigned j = 0; j < 4; j++)
+        CHECK(half[j] == 100 + j);
+    for (unsigned j = 9; j < 32; j++)
+        CHECK(half[j] == 0xbeef);
+    vkFreeCommandBuffers(device, pool, 1, &halfCmd);
+    vkDestroyPipeline(device, halfPipeline, NULL);
+    line("PASS: native 16-bit storage feature, exact 18-byte descriptor, vector and scalar GPU write/readback, padding "
+         "unchanged");
     destroy(device, templ, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, pipelineLayout, NULL);

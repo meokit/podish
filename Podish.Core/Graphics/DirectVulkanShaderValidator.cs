@@ -19,8 +19,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     private const uint MaxIds = 4096;
     private const int Valid = 0, Unsupported = 1, Invalid = -4, NativeOutOfMemory = -2;
     internal readonly record struct UniformRequirement(uint Binding, uint MinimumBytes);
-    internal readonly record struct StorageAccess(uint Offset, bool Read, bool Write);
-    internal sealed record StorageRequirement(uint Binding, uint MinimumBytes, StorageAccess[] Accesses);
+    internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
+    internal sealed record StorageRequirement(uint Binding, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement? Uniform, bool VertexInput, StorageRequirement? Storage, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
 
     private readonly nint _library, _context10, _context11;
@@ -107,7 +107,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
     // Called only with a single bounded guest snapshot under the device gate.
     // Exact same snapshot is passed to the real driver after both checks.
-    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, ShaderTarget target, bool subgroupBasic, out Shader? shader)
+    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, ShaderTarget target, bool subgroupBasic, out Shader? shader, bool storage16 = false)
     {
         shader = null;
         if (bytes.Length < 20 || (bytes.Length & 3) != 0) return -3;
@@ -128,7 +128,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             finally { if (diagnostic != 0) _destroyDiagnostic(diagnostic); }
             if (result != Valid) return result == NativeOutOfMemory ? -1 : -3;
 
-            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass || core11, core11 && subgroupBasic);
+            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass || core11, core11 && subgroupBasic, storage16);
             var handle = GCHandle.Alloc(policy);
             diagnostic = 0;
             try
@@ -166,10 +166,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     // capability/storage class, and input/output declarations. SPIRV-Tools
     // owns binary decoding, instruction grammar, ID/type/control-flow rules,
     // and Vulkan environment validation. Unknown features fail closed.
-    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic)
+    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic, bool storage16)
     {
         private const uint Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12;
-        private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61;
+        private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61, StorageBuffer16BitCapability = 4433;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
             FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26;
@@ -204,7 +204,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly HashSet<uint> _blocks = [], _bufferBlocks = [];
         private readonly Dictionary<uint, uint> _descriptorSets = [], _bindings = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _offsets = [];
-        private readonly Dictionary<uint, (uint Root, uint Member, bool Writable, bool Any32)> _resourcePointers = [];
+        private readonly Dictionary<uint, (uint Root, uint Member, bool Writable, uint MemberType)> _resourcePointers = [];
         private readonly Dictionary<(uint Root, uint Member), uint> _storageAccesses = [];
         private uint _model = None, _entryId;
         private byte[]? _entry;
@@ -246,7 +246,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         {
             bool uniformResult = typeId != 0 && _types[typeId].Kind == Op.TypePointer && _types[typeId].B is Uniform or PushConstant or StorageBuffer;
             if (uniformResult && op is not (Op.AccessChain or Op.InBoundsAccessChain)) return false;
-            (uint Root, uint Member, bool Writable, bool Any32)? chain = null;
+            (uint Root, uint Member, bool Writable, uint MemberType)? chain = null;
             foreach (var operand in operands)
             {
                 if (operand.Kind != 1 || operand.WordCount != 1) continue;
@@ -259,13 +259,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     var block = _types[blockId];
                     bool push = _variables[id].Storage == PushConstant;
                     bool writable = !push && (_variables[id].Storage == StorageBuffer || _bufferBlocks.Contains(blockId));
-                    bool any32 = writable || push;
+
                     if ((push ? _model is not (Fragment or Compute) : writable ? _model != Compute : _model != Fragment) ||
                         block.Kind != Op.TypeStruct || member >= block.Members!.Length ||
-                        !(any32 ? Vector4_32(block.Members[member]) : Float4(block.Members[member])) ||
+                        MemberBytes(block.Members[member], writable, push) == 0 ||
                         _types[typeId].B != _variables[id].Storage ||
                         _types[typeId].A != block.Members[member]) return false;
-                    chain = (id, member, writable, any32);
+                    chain = (id, member, writable, block.Members[member]);
                 }
                 else if (_variables[id].TypeId != 0 && _variables[id].Storage == Input &&
                     _decorations.TryGetValue(id, out var input) && input.Kind == Location)
@@ -277,9 +277,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 else if (_resourcePointers.TryGetValue(id, out var pointer))
                 {
                     bool load = op == Op.Load && w.Length == 4 && w[3] == id &&
-                        (pointer.Any32 ? Vector4_32(typeId) : Float4(typeId));
+                        typeId == pointer.MemberType;
                     bool store = pointer.Writable && op == Op.Store && w.Length == 3 && w[1] == id &&
-                        Vector4_32(_valueTypes[w[2]]);
+                        _valueTypes[w[2]] == pointer.MemberType;
                     if (!load && !store) return false;
                     // Validated direct resource member only, no pointer
                     // escape, atomics or arbitrary accesses. Reflect both
@@ -371,10 +371,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             switch ((Op)opcode)
             {
                 case Op.Capability:
+                    if (storage16 && w[1] == StorageBuffer16BitCapability) return true;
                     if (subgroupBasic && w[1] == GroupNonUniformCapability) { _usesSubgroup = true; return true; }
                     if (multiview && w[1] == MultiViewCapability) { _usesMultiview = true; return true; }
                     return w[1] is ShaderCapability or MatrixCapability || deviceGroup && w[1] == DeviceGroupCapability;
-                case Op.Extension: return storageClass && Literal(w[1..], "SPV_KHR_storage_buffer_storage_class\0"u8) || multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8) || deviceGroup && Literal(w[1..], "SPV_KHR_device_group\0"u8);
+                case Op.Extension: return storage16 && Literal(w[1..], "SPV_KHR_16bit_storage\0"u8) || storageClass && Literal(w[1..], "SPV_KHR_storage_buffer_storage_class\0"u8) || multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8) || deviceGroup && Literal(w[1..], "SPV_KHR_device_group\0"u8);
                 case Op.ExtInstImport: return Literal(w[2..], "GLSL.std.450\0"u8);
                 case Op.MemoryModel: return w[1] == 0 && w[2] == 1; // Logical / GLSL450
                 case Op.EntryPoint:
@@ -397,8 +398,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 case Op.TypeBool: _types[resultId] = new Type(Op.TypeBool, 0, 0); return true;
                 case Op.TypeInt:
                 case Op.TypeFloat:
-                    if (w[2] != 32) return false;
-                    _types[resultId] = new Type((Op)opcode, 0, 0); return true;
+                    if (w[2] != 32 && !(storage16 && w[2] == 16)) return false;
+                    _types[resultId] = new Type((Op)opcode, w[2], 0); return true;
                 case Op.TypeVector:
                 case Op.TypeMatrix:
                 case Op.TypeArray:
@@ -412,7 +413,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 case Op.TypeImage: case Op.TypeSampler: case Op.TypeSampledImage: case Op.TypeRuntimeArray:
                 case Op.TypeOpaque: case Op.TypeForwardPointer: return false;
                 case Op.Constant:
-                    if (w.Length == 4 && _types[typeId].Kind == Op.TypeInt) _constants[resultId] = w[3];
+                    if (w.Length == 4 && Int32(typeId)) _constants[resultId] = w[3];
                     return true;
                 case Op.ConstantComposite:
                     // In Vulkan 1.0 the WorkgroupSize builtin may override
@@ -431,7 +432,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     }
                     return true;
                 case Op.ConstantNull:
-                    if (_types[typeId].Kind == Op.TypeInt) _constants[resultId] = 0;
+                    if (Int32(typeId)) _constants[resultId] = 0;
                     return true;
                 case Op.Function: _insideFunction = true; return true;
                 case Op.FunctionEnd: _insideFunction = false; return true;
@@ -472,11 +473,25 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         }
 
         private bool Scalar(uint id) => _types[id].Kind is Op.TypeBool or Op.TypeInt or Op.TypeFloat;
-        private bool Float2(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 2 && _types[_types[id].A].Kind == Op.TypeFloat;
+        private bool Float32(uint id) => _types[id].Kind == Op.TypeFloat && _types[id].A == 32;
+        private bool Float2(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 2 && Float32(_types[id].A);
         private bool Vector4_32(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 4 &&
-            _types[_types[id].A].Kind is Op.TypeFloat or Op.TypeInt;
-        private bool Float4(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 4 && _types[_types[id].A].Kind == Op.TypeFloat;
-        private bool Int32(uint id) => _types[id].Kind == Op.TypeInt;
+            (Float32(_types[id].A) || Int32(_types[id].A));
+        private bool Float4(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 4 && Float32(_types[id].A);
+        private bool Int32(uint id) => _types[id].Kind == Op.TypeInt && _types[id].A == 32;
+        private bool Scalar16(uint id) => _types[id].Kind is Op.TypeInt or Op.TypeFloat && _types[id].A == 16;
+
+        // Only flat, statically addressed members. Official SPIRV-Tools
+        // validates layout and capability restrictions, including no 16-bit
+        // arithmetic with only StorageBuffer16BitAccess enabled.
+        private uint MemberBytes(uint id, bool writable, bool push)
+        {
+            if (writable || push ? Vector4_32(id) : Float4(id)) return 16;
+            if (!writable || !storage16) return 0;
+            if (Scalar16(id)) return 2;
+            var t = _types[id];
+            return t.Kind == Op.TypeVector && t.B is >= 2 and <= 4 && Scalar16(t.A) ? t.B * 2 : 0;
+        }
         private bool ArrayLength(Type t, out uint count) => _constants.TryGetValue(t.B, out count) && count is > 0 and <= 64;
         // Bound aggregate storage without implementing arbitrary recursive type
         // analysis: simple vectors/matrices, one-dimensional arrays of scalars
@@ -484,8 +499,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private int SimpleBytes(uint id)
         {
             var t = _types[id];
-            if (Scalar(id)) return 4;
-            if (t.Kind == Op.TypeVector && Scalar(t.A) && t.B is >= 2 and <= 4) return (int)t.B * 4;
+            if (Scalar(id)) return Scalar16(id) ? 2 : 4;
+            if (t.Kind == Op.TypeVector && Scalar(t.A) && t.B is >= 2 and <= 4) return (int)t.B * SimpleBytes(t.A);
             if (t.Kind == Op.TypeMatrix && _types[t.A].Kind == Op.TypeVector && t.B is >= 2 and <= 4)
             {
                 int column = SimpleBytes(t.A);
@@ -530,10 +545,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 switch (builtin)
                 {
                     case Position: if (!Float4(type.Members[member])) return false; positions++; break;
-                    case PointSize: if (_types[type.Members[member]].Kind != Op.TypeFloat) return false; break;
+                    case PointSize: if (!Float32(type.Members[member])) return false; break;
                     case ClipDistance: case CullDistance:
                         var array = _types[type.Members[member]];
-                        if (array.Kind != Op.TypeArray || _types[array.A].Kind != Op.TypeFloat || !ArrayLength(array, out uint length) || length > 8) return false;
+                        if (array.Kind != Op.TypeArray || !Float32(array.A) || !ArrayLength(array, out uint length) || length > 8) return false;
                         break;
                     default: return false;
                 }
@@ -595,24 +610,25 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         !_bindings.TryGetValue(id, out uint binding) || binding >= 32) return null;
                     uint required = 0;
                     var accesses = new List<StorageAccess>(4);
-                    bool writes = false;
+                    bool writes = false, robustEligible = true;
                     for (uint member = 0; member < block.Members.Length; member++)
                     {
-                        if (!(writable ? Vector4_32(block.Members[member]) : Float4(block.Members[member])) ||
-                            !_offsets.TryGetValue((pointer.A, member), out uint offset) ||
-                            offset > 240 || (offset & 15) != 0) return null;
-                        required = Math.Max(required, offset + 16);
+                        uint length = MemberBytes(block.Members[member], writable, false);
+                        if (length == 0 || !_offsets.TryGetValue((pointer.A, member), out uint offset) ||
+                            offset > 256 - length || (offset & (length == 16 ? 15u : 1u)) != 0) return null;
+                        robustEligible &= length == 16 && (offset & 15) == 0;
+                        required = Math.Max(required, offset + length);
                         uint access = _storageAccesses.GetValueOrDefault((id, member));
                         if (access != 0)
                         {
-                            accesses.Add(new StorageAccess(offset, (access & 1) != 0, (access & 2) != 0));
+                            accesses.Add(new StorageAccess(offset, length, (access & 1) != 0, (access & 2) != 0));
                             writes |= (access & 2) != 0;
                         }
                     }
                     if (writable)
                     {
                         if (!writes) return null;
-                        storageBuffer = new StorageRequirement(binding, required, accesses.ToArray());
+                        storageBuffer = new StorageRequirement(binding, required, accesses.ToArray(), robustEligible);
                     }
                     else uniform = new UniformRequirement(binding, required);
                     continue;

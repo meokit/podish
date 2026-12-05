@@ -20,11 +20,12 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_descriptor_update_template") ? 128 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_device_group") ? 256 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_storage_buffer_storage_class") ? 512 : 0;
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_16bit_storage") ? 1024 : 0;
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_memory"));
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_fence"));
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_semaphore"));
     }
-    CHECK(maintenanceBits == 1023);
+    CHECK(maintenanceBits == 2047);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);
@@ -35,8 +36,12 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     QUERY(vkGetPhysicalDeviceExternalBufferPropertiesKHR);
     QUERY(vkGetPhysicalDeviceExternalFencePropertiesKHR);
     QUERY(vkGetPhysicalDeviceExternalSemaphorePropertiesKHR);
+    VkPhysicalDevice16BitStorageFeatures storage16 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+                                                      .uniformAndStorageBuffer16BitAccess = VK_TRUE,
+                                                      .storagePushConstant16 = VK_TRUE,
+                                                      .storageInputOutput16 = VK_TRUE};
     VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .pNext = &storage16};
     VkPhysicalDeviceMultiviewFeatures mv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
                                             .pNext = &dynamicRendering,
                                             .multiviewGeometryShader = VK_TRUE,
@@ -48,6 +53,8 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
     features.features.geometryShader = VK_TRUE;
     vkGetPhysicalDeviceFeatures2KHR(physical, &features);
+    CHECK(storage16.storageBuffer16BitAccess && !storage16.uniformAndStorageBuffer16BitAccess &&
+          !storage16.storagePushConstant16 && !storage16.storageInputOutput16);
     CHECK(dynamicRendering.dynamicRendering == VK_TRUE);
     CHECK(features.features.robustBufferAccess && !features.features.geometryShader &&
           !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&

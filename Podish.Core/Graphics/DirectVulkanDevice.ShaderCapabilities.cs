@@ -6,7 +6,34 @@ internal sealed unsafe partial class DirectVulkanDevice
     private sealed partial class Device
     {
         internal ShaderTarget ShaderTarget;
-        internal bool SubgroupBasic;
+        internal bool SubgroupBasic, Storage16;
+    }
+
+    private sealed partial class Session
+    {
+        internal readonly Dictionary<nint, bool> Storage16Capabilities = [];
+    }
+
+    private bool NativeStorage16(Session s, nint physical)
+    {
+        // The guest extension requires Properties2 + storage-buffer class.
+        // Production native API floor is 1.1, so no native KHR name needed.
+        if ((s.InstanceExtensions & GuestExtension.Properties2) == 0 ||
+            !DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, _hostMinimumPhysicalVersion, _shaderValidator != null))
+            return false;
+        if (s.Storage16Capabilities.TryGetValue(physical, out bool supported)) return supported;
+        nint features = Proc(s.Instance, "vkGetPhysicalDeviceFeatures2\0"u8);
+        if (features == 0) return false;
+        Span<byte> root = stackalloc byte[240], node = stackalloc byte[32];
+        InitHeader(root, 1000059000); InitHeader(node, 1000083000);
+        fixed (byte* r = root, n = node)
+        {
+            PutPointer(root, 8, n);
+            ((delegate* unmanaged<nint, void*, void>)features)(physical, r);
+        }
+        supported = U32(node, 16) == 1;
+        s.Storage16Capabilities.Add(physical, supported);
+        return supported;
     }
 
     private static NativeSubgroupCapability NativeSubgroup(Session s, nint physical)

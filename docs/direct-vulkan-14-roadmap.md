@@ -839,3 +839,35 @@ clang -O2 -I"$VULKAN_HEADERS/include" tests/vulkan/native-core11-shader-probe.c 
 The shader fixtures are test-only; the production ELF generator remains
 Python-only. Core1.1 promotion is still blocked by the coverage matrix,
 including inherited core 1.0 limits and unsupported resource domains.
+
+### 16-bit storage (storage buffers only)
+
+The standard `VK_KHR_16bit_storage` device extension is available when
+Properties2 and storage-buffer storage-class dependencies are available,
+the trusted validator is loaded, and the actual native Vulkan 1.1+
+Features2 chain reports storageBuffer16BitAccess. Guest device creation
+requires the class extension and mirrors only the requested supported
+storageBuffer16BitAccess bit into its own native feature chain. The
+other three feature fields (uniform-and-storage, push constants, shader
+input/output) remain zero, even where the host reports true. No 16-bit
+arithmetic feature/extension is advertised.
+
+The bounded compute shader profile now reflects scalar/vector member
+widths and offsets, including 16-bit components (2–8 bytes) and 32-bit vec4
+members (16 bytes). The official validator enforces SPIR-V capability and
+layout legality. Loads/stores must refer to an exact validated static
+member of the descriptor block; the operation's reflected byte interval
+uses that member's actual type width. No arbitrary pointer interpretation
+or unbounded array indexing is added. The short-descriptor robustness
+exception remains restricted to the previous 16-byte aligned profile.
+All other descriptor ranges must cover the declared members. Staging
+uploads/downloads exact owned resource intervals.
+
+The real GPU probe runs a shader with a 16-bit vector load and vector
+store, 32-bit arithmetic and a 16-bit scalar store, in an exact 18-byte
+descriptor. It checks the results 103,106,109,114,0x4321 and unchanged
+padding. The pinned validator test independently checks intervals
+[0,8), [8,16), [16,18) and feature-disabled rejection. Actual Native
+token, SMP HAL (native API ceiling 1.1), and stock Android loader pass.
+Broader member/array layouts and other shader-stage domains remain
+restricted; no claim of full feature CTS coverage or core 1.1 promotion.

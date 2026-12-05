@@ -201,12 +201,13 @@ static int run_promoted(void) {
                           "VK_KHR_dedicated_allocation",
                           "VK_KHR_descriptor_update_template",
                           "VK_KHR_device_group",
-                          "VK_KHR_storage_buffer_storage_class"};
+                          "VK_KHR_storage_buffer_storage_class",
+                          "VK_KHR_16bit_storage"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 18,
+                              .enabledExtensionCount = 19,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
@@ -219,6 +220,9 @@ static int run_promoted(void) {
     const char* dedicatedOnly = "VK_KHR_dedicated_allocation";
     missingDeps.ppEnabledExtensionNames = &dedicatedOnly;
     CHECK(vkCreateDevice(physical, &missingDeps, NULL, &device) == VK_ERROR_EXTENSION_NOT_PRESENT && !device);
+    const char* storageOnly = "VK_KHR_16bit_storage";
+    missingDeps.ppEnabledExtensionNames = &storageOnly;
+    CHECK(vkCreateDevice(physical, &missingDeps, NULL, &device) == VK_ERROR_EXTENSION_NOT_PRESENT && !device);
     const char* dynamicOnly = "VK_KHR_dynamic_rendering";
     missingDeps.ppEnabledExtensionNames = &dynamicOnly;
     CHECK(vkCreateDevice(physical, &missingDeps, NULL, &device) == VK_ERROR_EXTENSION_NOT_PRESENT && !device);
@@ -230,8 +234,12 @@ static int run_promoted(void) {
     features.features.robustBufferAccess = VK_FALSE;
     features.pNext = &features;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    VkPhysicalDevice16BitStorageFeatures storage16 = {.sType =
+                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
     VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = VK_TRUE};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+        .pNext = &storage16,
+        .dynamicRendering = VK_TRUE};
     VkPhysicalDeviceMultiviewFeatures multiview = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
                                                    .pNext = &dynamicRendering,
                                                    .multiview = VK_TRUE};
@@ -244,12 +252,15 @@ static int run_promoted(void) {
                                                       .pNext = &timeline,
                                                       .synchronization2 = VK_TRUE};
     features.pNext = &sync2;
+    storage16.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    storage16.uniformAndStorageBuffer16BitAccess = VK_FALSE;
     dci.enabledExtensionCount = 6;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 18;
+    dci.enabledExtensionCount = 19;
     dci.enabledExtensionCount = 13;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 18;
+    dci.enabledExtensionCount = 19;
     dynamicRendering.dynamicRendering = 2;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     dynamicRendering.dynamicRendering = VK_TRUE;
@@ -295,7 +306,7 @@ static int run_promoted(void) {
     CHECK(createSem && createSem(device, &semInfo, NULL, &disabledSemaphore) == VK_ERROR_FEATURE_NOT_PRESENT);
     vkDestroyDevice(device, NULL);
     device = NULL;
-    dci.enabledExtensionCount = 18;
+    dci.enabledExtensionCount = 19;
     timeline.pNext = &multiview;
     multiview.multiview = VK_FALSE;
     dynamicRendering.dynamicRendering = VK_FALSE;
@@ -306,6 +317,12 @@ static int run_promoted(void) {
                                              .codeSize = sizeof(multiview_vert),
                                              .pCode = multiview_vert};
     VkShaderModule rejectedShader = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo disabled16 = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                           .codeSize = sizeof(storage16_compute),
+                                           .pCode = storage16_compute};
+    CHECK(disabledShader &&
+          disabledShader(device, &disabled16, NULL, &rejectedShader) == VK_ERROR_FEATURE_NOT_PRESENT &&
+          !rejectedShader);
     CHECK(disabledShader &&
           disabledShader(device, &disabledInfo, NULL, &rejectedShader) == VK_ERROR_FEATURE_NOT_PRESENT);
     PFN_vkCmdBeginRenderingKHR disabledRender =
@@ -338,7 +355,7 @@ static int run_promoted(void) {
     sync2.synchronization2 = VK_TRUE;
     timeline.timelineSemaphore = VK_TRUE;
     timeline.pNext = &multiview;
-    dci.enabledExtensionCount = 18;
+    dci.enabledExtensionCount = 19;
     VkPhysicalDevice wrongPhysical[2] = {(VkPhysicalDevice)(uintptr_t)0x1234, physical};
     VkDeviceGroupDeviceCreateInfo groupCreate = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO,
                                                  .pNext = &features,
@@ -351,6 +368,7 @@ static int run_promoted(void) {
     groupCreate.physicalDeviceCount = 1;
     groupCreate.pPhysicalDevices = &physical;
     features.features.robustBufferAccess = VK_TRUE;
+    storage16.storageBuffer16BitAccess = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     line("PASS: actual singleton native device group enumeration and translated physical wrapper device creation");
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));

@@ -272,11 +272,16 @@ int main(void) {
                                   "VK_KHR_dedicated_allocation",
                                   "VK_KHR_descriptor_update_template",
                                   "VK_KHR_device_group",
-                                  "VK_KHR_storage_buffer_storage_class"};
-    dci.enabledExtensionCount = 18;
+                                  "VK_KHR_storage_buffer_storage_class",
+                                  "VK_KHR_16bit_storage"};
+    dci.enabledExtensionCount = 19;
     dci.ppEnabledExtensionNames = promotedExts;
+    VkPhysicalDevice16BitStorageFeatures storage16 = {.sType =
+                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
     VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = VK_TRUE};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+        .pNext = &storage16,
+        .dynamicRendering = VK_TRUE};
     VkPhysicalDeviceMultiviewFeatures multiview = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
                                                    .pNext = &dynamicRendering,
                                                    .multiview = VK_TRUE};
@@ -290,6 +295,7 @@ int main(void) {
                                                       .synchronization2 = VK_TRUE};
     VkPhysicalDeviceFeatures2 requested = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
     requested.features.robustBufferAccess = VK_TRUE;
+    storage16.storageBuffer16BitAccess = VK_TRUE;
     PFN_vkEnumeratePhysicalDeviceGroupsKHR groups =
         (PFN_vkEnumeratePhysicalDeviceGroupsKHR)vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDeviceGroupsKHR");
     CHECK(groups);

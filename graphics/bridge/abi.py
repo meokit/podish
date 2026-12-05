@@ -253,6 +253,7 @@ VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_P
 VULKAN_PROMOTED_STRUCTURES = (
     ("VkPhysicalDeviceProperties2", 1000059001, 840),
     ("VkPhysicalDeviceFeatures2", 1000059000, 240),
+    ("VkPhysicalDevice16BitStorageFeatures", 1000083000, 32),
     ("VkFormatProperties2", 1000059002, 32),
     ("VkPhysicalDeviceImageFormatInfo2", 1000059004, 40),
     ("VkImageFormatProperties2", 1000059003, 48),

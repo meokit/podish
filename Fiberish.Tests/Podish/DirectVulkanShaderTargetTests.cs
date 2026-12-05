@@ -9,6 +9,27 @@ namespace Fiberish.Tests.Podish;
 
 public sealed class DirectVulkanShaderTargetTests
 {
+    [Fact]
+    public void PinnedValidatorReflectsExact16BitResourceIntervals()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("Storage16ShaderFixture")!);
+        var words = Regex.Matches(source.ReadToEnd(), @"0x([\da-fA-F]{8})u")
+            .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+        var bytes = MemoryMarshal.AsBytes(words.AsSpan());
+        Assert.Equal(-8, validator!.Check(bytes, false, false, true, ShaderTarget.Vulkan10, false, out _));
+        Assert.Equal(0, validator.Check(bytes, false, false, true, ShaderTarget.Vulkan10, false, out var shader, storage16: true));
+        Assert.NotNull(shader?.Storage);
+        Assert.Equal(18u, shader!.Storage!.MinimumBytes);
+        Assert.False(shader.Storage.RobustEligible);
+        Assert.Equal(new DirectVulkanShaderValidator.StorageAccess[] {
+            new(0, 8, true, false), new(8, 8, false, true), new(16, 2, false, true)
+        }, shader.Storage.Accesses);
+    }
+
     // Explicitly opt in to the pinned trusted host validator, just like
     // production. The standard registry/policy tests need no host dependency.
     [Fact]

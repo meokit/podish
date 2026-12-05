@@ -41,7 +41,7 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 
 | Extension | Guest semantic status | Registry dependency | Registry extra commands outside core 1.1 |
 |---|---|---|---|
-| VK_KHR_16bit_storage | disabled: validator + typed 16-bit storage required | (VK_KHR_get_physical_device_properties2+VK_KHR_storage_buffer_storage_class),VK_VERSION_1_1 | — |
+| VK_KHR_16bit_storage | native-gated storageBuffer16BitAccess; flat bounded scalar/vector storage; other three bits disabled | (VK_KHR_get_physical_device_properties2+VK_KHR_storage_buffer_storage_class),VK_VERSION_1_1 | — |
 | VK_KHR_bind_memory2 | bounded batches; device-group/plane pNext absent | — | — |
 | VK_KHR_dedicated_allocation | native dedicated requirements and typed dedicated binding; ordinary owned resources | VK_KHR_get_memory_requirements2,VK_VERSION_1_1 | — |
 | VK_KHR_descriptor_update_template | native template, typed snapshot and lifetime; no push descriptors | — | vkCmdPushDescriptorSetWithTemplateKHR |
@@ -132,7 +132,7 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkMemoryRequirements2 | yes | VK_KHR_get_memory_requirements2 |
 | VkPeerMemoryFeatureFlagBits | — | VK_KHR_device_group |
 | VkPeerMemoryFeatureFlags | — | VK_KHR_device_group |
-| VkPhysicalDevice16BitStorageFeatures | — | VK_KHR_16bit_storage |
+| VkPhysicalDevice16BitStorageFeatures | yes | VK_KHR_16bit_storage |
 | VkPhysicalDeviceExternalBufferInfo | yes | VK_KHR_external_memory_capabilities |
 | VkPhysicalDeviceExternalFenceInfo | yes | VK_KHR_external_fence_capabilities |
 | VkPhysicalDeviceExternalImageFormatInfo | yes | VK_KHR_external_memory_capabilities |
@@ -185,7 +185,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 
 | Field | Measured host | Guest policy | Registry requirement |
 |---|---|---|---|
-| storageBuffer16BitAccess | 1 | 0 | VkPhysicalDevice16BitStorageFeatures::uniformAndStorageBuffer16BitAccess |
+| storageBuffer16BitAccess | 1 | 1 (gated) | VkPhysicalDevice16BitStorageFeatures::uniformAndStorageBuffer16BitAccess |
 | uniformAndStorageBuffer16BitAccess | 1 | 0 | optional |
 | storagePushConstant16 | 1 | 0 | optional |
 | storageInputOutput16 | 0 | 0 | optional |

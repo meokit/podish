@@ -1,0 +1,12 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 2, std430) buffer Payload {
+    u16vec4 source;
+    u16vec4 destination;
+    uint16_t tail;
+} data;
+void main() {
+    data.destination = u16vec4(uvec4(data.source) + uvec4(3, 5, 7, 11));
+    data.tail = uint16_t(0x4321u);
+}

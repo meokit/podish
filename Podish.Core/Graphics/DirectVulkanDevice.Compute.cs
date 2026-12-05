@@ -79,7 +79,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!reference.Initialized) return false;
         if (storage.MinimumBytes > reference.Range)
         {
-            if (!TryRobustRange(d, reference.A, reference.Offset, reference.Range, storage.MinimumBytes, 32, out var robust))
+            if (!storage.RobustEligible || !TryRobustRange(d, reference.A, reference.Offset, reference.Range, storage.MinimumBytes, 32, out var robust))
                 return false;
             c.ComputeStart = c.Transfers.Count;
             c.Transfers.Add(new Transfer(robust, robust));
@@ -90,7 +90,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         c.ComputeStart = c.Transfers.Count;
         foreach (var access in storage.Accesses)
         {
-            if (!TryResourceRange(d, reference.A, reference.Offset + access.Offset, 16, 32, out _, out var range))
+            if (!TryResourceRange(d, reference.A, reference.Offset + access.Offset, access.Length, 32, out _, out var range))
                 return false;
             // Even a conditionally written member starts with the existing
             // coherent guest bytes. Upload as read and download actual writes.

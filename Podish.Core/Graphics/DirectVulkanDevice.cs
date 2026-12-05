@@ -850,13 +850,15 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             return ExtensionNotPresent;
         if ((enabled & GuestExtension.DepthStencilResolve) != 0 && (enabled & GuestExtension.RenderPass2) == 0) return ExtensionNotPresent;
         if ((enabled & GuestExtension.DynamicRendering) != 0 && (enabled & GuestExtension.DepthStencilResolve) == 0) return ExtensionNotPresent;
+        if ((enabled & GuestExtension.Storage16) != 0 && (enabled & GuestExtension.StorageBufferStorageClass) == 0)
+            return ExtensionNotPresent;
         if ((enabled & GuestExtension.DedicatedAllocation) != 0 && (enabled & GuestExtension.Requirements2) == 0) return ExtensionNotPresent;
         var depthResolveCapability = (enabled & GuestExtension.DepthStencilResolve) != 0 ? NativeDepthResolve(s, physical) : default;
         var renderPass2Path = (enabled & GuestExtension.RenderPass2) != 0 ? NativeRenderPass2(s, physical) : NativeRenderPass2Path.None;
         var maintenance2Path = (enabled & GuestExtension.Maintenance2) != 0 ? NativeMaintenance2(s, physical) : NativeMaintenance2Path.None;
         var maintenance1Path = (enabled & GuestExtension.Maintenance1) != 0 ? NativeMaintenance1(s, physical) : NativeMaintenance1Path.None;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
-        if (!ReadGuestFeatureRequest(s, task, physical, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline, out bool multiview, out bool dynamicRendering, out bool explicitGroup, out bool robust))
+        if (!ReadGuestFeatureRequest(s, task, physical, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline, out bool multiview, out bool dynamicRendering, out bool explicitGroup, out bool robust, out bool storage16))
             return FeatureNotPresent;
         var dynamicPath = (enabled & GuestExtension.DynamicRendering) != 0 ? NativeDynamicRendering(s, physical) : NativeDynamicRenderingPath.None;
         if (dynamicRendering && dynamicPath == NativeDynamicRenderingPath.None) return FeatureNotPresent;
@@ -893,7 +895,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var ci = new DeviceCreateInfo { SType = 3, QueueCount = 1, Queues = &queue };
         nint handle = 0;
         int rc;
-        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32], nativeDynamic = stackalloc byte[24], nativeGroup = stackalloc byte[32];
+        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32], nativeDynamic = stackalloc byte[24], nativeGroup = stackalloc byte[32], nativeStorage16 = stackalloc byte[32];
         Span<byte> nativeBase = stackalloc byte[220];
         nativeBase.Clear(); Put32(nativeBase, 0, robust ? 1u : 0u);
         InitHeader(nativeFeature, (uint)DirectVulkanStruct.PhysicalDeviceSynchronization2Features);
@@ -903,9 +905,10 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         InitHeader(nativeMultiview, (uint)DirectVulkanStruct.PhysicalDeviceMultiviewFeatures);
         Put32(nativeMultiview, 16, multiview ? 1u : 0u);
         InitHeader(nativeGroup, 1000070001); Put32(nativeGroup, 16, 1);
+        InitHeader(nativeStorage16, 1000083000); Put32(nativeStorage16, 16, storage16 ? 1u : 0u);
         InitHeader(nativeDynamic, 1000044003); Put32(nativeDynamic, 16, dynamicRendering ? 1u : 0u);
         fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name, depthResolveExt = DepthResolveName, dynamicExt = DynamicRenderingName,
-            feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview, dynamicFeature = nativeDynamic, group = nativeGroup, baseFeature = nativeBase)
+            feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview, dynamicFeature = nativeDynamic, group = nativeGroup, baseFeature = nativeBase, storageFeature = nativeStorage16)
         {
             if (robust) ci.Features = baseFeature;
             byte** nativeExtensions = stackalloc byte*[9];
@@ -920,6 +923,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (timelineCapability.Path == NativeTimelinePath.Khr) nativeExtensions[ci.ExtensionCount++] = timelineExt;
             if (ci.ExtensionCount != 0) ci.Extensions = nativeExtensions;
             if (sync2) ci.Next = feature;
+            if (storage16) { PutPointer(nativeStorage16, 8, ci.Next); ci.Next = storageFeature; }
             if (timeline) { PutPointer(nativeTimeline, 8, ci.Next); ci.Next = timelineFeature; }
             if (explicitGroup)
             {
@@ -938,7 +942,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
         if (destroy == 0) return InitializationFailed;
         Device device;
-        try { device = new Device(handle, destroy) { Extensions = enabled, RobustBufferAccess = robust,
+        try { device = new Device(handle, destroy) { Extensions = enabled, RobustBufferAccess = robust, Storage16 = storage16,
             ShaderTarget = DirectVulkanCapabilityPolicy.ShaderEnvironment(s.GuestApi, s.NativeApi, _hostMinimumPhysicalVersion), DepthResolveCapability = depthResolveCapability, MultiviewCapability = multiview ? multiviewCapability : default }; }
         catch
         {
