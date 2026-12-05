@@ -5,8 +5,84 @@ _Static_assert(sizeof(VkEventCreateInfo) == 24, "LP64 event");
 _Static_assert(sizeof(VkQueryPoolCreateInfo) == 32, "LP64 query pool");
 _Static_assert(offsetof(VkSubmitInfo, pSignalSemaphores) == 64, "LP64 submit signal");
 
+#ifdef PODISH_VK_SMP
+extern int pthread_create(long*, const void*, void* (*)(void*), void*);
+extern int pthread_join(long, void**);
+extern int sched_yield(void);
+
+struct sync_worker {
+    PFN_vkGetDeviceProcAddr get;
+    VkDevice device;
+    int* ready;
+};
+static int run_shared_sync(struct sync_worker* w) {
+    VkDevice device = w->device;
+    PFN_vkGetDeviceProcAddr deviceGet = w->get;
+    LOAD(vkCreateFence);
+    LOAD(vkDestroyFence);
+    LOAD(vkGetFenceStatus);
+    LOAD(vkResetFences);
+    LOAD(vkCreateEvent);
+    LOAD(vkDestroyEvent);
+    LOAD(vkGetEventStatus);
+    LOAD(vkSetEvent);
+    LOAD(vkResetEvent);
+    LOAD(vkCreateSemaphore);
+    LOAD(vkDestroySemaphore);
+    __atomic_fetch_add(w->ready, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(w->ready, __ATOMIC_SEQ_CST) != 4)
+        sched_yield();
+    for (int i = 0; i < 8; ++i) {
+        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+        VkEventCreateInfo ei = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+        VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkFence f = 0;
+        VkEvent e = 0;
+        VkSemaphore s = 0;
+        CHECK(vkCreateFence(device, &fi, NULL, &f) == VK_SUCCESS);
+        CHECK(vkCreateSemaphore(device, &si, NULL, &s) == VK_SUCCESS);
+        CHECK(vkCreateEvent(device, &ei, NULL, &e) == VK_SUCCESS);
+        CHECK(vkSetEvent(device, e) == VK_SUCCESS);
+        CHECK(vkGetEventStatus(device, e) == VK_EVENT_SET);
+        CHECK(vkResetEvent(device, e) == VK_SUCCESS);
+        CHECK(vkGetEventStatus(device, e) == VK_EVENT_RESET);
+        CHECK(vkGetFenceStatus(device, f) == VK_SUCCESS);
+        CHECK(vkResetFences(device, 1, &f) == VK_SUCCESS);
+        CHECK(vkGetFenceStatus(device, f) == VK_NOT_READY);
+        vkDestroyFence(device, f, NULL);
+        vkDestroyEvent(device, e, NULL);
+        vkDestroySemaphore(device, s, NULL);
+        CHECK(vkGetFenceStatus(device, f) < 0);
+    }
+    return 0;
+}
+static void* shared_sync_worker(void* arg) {
+    return (void*)(uintptr_t)run_shared_sync(arg);
+}
+static int run_shared_sync_threads(PFN_vkGetDeviceProcAddr get, VkDevice device) {
+    int ready = 0;
+    long threads[4];
+    struct sync_worker workers[4];
+    for (int i = 0; i < 4; ++i) {
+        workers[i] = (struct sync_worker){get, device, &ready};
+        CHECK(pthread_create(&threads[i], NULL, shared_sync_worker, &workers[i]) == 0);
+    }
+    for (int i = 0; i < 4; ++i) {
+        void* result = (void*)1;
+        CHECK(pthread_join(threads[i], &result) == 0 && !result);
+    }
+    line("PASS: 32 shared-device concurrent sync object lifetimes (4 SMP threads)");
+    return 0;
+}
+#endif
+
 static int run_sync(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkDevice otherDevice, VkQueue queue,
-                    VkCommandBuffer command, VkBuffer destination, uint32_t timestampBits, int abandon) {
+                    VkCommandBuffer command, VkBuffer destination, uint32_t timestampBits, unsigned seed) {
+    int abandon = seed == 4;
+#ifdef PODISH_VK_SMP
+    if (seed == 0)
+        CHECK(run_shared_sync_threads(deviceGet, device) == 0);
+#endif
     LOAD(vkCreateFence);
     LOAD(vkDestroyFence);
     LOAD(vkGetFenceStatus);
