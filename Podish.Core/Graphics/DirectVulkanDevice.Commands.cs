@@ -37,6 +37,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         [FieldOffset(0)] public uint SType;
         [FieldOffset(16)] public uint Flags;
+        [FieldOffset(24)] public void* Inheritance;
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 24)]
@@ -81,10 +82,11 @@ internal sealed unsafe partial class DirectVulkanDevice
     private readonly record struct ResourceRange(ulong BufferToken, ulong MemoryToken, ulong Offset, ulong Length);
     private readonly record struct Transfer(ResourceRange? Read, ResourceRange? Write);
 
-    private sealed class CommandBuffer(nint handle, ulong poolToken)
+    private sealed class CommandBuffer(nint handle, ulong poolToken, uint level)
     {
         internal readonly nint Handle = handle;
         internal readonly ulong PoolToken = poolToken;
+        internal readonly uint Level = level;
         internal readonly List<QueryAction> QueryActions = new(MaxQueryActions);
         internal ulong ActiveQuery;
         internal uint ActiveQueryIndex;
@@ -108,7 +110,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal IndirectRead? Indirect;
         internal readonly List<ulong> UsedBoundBuffers = new(MaxBuffers);
         internal ulong ActiveFramebuffer, BoundPipeline;
-        internal uint ActiveSubpass;
+        internal uint ActiveSubpass, SubpassContents;
+        internal ulong ExecutedSecondaryToken;
+        internal CommandBuffer? ExecutedSecondary;
         internal ImageUse? ActiveImage;
         internal CommandState State;
         internal bool NativeRecording, OneTime;
@@ -117,7 +121,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private sealed partial class Device
     {
         internal nint CreatePool, DestroyPool, ResetPool, AllocateCommands, FreeCommands;
-        internal nint BeginCommand, EndCommand, ResetCommand, FillBuffer, CopyBuffer, UpdateBuffer, Barrier, QueueSubmit;
+        internal nint BeginCommand, EndCommand, ResetCommand, FillBuffer, CopyBuffer, UpdateBuffer, Barrier, QueueSubmit, ExecuteCommands;
         internal readonly Dictionary<ulong, CommandPool> Pools = [];
         internal readonly Dictionary<ulong, CommandBuffer> Commands = [];
     }
@@ -141,10 +145,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.UpdateBuffer = DeviceProc(s, d.Handle, "vkCmdUpdateBuffer\0"u8);
         d.Barrier = DeviceProc(s, d.Handle, "vkCmdPipelineBarrier\0"u8);
         d.QueueSubmit = DeviceProc(s, d.Handle, "vkQueueSubmit\0"u8);
+        d.ExecuteCommands = DeviceProc(s, d.Handle, "vkCmdExecuteCommands\0"u8);
         return d.CreatePool != 0 && d.DestroyPool != 0 && d.ResetPool != 0 &&
             d.AllocateCommands != 0 && d.FreeCommands != 0 && d.BeginCommand != 0 &&
             d.EndCommand != 0 && d.ResetCommand != 0 && d.FillBuffer != 0 &&
-            d.CopyBuffer != 0 && d.UpdateBuffer != 0 && d.Barrier != 0 && d.QueueSubmit != 0;
+            d.CopyBuffer != 0 && d.UpdateBuffer != 0 && d.Barrier != 0 && d.QueueSubmit != 0 && d.ExecuteCommands != 0;
     }
 
     private int DispatchPools(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
@@ -209,7 +214,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         int count = 0;
         foreach (var pair in d.Commands)
             if (pair.Value.PoolToken == token) removed[count++] = pair.Key;
-        foreach (ulong key in removed[..count]) d.Commands.Remove(key);
+        foreach (ulong key in removed[..count])
+        {
+            InvalidateSecondaryReferences(d, d.Commands[key]);
+            d.Commands.Remove(key);
+        }
         // No pending command buffer survives the synchronous submit gate.
         ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyPool)(d.Handle, pool.Handle, null);
     }
@@ -243,7 +252,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
-        command.ActiveSubpass = 0;
+        command.ActiveSubpass = command.SubpassContents = 0;
+        command.ExecutedSecondaryToken = 0; command.ExecutedSecondary = null;
         command.ActiveImage = null;
         command.State = CommandState.Initial;
         command.NativeRecording = false;
@@ -256,7 +266,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         int rc = ((delegate* unmanaged<nint, ulong, uint, int>)d.ResetPool)(d.Handle, pool.Handle, flags);
         if (rc == Success)
             foreach (var command in d.Commands.Values)
-                if (command.PoolToken == token) ClearCommand(command);
+                if (command.PoolToken == token)
+                { InvalidateSecondaryReferences(d, command); ClearCommand(command); }
         return rc;
     }
 
@@ -265,13 +276,14 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.Commands.Count >= MaxCommands) return InitializationFailed;
         Span<byte> bytes = stackalloc byte[32];
         Read(task, info, bytes);
-        ulong poolToken = U64(bytes, 16);
-        if (U32(bytes, 0) != 40 || U64(bytes, 8) != 0 || U32(bytes, 24) != 0 ||
+        ulong poolToken = U64(bytes, 16); uint level = U32(bytes, 24);
+        if (U32(bytes, 0) != 40 || U64(bytes, 8) != 0 || level > 1 ||
+            level == 1 && (d.QueueFlags & 1) == 0 ||
             U32(bytes, 28) != 1 || !d.Pools.TryGetValue(poolToken, out var pool))
             return InitializationFailed;
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token);
-        var ci = new CommandAllocateInfo { SType = 40, Pool = pool.Handle, Level = 0, Count = 1 };
+        var ci = new CommandAllocateInfo { SType = 40, Pool = pool.Handle, Level = level, Count = 1 };
         nint handle = 0;
         int rc = ((delegate* unmanaged<nint, CommandAllocateInfo*, nint*, int>)d.AllocateCommands)
             (d.Handle, &ci, &handle);
@@ -279,7 +291,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (handle == 0) return InitializationFailed;
         try
         {
-            d.Commands.Add(token, new CommandBuffer(handle, poolToken));
+            d.Commands.Add(token, new CommandBuffer(handle, poolToken, level));
             WriteDispatchable(s, task, output, DirectVulkanDispatchKind.CommandBuffer, token);
         }
         catch
@@ -311,14 +323,29 @@ internal sealed unsafe partial class DirectVulkanDevice
         fixed (nint* pointer = handles)
             ((delegate* unmanaged<nint, ulong, uint, nint*, void>)d.FreeCommands)
                 (d.Handle, pool.Handle, count, pointer);
-        foreach (ulong token in tokens) d.Commands.Remove(token);
+        foreach (ulong token in tokens)
+        {
+            InvalidateSecondaryReferences(d, d.Commands[token]);
+            d.Commands.Remove(token);
+        }
         return Success;
     }
 
-    private static int DispatchCommand(Device d, CommandBuffer command, FiberTask task, ReadOnlySpan<ulong> f)
+    private static int DispatchCommand(Session s, Device d, CommandBuffer command, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (d.Lost || d.Pending) return DeviceLost;
-        switch ((DirectVulkanOperation)f[0])
+        var op = (DirectVulkanOperation)f[0];
+        // Secondary profile is a genuine inherited render pass draw,
+        // intentionally excluding resource/descriptor/compute/event/query
+        // or state commands. No nested secondary or implicit inheritance.
+        if (command.Level == 1 && op is not (DirectVulkanOperation.BeginCommandBuffer or
+            DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer or
+            DirectVulkanOperation.CmdBindPipeline or DirectVulkanOperation.CmdDraw)) return Poison(command);
+        if (command.Level == 0 && command.ActiveFramebuffer != 0 && command.SubpassContents == 1 &&
+            op is not (DirectVulkanOperation.CmdExecuteCommands or DirectVulkanOperation.CmdNextSubpass or
+            DirectVulkanOperation.CmdEndRenderPass or DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer))
+            return Poison(command);
+        switch (op)
         {
             case DirectVulkanOperation.BeginCommandBuffer:
                 return Begin(d, command, task, f[2]);
@@ -326,6 +353,9 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return End(d, command);
             case DirectVulkanOperation.ResetCommandBuffer:
                 return ResetCommand(d, command, (uint)f[2]);
+            case DirectVulkanOperation.CmdExecuteCommands:
+                try { return ExecuteSecondary(s, d, command, task, f); }
+                catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
             case DirectVulkanOperation.CmdSetEvent:
             case DirectVulkanOperation.CmdResetEvent:
                 return RecordSetResetEvent(d, command, f);
@@ -363,34 +393,48 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (command.NativeRecording || !d.Pools.TryGetValue(command.PoolToken, out var pool) ||
             (command.State != CommandState.Initial && (pool.Flags & ResetCommandBufferBit) == 0))
             return InitializationFailed;
-        Span<byte> bytes = stackalloc byte[32];
+        Span<byte> bytes = stackalloc byte[32], inheritance = stackalloc byte[56];
         Read(task, address, bytes);
         uint flags = U32(bytes, 16);
-        if (U32(bytes, 0) != 42 || U64(bytes, 8) != 0 || (flags & ~OneTimeSubmitBit) != 0 ||
-            U64(bytes, 24) != 0) return InitializationFailed;
-        var ci = new CommandBeginInfo { SType = 42, Flags = flags };
-        int rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(command.Handle, &ci);
-        command.Transfers.Clear();
-        command.QueryActions.Clear();
-        command.ActiveQuery = 0; command.ActiveQueryIndex = 0;
-        command.EventActions.Clear();
-        command.UsedImages.Clear();
-        command.ImageOperations = 0;
-        command.UsedGraphics.Clear();
-        command.UsedDescriptorSets.Clear(); command.ShaderReads.Clear();
-        command.BoundSet = command.BoundSetLayout = 0;
-        command.BoundCompute = command.BoundComputeSet = command.BoundComputeLayout = 0;
-        command.ComputeStart = command.ComputeCount = 0;
-        command.PushLayout = 0; command.PushMask = 0;
-        command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
-        command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
-        command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
-        command.ActiveFramebuffer = command.BoundPipeline = 0;
-        command.ActiveSubpass = 0;
-        command.ActiveImage = null;
+        if (!Header(bytes, 42)) return InitializationFailed;
+        ulong frameToken = 0, passToken = 0, viewToken = 0; uint subpass = 0;
+        if (command.Level == 0)
+        {
+            if ((flags & ~OneTimeSubmitBit) != 0 || U64(bytes, 24) != 0) return InitializationFailed;
+        }
+        else
+        {
+            // One native inherited framebuffer/subpass, no simultaneous
+            // use, queries, extensions, or secondary transfer/compute.
+            if (flags != 2) return InitializationFailed; // RENDER_PASS_CONTINUE
+            Read(task, U64(bytes, 24), inheritance);
+            passToken = U64(inheritance, 16); frameToken = U64(inheritance, 32); subpass = U32(inheritance, 24);
+            if (!Header(inheritance, 41) || U32(inheritance, 40) != 0 || U32(inheritance, 44) != 0 ||
+                U32(inheritance, 48) != 0 ||
+                !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass) || subpass >= pass.SubpassCount ||
+                !GetGraphics(d, frameToken, GraphicsKind.Framebuffer, out var frame) || frame.ParentA != passToken ||
+                !GetGraphics(d, frame.ParentB, GraphicsKind.View, out _)) return InitializationFailed;
+            viewToken = frame.ParentB;
+            inheritance.Clear(); Put32(inheritance, 0, 41); Put64(inheritance, 16, pass.Handle);
+            Put32(inheritance, 24, subpass); Put64(inheritance, 32, frame.Handle);
+        }
+        int rc;
+        fixed (byte* ptr = inheritance)
+        {
+            var ci = new CommandBeginInfo { SType = 42, Flags = flags, Inheritance = command.Level == 1 ? ptr : null };
+            rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(command.Handle, &ci);
+        }
+        // Native begin can implicitly reset the old executable secondary.
+        InvalidateSecondaryReferences(d, command);
+        ClearCommand(command);
         command.State = rc == Success ? CommandState.Recording : CommandState.Invalid;
         command.NativeRecording = rc == Success;
         command.OneTime = (flags & OneTimeSubmitBit) != 0;
+        if (rc == Success && command.Level == 1)
+        {
+            command.ActiveFramebuffer = frameToken; command.ActiveSubpass = subpass;
+            UseGraphics(command, passToken); UseGraphics(command, frameToken); UseGraphics(command, viewToken);
+        }
         return rc;
     }
 
@@ -398,7 +442,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         // A rejected void vkCmd* operation poisons recording. Do not end or
         // submit a native command stream that no longer matches the guest.
-        if (command.State != CommandState.Recording || !command.NativeRecording || command.ActiveFramebuffer != 0 || command.ActiveQuery != 0) return InitializationFailed;
+        if (command.State != CommandState.Recording || !command.NativeRecording || command.ActiveQuery != 0 ||
+            (command.Level == 0 ? command.ActiveFramebuffer != 0 : command.ActiveFramebuffer == 0)) return InitializationFailed;
         int rc = ((delegate* unmanaged<nint, int>)d.EndCommand)(command.Handle);
         command.NativeRecording = false;
         command.State = rc == Success ? CommandState.Executable : CommandState.Invalid;
@@ -410,7 +455,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if ((flags & ~1u) != 0 || !d.Pools.TryGetValue(command.PoolToken, out var pool) ||
             (pool.Flags & ResetCommandBufferBit) == 0) return InitializationFailed;
         int rc = ((delegate* unmanaged<nint, uint, int>)d.ResetCommand)(command.Handle, flags);
-        if (rc == Success) ClearCommand(command);
+        if (rc == Success) { InvalidateSecondaryReferences(d, command); ClearCommand(command); }
         return rc;
     }
 
@@ -607,8 +652,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, commands, bytes[..8]);
         if (!ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, U64(bytes, 0), out ulong token))
             return InitializationFailed;
-        if (!d.Commands.TryGetValue(token, out var command) || command.State != CommandState.Executable ||
-            command.NativeRecording) return InitializationFailed;
+        if (!d.Commands.TryGetValue(token, out var command) || command.Level != 0 || command.State != CommandState.Executable ||
+            command.NativeRecording || !ValidateSecondary(d, command)) return InitializationFailed;
 
         if (!ValidateQueryActions(d, command)) return Poison(command);
         int eventResult = ValidateEventActions(d, command);

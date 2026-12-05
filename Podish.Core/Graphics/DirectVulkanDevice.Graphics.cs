@@ -476,7 +476,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int BeginRender(Device d, CommandBuffer c, FiberTask task, ulong address, uint contents)
     {
-        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer != 0 || contents != 0) return Poison(c);
+        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer != 0 || contents > 1) return Poison(c);
         Span<byte> b = stackalloc byte[64]; Read(task, address, b);
         ulong passToken = U64(b, 16), frameToken = U64(b, 24);
         if (!Header(b, 43) || U32(b, 32) != 0 || U32(b, 36) != 0 || U32(b, 48) != 1 ||
@@ -494,10 +494,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         fixed (byte* ptr = b, clear = color)
         {
             PutPointer(b, 56, clear);
-            ((delegate* unmanaged<nint, void*, uint, void>)d.BeginRenderPass)(c.Handle, ptr, 0);
+            ((delegate* unmanaged<nint, void*, uint, void>)d.BeginRenderPass)(c.Handle, ptr, contents);
         }
         UseGraphics(c, passToken); UseGraphics(c, frameToken); UseGraphics(c, frame.ParentB);
-        c.ActiveFramebuffer = frameToken; c.ActiveImage = use; c.BoundPipeline = 0; c.ActiveSubpass = 0;
+        c.ActiveFramebuffer = frameToken; c.ActiveImage = use; c.BoundPipeline = 0; c.ActiveSubpass = 0; c.SubpassContents = contents;
         c.ImageOperations++;
         return Success;
     }
@@ -510,19 +510,19 @@ internal sealed unsafe partial class DirectVulkanDevice
             c.ActiveSubpass + 1 != pass.SubpassCount) return Poison(c);
         ((delegate* unmanaged<nint, void>)d.EndRenderPass)(c.Handle);
         c.ActiveImage.Defined = true; // full render-area clear, plus optional draw
-        c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0; c.ActiveSubpass = 0;
+        c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0; c.ActiveSubpass = c.SubpassContents = 0;
         c.ImageOperations++;
         return Success;
     }
 
     private static int NextGraphicsSubpass(Device d, CommandBuffer c, uint contents)
     {
-        if (!CanGraphicsRecord(d, c) || contents != 0 || c.ActiveFramebuffer == 0 || c.ActiveImage == null ||
+        if (!CanGraphicsRecord(d, c) || contents > 1 || c.ActiveFramebuffer == 0 || c.ActiveImage == null ||
             c.ActiveQuery != 0 || !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
             !GetGraphics(d, frame.ParentA, GraphicsKind.RenderPass, out var pass) ||
             c.ActiveSubpass + 1 >= pass.SubpassCount) return Poison(c);
-        ((delegate* unmanaged<nint, uint, void>)d.NextSubpass)(c.Handle, 0);
-        c.ActiveSubpass++; c.BoundPipeline = 0; c.ImageOperations++;
+        ((delegate* unmanaged<nint, uint, void>)d.NextSubpass)(c.Handle, contents);
+        c.ActiveSubpass++; c.SubpassContents = contents; c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }
 
@@ -531,7 +531,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanGraphicsRecord(d, c) || bindPoint != 0 || c.ActiveFramebuffer == 0 ||
             !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
             !GetGraphics(d, token, GraphicsKind.Pipeline, out var pipeline) || pipeline.ParentB != frame.ParentA || pipeline.SubpassIndex != c.ActiveSubpass ||
-            pipeline.Width != 0 && (pipeline.Width != frame.Width || pipeline.Height != frame.Height)) return Poison(c);
+            pipeline.Width != 0 && (pipeline.Width != frame.Width || pipeline.Height != frame.Height) ||
+            c.Level == 1 && (pipeline.Uniform != null || pipeline.Vertex != null || pipeline.PushBytes != 0 || pipeline.DynamicMask != 0))
+            return Poison(c);
         ((delegate* unmanaged<nint, uint, ulong, void>)d.BindPipeline)(c.Handle, 0, pipeline.Handle);
         UseGraphics(c, token); c.BoundPipeline = token; c.DynamicSet &= pipeline.DynamicMask; c.ImageOperations++;
         return Success;

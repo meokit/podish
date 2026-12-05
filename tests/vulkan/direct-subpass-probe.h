@@ -1,7 +1,8 @@
 // Two genuinely native subpasses share an RGBA attachment. A large red
 // triangle in subpass 0 remains visible around the smaller green one in 1.
 static int run_subpass(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue queue, VkCommandBuffer command,
-                       VkImage image, uint32_t side, struct resource* readback, void* map, unsigned seed) {
+                       VkImage image, uint32_t side, struct resource* readback, void* map, unsigned seed,
+                       uint32_t family, int secondaryMode) {
     LOAD(vkCreateImageView);
     LOAD(vkDestroyImageView);
     LOAD(vkCreateRenderPass);
@@ -17,6 +18,12 @@ static int run_subpass(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     LOAD(vkBeginCommandBuffer);
     LOAD(vkEndCommandBuffer);
     LOAD(vkResetCommandBuffer);
+    LOAD(vkCreateCommandPool);
+    LOAD(vkDestroyCommandPool);
+    LOAD(vkResetCommandPool);
+    LOAD(vkAllocateCommandBuffers);
+    LOAD(vkFreeCommandBuffers);
+    LOAD(vkCmdExecuteCommands);
     LOAD(vkCmdPipelineBarrier);
     LOAD(vkCmdBeginRenderPass);
     LOAD(vkCmdNextSubpass);
@@ -130,6 +137,39 @@ static int run_subpass(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
         vkDestroyShaderModule(device, stages[0].module, NULL);
         vkDestroyShaderModule(device, stages[1].module, NULL);
     }
+    VkCommandPool secondaryPool = 0;
+    VkCommandBuffer secondary = NULL;
+    VkCommandBufferInheritanceInfo inheritance = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+                                                  .renderPass = pass,
+                                                  .subpass = 1,
+                                                  .framebuffer = frame};
+    VkCommandBufferBeginInfo secondaryBegin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                               .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT,
+                                               .pInheritanceInfo = &inheritance};
+    if (secondaryMode) {
+        VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                                       .queueFamilyIndex = family};
+        CHECK(vkCreateCommandPool(device, &pci, NULL, &secondaryPool) == VK_SUCCESS);
+        VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                          .commandPool = secondaryPool,
+                                          .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                          .commandBufferCount = 1};
+        CHECK(vkAllocateCommandBuffers(device, &ai, &secondary) == VK_SUCCESS && secondary);
+        inheritance.subpass = 2;
+        CHECK(vkBeginCommandBuffer(secondary, &secondaryBegin) != VK_SUCCESS);
+        inheritance.subpass = 1;
+        inheritance.framebuffer = (VkFramebuffer)layout;
+        CHECK(vkBeginCommandBuffer(secondary, &secondaryBegin) != VK_SUCCESS);
+        inheritance.framebuffer = frame;
+        CHECK(vkBeginCommandBuffer(secondary, &secondaryBegin) == VK_SUCCESS);
+        vkCmdBindPipeline(secondary, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[1]);
+        vkCmdDraw(secondary, 3, 1, 0, 0);
+        CHECK(vkEndCommandBuffer(secondary) == VK_SUCCESS);
+        VkSubmitInfo bad = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &secondary};
+        CHECK(vkQueueSubmit(queue, 1, &bad, 0) != VK_SUCCESS);
+    }
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                     .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
@@ -161,15 +201,38 @@ static int run_subpass(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[1]); // wrong subpass
     CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
     CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    if (secondaryMode) {
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        vkCmdExecuteCommands(command, 1, &secondary); // wrong current subpass
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdNextSubpass(command, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        VkCommandBuffer wrong = (VkCommandBuffer)queue;
+        vkCmdExecuteCommands(command, 1, &wrong);
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    }
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
                          NULL, 0, NULL, 1, &barrier);
     vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[0]);
     vkCmdDraw(command, 3, 1, 0, 0);
-    vkCmdNextSubpass(command, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[1]);
-    vkCmdDraw(command, 3, 1, 0, 0);
+    vkCmdNextSubpass(command,
+                     secondaryMode ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
+    if (secondaryMode)
+        vkCmdExecuteCommands(command, 1, &secondary);
+    else {
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[1]);
+        vkCmdDraw(command, 3, 1, 0, 0);
+    }
     vkCmdEndRenderPass(command);
     barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -203,9 +266,23 @@ static int run_subpass(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     }
     CHECK(red == 160 && green == 128 && blue == 736);
     CHECK(pixels[2] == 255 && pixels[4 * (side / 2 * side + side / 2) + 1] == 255);
-    line("PASS: real native two color subpasses, 160 red + 128 green + 736 blue pixels");
-    if (seed == 4)
+    line(secondaryMode ? "PASS: real nested secondary graphics command, inherited subpass and 160/128/736 pixels"
+                       : "PASS: real native two color subpasses, 160 red + 128 green + 736 blue pixels");
+    if (seed == 4 && secondaryMode)
         return 0;
+    if (secondaryMode) {
+        if (seed == 1)
+            vkFreeCommandBuffers(device, secondaryPool, 1, &secondary);
+        else if (seed == 2)
+            CHECK(vkResetCommandPool(device, secondaryPool, 0) == VK_SUCCESS);
+        else if (seed == 3) {
+            CHECK(vkBeginCommandBuffer(secondary, &secondaryBegin) == VK_SUCCESS);
+            CHECK(vkEndCommandBuffer(secondary) == VK_SUCCESS);
+        } else
+            CHECK(vkResetCommandBuffer(secondary, 0) == VK_SUCCESS);
+        CHECK(vkQueueSubmit(queue, 1, &submit, 0) != VK_SUCCESS);
+        vkDestroyCommandPool(device, secondaryPool, NULL);
+    }
     vkDestroyPipeline(device, pipelines[0], NULL);
     vkDestroyPipeline(device, pipelines[1], NULL);
     vkDestroyPipelineLayout(device, layout, NULL);

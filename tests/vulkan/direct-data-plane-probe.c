@@ -354,7 +354,7 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
                                        .commandBufferCount = 1};
     VkCommandBuffer command = NULL;
-    cai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    cai.level = (VkCommandBufferLevel)UINT32_MAX;
     CHECK(vkAllocateCommandBuffers(device, &cai, &command) != VK_SUCCESS && !command);
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     CHECK(vkAllocateCommandBuffers(device, &cai, (VkCommandBuffer*)(uintptr_t)1) != VK_SUCCESS);

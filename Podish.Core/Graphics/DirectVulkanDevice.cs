@@ -357,7 +357,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (candidate.QueueToken == f[1])
                 return Track(candidate, DispatchQueue(s, candidate, task, f));
             if (candidate.Commands.TryGetValue(f[1], out var command))
-                return Track(candidate, DispatchCommand(candidate, command, task, f));
+                return Track(candidate, DispatchCommand(s, candidate, command, task, f));
         }
 
         // Resolve opaque tokens only within the session that owns them.
