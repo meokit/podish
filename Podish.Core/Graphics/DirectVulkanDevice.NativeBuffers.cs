@@ -34,6 +34,15 @@ internal sealed unsafe partial class DirectVulkanDevice
     private ulong NativeBufferCapability(Session s, nint physical)
     {
         if (!NativeBufferMode(s)) return 0;
+        s.NativeBufferCapabilities ??= [];
+        if (s.NativeBufferCapabilities.TryGetValue(physical, out ulong known)) return known;
+        ulong alignment = QueryNativeBufferCapability(s, physical);
+        s.NativeBufferCapabilities.Add(physical, alignment);
+        return alignment;
+    }
+
+    private ulong QueryNativeBufferCapability(Session s, nint physical)
+    {
         nint enumerate = Proc(s.Instance, "vkEnumerateDeviceExtensionProperties\0"u8);
         nint properties = Proc(s.Instance, "vkGetPhysicalDeviceProperties2\0"u8);
         nint query = Proc(s.Instance, "vkGetPhysicalDeviceImageFormatProperties2\0"u8);
@@ -114,7 +123,8 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int GrallocUsage(Device d, FiberTask task, ReadOnlySpan<ulong> f, bool usage2)
     {
-        if (d.NativeBufferAlignment == 0 || d.Lost) return FeatureNotPresent;
+        if (d.NativeBufferAlignment == 0) return FeatureNotPresent;
+        if (d.Lost) return DeviceLost;
         if ((uint)f[2] != Rgba8 || ((uint)f[3] & TransferDestination) == 0 ||
             ((uint)f[3] & ~(TransferSource | TransferDestination)) != 0 || usage2 && (uint)f[4] != 0 ||
             !NativeBufferFormat(d.NativeImageFormatQuery, d.Physical, (uint)f[3]))
@@ -188,7 +198,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             fixed (byte* sr = sub, ly = layout)
                 ((delegate* unmanaged<nint, ulong, void*, void*, void>)d.ImageSubresourceLayout)(d.Handle, native, sr, ly);
             // Require exact native layout, not just compatible dimensions.
-            if (req.Size == 0 || req.Size > size || U64(layout, 0) != 0 || U64(layout, 16) != stride ||
+            if (req.Size == 0 || req.Size > size || !IsPowerOfTwo(req.Alignment) || U64(layout, 0) != 0 || U64(layout, 16) != stride ||
                 U64(layout, 8) > size || U64(layout, 8) < (ulong)stride * (height - 1) + width * 4) return InvalidExternalHandle;
             Span<byte> props = stackalloc byte[24]; InitHeader(props, 1000178001);
             fixed (byte* p = props)
@@ -247,7 +257,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int AcquireNativeBuffer(Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
-        if (d.NativeBufferAlignment == 0 || d.Lost) return FeatureNotPresent;
+        if (d.NativeBufferAlignment == 0) return FeatureNotPresent;
         int fd = unchecked((int)f[3]);
         if (fd != -1)
         {
@@ -264,6 +274,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             finally { file.Close(); }
         }
+        if (d.Lost || d.Pending) return DeviceLost;
         if (!d.Images.TryGetValue(f[2], out var image) || image.Imported is not { Acquired: false } imported)
             return InitializationFailed;
         ulong signal = 0, fence = 0;
@@ -289,7 +300,8 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int ReleaseNativeBuffer(Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
-        if (d.NativeBufferAlignment == 0 || d.Lost || d.Pending) return FeatureNotPresent;
+        if (d.NativeBufferAlignment == 0) return FeatureNotPresent;
+        if (d.Lost || d.Pending) return DeviceLost;
         if (!d.Images.TryGetValue(f[4], out var image) || image.Imported is not { Acquired: true } imported ||
             image.Layout != PresentLayout || !image.Defined) return InitializationFailed;
         uint count = (uint)f[2];

@@ -127,6 +127,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         internal nint Instance;
         internal nint Destroy, Enumerate, Properties, Features, Memory, Queues, FormatProperties, ImageFormatProperties;
         internal nint[]? PhysicalDevices;
+        internal Dictionary<nint, ulong>? NativeBufferCapabilities;
         internal ulong[]? PhysicalTokens;
         internal nint CreateDevice, GetDeviceProc;
         internal readonly Dictionary<ulong, Device> Devices = [];
@@ -320,7 +321,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (s.Devices.TryGetValue(f[1], out var device))
         {
             if (device.Pending && f[0] != (ulong)DirectVulkanOperation.DestroyDevice &&
-                f[0] != (ulong)DirectVulkanOperation.DeviceWaitIdle) return DeviceLost;
+                f[0] != (ulong)DirectVulkanOperation.DeviceWaitIdle &&
+                f[0] != (ulong)DirectVulkanOperation.AcquireImageANDROID) return DeviceLost;
             switch ((DirectVulkanOperation)f[0])
             {
                 case DirectVulkanOperation.DestroyDevice:
