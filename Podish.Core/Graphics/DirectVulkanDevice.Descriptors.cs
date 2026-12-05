@@ -622,11 +622,11 @@ internal sealed unsafe partial class DirectVulkanDevice
                 samplerToken = samplerRef.A;
             }
             if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var sampler) || !sampler.SampleAllowed ||
-                sampler.SampleLinear && (d.OptimalFormatFeatures & 0x1000u) == 0 ||
                 !GetGraphics(d, imageRef.A, GraphicsKind.View, out var view) || view.ViewType != texture.ViewType ||
                 (view.ViewUsage & SampledImage) == 0 || !d.Images.TryGetValue(view.ParentA, out var image) ||
-                image.MemoryToken == 0 || image.Imported != null || image.Format != Rgba8 || image.Tiling != 0 ||
-                image.Samples != 1 || (d.OptimalFormatFeatures & 1u) == 0)
+                image.MemoryToken == 0 || image.Imported != null || !TextureFormat(image.Format) || image.Tiling != 0 ||
+                image.Samples != 1 || (d.OptimalFeatures(image.Format) & 1u) == 0 ||
+                sampler.SampleLinear && (d.OptimalFeatures(image.Format) & 0x1000u) == 0)
                 return false;
             // Require every mip/layer cell visible to the native view,
             // irrespective of the sampler's LOD clamp or selected layer. ImageUse retains each exact cell and

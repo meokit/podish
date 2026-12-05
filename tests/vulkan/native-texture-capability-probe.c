@@ -35,6 +35,32 @@ int main(int argc, char** argv) {
     printf("driver=%u\n", d.driverID);
     if (d.driverID != VK_DRIVER_ID_MESA_KOSMICKRISP)
         return 6;
+    PFN_vkGetPhysicalDeviceFeatures featureQuery =
+        (PFN_vkGetPhysicalDeviceFeatures)get(instance, "vkGetPhysicalDeviceFeatures");
+    PFN_vkGetPhysicalDeviceFormatProperties formatQuery =
+        (PFN_vkGetPhysicalDeviceFormatProperties)get(instance, "vkGetPhysicalDeviceFormatProperties");
+    VkPhysicalDeviceFeatures features;
+    featureQuery(p, &features);
+    printf("compression ETC2=%u ASTC_LDR=%u BC=%u\n", features.textureCompressionETC2,
+           features.textureCompressionASTC_LDR, features.textureCompressionBC);
+    const VkFormat formats[] = {
+        VK_FORMAT_R8G8B8A8_UNORM,       VK_FORMAT_R8G8B8A8_SRGB,           VK_FORMAT_B8G8R8A8_UNORM,
+        VK_FORMAT_B8G8R8A8_SRGB,        VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+        VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_UNORM_BLOCK,    VK_FORMAT_BC3_UNORM_BLOCK};
+    for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        VkFormatProperties fp = {0};
+        formatQuery(p, formats[i], &fp);
+        printf("format=%u linear=%#x optimal=%#x buffer=%#x\n", formats[i], fp.linearTilingFeatures,
+               fp.optimalTilingFeatures, fp.bufferFeatures);
+        for (unsigned a = 0; a < 2; a++) {
+            VkImageFormatProperties f = {0};
+            VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | (a ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+            r = query(p, formats[i], VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, u, 0, &f);
+            printf("  usage=%#x result=%d mip=%u samples=%#x extent=%ux%u\n", u, r, f.maxMipLevels, f.sampleCounts,
+                   f.maxExtent.width, f.maxExtent.height);
+        }
+    }
     for (unsigned t = 0; t < 2; t++)
         for (unsigned u = 0; u < 2; u++) {
             VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |

@@ -83,6 +83,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdPushConstants);
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
+    const int srgbTexture = viewportMode == 44;
     const int cubeSample = viewportMode == 39;
     const int addressSample = viewportMode >= 40 && viewportMode <= 43;
     const int arraySample = viewportMode == 37 || viewportMode == 38;
@@ -106,7 +107,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int chain = (viewportMode >= 11 && viewportMode <= 15) || arraySample || cubeSample;
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
-    const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample;
+    const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample || srgbTexture;
     const int separate = viewportMode == 7 || viewportMode == 38;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
@@ -246,10 +247,15 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkImageView textureView = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
     VkFramebuffer textureFrame = VK_NULL_HANDLE;
-    const uint32_t texels[4] = {0xff0000ff, 0xff00ff00, 0xff00ffff, 0xffff00ff};
+    uint32_t texels[4] = {0xff0000ff, 0xff00ff00, 0xff00ffff, 0xffff00ff};
+    const uint32_t srgbEncoded[4] = {0xa0c04080, 0x6080c040, 0xe04080c0, 0xc0e0a020};
+    const uint32_t srgbDecoded[4] = {0xa0860d37, 0x6037860d, 0xe00d3786, 0xc0be5a04};
+    if (srgbTexture)
+        memcpy(texels, srgbEncoded, sizeof(texels));
     if (sampled) {
         VkFormatProperties fp;
-        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+        vkGetPhysicalDeviceFormatProperties(physical, srgbTexture ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
+                                            &fp);
         CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
         if (linear || mipLinear)
             CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
@@ -261,6 +267,15 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                 .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        if (srgbTexture) {
+            ti.format = VK_FORMAT_R8G8B8A8_SRGB;
+            ti.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            VkImageFormatProperties props;
+            CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, ti.format, ti.imageType, ti.tiling, ti.usage, 0,
+                                                           &props) == VK_SUCCESS &&
+                  props.maxExtent.width >= 2 && props.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+            CHECK((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0);
+        }
         if (attachmentSample)
             ti.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if (chain) {
@@ -464,9 +479,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             }
         } else
             vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        if (srgbTexture) {
+            ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                                 NULL, 1, &ib);
+            vkCmdCopyImageToBuffer(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+        }
+        ib.oldLayout = srgbTexture ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.srcAccessMask = srgbTexture ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
         ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0,
                              NULL, 1, &ib);
@@ -483,6 +507,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
         vkFreeCommandBuffers(device, pool, 1, &uc);
+        if (srgbTexture) {
+            void* map;
+            CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS);
+            if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                VkMappedMemoryRange inv = {
+                    .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory, .size = VK_WHOLE_SIZE};
+                CHECK(vkInvalidateMappedMemoryRanges(device, 1, &inv) == VK_SUCCESS);
+            }
+            for (unsigned i = 0; i < 4; i++)
+                CHECK(((const uint32_t*)map)[i] == texels[i]);
+            vkUnmapMemory(device, memory);
+        }
         if (mipmapped) {
             vkFreeCommandBuffers(device, pool, 1, &clearCmd);
             vkDestroySemaphore(device, timeline, NULL);
@@ -1525,7 +1561,13 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 if (pixels[i] == 0xffff0000u)
                     continue;
                 unsigned quadrant = (i / side >= side / 2 ? 2 : 0) + (i % side >= side / 2 ? 1 : 0);
-                if (addressSample) {
+                if (srgbTexture) {
+                    for (unsigned ch = 0; ch < 4; ch++) {
+                        int error =
+                            (int)((pixels[i] >> (ch * 8)) & 255) - (int)((srgbDecoded[quadrant] >> (ch * 8)) & 255);
+                        CHECK(error >= -1 && error <= 1);
+                    }
+                } else if (addressSample) {
                     // Native U/V normalized addressing of the two negative/
                     // out-of-range coordinates and the in-range control.
                     const unsigned select[4][4] = {
@@ -1680,6 +1722,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (srgbTexture)
+        line("PASS: real native RGBA8 sRGB upload/raw roundtrip and sampled linear RGB decode, alpha unchanged, 288 "
+             "pixels");
     else if (addressSample) {
         const char* messages[] = {
             "PASS: native REPEAT normalized U/V addressing, exact 288 sampled pixels",

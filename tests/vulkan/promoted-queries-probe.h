@@ -163,6 +163,12 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     VkImageFormatProperties2 image = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
     CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
     CHECK(image.imageFormatProperties.maxExtent.width >= 32);
+    input.format = VK_FORMAT_R8G8B8A8_SRGB;
+    input.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
+    CHECK(image.imageFormatProperties.maxExtent.width >= 2 &&
+          image.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+    input.format = VK_FORMAT_R8G8B8A8_UNORM;
     input.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     input.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);

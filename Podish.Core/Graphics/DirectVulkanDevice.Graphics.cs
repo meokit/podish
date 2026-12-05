@@ -632,7 +632,6 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var requirement in uniform)
             if (!ShaderDescriptorCompatible(d, layout, requirement.Address, requirement.DeclaredCount, 6, 16)) return InitializationFailed;
         var textures = fragmentShader.Samples;
-        if (textures.Length != 0 && (d.OptimalFormatFeatures & 1u) == 0) return FormatNotSupported;
         foreach (var texture in textures)
             if (!ShaderDescriptorCompatible(d, layout, texture.Image, 1, texture.Sampler.HasValue ? 2u : 1u, 16) ||
                 texture.Sampler is { } sampler && !ShaderDescriptorCompatible(d, layout, sampler, 1, 0, 16))

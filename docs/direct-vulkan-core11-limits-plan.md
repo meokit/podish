@@ -1139,3 +1139,32 @@ control for clamp-to-border); all 736 background pixels remain unchanged.
 Direct token, stock Android SMP and four concurrent 1.1-ceiling HAL paths
 pass. This is verification of existing native semantics, not a new
 optional feature advertisement.
+
+### Owned RGBA8 sRGB textures (format inventory)
+
+An independent native diagnostic (driver ID 28) queries format features and
+image properties for RGBA8 UNORM/sRGB, BGRA8 UNORM/sRGB and ETC2/ASTC/BC.
+On the tested KosmicKrisp driver the four ordinary formats report optimal
+feature mask 0x1dd83 and sampled+transfer+color-attachment image queries
+succeed. Native ETC2, ASTC LDR and BC feature bits are all true, but the
+bridge does not advertise the compression families. Representative native
+compressed formats (147, 151, 157, 133, 137) give optimal mask 0x1d401
+and single-sample sampled+transfer images; attachment queries fail as
+expected. This is host inventory, not guest capability exposure.
+
+The first additional ordinary texture is VK_FORMAT_R8G8B8A8_SRGB:
+the bridge caches actual optimal features by reviewed format rather than
+using RGBA8 UNORM feature bits across formats. Format and image-format
+queries, image allocation, typed view identity, sampling and full-cell
+buffer copies use the actual selected format. The currently supported
+extra-format domain is owned optimal sampled/transfer with one sample;
+linear tiling, cube flag, color attachments and blits remain gated off.
+Native sRGB decoding performs RGB conversion; alpha remains linear.
+
+The Bionic fixture uploads four distinct encoded RGBA texels (including
+32/64/128/192/224 values and varying alpha), copies all bytes back
+unchanged through a native buffer, then samples the texture in a normal
+fragment shader. All 288 foreground pixels match the sRGB-to-linear
+oracle within one byte; all 736 background pixels remain unchanged.
+Both legacy and promoted image-format queries and token, stock SMP,
+1.1 ceiling four-concurrent HAL paths pass.
