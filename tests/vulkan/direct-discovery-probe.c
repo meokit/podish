@@ -18,6 +18,11 @@ _Static_assert(sizeof(VkDeviceCreateInfo) == 72, "LP64 device info");
 _Static_assert(sizeof(VkDeviceQueueCreateInfo) == 40, "LP64 queue info");
 _Static_assert(sizeof(VkBufferCreateInfo) == 56, "LP64 buffer info");
 _Static_assert(sizeof(VkMemoryRequirements) == 24, "LP64 requirements");
+_Static_assert(sizeof(VkMemoryAllocateInfo) == 32, "LP64 memory allocate info");
+_Static_assert(sizeof(VkMappedMemoryRange) == 40, "LP64 mapped range");
+_Static_assert(offsetof(VkPhysicalDeviceProperties, limits.minMemoryMapAlignment) == 600, "LP64 map alignment");
+_Static_assert(offsetof(VkPhysicalDeviceProperties, limits.nonCoherentAtomSize) == 792, "LP64 atom size");
+_Static_assert(offsetof(VkPhysicalDeviceMemoryProperties, memoryHeaps) == 264, "LP64 memory heaps");
 
 static void message(const char* text) {
     size_t n = 0;
@@ -88,6 +93,104 @@ static void* worker(void* pointer) {
     return NULL;
 }
 #endif
+
+static int memory_probe(PFN_vkGetDeviceProcAddr get, VkDevice device, VkBuffer buffer, VkMemoryRequirements req,
+                        const VkPhysicalDeviceMemoryProperties* memory, const VkPhysicalDeviceProperties* props,
+                        uint32_t family) {
+    PFN_vkAllocateMemory allocate = (PFN_vkAllocateMemory)get(device, "vkAllocateMemory");
+    PFN_vkFreeMemory freeMemory = (PFN_vkFreeMemory)get(device, "vkFreeMemory");
+    PFN_vkBindBufferMemory bind = (PFN_vkBindBufferMemory)get(device, "vkBindBufferMemory");
+    PFN_vkMapMemory map = (PFN_vkMapMemory)get(device, "vkMapMemory");
+    PFN_vkUnmapMemory unmap = (PFN_vkUnmapMemory)get(device, "vkUnmapMemory");
+    PFN_vkFlushMappedMemoryRanges flush = (PFN_vkFlushMappedMemoryRanges)get(device, "vkFlushMappedMemoryRanges");
+    PFN_vkInvalidateMappedMemoryRanges invalidate =
+        (PFN_vkInvalidateMappedMemoryRanges)get(device, "vkInvalidateMappedMemoryRanges");
+    PFN_vkGetDeviceQueue getQueue = (PFN_vkGetDeviceQueue)get(device, "vkGetDeviceQueue");
+    PFN_vkQueueWaitIdle queueWait = (PFN_vkQueueWaitIdle)get(device, "vkQueueWaitIdle");
+    PFN_vkDeviceWaitIdle deviceWait = (PFN_vkDeviceWaitIdle)get(device, "vkDeviceWaitIdle");
+    CHECK(allocate && freeMemory && bind && map && unmap && flush && invalidate && getQueue && queueWait && deviceWait);
+    VkQueue queue = VK_NULL_HANDLE, again = VK_NULL_HANDLE;
+    getQueue(device, family, 0, &queue);
+    getQueue(device, family, 0, &again);
+    CHECK(queue && queue == again && queueWait(queue) == VK_SUCCESS && deviceWait(device) == VK_SUCCESS);
+    uint32_t type = UINT32_MAX;
+    for (uint32_t i = 0; i < memory->memoryTypeCount; ++i) {
+        const uint32_t flags = memory->memoryTypes[i].propertyFlags;
+        if ((req.memoryTypeBits & (1u << i)) && (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(flags & ~0xfu)) {
+            type = i;
+            if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                break;
+        }
+    }
+    CHECK(type != UINT32_MAX);
+    const VkDeviceSize atom = props->limits.nonCoherentAtomSize;
+    const VkDeviceSize alignment = props->limits.minMemoryMapAlignment;
+    CHECK(atom && alignment);
+    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                               .allocationSize = (req.size + atom - 1) & ~(atom - 1),
+                               .memoryTypeIndex = type};
+    VkDeviceMemory allocation = VK_NULL_HANDLE;
+    ai.memoryTypeIndex = UINT32_MAX;
+    CHECK(allocate(device, &ai, NULL, &allocation) != VK_SUCCESS && !allocation);
+    ai.memoryTypeIndex = type;
+    CHECK(allocate(device, &ai, NULL, &allocation) == VK_SUCCESS && allocation);
+    CHECK(bind(device, buffer, allocation, ai.allocationSize) != VK_SUCCESS);
+    CHECK(bind(device, buffer, allocation, 0) == VK_SUCCESS);
+    CHECK(bind(device, buffer, allocation, 0) != VK_SUCCESS);
+
+    void* pointer = NULL;
+    CHECK(map(device, allocation, ai.allocationSize, 1, 0, &pointer) != VK_SUCCESS && !pointer);
+    CHECK(map(device, allocation, 0, VK_WHOLE_SIZE, 0, &pointer) == VK_SUCCESS && pointer);
+    CHECK(((uintptr_t)pointer & (alignment - 1)) == 0);
+    void* other = NULL;
+    CHECK(map(device, allocation, 0, 16, 0, &other) != VK_SUCCESS && !other);
+    unsigned char* bytes = pointer;
+    for (unsigned i = 0; i < 257; ++i)
+        bytes[i] = (unsigned char)(i * 13 + 7);
+    VkMappedMemoryRange range = {
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = allocation, .offset = 0, .size = VK_WHOLE_SIZE};
+    CHECK(flush(device, 1, &range) == VK_SUCCESS);
+    range.offset = ai.allocationSize;
+    CHECK(flush(device, 1, &range) != VK_SUCCESS);
+    range.offset = 0;
+    unmap(device, allocation);
+    pointer = NULL;
+    CHECK(map(device, allocation, 0, VK_WHOLE_SIZE, 0, &pointer) == VK_SUCCESS && pointer);
+    CHECK(invalidate(device, 1, &range) == VK_SUCCESS);
+    bytes = pointer;
+    for (unsigned i = 0; i < 257; ++i)
+        CHECK(bytes[i] == (unsigned char)(i * 13 + 7));
+    unmap(device, allocation);
+
+    // Partial map honors pointer-offset alignment and rejects a flush that
+    // extends outside the mapped interval. Coherent unmap must retain writes.
+    const VkDeviceSize partialOffset = 3;
+    CHECK(map(device, allocation, partialOffset, 128, 0, &pointer) == VK_SUCCESS);
+    CHECK((((uintptr_t)pointer - partialOffset) & (alignment - 1)) == 0);
+    CHECK(flush(device, 1, &range) != VK_SUCCESS);
+    const int coherent = (memory->memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    if (coherent)
+        ((unsigned char*)pointer)[0] = 0xb7;
+    unmap(device, allocation);
+    CHECK(map(device, allocation, 0, VK_WHOLE_SIZE, 0, &pointer) == VK_SUCCESS);
+    if (coherent)
+        CHECK(((unsigned char*)pointer)[3] == 0xb7);
+    if (coherent) {
+        ((unsigned char*)pointer)[0] = 0x4c;
+        CHECK(invalidate(device, 1, &range) == VK_SUCCESS);
+        CHECK(((unsigned char*)pointer)[0] == 0x4c);
+    }
+    unmap(device, allocation);
+    // Caller owns buffer; explicit free while still bound is not supported.
+    PFN_vkDestroyBuffer destroyBuffer = (PFN_vkDestroyBuffer)get(device, "vkDestroyBuffer");
+    CHECK(destroyBuffer);
+    destroyBuffer(device, buffer, NULL);
+    freeMemory(device, allocation, NULL);
+    freeMemory(device, allocation, NULL); // stale token cannot double-free native memory
+    message(coherent ? "PASS: coherent buffer memory map/flush/invalidate/unmap, queue retrieval"
+                     : "PASS: noncoherent buffer memory map/flush/invalidate/unmap, queue retrieval");
+    return 0;
+}
 
 int main(void) {
     void* lib = dlopen("/run/podish-vulkan-direct/libvulkan-podish.so", 2);
@@ -188,6 +291,10 @@ int main(void) {
     req.size = 0;
     requirements(device, buffer, &req);
     CHECK(req.size == 0); // stale resource token is not dispatched
+    VkBuffer memoryBuffer = VK_NULL_HANDLE;
+    CHECK(createBuffer(device, &bci, NULL, &memoryBuffer) == VK_SUCCESS && memoryBuffer);
+    requirements(device, memoryBuffer, &req);
+    CHECK(memory_probe(getDevice, device, memoryBuffer, req, &m, &p, 0) == 0);
 #ifdef PODISH_VK_SMP
     struct worker_context context = {create, get, createBuffer, requirements, destroyBuffer, device, 0};
     guest_pthread_t threads[4];

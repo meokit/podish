@@ -9,7 +9,7 @@ using Fiberish.VFS;
 namespace Podish.Core.Graphics;
 
 /// <summary>Opt-in, headless Vulkan discovery and resource bridge. Not an Android Vulkan HAL or a full ICD.</summary>
-internal sealed unsafe class DirectVulkanDevice : IDisposable
+internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 {
     internal const string LibraryEnvironment = "PODISH_DIRECT_VULKAN_LIBRARY";
     internal const string Name = DirectVulkanAbi.Device;
@@ -117,19 +117,21 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
         internal readonly Dictionary<ulong, Device> Devices = [];
     }
 
-    private sealed class Device(nint handle, nint destroy)
+    private sealed partial class Device(nint handle, nint destroy)
     {
         internal readonly nint Handle = handle;
         internal readonly nint Destroy = destroy;
         internal nint CreateBuffer, DestroyBuffer, BufferRequirements;
-        internal readonly Dictionary<ulong, ulong> Buffers = [];
+        internal readonly Dictionary<ulong, Buffer> Buffers = [];
     }
 
-    private static void CloseDevice(Device device)
+    private void CloseDevice(Device device)
     {
+        // All accepted submissions complete before leaving the lifetime gate.
         foreach (var buffer in device.Buffers.Values)
-            ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer, null);
+            ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
         device.Buffers.Clear();
+        CloseMemories(device);
         ((delegate* unmanaged<nint, void*, void>)device.Destroy)(device.Handle, null);
     }
 
@@ -215,7 +217,9 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
         {
             Read(task, address, MemoryMarshal.AsBytes(frame));
             if (frame[7] > int.MaxValue) return -(int)Errno.EINVAL;
-            var result = Dispatch(session, task, frame);
+            int result;
+            try { result = Dispatch(session, task, frame); }
+            catch (OutOfMemoryException) { result = OutOfHostMemory; }
             frame[0] = unchecked((ulong)(long)result);
             Write(task, address, MemoryMarshal.AsBytes(frame[..1]));
             return 0;
@@ -260,23 +264,32 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
                     s.Devices.Remove(f[1]);
                     return Success;
                 case DirectVulkanOperation.CreateBuffer:
-                    return CreateBuffer(s, device, task, f[2], f[3], f[4]);
+                    return device.Lost ? -4 : Track(device, CreateBuffer(s, device, task, f[2], f[3], f[4]));
                 case DirectVulkanOperation.DestroyBuffer:
                     if (f[3] != 0) return InitializationFailed;
                     if (f[2] == 0) return Success;
                     if (!device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
-                    ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer, null);
+                    ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
                     return Success;
                 case DirectVulkanOperation.GetBufferMemoryRequirements:
                     if (!device.Buffers.TryGetValue(f[2], out var resource)) return InitializationFailed;
-                    Span<byte> requirements = stackalloc byte[24];
-                    requirements.Clear();
-                    fixed (byte* pointer = requirements)
-                        ((delegate* unmanaged<nint, ulong, void*, void>)device.BufferRequirements)(device.Handle, resource, pointer);
-                    Write(task, f[3], requirements);
+                    var requirements = resource.Requirements;
+                    Span<byte> wire = stackalloc byte[24];
+                    wire.Clear();
+                    BinaryPrimitives.WriteUInt64LittleEndian(wire, requirements.Size);
+                    BinaryPrimitives.WriteUInt64LittleEndian(wire[8..], requirements.Alignment);
+                    BinaryPrimitives.WriteUInt32LittleEndian(wire[16..], requirements.TypeBits);
+                    Write(task, f[3], wire);
                     return Success;
+                default:
+                    return Track(device, DispatchMemory(s, device, task, f));
             }
         }
+
+        foreach (var candidate in s.Devices.Values)
+            if (candidate.QueueToken == f[1])
+                return (DirectVulkanOperation)f[0] == DirectVulkanOperation.QueueWaitIdle
+                    ? WaitQueue(candidate) : InitializationFailed;
 
         // Resolve opaque tokens only within the session that owns them.
         if (s.Instance == 0 || s.PhysicalTokens == null) return InitializationFailed;
@@ -538,14 +551,22 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
             DestroyBuffer = DeviceProc(s, handle, "vkDestroyBuffer\0"u8),
             BufferRequirements = DeviceProc(s, handle, "vkGetBufferMemoryRequirements\0"u8)
         };
-        if (device.CreateBuffer == 0 || device.DestroyBuffer == 0 || device.BufferRequirements == 0)
+        try
         {
-            CloseDevice(device);
-            return InitializationFailed;
+            if (device.CreateBuffer == 0 || device.DestroyBuffer == 0 || device.BufferRequirements == 0 ||
+                !InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)))
+            {
+                CloseDevice(device);
+                return InitializationFailed;
+            }
         }
-        s.Devices.Add(token, device);
-        BinaryPrimitives.WriteUInt64LittleEndian(bytes, token);
-        try { Write(task, output, bytes[..8]); }
+        catch { CloseDevice(device); throw; }
+        try
+        {
+            s.Devices.Add(token, device);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes, token);
+            Write(task, output, bytes[..8]);
+        }
         catch { s.Devices.Remove(token); CloseDevice(device); throw; }
         return Success;
     }
@@ -570,9 +591,20 @@ internal sealed unsafe class DirectVulkanDevice : IDisposable
         ulong buffer = 0;
         int rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)device.CreateBuffer)(device.Handle, &ci, null, &buffer);
         if (rc != Success) return rc;
-        device.Buffers.Add(token, buffer);
-        BinaryPrimitives.WriteUInt64LittleEndian(bytes, token);
-        try { Write(task, output, bytes[..8]); }
+        if (buffer == 0) return InitializationFailed;
+        MemoryRequirements requirements = default;
+        ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)device.BufferRequirements)(device.Handle, buffer, &requirements);
+        if (requirements.Size < size || !IsPowerOfTwo(requirements.Alignment) || requirements.TypeBits == 0)
+        {
+            ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer, null);
+            return InitializationFailed;
+        }
+        try
+        {
+            device.Buffers.Add(token, new Buffer(buffer, size, usage, requirements));
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes, token);
+            Write(task, output, bytes[..8]);
+        }
         catch
         {
             device.Buffers.Remove(token);

@@ -39,6 +39,16 @@ VULKAN = (
     ("vkCreateBuffer", 14, 4, "borrow", "device"),
     ("vkDestroyBuffer", 15, 3, "borrow", "device"),
     ("vkGetBufferMemoryRequirements", 16, 3, "borrow", "device"),
+    ("vkAllocateMemory", 17, 4, "borrow", "device"),
+    ("vkFreeMemory", 18, 3, "borrow", "device"),
+    ("vkBindBufferMemory", 19, 4, "borrow", "device"),
+    ("vkMapMemory", 20, 6, "borrow", "device"),
+    ("vkUnmapMemory", 21, 2, "borrow", "device"),
+    ("vkFlushMappedMemoryRanges", 22, 3, "borrow", "device"),
+    ("vkInvalidateMappedMemoryRanges", 23, 3, "borrow", "device"),
+    ("vkGetDeviceQueue", 24, 4, "borrow", "device"),
+    ("vkQueueWaitIdle", 25, 1, "borrow", "device"),
+    ("vkDeviceWaitIdle", 26, 1, "borrow", "device"),
 )
 
 # Additive pointer-return operations. The legacy 135/266 copy-out commands

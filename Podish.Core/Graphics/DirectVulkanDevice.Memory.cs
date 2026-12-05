@@ -1,0 +1,427 @@
+#if PODISH_NATIVE_VULKAN
+using System.Buffers;
+using System.Runtime.InteropServices;
+using Fiberish.Core;
+using Fiberish.Memory;
+using Fiberish.Native;
+
+namespace Podish.Core.Graphics;
+
+internal sealed unsafe partial class DirectVulkanDevice
+{
+    private const int OutOfHostMemory = -1, OutOfDeviceMemory = -2, MemoryMapFailed = -5;
+    private const ulong MaxAllocationBytes = 32 * 1024 * 1024;
+    private const ulong MaxDeviceMemoryBytes = 64 * 1024 * 1024;
+    private const ulong MaxContainerMemoryBytes = 256 * 1024 * 1024;
+    private const int MaxAllocations = 64;
+    private const uint HostVisible = 2, HostCoherent = 4;
+    private ulong _liveMemoryBytes;
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    private struct MemoryRequirements
+    {
+        [FieldOffset(0)] public ulong Size;
+        [FieldOffset(8)] public ulong Alignment;
+        [FieldOffset(16)] public uint TypeBits;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 32)]
+    private struct MemoryAllocateInfo
+    {
+        [FieldOffset(0)] public uint SType;
+        [FieldOffset(16)] public ulong Size;
+        [FieldOffset(24)] public uint TypeIndex;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    private struct MappedMemoryRange
+    {
+        [FieldOffset(0)] public uint SType;
+        [FieldOffset(16)] public ulong Memory;
+        [FieldOffset(24)] public ulong Offset;
+        [FieldOffset(32)] public ulong Size;
+    }
+
+    private sealed class Buffer(ulong handle, ulong size, uint usage, MemoryRequirements requirements)
+    {
+        internal readonly ulong Handle = handle, Size = size;
+        internal readonly uint Usage = usage;
+        internal readonly MemoryRequirements Requirements = requirements;
+        internal ulong MemoryToken, MemoryOffset;
+    }
+
+    private readonly record struct MemoryType(uint Flags, ulong HeapSize);
+
+    private sealed class Allocation(ulong handle, ulong size, uint type, uint flags)
+    {
+        internal readonly ulong Handle = handle, Size = size;
+        internal readonly uint Type = type, Flags = flags;
+        internal Mapping? Map;
+        internal bool Coherent => (Flags & HostCoherent) != 0;
+    }
+
+    // The only native address here is the pointer returned by vkMapMemory
+    // for this exact host allocation/range. The guest never sees that address.
+    // Its staging VMA has independent, emulator-owned backing and is DONTFORK.
+    private sealed record Mapping(Process Process, VMAManager Memory, VmArea Area,
+        ulong AreaStart, ulong AreaLength, ulong GuestAddress, nint HostAddress, ulong Offset, ulong Length)
+    {
+        internal bool Valid => !Process.MemoryReleased && ReferenceEquals(Process.Mem, Memory) &&
+            ReferenceEquals(Memory.FindVmArea(AreaStart), Area) && Area.Start == AreaStart && Area.Length == AreaLength;
+
+        internal void Release()
+        {
+            if (!Valid) return;
+            var thread = Process.Threads.FirstOrDefault(thread => !thread.Exited);
+            if (thread != null) Memory.UnmapDeviceStaging(thread.CPU, Area, AreaStart, AreaLength);
+        }
+    }
+
+    private sealed partial class Device
+    {
+        internal nint AllocateMemory, FreeMemory, BindMemory, MapMemory, UnmapMemory, FlushRanges, InvalidateRanges;
+        internal nint GetQueue, QueueWaitIdle, DeviceWaitIdle;
+        internal nint Queue;
+        internal ulong QueueToken;
+        internal uint QueueFamily, QueueFlags;
+        internal ulong MapAlignment, AtomSize, MemoryBytes;
+        internal MemoryType[] MemoryTypes = [];
+        internal readonly Dictionary<ulong, Allocation> Allocations = [];
+        internal bool Lost;
+    }
+
+    private static bool IsPowerOfTwo(ulong value) => value != 0 && (value & (value - 1)) == 0;
+    private static bool Contains(ulong size, ulong offset, ulong length) =>
+        offset <= size && length <= size - offset;
+    private static bool Overlap(ulong a, ulong al, ulong b, ulong bl) =>
+        a < b + bl && b < a + al;
+    private static bool RangeLength(ulong allocationSize, ulong offset, ulong requested, out ulong length)
+    {
+        length = 0;
+        if (offset >= allocationSize) return false;
+        length = requested == ulong.MaxValue ? allocationSize - offset : requested;
+        return length != 0 && Contains(allocationSize, offset, length);
+    }
+
+    private bool InitializeMemoryAndQueue(Session s, Device d, nint physical, uint family, uint queueFlags)
+    {
+        d.AllocateMemory = DeviceProc(s, d.Handle, "vkAllocateMemory\0"u8);
+        d.FreeMemory = DeviceProc(s, d.Handle, "vkFreeMemory\0"u8);
+        d.BindMemory = DeviceProc(s, d.Handle, "vkBindBufferMemory\0"u8);
+        d.MapMemory = DeviceProc(s, d.Handle, "vkMapMemory\0"u8);
+        d.UnmapMemory = DeviceProc(s, d.Handle, "vkUnmapMemory\0"u8);
+        d.FlushRanges = DeviceProc(s, d.Handle, "vkFlushMappedMemoryRanges\0"u8);
+        d.InvalidateRanges = DeviceProc(s, d.Handle, "vkInvalidateMappedMemoryRanges\0"u8);
+        d.GetQueue = DeviceProc(s, d.Handle, "vkGetDeviceQueue\0"u8);
+        d.QueueWaitIdle = DeviceProc(s, d.Handle, "vkQueueWaitIdle\0"u8);
+        d.DeviceWaitIdle = DeviceProc(s, d.Handle, "vkDeviceWaitIdle\0"u8);
+        if (d.AllocateMemory == 0 || d.FreeMemory == 0 || d.BindMemory == 0 || d.MapMemory == 0 ||
+            d.UnmapMemory == 0 || d.FlushRanges == 0 || d.InvalidateRanges == 0 ||
+            d.GetQueue == 0 || d.QueueWaitIdle == 0 || d.DeviceWaitIdle == 0) return false;
+
+        // These fixed offsets are Vulkan LP64 layouts, checked by the native
+        // and guest ABI probes. Never pass a guest VkPhysicalDevice pointer.
+        Span<byte> properties = stackalloc byte[824];
+        properties.Clear();
+        fixed (byte* p = properties)
+            ((delegate* unmanaged<nint, void*, void>)s.Properties)(physical, p);
+        d.MapAlignment = U64(properties, 600);
+        d.AtomSize = U64(properties, 792);
+        if (!IsPowerOfTwo(d.MapAlignment) || d.MapAlignment > 1024 * 1024 ||
+            !IsPowerOfTwo(d.AtomSize) || d.AtomSize > MaxAllocationBytes) return false;
+
+        Span<byte> memory = stackalloc byte[520];
+        memory.Clear();
+        fixed (byte* p = memory) ((delegate* unmanaged<nint, void*, void>)s.Memory)(physical, p);
+        uint types = U32(memory, 0), heaps = U32(memory, 260);
+        if (types is 0 or > 32 || heaps is 0 or > 16) return false;
+        d.MemoryTypes = new MemoryType[types];
+        for (int i = 0; i < d.MemoryTypes.Length; i++)
+        {
+            uint flags = U32(memory, 4 + i * 8), heap = U32(memory, 8 + i * 8);
+            if (heap >= heaps) return false;
+            d.MemoryTypes[i] = new MemoryType(flags, U64(memory, 264 + (int)heap * 16));
+        }
+        d.QueueFamily = family;
+        d.QueueFlags = queueFlags;
+        nint queue = 0;
+        ((delegate* unmanaged<nint, uint, uint, nint*, void>)d.GetQueue)(d.Handle, family, 0, &queue);
+        if (queue == 0) return false;
+        d.Queue = queue;
+        d.QueueToken = Token((uint)s.Token);
+        return true;
+    }
+
+    private int DispatchMemory(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        var op = (DirectVulkanOperation)f[0];
+        switch (op)
+        {
+            case DirectVulkanOperation.AllocateMemory:
+                return d.Lost ? -4 : Allocate(s, d, task, f[2], f[3], f[4]);
+            case DirectVulkanOperation.FreeMemory:
+                return Free(d, f[2], f[3]);
+            case DirectVulkanOperation.BindBufferMemory:
+                return d.Lost ? -4 : Bind(d, f[2], f[3], f[4]);
+            case DirectVulkanOperation.MapMemory:
+                return d.Lost ? -4 : Map(d, task, f[2], f[3], f[4], (uint)f[5], f[6]);
+            case DirectVulkanOperation.UnmapMemory:
+                return Unmap(d, task, f[2]);
+            case DirectVulkanOperation.FlushMappedMemoryRanges:
+            case DirectVulkanOperation.InvalidateMappedMemoryRanges:
+                return d.Lost ? -4 : MappedRanges(d, task, (uint)f[2], f[3],
+                    op == DirectVulkanOperation.FlushMappedMemoryRanges);
+            case DirectVulkanOperation.GetDeviceQueue:
+                if ((uint)f[2] != d.QueueFamily || (uint)f[3] != 0) return InitializationFailed;
+                WriteToken(task, f[4], d.QueueToken);
+                return Success;
+            case DirectVulkanOperation.DeviceWaitIdle:
+                return WaitDevice(d);
+            default:
+                return InitializationFailed;
+        }
+    }
+
+    private static void WriteToken(FiberTask task, ulong address, ulong token) =>
+        Write(task, address, MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in token)));
+
+    private int Allocate(Session s, Device d, FiberTask task, ulong info, ulong allocator, ulong output)
+    {
+        if (allocator != 0 || d.Allocations.Count >= MaxAllocations) return InitializationFailed;
+        Span<byte> bytes = stackalloc byte[32];
+        Read(task, info, bytes);
+        ulong size = U64(bytes, 16);
+        uint type = U32(bytes, 24);
+        if (U32(bytes, 0) != 5 || U64(bytes, 8) != 0 || size == 0 || type >= d.MemoryTypes.Length)
+            return InitializationFailed;
+        var properties = d.MemoryTypes[type];
+        // Do not expose lazily allocated, protected, device-coherent extension
+        // memory or unknown flags through this small core data plane.
+        if ((properties.Flags & ~0xfu) != 0) return InitializationFailed;
+        if (size > MaxAllocationBytes || size > properties.HeapSize ||
+            size > MaxDeviceMemoryBytes - d.MemoryBytes || size > MaxContainerMemoryBytes - _liveMemoryBytes)
+            return OutOfDeviceMemory;
+
+        WriteToken(task, output, 0);
+        ulong token = Token((uint)s.Token);
+        var ci = new MemoryAllocateInfo { SType = 5, Size = size, TypeIndex = type };
+        ulong handle = 0;
+        int rc = ((delegate* unmanaged<nint, MemoryAllocateInfo*, void*, ulong*, int>)d.AllocateMemory)
+            (d.Handle, &ci, null, &handle);
+        if (rc != Success) return rc;
+        if (handle == 0) return InitializationFailed;
+        Allocation? allocation = null;
+        try
+        {
+            allocation = new Allocation(handle, size, type, properties.Flags);
+            d.Allocations.Add(token, allocation);
+            d.MemoryBytes += size;
+            _liveMemoryBytes += size;
+            WriteToken(task, output, token);
+        }
+        catch
+        {
+            if (allocation != null && d.Allocations.ContainsKey(token))
+                ReleaseAllocation(d, token, allocation);
+            else
+                ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, handle, null);
+            throw;
+        }
+        return Success;
+    }
+
+    private int Bind(Device d, ulong bufferToken, ulong memoryToken, ulong offset)
+    {
+        if (!d.Buffers.TryGetValue(bufferToken, out var buffer) || buffer.MemoryToken != 0 ||
+            !d.Allocations.TryGetValue(memoryToken, out var memory)) return InitializationFailed;
+        var requirements = buffer.Requirements;
+        if ((requirements.TypeBits & (1u << (int)memory.Type)) == 0 ||
+            (offset & (requirements.Alignment - 1)) != 0 || !Contains(memory.Size, offset, requirements.Size))
+            return InitializationFailed;
+        // No overlapping bindings or aliasing in this prototype. That makes
+        // ownership and coherent staging intervals unambiguous.
+        foreach (var other in d.Buffers.Values)
+            if (other.MemoryToken == memoryToken &&
+                Overlap(offset, requirements.Size, other.MemoryOffset, other.Requirements.Size))
+                return InitializationFailed;
+        int rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindMemory)
+            (d.Handle, buffer.Handle, memory.Handle, offset);
+        if (rc == Success)
+        {
+            buffer.MemoryToken = memoryToken;
+            buffer.MemoryOffset = offset;
+        }
+        return rc;
+    }
+
+    private int Free(Device d, ulong token, ulong allocator)
+    {
+        if (allocator != 0) return InitializationFailed;
+        if (token == 0) return Success;
+        if (!d.Allocations.TryGetValue(token, out var memory)) return InitializationFailed;
+        // Restrict explicit free to allocations with no still-bound buffer.
+        foreach (var buffer in d.Buffers.Values)
+            if (buffer.MemoryToken == token) return InitializationFailed;
+        ReleaseAllocation(d, token, memory);
+        return Success;
+    }
+
+    private static void ReleaseMap(Device d, Allocation memory)
+    {
+        if (memory.Map is not { } mapping) return;
+        memory.Map = null;
+        ((delegate* unmanaged<nint, ulong, void>)d.UnmapMemory)(d.Handle, memory.Handle);
+        mapping.Release();
+    }
+
+    private void ReleaseAllocation(Device d, ulong token, Allocation memory)
+    {
+        if (!d.Allocations.Remove(token)) return;
+        try { ReleaseMap(d, memory); }
+        finally
+        {
+            ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, memory.Handle, null);
+            d.MemoryBytes -= memory.Size;
+            _liveMemoryBytes -= memory.Size;
+        }
+    }
+
+    private void CloseMemories(Device d)
+    {
+        foreach (var pair in d.Allocations.ToArray()) ReleaseAllocation(d, pair.Key, pair.Value);
+    }
+
+    private int Map(Device d, FiberTask task, ulong token, ulong offset, ulong requested, uint flags, ulong output)
+    {
+        if (flags != 0 || !d.Allocations.TryGetValue(token, out var memory) ||
+            memory.Map != null || (memory.Flags & HostVisible) == 0 ||
+            !RangeLength(memory.Size, offset, requested, out ulong length)) return MemoryMapFailed;
+
+        WriteToken(task, output, 0);
+        nint host = 0;
+        int rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, uint, nint*, int>)d.MapMemory)
+            (d.Handle, memory.Handle, offset, length, 0, &host);
+        if (rc != Success) return rc;
+        if (host == 0)
+        {
+            ((delegate* unmanaged<nint, ulong, void>)d.UnmapMemory)(d.Handle, memory.Handle);
+            return MemoryMapFailed;
+        }
+        Mapping? staging = null;
+        bool installed = false;
+        try
+        {
+            var addressSpace = task.Process.Mem;
+            ulong mask = d.MapAlignment - 1;
+            ulong padding = (offset & mask) + mask;
+            VmArea area;
+            try { area = addressSpace.MapDeviceStaging(task.CPU, length + padding, "Vulkan mapped memory staging"); }
+            catch (OutOfMemoryException) { return OutOfHostMemory; }
+            ulong guest = ((area.Start + mask) & ~mask) + (offset & mask);
+            staging = new Mapping(task.Process, addressSpace, area, area.Start, area.Length, guest, host, offset, length);
+            if (!Contains(area.Length, guest - area.Start, length)) return MemoryMapFailed;
+
+            // Initialize only the mapped allocation interval. The rest of the
+            // guest page(s) is anonymous zeroed staging, not adjacent driver memory.
+            Download(task, staging, offset, length);
+            WriteToken(task, output, guest);
+            memory.Map = staging;
+            installed = true;
+            return Success;
+        }
+        finally
+        {
+            if (!installed)
+            {
+                ((delegate* unmanaged<nint, ulong, void>)d.UnmapMemory)(d.Handle, memory.Handle);
+                staging?.Release();
+            }
+        }
+    }
+
+    private static void CheckMapping(FiberTask task, Mapping mapping, ulong offset, ulong length)
+    {
+        if (!ReferenceEquals(mapping.Process, task.Process) || !mapping.Valid ||
+            offset < mapping.Offset || !Contains(mapping.Length, offset - mapping.Offset, length))
+            throw new GuestTransferException(Errno.EFAULT);
+    }
+
+    private static void Upload(FiberTask task, Mapping mapping, ulong offset, ulong length)
+    {
+        CheckMapping(task, mapping, offset, length);
+        if (length == 0) return;
+        int count = checked((int)length);
+        ulong delta = offset - mapping.Offset;
+        // Snapshot the guest interval before changing native memory. A guest
+        // fault cannot cause a partial upload into the driver's mapping.
+        byte[] rental = ArrayPool<byte>.Shared.Rent(count);
+        try
+        {
+            var bytes = rental.AsSpan(0, count);
+            Read(task, mapping.GuestAddress + delta, bytes);
+            bytes.CopyTo(new Span<byte>((byte*)mapping.HostAddress + (nint)delta, count));
+        }
+        finally { ArrayPool<byte>.Shared.Return(rental, clearArray: true); }
+    }
+
+    private static void Download(FiberTask task, Mapping mapping, ulong offset, ulong length)
+    {
+        CheckMapping(task, mapping, offset, length);
+        if (length == 0) return;
+        ulong delta = offset - mapping.Offset;
+        Write(task, mapping.GuestAddress + delta,
+            new ReadOnlySpan<byte>((byte*)mapping.HostAddress + (nint)delta, checked((int)length)));
+    }
+
+    private static int Unmap(Device d, FiberTask task, ulong token)
+    {
+        if (!d.Allocations.TryGetValue(token, out var memory) || memory.Map is not { } mapping)
+            return InitializationFailed;
+        try
+        {
+            // Vulkan noncoherent unmap does NOT implicitly flush. Coherent
+            // writes must survive unmap; submit handles mapped coherent ranges.
+            if (memory.Coherent && !d.Lost) Upload(task, mapping, mapping.Offset, mapping.Length);
+        }
+        finally { ReleaseMap(d, memory); }
+        return Success;
+    }
+
+    private static int MappedRanges(Device d, FiberTask task, uint count, ulong info, bool flush)
+    {
+        if (count != 1) return InitializationFailed;
+        Span<byte> bytes = stackalloc byte[40];
+        Read(task, info, bytes);
+        ulong token = U64(bytes, 16), offset = U64(bytes, 24), requested = U64(bytes, 32);
+        if (U32(bytes, 0) != 6 || U64(bytes, 8) != 0 ||
+            !d.Allocations.TryGetValue(token, out var memory) || memory.Map is not { } mapping ||
+            !RangeLength(memory.Size, offset, requested, out ulong length) ||
+            (offset & (d.AtomSize - 1)) != 0 ||
+            ((length & (d.AtomSize - 1)) != 0 && length != memory.Size - offset) ||
+            offset < mapping.Offset || !Contains(mapping.Length, offset - mapping.Offset, length))
+            return InitializationFailed;
+        CheckMapping(task, mapping, offset, length);
+        var range = new MappedMemoryRange { SType = 6, Memory = memory.Handle, Offset = offset, Size = length };
+        if (flush) Upload(task, mapping, offset, length);
+        nint proc = flush ? d.FlushRanges : d.InvalidateRanges;
+        int rc = ((delegate* unmanaged<nint, uint, MappedMemoryRange*, int>)proc)(d.Handle, 1, &range);
+        // Coherent destination intervals are already refreshed at synchronous
+        // submission completion. Invalidate must not overwrite newer CPU
+        // writes in staging (coherent invalidate is otherwise a no-op).
+        if (rc == Success && !flush && !memory.Coherent) Download(task, mapping, offset, length);
+        return rc;
+    }
+
+    private static int Track(Device d, int rc)
+    {
+        if (rc == -4) d.Lost = true;
+        return rc;
+    }
+
+    private static int WaitQueue(Device d) =>
+        Track(d, ((delegate* unmanaged<nint, int>)d.QueueWaitIdle)(d.Queue));
+
+    private static int WaitDevice(Device d) =>
+        Track(d, ((delegate* unmanaged<nint, int>)d.DeviceWaitIdle)(d.Handle));
+}
+#endif
