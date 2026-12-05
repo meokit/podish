@@ -59,22 +59,39 @@ _start:
     svc #0
 ASM
 extra=()
+extra_sources=()
+extra_libs=()
 if [[ ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_STOCK_NATIVE_BUFFER -isystem "${PODISH_VK_ANDROID_STUB_HEADERS:?required Android HAL headers}")
     cp "${PODISH_VK_GRALLOC_LIBRARY:?required built gralloc module}" "$root/vendor/lib64/hw/gralloc.podish.so"
     export PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1
 fi
+if [[ ${PODISH_VK_STOCK_COLOR_BUFFER:-0} == 1 ]]; then
+    extra+=(-DPODISH_VK_STOCK_COLOR_BUFFER)
+    export PODISH_VK_STOCK_DRAW=1
+fi
+if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 ]]; then
+    extra+=(-DPODISH_VK_STOCK_PRESENT -I"$repo/android/hwc")
+    extra_sources+=("$repo/android/hwc/wayland.c")
+    extra_libs+=("$root/system/lib64/liblog.so")
+fi
 if [[ ${PODISH_VK_STOCK_DRAW:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_STOCK_DRAW)
 fi
 "${CLANG:-clang}" "${extra[@]}" --target=aarch64-linux-android33 -ffreestanding -fPIE -O2 -Wall -Wextra -Werror -nostdlib -fuse-ld=lld \
-    -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,_start -pie "$tmp/start.S" "$here/android-vulkan-loader-probe.c" \
-    "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" -o "$root/probe"
+    -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,_start -pie "$tmp/start.S" "$here/android-vulkan-loader-probe.c" "${extra_sources[@]}" \
+    "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" "${extra_libs[@]}" -o "$root/probe"
 run_extra=()
 if [[ ${PODISH_VK_SMP:-0} == 1 ]]; then
     run_extra=(--vcpus 4)
 fi
 if [[ ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} == 1 ]]; then
     export PODISH_VENUS_PROTOCOL=0
+fi
+if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 ]]; then
+    run_extra+=(--wayland-server --wayland-desktop-size 160x160 --venus-renderer "${PODISH_VK_VENUS_RENDERER:?compositor framework}")
+    if [[ -n "${PODISH_VK_PRESENT_LOG:-}" ]]; then
+        run_extra+=(--log-level debug --log-file "$PODISH_VK_PRESENT_LOG")
+    fi
 fi
 PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private "${run_extra[@]}" --env LD_LIBRARY_PATH=/vendor/lib64/hw --rootfs "$root" -- /probe

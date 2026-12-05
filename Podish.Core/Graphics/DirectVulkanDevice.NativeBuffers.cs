@@ -6,7 +6,7 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    // Experimental transfer-only Android native buffer profile. It does not
+    // Experimental transfer and optimal color attachment Android native buffer profile. It does not
     // enable the host's WSI or pass an Android handle/guest pointer to it.
     private readonly bool _nativeBuffersRequested;
     private const uint PresentLayout = 1000001002, NativeBufferType = 1000010000,
@@ -15,10 +15,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static ReadOnlySpan<byte> AndroidNativeBufferName => "VK_ANDROID_native_buffer\0"u8;
     private static ReadOnlySpan<byte> ExternalMemoryHostName => "VK_EXT_external_memory_host\0"u8;
 
-    private sealed class ImportedImage(SharedGpuPrimeLease lease, ulong memory)
+    private sealed class ImportedImage(SharedGpuPrimeLease lease, ulong memory, ulong linearImage = 0, ulong renderMemory = 0, ulong renderSize = 0, ulong copyPool = 0, nint copyCommand = 0)
     {
         internal readonly SharedGpuPrimeLease Lease = lease;
         internal readonly ulong Memory = memory;
+        internal readonly ulong LinearImage = linearImage, RenderMemory = renderMemory, RenderSize = renderSize, CopyPool = copyPool;
+        internal readonly nint CopyCommand = copyCommand;
+        internal bool RenderTarget => LinearImage != 0;
         internal bool Acquired;
         internal ulong Epoch;
     }
@@ -73,7 +76,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return alignment;
     }
 
-    private static bool NativeBufferFormat(nint query, nint physical, uint usage)
+    private static bool NativeBufferFormat(nint query, nint physical, uint usage, uint width = 1, uint height = 1)
     {
         if (query == 0 || (usage & TransferDestination) == 0 || (usage & ~(TransferSource | TransferDestination)) != 0)
             return false;
@@ -90,7 +93,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         // Importable, not dedicated-only; handle type compatible.
         return (U32(externalProps, 16) & 5u) == 4u && (U32(externalProps, 24) & ForeignHostMemory) != 0 &&
-            U32(props, 16) != 0 && U32(props, 20) != 0 && (U32(props, 36) & 1) != 0;
+            U32(props, 16) >= width && U32(props, 20) >= height && (U32(props, 36) & 1) != 0;
     }
 
     private int EnumerateNativeBufferExtension(Session s, FiberTask task, nint physical, ulong countAddress, ulong output)
@@ -121,13 +124,23 @@ internal sealed unsafe partial class DirectVulkanDevice
         return name.SequenceEqual(AndroidNativeBufferName) ? NativeBufferCapability(s, physical) : 0;
     }
 
+    private static bool NativeSwapchainUsage(Device d, uint usage, uint width = 1, uint height = 1)
+    {
+        if ((usage & ColorAttachment) == 0)
+            return NativeBufferFormat(d.NativeImageFormatQuery, d.Physical, usage, width, height);
+        if ((d.QueueFlags & 1) == 0 || (usage & ~(ColorAttachment | TransferSource | TransferDestination)) != 0)
+            return false;
+        Span<byte> properties = stackalloc byte[32];
+        return NativeBufferFormat(d.NativeImageFormatQuery, d.Physical, TransferSource | TransferDestination, width, height) &&
+            ImageFormat(d.ImageFormatQuery, d.Physical, usage | TransferSource, 0, properties) == Success &&
+            U32(properties, 0) >= width && U32(properties, 4) >= height;
+    }
+
     private static int GrallocUsage(Device d, FiberTask task, ReadOnlySpan<ulong> f, bool usage2)
     {
         if (d.NativeBufferAlignment == 0) return FeatureNotPresent;
         if (d.Lost) return DeviceLost;
-        if ((uint)f[2] != Rgba8 || ((uint)f[3] & TransferDestination) == 0 ||
-            ((uint)f[3] & ~(TransferSource | TransferDestination)) != 0 || usage2 && (uint)f[4] != 0 ||
-            !NativeBufferFormat(d.NativeImageFormatQuery, d.Physical, (uint)f[3]))
+        if ((uint)f[2] != Rgba8 || usage2 && (uint)f[4] != 0 || !NativeSwapchainUsage(d, (uint)f[3]))
             return FormatNotSupported;
         // Android gralloc0 HW_RENDER/HW_TEXTURE map to the corresponding
         // GPU_RENDER_TARGET/GPU_TEXTURE gralloc1 usage bits.
@@ -144,13 +157,21 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (U32(b, 0) != 14 || U32(b, 16) != 0 || U32(b, 20) != Image2D || U32(b, 24) != Rgba8 ||
             width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(b, 36) != 1 ||
             U32(b, 40) != 1 || U32(b, 44) != 1 || U32(b, 48) != 1 || U32(b, 52) > 1 ||
-            (usage & TransferDestination) == 0 || (usage & ~(TransferDestination | TransferSource)) != 0 ||
             U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined) return FormatNotSupported;
-        if (!NativeBufferFormat(Proc(s.Instance, "vkGetPhysicalDeviceImageFormatProperties2\0"u8), d.Physical, usage))
-            return FormatNotSupported;
+        bool render = (usage & ColorAttachment) != 0;
+        if (!NativeSwapchainUsage(d, usage, width, height) || render && U32(b, 52) != 0) return FormatNotSupported;
+        uint linearUsage = render ? TransferSource | TransferDestination : usage;
         Span<byte> anb = stackalloc byte[40], handle = stackalloc byte[48];
         Read(task, U64(b, 8), anb);
         if (U32(anb, 0) != NativeBufferType || (U32(anb, 32) & 0x4000u) != 0) return InitializationFailed;
+        if (render)
+        {
+            Span<byte> modern = stackalloc byte[56]; Read(task, U64(b, 8), modern);
+            // GPU texture consumption/render target only. Protected and
+            // arbitrary producer flags are not in this profile.
+            if ((U64(modern, 40) & ~0x100UL) != 0 || (U64(modern, 48) & ~0x200UL) != 0)
+                return FeatureNotPresent;
+        }
         // Android 13 stock CreateSwapchainKHR always appends this struct,
         // even for ordinary (not shared/persistent) swapchain images.
         if (U64(anb, 8) != 0)
@@ -176,7 +197,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         try { lease = SharedGpuPrime.AcquireDirect(file, size, d.NativeBufferAlignment); }
         finally { file.Close(); }
         if (lease == null) return InvalidExternalHandle;
-        ulong native = 0, memory = 0;
+        ulong native = 0, memory = 0, optimal = 0, optimalMemory = 0, optimalSize = 0, copyPool = 0;
+        nint copyCommand = 0;
         bool saved = false;
         try
         {
@@ -184,7 +206,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             InitHeader(external, 1000072001); Put32(external, 16, ForeignHostMemory);
             InitHeader(b, 14); Put32(b, 20, Image2D); Put32(b, 24, Rgba8);
             Put32(b, 28, width); Put32(b, 32, height); Put32(b, 36, 1);
-            Put32(b, 40, 1); Put32(b, 44, 1); Put32(b, 48, 1); Put32(b, 52, 1); Put32(b, 56, usage);
+            Put32(b, 40, 1); Put32(b, 44, 1); Put32(b, 48, 1); Put32(b, 52, 1); Put32(b, 56, linearUsage);
             int rc;
             fixed (byte* ptr = b, ext = external)
             {
@@ -222,13 +244,41 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (rc != Success || memory == 0) return rc == Success ? InitializationFailed : rc;
             rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindImage)(d.Handle, native, memory, 0);
             if (rc != Success) return rc;
-            req.TypeBits &= allowed; // report actual imported-compatible requirements; image is already bound
-            d.Images.Add(token, new Image(native, width, height, usage, 1, req, 1, Rgba8)
+            req.TypeBits &= allowed; // image is already bound
+            if (render)
             {
-                Imported = new ImportedImage(lease, memory)
+                InitHeader(b, 14); Put32(b, 20, Image2D); Put32(b, 24, Rgba8);
+                Put32(b, 28, width); Put32(b, 32, height); Put32(b, 36, 1);
+                Put32(b, 40, 1); Put32(b, 44, 1); Put32(b, 48, 1); Put32(b, 56, usage | TransferSource);
+                fixed (byte* p = b)
+                    rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.CreateImage)(d.Handle, p, null, &optimal);
+                if (rc != Success || optimal == 0) return rc == Success ? InitializationFailed : rc;
+                req = default;
+                ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)d.ImageRequirements)(d.Handle, optimal, &req);
+                optimalSize = req.Size;
+                if (optimalSize == 0 || optimalSize > MaxAllocationBytes || !IsPowerOfTwo(req.Alignment) ||
+                    optimalSize > MaxDeviceMemoryBytes - d.MemoryBytes - size ||
+                    optimalSize > MaxContainerMemoryBytes - _liveMemoryBytes - size) return OutOfDeviceMemory;
+                type = 0;
+                while (type < d.MemoryTypes.Length && ((req.TypeBits & (1u << (int)type)) == 0 ||
+                    (d.MemoryTypes[type].Flags & 1) == 0 || (d.MemoryTypes[type].Flags & ~0xfu) != 0)) type++;
+                if (type == d.MemoryTypes.Length) return FeatureNotPresent;
+                InitHeader(allocation, 5); Put64(allocation, 16, optimalSize); Put32(allocation, 24, type);
+                fixed (byte* p = allocation)
+                    rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.AllocateMemory)(d.Handle, p, null, &optimalMemory);
+                if (rc != Success || optimalMemory == 0) return rc == Success ? InitializationFailed : rc;
+                rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindImage)(d.Handle, optimal, optimalMemory, 0);
+                if (rc != Success) return rc;
+                rc = RecordNativeReleaseCopy(d, optimal, native, width, height, out copyPool, out copyCommand);
+                if (rc != Success) return rc;
+                req.TypeBits = 1u << (int)type;
+            }
+            d.Images.Add(token, new Image(render ? optimal : native, width, height, usage, render ? 0u : 1u, req, 1, Rgba8)
+            {
+                Imported = new ImportedImage(lease, memory, render ? native : 0, optimalMemory, optimalSize, copyPool, copyCommand)
             });
             WriteToken(task, output, token);
-            d.MemoryBytes += size; _liveMemoryBytes += size;
+            d.MemoryBytes += size + optimalSize; _liveMemoryBytes += size + optimalSize;
             saved = true;
             return Success;
         }
@@ -237,11 +287,61 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!saved)
             {
                 d.Images.Remove(token);
+                if (copyPool != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyPool)(d.Handle, copyPool, null);
+                if (optimal != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, optimal, null);
+                if (optimalMemory != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, optimalMemory, null);
                 if (native != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, native, null);
                 if (memory != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, memory, null);
                 lease.Dispose();
             }
         }
+    }
+
+    // Reusable, private command buffer. The consumer only reads the PGR1
+    // allocation; the optimal render image is preserved across acquisitions.
+    // Full-frame copy discards the old linear contents; no CPU relay.
+    private static int RecordNativeReleaseCopy(Device d, ulong optimal, ulong linear, uint width, uint height,
+        out ulong pool, out nint command)
+    {
+        pool = 0; command = 0;
+        var poolInfo = new CommandPoolInfo { SType = 39, Family = d.QueueFamily };
+        ulong p = 0;
+        int rc = ((delegate* unmanaged<nint, CommandPoolInfo*, void*, ulong*, int>)d.CreatePool)(d.Handle, &poolInfo, null, &p);
+        pool = p;
+        if (rc != Success || p == 0) return rc == Success ? InitializationFailed : rc;
+        var allocate = new CommandAllocateInfo { SType = 40, Pool = p, Count = 1 };
+        nint c = 0;
+        rc = ((delegate* unmanaged<nint, CommandAllocateInfo*, nint*, int>)d.AllocateCommands)(d.Handle, &allocate, &c);
+        if (rc != Success || c == 0) return rc == Success ? InitializationFailed : rc;
+        var begin = new CommandBeginInfo { SType = 42 };
+        rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(c, &begin);
+        if (rc != Success) return rc;
+        NativeCopyBarrier(d, c, optimal, ColorLayout, TransferSrcLayout, 0x10000, TransferStage, 0x10000, TransferReadAccess);
+        NativeCopyBarrier(d, c, linear, Undefined, TransferDstLayout, TopStage, TransferStage, 0, TransferWriteAccess);
+        Span<byte> region = stackalloc byte[68]; region.Clear();
+        Put32(region, 0, 1); Put32(region, 12, 1); Put32(region, 28, 1); Put32(region, 40, 1);
+        Put32(region, 56, width); Put32(region, 60, height); Put32(region, 64, 1);
+        fixed (byte* r = region)
+            ((delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, void*, void>)d.CopyImageRegion)
+                (c, optimal, TransferSrcLayout, linear, TransferDstLayout, 1, r);
+        NativeCopyBarrier(d, c, linear, TransferDstLayout, 1, TransferStage, HostStage, TransferWriteAccess, HostReadAccess);
+        NativeCopyBarrier(d, c, optimal, TransferSrcLayout, ColorLayout, TransferStage, ColorStage, TransferReadAccess, ColorWrite | 0x80u);
+        rc = ((delegate* unmanaged<nint, int>)d.EndCommand)(c);
+        if (rc == Success) command = c;
+        return rc;
+    }
+
+    private static void NativeCopyBarrier(Device d, nint command, ulong image, uint old, uint next,
+        uint sourceStage, uint destinationStage, uint sourceAccess, uint destinationAccess)
+    {
+        Span<byte> b = stackalloc byte[72];
+        InitHeader(b, 45); Put32(b, 16, sourceAccess); Put32(b, 20, destinationAccess);
+        Put32(b, 24, old); Put32(b, 28, next);
+        Put32(b, 32, IgnoredFamily); Put32(b, 36, IgnoredFamily);
+        Put64(b, 40, image); ColorRange(b[48..]);
+        fixed (byte* ptr = b)
+            ((delegate* unmanaged<nint, uint, uint, uint, uint, void*, uint, void*, uint, void*, void>)d.Barrier)
+                (command, sourceStage, destinationStage, 0, 0, null, 0, null, 1, ptr);
     }
 
     private static int CompleteNativeBufferSubmit(Device d, SubmitInfo* submit, ulong fence)
@@ -317,7 +417,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         int rc;
         fixed (ulong* waits = handles)
         {
-            var submit = new SubmitInfo { SType = 4, WaitCount = count, WaitSemaphores = waits, WaitStages = stages };
+            nint command = imported.CopyCommand;
+            var submit = new SubmitInfo { SType = 4, WaitCount = count, WaitSemaphores = waits, WaitStages = stages,
+                Count = command == 0 ? 0u : 1u, Commands = &command };
             rc = CompleteNativeBufferSubmit(d, &submit, 0);
         }
         if (rc != Success) return rc;
@@ -336,9 +438,25 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> b, ReadOnlySpan<ulong> f)
     {
         uint old = U32(b, 24), next = U32(b, 28);
-        if (image.Imported is not { Acquired: true } || !WholeColorRange(b[48..]) ||
+        if (image.Imported is not { Acquired: true } imported || !WholeColorRange(b[48..]) ||
             !Header(b, 45) || U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily)
             return Poison(c);
+        if (imported.RenderTarget)
+        {
+            bool toPresent = next == PresentLayout;
+            uint other = toPresent ? old : next;
+            if (!LayoutAccess(other, out uint stage, out uint access, out uint usage) || other == Undefined ||
+                (image.Usage & usage) != usage ||
+                (toPresent ? (uint)f[2] != stage || (uint)f[3] != 0x2000 || U32(b, 16) != access || U32(b, 20) != 0 :
+                    (uint)f[2] != TopStage || (uint)f[3] != stage || U32(b, 16) != 0 || U32(b, 20) != access)) return Poison(c);
+            var renderUse = UseImage(c, image, token, old);
+            if (renderUse == null || toPresent && !renderUse.Defined) return Poison(c);
+            NativeCopyBarrier(d, c.Handle, image.Handle, toPresent ? other : ColorLayout, toPresent ? ColorLayout : other,
+                toPresent ? stage : ColorStage, toPresent ? ColorStage : stage,
+                toPresent ? access : ColorWrite, toPresent ? ColorWrite : access);
+            renderUse.Layout = next; c.ImageOperations++;
+            return Success;
+        }
         bool release = old == TransferDstLayout && next == PresentLayout;
         bool acquire = old == PresentLayout && next == TransferDstLayout;
         if (!release && !acquire) return Poison(c);

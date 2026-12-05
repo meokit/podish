@@ -277,7 +277,8 @@ static int run_native_buffer(unsigned seed) {
               VK_SUCCESS &&
           consumer == 0x100 && producer == 0x200);
     CHECK(vkGetSwapchainGrallocUsageANDROID(device, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                            &gu) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+                                            &gu) == VK_SUCCESS &&
+          gu == 0x200);
     CHECK(vkGetSwapchainGrallocUsage2ANDROID(device, VK_FORMAT_R8G8B8A8_UNORM, usage, 1, &consumer, &producer) ==
           VK_ERROR_FORMAT_NOT_SUPPORTED);
     VkImageCreateInfo imageInfo = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,

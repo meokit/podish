@@ -3,6 +3,12 @@
 #include <hardware/gralloc.h>
 #include <poll.h>
 #include <sys/mman.h>
+#ifdef PODISH_VK_STOCK_COLOR_BUFFER
+#include "android-stock-native-color-draw.h"
+#ifdef PODISH_VK_STOCK_PRESENT
+#include "wayland.h"
+#endif
+#endif
 static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) {
     CHECK(open("/dev/podish-vulkan", 2) < 0 && open("/dev/dri/renderD129", 2) < 0);
     int shared = open("/dev/podish-gpu", 2);
@@ -128,6 +134,75 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
         for (unsigned x = 0; x < 32; ++x)
             CHECK(*(const uint32_t*)((const unsigned char*)mapped + y * stride * 4 + x * 4) == 0xffff00ffu);
     CHECK(munmap(mapped, (size_t)handle->data[8]) == 0);
+#ifdef PODISH_VK_STOCK_COLOR_BUFFER
+    // Actual allocator handles, two color attachments, three frames. Reuse
+    // buffer 0 after its real retire fence; LOAD from PRESENT must preserve.
+    buffer_handle_t colorHandles[2] = {NULL, NULL};
+    VkImage colorImages[2] = {0, 0};
+    int strides[2] = {0, 0};
+    for (unsigned k = 0; k < 2; ++k) {
+        CHECK(allocator->alloc(allocator, 32, 32, HAL_PIXEL_FORMAT_RGBA_8888, GRALLOC_USAGE_HW_RENDER, &colorHandles[k],
+                               &strides[k]) == 0);
+        native.handle = colorHandles[k];
+        native.stride = strides[k];
+        ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        CHECK(create(device, &ci, NULL, &colorImages[k]) == VK_SUCCESS);
+    }
+    int retire[2] = {-1, -1};
+#ifdef PODISH_VK_STOCK_PRESENT
+    CHECK(podish_wayland_ready() && podish_wayland_has_dmabuf());
+#endif
+    for (unsigned frame = 0; frame < 3; ++frame) {
+        unsigned k = frame % 2;
+        if (retire[k] >= 0) {
+            struct pollfd retired = {retire[k], POLLIN, 0};
+            CHECK(poll(&retired, 1, 5000) == 1 && (retired.revents & POLLIN));
+        }
+        CHECK(acquire(device, colorImages[k], retire[k], 0, 0) == VK_SUCCESS);
+        retire[k] = -1;
+        CHECK(stock_native_draw(loader, device, queue, pool, colorImages[k], frame == 2, frame == 1) == 0);
+        int releaseFd = -1;
+        CHECK(release(queue, 0, NULL, colorImages[k], &releaseFd) == VK_SUCCESS && releaseFd >= 0);
+        struct pollfd ready = {releaseFd, POLLIN, 0};
+        CHECK(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));
+#ifdef PODISH_VK_STOCK_PRESENT
+        retire[k] =
+            podish_wayland_present_dmabuf(colorHandles[k]->data[0], 32, 32, strides[k] * 4, 0, 0x34324241, releaseFd);
+        CHECK(retire[k] >= 0);
+        close(releaseFd);
+#else
+        // Test-only observation; no presentation relay.
+        const unsigned char* bytes =
+            mmap(NULL, colorHandles[k]->data[8], PROT_READ, MAP_SHARED, colorHandles[k]->data[0], 0);
+        CHECK(bytes != MAP_FAILED);
+        unsigned red = 0;
+        uint32_t background = frame == 1 ? 0xff00ff00u : 0xffff0000u;
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x) {
+                uint32_t px = *(const uint32_t*)(bytes + y * strides[k] * 4 + x * 4);
+                CHECK(px == 0xff0000ffu || px == background);
+                red += px == 0xff0000ffu;
+            }
+        CHECK(red == 288 && munmap((void*)bytes, colorHandles[k]->data[8]) == 0);
+        retire[k] = releaseFd;
+#endif
+    }
+#ifdef PODISH_VK_STOCK_PRESENT
+    struct pollfd retired = {retire[1], POLLIN, 0};
+    CHECK(poll(&retired, 1, 5000) == 1 && (retired.revents & POLLIN));
+    podish_wayland_close();
+    line("PASS: stock public Vulkan render into private optimal image -> GPU release copy -> three Wayland frames, "
+         "retirement/reacquire");
+#else
+    line("PASS: stock color attachment GPU triangle, 288 red/736 blue or green, preserved LOAD after reacquire");
+#endif
+    for (unsigned k = 0; k < 2; ++k) {
+        if (retire[k] >= 0)
+            close(retire[k]);
+        destroy(device, colorImages[k], NULL);
+        CHECK(allocator->free(allocator, colorHandles[k]) == 0);
+    }
+#endif
     vkDestroyCommandPool(device, pool, NULL);
     destroy(device, image, NULL);
     CHECK(allocator->free(allocator, handle) == 0);
