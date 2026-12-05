@@ -213,3 +213,27 @@ Pure tests cover unaligned offsets, fourth partial chunk, area/range
 bounds and overflow; an engine test confirms full-page permission
 preflight does not alter existing bytes. Normal native/SMP GPU
 regressions exercise the changed synchronous map/submit paths.
+
+### Implemented fourth slice: bounded real cardinality/size verification
+
+The shared Bionic token/stock-loader probe is explicitly selected by
+`PODISH_VK_LIMITS_PROBE=1`. It does not change the runtime limits.
+On KosmicKrisp it allocates 64 actual native allocations of 16 KiB
+(total 1 MiB), frees/reallocates alternating entries and frees all.
+It allocates an actual 32 MiB native allocation, maps two nonzero-offset
+head/tail windows of 516 KiB each, writes/flushes/unmaps and remaps to
+verify every word. Two actual 32 MiB allocations fill the existing
+64 MiB device budget; another otherwise legal 16 KiB request returns
+OUT_OF_DEVICE_MEMORY, and succeeds after one allocation is released.
+
+The GPU transfer test copies 768 KiB + 24 bytes between two actual
+mapped native buffers with unequal 12/20-byte source/destination
+offsets. This crosses four 256 KiB staging chunks. Every output
+word and both untouched destination guards are checked. All memory
+is released before the existing promoted GPU tests. The measured
+host has 64 GiB RAM and sufficient free pages for this bounded
+opt-in run. No 1 GiB allocation, high-pressure stress, or new
+advertised limit is attempted. The current native memory type is
+host-visible/coherent (flags 0xf); explicit coherent flush is tested,
+but noncoherent native memory cannot be tested on this host. The
+existing noncoherent atom/range semantics remain in place.

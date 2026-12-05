@@ -1,3 +1,6 @@
+#ifdef PODISH_VK_LIMITS_PROBE
+#include "memory-limits-probe.h"
+#endif
 // Valid Vulkan 1.0 transfer program using only public entrypoints of the
 // unmodified Android loader. The loader itself owns dispatch-word setup.
 #ifdef PODISH_VK_STOCK_DRAW
@@ -117,6 +120,9 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(vkGetDeviceProcAddr(device, "vkCmdFillBuffer") && vkGetDeviceProcAddr(device, "vkQueueSubmit"));
     VkPhysicalDeviceMemoryProperties mp = {0};
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+#ifdef PODISH_VK_LIMITS_PROBE
+    CHECK(memory_limits_probe(loader, physical, device, queue, family) == 0);
+#endif
     VkBuffer buffers[2] = {0};
     VkDeviceMemory memory[2] = {0};
     VkMemoryPropertyFlags flags[2] = {0};
