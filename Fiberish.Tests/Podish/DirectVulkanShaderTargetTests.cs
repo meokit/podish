@@ -10,6 +10,31 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsCombinedAndSeparateSampling()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("SampleTextureShaderFixtures")!);
+        var modules = Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};");
+        Assert.Equal(2, modules.Count);
+        foreach (Match module in modules)
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false,
+                ShaderTarget.Vulkan10, false, out var shader));
+            Assert.Equal(16u, shader!.Stage);
+            var texture = Assert.Single(shader.Samples);
+            Assert.Equal(new DirectVulkanShaderValidator.DescriptorAddress(0, 3, 0), texture.Image);
+            if (module.Groups[1].Value == "sample_separate_frag")
+                Assert.Equal(new DirectVulkanShaderValidator.DescriptorAddress(0, 7, 0), texture.Sampler);
+            else Assert.Null(texture.Sampler);
+        }
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsOnlyStaticallyAccessedArrayElements()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

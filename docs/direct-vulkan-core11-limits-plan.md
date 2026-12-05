@@ -408,3 +408,35 @@ in the regression suite. The 1024-slot mandatory numerical minimum
 is exercised, not a claim of full Vulkan 1.1 descriptor semantics:
 the binding count, supported descriptor types, stages, resource
 interfaces, indexing and mutation domain remain restricted.
+
+### Sampled texture consumption: first native slice
+
+Fragment shaders may use ordinary float, non-depth, non-arrayed,
+single-sample 2D sampled images. After official Vulkan SPIRV-Tools
+validation, the profile checks the direct UniformConstant descriptor
+load, optional `OpSampledImage` pairing, and `OpImageSampleImplicitLod`
+with a float2 coordinate. Opaque values cannot escape the bounded
+SSA chain. Combined samplers and separate image/sampler descriptors
+are reflected by exact set/binding identities; no descriptor array
+or other image operation is accepted in this slice.
+
+The graphics pipeline validates all reflected bindings and actual
+native sampled-format capability. Draw recording checks a bound
+owned optimal RGBA8 image, 2D single-layer view, initialized content
+and SHADER_READ_ONLY layout. It resolves the actual descriptor
+sampler and requires normalized noncomparison nearest sampling.
+The image is tracked in the same ImageUse list as uploads and
+attachment writes, and view/sampler graphics references are retained.
+An active attachment cannot satisfy the sampled-image layout contract.
+Recording invalidation on descriptor updates and existing synchronous
+GPU completion/owner-gate rules remain authoritative; descriptor
+graphics are not admitted to deferred transfer submission.
+
+Two real Bionic Vulkan 1.0 modules sample an uploaded 2×2 RGBA8
+texture by fragment coordinate. The GPU performs buffer update,
+buffer-to-image copy, transfer-to-fragment transition, and draw.
+Each readback checks all four quadrant colors at their exact pixel
+positions, 288 covered pixels and 736 untouched blue pixels; one
+uses a combined sampler and one separate bindings. Linear filtering,
+mip/layer subresources, depth sampling, imported PGR1 and other
+formats are not part of this first slice.

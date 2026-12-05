@@ -110,7 +110,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong width = c.IndexType == 0 ? 2UL : 4UL;
         if (!TryResourceRange(d, c.BoundIndex, c.IndexOffset + (ulong)firstIndex * width, 3 * width,
                 IndexUsage, out _, out var read) || !RecordVertexRead(d, c, pipeline) ||
-            !RecordUniformRead(d, c, pipeline) || c.Transfers.Count >= MaxTransfers) return false;
+            !RecordGraphicsDescriptorReads(d, c, pipeline) || c.Transfers.Count >= MaxTransfers) return false;
         c.Indices = new(read, c.IndexType);
         c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
         return true;

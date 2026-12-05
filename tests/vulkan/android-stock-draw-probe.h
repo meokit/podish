@@ -2,6 +2,7 @@
 // in direct bridge fixtures because a stock loader may dereference invalid
 // dispatchable handles before reaching the HAL.
 #include "shaders/relaxed-block-spirv.h"
+#include "shaders/sample-texture-spirv.h"
 #include "shaders/triangle-spirv.h"
 #include <string.h>
 static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
@@ -39,6 +40,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdDraw);
     LOAD(vkCmdSetViewport);
     LOAD(vkCmdCopyImageToBuffer);
+    LOAD(vkCmdCopyBufferToImage);
+    LOAD(vkCmdUpdateBuffer);
+    LOAD(vkCreateSampler);
+    LOAD(vkDestroySampler);
     LOAD(vkQueueSubmit);
     LOAD(vkQueueWaitIdle);
     LOAD(vkMapMemory);
@@ -60,6 +65,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
+    const int sampled = viewportMode == 6 || viewportMode == 7;
+    const int separate = viewportMode == 7;
     const int negativeViewport = viewportMode == 1 || viewportMode == 2;
     VkImageLayout depthLayout = viewportMode == 3 ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
                                                   : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
@@ -190,6 +197,145 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
     VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
     VkPushConstantRange pushRange = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkImage texture = VK_NULL_HANDLE;
+    VkDeviceMemory textureMemory = VK_NULL_HANDLE;
+    VkImageView textureView = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    const uint32_t texels[4] = {0xff0000ff, 0xff00ff00, 0xff00ffff, 0xffff00ff};
+    if (sampled) {
+        VkImageCreateInfo ti = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                .imageType = VK_IMAGE_TYPE_2D,
+                                .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                .extent = {2, 2, 1},
+                                .mipLevels = 1,
+                                .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        CHECK(vkCreateImage(device, &ti, NULL, &texture) == VK_SUCCESS);
+        vkGetImageMemoryRequirements(device, texture, &req);
+        for (type = 0; type < mp.memoryTypeCount &&
+                       (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu));
+             ++type) {
+        }
+        CHECK(type < mp.memoryTypeCount);
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        CHECK(vkAllocateMemory(device, &ai, NULL, &textureMemory) == VK_SUCCESS);
+        CHECK(vkBindImageMemory(device, texture, textureMemory, 0) == VK_SUCCESS);
+        VkImageViewCreateInfo tv = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                    .image = texture,
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                    .format = ti.format,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        CHECK(vkCreateImageView(device, &tv, NULL, &textureView) == VK_SUCCESS);
+
+        VkBuffer upload;
+        VkDeviceMemory uploadMemory;
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                 .size = sizeof(texels),
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        CHECK(vkCreateBuffer(device, &bi, NULL, &upload) == VK_SUCCESS);
+        vkGetBufferMemoryRequirements(device, upload, &req);
+        for (type = 0; type < mp.memoryTypeCount &&
+                       (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu));
+             ++type) {
+        }
+        CHECK(type < mp.memoryTypeCount);
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        CHECK(vkAllocateMemory(device, &ai, NULL, &uploadMemory) == VK_SUCCESS);
+        CHECK(vkBindBufferMemory(device, upload, uploadMemory, 0) == VK_SUCCESS);
+        VkCommandBufferAllocateInfo ucai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+        VkCommandBufferBeginInfo ub = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VkCommandBuffer uc;
+        CHECK(vkAllocateCommandBuffers(device, &ucai, &uc) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(uc, &ub) == VK_SUCCESS);
+        vkCmdUpdateBuffer(uc, upload, 0, sizeof(texels), texels);
+        VkMemoryBarrier uploadBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+        vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &uploadBarrier,
+                             0, NULL, 0, NULL);
+        VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                   .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                   .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .image = texture,
+                                   .subresourceRange = tv.subresourceRange};
+        vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
+                             1, &ib);
+        VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {2, 2, 1}};
+        vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0,
+                             NULL, 1, &ib);
+        CHECK(vkEndCommandBuffer(uc) == VK_SUCCESS);
+        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &uc};
+        CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+        CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        vkFreeCommandBuffers(device, pool, 1, &uc);
+        vkDestroyBuffer(device, upload, NULL);
+        vkFreeMemory(device, uploadMemory, NULL);
+
+        VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                   .magFilter = VK_FILTER_NEAREST,
+                                   .minFilter = VK_FILTER_NEAREST,
+                                   .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                   .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .maxLod = 0};
+        CHECK(vkCreateSampler(device, &sci, NULL, &sampler) == VK_SUCCESS);
+        VkDescriptorSetLayoutBinding bindings[2] = {
+            {.binding = 3,
+             .descriptorType = separate ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+             .descriptorCount = 1,
+             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT},
+            {.binding = 7,
+             .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+             .descriptorCount = 1,
+             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT}};
+        VkDescriptorSetLayoutCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                              .bindingCount = separate ? 2 : 1,
+                                              .pBindings = bindings};
+        CHECK(vkCreateDescriptorSetLayout(device, &di, NULL, &setLayout) == VK_SUCCESS);
+        VkDescriptorPoolSize sizes[2] = {{bindings[0].descriptorType, 1}, {bindings[1].descriptorType, 1}};
+        VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                          .maxSets = 1,
+                                          .poolSizeCount = separate ? 2 : 1,
+                                          .pPoolSizes = sizes};
+        CHECK(vkCreateDescriptorPool(device, &dpi, NULL, &descriptorPool) == VK_SUCCESS);
+        VkDescriptorSetAllocateInfo dai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                           .descriptorPool = descriptorPool,
+                                           .descriptorSetCount = 1,
+                                           .pSetLayouts = &setLayout};
+        CHECK(vkAllocateDescriptorSets(device, &dai, &descriptorSet) == VK_SUCCESS);
+        VkDescriptorImageInfo images[2] = {
+            {separate ? VK_NULL_HANDLE : sampler, textureView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED}};
+        VkWriteDescriptorSet writes[2] = {{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                           .dstSet = descriptorSet,
+                                           .dstBinding = 3,
+                                           .descriptorCount = 1,
+                                           .descriptorType = bindings[0].descriptorType,
+                                           .pImageInfo = &images[0]},
+                                          {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                           .dstSet = descriptorSet,
+                                           .dstBinding = 7,
+                                           .descriptorCount = 1,
+                                           .descriptorType = bindings[1].descriptorType,
+                                           .pImageInfo = &images[1]}};
+        vkUpdateDescriptorSets(device, separate ? 2 : 1, writes, 0, NULL);
+        lci.setLayoutCount = 1;
+        lci.pSetLayouts = &setLayout;
+    }
+
     if (relaxed) {
         VkBufferCreateInfo bi = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 16, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
@@ -287,6 +433,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.codeSize = relaxed ? sizeof(relaxed_frag) : sizeof(triangle_frag);
     sm.pCode = relaxed ? relaxed_frag : triangle_frag;
+    if (sampled) {
+        sm.codeSize = separate ? sizeof(sample_separate_frag) : sizeof(sample_combined_frag);
+        sm.pCode = separate ? sample_separate_frag : sample_combined_frag;
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
                                 .depthFailOp = VK_STENCIL_OP_KEEP,
@@ -418,6 +568,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, passNumber ? checkPipeline : pipeline);
         if (viewportMode == 2)
             vkCmdSetViewport(cmd, 0, 1, &viewport);
+        if (sampled)
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
         if (relaxed) {
             const float tint[4] = {1, 1, 1, 1}; // alpha at 0, vec3 at 4
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
@@ -453,17 +605,30 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         unsigned red = 0, topRed = 0;
         const uint32_t* pixels = map;
-        for (unsigned i = 0; i < side * side; ++i) {
-            CHECK(pixels[i] == 0xff0000ffu || pixels[i] == 0xffff0000u);
-            red += pixels[i] == 0xff0000ffu;
-            if (i < side * side / 2)
-                topRed += pixels[i] == 0xff0000ffu;
-        }
-        unsigned expected = viewportMode == 4 && passNumber == 1 ? 0 : 288u * (side / 32u) * (side / 32u);
-        CHECK(red == expected && pixels[0] == 0xffff0000u);
-        if (expected) {
-            CHECK(pixels[(side / 2) * side + side / 2] == 0xff0000ffu);
-            CHECK(negativeViewport ? topRed < red / 2 : topRed > red / 2);
+        if (sampled) {
+            unsigned counts[4] = {0};
+            for (unsigned i = 0; i < side * side; ++i) {
+                if (pixels[i] == 0xffff0000u)
+                    continue;
+                unsigned quadrant = (i / side >= side / 2 ? 2 : 0) + (i % side >= side / 2 ? 1 : 0);
+                CHECK(pixels[i] == texels[quadrant]);
+                counts[quadrant]++;
+                red++;
+            }
+            CHECK(red == 288 && counts[0] && counts[1] && counts[2] && counts[3] && pixels[0] == 0xffff0000u);
+        } else {
+            for (unsigned i = 0; i < side * side; ++i) {
+                CHECK(pixels[i] == 0xff0000ffu || pixels[i] == 0xffff0000u);
+                red += pixels[i] == 0xff0000ffu;
+                if (i < side * side / 2)
+                    topRed += pixels[i] == 0xff0000ffu;
+            }
+            unsigned expected = viewportMode == 4 && passNumber == 1 ? 0 : 288u * (side / 32u) * (side / 32u);
+            CHECK(red == expected && pixels[0] == 0xffff0000u);
+            if (expected) {
+                CHECK(pixels[(side / 2) * side + side / 2] == 0xff0000ffu);
+                CHECK(negativeViewport ? topRed < red / 2 : topRed > red / 2);
+            }
         }
         vkUnmapMemory(device, memory);
         vkFreeCommandBuffers(device, pool, 1, &cmd);
@@ -472,6 +637,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkDestroyPipeline(device, checkPipeline, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
+    if (sampled) {
+        vkDestroyDescriptorPool(device, descriptorPool, NULL);
+        vkDestroyDescriptorSetLayout(device, setLayout, NULL);
+        vkDestroySampler(device, sampler, NULL);
+        vkDestroyImageView(device, textureView, NULL);
+        vkDestroyImage(device, texture, NULL);
+        vkFreeMemory(device, textureMemory, NULL);
+    }
     if (relaxed) {
         vkDestroyDescriptorPool(device, descriptorPool, NULL);
         vkDestroyDescriptorSetLayout(device, setLayout, NULL);
@@ -498,6 +671,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (sampled)
+        line(separate ? "PASS: native separate 2D sampled image/sampler, uploaded four texels, 288 sampled pixels all "
+                        "quadrants"
+                      : "PASS: native combined sampler2D, uploaded four texels, 288 sampled pixels all quadrants");
     else if (relaxed)
         line("PASS: relaxed native uniform and push constant vec3 at byte 4, 288 red pixels");
     else if (side == 2048)

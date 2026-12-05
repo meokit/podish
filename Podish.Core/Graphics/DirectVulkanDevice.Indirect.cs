@@ -46,7 +46,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         // execution. Indexed indirect has firstIndex=0; validate actual
         // index contents and indirect payload at submit, not recording.
         if (!(indexed ? RecordIndexedResources(d, c, pipeline, 0) :
-                RecordVertexRead(d, c, pipeline) && RecordUniformRead(d, c, pipeline)) ||
+                RecordVertexRead(d, c, pipeline) && RecordGraphicsDescriptorReads(d, c, pipeline)) ||
             !RecordIndirectRange(d, c, token, offset, indexed ? IndirectKind.Indexed : IndirectKind.Draw, out var buffer))
             return Poison(c);
         // A legal one-draw stride is ignored by Vulkan. Normalize to the

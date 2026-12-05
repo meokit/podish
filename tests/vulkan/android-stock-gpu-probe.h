@@ -641,6 +641,8 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 3, 32) == 0);
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 4, 32) == 0);
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 5, 32) == 0);
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 6, 32) == 0);
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 7, 32) == 0);
 #endif
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED

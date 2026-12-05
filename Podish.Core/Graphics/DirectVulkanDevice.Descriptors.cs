@@ -596,7 +596,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return TryResourceRange(d, reference.A, reference.Offset, requirement.MinimumBytes, 16, out _, out read);
     }
 
-    private static bool RecordUniformRead(Device d, CommandBuffer c, GraphicsObject pipeline)
+    private static bool RecordGraphicsDescriptorReads(Device d, CommandBuffer c, GraphicsObject pipeline)
     {
         if (c.Transfers.Count + pipeline.Uniforms.Length > MaxTransfers) return false;
         foreach (var requirement in pipeline.Uniforms)
@@ -605,6 +605,35 @@ internal sealed unsafe partial class DirectVulkanDevice
             // CPU-supplied read-only data; reject overlap with GPU writes.
             c.ShaderReads.Add(read);
             c.Transfers.Add(new Transfer(read, null));
+        }
+        return RecordTextureReads(d, c, pipeline);
+    }
+
+    private static bool RecordTextureReads(Device d, CommandBuffer c, GraphicsObject pipeline)
+    {
+        foreach (var texture in pipeline.TextureSamples)
+        {
+            if (!TryBoundDescriptor(d, c, pipeline, false, texture.Image, 1,
+                    texture.Sampler.HasValue ? 2u : 1u, out var imageRef)) return false;
+            ulong samplerToken = imageRef.B;
+            if (texture.Sampler is { } samplerAddress)
+            {
+                if (!TryBoundDescriptor(d, c, pipeline, false, samplerAddress, 1, 0, out var samplerRef)) return false;
+                samplerToken = samplerRef.A;
+            }
+            if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var sampler) || !sampler.SampleNearest ||
+                !GetGraphics(d, imageRef.A, GraphicsKind.View, out var view) || view.ViewType != 1 ||
+                (view.ViewUsage & SampledImage) == 0 || !d.Images.TryGetValue(view.ParentA, out var image) ||
+                image.MemoryToken == 0 || image.Imported != null || image.Format != Rgba8 || image.Tiling != 0 ||
+                image.Samples != 1 || image.Layers != 1 || (d.OptimalFormatFeatures & 1u) == 0)
+                return false;
+            // ImageUse shares the same tracked whole-image layout/content
+            // as uploads and attachment writes. A current attachment is in
+            // Color/Depth layout, so it cannot be sampled through this path.
+            var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout);
+            if (use == null || !use.Defined || ReferenceEquals(c.ActiveImage, use) ||
+                ReferenceEquals(c.Rendering?.ColorResolve, use)) return false;
+            UseGraphics(c, imageRef.A); UseGraphics(c, samplerToken);
         }
         return true;
     }

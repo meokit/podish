@@ -22,7 +22,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal readonly record struct UniformRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, bool RobustEligible);
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, bool VertexInput, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
+    internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, bool VertexInput, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
 
     private readonly nint _library, _context10, _context11, _relaxedLayoutOptions;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic, _destroyOptions;
@@ -190,7 +191,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     // and Vulkan environment validation. Unknown features fail closed.
     private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic, bool storage16, bool relaxedLayout, bool drawParameters)
     {
-        private const uint Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12;
+        private const uint UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12;
         private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61, StorageBuffer16BitCapability = 4433, DrawParametersCapability = 4427;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
@@ -208,6 +209,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             Function = 54, FunctionEnd = 56, FunctionCall = 57, Variable = 59, Load = 61, Store = 62,
             AccessChain = 65, InBoundsAccessChain = 66, PtrAccessChain = 67, InBoundsPtrAccessChain = 70,
             VectorExtractDynamic = 77, VectorInsertDynamic = 78,
+            SampledImage = 86, ImageSampleImplicitLod = 87,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
             ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246, GroupNonUniformElect = 333
@@ -230,6 +232,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly Dictionary<(uint Type, uint Member), uint> _offsets = [];
         private readonly Dictionary<uint, (uint Root, uint Element, uint Block, uint Member, bool Writable, uint MemberType)> _resourcePointers = [];
         private readonly Dictionary<(uint Root, uint Element, uint Member), uint> _resourceAccesses = [];
+        private readonly Dictionary<uint, uint> _imageLoads = [];
+        private readonly Dictionary<uint, (uint Image, uint Sampler)> _sampledValues = [];
+        private readonly HashSet<(uint Image, uint Sampler)> _samples = [];
         private uint _model = None, _entryId;
         private byte[]? _entry;
         private uint[]? _interface;
@@ -237,7 +242,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private bool _originUpperLeft, _localSizeOne, _insideFunction;
         private int _instructions;
 
-        private bool Storage(uint value) => value is Input or Uniform or Output or Private or Function or PushConstant || storageClass && value == StorageBuffer;
+        private bool Storage(uint value) => value is UniformConstant or Input or Uniform or Output or Private or Function or PushConstant || storageClass && value == StorageBuffer;
         private static bool Literal(ReadOnlySpan<uint> words, ReadOnlySpan<byte> expected) =>
             MemoryMarshal.AsBytes(words).StartsWith(expected) &&
             MemoryMarshal.AsBytes(words)[expected.Length..].IndexOfAnyExcept((byte)0) < 0;
@@ -329,6 +334,52 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             return true;
         }
 
+        private bool OpaqueType(uint id) => _types[id].Kind is Op.TypeImage or Op.TypeSampler or Op.TypeSampledImage;
+
+        // Only direct fragment loads from scalar descriptor variables,
+        // optional pairing of separate image/sampler, and normalized 2D
+        // implicit-LOD sampling. No opaque value may escape this SSA chain.
+        private bool SampleAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w,
+            ReadOnlySpan<ParsedOperand> operands)
+        {
+            bool opaqueResult = typeId != 0 && OpaqueType(typeId);
+            if (opaqueResult || op is Op.SampledImage or Op.ImageSampleImplicitLod)
+            {
+                if (_model != Fragment) return false;
+                switch (op)
+                {
+                    case Op.Load:
+                        if (!opaqueResult || w.Length != 4 || _variables[w[3]] is not { TypeId: not 0, Storage: UniformConstant } variable ||
+                            _types[variable.TypeId].A != typeId) return false;
+                        if (_types[typeId].Kind == Op.TypeSampledImage)
+                            _sampledValues.Add(resultId, (w[3], 0));
+                        else _imageLoads.Add(resultId, w[3]);
+                        return true;
+                    case Op.SampledImage:
+                        if (w.Length != 5 || _types[typeId].Kind != Op.TypeSampledImage ||
+                            !_imageLoads.TryGetValue(w[3], out uint image) || !_imageLoads.TryGetValue(w[4], out uint sampler) ||
+                            _types[_valueTypes[w[3]]].Kind != Op.TypeImage || _types[_valueTypes[w[4]]].Kind != Op.TypeSampler ||
+                            _types[typeId].A != _valueTypes[w[3]]) return false;
+                        _sampledValues.Add(resultId, (image, sampler));
+                        return true;
+                    case Op.ImageSampleImplicitLod:
+                        if (w.Length != 5 || !Float4(typeId) || !Float2(_valueTypes[w[4]]) ||
+                            !_sampledValues.TryGetValue(w[3], out var sample)) return false;
+                        _samples.Add(sample);
+                        return _samples.Count <= 8;
+                    default: return false;
+                }
+            }
+            foreach (var operand in operands)
+            {
+                if (operand.Kind != 1 || operand.WordCount != 1) continue;
+                uint id = w[operand.Offset];
+                if (_variables[id] is { TypeId: not 0, Storage: UniformConstant } ||
+                    OpaqueType(_valueTypes[id])) return false;
+            }
+            return true;
+        }
+
         private bool BoundedIndex(uint id, uint length)
         {
             if (_constants.TryGetValue(id, out uint value)) return value < length;
@@ -384,7 +435,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         internal bool Visit(ushort opcode, uint typeId, uint resultId, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
         {
             if (++_instructions > 4096 || (_insideFunction && (!PositionOnlyBlockAccess((Op)opcode, w, operands) ||
-                !UniformAccess((Op)opcode, typeId, resultId, w, operands) || !BoundedAggregateAccess((Op)opcode, w)))) return false;
+                !UniformAccess((Op)opcode, typeId, resultId, w, operands) || !SampleAccess((Op)opcode, typeId, resultId, w, operands) || !BoundedAggregateAccess((Op)opcode, w)))) return false;
             if (resultId != 0 && typeId != 0) _valueTypes[resultId] = typeId;
             if ((Op)opcode == Op.Load && w.Length == 4 && Int32(typeId) &&
                 _variables[w[3]].Storage == Input && _decorations.TryGetValue(w[3], out var builtin) && builtin.Kind == BuiltIn)
@@ -443,10 +494,20 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (w.Length > 18) return false;
                     _types[resultId] = new Type(Op.TypeStruct, 0, 0, w[2..].ToArray()); return true;
                 case Op.TypePointer:
-                    if (!Storage(w[2])) return false;
+                    if (!Storage(w[2]) || (w[2] == UniformConstant) != OpaqueType(w[3])) return false;
                     _types[resultId] = new Type(Op.TypePointer, w[3], w[2]); return true;
-                case Op.TypeImage: case Op.TypeSampler: case Op.TypeSampledImage: case Op.TypeRuntimeArray:
-                case Op.TypeOpaque: case Op.TypeForwardPointer: return false;
+                case Op.TypeImage:
+                    // float, 2D, non-depth, non-array, single sample,
+                    // sampled (not storage), Unknown image format.
+                    if (w.Length != 9 || !Float32(w[2]) || w[3] != 1 || w[4] != 0 ||
+                        w[5] != 0 || w[6] != 0 || w[7] != 1 || w[8] != 0) return false;
+                    _types[resultId] = new Type(Op.TypeImage, w[2], 0); return true;
+                case Op.TypeSampler:
+                    _types[resultId] = new Type(Op.TypeSampler, 0, 0); return true;
+                case Op.TypeSampledImage:
+                    if (_types[w[2]].Kind != Op.TypeImage) return false;
+                    _types[resultId] = new Type(Op.TypeSampledImage, w[2], 0); return true;
+                case Op.TypeRuntimeArray: case Op.TypeOpaque: case Op.TypeForwardPointer: return false;
                 case Op.Constant:
                     if (w.Length == 4 && Int32(typeId)) _constants[resultId] = w[3];
                     return true;
@@ -651,6 +712,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             int storage = 0, positions = 0, fragmentOutputs = 0, vertexInputs = 0, vertexBuiltins = 0;
             var uniforms = new List<UniformRequirement>();
             var storages = new List<StorageRequirement>();
+            var opaqueAddresses = new Dictionary<uint, DescriptorAddress>();
             var resources = new HashSet<DescriptorAddress>();
             var declaredBindings = new HashSet<(uint Set, uint Binding)>();
             bool storageWrites = false;
@@ -661,6 +723,17 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (variable.TypeId == 0) continue;
                 var pointer = _types[variable.TypeId];
                 if (pointer.Kind != Op.TypePointer || pointer.B != variable.Storage) return null;
+                if (variable.Storage == UniformConstant)
+                {
+                    if (_model != Fragment || !OpaqueType(pointer.A) ||
+                        !_descriptorSets.TryGetValue(id, out uint sampleSet) || sampleSet >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
+                        !_bindings.TryGetValue(id, out uint sampleBinding) || sampleBinding >= 32 ||
+                        declaredBindings.Count >= 8 || !declaredBindings.Add((sampleSet, sampleBinding))) return null;
+                    var address = new DescriptorAddress(sampleSet, sampleBinding, 0);
+                    if (resources.Count >= 8 || !resources.Add(address)) return null;
+                    opaqueAddresses.Add(id, address);
+                    continue;
+                }
                 if (DescriptorArray(_types[pointer.A], out _) && variable.Storage is not (Uniform or StorageBuffer)) return null;
                 int bytes = StorageBytes(pointer.A);
                 if (bytes == 0 || (storage += bytes) > 16 * 1024) return null;
@@ -778,13 +851,28 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     fragmentOutputs++;
                 }
             }
+            var samples = new List<SampleRequirement>();
+            var usedOpaque = new HashSet<uint>();
+            foreach (var sample in _samples)
+            {
+                if (!opaqueAddresses.TryGetValue(sample.Image, out var image)) return null;
+                usedOpaque.Add(sample.Image);
+                DescriptorAddress? sampler = null;
+                if (sample.Sampler != 0)
+                {
+                    if (!opaqueAddresses.TryGetValue(sample.Sampler, out var address)) return null;
+                    usedOpaque.Add(sample.Sampler); sampler = address;
+                }
+                samples.Add(new SampleRequirement(image, sampler));
+            }
+            if (usedOpaque.Count != opaqueAddresses.Count) return null;
             // At most one plain vec2 user vertex input at location zero, no
             // varyings or fragment depth/sample output. The attribute profile
             // has no builtin vertex/instance index (separate procedural profile).
             if (vertexInputs > 1 || vertexInputs != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs == 1 ||
                 _model == Compute && storageWrites
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), vertexInputs == 1, storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero) : null;
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), vertexInputs == 1, storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero) : null;
         }
     }
 }

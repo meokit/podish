@@ -79,8 +79,10 @@ internal sealed unsafe partial class DirectVulkanDevice
             F32(b, 64) < 0 || F32(b, 68) < F32(b, 64)) return InitializationFailed;
         // Anisotropy is disabled, normalize the ignored field.
         Put32(b, 52, 0x3f800000);
+        bool sampleNearest = U32(b, 20) == 0 && U32(b, 24) == 0 && U32(b, 56) == 0 &&
+            F32(b, 64) == 0 && (U32(b, 32) != 3 && U32(b, 36) != 3 && U32(b, 40) != 3 || (U32(b, 72) & 1) == 0);
         fixed (byte* pointer = b)
-            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Sampler, d.CreateSampler, pointer);
+            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Sampler, d.CreateSampler, pointer, sampleNearest: sampleNearest);
     }
 
     private static int GetCacheData(Device d, FiberTask task, ulong token, ulong sizeAddress, ulong output)
