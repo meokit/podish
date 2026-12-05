@@ -999,14 +999,18 @@ public partial class VMAManager
     }
 
     private static void VisitNativeMappedPages(Engine engine, ulong start, ulong end,
-        Action<X86Native.PageMapping64> visitor)
+        Action<X86Native.PageMapping64> visitor) =>
+        VisitNativeMappedPages(engine, start, end, visitor, static (page, callback) => callback(page));
+
+    private static void VisitNativeMappedPages<TState>(Engine engine, ulong start, ulong end,
+        TState state, Action<X86Native.PageMapping64, TState> visitor)
     {
         Span<X86Native.PageMapping64> buffer = stackalloc X86Native.PageMapping64[256];
         for (var cursor = start; cursor < end;)
         {
             var count = engine.CollectMappedPages(cursor, end - cursor, buffer);
             for (var i = 0; i < count; i++)
-                visitor(buffer[i]);
+                visitor(buffer[i], state);
             if (count < buffer.Length) break;
             cursor = buffer[count - 1].GuestPage + LinuxConstants.PageSize;
         }
@@ -3736,13 +3740,14 @@ public partial class VMAManager
 
         var startPage = captureStart & LinuxConstants.PageMask64;
         var endPageExclusive = (captureEnd + LinuxConstants.PageOffsetMask) & LinuxConstants.PageMask64;
-        VisitNativeMappedPages(engine, startPage, endPageExclusive, page =>
-        {
-            if (!engine.IsDirty(page.GuestPage)) return;
-            var pageIndex = vma.GetPageIndex(page.GuestPage);
-            mapping.MarkDirty(pageIndex);
-            inode.SetPageDirty(pageIndex);
-        });
+        VisitNativeMappedPages(engine, startPage, endPageExclusive, (engine, vma, mapping, inode),
+            static (page, state) =>
+            {
+                if (!state.engine.IsDirty(page.GuestPage)) return;
+                var pageIndex = state.vma.GetPageIndex(page.GuestPage);
+                state.mapping.MarkDirty(pageIndex);
+                state.inode.SetPageDirty(pageIndex);
+            });
     }
 
     public static void SyncVmArea(VmArea vma, Engine engine)
@@ -3783,10 +3788,12 @@ public partial class VMAManager
 
     public void CaptureDirtySharedPages(Engine engine, ulong rangeStart, ulong rangeEnd)
     {
-        if (rangeStart >= rangeEnd) return;
+        if (!TryGetVmAreaWindow(rangeStart, rangeEnd, out var startIndex, out var endIndex)) return;
 
-        VisitVmAreasInRange(rangeStart, rangeEnd,
-            vma => CaptureDirtySharedFilePages(vma, engine, rangeStart, rangeEnd));
+        // The dirty scan only marks pages; it does not modify VMA topology.
+        // Traverse the existing window directly rather than allocating closures.
+        for (var i = startIndex; i < endIndex; i++)
+            CaptureDirtySharedFilePages(_vmas[i], engine, rangeStart, rangeEnd);
     }
 
     public static void SyncVmArea(VmArea vma, Engine engine, ulong rangeStart, ulong rangeEnd)
