@@ -7,6 +7,14 @@ namespace Podish.Core.Graphics;
 // allocation and publish the identical snapshot before native submit.
 internal static class DirectVulkanVertexRange
 {
+    private const uint MaxOrdinaryDrawInstances = 16;
+
+    internal static bool InstanceRange(uint first, uint count, bool requiresInstanceZero) =>
+        count is > 0 and <= MaxOrdinaryDrawInstances &&
+        first < DirectVulkanPhysicalProfile.VertexElementsCap &&
+        count <= DirectVulkanPhysicalProfile.VertexElementsCap - first &&
+        (!requiresInstanceZero || count == 1 && first == 0);
+
     internal static bool TryIndexRange(ReadOnlySpan<byte> bytes, uint type, uint count,
         int vertexOffset, uint maxIndex, uint vertexLimit, out uint first, out uint last)
     {

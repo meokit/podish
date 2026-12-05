@@ -141,7 +141,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const uint MaxMultiviewDrawInstances = 16;
     private static bool ValidDrawInstances(Device d, GraphicsObject pipeline, uint instances, uint first)
     {
-        if (pipeline.ViewMask == 0) return instances == 1 && first == 0;
+        if (pipeline.ViewMask == 0)
+        {
+            // Attribute-driven ordinary instance fetch with core divisor 1.
+            // Keep procedural vertex array proofs and multiview separate.
+            if (pipeline.Vertex == null) return instances == 1 && first == 0;
+            return DirectVulkanVertexRange.InstanceRange(first, instances, pipeline.RequiresInstanceZero);
+        }
         return d.MultiviewEnabled && instances is > 0 and <= MaxMultiviewDrawInstances &&
             (ulong)first + instances - 1 <= d.MultiviewCapability.InstanceIndex &&
             (!pipeline.RequiresInstanceZero || instances == 1 && first == 0);

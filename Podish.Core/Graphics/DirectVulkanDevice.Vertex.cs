@@ -9,8 +9,11 @@ internal sealed unsafe partial class DirectVulkanDevice
 {
     private const uint VertexUsage = 128, IndexUsage = 64;
     private const int MaxIndexedDraws = 4;
-    private readonly record struct VertexBinding(uint Binding, uint Stride, uint FirstByte, uint EndByte, uint Alignment);
-    private sealed record VertexLayout(VertexBinding[] Bindings, uint AttributeCount);
+    private readonly record struct VertexBinding(uint Binding, uint Stride, uint FirstByte, uint EndByte, uint Alignment, uint Rate);
+    private sealed record VertexLayout(VertexBinding[] Bindings, uint AttributeCount)
+    {
+        internal bool HasInstanceRate => Bindings.Any(binding => binding.Rate == 1);
+    }
     private readonly record struct BoundVertexBuffer(ulong Token, ulong Offset);
     private readonly record struct VertexFetch(ResourceRange Range, uint Stride, uint Extent);
     private readonly record struct IndexRead(ResourceRange Range, uint Type, uint Count, int VertexOffset,
@@ -42,15 +45,15 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, U64(info, 24), binding[..((int)bindings * 12)]);
         Read(task, U64(info, 40), attribute[..((int)attributes * 16)]);
         Span<uint> strides = stackalloc uint[(int)DirectVulkanPhysicalProfile.VertexBindingCap];
-        Span<uint> first = stackalloc uint[strides.Length], end = stackalloc uint[strides.Length], align = stackalloc uint[strides.Length];
-        strides.Clear(); first.Fill(uint.MaxValue); end.Clear(); align.Clear();
+        Span<uint> first = stackalloc uint[strides.Length], end = stackalloc uint[strides.Length], align = stackalloc uint[strides.Length], rates = stackalloc uint[strides.Length];
+        strides.Clear(); first.Fill(uint.MaxValue); end.Clear(); align.Clear(); rates.Clear();
         for (int i = 0; i < bindings; i++)
         {
             var b = binding.Slice(i * 12, 12);
-            uint index = U32(b, 0), stride = U32(b, 4);
-            if (index >= d.Profile.VertexBindings || strides[(int)index] != 0 || U32(b, 8) != 0 ||
+            uint index = U32(b, 0), stride = U32(b, 4), rate = U32(b, 8);
+            if (index >= d.Profile.VertexBindings || strides[(int)index] != 0 || rate > 1 ||
                 stride == 0 || stride > d.Profile.VertexStride) return false;
-            strides[(int)index] = stride;
+            strides[(int)index] = stride; rates[(int)index] = rate;
         }
         uint locations = 0;
         for (int i = 0; i < attributes; i++)
@@ -79,7 +82,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             if (strides[(int)i] == 0) continue;
             if (end[(int)i] == 0) return false; // unused bindings stay outside this profile
-            result[cursor++] = new(i, strides[(int)i], first[(int)i], end[(int)i], align[(int)i]);
+            result[cursor++] = new(i, strides[(int)i], first[(int)i], end[(int)i], align[(int)i], rates[(int)i]);
         }
         layout = new(result, attributes);
         return true;
@@ -131,20 +134,27 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static bool RecordVertexRead(Device d, CommandBuffer c, GraphicsObject pipeline, uint first = 0, uint count = 3)
+    private static bool RecordVertexBindingRead(Device d, CommandBuffer c, VertexBinding binding, uint first, uint count)
+    {
+        var bound = c.BoundVertices[binding.Binding];
+        if (count == 0 || bound.Offset % binding.Alignment != 0 ||
+            !TryResourceRange(d, bound.Token, bound.Offset + (ulong)first * binding.Stride + binding.FirstByte,
+                (ulong)(count - 1) * binding.Stride + binding.EndByte - binding.FirstByte, VertexUsage, out _, out var read))
+            return false;
+        c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
+        return true;
+    }
+
+    private static bool RecordVertexRead(Device d, CommandBuffer c, GraphicsObject pipeline, uint first = 0, uint count = 3,
+        uint firstInstance = 0, uint instances = 1)
     {
         if (pipeline.Vertex is not { } vertex) return first == 0 && count == 3;
         if (count == 0 || first >= DirectVulkanPhysicalProfile.VertexElementsCap ||
             count > DirectVulkanPhysicalProfile.VertexElementsCap - first ||
             c.Transfers.Count + vertex.Bindings.Length > MaxTransfers) return false;
         foreach (var binding in vertex.Bindings)
-        {
-            var bound = c.BoundVertices[binding.Binding];
-            if (bound.Offset % binding.Alignment != 0 || !TryResourceRange(d, bound.Token, bound.Offset + (ulong)first * binding.Stride + binding.FirstByte,
-                    (ulong)(count - 1) * binding.Stride + binding.EndByte - binding.FirstByte, VertexUsage, out _, out var read))
-                return false;
-            c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
-        }
+            if (!RecordVertexBindingRead(d, c, binding, binding.Rate == 1 ? firstInstance : first,
+                    binding.Rate == 1 ? instances : count)) return false;
         return true;
     }
 
@@ -155,7 +165,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             indices == 0 || indices % 3 != 0 || indices > DirectVulkanPhysicalProfile.IndexElementsCap || c.IndexReads.Count >= MaxIndexedDraws ||
             !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || pipeline.Vertex == null || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline))
             return Poison(c);
-        if (!RecordIndexedResources(d, c, pipeline, firstIndex, indices, vertexOffset)) return Poison(c);
+        if (!RecordIndexedResources(d, c, pipeline, firstIndex, indices, vertexOffset, firstInstance, instances)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, int, uint, void>)d.DrawIndexed)
             (c.Handle, indices, instances, firstIndex, vertexOffset, firstInstance);
         c.ImageOperations++;
@@ -163,7 +173,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool RecordIndexedResources(Device d, CommandBuffer c, GraphicsObject pipeline,
-        uint firstIndex, uint count = 3, int vertexOffset = 0)
+        uint firstIndex, uint count = 3, int vertexOffset = 0, uint firstInstance = 0, uint instances = 1)
     {
         if (c.IndexReads.Count >= MaxIndexedDraws || pipeline.Vertex is not { } vertex || count == 0 || count > DirectVulkanPhysicalProfile.IndexElementsCap ||
             c.Transfers.Count + vertex.Bindings.Length + 1 > MaxTransfers) return false;
@@ -178,20 +188,29 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint limit = DirectVulkanPhysicalProfile.VertexElementsCap;
         foreach (var binding in vertex.Bindings)
         {
+            if (binding.Rate == 1) continue;
             var bound = c.BoundVertices[binding.Binding];
             if (bound.Offset % binding.Alignment != 0 || !BindableBuffer(d, bound.Token, bound.Offset, VertexUsage, out var buffer) ||
                 binding.EndByte > buffer.Size - bound.Offset) return false;
             limit = (uint)Math.Min(limit, 1 + (buffer.Size - bound.Offset - binding.EndByte) / binding.Stride);
         }
-        var fetches = new VertexFetch[vertex.Bindings.Length];
-        for (int i = 0; i < fetches.Length; i++)
+        var fetches = new VertexFetch[vertex.Bindings.Count(binding => binding.Rate == 0)];
+        int fetchIndex = 0;
+        foreach (var binding in vertex.Bindings)
         {
-            var binding = vertex.Bindings[i];
+            // Instance-rate fetches depend on firstInstance/instanceCount,
+            // not on any values in the index buffer. Retain and stage their
+            // exact ordinary range for this draw independently.
+            if (binding.Rate == 1)
+            {
+                if (!RecordVertexBindingRead(d, c, binding, firstInstance, instances)) return false;
+                continue;
+            }
             var bound = c.BoundVertices[binding.Binding];
             uint extent = binding.EndByte - binding.FirstByte;
             if (!TryResourceRange(d, bound.Token, bound.Offset + binding.FirstByte,
                     (ulong)(limit - 1) * binding.Stride + extent, VertexUsage, out _, out var read)) return false;
-            fetches[i] = new(read, binding.Stride, extent);
+            fetches[fetchIndex++] = new(read, binding.Stride, extent);
             c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null, IndexedVertex: true));
         }
         c.ShaderReads.Add(index); c.Transfers.Add(new Transfer(index, null));

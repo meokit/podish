@@ -609,6 +609,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!DirectVulkanShaderValidator.VaryingsCompatible(vertexShader.Outputs, fragmentShader!.Inputs)) return FeatureNotPresent;
         if (!ReadVertexLayout(d, task, vertex, vertexShader.Inputs, vertexBinding, vertexAttribute, out var vertexLayout))
             return InitializationFailed;
+        if (passViewMask != 0 && vertexLayout is { HasInstanceRate: true }) return FeatureNotPresent;
         if (!CompatiblePush(layout, fragmentShader!.PushBytes, 16) ||
             fragmentShader.FragmentOutputMask != (1u << (int)colorCount) - 1) return InitializationFailed;
         var uniform = fragmentShader.Uniforms;
@@ -991,7 +992,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!CanGraphicsRecord(d, c) || !c.InRenderScope || c.BoundPipeline == 0 ||
             vertices == 0 || vertices % 3 != 0 || vertices > DirectVulkanPhysicalProfile.VertexElementsCap ||
-            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline) || !RecordVertexRead(d, c, pipeline, firstVertex, vertices) || !RecordGraphicsDescriptorReads(d, c, pipeline)) return Poison(c);
+            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline) || !RecordVertexRead(d, c, pipeline, firstVertex, vertices, firstInstance, instances) || !RecordGraphicsDescriptorReads(d, c, pipeline)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, uint, void>)d.Draw)(c.Handle, vertices, instances, firstVertex, firstInstance);
         c.ImageOperations++;
         return Success;

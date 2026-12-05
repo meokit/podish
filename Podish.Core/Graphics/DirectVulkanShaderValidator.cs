@@ -964,7 +964,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         FloatVertexComponents(pointer.A) != 0 &&
                         !inputs.Any(input => input.Location == decoration.Value))
                         inputs.Add(new(decoration.Value, FloatVertexComponents(pointer.A)));
-                    else if (decoration.Kind == BuiltIn && decoration.Value is VertexIndex or InstanceIndex && Int32(pointer.A)) vertexBuiltins++;
+                    else if (decoration.Kind == BuiltIn && decoration.Value == VertexIndex && Int32(pointer.A)) vertexBuiltins++;
+                    else if (decoration.Kind == BuiltIn && decoration.Value == InstanceIndex && Int32(pointer.A)) { }
                     else if (drawParameters && decoration.Kind == BuiltIn &&
                         decoration.Value is BaseVertex or BaseInstance or DrawIndex && Int32(pointer.A)) { }
                     else if (multiview && decoration.Kind == BuiltIn && decoration.Value == ViewIndex && Int32(pointer.A)) _usesMultiview = true;
@@ -1009,7 +1010,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (usedOpaque.Count != opaqueAddresses.Count) return null;
             // Bounded plain float user inputs and smooth varying outputs, no
             // fragment depth/sample output. The attribute profile
-            // has no builtin vertex/instance index (separate procedural profile).
+            // excludes VertexIndex (the separate procedural profile has a fixed
+            // three-vertex proof). InstanceIndex is a value; aggregate accesses
+            // using its old zero bound still require firstInstance=0,count=1.
             if (inputs.Count != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs != 0 && (fragmentOutputs & (fragmentOutputs + 1)) == 0 ||
                 _model == Compute && storageWrites

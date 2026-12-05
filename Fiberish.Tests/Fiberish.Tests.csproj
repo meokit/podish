@@ -26,6 +26,7 @@
     <ItemGroup Condition="'$(FiberGuestAArch64)' == 'true'">
         <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-array-spirv.h" LogicalName="DescriptorArrayShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/mrt-spirv.h" LogicalName="MrtShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/instanced-mesh-spirv.h" LogicalName="InstanceShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/varying-mesh-spirv.h" LogicalName="VaryingShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/multi-vertex-spirv.h" LogicalName="MultiVertexShaderFixture" />
         <EmbeddedResource Include="../tests/vulkan/shaders/mip-chain-spirv.h" LogicalName="MipChainShaderFixtures" />

@@ -44,4 +44,17 @@ public sealed class DirectVulkanVertexRangeTests
         Assert.False(DirectVulkanVertexRange.SnapshotsAgree(16, first, 20, [5,7,7,8]));
         Assert.False(DirectVulkanVertexRange.SnapshotsAgree(16, first, 16, [1,2,3,4,5,7]));
     }
+
+    [Fact]
+    public void OrdinaryInstanceRangeKeepsAggregateProofAndCaps()
+    {
+        Assert.True(DirectVulkanVertexRange.InstanceRange(2, 3, false));
+        Assert.True(DirectVulkanVertexRange.InstanceRange(1008, 16, false));
+        Assert.False(DirectVulkanVertexRange.InstanceRange(1009, 16, false));
+        Assert.False(DirectVulkanVertexRange.InstanceRange(0, 17, false));
+        Assert.False(DirectVulkanVertexRange.InstanceRange(uint.MaxValue, 1, false));
+        Assert.False(DirectVulkanVertexRange.InstanceRange(2, 3, true));
+        Assert.False(DirectVulkanVertexRange.InstanceRange(0, 2, true));
+        Assert.True(DirectVulkanVertexRange.InstanceRange(0, 1, true));
+    }
 }

@@ -932,3 +932,37 @@ Token, stock SMP and 1.1-ceiling native HAL pass. The direct test
 also rejects an aligned, standalone-supported vec2 format paired
 with the vec4 interface. Pure tests distinguish format feature bits
 even when their SPIR-V vector widths match.
+
+### Native instance-rate vertex bindings
+
+The core INSTANCE input rate (divisor one) is now supported on
+ordinary attribute-driven pipelines. Native binding descriptions
+retain the validated per-vertex/per-instance rate. Direct draws
+compute separate checked fetch envelopes from firstVertex/vertexCount
+and firstInstance/instanceCount; indexed draws calculate common
+vertex capacity only across vertex-rate streams and stage the exact
+instance-rate intervals independently of each draw's validated index
+snapshot. Packed format alignment and allocation/lifetime checks
+apply to both rates.
+
+The ordinary draw profile permits up to sixteen instances per draw,
+with firstInstance and the final instance element bounded to the
+1024-element domain. Attribute shaders may consume the genuine
+native InstanceIndex as a scalar value. If an aggregate access
+uses the previous zero-index proof, its reflected RequiresInstanceZero
+still requires firstInstance=0/count=1. VertexIndex procedural proofs,
+multiview (six views), indirect argument profile and synchronous
+graphics submission are unchanged. No instance-rate multiview
+pipeline, adjustable vertex divisor, indirect firstInstance
+feature, arbitrary count or new extension is advertised.
+
+Real indexed and non-indexed meshes both bind an independent
+INSTANCE stream with float2 translation and packed RGBA8 color,
+draw three instances from firstInstance=2, and render three
+distinct 128-pixel quads with 640 untouched background pixels.
+The fragment alpha checks the actual native InstanceIndex (2,3,4),
+not just the fetched vertex data. The non-indexed variant also uses
+firstVertex=2. Token, stock Android SMP and native 1.1-ceiling HAL
+pass. Official validation tests reflect the ordinary instance
+shader and a legal attribute shader using an aggregate InstanceIndex
+zero proof; the bounded draw policy tests preserve that restriction.
