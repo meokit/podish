@@ -275,8 +275,9 @@ int main(void) {
                                   "VK_KHR_storage_buffer_storage_class",
                                   "VK_KHR_16bit_storage",
                                   "VK_KHR_relaxed_block_layout",
-                                  "VK_KHR_shader_draw_parameters"};
-    dci.enabledExtensionCount = 21;
+                                  "VK_KHR_shader_draw_parameters",
+                                  "VK_EXT_shader_viewport_index_layer"};
+    dci.enabledExtensionCount = 22;
     dci.ppEnabledExtensionNames = promotedExts;
     VkPhysicalDevice16BitStorageFeatures storage16 = {.sType =
                                                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};

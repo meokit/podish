@@ -641,3 +641,35 @@ images and independent depth attachment. The fixture remains within
 and session memory budgets remain unchanged. This is a numerical
 increase only, not support for arbitrary layered shader stages or
 the full 256-layer core minimum.
+
+### Standard vertex Layer and ViewportIndex output
+
+KosmicKrisp reports native `VK_EXT_shader_viewport_index_layer` spec
+version 1 (and both promoted Vulkan 1.2 output features). The guest
+advertises the standardized extension only when that actual native
+extension is enumerated and the trusted validator is available.
+It is enabled on the native logical device only when requested by
+the guest. The Vulkan 1.0 guest shader environment accepts the
+corresponding standard SPIR-V capability/extension only for the
+enabled device; the core 1.2 feature chain is not advertised.
+
+The bounded vertex profile accepts direct scalar constant Layer
+writes within the verified framebuffer limit, and ViewportIndex=0
+(the existing single viewport). The official validator establishes
+valid SPIR-V; the profile additionally requires an unconditional
+single-block store, no output pointer escape, and a single entry
+function. The reflected layer index remains with the native pipeline;
+pipeline creation rejects multiview and multisample Layer pipelines,
+and binding checks the selected framebuffer/rendering layer count.
+Geometry/tessellation, dynamic Layer, multiple viewports, and their
+broader shader interfaces remain unsupported in this profile.
+
+An actual SPIR-V vertex shader writes Layer=3 and ViewportIndex=0.
+All three real GPU render-scope APIs draw into that nonzero layer of
+a 16-layer two-color/depth image set; every other layer retains
+its independently initialized background/clear content. The normal
+64-layer default/last-layer draw test remains separate. The formal
+validator test checks that the extension-disabled shader is rejected
+and that the enabled shader reflects its actual Layer/ViewportIndex.
+No private ABI, core version change, backing ABI or memory budget
+change is involved.

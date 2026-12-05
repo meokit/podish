@@ -11,7 +11,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private sealed partial class Session
     {
-        internal readonly Dictionary<nint, bool> Storage16Capabilities = [], DrawParameterCapabilities = [];
+        internal readonly Dictionary<nint, bool> Storage16Capabilities = [], DrawParameterCapabilities = [], LayerCapabilities = [];
     }
 
     private bool NativeStorage16(Session s, nint physical)
@@ -22,6 +22,16 @@ internal sealed unsafe partial class DirectVulkanDevice
             !DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, s.PhysicalProfiles[physical].NativeApi, _shaderValidator != null))
             return false;
         return NativeSingleFeature(s, physical, 1000083000, s.Storage16Capabilities);
+    }
+
+    private static readonly byte[] ShaderViewportIndexLayerName = "VK_EXT_shader_viewport_index_layer\0"u8.ToArray();
+
+    private bool NativeShaderViewportIndexLayer(Session s, nint physical)
+    {
+        if (_shaderValidator == null) return false;
+        if (!s.LayerCapabilities.TryGetValue(physical, out bool supported))
+            s.LayerCapabilities.Add(physical, supported = HasNativeDeviceExtension(s.Instance, physical, ShaderViewportIndexLayerName));
+        return supported;
     }
 
     private bool NativeDrawParameters(Session s, nint physical) =>

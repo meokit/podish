@@ -23,7 +23,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, bool VertexInput, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, bool VertexInput, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false);
 
     private readonly nint _library, _context10, _context11, _relaxedLayoutOptions;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic, _destroyOptions;
@@ -125,7 +125,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
     // Called only with a single bounded guest snapshot under the device gate.
     // Exact same snapshot is passed to the real driver after both checks.
-    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, ShaderTarget target, bool subgroupBasic, out Shader? shader, bool storage16 = false, bool relaxedLayout = false, bool drawParameters = false)
+    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, ShaderTarget target, bool subgroupBasic, out Shader? shader, bool storage16 = false, bool relaxedLayout = false, bool drawParameters = false, bool shaderViewportIndexLayer = false)
     {
         shader = null;
         if (bytes.Length < 20 || (bytes.Length & 3) != 0) return -3;
@@ -151,7 +151,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             finally { if (diagnostic != 0) _destroyDiagnostic(diagnostic); }
             if (result != Valid) return result == NativeOutOfMemory ? -1 : -3;
 
-            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass || core11, core11 && subgroupBasic, storage16, relaxedLayout || core11, drawParameters);
+            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass || core11, core11 && subgroupBasic, storage16, relaxedLayout || core11, drawParameters, shaderViewportIndexLayer);
             var handle = GCHandle.Alloc(policy);
             diagnostic = 0;
             try
@@ -189,13 +189,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     // capability/storage class, and input/output declarations. SPIRV-Tools
     // owns binary decoding, instruction grammar, ID/type/control-flow rules,
     // and Vulkan environment validation. Unknown features fail closed.
-    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic, bool storage16, bool relaxedLayout, bool drawParameters)
+    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic, bool storage16, bool relaxedLayout, bool drawParameters, bool shaderViewportIndexLayer)
     {
         private const uint UniformConstant = 0, Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12;
-        private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61, StorageBuffer16BitCapability = 4433, DrawParametersCapability = 4427;
+        private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61, StorageBuffer16BitCapability = 4433, DrawParametersCapability = 4427, ShaderViewportIndexLayerCapability = 5254;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
-            FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26, BaseVertex = 4424, BaseInstance = 4425, DrawIndex = 4426,
+            Layer = 9, ViewportIndex = 10, FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26, BaseVertex = 4424, BaseInstance = 4425, DrawIndex = 4426,
             SubgroupSize = 36, NumSubgroups = 38, SubgroupId = 40, SubgroupLocalInvocationId = 41;
         private const uint BuiltIn = 11, Location = 30, None = uint.MaxValue;
         // Core opcodes from SPIRV-Headers; parsed instructions, not raw stream offsets.
@@ -212,7 +212,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             SampledImage = 86, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
-            ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246, GroupNonUniformElect = 333
+            ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246, Label = 248, GroupNonUniformElect = 333
         }
         private readonly record struct Type(Op Kind, uint A, uint B, uint[]? Members = null);
         private readonly record struct Variable(uint TypeId, uint Storage);
@@ -241,7 +241,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private uint[]? _interface;
         private uint _modeTarget, _workgroupSizeId;
         private bool _originUpperLeft, _localSizeOne, _insideFunction;
-        private int _instructions;
+        private int _instructions, _functionCount, _labelCount;
+        private readonly Dictionary<uint, uint> _layerOutputStores = [];
+        private uint? _layerIndex;
+        private bool _writesViewportIndex;
+
 
         private bool Storage(uint value) => value is UniformConstant or Input or Uniform or Output or Private or Function or PushConstant || storageClass && value == StorageBuffer;
         private static bool Literal(ReadOnlySpan<uint> words, ReadOnlySpan<byte> expected) =>
@@ -261,6 +265,16 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 uint id = w[operand.Offset];
                 var variable = _variables[id];
                 if (variable.TypeId == 0 || variable.Storage != Output) continue;
+                if (_decorations.TryGetValue(id, out var output) && output.Kind == BuiltIn && output.Value is Layer or ViewportIndex)
+                {
+                    // Direct constant stores only; no pointer aliasing or conditional
+                    // writes. Official validation establishes type/control flow.
+                    if (!shaderViewportIndexLayer || _model != Vertex || op != Op.Store ||
+                        w.Length != 3 || w[1] != id || !_constants.TryGetValue(w[2], out uint value) ||
+                        (output.Value == Layer ? value >= DirectVulkanPhysicalProfile.ArrayLayerCap : value != 0) ||
+                        !_layerOutputStores.TryAdd(id, value)) return false;
+                    continue;
+                }
                 uint pointee = _types[variable.TypeId].A;
                 if (_types[pointee].Kind != Op.TypeStruct) continue;
                 if (op is not (Op.AccessChain or Op.InBoundsAccessChain) || w.Length < 5 || w[3] != id ||
@@ -461,12 +475,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             switch ((Op)opcode)
             {
                 case Op.Capability:
+                    if (shaderViewportIndexLayer && w[1] == ShaderViewportIndexLayerCapability) return true;
                     if (drawParameters && w[1] == DrawParametersCapability) return true;
                     if (storage16 && w[1] == StorageBuffer16BitCapability) return true;
                     if (subgroupBasic && w[1] == GroupNonUniformCapability) { _usesSubgroup = true; return true; }
                     if (multiview && w[1] == MultiViewCapability) { _usesMultiview = true; return true; }
                     return w[1] is ShaderCapability or MatrixCapability || deviceGroup && w[1] == DeviceGroupCapability;
-                case Op.Extension: return drawParameters && Literal(w[1..], "SPV_KHR_shader_draw_parameters\0"u8) || storage16 && Literal(w[1..], "SPV_KHR_16bit_storage\0"u8) || storageClass && Literal(w[1..], "SPV_KHR_storage_buffer_storage_class\0"u8) || multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8) || deviceGroup && Literal(w[1..], "SPV_KHR_device_group\0"u8);
+                case Op.Extension: return shaderViewportIndexLayer && Literal(w[1..], "SPV_EXT_shader_viewport_index_layer\0"u8) || drawParameters && Literal(w[1..], "SPV_KHR_shader_draw_parameters\0"u8) || storage16 && Literal(w[1..], "SPV_KHR_16bit_storage\0"u8) || storageClass && Literal(w[1..], "SPV_KHR_storage_buffer_storage_class\0"u8) || multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8) || deviceGroup && Literal(w[1..], "SPV_KHR_device_group\0"u8);
                 case Op.ExtInstImport: return Literal(w[2..], "GLSL.std.450\0"u8);
                 case Op.MemoryModel: return w[1] == 0 && w[2] == 1; // Logical / GLSL450
                 case Op.EntryPoint:
@@ -537,7 +552,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (Int32(typeId)) _constants[resultId] = 0;
                     if (Float32(typeId)) _floatConstants[resultId] = 0;
                     return true;
-                case Op.Function: _insideFunction = true; return true;
+                case Op.Function: _functionCount++; _insideFunction = true; return true;
+                case Op.Label: _labelCount++; return true;
                 case Op.FunctionEnd: _insideFunction = false; return true;
                 case Op.Variable:
                     if (!Storage(w[3])) return false;
@@ -675,6 +691,22 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         {
             if (_decorations.TryGetValue(id, out var d))
             {
+                if (shaderViewportIndexLayer && d.Kind == BuiltIn && d.Value is Layer or ViewportIndex)
+                {
+                    if (!Int32(pointee) || !_layerOutputStores.TryGetValue(id, out uint value) ||
+                        _functionCount != 1 || _labelCount != 1) return false;
+                    if (d.Value == Layer)
+                    {
+                        if (_layerIndex != null) return false;
+                        _layerIndex = value;
+                    }
+                    else
+                    {
+                        if (_writesViewportIndex) return false;
+                        _writesViewportIndex = true;
+                    }
+                    return true;
+                }
                 if (d.Kind != BuiltIn || d.Value != Position || !Float4(pointee)) return false;
                 positions++; return true;
             }
@@ -881,7 +913,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (vertexInputs > 1 || vertexInputs != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs != 0 && (fragmentOutputs & (fragmentOutputs + 1)) == 0 ||
                 _model == Compute && storageWrites
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), vertexInputs == 1, storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs) : null;
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), vertexInputs == 1, storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex) : null;
         }
     }
 }

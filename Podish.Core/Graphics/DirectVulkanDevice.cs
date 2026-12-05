@@ -892,11 +892,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         InitHeader(nativeDrawParameters, 1000063000); Put32(nativeDrawParameters, 16, drawParameters ? 1u : 0u);
         InitHeader(nativeStorage16, 1000083000); Put32(nativeStorage16, 16, storage16 ? 1u : 0u);
         InitHeader(nativeDynamic, 1000044003); Put32(nativeDynamic, 16, dynamicRendering ? 1u : 0u);
-        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name, depthResolveExt = DepthResolveName, dynamicExt = DynamicRenderingName,
+        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name, depthResolveExt = DepthResolveName, dynamicExt = DynamicRenderingName, layerExt = ShaderViewportIndexLayerName,
             feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview, dynamicFeature = nativeDynamic, group = nativeGroup, baseFeature = nativeBase, storageFeature = nativeStorage16, drawParametersFeature = nativeDrawParameters)
         {
             if (baseFeatures != default) ci.Features = baseFeature;
-            byte** nativeExtensions = stackalloc byte*[9];
+            byte** nativeExtensions = stackalloc byte*[10];
+            if ((enabled & GuestExtension.ShaderViewportIndexLayer) != 0) nativeExtensions[ci.ExtensionCount++] = layerExt;
             if (dynamicPath == NativeDynamicRenderingPath.Khr) nativeExtensions[ci.ExtensionCount++] = dynamicExt;
             if (depthResolveCapability.Path == NativeDepthResolvePath.Khr) nativeExtensions[ci.ExtensionCount++] = depthResolveExt;
             if (renderPass2Path == NativeRenderPass2Path.Khr) nativeExtensions[ci.ExtensionCount++] = renderPass2Ext;

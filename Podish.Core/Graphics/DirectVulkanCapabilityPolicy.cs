@@ -7,7 +7,7 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384, DynamicRendering = 32768, DedicatedAllocation = 65536, DescriptorUpdateTemplate = 131072, DeviceGroupCreation = 262144, DeviceGroup = 524288, ExternalMemoryCapabilities = 1048576, ExternalFenceCapabilities = 2097152, ExternalSemaphoreCapabilities = 4194304, StorageBufferStorageClass = 8388608, Storage16 = 16777216, RelaxedBlockLayout = 33554432, ShaderDrawParameters = 67108864,
+    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384, DynamicRendering = 32768, DedicatedAllocation = 65536, DescriptorUpdateTemplate = 131072, DeviceGroupCreation = 262144, DeviceGroup = 524288, ExternalMemoryCapabilities = 1048576, ExternalFenceCapabilities = 2097152, ExternalSemaphoreCapabilities = 4194304, StorageBufferStorageClass = 8388608, Storage16 = 16777216, RelaxedBlockLayout = 33554432, ShaderDrawParameters = 67108864, ShaderViewportIndexLayer = 134217728,
 }
 
 // Exact SPIRV-Tools target enum values for the pinned libspirv.h.

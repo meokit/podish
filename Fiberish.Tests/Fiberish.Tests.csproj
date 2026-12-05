@@ -32,6 +32,7 @@
         <EmbeddedResource Include="../tests/vulkan/shaders/core11-compute-spirv.h" LogicalName="Core11ShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/storage16-compute-spirv.h" LogicalName="Storage16ShaderFixture" />
         <EmbeddedResource Include="../tests/vulkan/shaders/relaxed-block-spirv.h" LogicalName="RelaxedLayoutShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/layer3-spirv.h" LogicalName="LayerShaderFixture" />
         <EmbeddedResource Include="../tests/vulkan/shaders/draw-parameters-spirv.h" LogicalName="DrawParametersShaderFixture" />
     </ItemGroup>
 

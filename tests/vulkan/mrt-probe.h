@@ -1,9 +1,10 @@
 // Actual multiple color attachment graphics, per-slot LOAD/CLEAR and
 // batch CmdClearAttachments; all three native render-scope ABIs.
+#include "shaders/layer3-spirv.h"
 #include "shaders/mrt-spirv.h"
 #include <stdbool.h>
 static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
-                     unsigned count, unsigned mode, bool independent, unsigned layers) {
+                     unsigned count, unsigned mode, bool independent, unsigned layers, bool layerOutput) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetPhysicalDeviceProperties);
     LOAD(vkGetDeviceProcAddr);
@@ -107,7 +108,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
                                     .format = ci.format,
                                     .subresourceRange = i < count ? colorRange : depthRange};
         CHECK(vkCreateImageView(device, &vi, NULL, &views[i]) == VK_SUCCESS);
-        if (layers > 1) {
+        if (layers > 1 && !layerOutput) {
             vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vi.subresourceRange.baseArrayLayer = layers - 1;
             vi.subresourceRange.layerCount = 1;
@@ -231,7 +232,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
                                       .height = Side,
                                       .layers = layers};
         CHECK(vkCreateFramebuffer(device, &fi, NULL, &frame) == VK_SUCCESS);
-        if (layers > 1) {
+        if (layers > 1 && !layerOutput) {
             fi.layers = 1;
             fi.pAttachments = singleViews;
             CHECK(vkCreateFramebuffer(device, &fi, NULL, &singleFrame) == VK_SUCCESS);
@@ -247,8 +248,8 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
                                                   .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
                                                   .pName = "main"}};
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                   .pCode = triangle_vert,
-                                   .codeSize = sizeof(triangle_vert)};
+                                   .pCode = layerOutput ? layer3_vert : triangle_vert,
+                                   .codeSize = layerOutput ? sizeof(layer3_vert) : sizeof(triangle_vert)};
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.pCode = count == 2 ? mrt_2_frag : count == 4 ? mrt_4_frag : mrt_8_frag;
     sm.codeSize = count == 2 ? sizeof(mrt_2_frag) : count == 4 ? sizeof(mrt_4_frag) : sizeof(mrt_8_frag);
@@ -420,7 +421,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
     CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
-    if (layers > 1) {
+    if (layers > 1 && !layerOutput) {
         // Second scope targets just the last underlying layer through
         // a 2D view. Depth at layer zero was written by the first draw;
         // the last layer still has depth=1, so its LESS draw must pass.
@@ -507,8 +508,9 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     for (unsigned i = 0; i < count; i++) {
         for (unsigned layer = 0; layer < layers; layer++) {
             const uint32_t* pixels = (const uint32_t*)map + (i * layers + layer) * Pixels;
-            bool drawLayer = layer == 0 || layer == layers - 1;
-            bool patchLayer = layers == 1 || layer == layers - 1 || (layer >= layers / 2 && layer < layers / 2 + 4);
+            bool drawLayer = layerOutput ? layer == 3 : layer == 0 || layer == layers - 1;
+            bool patchLayer =
+                layers == 1 || (!layerOutput && layer == layers - 1) || (layer >= layers / 2 && layer < layers / 2 + 4);
             unsigned covered = 0, cleared = 0, unchanged = 0;
             for (unsigned j = 0; j < Pixels; j++) {
                 if (patchLayer && j / Side < 4 && j % Side < 4) {
@@ -544,7 +546,11 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     }
     vkDestroyBuffer(device, buffer, NULL);
     vkFreeMemory(device, memory, NULL);
-    if (layers > 1)
+    if (layerOutput)
+        line(mode == 0   ? "PASS: EXT vertex Layer=3/ViewportIndex=0 native RenderPass, all layers"
+             : mode == 1 ? "PASS: EXT vertex Layer=3/ViewportIndex=0 native RenderPass2, all layers"
+                         : "PASS: EXT vertex Layer=3/ViewportIndex=0 native dynamic rendering, all layers");
+    else if (layers > 1)
         line(mode == 0   ? "PASS: ordinary layered RenderPass default layer draw, partial clear and last-layer 2D "
                            "view/depth, all pixels"
              : mode == 1 ? "PASS: ordinary layered RenderPass2 default layer draw, partial clear and last-layer 2D "
