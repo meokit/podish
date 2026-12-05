@@ -29,6 +29,8 @@ internal sealed partial class VirtioGpuNode
 
         internal bool StandaloneShared { get; }
         bool ILinearGpuBacking.CanDirectImport => !IsVirgl && StandaloneShared;
+        public LinearPrimeScanoutBuffer CreateScanout(uint width, uint height, uint pitch, uint offset, uint format) =>
+            new VenusScanoutBuffer(width, height, pitch, offset, format, HostFd, HostSize, Release);
         public bool TryClaimDirectProducer() => Interlocked.CompareExchange(ref _directProducer, 1, 0) == 0;
         public void ReleaseDirectProducer() => Volatile.Write(ref _directProducer, 0);
         internal uint Id { get; }

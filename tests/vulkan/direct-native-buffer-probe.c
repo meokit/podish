@@ -508,9 +508,32 @@ static int run_native_buffer(unsigned seed) {
         CHECK(!munmap(map, blob.size));
 #endif
 #ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
+        // The first frame's GPU completion is merged with an independent
+        // pending gate. Wayland must defer presentation until the gate signals.
+        int gate = -1;
+        int acquire = release;
+        if (frame == 0) {
+            CHECK(!ioctl(render, FENCE_CREATE, &gate));
+            struct {
+                char name[32];
+                int input, output;
+                uint32_t flags, padding;
+            } merge = {.name = "GPU-and-gate", .input = gate, .output = -1};
+            CHECK(!ioctl(release, 0xc0303e03UL, &merge) && merge.output >= 0);
+            acquire = merge.output;
+        }
         retire[buffer] = podish_wayland_present_dmabuf(primeFds[buffer], Width, Height, (uint32_t)layout.rowPitch, 0,
-                                                       0x34324241, release);
+                                                       0x34324241, acquire);
         CHECK(retire[buffer] >= 0);
+        if (gate >= 0) {
+            struct pollfd waiting = {acquire, 1, 0};
+            CHECK(!poll(&waiting, 1, 50));
+            CHECK(!ioctl(render, FENCE_SIGNAL, &gate));
+            CHECK(poll(&waiting, 1, 1000) == 1 && (waiting.revents & 1));
+            close(gate);
+            close(acquire);
+            line("PASS: independent pending acquire gate delivered to Wayland and signaled");
+        }
 #endif
         close(release);
         release = -1;

@@ -25,6 +25,10 @@ internal interface ILinearGpuBacking
     void ReleaseDirectProducer();
     void Retain();
     void Release();
+    // Called only with a retained backing. Providers may preserve an existing
+    // public buffer subtype without making consumers depend on that provider.
+    LinearPrimeScanoutBuffer CreateScanout(uint width, uint height, uint pitch, uint offset, uint format) =>
+        new(width, height, pitch, offset, format, HostFd, HostSize, Release);
 }
 
 /// <summary>Expose a shared host allocation directly to the emulated MMU, retaining its mapped pages.</summary>
@@ -165,8 +169,7 @@ internal static class SharedGpuPrime
         backing.Retain();
         try
         {
-            return new LinearPrimeScanoutBuffer(width, height, pitch, offset, format,
-                backing.HostFd, backing.HostSize, backing.Release);
+            return backing.CreateScanout(width, height, pitch, offset, format);
         }
         catch { backing.Release(); throw; }
     }
