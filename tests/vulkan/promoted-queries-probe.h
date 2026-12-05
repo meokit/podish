@@ -48,7 +48,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     features.features.geometryShader = VK_TRUE;
     vkGetPhysicalDeviceFeatures2KHR(physical, &features);
     CHECK(dynamicRendering.dynamicRendering == VK_TRUE);
-    CHECK(!features.features.robustBufferAccess && !features.features.geometryShader &&
+    CHECK(features.features.robustBufferAccess && !features.features.geometryShader &&
           !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
           timeline.timelineSemaphore == VK_TRUE && mv.multiview == VK_TRUE && !mv.multiviewGeometryShader &&
           !mv.multiviewTessellationShader);

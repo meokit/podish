@@ -288,6 +288,7 @@ int main(void) {
                                                       .pNext = &timeline,
                                                       .synchronization2 = VK_TRUE};
     VkPhysicalDeviceFeatures2 requested = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
+    requested.features.robustBufferAccess = VK_TRUE;
     PFN_vkEnumeratePhysicalDeviceGroupsKHR groups =
         (PFN_vkEnumeratePhysicalDeviceGroupsKHR)vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDeviceGroupsKHR");
     CHECK(groups);

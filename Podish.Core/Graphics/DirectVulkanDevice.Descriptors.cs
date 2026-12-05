@@ -489,8 +489,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             !d.DescriptorSets.TryGetValue(c.BoundSet, out var set) ||
             !set.Layout.Find(requirement.Binding, 0, 1, out var binding) || binding.Type != 6) return false;
         var reference = set.Slots[binding.Start];
-        if (!reference.Initialized || requirement.MinimumBytes > reference.Range ||
-            !TryResourceRange(d, reference.A, reference.Offset, requirement.MinimumBytes, 16, out _, out var read))
+        if (!reference.Initialized) return false;
+        ResourceRange read;
+        if (requirement.MinimumBytes > reference.Range)
+        {
+            if (!TryRobustRange(d, reference.A, reference.Offset, reference.Range, requirement.MinimumBytes, 16, out read))
+                return false;
+        }
+        else if (!TryResourceRange(d, reference.A, reference.Offset, requirement.MinimumBytes, 16, out _, out read))
             return false;
         // CPU-supplied read-only data in this shader profile. Reject overlap
         // with GPU writes in this command, including writes recorded later.

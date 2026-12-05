@@ -76,7 +76,16 @@ internal sealed unsafe partial class DirectVulkanDevice
             !set.Layout.Find(storage.Binding, 0, 1, out var binding) || binding.Type != 7 ||
             c.Transfers.Count + storage.Accesses.Length > MaxTransfers) return false;
         var reference = set.Slots[binding.Start];
-        if (!reference.Initialized || storage.MinimumBytes > reference.Range) return false;
+        if (!reference.Initialized) return false;
+        if (storage.MinimumBytes > reference.Range)
+        {
+            if (!TryRobustRange(d, reference.A, reference.Offset, reference.Range, storage.MinimumBytes, 32, out var robust))
+                return false;
+            c.ComputeStart = c.Transfers.Count;
+            c.Transfers.Add(new Transfer(robust, robust));
+            c.ComputeCount = 1;
+            return true;
+        }
 
         c.ComputeStart = c.Transfers.Count;
         foreach (var access in storage.Accesses)

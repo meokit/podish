@@ -748,3 +748,32 @@ The actual Bionic probes validate these query semantics, stable ID,
 dependency and resolver gates, followed by native GPU readback. The
 guest core version remains 1.0; native Queue2 retrieval is verified but
 its new core name remains gated.
+
+### Core robust buffer access (restricted shader profile)
+
+Both base Features and Features2 report only the measured native
+robustBufferAccess bit, without copying any unrelated native feature bits.
+Device creation validates Boolean values and rejects unrelated requests,
+and constructs its own VkPhysicalDeviceFeatures for the native driver
+with precisely the selected bit. Features2 and pEnabledFeatures remain
+mutually exclusive. The guest still advertises Vulkan 1.0.
+
+Ordinary descriptor and native resource checks are unchanged. For a short
+uniform/storage descriptor, the profile accepts a static, 16-byte member
+shader only when the entire declared block fits in a small ordinary
+dedicated owned buffer (offset zero, at most 4096 bytes, aligned range).
+The descriptor remains short in the native API; the entire proven owned
+buffer participates in staging/retirement and overlap checks. The
+feature never grants access to other resources, imported backing, or
+unproved dynamic indices. Core robustness does not universally guarantee
+zero reads or discarded writes; see [Vulkan shader robustness](https://docs.vulkan.org/spec/latest/chapters/shaders.html).
+The actual KosmicKrisp GPU probe reads a static member outside the short
+descriptor but inside its dedicated buffer, obtaining zero in the
+in-range destination with the other owned words unchanged. This is a
+driver observation, not a promise of robustness2 or arbitrary shader
+support. General vertex/descriptor access remains a core conformance
+blocker outside this bounded profile.
+
+Native token, SMP HAL (four concurrent instances), and stock Android
+libvulkan GPU probes pass this shader readback and the existing promoted
+GPU suite. Invalid Boolean and unsupported feature requests are rejected.

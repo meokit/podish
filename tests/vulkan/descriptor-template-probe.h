@@ -2,6 +2,7 @@
 // actual descriptor copies and storage shader dispatch that verify both array entries.
 #include "shaders/compute-spirv.h"
 #include "shaders/device-group-compute-spirv.h"
+#include "shaders/robust-buffer-spirv.h"
 #include <string.h>
 _Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");
 static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
@@ -66,8 +67,12 @@ static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, Vk
             type++;
         CHECK(type < mp.memoryTypeCount);
         flags[i] = mp.memoryTypes[type].propertyFlags;
-        VkMemoryAllocateInfo ai = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+        VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                                   .buffer = buffers[i]};
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                   .pNext = &dedicated,
+                                   .allocationSize = req.size,
+                                   .memoryTypeIndex = type};
         CHECK(vkAllocateMemory(device, &ai, NULL, &memories[i]) == VK_SUCCESS);
         CHECK(vkBindBufferMemory(device, buffers[i], memories[i], 0) == VK_SUCCESS);
         CHECK(vkMapMemory(device, memories[i], 0, VK_WHOLE_SIZE, 0, &maps[i]) == VK_SUCCESS);
@@ -303,6 +308,50 @@ static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, Vk
     vkDestroyPipeline(device, groupPipeline, NULL);
     line("PASS: real singleton CMD device mask, native nonzero DispatchBase(3,5,7) and SPV_KHR_device_group "
          "DeviceIndex=0, GPU readback");
+    // Core robust reads are exercised only within an exclusively owned
+    // dedicated buffer, using a short descriptor and a static block.
+    VkDescriptorBufferInfo shortRange = {buffers[0], 0, 32};
+    VkWriteDescriptorSet shortWrite = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                       .dstSet = set,
+                                       .dstBinding = 2,
+                                       .descriptorCount = 1,
+                                       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                       .pBufferInfo = &shortRange};
+    vkUpdateDescriptorSets(device, 1, &shortWrite, 0, NULL);
+    sm.codeSize = sizeof(robust_buffer_compute);
+    sm.pCode = robust_buffer_compute;
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_SUCCESS);
+    ci.stage.module = shader;
+    ci.flags = 0;
+    VkPipeline robustPipeline;
+    CHECK(vkCreateComputePipelines(device, 0, 1, &ci, NULL, &robustPipeline) == VK_SUCCESS);
+    vkDestroyShaderModule(device, shader, NULL);
+    VkCommandBuffer robustCmd;
+    begin.pNext = NULL;
+    CHECK(vkAllocateCommandBuffers(device, &ca, &robustCmd) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(robustCmd, &begin) == VK_SUCCESS);
+    vkCmdBindPipeline(robustCmd, VK_PIPELINE_BIND_POINT_COMPUTE, robustPipeline);
+    vkCmdBindDescriptorSets(robustCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, NULL);
+    vkCmdDispatch(robustCmd, 1, 1, 1);
+    CHECK(vkEndCommandBuffer(robustCmd) == VK_SUCCESS);
+    VkSubmitInfo robustSubmit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &robustCmd};
+    CHECK(vkQueueSubmit(queue, 1, &robustSubmit, 0) == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    if (!(flags[0] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[0], .size = VK_WHOLE_SIZE};
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    }
+    // Actual KosmicKrisp returns zero here. The core feature does not
+    // guarantee zero for every access on every implementation.
+    for (unsigned j = 4; j < 8; j++)
+        CHECK(groupData[j] == 0);
+    for (unsigned j = 8; j < 16; j++)
+        CHECK(groupData[j] == 0xa9b80000u + j);
+    vkFreeCommandBuffers(device, pool, 1, &robustCmd);
+    vkDestroyPipeline(device, robustPipeline, NULL);
+    line("PASS: real native robustBufferAccess, bounded dedicated storage read and GPU result");
     destroy(device, templ, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, pipelineLayout, NULL);

@@ -224,6 +224,9 @@ static int run_promoted(void) {
     features.features.geometryShader = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     features.features.geometryShader = VK_FALSE;
+    features.features.robustBufferAccess = 2;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    features.features.robustBufferAccess = VK_FALSE;
     features.pNext = &features;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
@@ -342,6 +345,7 @@ static int run_promoted(void) {
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     groupCreate.physicalDeviceCount = 1;
     groupCreate.pPhysicalDevices = &physical;
+    features.features.robustBufferAccess = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     line("PASS: actual singleton native device group enumeration and translated physical wrapper device creation");
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
