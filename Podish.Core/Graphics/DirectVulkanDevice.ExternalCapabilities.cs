@@ -143,11 +143,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint format = U32(input, 16), type = U32(input, 20), tiling = U32(input, 24), usage = U32(input, 28);
         int rc = FormatNotSupported;
         properties.Clear();
-        if (format is Rgba8 or DepthStencil && type == Image2D && tiling <= 1 && U32(input, 32) == 0)
+        if (format is Rgba8 or DepthStencil && type == Image2D && tiling <= 1 && U32(input, 32) is 0 or CubeCompatible)
         {
             if (handle == 0)
-                rc = ImageFormat(s.PhysicalProfiles[physical], s.ImageFormatProperties, physical, usage, tiling, properties, format);
-            else if (s.ImageFormatProperties2 != 0 && CoreExternalMemoryType(handle) && ImageUsage(usage, format))
+                rc = ImageFormat(s.PhysicalProfiles[physical], s.ImageFormatProperties, physical, usage, tiling, properties, format, U32(input, 32));
+            else if (U32(input, 32) == 0 && s.ImageFormatProperties2 != 0 && CoreExternalMemoryType(handle) && ImageUsage(usage, format))
             {
                 // Real native image capability query, with only local
                 // reviewed-chain storage. Guest external image support is

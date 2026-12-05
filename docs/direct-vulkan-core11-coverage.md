@@ -204,6 +204,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | Limit | Core minimum | Host measured | Guest cap | Status | Implementation |
 |---|---:|---:|---:|---|---|
 | limits.maxImageDimension2D | 4096 | 32768 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
+| limits.maxImageDimensionCube | 4096 | 32768 | 512 | BLOCKER | PhysicalProfile.CubeSide / native cube-compatible query and six-face sampling |
 | limits.maxImageArrayLayers | 256 | 2048 | 256 | PASS | PhysicalProfile.ArrayLayers |
 | limits.maxMemoryAllocationCount | 4096 | 4096 | 2048 | BLOCKER | PhysicalProfile.AllocationCount |
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
@@ -234,7 +235,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxImageDimension1D | 32768 | UNVERIFIED: native value is not evidence of guest support |
 | maxImageDimension2D | 32768 | minimum 4096, implemented cap 2048 |
 | maxImageDimension3D | 2048 | UNVERIFIED: native value is not evidence of guest support |
-| maxImageDimensionCube | 32768 | UNVERIFIED: native value is not evidence of guest support |
+| maxImageDimensionCube | 32768 | minimum 4096, implemented cap 512 |
 | maxImageArrayLayers | 2048 | minimum 256, implemented cap 256 |
 | maxTexelBufferElements | 268435456 | UNVERIFIED: native value is not evidence of guest support |
 | maxUniformBufferRange | 65536 | UNVERIFIED: native value is not evidence of guest support |

@@ -106,7 +106,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool AttachmentViewCompatible(Image image, GraphicsObject view, uint layers, uint mask)
     {
         var selected = view.ViewSelection;
-        if (selected.Levels != 1) return false;
+        if (selected.Levels != 1 || view.ViewType is not (1 or 5)) return false;
         if (mask == 0)
             return selected.Layers == layers && (layers == 1 || view.ViewType == 5 && image.Imported == null &&
                 image.Tiling == 0 && image.Samples == 1);

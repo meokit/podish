@@ -1086,3 +1086,35 @@ Both verify all 288 foreground pixels against the view-relative four-color
 oracle, plus 736 background pixels. Direct token, stock Android SMP and
 four concurrent HAL lifetimes with native 1.1 ceiling all pass. The existing
 resource caps and Guest core version are unchanged.
+
+### Native cube texture sampling
+
+A cube-compatible image is an owned, optimal, square RGBA8 sampled texture
+with at least six layers, one sample and the actual cube-compatible native
+image creation flag. Both legacy and Properties2/KHR image format queries
+forward that flag and intersect the native result with the verified guest
+profile (512-pixel cube side, up to four mip levels, existing allocation and
+layer bounds). Image creation repeats the same query, checks native memory
+requirements, and retains the flag on the typed object. Cube views select
+exactly six layers of this image and can select multiple levels. They cannot
+be render attachments; ordinary 2D/array views retain their existing
+attachment rules. Cube arrays, depth/compare sampling, imported resources,
+and cube-compatible color-attachment allocation remain outside this slice.
+
+SPIRV-Tools legality remains authoritative. Reflection accepts a non-array
+Cube dimension, three-component direction, ordinary implicit/explicit LOD,
+and three-component Grad operands; the exact descriptor-view identity and
+all six faces of every visible mip are checked and retained at draw time.
+The native GPU decides major-axis face selection and filtering. No
+imageCubeArray or other new optional feature is enabled.
+
+The GPU fixture uses a 512x512 six-face, four-mip image, initializes only
+view-relative levels 0/1 (physical levels 1/2) with twelve distinct native
+clear colors, then samples positive and negative X/Y/Z directions with
+runtime LOD selected per pixel. Each face/level pair is represented in
+the 288 foreground pixels; all 736 background pixels remain blue.
+Direct token, Android stock SMP and four concurrent HAL lifetimes at the
+native 1.1 ceiling pass, including the actual promoted image format query.
+The 512 cube-side cap is now explicit (previously inherited an unverified
+native property) and remains below the core minimum. No budget or core
+version increase is claimed.

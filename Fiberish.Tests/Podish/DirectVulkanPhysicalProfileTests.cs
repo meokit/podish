@@ -18,7 +18,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Span<byte> properties = stackalloc byte[824], memory = stackalloc byte[520];
         properties.Clear(); memory.Clear();
         Put(properties, 0, (1u << 22) | (1u << 12));
-        foreach (int offset in new[] {300, 576, 580, 660, 664}) Put(properties, offset, nativeSide);
+        foreach (int offset in new[] {300, 308, 576, 580, 660, 664}) Put(properties, offset, nativeSide);
         Put(properties, 424, 32); Put(properties, 428, 32); Put(properties, 432, 2047); Put(properties, 436, 2048); Put(properties, 556, uint.MaxValue); Put(properties, 440, 128); Put(properties, 496, 128);
         Put(properties, 360, 32); Put(properties, 500, fragmentOutputs); Put(properties, 508, combinedOutputs); Put(properties, 688, colors); Put(properties, 312, nativeLayers); Put(properties, 668, framebufferLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
         Put(properties, 740, 0x3f800000); Put(properties, 744, BitConverter.SingleToUInt32Bits(511));
@@ -41,6 +41,8 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(4096u, profile.NativeAllocationCount);
         Assert.Equal(2048u, profile.AllocationCount);
         Assert.Equal(2048u, profile.ImageSide);
+        Assert.Equal(512u, profile.CubeSide);
+        Assert.Equal(profile.CubeSide, Get(profile.GuestProperties, 308));
         Assert.Equal(256u, profile.ArrayLayers);
         Assert.Equal(256u, profile.FramebufferLayers);
         Assert.Equal(1024u, profile.DescriptorSlots);
@@ -74,6 +76,18 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(profile.AllocationBytes, profile.BufferBytes);
         Assert.Equal(profile.ImageSide, Get(profile.GuestProperties, 300));
         Assert.Equal(profile.ArrayLayers, Get(profile.GuestProperties, 312));
+    }
+
+    [Fact]
+    public void LowerNativeCubeLimitConstrainsProfileIndependently()
+    {
+        var original = Profile();
+        var props = original.NativeProperties.ToArray();
+        Put(props, 308, 128);
+        Assert.True(DirectVulkanPhysicalProfile.TryCreate(props, original.NativeMemoryProperties, 1024, 1UL << 30, out var profile));
+        Assert.Equal(2048u, profile.ImageSide);
+        Assert.Equal(128u, profile.CubeSide);
+        Assert.Equal(128u, Get(profile.GuestProperties, 308));
     }
 
     [Fact]

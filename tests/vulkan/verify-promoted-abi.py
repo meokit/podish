@@ -169,6 +169,7 @@ for name, member, offset in [
     ("VkBufferImageCopy2", "bufferOffset", 16), ("VkBufferImageCopy2", "imageExtent", 60),
     ("VkImageBlit2", "srcSubresource", 16), ("VkImageBlit2", "dstOffsets", 72),
     ("VkPhysicalDeviceProperties", "limits.maxImageDimension2D", 300),
+    ("VkPhysicalDeviceProperties", "limits.maxImageDimensionCube", 308),
     ("VkPhysicalDeviceProperties", "limits.maxImageArrayLayers", 312),
     ("VkPhysicalDeviceProperties", "limits.maxPushConstantsSize", 328),
     ("VkPhysicalDeviceProperties", "limits.maxMemoryAllocationCount", 332),

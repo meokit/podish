@@ -2,6 +2,7 @@
 // in direct bridge fixtures because a stock loader may dereference invalid
 // dispatchable handles before reaching the HAL.
 #include "shaders/array-sample-spirv.h"
+#include "shaders/cube-sample-spirv.h"
 #include "shaders/instanced-mesh-spirv.h"
 #include "shaders/interpolation-spirv.h"
 #include "shaders/mip-chain-spirv.h"
@@ -81,6 +82,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdPushConstants);
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
+    const int cubeSample = viewportMode == 39;
     const int arraySample = viewportMode == 37 || viewportMode == 38;
     const int varying = viewportMode >= 18 && viewportMode <= 36, uvTexture = viewportMode == 19;
     const int packed = viewportMode == 23, instanced = viewportMode == 24 || viewportMode == 25;
@@ -99,7 +101,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const unsigned restartCount = restartEmpty ? 4 : restartLine ? 7 : 14;
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
-    const int chain = (viewportMode >= 11 && viewportMode <= 15) || arraySample;
+    const int chain = (viewportMode >= 11 && viewportMode <= 15) || arraySample || cubeSample;
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
     const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture;
@@ -265,6 +267,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         if (arraySample)
             ti.arrayLayers = 4;
+        if (cubeSample) {
+            ti.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            ti.extent.width = ti.extent.height = 512;
+            ti.arrayLayers = 6;
+            VkImageFormatProperties props;
+            CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, ti.format, ti.imageType, ti.tiling, ti.usage,
+                                                           ti.flags, &props) == VK_SUCCESS);
+            CHECK(props.maxExtent.width == 512 && props.maxExtent.height == 512 && props.maxArrayLayers >= 6 &&
+                  props.maxMipLevels >= 4 && props.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        }
         if (mipmapped) {
             ti.extent.width = ti.extent.height = 16;
             ti.mipLevels = 4;
@@ -308,6 +320,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         if (arraySample) {
             tv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
             tv.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 1, 2};
+        }
+        if (cubeSample) {
+            tv.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+            tv.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 0, 6};
         }
         CHECK(vkCreateImageView(device, &tv, NULL, &textureView) == VK_SUCCESS);
         if (attachmentSample) {
@@ -404,7 +420,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         if (chain)
             ib.subresourceRange =
                 (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
-        if (arraySample)
+        if (arraySample || cubeSample)
             ib.subresourceRange = tv.subresourceRange;
         if (!mipmapped)
             vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
@@ -414,7 +430,15 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             region.imageSubresource.mipLevel = 3;
             region.imageSubresource.baseArrayLayer = 15;
         }
-        if (arraySample) {
+        if (cubeSample) {
+            for (unsigned face = 0; face < 6; ++face)
+                for (unsigned mip = 0; mip < 2; ++mip) {
+                    VkClearColorValue value = {
+                        .float32 = {(32.0f + 32.0f * face) / 255.0f, (64.0f + 128.0f * mip) / 255.0f, 0, 1}};
+                    VkImageSubresourceRange cell = {VK_IMAGE_ASPECT_COLOR_BIT, mip + 1, 1, face, 1};
+                    vkCmdClearColorImage(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &cell);
+                }
+        } else if (arraySample) {
             // Deliberately leave unrelated cells undefined: the native view
             // starts at layer 1/mip 1 and exposes exactly four defined cells.
             for (unsigned layer = 0; layer < 2; ++layer)
@@ -1036,6 +1060,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.codeSize = separate ? sizeof(array_sample_separate_frag) : sizeof(array_sample_frag);
         sm.pCode = separate ? array_sample_separate_frag : array_sample_frag;
     }
+    if (cubeSample) {
+        sm.codeSize = sizeof(cube_sample_frag);
+        sm.pCode = cube_sample_frag;
+    }
     if (varying) {
         sm.codeSize = uvTexture ? sizeof(varying_texture_frag) : sizeof(varying_color_frag);
         sm.pCode = uvTexture ? varying_texture_frag : varying_color_frag;
@@ -1464,6 +1492,23 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             if (uvTexture)
                 for (unsigned i = 0; i < 4; i++)
                     CHECK(counts[i] == 144);
+        } else if (cubeSample) {
+            unsigned faceMip[6][2] = {{0}};
+            for (unsigned i = 0; i < side * side; ++i) {
+                if (pixels[i] == 0xffff0000u)
+                    continue;
+                unsigned x = i % side, y = i / side;
+                unsigned face = (y < 12 ? 0 : y < 20 ? 2 : 4) + (x >= 16);
+                unsigned mip = x & 1;
+                uint32_t expected = 0xff000000u | ((64 + 128 * mip) << 8) | (32 + 32 * face);
+                CHECK(pixels[i] == expected);
+                faceMip[face][mip]++;
+                red++;
+            }
+            CHECK(red == 288 && pixels[0] == 0xffff0000u);
+            for (unsigned face = 0; face < 6; ++face)
+                for (unsigned mip = 0; mip < 2; ++mip)
+                    CHECK(faceMip[face][mip] > 0);
         } else if (sampled) {
             unsigned counts[4] = {0}, interpolated = 0;
             for (unsigned i = 0; i < side * side; ++i) {
@@ -1614,6 +1659,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (cubeSample)
+        line("PASS: native 512x512 samplerCube, six signed major-axis directions x two view-relative mips, exact 288 "
+             "pixels");
     else if (arraySample)
         line(separate ? "PASS: separate native array image/sampler, four distinct view-relative layer+mip pixels"
                       : "PASS: combined native sampler2DArray, four distinct view-relative layer+mip pixels");

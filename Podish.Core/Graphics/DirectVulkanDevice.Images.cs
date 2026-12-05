@@ -12,12 +12,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const uint ColorStage = 0x400, ColorWrite = 0x100, TopStage = 1, DepthStage = 0x300, DepthAccess = 0x600;
     private const uint IgnoredFamily = uint.MaxValue;
     private const int MaxImages = 8, FormatNotSupported = -11;
-    private const uint TextureMipCap = 4;
+    private const uint TextureMipCap = 4, CubeCompatible = 0x10;
 
-    private sealed class Image(ulong handle, uint width, uint height, uint usage, uint tiling, MemoryRequirements requirements, uint samples, uint format, uint layers = 1, DedicatedRequirements dedicated = default, uint mips = 1)
+    private sealed class Image(ulong handle, uint width, uint height, uint usage, uint tiling, MemoryRequirements requirements, uint samples, uint format, uint layers = 1, DedicatedRequirements dedicated = default, uint mips = 1, uint flags = 0)
     {
         internal readonly ulong Handle = handle;
         internal readonly uint Width = width, Height = height, Usage = usage, Tiling = tiling, Samples = samples, Format = format, Layers = layers, Mips = mips;
+        internal readonly uint Flags = flags;
         internal uint Aspect => Format == DepthStencil ? 6u : 1u;
         internal readonly MemoryRequirements Requirements = requirements;
         internal readonly DedicatedRequirements Dedicated = dedicated;
@@ -180,18 +181,22 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int ImageFormat(DirectVulkanPhysicalProfile profile, nint proc, nint physical, uint usage, uint tiling, Span<byte> p, uint format = Rgba8)
+    private static int ImageFormat(DirectVulkanPhysicalProfile profile, nint proc, nint physical, uint usage, uint tiling, Span<byte> p, uint format = Rgba8, uint flags = 0)
     {
         if (proc == 0 || !ImageUsage(usage, format) || tiling > 1 || (format == DepthStencil && tiling != 0) || (tiling == 1 && (usage & ~(TransferSource | TransferDestination)) != 0)) return FormatNotSupported;
+        if (flags != 0 && (flags != CubeCompatible || !TextureDomain(format, tiling, usage) ||
+            profile.CubeSide == 0 || profile.ArrayLayers < 6)) return FormatNotSupported;
         p.Clear();
         int rc;
         fixed (byte* ptr = p)
             rc = ((delegate* unmanaged<nint, uint, uint, uint, uint, uint, void*, int>)proc)
-                (physical, format, Image2D, tiling, usage, 0, ptr);
+                (physical, format, Image2D, tiling, usage, flags, ptr);
         if (rc != Success) return rc;
         if (U32(p, 0) == 0 || U32(p, 4) == 0 || U32(p, 8) == 0 || U32(p, 12) == 0 ||
             U32(p, 16) == 0 || (U32(p, 20) & 1) == 0) return FormatNotSupported;
-        Put32(p, 0, Math.Min(U32(p, 0), profile.ImageSide)); Put32(p, 4, Math.Min(U32(p, 4), profile.ImageSide));
+        uint side = flags == CubeCompatible ? profile.CubeSide : profile.ImageSide;
+        if (flags == CubeCompatible && U32(p, 16) < 6) return FormatNotSupported;
+        Put32(p, 0, Math.Min(U32(p, 0), side)); Put32(p, 4, Math.Min(U32(p, 4), side));
         Put32(p, 8, 1); Put32(p, 12, TextureDomain(format, tiling, usage) ? Math.Min(U32(p, 12), TextureMipCap) : 1u); Put32(p, 16, Math.Min(U32(p, 16), tiling == 1 ? 1u : profile.ArrayLayers)); Put32(p, 20, U32(p, 20) & (tiling == 0 && ((usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 || format == DepthStencil && (usage & DepthAttachment) != 0) ? 5u : 1u));
         Put64(p, 24, Math.Min(U64(p, 24), profile.AllocationBytes));
         return Success;
@@ -199,10 +204,10 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int QueryImageFormat(Session s, FiberTask task, nint physical, ReadOnlySpan<ulong> f)
     {
-        if ((uint)f[2] is not (Rgba8 or DepthStencil) || (uint)f[3] != Image2D || (uint)f[4] > 1 || (uint)f[6] != 0)
+        if ((uint)f[2] is not (Rgba8 or DepthStencil) || (uint)f[3] != Image2D || (uint)f[4] > 1)
             return FormatNotSupported;
         Span<byte> p = stackalloc byte[32];
-        int rc = ImageFormat(s.PhysicalProfiles[physical], s.ImageFormatProperties, physical, (uint)f[5], (uint)f[4], p, (uint)f[2]);
+        int rc = ImageFormat(s.PhysicalProfiles[physical], s.ImageFormatProperties, physical, (uint)f[5], (uint)f[4], p, (uint)f[2], (uint)f[6]);
         if (rc == Success) Write(task, f[8], p);
         return rc;
     }
@@ -292,19 +297,21 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (U64(b, 8) != 0)
             return d.ExtensionQueueBusy ? FeatureNotPresent : CreateNativeBufferImage(s, d, task, b, output);
         uint width = U32(b, 28), height = U32(b, 32), samples = U32(b, 48), format = U32(b, 24), usage = U32(b, 56), tiling = U32(b, 52), layers = U32(b, 44), mips = U32(b, 40);
-        if (!Header(b, 14) || U32(b, 16) != 0 || U32(b, 20) != Image2D || format is not (Rgba8 or DepthStencil) ||
+        uint flags = U32(b, 16);
+        if (!Header(b, 14) || flags is not (0 or CubeCompatible) || U32(b, 20) != Image2D || format is not (Rgba8 or DepthStencil) ||
             width == 0 || width > d.Profile.ImageSide || height == 0 || height > d.Profile.ImageSide || U32(b, 36) != 1 ||
             mips == 0 || mips > TextureMipCap || mips > 1 && (!TextureDomain(format, tiling, usage) || samples != 1) || layers == 0 || layers > d.Profile.ArrayLayers || samples is not (1 or 4) || tiling > 1 ||
             !ImageUsage(usage, format) || U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined)
             return FormatNotSupported;
+        if (flags == CubeCompatible && (width != height || layers < 6 || samples != 1)) return FormatNotSupported;
         Span<byte> props = stackalloc byte[32];
-        int rc = ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, usage, tiling, props, format);
+        int rc = ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, usage, tiling, props, format, flags);
         if (rc != Success) return rc;
         if (width > U32(props, 0) || height > U32(props, 4) || layers > U32(props, 16) || mips > U32(props, 12) ||
             mips > 1 + System.Numerics.BitOperations.Log2(Math.Max(width, height)) || (U32(props, 20) & samples) == 0) return FormatNotSupported;
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token);
-        b.Clear(); Put32(b, 0, 14); Put32(b, 20, Image2D); Put32(b, 24, format);
+        b.Clear(); Put32(b, 0, 14); Put32(b, 16, flags); Put32(b, 20, Image2D); Put32(b, 24, format);
         Put32(b, 28, width); Put32(b, 32, height); Put32(b, 36, 1);
         Put32(b, 40, mips); Put32(b, 44, layers); Put32(b, 48, samples); Put32(b, 52, tiling); Put32(b, 56, usage);
         ulong native = 0;
@@ -325,7 +332,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             req.TypeBits &= types;
             if (req.Size == 0 || req.Size > d.Profile.AllocationBytes || !IsPowerOfTwo(req.Alignment) || req.TypeBits == 0)
                 return FormatNotSupported;
-            d.Images.Add(token, new Image(native, width, height, usage, tiling, req, samples, format, layers, dedicated, mips));
+            d.Images.Add(token, new Image(native, width, height, usage, tiling, req, samples, format, layers, dedicated, mips, flags));
             WriteToken(task, output, token);
             native = 0;
             return Success;

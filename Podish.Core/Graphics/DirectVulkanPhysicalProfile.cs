@@ -6,7 +6,7 @@ namespace Podish.Core.Graphics;
 // limits are not reservations and are independent of device/container quotas.
 internal sealed class DirectVulkanPhysicalProfile
 {
-    internal const uint ImageSideCap = 2048, ArrayLayerCap = 256, AllocationCountCap = 2048,
+    internal const uint ImageSideCap = 2048, CubeSideCap = 512, ArrayLayerCap = 256, AllocationCountCap = 2048,
         PushBytesCap = 128, DescriptorSlotsCap = 1024, DescriptorSetsCap = 4, ColorAttachmentCap = 8;
     internal const uint VertexAttributeCap = 4, VertexBindingCap = 4, VertexStrideCap = 256, VertexOffsetCap = 248;
     internal const uint VaryingLocationCap = 4, VaryingComponentCap = 16;
@@ -18,7 +18,7 @@ internal sealed class DirectVulkanPhysicalProfile
     private readonly byte[] _nativeProperties, _guestProperties, _memory;
     private readonly MemoryType[] _memoryTypes;
     internal ReadOnlySpan<MemoryType> MemoryTypes => _memoryTypes;
-    internal readonly uint NativeAllocationCount, AllocationCount, ImageSide, ArrayLayers,
+    internal readonly uint NativeAllocationCount, AllocationCount, ImageSide, CubeSide, ArrayLayers,
         FramebufferWidth, FramebufferHeight, ViewportWidth, ViewportHeight, PushBytes, DescriptorSlots, DescriptorSets, ColorAttachments, FramebufferLayers, TexelElements, UniformRange, StorageRange;
     internal readonly uint VertexAttributes, VertexBindings, VertexStride, VertexAttributeOffset, MaxDrawIndex, VertexOutputComponents, FragmentInputComponents;
     internal readonly ulong AllocationBytes, BufferBytes;
@@ -42,6 +42,7 @@ internal sealed class DirectVulkanPhysicalProfile
         uint reserved = Math.Min(DirectVulkanMemoryBudget.InternalAllocationCap, NativeAllocationCount - 1);
         AllocationCount = Clamp(332, Math.Min(AllocationCountCap, NativeAllocationCount - reserved));
         ImageSide = Clamp(300, ImageSideCap);
+        CubeSide = Clamp(308, Math.Min(ImageSide, CubeSideCap));
         ArrayLayers = Clamp(312, ArrayLayerCap);
         PushBytes = Clamp(328, PushBytesCap);
         DescriptorSlots = Math.Min(nativeDescriptorSlots, DescriptorSlotsCap);

@@ -476,11 +476,12 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     case Op.ImageSampleImplicitLod:
                     case Op.ImageSampleExplicitLod:
                         bool explicitLod = op == Op.ImageSampleExplicitLod;
-                        if ((!explicitLod ? w.Length != 5 : !ExplicitSampleOperands(w)) ||
+                        if (w.Length < 5 || (!explicitLod && w.Length != 5) ||
                             !Float4(typeId) ||
                             !_sampledValues.TryGetValue(w[3], out var sample)) return false;
                         uint viewType = _types[_types[_valueTypes[w[3]]].A].B;
-                        if (FloatInterfaceComponents(_valueTypes[w[4]]) != (viewType == 1 ? 2u : 3u)) return false;
+                        if (FloatInterfaceComponents(_valueTypes[w[4]]) != (viewType == 1 ? 2u : 3u) ||
+                            explicitLod && !ExplicitSampleOperands(w, viewType)) return false;
                         _samples.Add(sample);
                         return _samples.Count <= 8;
                     default: return false;
@@ -496,7 +497,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             return true;
         }
 
-        private bool ExplicitSampleOperands(ReadOnlySpan<uint> w)
+        private bool ExplicitSampleOperands(ReadOnlySpan<uint> w, uint viewType)
         {
             // The official validator checks operand grammar. Accept only Lod
             // or Grad, never offsets, bias, sparse or other operand masks.
@@ -507,7 +508,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 return Float32(_valueTypes[w[6]]) &&
                     (!_floatConstants.TryGetValue(w[6], out float lod) || float.IsFinite(lod));
             return w.Length == 8 && w[5] == 4 &&
-                Float2(_valueTypes[w[6]]) && Float2(_valueTypes[w[7]]);
+                FloatInterfaceComponents(_valueTypes[w[6]]) == (viewType == 3 ? 3u : 2u) &&
+                FloatInterfaceComponents(_valueTypes[w[7]]) == (viewType == 3 ? 3u : 2u);
         }
 
         private bool BoundedIndex(uint id, uint length)
@@ -628,11 +630,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (!Storage(w[2]) || (w[2] == UniformConstant) != OpaqueType(w[3])) return false;
                     _types[resultId] = new Type(Op.TypePointer, w[3], w[2]); return true;
                 case Op.TypeImage:
-                    // float, 2D or 2D array, non-depth, single sample,
+                    // float, 2D, 2D array or non-array cube, non-depth, single sample,
                     // sampled (not storage), Unknown image format.
-                    if (w.Length != 9 || !Float32(w[2]) || w[3] != 1 || w[4] != 0 ||
-                        w[5] > 1 || w[6] != 0 || w[7] != 1 || w[8] != 0) return false;
-                    _types[resultId] = new Type(Op.TypeImage, w[2], w[5] == 0 ? 1u : 5u); return true;
+                    if (w.Length != 9 || !Float32(w[2]) || w[3] is not (1 or 3) || w[4] != 0 ||
+                        w[5] > 1 || w[3] == 3 && w[5] != 0 || w[6] != 0 || w[7] != 1 || w[8] != 0) return false;
+                    _types[resultId] = new Type(Op.TypeImage, w[2], w[3] == 3 ? 3u : w[5] == 0 ? 1u : 5u); return true;
                 case Op.TypeSampler:
                     _types[resultId] = new Type(Op.TypeSampler, 0, 0); return true;
                 case Op.TypeSampledImage:

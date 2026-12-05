@@ -229,10 +229,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> b = stackalloc byte[80]; Read(task, address, b);
         ulong token = U64(b, 24);
         uint viewType = U32(b, 32);
-        if (U32(b, 0) != 15 || U32(b, 16) != 0 || viewType is not (1 or 5) || b[40..56].IndexOfAnyExcept((byte)0) >= 0 ||
+        if (U32(b, 0) != 15 || U32(b, 16) != 0 || viewType is not (1 or 3 or 5) || b[40..56].IndexOfAnyExcept((byte)0) >= 0 ||
             !d.Images.TryGetValue(token, out var image) || !image.Bound || U32(b, 36) != image.Format ||
             !ReadImageSelection(b[56..], image, out var selected) ||
-            (viewType == 1 && selected.Layers != 1 || image.Imported != null && viewType != 1) ||
+            (viewType == 1 && selected.Layers != 1 || viewType == 3 && (image.Flags != CubeCompatible || selected.Layers != 6) || image.Imported != null && viewType != 1) ||
             selected.Levels > 1 && !TextureDomain(image.Format, image.Tiling, image.Usage)) return InitializationFailed;
         uint usage = image.Usage;
         Span<byte> extension = stackalloc byte[24]; extension.Clear();

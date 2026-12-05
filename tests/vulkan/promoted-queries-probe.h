@@ -105,6 +105,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     CHECK(maintenance.maxPerSetDescriptors == 1024 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);
     CHECK(properties.properties.apiVersion == VK_API_VERSION_1_0 && driver.driverID == 28 && driver.driverName[0]);
     CHECK(properties.properties.limits.maxImageDimension2D == 2048 &&
+          properties.properties.limits.maxImageDimensionCube == 512 &&
           properties.properties.limits.maxImageArrayLayers == 256 &&
           properties.properties.limits.maxMemoryAllocationCount == 2048 &&
           properties.properties.limits.maxFramebufferWidth == 2048 &&
@@ -162,6 +163,15 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     VkImageFormatProperties2 image = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
     CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
     CHECK(image.imageFormatProperties.maxExtent.width >= 32);
+    input.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    input.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
+    CHECK(image.imageFormatProperties.maxExtent.width == 512 && image.imageFormatProperties.maxArrayLayers >= 6 &&
+          image.imageFormatProperties.maxMipLevels >= 4 &&
+          image.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+    input.flags = 0;
+    input.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    line("PASS: promoted cube-compatible image format capability intersects real native query and guest cap");
     VkPhysicalDeviceExternalBufferInfo externalBuffer = {.sType =
                                                              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
                                                          .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
