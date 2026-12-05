@@ -32,20 +32,33 @@ def extract(data):
         number = feature.get("number")
         if not vulkan(feature) or number not in ("1.0", "1.1", "1.2", "1.3", "1.4"):
             continue
-        version = versions.setdefault(number, {"commands": set(), "types": set()})
+        version = versions.setdefault(number, {"commands": set(), "types": set(), "featureRequirements": []})
         for req in feature.findall("require"):
             if not vulkan(req):
                 continue
             version["commands"].update(c.get("name") for c in req.findall("command"))
             version["types"].update(t.get("name") for t in req.findall("type"))
+            required = [dict(c.attrib) for c in req.findall("feature") if vulkan(c)]
+            if required:
+                version["featureRequirements"].append({"depends": req.get("depends", ""),
+                    "source": feature.get("name"), "features": required})
     for version in versions.values():
         names.update(version["commands"])
         types.update(version["types"])
     assert len(versions["1.0"]["commands"]) == 137
-    for extension in root.findall("extensions/extension"):
+    extensions = {e.get("name"): e for e in root.findall("extensions/extension")
+                  if "vulkan" in e.get("supported", "").split(",")}
+    for name, extension in extensions.items():
+        if not name.startswith(("VK_KHR_", "VK_EXT_")):
+            continue
         target = extension.get("promotedto", "")
-        if target not in ("VK_VERSION_1_1", "VK_VERSION_1_2", "VK_VERSION_1_3", "VK_VERSION_1_4") or \
-                "vulkan" not in extension.get("supported", "").split(","):
+        path = [target]
+        while target in extensions and target:
+            target = extensions[target].get("promotedto", "")
+            if target in path:
+                raise ValueError("cyclic extension promotion")
+            path.append(target)
+        if target not in ("VK_VERSION_1_1", "VK_VERSION_1_2", "VK_VERSION_1_3", "VK_VERSION_1_4"):
             continue
         cmd, typ = set(), set()
         for req in extension.findall("require"):
@@ -57,7 +70,11 @@ def extract(data):
         types.update(typ)
         promoted[extension.get("name")] = {
             "version": target.removeprefix("VK_VERSION_").replace("_", "."),
-            "type": extension.get("type"), "commands": sorted(cmd), "types": sorted(typ)
+            "type": extension.get("type"), "commands": sorted(cmd), "types": sorted(typ),
+            "promotionPath": path, "depends": extension.get("depends", ""),
+            "featureRequirements": [{"depends": req.get("depends", ""),
+                "features": [dict(c.attrib) for c in req.findall("feature") if vulkan(c)]}
+                for req in extension.findall("require") if vulkan(req) and req.findall("feature")]
         }
     registry_commands = {}
     for cmd in root.findall("commands/command"):
@@ -98,7 +115,7 @@ def extract(data):
         structures[name] = {"extends": struct.get("structextends", "").split(",") if struct.get("structextends") else [],
                             "members": members}
     return {"revision": REVISION, "sha256": SHA256,
-            "core": {k: {n: sorted(v) for n, v in value.items()} for k, value in versions.items()},
+            "core": {k: {n: sorted(v) if isinstance(v, set) else v for n, v in value.items()} for k, value in versions.items()},
             "promoted": promoted, "commands": commands, "aliases": aliases,
             "structures": structures}
 

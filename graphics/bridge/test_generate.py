@@ -31,8 +31,13 @@ class GeneratedElfTests(unittest.TestCase):
     def test_promoted_inventory(self):
         self.assertEqual({k: len(v["commands"]) for k, v in VULKAN_INVENTORY["core"].items()},
                          {"1.0": 137, "1.1": 28, "1.2": 13, "1.3": 37, "1.4": 19})
-        self.assertEqual(len(VULKAN_INVENTORY["aliases"]), 96)
-        self.assertEqual(len(VULKAN_INVENTORY["promoted"]), 86)
+        self.assertEqual(len(VULKAN_INVENTORY["aliases"]), 97)
+        self.assertEqual(len(VULKAN_INVENTORY["promoted"]), 92)
+        self.assertEqual(VULKAN_INVENTORY["promoted"]["VK_EXT_line_rasterization"]["promotionPath"],
+                         ["VK_KHR_line_rasterization", "VK_VERSION_1_4"])
+        self.assertTrue(any(f["name"] == "fullDrawIndexUint32"
+                            for req in VULKAN_INVENTORY["core"]["1.4"]["featureRequirements"]
+                            for f in req["features"]))
         entries = {e[0]: e for e in VULKAN}
         for name, op, bit, scope in VULKAN_PROMOTED_POLICY:
             canonical = vulkan_canonical_name(name)
