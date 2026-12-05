@@ -5,13 +5,13 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>PodishVenus</string>
+    <string>PodishCompositor</string>
     <key>CFBundleIdentifier</key>
-    <string>org.podish.Venus</string>
+    <string>org.podish.Compositor</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>PodishVenus</string>
+    <string>PodishCompositor</string>
     <key>CFBundlePackageType</key>
     <string>FMWK</string>
     <key>CFBundleShortVersionString</key>

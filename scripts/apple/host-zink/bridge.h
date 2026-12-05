@@ -9,7 +9,7 @@ extern "C" {
 
 #define PODISH_ZINK_EXPORT __attribute__((visibility("default")))
 
-/* Lifecycle calls are serialized by the VirGL renderer worker. */
+/* Lifecycle calls must be serialized by the Host GL context owner. */
 PODISH_ZINK_EXPORT int podish_zink_initialize(void* vk_get_instance_proc_addr);
 PODISH_ZINK_EXPORT void podish_zink_shutdown(void);
 PODISH_ZINK_EXPORT void* podish_zink_create_context(bool shared, int major, int minor, bool compatibility);

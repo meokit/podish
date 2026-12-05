@@ -61,7 +61,7 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
 
     internal static DesktopVulkanRenderer Create(string frameworkDirectory, nint layer,
         DisplaySize logicalSize, DisplaySize pixelSize, ILogger logger) =>
-        CreateFromLibrary(Path.Combine(frameworkDirectory, "PodishVenus.framework", "PodishVenus"),
+        CreateFromLibrary(Path.Combine(frameworkDirectory, "PodishCompositor.framework", "PodishCompositor"),
             layer, logicalSize, pixelSize, logger);
 
     internal static DesktopVulkanRenderer CreateFromLibrary(string libraryPath, nint layer,

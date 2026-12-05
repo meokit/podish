@@ -265,12 +265,12 @@ struct Compositor {
         VkFormat imageFormat = VK_FORMAT_UNDEFINED;
         VkResult result = import(vkDevice, metalTexture, width, height, &texture->vkImage, &imageFormat);
         if (result != VK_SUCCESS) {
-            setVulkanError("Import shared VirGL Metal texture", result);
+            setVulkanError("Import shared Metal Metal texture", result);
             return {};
         }
 
         TextureDesc desc;
-        desc.Name = "Podish shared VirGL texture";
+        desc.Name = "Podish shared Metal texture";
         desc.Type = RESOURCE_DIM_TEX_2D;
         desc.Width = width;
         desc.Height = height;
@@ -281,7 +281,7 @@ struct Compositor {
         RefCntAutoPtr<IRenderDeviceVk> vulkan(device, IID_RenderDeviceVk);
         vulkan->CreateTextureFromVulkanImage(texture->vkImage, desc, RESOURCE_STATE_SHADER_RESOURCE, &texture->image);
         if (!texture->image) {
-            setError("DiligentCore could not wrap the shared VirGL image");
+            setError("DiligentCore could not wrap the shared Metal image");
             return {};
         }
         return bindImage(*texture, false) ? std::move(texture) : nullptr;

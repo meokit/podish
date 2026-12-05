@@ -3,10 +3,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-OUT_DIR="${PODISH_VENUS_DIR:-${REPO_ROOT}/PodishApp/artifacts/venus/vulkan}"
+OUT_DIR="${PODISH_VULKAN_ARTIFACTS_DIR:-${REPO_ROOT}/PodishApp/artifacts/vulkan/vulkan}"
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
-CACHE_DIR="${PODISH_VENUS_DEPS_DIR:-${OUT_DIR}/_cache}"
+CACHE_DIR="${PODISH_VULKAN_DEPS_DIR:-${OUT_DIR}/_cache}"
 mkdir -p "${CACHE_DIR}"
 CACHE_DIR="$(cd "${CACHE_DIR}" && pwd)"
 
@@ -17,12 +17,12 @@ SPIRV_TOOLS_REV=ef96ed763b43b59b33b31b362f09a02b729fa1c9
 SPIRV_TRANSLATOR_REV=1d83c989929dbb73a08c701d25e02569c6348726
 VULKAN_HEADERS_REV=6802bb4733b63ed5efd3adb308a6c885ef180ea1
 
-mesa_patches=("${SCRIPT_DIR}/venus/kosmickrisp-ios-metal-wsi.patch"
-    "${SCRIPT_DIR}/venus/kosmickrisp-metal-texture-capabilities.patch"
-    "${SCRIPT_DIR}/venus/kosmickrisp-drawable-ownership.patch"
-    "${SCRIPT_DIR}/venus/kosmickrisp-drawable-residency.patch"
-    "${SCRIPT_DIR}/venus/kosmickrisp-virgl-metal-texture.patch"
-    "${SCRIPT_DIR}/venus/kosmickrisp-linear-buffer-texture.patch")
+mesa_patches=("${SCRIPT_DIR}/compositor/kosmickrisp-ios-metal-wsi.patch"
+    "${SCRIPT_DIR}/compositor/kosmickrisp-metal-texture-capabilities.patch"
+    "${SCRIPT_DIR}/compositor/kosmickrisp-drawable-ownership.patch"
+    "${SCRIPT_DIR}/compositor/kosmickrisp-drawable-residency.patch"
+    "${SCRIPT_DIR}/compositor/kosmickrisp-shared-metal-texture.patch"
+    "${SCRIPT_DIR}/compositor/kosmickrisp-linear-buffer-texture.patch")
 
 prepare_mesa_source() (
     local destination="$1"
@@ -268,7 +268,7 @@ MESON
     mkdir -p "${resources}/Licenses"
     cp "${build}/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib" "${framework_binary}"
     xcrun install_name_tool -id "${install_name}" "${framework_binary}"
-    cp "${SCRIPT_DIR}/venus/Info.plist" "${resources}/Info.plist"
+    cp "${SCRIPT_DIR}/compositor/Info.plist" "${resources}/Info.plist"
     plutil -replace CFBundleExecutable -string "${name}" "${resources}/Info.plist"
     plutil -replace CFBundleName -string "${name}" "${resources}/Info.plist"
     plutil -replace CFBundleIdentifier -string org.podish.KosmicKrisp "${resources}/Info.plist"
