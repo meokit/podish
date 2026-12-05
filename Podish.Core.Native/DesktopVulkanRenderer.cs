@@ -165,10 +165,28 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
             return null;
         }
 
-        frame.Buffer.Retain();
-        var result = new Texture(this, texture, descriptor, frame.ForkConsumer());
-        _liveImports.Add(result);
-        return result;
+        WaylandGpuFrame? retained = null;
+        try
+        {
+            var owned = frame.ForkConsumer();
+            frame.Buffer.Retain();
+            retained = owned;
+            var result = new Texture(this, texture, descriptor, owned);
+            _liveImports.Add(result);
+            return result;
+        }
+        catch
+        {
+            // Import succeeded but no draw has used it. Retire immediately,
+            // and give back only the references acquired by this import.
+            _destroyTexture(_renderer, texture);
+            if (retained is { } owned)
+            {
+                owned.ReleaseConsumer();
+                owned.Buffer.Release();
+            }
+            throw;
+        }
     }
 
     public void FillRect(DisplayRect rect, DisplayColor color) =>
@@ -247,8 +265,11 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     {
         if (_disposed) return;
         _destroyTexture(_renderer, handle);
-        if (texture.Source != null && _liveImports.Remove(texture))
+        if (texture.Source != null && _liveImports.Contains(texture))
+        {
             _retiredImports.Enqueue(texture.Frame!.Value, _usedImports.Contains(texture) ? ulong.MaxValue : texture.LastUse);
+            _liveImports.Remove(texture);
+        }
     }
 
     public void Dispose()

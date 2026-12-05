@@ -1782,6 +1782,12 @@ internal class Program
             return 125;
         }
 
+        if (compositorLibraryPath != null && (!OperatingSystem.IsMacOS() || !enableWaylandServer))
+        {
+            Logger.LogError("--compositor requires macOS and --wayland-server.");
+            return 125;
+        }
+
         var waylandDisplayState = enableWaylandServer
             ? new WaylandDisplayServerState(ProgramLoggerFactory, waylandDesktopOptions, enableGles,
                 OperatingSystem.IsMacOS() ? compositorLibraryPath : null)

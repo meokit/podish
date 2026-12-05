@@ -46,8 +46,10 @@ public sealed class SharedGpuEpochTests
         ulong ticket = backing.SnapshotPublished()!.Value;
         Assert.True(backing.TryRead(ticket, out var a));
         Assert.True(backing.TryRead(ticket, out var b));
-        var gpu = a!.Fork(); // queue -> actual native texture
         using var write = backing.ReserveWrite(scheduler)!;
+        // A command already admitted before the reservation may still
+        // transfer ownership to the actual native texture.
+        var gpu = a!.Fork();
         Assert.False(write.Ready.Signaled);
         Assert.False(write.TryBegin());
         Assert.False(backing.TryRead(ticket, out _)); // late commit

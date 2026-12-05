@@ -67,8 +67,9 @@ internal readonly record struct WaylandDisplayCommand(
         SharedMemoryFile?.Get();
         if (Kind == WaylandDisplayCommandKind.PresentGpuSurface)
         {
+            var retained = GpuFrame.ForkConsumer();
             GpuFrame.Buffer.Retain();
-            return this with { GpuFrame = GpuFrame.ForkConsumer() };
+            return this with { GpuFrame = retained };
         }
         return this;
     }

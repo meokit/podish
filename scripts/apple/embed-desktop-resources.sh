@@ -21,7 +21,7 @@ done
 
 mkdir -p "${resource_dir}" "${framework_dir}"
 rm -rf "${resource_dir}/PodishRootfs" "${resource_dir}/PodishGlesGuest" \
-       "${framework_dir}/PodishCompositor.framework" "${framework_dir}/PodishHostZink.framework" \
+       "${framework_dir}/PodishVenus.framework" "${framework_dir}/PodishCompositor.framework" "${framework_dir}/PodishHostZink.framework" \
        "${framework_dir}/PodishKosmicKrisp.framework" "${framework_dir}/libEGL.framework" \
        "${framework_dir}/libGLESv2.framework"
 mkdir -p "${resource_dir}/PodishRootfs/blobs" "${resource_dir}/PodishRootfs/indexes"

@@ -137,7 +137,7 @@ internal sealed class NativeDesktopSession : IDisposable
 #if PODISH_APPLE_VULKAN
             _callbacks.NotifyStatus(1, "Initializing DiligentCore Vulkan compositor...");
             const bool glesEnabled = false;
-            const bool sharedGpu = true;
+            bool sharedGpu = OperatingSystem.IsMacOS();
 #else
             _callbacks.NotifyStatus(1, "Initializing ANGLE Metal compositor...");
             var glesEnabled = _enableGles && !string.IsNullOrWhiteSpace(_glesGuestDir) &&

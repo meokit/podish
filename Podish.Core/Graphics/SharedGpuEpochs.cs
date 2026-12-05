@@ -24,8 +24,8 @@ internal sealed class SharedGpuEpochs
         {
             reader = null;
             if (_writer != null || ticket != _published || ticket == 0) return false;
-            _readers++;
             reader = new ConsumerLease(this);
+            _readers = checked(_readers + 1);
             return true;
         }
     }
@@ -52,8 +52,9 @@ internal sealed class SharedGpuEpochs
             lock (owner._gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                var fork = new ConsumerLease(owner);
                 owner._readers = checked(owner._readers + 1);
-                return new ConsumerLease(owner);
+                return fork;
             }
         }
 

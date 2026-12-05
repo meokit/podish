@@ -92,8 +92,9 @@ internal readonly record struct DesktopDisplayCommand(
         SharedMemoryFile?.Get();
         if (Kind == DesktopDisplayCommandKind.PresentGpuSurface)
         {
+            var retained = GpuFrame.ForkConsumer();
             GpuFrame.Buffer.Retain();
-            return this with { GpuFrame = GpuFrame.ForkConsumer() };
+            return this with { GpuFrame = retained };
         }
         return this;
     }

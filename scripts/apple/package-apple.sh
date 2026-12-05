@@ -136,6 +136,11 @@ verify_app_graphics() {
         resources="${bundle_root}/Resources"
     fi
     dependencies="$(otool -L "${executable}")"
+    # Reusing Xcode output must not accidentally retain the removed framework.
+    if [[ -e "${frameworks}/PodishVenus.framework" || "${dependencies}" == *PodishVenus.framework* ]]; then
+        echo "error: retired guest GPU framework is still present in ${app}" >&2
+        return 1
+    fi
     if [[ "${BACKEND}" == vulkan ]]; then
         local compositor="${frameworks}/PodishCompositor.framework/PodishCompositor"
         local kosmickrisp="${frameworks}/PodishKosmicKrisp.framework/PodishKosmicKrisp"
