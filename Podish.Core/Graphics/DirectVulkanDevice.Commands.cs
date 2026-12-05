@@ -608,7 +608,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Coherent CPU writes required by GPU reads become available before
         // submit. Noncoherent allocations require explicit guest flush.
         foreach (var transfer in command.Transfers)
-            if (transfer.Read is { } read &&
+            if (transfer.Read is { } read && command.Indices?.Range != read &&
                 TryMappedIntersection(d, read, out var mapping, out ulong offset, out ulong length))
                 Upload(task, mapping, offset, length);
 

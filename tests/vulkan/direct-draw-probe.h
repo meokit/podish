@@ -684,12 +684,24 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         api->freeMemory(device, uniformBuffer.memory, NULL);
     }
     if (vertexInput) {
+        // Binding by itself records a native buffer reference even without a
+        // draw. Destruction must invalidate this executable command too.
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdBindVertexBuffers(command, 0, 1, &vertexBuffer.buffer, &vertexOffset);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
         vkUnmapMemory(device, vertexBuffer.memory);
         api->destroyBuffer(device, vertexBuffer.buffer, NULL);
+        CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
         api->freeMemory(device, vertexBuffer.memory, NULL);
         if (indexed) {
+            CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+            CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+            vkCmdBindIndexBuffer(command, indexBuffer.buffer, indexOffset, indexType);
+            CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
             vkUnmapMemory(device, indexBuffer.memory);
             api->destroyBuffer(device, indexBuffer.buffer, NULL);
+            CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
             api->freeMemory(device, indexBuffer.memory, NULL);
         }
     }
