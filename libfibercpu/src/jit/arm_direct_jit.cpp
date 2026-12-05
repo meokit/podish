@@ -186,6 +186,10 @@ public:
 }  // namespace arm_jit
 
 #if FIBERCPU_AARCH64_WASM_JIT
+#if FIBERCPU_AARCH64_HOT_PROFILE
+void aarch64::ProfileGlobalWasmEntry(uintptr_t slot) { arm_jit::ArmTable().ProfileEntry(slot); }
+std::string ArmWasmGlobalProfile() { return arm_jit::ArmTable().ProfileSnapshot(); }
+#endif
 void ArmWasmJitOnBlockInvalidate(aarch64::detail::BasicBlock& block) {
     const int slot = static_cast<int>(reinterpret_cast<uintptr_t>(block.header.entry));
     if (arm_jit::ArmTable().Release(slot, &block)) arm_jit::DetachWasmBlock(block, 0);

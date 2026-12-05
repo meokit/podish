@@ -22,6 +22,8 @@ def parse_fields(text):
     values = {}
     for token in text.split():
         key, value = token.split("=", 1)
+        if key == "hot_blocks" or key.startswith("global_"):
+            continue
         if key in ARRAYS:
             values[key] = {int(k): int(v) for k, v in
                            (x.split(":") for x in value.split(",") if x)}

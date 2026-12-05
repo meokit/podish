@@ -349,6 +349,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
 #endif
 #if FIBERCPU_AARCH64_HOT_PROFILE
     memory.hot_profile = engine.arm_hot_profile.get();
+    if (memory.hot_profile) memory.hot_profile->generation = engine.mmu.code_cache().generation;
 #endif
     aarch64::Profile profile{};
 #if FIBERCPU_AARCH64_SMP
@@ -584,7 +585,8 @@ int AArch64_DumpHotProfile(EmuState* state, char* buffer, size_t capacity) {
 #if FIBERCPU_AARCH64_HOT_PROFILE
     if (!state || !buffer || !capacity) return -1;
     if (!state->arm_hot_profile) state->arm_hot_profile = std::make_shared<fiberish::aarch64::HotProfile>();
-    const auto& p = *state->arm_hot_profile;
+    auto& p = *state->arm_hot_profile;
+    ++p.epoch;
     std::string output;
     const auto field = [&](const char* name, uint64_t value) {
         output += name;
@@ -628,6 +630,23 @@ int AArch64_DumpHotProfile(EmuState* state, char* buffer, size_t capacity) {
     array("stops", p.stops);
     array("empty_stops", p.empty_stops);
     array("unsupported_prefix", p.unsupported_prefix);
+    auto samples = p.blocks;
+    std::ranges::sort(samples, [](const auto& a, const auto& b) { return a.count - a.error > b.count - b.error; });
+    output += "hot_blocks=";
+    for (unsigned i = 0; i < 12 && samples[i].count; ++i) {
+        const auto& s = samples[i];
+        // decimal PC/hash, estimate/lower bound, observed intervals, cache generations
+        for (uint64_t value :
+             {s.pc, s.hash, s.count, s.count - s.error, uint64_t(s.epochs), s.first_generation, s.last_generation}) {
+            output += std::to_string(value);
+            output += ':';
+        }
+        output += ',';
+    }
+    output += ' ';
+#if FIBERCPU_AARCH64_WASM_JIT
+    output += fiberish::ArmWasmGlobalProfile();
+#endif
     if (output.size() >= capacity) return -1;
     std::memcpy(buffer, output.data(), output.size());
     buffer[output.size()] = 0;

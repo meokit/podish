@@ -3,6 +3,10 @@
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
+#if FIBERCPU_AARCH64_HOT_PROFILE
+#include <array>
+#include <string>
+#endif
 
 namespace fiberish {
 
@@ -30,13 +34,25 @@ public:
     bool Release(int slot, const void* expected_owner);
     void ReleaseArena(const void* arena);
     void Reset(void (*detach)(void* owner, int slot, void* context), void* context);
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    void ProfileEntry(uintptr_t slot);
+    std::string ProfileSnapshot() const;
+#endif
 
 private:
     struct Slot {
         void* owner = nullptr;
         const void* arena = nullptr;
         uint64_t allocation_order = 0;
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        uint64_t sample_uses = 0;
+#endif
     };
+#if FIBERCPU_AARCH64_HOT_PROFILE
+    void ProfileRetire(const Slot& slot, bool replaced);
+    uint64_t sampled_uses_ = 0;
+    std::array<uint64_t, 5> replaced_uses_{}, released_uses_{};
+#endif
 
     bool Grow(uint32_t capacity);
     void RebuildFreeSlots();
