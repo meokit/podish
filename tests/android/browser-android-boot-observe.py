@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Observe a real prepared Android image. Frame delivery != Android boot completion."""
 import argparse
+import re
 from pathlib import Path
 import time
 from playwright.sync_api import sync_playwright, expect
+from browser_boot_milestones import boot_milestones
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--url", required=True)
@@ -12,6 +14,8 @@ parser.add_argument("--out", type=Path, required=True)
 parser.add_argument("--chrome")
 parser.add_argument("--timeout", type=int, default=720)
 parser.add_argument("--after-frame", type=int, default=300)
+parser.add_argument("--require-boot-completed", action="store_true", help="Fail if the prepared image never reports actual boot_completed=1")
+parser.add_argument("--require-launcher-displayed", action="store_true", help="Fail if the guest never logs Displayed com.android.launcher3/ (visual verification still required)")
 parser.add_argument("--profile-host", action="store_true", help="Sample Chromium CPU/RSS, HTTP ranges and sync Wasm module creation (requires psutil)")
 args = parser.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
@@ -20,10 +24,17 @@ with sync_playwright() as p:
     browser = p.chromium.launch(headless=True, executable_path=args.chrome)
     page = browser.new_page(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
     origin = time.monotonic()
-    page.on("console", lambda message: print(f"T+{time.monotonic() - origin:.3f}", "CONSOLE", message.type, message.text, flush=True))
+    observed = {"boot_completed": None, "launcher_displayed": None}
+    def observe_console(message):
+        elapsed = time.monotonic() - origin
+        value = message.text
+        print(f"T+{elapsed:.3f}", "CONSOLE", message.type, value, flush=True)
+        for event in boot_milestones(value):
+            if observed[event] is None:
+                observed[event] = elapsed
+    page.on("console", observe_console)
     if args.profile_host:
         import psutil
-        import re
         root = psutil.Process()
         previous_cpu = {}
         last_sample = origin
@@ -109,6 +120,7 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
     first = None
     previous = None
     last_capture = -30
+    milestone_captures = set()
     while True:
         elapsed = int(time.monotonic() - start)
         if args.profile_host and elapsed >= next_sample:
@@ -125,6 +137,10 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
                 page.screenshot(path=str(args.out / "first-frame.png"))
                 page.locator("canvas").screenshot(path=str(args.out / "first-frame-canvas.png"))
                 print(f"T+{elapsed}s real guest frame captured", flush=True)
+            for event, timestamp in observed.items():
+                if timestamp is not None and event not in milestone_captures:
+                    page.locator("canvas").screenshot(path=str(args.out / f"{event}-canvas.png"))
+                    milestone_captures.add(event)
             if elapsed - last_capture >= 30:
                 page.locator("canvas").screenshot(path=str(args.out / f"canvas-{elapsed:04}.png"))
                 last_capture = elapsed
@@ -136,7 +152,9 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
         page.wait_for_timeout(2000)
     page.locator(".android-app").evaluate("(el) => el.scrollTop = 0")
     page.screenshot(path=str(args.out / "final.png"))
-    print(f"RESULT first_frame_seconds={first} final_status={status}", flush=True)
+    print(f"RESULT first_frame_seconds={first} final_status={status} "
+          f"guest_boot_completed_seconds={observed['boot_completed']} "
+          f"guest_launcher_displayed_seconds={observed['launcher_displayed']}", flush=True)
     if status in ("First frame received", "Session started · waiting for display"):
         page.get_by_role("button", name="Stop session").click()
         expect(page.locator(".android-status")).to_have_text("Stopped", timeout=15000)
@@ -144,3 +162,7 @@ WebAssembly.Module = new Proxy(WebAssembly.Module, {
     elif status in ("Preparing runtime", "Loading image"):
         page.get_by_role("button", name="Cancel launch").click()
     browser.close()
+    if args.require_boot_completed and observed["boot_completed"] is None:
+        raise SystemExit("Guest boot_completed=1 was not observed")
+    if args.require_launcher_displayed and observed["launcher_displayed"] is None:
+        raise SystemExit("Guest Launcher3 displayed log was not observed")
