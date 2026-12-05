@@ -1,5 +1,7 @@
 # Direct Vulkan: core device dispatch, stage 6a
 
+Latest update: [stage 6b](#stage-6b-transfer-resource-views-descriptor-objects-15-more-operations) adds 15 operations; 32 required device procs remain.
+
 Status: experimental opt-in token and Android HAL personalities, **not a
 complete Vulkan 1.0 implementation or a working stock Android device dispatch**.
 The stock Android 13 loader now has 47 missing mandatory device procedures
@@ -214,3 +216,190 @@ Raw local logs: `/tmp/stage6-native-core.log`,
 `/tmp/stage6-native-*-hal*.log`, `/tmp/stage6-smp-*-hal*.log`,
 `/tmp/stage6-stock-*.log`, `/tmp/stage6-hal-lifecycle.log`,
 `/tmp/stage6-gles-*.log`, `/tmp/stage6-venus*.log`.
+
+# Stage 6b: transfer, resource views, descriptor objects (15 more operations)
+
+The stage-6a 47-name list above is historical. Actual stock Android loader
+diagnostics now contain **32 missing device entry points**, down from 71
+at stage 5 and 47 at stage 6a. The new 15 operations are genuine native
+Vulkan calls with bounded parameter domains, not resolver-only stubs.
+Stock logical device creation still fails, and the HAL remains opt-in.
+
+## Transfer and resource views
+
+- `vkCmdUpdateBuffer`: bound transfer-destination buffer, aligned offset,
+  length and guest data, length in 4..65536 bytes. Snapshot guest payload
+  into one bounded rented buffer and call the native command; Vulkan
+  copies the payload at recording time. No guest pointer is retained.
+  Recorded transfer intervals and synchronous submit readback use the
+  existing staging and lifetime rules.
+- `vkCmdCopyBufferToImage`, `vkCmdCopyImage`, `vkCmdBlitImage`: whole-image
+  RGBA8, one mip/layer/sample, one checked region, no aliasing, correct
+  transfer layouts, actual bound typed resource ownership. Buffer uploads
+  register a read-only staging interval (no invented buffer write).
+  Image copy uses same dimensions; nearest blit supports resize, not
+  flips, and requires the actual source/destination tiling format features
+  and a graphics queue. Existing image-defined/layout state is committed
+  only after completed submit. Rejected void calls poison recording.
+- `vkCreateBufferView`, `vkDestroyBufferView`: real RGBA8 texel views of
+  bound uniform/storage texel buffers, native format-feature check,
+  minTexelBufferOffsetAlignment, four-byte texel alignment,
+  maxTexelBufferElements and complete range checks, including
+  VK_WHOLE_SIZE normalization. A live view keeps its buffer alive.
+- `vkGetImageSubresourceLayout`: the native image format query and image
+  create path now accept linear RGBA8 transfer-only images when the
+  driver supports them. Query only the color aspect, mip/layer zero of
+  a linear image, returning actual offset/size/rowPitch/arrayPitch/depthPitch,
+  bounded against its native memory requirement. No fake optimal-tile
+  layout and no raw guest access to driver image allocation; images
+  remain exclusively bound and unmappable under existing policy.
+  Format-properties queries advertise only supported actual feature bits.
+
+## Descriptor objects and resource updates
+
+Eight additional operations: `vkCreateDescriptorSetLayout`,
+`vkDestroyDescriptorSetLayout`, `vkCreateDescriptorPool`,
+`vkDestroyDescriptorPool`, `vkResetDescriptorPool`,
+`vkAllocateDescriptorSets`, `vkFreeDescriptorSets`,
+`vkUpdateDescriptorSets`.
+
+Separate per-device typed layout/pool/set dictionaries, 16 layouts,
+8 pools, 32 live sets. Each pool has at most 8 sets, bounded per-type
+capacities (64), and core FREE_DESCRIPTOR_SET_BIT or flags zero.
+Layouts allow at most 8 unique bindings (binding index <32), 16 total
+slots, at most 4 per type, vertex/fragment stage flags; no immutable
+samplers or extension structures. Accepted resource types are uniform/
+storage buffer, uniform/storage texel buffer view, sampler, sampled
+image and combined image/sampler. Dynamic descriptors, storage images,
+input attachments and descriptor indexing remain unsupported.
+
+Allocation validates the entire layout array and pool capacity before
+dispatching, reserves tokens/bookkeeping and preflights the guest output.
+Native failure leaves no published handles. If later output copying
+fails, free the allocated sets for a free-enabled pool; if a no-free pool
+cannot free an individual set, unreachable allocations stay charged
+against that pool's fixed quota until actual native reset/destroy.
+No guest token aliases an orphan. Explicit free validates unique handles,
+pool membership and free flag. Reset and destroy implicitly invalidate
+all associated sets and release their tracked references.
+
+For update, bounded arrays of `VkWriteDescriptorSet` and
+`VkCopyDescriptorSet` (8 each) and the selected typed nested payloads
+are copied and validated in host memory before the first native
+mutation. A write covers a single declared binding, up to four elements;
+buffer usage, actual native alignment/range limits, bound allocation
+range and typed owner are checked. Image/view/sampler and texel-view
+handles must belong to the very same device. Unused nested pointers are
+zeroed, pNext rejected, and the native descriptor info contains only
+translated handles and validated scalars. Copies require matching types,
+initialized sources, nonoverlapping ranges where required and observe
+the earlier writes and copies in order. Only after the real void
+`vkUpdateDescriptorSets` returns does host bookkeeping commit the
+reference changes; an invalid later write/copy cannot partially mutate
+native sets. Resource destruction is conservatively rejected while a
+set references the buffer/view/sampler; image and view-parent lifetimes
+compose with that rule. Layouts are retained while reachable sets exist.
+Device teardown destroys command pools, then descriptor pools and
+layouts before referenced graphics/buffers/memory. The existing owner,
+HAL arena identity, pending and SMP lifetime gates are unchanged.
+
+The sampled image path accepts optimal RGBA8 sampled usage and real
+native image views. A bounded image barrier path supports transfer to
+shader-read-only fragment layout; framebuffer creation still requires
+color-attachment usage. Native descriptor sets really receive buffer,
+image, sampler and texel-view writes and copies. **This is not shader
+descriptor consumption:** the current graphics pipeline layout still
+has zero set layouts, SPIR-V binding/vertex-input policy is unchanged,
+and `vkCmdBindDescriptorSets` is not exported. Before exposing shader
+consumption, extend the validated SPIR-V interface and memory safety
+policy, layout compatibility, resource use/command references, layout
+access synchronization and buffer staging at draw/dispatch. No stub
+binding command has been added.
+
+## Actual remaining stock device dispatch (32)
+
+Partitioned from both real Android 13 loader logs:
+
+- Allocation/sparse (2): `vkGetDeviceMemoryCommitment`, `vkQueueBindSparse`.
+  Lazy allocations and sparse features still excluded; no fabricated
+  query or success.
+- Dynamic state (9): `vkCmdSetViewport`, `vkCmdSetScissor`,
+  `vkCmdSetLineWidth`, `vkCmdSetDepthBias`, `vkCmdSetBlendConstants`,
+  `vkCmdSetDepthBounds`, `vkCmdSetStencilCompareMask`,
+  `vkCmdSetStencilWriteMask`, `vkCmdSetStencilReference`.
+- Bind/draw (6): `vkCmdBindDescriptorSets`, `vkCmdBindIndexBuffer`,
+  `vkCmdBindVertexBuffers`, `vkCmdDrawIndexed`, `vkCmdDrawIndirect`,
+  `vkCmdDrawIndexedIndirect`. Real descriptor object groundwork is now
+  present, shader and pipeline compatibility/validation still needed.
+- Compute (3): `vkCreateComputePipelines`, `vkCmdDispatch`,
+  `vkCmdDispatchIndirect`.
+- Remaining image/attachment operations (3):
+  `vkCmdClearDepthStencilImage`, `vkCmdClearAttachments`, `vkCmdResolveImage`.
+  Depth/stencil and multisample resource/pipeline domains not yet supported.
+- GPU synchronization/query (6): `vkCmdSetEvent`, `vkCmdResetEvent`,
+  `vkCmdWaitEvents`, `vkCmdBeginQuery`, `vkCmdEndQuery`,
+  `vkCmdCopyQueryPoolResults`.
+- Push constants, subpasses, secondary commands (3): `vkCmdPushConstants`,
+  `vkCmdNextSubpass`, `vkCmdExecuteCommands`.
+
+Next gates: actual binding + validated shader resource and vertex/index
+interface; dynamic-state support (registry-driven FP AAPCS64 thunk ABI);
+remaining recorded operation handling, including long WaitEvents frame
+and feature-aware core validation. Stock loader device creation and
+real standard-loader queue/command/readback remain the final dispatch
+gate; no claim of Android WSI/HWC or full Vulkan conformance.
+
+## Stage 6b actual verification, Apple M5 Max (2026-12-05)
+
+The existing Bionic probe now additionally invokes the above 15 APIs.
+Nonuniform 32x32 RGBA CPU data is uploaded to a real image, copied to
+another image, and read back after a sentinel GPU fill of the staging
+buffer. A different CPU payload is snapshotted by native
+vkCmdUpdateBuffer, uploaded, and nearest-resized to 16x16 with actual
+GPU pixel verification (each of the 256 expected values). The probe
+also validates bad update alignment/pointers, real native RGBA texel
+views, actual 17x9 linear-image layout, and typed descriptor writes
+and copies. Descriptor resource retention after native update/copy,
+failed multi-write atomicity, wrong kind/device, free/reset/destroy
+and pool exhaustion all tested. SMP includes 32 independent native
+layout/pool/set/update lifetimes on a shared device (4 threads x 8),
+followed by four full independent GPU lifetimes, including abandoned
+live descriptor pools/sets and references at owner teardown.
+
+Representative actual log:
+
+```text
+PASS: native RGBA texel buffer view and parent lifetime
+PASS: actual native linear image subresource layout (17x9)
+PASS: 32 concurrent shared-device descriptor layout/pool/set/update lifetimes
+PASS: real native descriptor buffer/image/sampler writes and copies, pool/set lifecycle (no shader consumption)
+PASS: real GPU update/upload/copy/nearest blit and nonuniform readback
+PASS: original SPIR-V main/main draw; 288 red, 736 blue pixels (geometry checked)
+PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)
+PASS: abandon live native descriptor pool/set and referenced resources for owner teardown
+PASS: 4 concurrent independent Vulkan GPU data-plane lifetimes
+```
+
+The original stock Android loader on both KosmicKrisp and MoltenVK
+reports 32 missing dev procs, then vkCreateDevice -3, and successfully
+cleans up instance and descriptor; fixture exits 7 (expected unresolved
+blocker). The bridge generation still uses the exact same checked-in
+registry and Python-only generator; no guest native compiler or added
+guest C code in production.
+
+| Regression | Result |
+|---|---|
+| Native/smp Release CLI build | Both pass, 0 errors; existing native artifacts reused |
+| Native Core | 2452 pass / 1 skip / 0 fail |
+| Generator | 8/8 pass |
+| Compiler-free MSBuild GenerateGraphicsBridge | Pass (PATH restricted to python3 and sh) |
+| Bionic actual GPU matrix | 8/8 pass: 2 drivers x token/HAL x native/SMP |
+| Shared-device SMP descriptor lifecycle | 32 groups in each SMP run; actual live pool/set owner cleanup |
+| Generated/legacy i386 GLES | Both real GLES 3.0 probes pass |
+| Venus UAPI and absent direct driver fallback | Both pass |
+| Stock Android loader | Both drivers 32 missing; device -3; cleanup pass, exit 7 |
+
+Raw logs on the local test host: `/tmp/stage6b-matrix-*.log`,
+`/tmp/stage6b-stock-*.log`, `/tmp/stage6b-native-core.log`,
+`/tmp/stage6b-native-build.log`, `/tmp/stage6b-smp-build.log`,
+`/tmp/stage6b-gles-*.log`, `/tmp/stage6b-venus*.log`.
