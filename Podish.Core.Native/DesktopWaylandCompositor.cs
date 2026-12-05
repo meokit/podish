@@ -87,18 +87,25 @@ internal readonly record struct DesktopDisplayCommand(
 {
     public LinuxFile? SharedMemoryFile => Kind == DesktopDisplayCommandKind.PresentSurface ? Frame.File : null;
 
-    public void RetainBuffer()
+    public DesktopDisplayCommand RetainBuffer()
     {
         SharedMemoryFile?.Get();
         if (Kind == DesktopDisplayCommandKind.PresentGpuSurface)
+        {
             GpuFrame.Buffer.Retain();
+            return this with { GpuFrame = GpuFrame.ForkConsumer() };
+        }
+        return this;
     }
 
     public void ReleaseBuffer()
     {
         SharedMemoryFile?.Close();
         if (Kind == DesktopDisplayCommandKind.PresentGpuSurface)
+        {
+            GpuFrame.ReleaseConsumer();
             GpuFrame.Buffer.Release();
+        }
     }
 }
 
@@ -2129,8 +2136,7 @@ internal sealed class DesktopCompositorHost : IDisposable
         lock (_commandLock)
         {
             if (_disposed || _stopRequested) return;
-            command.RetainBuffer();
-            _commands.Enqueue(command);
+            _commands.Enqueue(command.RetainBuffer());
             _wake.Set();
         }
     }

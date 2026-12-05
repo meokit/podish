@@ -296,6 +296,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, imported.Memory, null);
             ulong bytes = imported.Lease.Size + imported.RenderSize;
             d.MemoryBytes -= bytes; _liveMemoryBytes -= bytes;
+            imported.WriteEpoch?.Dispose();
             imported.Lease.Dispose();
         }
     }

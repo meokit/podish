@@ -18,6 +18,11 @@ public readonly record struct WaylandShmFrame(
 
 public readonly record struct WaylandGpuFrame(ulong LeaseToken, DrmScanoutBuffer Buffer, bool YInverted)
 {
+    internal Podish.Core.Graphics.SharedGpuEpochs.ConsumerLease? Consumer { get; init; }
+    // Command queues and GPU imports each hold their own reference. Dropping a
+    // command is not equivalent to retiring a native GPU import.
+    public WaylandGpuFrame ForkConsumer() => this with { Consumer = Consumer?.Fork() };
+    public void ReleaseConsumer() => Consumer?.Release();
     public WaylandSurfaceMapping? Mapping { get; init; }
     public int LogicalWidth => Mapping?.Width ?? (int)Buffer.Width;
     public int LogicalHeight => Mapping?.Height ?? (int)Buffer.Height;

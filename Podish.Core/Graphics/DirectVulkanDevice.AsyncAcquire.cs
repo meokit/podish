@@ -13,7 +13,7 @@ internal sealed partial class DirectVulkanDevice
     // is never held across the scheduler wait.
     private sealed class PendingAcquire(DirectVulkanDevice owner, KernelScheduler scheduler,
         Session session, ulong deviceToken, Device device, ulong imageToken, ImportedImage image,
-        ulong semaphoreToken, ulong fenceToken, VirtualGpuFence ready) : ITaskAsyncRegistration
+        ulong semaphoreToken, ulong fenceToken, VirtualGpuFence ready, SharedGpuEpochs.WriteEpoch? write) : ITaskAsyncRegistration
     {
         internal readonly Session Session = session;
         internal readonly Device Device = device;
@@ -21,6 +21,7 @@ internal sealed partial class DirectVulkanDevice
             SemaphoreToken = semaphoreToken, FenceToken = fenceToken, Epoch = image.Epoch;
         internal readonly ImportedImage Image = image;
         internal readonly VirtualGpuFence Ready = ready;
+        internal SharedGpuEpochs.WriteEpoch? Write = write;
         internal readonly AsyncWaitQueue Canceled = new(scheduler);
 
         public bool IsActive { get { lock (owner._gate) return ReferenceEquals(Image.PendingAcquire, this); } }
@@ -31,6 +32,7 @@ internal sealed partial class DirectVulkanDevice
         {
             if (!ReferenceEquals(Image.PendingAcquire, this)) return;
             Image.PendingAcquire = null;
+            Write?.Dispose(); Write = null;
             if (scheduler.IsSchedulerThread) Canceled.Set();
             else scheduler.ScheduleFromAnyThread(Canceled.Set);
         }
@@ -59,8 +61,17 @@ internal sealed partial class DirectVulkanDevice
             if (task.TryEnterAsyncOperation(null, out cleanup) && cleanup != null &&
                 cleanup.TryAddRegistration(pending))
             {
-                waited = pending.Ready.Signaled ? AwaitResult.Completed :
-                    await SchedulerUtils.WaitAny(task, pending.Ready.Ready, pending.Canceled);
+                // A client may retain the last displayed buffer forever. Bound
+                // the wait for a reserved backing rather than deadlocking an
+                // acquire that must be followed by a different surface commit.
+                var timer = pending.Write is { Ready.Signaled: false }
+                    ? task.CommonKernel.ScheduleTimer(10_000, pending.Cancel) : null;
+                try
+                {
+                    waited = pending.Ready.Signaled ? AwaitResult.Completed :
+                        await SchedulerUtils.WaitAny(task, pending.Ready.Ready, pending.Canceled);
+                }
+                finally { timer?.Cancel(); }
             }
 
             lock (_gate)
@@ -82,11 +93,17 @@ internal sealed partial class DirectVulkanDevice
                             out var image, out ulong signal, out ulong fence);
                         if (rc == Success)
                         {
-                            rc = ReferenceEquals(image, pending.Image) ?
-                                CompleteNativeAcquire(device, pending.Image, pending.SemaphoreToken, signal, fence) : InitializationFailed;
+                            if (ReferenceEquals(image, pending.Image))
+                            {
+                                var writeEpoch = pending.Write;
+                                pending.Write = null;
+                                rc = CompleteNativeAcquire(device, pending.Image, pending.SemaphoreToken, signal, fence, writeEpoch);
+                            }
+                            else rc = InitializationFailed;
                         }
                         rc = Track(device, rc);
                     }
+                    pending.Write?.Dispose(); pending.Write = null;
                 }
 
                 if (task.IsRetiring) return -(int)Errno.EINTR;

@@ -381,6 +381,8 @@ internal sealed class WlSurfaceResource : WaylandResource
     private async ValueTask CommitAsync()
     {
         var attachedBuffer = _pendingAttachment ? _pending.Buffer : null;
+        var epochs = (attachedBuffer?.Gpu as LinearPrimeScanoutBuffer)?.Epochs;
+        ulong? published = epochs?.SnapshotPublished();
         if (attachedBuffer is { RequiresAcquireFence: true, Destroyed: true })
             throw new WaylandProtocolException(ObjectId, 0, "The attached PRIME buffer was destroyed before commit.");
         var release = PendingExplicitRelease;
@@ -442,10 +444,17 @@ internal sealed class WlSurfaceResource : WaylandResource
                         : (WaylandSurfaceMapping?)null;
                     if (attached)
                     {
-                        var frame = gpuBuffer.ToGpuFrame() with { Mapping = canvasMapping };
-                        TrackRelease(frame.LeaseToken);
-                        await presenter.PresentGpuSurfaceAsync(SceneSurfaceId, frame);
-                        presentedGpuAttachment = true;
+                        SharedGpuEpochs.ConsumerLease? reader = null;
+                        if (epochs != null && (published == null || !epochs.TryRead(published.Value, out reader)))
+                            throw new WaylandProtocolException(ObjectId, 0, "PRIME publication is no longer readable.");
+                        try
+                        {
+                            var frame = gpuBuffer.ToGpuFrame() with { Mapping = canvasMapping, Consumer = reader };
+                            TrackRelease(frame.LeaseToken);
+                            await presenter.PresentGpuSurfaceAsync(SceneSurfaceId, frame);
+                            presentedGpuAttachment = true;
+                        }
+                        finally { reader?.Release(); }
                     }
                     else if (mappingChanged && canvasMapping is { } newMapping)
                         presenter.UpdateGpuSurfaceMapping(SceneSurfaceId, newMapping);

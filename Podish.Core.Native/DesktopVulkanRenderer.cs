@@ -26,7 +26,8 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     private readonly delegate* unmanaged[Cdecl]<nint, nint, DrawArgs*, void> _draw;
     private readonly delegate* unmanaged[Cdecl]<byte*> _lastError;
     private readonly HashSet<Texture> _usedImports = [];
-    private readonly PriorityQueue<(DrmScanoutBuffer Buffer, ulong Lease), ulong> _retiredImports = new();
+    private readonly PriorityQueue<WaylandGpuFrame, ulong> _retiredImports = new();
+    private readonly HashSet<Texture> _liveImports = [];
     private DisplaySize _logicalSize;
     private DisplaySize _pixelSize;
     private bool _disposed;
@@ -97,10 +98,16 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     {
         ulong submission = _end(_renderer);
         if (submission == 0)
+        {
+            // A failed submission does not prove that recorded reads are
+            // retired. Quarantine them until native renderer teardown/idle.
+            foreach (var texture in _usedImports) texture.LastUse = ulong.MaxValue;
+            _usedImports.Clear();
             throw Failure("Submit compositor frame");
+        }
 
         foreach (var texture in _usedImports)
-            texture.LastUse = submission;
+            if (texture.LastUse != ulong.MaxValue) texture.LastUse = submission;
         _usedImports.Clear();
     }
 
@@ -110,8 +117,9 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         while (_retiredImports.TryPeek(out var upload, out ulong submission) && submission <= completed)
         {
             _retiredImports.Dequeue();
+            upload.ReleaseConsumer();
             upload.Buffer.Release();
-            consumed.Add(upload.Lease);
+            consumed.Add(upload.LeaseToken);
         }
     }
 
@@ -166,7 +174,9 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         }
 
         frame.Buffer.Retain();
-        return new Texture(this, texture, descriptor, frame.Buffer, frame.LeaseToken, frame.YInverted);
+        var result = new Texture(this, texture, descriptor, frame.ForkConsumer());
+        _liveImports.Add(result);
+        return result;
     }
 
     public void FillRect(DisplayRect rect, DisplayColor color) =>
@@ -243,9 +253,10 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
 
     private void DestroyTexture(Texture texture, nint handle)
     {
+        if (_disposed) return;
         _destroyTexture(_renderer, handle);
-        if (texture.Source != null)
-            _retiredImports.Enqueue((texture.Source, texture.Lease), texture.LastUse);
+        if (texture.Source != null && _liveImports.Remove(texture))
+            _retiredImports.Enqueue(texture.Frame!.Value, _usedImports.Contains(texture) ? ulong.MaxValue : texture.LastUse);
     }
 
     public void Dispose()
@@ -254,8 +265,19 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
             return;
         _disposed = true;
         _destroy(_renderer);
+        // Native destructor flushes and idles the device before freeing imports.
+        foreach (var texture in _liveImports)
+        {
+            var frame = texture.Frame!.Value;
+            frame.ReleaseConsumer();
+            frame.Buffer.Release();
+        }
+        _liveImports.Clear();
         while (_retiredImports.TryDequeue(out var upload, out _))
+        {
+            upload.ReleaseConsumer();
             upload.Buffer.Release();
+        }
         NativeLibrary.Free(_library);
     }
 
@@ -273,12 +295,12 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     }
 
     private sealed class Texture(DesktopVulkanRenderer owner, nint handle, DisplayTextureDescriptor descriptor,
-        DrmScanoutBuffer? source = null, ulong lease = 0, bool yInverted = false) : IDisplayTexture
+        WaylandGpuFrame? frame = null) : IDisplayTexture
     {
         internal nint Handle { get; private set; } = handle;
-        internal DrmScanoutBuffer? Source { get; } = source;
-        internal ulong Lease { get; } = lease;
-        internal bool YInverted { get; } = yInverted;
+        internal WaylandGpuFrame? Frame { get; } = frame;
+        internal DrmScanoutBuffer? Source => Frame?.Buffer;
+        internal bool YInverted => Frame?.YInverted == true;
         internal ulong LastUse { get; set; }
         public int Width => descriptor.Width;
         public int Height => descriptor.Height;
