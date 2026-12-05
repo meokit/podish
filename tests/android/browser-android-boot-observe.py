@@ -46,7 +46,10 @@ with sync_playwright() as p:
             for proc in root.children(recursive=True):
                 try:
                     cmd = proc.cmdline()
-                    if not cmd or "Chrome" not in cmd[0]:
+                    if not cmd:
+                        continue
+                    executable = Path(cmd[0]).name.lower()
+                    if not any(token in executable for token in ("chrome", "chromium", "headless_shell")):
                         continue
                     renderer = "--type=renderer" in cmd
                     times = proc.cpu_times()
