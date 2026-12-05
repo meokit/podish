@@ -1,3 +1,5 @@
+// Independent host-side capability check against a trusted driver library.
+// clang -I/path/to/Vulkan-Headers/include native-shared-capability-probe.c -o capability
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,7 +15,11 @@ int main(int argc, char** argv) {
     PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
     if (!get)
         get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
+    if (!get)
+        return 2;
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(0, "vkCreateInstance");
+    if (!create)
+        return 2;
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VkInstance instance = 0;
@@ -29,6 +35,8 @@ int main(int argc, char** argv) {
         (PFN_vkGetPhysicalDeviceImageFormatProperties2)get(instance, "vkGetPhysicalDeviceImageFormatProperties2");
     PFN_vkGetPhysicalDeviceProperties2 props =
         (PFN_vkGetPhysicalDeviceProperties2)get(instance, "vkGetPhysicalDeviceProperties2");
+    if (!enumerate || !ext || !q || !props)
+        return 4;
     VkPhysicalDevice p[8];
     uint32_t count = 8;
     if (enumerate(instance, &count, p) != VK_SUCCESS)
@@ -38,9 +46,17 @@ int main(int argc, char** argv) {
         uint32_t n = 512;
         rc = ext(p[x], 0, &n, e);
         printf("extensions=%u rc=%d\n", n, rc);
-        for (unsigned i = 0; i < n; i++)
+        if (rc != VK_SUCCESS || n > 512)
+            return 4;
+        int hostMemory = 0;
+        for (unsigned i = 0; i < n; i++) {
             if (strstr(e[i].extensionName, "external_memory") || strstr(e[i].extensionName, "metal_objects"))
                 puts(e[i].extensionName);
+            if (!strcmp(e[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+                hostMemory = 1;
+        }
+        if (!hostMemory)
+            continue;
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT align = {
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -74,4 +90,6 @@ int main(int argc, char** argv) {
             }
     }
     ((PFN_vkDestroyInstance)get(instance, "vkDestroyInstance"))(instance, 0);
+    dlclose(lib);
+    return 0;
 }
