@@ -5,15 +5,42 @@ import pathlib
 
 from abi import (VULKAN, VULKAN_DEVICE, VULKAN_FRAME_WORDS,
                  VULKAN_REQUEST as REQUEST, VULKAN_SONAME as SONAME,
-                 VULKAN_EXTENDED_FRAME_WORDS, VULKAN_EXTENDED_REQUEST,
-                 VULKAN_HAL_SONAME, VULKAN_HAL_REQUEST, VULKAN_HAL_EXTENDED_REQUEST,
+                 VULKAN_EXTENDED_FRAME_WORDS, VULKAN_EXTENDED_REQUEST, VULKAN_LONG_FRAME_WORDS, VULKAN_LONG_REQUEST,
+                 VULKAN_HAL_SONAME, VULKAN_HAL_REQUEST, VULKAN_HAL_EXTENDED_REQUEST, VULKAN_HAL_LONG_REQUEST,
                  VULKAN_HAL_OPEN, VULKAN_HAL_CLOSE, VULKAN_HAL_DEVICE_SIZE,
-                 VULKAN_HAL_FD_OFFSET, VULKAN_WRAPPER_FD_OFFSET, vulkan_dispatch_kind)
+                 VULKAN_HAL_FD_OFFSET, VULKAN_WRAPPER_FD_OFFSET, vulkan_dispatch_kind,
+                 vulkan_argument_locations, vulkan_frame_words)
 
 DEVICE = "/dev/" + VULKAN_DEVICE
 
 
 from elf import Code, elf, PAGE, pack, rw_segment_offset, text_offset
+
+def emit_vulkan_arguments(c, name):
+    locations = vulkan_argument_locations(name)
+    frame_size = vulkan_frame_words(len(locations)) * 8
+    stack_size = frame_size + 16
+    c.emit(0xD10003FF | (stack_size << 10))  # sub sp,sp,#stack_size
+    # word 0 opcode/result, words 1..6 args, word 7 descriptor;
+    # extended/long frames append args at word 8 onward.
+    slots = frame_size // 8 - 2
+    for arg in range(slots):
+        if arg >= len(locations):
+            reg = 31
+        else:
+            kind, index = locations[arg]
+            if kind == "x":
+                reg = index
+            elif kind == "stack":
+                reg = 10
+                c.load(reg, stack_size + index)
+            else:
+                reg = 10
+                # fmov w10,sN or x10,dN, preserve bit pattern not numeric conversion.
+                c.emit((0x1E260000 if kind == "s" else 0x9E660000) | (index << 5) | reg)
+        c.store(reg, 8 * (arg + (1 if arg < 6 else 2)))
+    return frame_size, stack_size
+
 
 def thunks(hal=False):
     c = Code()
@@ -22,25 +49,7 @@ def thunks(hal=False):
         c.label(name)
         if name in ("vkDestroyInstance", "vkDestroyDevice"):
             c.cbz(0, name + ":null", wide=True)
-        # Preserve the compact ABI. Wide signatures use the same descriptor
-        # word and append args 7–10; AAPCS64 passes args 9/10 on caller stack.
-        extended = argc > 6
-        frame_size = (VULKAN_EXTENDED_FRAME_WORDS if extended else VULKAN_FRAME_WORDS) * 8
-        stack_size = frame_size + 16
-        assert argc <= 10
-        c.emit(0xD10003FF | (stack_size << 10))  # sub sp,sp,#stack_size
-        for arg in range(6):
-            c.store(arg if arg < argc else 31, 8 * (arg + 1))
-        if extended:
-            for arg in range(6, 10):
-                if arg >= argc:
-                    reg = 31
-                elif arg < 8:
-                    reg = arg
-                else:
-                    reg = 10
-                    c.load(reg, stack_size + (arg - 8) * 8)
-                c.store(reg, 8 * (arg + 2))
+        frame_size, stack_size = emit_vulkan_arguments(c, name)
         c.mov(9, op)
         c.store(9, 0)
         if lifetime in ("create", "temporary"):
@@ -56,8 +65,7 @@ def thunks(hal=False):
         else:
             c.copy(0, 0, False)  # lower 32 bits of opaque handle = guest fd
         c.store(0, 56)
-        c.mov(1, (VULKAN_HAL_EXTENDED_REQUEST if extended else VULKAN_HAL_REQUEST) if hal else
-              (VULKAN_EXTENDED_REQUEST if extended else REQUEST))
+        c.mov(1, (0xc0005057 if hal else 0xc0005056) | (frame_size << 16))
         c.emit(0x910003E2)  # mov x2,sp
         c.svc(29)  # ioctl
         c.cbz(0, name + ":ioerr", nonzero=True)
@@ -252,16 +260,25 @@ def main():
                   f"    internal const int FrameWords = {VULKAN_FRAME_WORDS};\n"
                   f"    internal const uint ExtendedRequest = 0x{VULKAN_EXTENDED_REQUEST:08x};\n"
                   f"    internal const int ExtendedFrameWords = {VULKAN_EXTENDED_FRAME_WORDS};\n"
+                  f"    internal const uint LongRequest = 0x{VULKAN_LONG_REQUEST:08x};\n"
+                  f"    internal const int LongFrameWords = {VULKAN_LONG_FRAME_WORDS};\n"
                   f'    internal const string HalSoname = "{VULKAN_HAL_SONAME}";\n'
                   f"    internal const uint HalRequest = 0x{VULKAN_HAL_REQUEST:08x};\n"
                   f"    internal const uint HalExtendedRequest = 0x{VULKAN_HAL_EXTENDED_REQUEST:08x};\n"
+                  f"    internal const uint HalLongRequest = 0x{VULKAN_HAL_LONG_REQUEST:08x};\n"
                   f"    internal const ulong HalOpen = {VULKAN_HAL_OPEN};\n"
                   f"    internal const ulong HalClose = {VULKAN_HAL_CLOSE};\n"
                   f"    internal const int HalDeviceSize = {VULKAN_HAL_DEVICE_SIZE};\n"
                   f"    internal const int HalFdOffset = {VULKAN_HAL_FD_OFFSET};\n"
                   f"    internal const int WrapperFdOffset = {VULKAN_WRAPPER_FD_OFFSET};\n"
-                  "    internal static bool UsesExtendedFrame(ulong operation) => operation is " +
-                  " or ".join(str(op) for _, op, argc, *_ in VULKAN if argc > 6) + ";\n"
+                  "    internal static int ExpectedFrameWords(ulong operation) => operation switch\n    {\n" +
+                  "".join(f"        {op} => {vulkan_frame_words(argc)},\n" for _, op, argc, *_ in VULKAN if argc > 6) +
+                  "        _ => FrameWords\n    };\n"
+                  "    internal static int RequestWords(uint request) => request switch\n    {\n"
+                  "        Request or HalRequest => FrameWords,\n"
+                  "        ExtendedRequest or HalExtendedRequest => ExtendedFrameWords,\n"
+                  "        LongRequest or HalLongRequest => LongFrameWords,\n"
+                  "        _ => 0\n    };\n"
                   "    internal static DirectVulkanDispatchKind HalDispatchKind(ulong operation) => operation switch\n    {\n" +
                   "".join(f"        {op} => DirectVulkanDispatchKind.{vulkan_dispatch_kind(entry)},\n"
                           for entry in VULKAN for op in (entry[1],) if vulkan_dispatch_kind(entry) != "None") +

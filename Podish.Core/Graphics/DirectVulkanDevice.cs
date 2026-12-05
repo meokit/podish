@@ -15,7 +15,6 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     internal const string LibraryEnvironment = "PODISH_DIRECT_VULKAN_LIBRARY";
     internal const string Name = DirectVulkanAbi.Device;
     internal const string GuestPath = "/run/podish-vulkan-direct";
-    private const uint Request = DirectVulkanAbi.Request;
     private const int Success = 0, Incomplete = 5, InitializationFailed = -3,
         LayerNotPresent = -6, ExtensionNotPresent = -7, FeatureNotPresent = -8, IncompatibleDriver = -9;
     private const uint Version10 = 1u << 22;
@@ -109,8 +108,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         }
 
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong address) =>
-            (request == Request || request == DirectVulkanAbi.ExtendedRequest ||
-             request == DirectVulkanAbi.HalRequest || request == DirectVulkanAbi.HalExtendedRequest) && file.PrivateData is Session session
+            DirectVulkanAbi.RequestWords(request) != 0 && file.PrivateData is Session session
                 ? _device.Invoke(session, file, task, request, address)
                 : -(int)Errno.ENOTTY;
     }
@@ -259,14 +257,15 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (!task.CPU.IsAArch64) return -(int)Errno.ENOTTY;
         session.Owner ??= task.Process;
         if (!ReferenceEquals(session.Owner, task.Process)) return -(int)Errno.EPERM;
-        bool hal = request is DirectVulkanAbi.HalRequest or DirectVulkanAbi.HalExtendedRequest;
+        bool hal = request is DirectVulkanAbi.HalRequest or DirectVulkanAbi.HalExtendedRequest or DirectVulkanAbi.HalLongRequest;
         if (hal && !_halEnabled) return -(int)Errno.ENOTTY;
-        bool extended = request is DirectVulkanAbi.ExtendedRequest or DirectVulkanAbi.HalExtendedRequest;
-        Span<ulong> frame = stackalloc ulong[extended ? DirectVulkanAbi.ExtendedFrameWords : DirectVulkanAbi.FrameWords];
+        int words = DirectVulkanAbi.RequestWords(request);
+        if (words == 0) return -(int)Errno.ENOTTY;
+        Span<ulong> frame = stackalloc ulong[words];
         try
         {
             Read(task, address, MemoryMarshal.AsBytes(frame));
-            if (extended != DirectVulkanAbi.UsesExtendedFrame(frame[0]))
+            if (words != DirectVulkanAbi.ExpectedFrameWords(frame[0]))
                 return -(int)Errno.EINVAL;
             if (frame[7] > int.MaxValue) return -(int)Errno.EINVAL;
             if (hal && !ReferenceEquals(task.Process.Syscalls.GetFD((int)frame[7], task), file))

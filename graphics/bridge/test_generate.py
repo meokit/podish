@@ -5,8 +5,9 @@ import struct
 import tempfile
 import unittest
 
-from abi import VULKAN, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry
-from generate import PAGE, SONAME, elf, thunks, write_if_changed
+from abi import VULKAN, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry, vulkan_argument_locations, vulkan_frame_words
+from generate import PAGE, SONAME, elf, thunks, write_if_changed, emit_vulkan_arguments
+from elf import Code
 
 
 class GeneratedElfTests(unittest.TestCase):
@@ -14,8 +15,24 @@ class GeneratedElfTests(unittest.TestCase):
         self.assertEqual(len(VULKAN_REGISTRY), 138)
         self.assertEqual(VULKAN_REGISTRY["vkWaitForFences"][1][-1], ["uint64_t timeout", "uint64_t"])
         self.assertEqual(len(VULKAN_REGISTRY["vkCmdWaitEvents"][1]), 11)
-        self.assertRaises(AssertionError, vulkan_entry, ("vkCmdSetLineWidth", 1000, "borrow", "device"))
-        self.assertRaises(AssertionError, vulkan_entry, ("vkCmdWaitEvents", 1001, "borrow", "device"))
+        self.assertEqual(vulkan_argument_locations("vkCmdSetLineWidth"), [("x", 0), ("s", 0)])
+        self.assertEqual(vulkan_argument_locations("vkCmdSetDepthBias"), [("x", 0), ("s", 0), ("s", 1), ("s", 2)])
+        self.assertEqual(vulkan_argument_locations("vkCmdSetBlendConstants"), [("x", 0), ("x", 1)])
+        self.assertEqual(vulkan_frame_words(vulkan_entry(("vkCmdWaitEvents", 1001, "borrow", "device"))[2]), 14)
+
+    def test_mixed_fp_and_long_frames(self):
+        code = Code()
+        self.assertEqual(emit_vulkan_arguments(code, "vkCmdSetDepthBias"), (64, 80))
+        words = struct.unpack("<10I", code.finish())
+        self.assertEqual(words[:8], (0xD10143FF, 0xF90007E0, 0x1E26000A, 0xF9000BEA,
+                                      0x1E26002A, 0xF9000FEA, 0x1E26004A, 0xF90013EA))
+        code = Code()
+        self.assertEqual(emit_vulkan_arguments(code, "vkCmdWaitEvents"), (112, 128))
+        words = struct.unpack("<16I", code.finish())
+        self.assertEqual(words[0], 0xD10203FF)
+        self.assertEqual(words[7:9], (0xF90023E6, 0xF90027E7))
+        self.assertEqual(words[9:15], (0xF94043EA, 0xF9002BEA, 0xF94047EA, 0xF9002FEA, 0xF9404BEA, 0xF90033EA))
+        self.assertEqual(words[15], 0xF90037FF)
 
     def test_determinism_and_rebuild(self):
         first = elf(SONAME, *thunks())

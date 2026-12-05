@@ -23,9 +23,12 @@ VULKAN_FRAME_WORDS = 8
 VULKAN_REQUEST = 0xc0405056
 VULKAN_EXTENDED_FRAME_WORDS = 12
 VULKAN_EXTENDED_REQUEST = 0xc0605056
+VULKAN_LONG_FRAME_WORDS = 14
+VULKAN_LONG_REQUEST = 0xc0705056
 VULKAN_HAL_SONAME = "vulkan.podish-direct.so"
 VULKAN_HAL_REQUEST = 0xc0405057
 VULKAN_HAL_EXTENDED_REQUEST = 0xc0605057
+VULKAN_HAL_LONG_REQUEST = 0xc0705057
 VULKAN_HAL_OPEN = 0x100
 VULKAN_HAL_CLOSE = 0x101
 VULKAN_HAL_DEVICE_SIZE = 144
@@ -147,14 +150,40 @@ _VULKAN_POLICY = (
     ("vkCmdDrawIndexed", 108, "borrow", "device"),
 )
 
-# Current thunk supports integer/pointer AAPCS64 arguments only. Refuse to
-# accidentally export floating-point or wider signatures with an incorrect ABI.
+def vulkan_argument_locations(name):
+    """Scalar AAPCS64 ABI from registry parameters, separate GPR and FP banks.
+
+    Array-form C parameters decay to pointers. Each spilled scalar/handle
+    occupies an aligned eight-byte slot in the caller's stack argument area.
+    No core command in this inventory passes an aggregate by value.
+    """
+    integer = floating = stack = 0
+    locations = []
+    for decl, typ in VULKAN_REGISTRY[name][1]:
+        if typ in ("float", "double") and "*" not in decl and "[" not in decl:
+            if floating < 8:
+                locations.append(("s" if typ == "float" else "d", floating))
+                floating += 1
+                continue
+        elif integer < 8:
+            locations.append(("x", integer))
+            integer += 1
+            continue
+        locations.append(("stack", stack))
+        stack += 8
+    return locations
+
+
+def vulkan_frame_words(argc):
+    assert 0 <= argc <= 12
+    return VULKAN_FRAME_WORDS if argc <= 6 else VULKAN_EXTENDED_FRAME_WORDS if argc <= 10 else VULKAN_LONG_FRAME_WORDS
+
+
 def vulkan_entry(policy):
     name, op, lifetime, scope = policy
-    params = VULKAN_REGISTRY[name][1]
-    assert len(params) <= 10 and all(t not in ("float", "double") or "*" in decl
-                                     for decl, t in params), name
-    return name, op, len(params), lifetime, scope
+    argc = len(vulkan_argument_locations(name))
+    vulkan_frame_words(argc)
+    return name, op, argc, lifetime, scope
 
 
 VULKAN = tuple(map(vulkan_entry, _VULKAN_POLICY))
