@@ -709,3 +709,13 @@ images are read back and every pixel of every layer is checked.
 The fixture prechecks each native allocation requirement against
 a combined 4 MiB test budget before allocation. This is below the
 unchanged 64 MiB device limit. Multiview remains six views.
+
+The second step repeats all three real GPU render-scope variants
+at 256 layers, including clear rect layers 128..131 and draw to
+native 2D view of layer 255, with independently initialized depth.
+The total actual native allocation requirements are prechecked
+against 8 MiB. Token and stock SMP loader both validate every
+color pixel (two 32×32 attachments × 256 layers). The numerical
+ordinary image-array and framebuffer layer limits now reach 256;
+this does not establish broader layered-MSAA or shader-stage
+semantics, nor overall core 1.1 support.
