@@ -51,6 +51,9 @@ static void result(const char* name, VkResult rc) {
     PFN_##name name = (PFN_##name)dlsym(loader, #name);                                                                \
     CHECK(name)
 #include "android-stock-gpu-probe.h"
+#ifdef PODISH_VK_STOCK_PROMOTED
+#include "promoted-queries-probe.h"
+#endif
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
 #include "android-stock-native-buffer-probe.h"
 #endif
@@ -125,6 +128,12 @@ int main(void) {
     LOAD(vkEnumerateDeviceExtensionProperties);
     LOAD(vkGetDeviceProcAddr);
 #endif
+#ifdef PODISH_VK_STOCK_PROMOTED
+    const char* promotedInstance = "VK_KHR_get_physical_device_properties2";
+    ci.enabledExtensionCount = 1;
+    ci.ppEnabledExtensionNames = &promotedInstance;
+    LOAD(vkGetInstanceProcAddr);
+#endif
     VkInstance instance = NULL;
     rc = vkCreateInstance(&ci, NULL, &instance);
     result("stock vkCreateInstance", rc);
@@ -198,6 +207,15 @@ int main(void) {
     const char* swapchainExt = "VK_KHR_swapchain";
     dci.enabledExtensionCount = 1;
     dci.ppEnabledExtensionNames = &swapchainExt;
+#endif
+#ifdef PODISH_VK_STOCK_PROMOTED
+    CHECK(promoted_queries(vkGetInstanceProcAddr, instance, physical) == 0);
+    const char* promotedExts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2", "VK_KHR_map_memory2",
+                                  "VK_KHR_driver_properties"};
+    dci.enabledExtensionCount = 4;
+    dci.ppEnabledExtensionNames = promotedExts;
+    VkPhysicalDeviceFeatures2 requested = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    dci.pNext = &requested;
 #endif
     VkDevice device = NULL;
     rc = vkCreateDevice(physical, &dci, NULL, &device);

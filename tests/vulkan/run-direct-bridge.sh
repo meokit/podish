@@ -52,6 +52,9 @@ fi
 if [[ ${PODISH_VK_DATA_PLANE:-0} == 1 ]]; then
     probe=direct-data-plane-probe.c
 fi
+if [[ ${PODISH_VK_PROMOTED:-0} == 1 ]]; then
+    probe=direct-promoted-probe.c
+fi
 if [[ ${PODISH_VK_HAL_WRAPPERS:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_HAL_WRAPPERS)
     export PODISH_DIRECT_VULKAN_HAL=1

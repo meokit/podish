@@ -1,0 +1,118 @@
+// Real guest token and HAL personalities, independent of Android's loader.
+#include "direct-hal-abi.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+extern void* dlopen(const char*, int);
+extern void* dlsym(void*, const char*);
+extern long write(int, const void*, unsigned long);
+static void line(const char* s) {
+    size_t n = 0;
+    while (s[n])
+        ++n;
+    write(1, s, n);
+    write(1, "\n", 1);
+}
+#define CHECK(x)                                                                                                       \
+    do {                                                                                                               \
+        if (!(x)) {                                                                                                    \
+            line("FAIL: " #x);                                                                                         \
+            return 1;                                                                                                  \
+        }                                                                                                              \
+    } while (0)
+struct lookup {
+    PFN_vkGetInstanceProcAddr get;
+    VkInstance instance;
+};
+#define LOAD(name)                                                                                                     \
+    PFN_##name name = (PFN_##name)((struct lookup*)loader)->get(((struct lookup*)loader)->instance, #name);            \
+    CHECK(name)
+#define PODISH_VK_STOCK_PROMOTED
+#define PODISH_VK_DIRECT_PROMOTED
+#include "android-stock-gpu-probe.h"
+#include "promoted-queries-probe.h"
+static int run_promoted(void) {
+#ifdef PODISH_VK_HAL_WRAPPERS
+    void* lib = dlopen("/run/podish-vulkan-direct/vulkan.podish-direct.so", 2);
+    CHECK(lib);
+    struct hal_module* module = dlsym(lib, "HMI");
+    struct hal_device* hal = NULL;
+    CHECK(module && !module->methods->open(module, "vk0", (struct hal_device_common**)&hal));
+    PFN_vkGetInstanceProcAddr get = hal->get;
+#else
+    void* lib = dlopen("/run/podish-vulkan-direct/libvulkan-podish.so", 2);
+    CHECK(lib);
+    PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+#endif
+    PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
+    const char* name = "VK_KHR_get_physical_device_properties2";
+    VkInstanceCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .enabledExtensionCount = 1, .ppEnabledExtensionNames = &name};
+    VkInstance instance = NULL;
+    CHECK(create(&ci, NULL, &instance) == VK_SUCCESS);
+    CHECK(!get(instance, "vkGetPhysicalDeviceFeatures2"));
+    struct lookup lookup = {get, instance};
+    void* loader = &lookup;
+    LOAD(vkEnumeratePhysicalDevices);
+    LOAD(vkDestroyInstance);
+    LOAD(vkCreateDevice);
+    LOAD(vkDestroyDevice);
+    LOAD(vkGetDeviceProcAddr);
+    uint32_t count = 1;
+    VkPhysicalDevice physical = NULL;
+    CHECK(vkEnumeratePhysicalDevices(instance, &count, &physical) == VK_SUCCESS && physical);
+    CHECK(promoted_queries(get, instance, physical) == 0);
+    float priority = 1;
+    VkDeviceQueueCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority};
+    const char* exts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2", "VK_KHR_map_memory2",
+                          "VK_KHR_driver_properties"};
+    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                              .queueCreateInfoCount = 1,
+                              .pQueueCreateInfos = &qci,
+                              .enabledExtensionCount = 4,
+                              .ppEnabledExtensionNames = exts,
+                              .pNext = &features};
+    VkDevice device = NULL;
+    features.features.geometryShader = VK_TRUE;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    features.features.geometryShader = VK_FALSE;
+    features.pNext = &features;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    features.pNext = NULL;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
+    CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
+    CHECK(stock_gpu(loader, physical, device, 0, -1) == 0);
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(instance, NULL);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(hal->common.close((struct hal_device_common*)hal) == 0);
+#endif
+    line("PASS: direct promoted extension dispatch and invalid feature rejection");
+    return 0;
+}
+
+#ifdef PODISH_VK_SMP
+extern int pthread_create(long*, const void*, void* (*)(void*), void*);
+extern int pthread_join(long, void**);
+static void* worker(void* unused) {
+    (void)unused;
+    return (void*)(uintptr_t)run_promoted();
+}
+#endif
+int main(void) {
+#ifdef PODISH_VK_SMP
+    long threads[4];
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(pthread_create(&threads[i], NULL, worker, NULL) == 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        void* result = (void*)1;
+        CHECK(pthread_join(threads[i], &result) == 0 && !result);
+    }
+    line("PASS: four concurrent promoted instance/device/GPU lifetimes");
+    return 0;
+#else
+    return run_promoted();
+#endif
+}
