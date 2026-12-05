@@ -1,5 +1,10 @@
 # Proposed Android Vulkan HAL veneer (design only)
 
+> Historical milestone record. Previous transport/fallback comparisons are
+> evidence from that stage, not current options. Current configuration and
+> removal status: [host Vulkan and compositor](host-vulkan-apple.md) and
+> [Android WSI](direct-vulkan-android-wsi.md).
+
 The current [direct Vulkan bridge](direct-vulkan-draw.md) is an explicit
 Bionic `dlopen` experiment. The stock Android 13 loader cannot use it merely
 by renaming its ELF. An incremental HAL design can keep all substantial

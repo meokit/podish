@@ -58,15 +58,20 @@ Add these volumes before the image argument in the Android boot command.
 
 After the guest boots, run `/system/bin/vorbis-decode-probe /system/etc/podish-vorbis.ogg` in its shell. The probe checks that Android can open the software decoder by name and by MIME type, then decodes at least 4096 bytes of PCM containing nonzero samples.
 
-## Wayland fences on macOS
+## Independent virtual fences and GPU presentation on macOS
 
-Use the prepared ARM64 root filesystem and set `cc` to the NDK's `aarch64-linux-android33-clang`. This probe checks fence merging through Android's `libsync`, then commits a DMA-BUF with a pending acquire fence, signals it, and checks that the first buffer is released after replacement.
+Compile the actual Android libsync probe with the API 33 NDK. It tests
+merge, signal rights and pollable readiness using the common
+`/dev/podish-gpu` backing/fence device independently of any GPU protocol.
 
 ```sh
-probe=$(mktemp -d)/wayland-fence-probe
-"$cc" -O2 -Wall -Wextra -Werror -I android/hwc \
-    tests/android/wayland-fence-probe.c android/hwc/wayland.c -ldl -llog -o "$probe"
-dotnet "$cli" run --rm --rootfs "$rootfs" --wayland-server \
-    --wayland-desktop-size 160x160 --venus-renderer "$renderer" \
-    --volume "$probe:/system/bin/wayland-fence-probe:ro" /system/bin/wayland-fence-probe
+probe=$(mktemp -d)/virtual-fence-probe
+"$cc" -O2 -Wall -Wextra -Werror tests/android/virtual-fence-probe.c -ldl -o "$probe"
+PODISH_SHARED_GPU=1 dotnet "$cli" run --rm --rootfs "$rootfs" \
+    --volume "$probe:/system/bin/virtual-fence-probe:ro" /system/bin/virtual-fence-probe
 ```
+
+Actual pending Wayland acquire and GPU consumer retirement are exercised
+by the stock Vulkan native-color presentation fixture documented in
+[Direct Vulkan WSI](../../docs/direct-vulkan-android-wsi.md). A raw
+unpublished allocation is not a valid GPU frame.

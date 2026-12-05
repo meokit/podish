@@ -1,9 +1,9 @@
 # Generated native Vulkan bridge (experimental)
 
 This is an opt-in AArch64 guest resource/discovery and headless transfer prototype. It calls ordinary
-host Vulkan entry points, without translating them into Venus commands. It
+host Vulkan entry points directly. The original token bridge
 **is not** a complete Vulkan implementation, an Android hardware module, a
-Vulkan loader/ICD, or a rendering replacement for Venus.
+Vulkan loader/ICD. The later stock Android HAL is documented separately.
 The third stage adds a restricted real GPU transfer data plane; see
 [Native Vulkan headless data plane](direct-vulkan-data-plane.md) for
 staging semantics and acceptance. The fourth stage adds
@@ -35,7 +35,7 @@ file. To enable shader creation, also configure the
 without it, shader module creation fails closed while transfer/image clear
 remain available. For macOS testing, a native MoltenVK dylib or the
 `PodishKosmicKrisp.framework/PodishKosmicKrisp` binary produced by
-`scripts/apple/prepare-venus.sh` works. The adapter resolves either the public
+`scripts/apple/prepare-kosmickrisp.sh` works. The adapter resolves either the public
 Vulkan loader resolver or the latter driver's ICD resolver. No host driver
 is downloaded or chosen by guest code.
 
@@ -47,13 +47,12 @@ directly against its exported functions. Podish does not set
 `LD_LIBRARY_PATH`, replace Android's `libvulkan.so`/HAL, install an ICD
 manifest, or change the existing graphics HAL selection.
 
-Unset the host variable to disable it. When `--venus-renderer` is configured,
-the original Venus render node and `/dev/podish-vulkan` remain available;
-a host-library load/symbol failure in this opt-in bridge leaves that renderer
-available. There is no automatic per-Vulkan-call fallback, and existing
-Android applications should keep using Venus. The Vulkan bridge and its Vulkan resource
-are compiled out of browser and i386-only builds; WebGPU ANGLE continues
-using its current browser transport without a host Vulkan driver.
+Unset the host variable to disable the direct driver. A configured but
+unavailable driver is an error; no legacy renderer or per-call fallback
+exists. The bridge is compiled out of browser and i386-only builds;
+WebGPU ANGLE retains its existing browser transport. Current stock
+Android loader/HAL and native-buffer support are described in
+[Android WSI](direct-vulkan-android-wsi.md).
 
 ## Wire ABI and ownership
 
@@ -231,8 +230,6 @@ are not a clean native-emulator recompilation test.
 | Android 13 Bionic linker + host MoltenVK | Passed, actual Apple M5 Max |
 | Android 13 Bionic linker + packaged KosmicKrisp ICD | Passed, actual Apple M5 Max |
 | Native IA-32 ANGLE ES3 | Existing ES3 guest regression passed with direct Vulkan enabled, VS Code Electron Metal ANGLE; C guest fixtures built for glibc 2.34 due to available rootfs |
-| Venus UAPI with direct Vulkan enabled | `podish-venus-uapi-ready` |
-| Venus UAPI with deliberately missing direct driver | `podish-venus-uapi-ready` |
 | Browser AArch64 WebAssembly Debug build (1.5m preset) | Passed through CoreCLR Wasm link; no direct host driver or embedded Vulkan resource |
 | Native and browser GLES code/manifest | Existing native generation check clean; WebGPU JS + native host exports byte-identical before/after refactoring |
 | Browser GLES generated table dispatch | Mock ANGLE scalar/float and staged pointer regression passed |
@@ -246,7 +243,6 @@ PASS: generated Vulkan instance/device/buffer bridge
 Apple M5 Max
 PASS: generated Vulkan instance/device/buffer bridge
 GLES 3.0 probe passed
-podish-venus-uapi-ready
 PASS: Wasm ANGLE generated manifest scalar/float and staged pointer dispatch
 ```
 

@@ -79,72 +79,66 @@ dotnet "$cli" run --rm --android-binder --network private \
 
 Boot diagnostics use the [upstream ReDroid OCI image](../tests/android/README.md#use-the-upstream-redroid-oci-image) with temporary overlays for its prebuilt binaries and init configuration. The diagnostic sets `dalvik.vm.usejit=false` and `ro.hw_timeout_multiplier=4` before Zygote starts. The Wayland diagnostic also sets `dalvik.vm.extra-opts=-Xnorelocate` for the stock ART image. This checkout’s patched source image still needs a complete build and boot test. The [Android Binder smoke script](../tests/android/boot-smoke.py) exercises the runtime independently. The [Android guest plan](../docs/android13-guests.md) records the boot milestones and tracks hardware rendering, presentation, and input.
 
-### Opt in to host Vulkan
+### Opt in to direct host Vulkan (experimental)
 
-Build the Android API 33 HAL outside the checkout using the Android NDK, the pinned Mesa 26.2.7 source archive, Meson, Ninja, and Python with Mako. The script prints the location of the built driver.
+The default guest-mode software Vulkan/ANGLE selection and the explicit
+WebGPU profile remain available. The independent native Vulkan path
+requires explicit selection and currently validates headless GPU work
+and shared color-buffer presentation, not full SurfaceFlinger swapchains.
 
-```bash
-bash android/build-venus-hal.sh "$ndk" "$mesa_archive" "$build_root"
+Generate the AArch64 Android HAL using Python's standard library only:
+
+```sh
+python3 graphics/bridge/generate.py "$build_root/vulkan.podish-direct.so" --hal
 ```
 
-Add `--venus-renderer "$renderer"` and `--volume "$hal:/vendor/lib64/hw/vulkan.podish.so:ro"` to `podish run`, where `hal` points to the built driver. Add `androidboot.podish_vulkan=1` after `/init` and retain `androidboot.redroid_gpu_mode=guest`. The ReDroid patch selects Podish when the device and HAL are available. Its normal guest-mode Vulkan selection remains available for software boots. The direct Vulkan renderer can run offscreen with these options. [Direct transport and display status](../docs/android13-guests.md#podish-vulkan-transport)
+Build the actual gralloc and HWC modules with the API 33 NDK and existing
+pinned Mesa Android stub/AOSP headers:
 
-### Probe host ANGLE over WebGPU
-
-The [ANGLE WebGPU experiment](angle-webgpu/README.md) builds pinned native host libraries and checks offscreen GLES draw and readback. It also provides a browser Android ioctl probe for a host that exposes the ANGLE WebGPU renderer.
-
-### Present Android in the CLI window
-
-Build the HWC bridge with the Android API 33 NDK and the Android 13 HAL headers from the external AOSP checkout.
-
-```bash
+```sh
+bash android/build-gralloc-hal.sh "$ndk" "$mesa_source" "$build_root/wayland-hwc"
 bash android/build-wayland-hwc.sh "$ndk" "$build_root/source" "$build_root/wayland-hwc"
+bash scripts/apple/prepare-compositor.sh macosx
 ```
 
-`androidboot.podish_wayland=1` selects the HWC bridge and grants the Android `graphics` group access to `/run/wayland-0`. Keep the Wayland and ReDroid display dimensions the same. [CLI Vulkan compositor](../docs/guest-vulkan-apple.md)
+Run an isolated boot trial with independent host driver and compositor:
 
-For hardware rendering in the guest, rebuild the macOS framework from this branch with `bash scripts/apple/prepare-venus.sh macosx`. Build the gralloc HAL using the Mesa source directory extracted by `build-venus-hal.sh`, where `hal` is the Vulkan driver path printed by that script.
-
-```bash
-bash android/build-gralloc-hal.sh "$ndk" "${hal%/*}/mesa-26.2.7" "$build_root/wayland-hwc"
-```
-
-Run the imported image on macOS with the three guest HALs and the `PodishVenus.framework` executable.
-
-```bash
-renderer="$PWD/PodishApp/artifacts/venus/vulkan/macosx/PodishVenus.framework/PodishVenus"
+```sh
+out="$PWD/PodishApp/artifacts/vulkan/vulkan/macosx"
+export PODISH_DIRECT_VULKAN_LIBRARY="$out/PodishKosmicKrisp.framework/PodishKosmicKrisp"
+export PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1
+export PODISH_DIRECT_VULKAN_SPIRV_TOOLS_LIBRARY=/path/to/trusted/libSPIRV-Tools-shared.dylib
 dotnet "$cli" run --rm --android-binder --network private \
     --fs-backend overlay-tmpfs --cpu-opt JitMode=exact \
-    --wayland-server --wayland-desktop-size 320x540 --venus-renderer "$renderer" \
-    --volume "$hal:/vendor/lib64/hw/vulkan.podish.so:ro" \
+    --wayland-server --wayland-desktop-size 320x540 \
+    --compositor "$out/PodishCompositor.framework/PodishCompositor" \
+    --volume "$build_root/vulkan.podish-direct.so:/vendor/lib64/hw/vulkan.podish-direct.so:ro" \
     --volume "$build_root/wayland-hwc/gralloc.podish.so:/vendor/lib64/hw/gralloc.podish.so:ro" \
     --volume "$build_root/wayland-hwc/hwcomposer.podish.so:/vendor/lib64/hw/hwcomposer.podish.so:ro" \
     "$image" /init androidboot.hardware=redroid androidboot.podish=1 androidboot.use_memfd=1 \
-    androidboot.redroid_gpu_mode=guest androidboot.podish_vulkan=1 androidboot.podish_wayland=1 \
+    androidboot.redroid_gpu_mode=guest androidboot.podish_direct_vulkan=1 androidboot.podish_wayland=1 \
     androidboot.redroid_width=320 androidboot.redroid_height=540 \
     androidboot.redroid_dpi=120 androidboot.redroid_fps=8
 ```
 
-`androidboot.podish_vulkan=1` selects both Podish graphics HALs when present. SurfaceFlinger renders via ANGLE on the host GPU. The composer HAL imports the client target into Wayland as a linear DMA-BUF with explicit fences. Check `RenderEngine` for the host GPU name and `PodishWaylandHwc` for `via dma-buf` in Android's logcat.
+The explicit direct profile fails if required devices or HALs are absent.
+The actual generated HAL uses `/dev/podish-vulkan-direct`; gralloc and
+HWC allocate/transfer independent PGR1 through `/dev/podish-gpu`. The
+shared backing contract enforces actual GPU consumer retirement before
+the next producer write. The direct HWC path has no CPU pixel fallback.
+The default software boot and explicit WebGPU profile do not use this path.
 
-### Experimental direct Vulkan Android service profile
+The [real Android service fixture](../tests/vulkan/run-android-direct-boot.sh)
+clones a prepared stock boot environment and runs actual Android init,
+Binder/HIDL allocator/mapper and native GPU tests. Actual service-allocated
+GPU draw, mapper readback and three-frame Wayland presentation pass.
+Stock ANGLE needs additional capabilities (first observed:
+`VK_KHR_maintenance1`); real SurfaceFlinger initialization and public
+ANativeWindow swapchain remain blocked. See
+[verification and reproduction](../docs/direct-vulkan-android-wsi.md).
 
-The separate `androidboot.podish_direct_vulkan=1` profile (patch
-0010) selects the compiler-free generated `vulkan.podish-direct.so`
-and independent PGR1 gralloc/HWC with the host environment
-`PODISH_DIRECT_VULKAN_HAL=1`,
-`PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1`,
-`PODISH_DIRECT_VULKAN_LIBRARY=/path/to/trusted/driver` and
-`PODISH_VENUS_PROTOCOL=0`. The existing Wayland compositor package
-can still be used with the protocol disabled. This does **not**
-change the default Venus or WebGPU Android selection.
+### Probe host ANGLE over WebGPU
 
-The real-service boot diagnostic
-[`run-android-direct-boot.sh`](../tests/vulkan/run-android-direct-boot.sh)
-clones a prepared stock boot fixture into a new scratch directory
-and runs actual Android init, HIDL graphics allocator/mapper and a
-native GPU test. Actual service-allocated color image rendering and
-GPU-only Wayland presentation pass; stock SurfaceFlinger ANGLE
-currently needs unsupported Vulkan capabilities, so real
-ANativeWindow swapchain creation is still blocked. See
-[Stage 7d results and reproduction](../docs/direct-vulkan-android-wsi.md#stage-7d-real-android-init-graphics-service-graph-and-native-window-blocker).
+The [ANGLE WebGPU experiment](angle-webgpu/README.md) builds pinned
+native host libraries and checks offscreen GLES draw and readback.
+It provides the browser Android ioctl probe independently of host Vulkan.

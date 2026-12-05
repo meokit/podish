@@ -1,5 +1,10 @@
 # Generated GLES core bridge (stage two)
 
+> Historical milestone record. Previous transport/fallback comparisons are
+> evidence from that stage, not current options. Current configuration and
+> removal status: [host Vulkan and compositor](host-vulkan-apple.md) and
+> [Android WSI](direct-vulkan-android-wsi.md).
+
 The [Vulkan discovery/resource prototype](direct-vulkan-bridge.md) introduced a
 compiler-free AArch64 ELF writer. Stage two extends that writer to both GLES
 guest ABIs and adds a Vulkan session lifetime gate. It does not extend the

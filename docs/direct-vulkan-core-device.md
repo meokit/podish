@@ -1,5 +1,10 @@
 # Direct Vulkan: core device dispatch (stages 6a–6f)
 
+> Historical milestone record. Previous transport/fallback comparisons are
+> evidence from that stage, not current options. Current configuration and
+> removal status: [host Vulkan and compositor](host-vulkan-apple.md) and
+> [Android WSI](direct-vulkan-android-wsi.md).
+
 **Latest update: stage 6f.** The actual stock Android 13 loader now
 finds all mandatory core device procedures and creates the device
 successfully on KosmicKrisp and MoltenVK. Its public entry points

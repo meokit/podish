@@ -142,20 +142,18 @@ active fd table and file/session under the existing lifetime rules, including
 close/dup and shared fd tables. A future cache must be tied to file identity and
 lifetime rather than just the numeric fd.
 
-The existing direct Vulkan endpoint is still a Venus transport.
-`VirtioGpuNode.Submit` copies a guest command stream and submits it to the Venus
-renderer. Its EXECBUFFER input-fence wait may block the scheduler; classify and
-move such waits to the appropriate completion path rather than treating all GPU
-ioctls as short synchronous calls. The ANGLE device already demonstrates an
-in-process custom ioctl with a fixed request header and managed session.
+The current direct Vulkan endpoint uses a compiler-free guest thunk,
+fixed ioctl frames and managed authoritative resource translation.
+Ordinary ready calls use the synchronous path; pending native-image
+acquire waits in the emulator scheduler on both the guest completion and
+actual shared backing consumer retirement, outside the device owner gate.
+See [shared GPU epochs](shared-gpu-epochs.md).
 
-For a future direct Vulkan device, keep Linux fd/session dispatch in managed
-code and use a native graphics shim to marshal the negotiated Vulkan interface
-and dispatch to the host driver. Use a pinned [Vulkan XML registry](https://github.com/KhronosGroup/Vulkan-Docs/blob/main/xml/README.adoc)
+Use a pinned [Vulkan XML registry](https://github.com/KhronosGroup/Vulkan-Docs/blob/main/xml/README.adoc)
 for the generated interface. Guest addresses are not host pointers: use
 permission-checked guest memory access and stable mapping lifetimes, with
 small owned request data and separately managed mapped allocations for bulk
 buffers. Preserve object lifetimes, synchronization, and separate Vulkan
 results from Linux errno. Keep long host driver operations off the guest
 scheduler's short path; do not suppress GC transitions on driver calls. Optional
-batching of direct commands should not require the Venus wire protocol.
+batching of direct commands should preserve the same ownership and completion contracts.
