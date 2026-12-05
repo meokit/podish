@@ -1,6 +1,7 @@
 // Real native template update with nontrivial guest offsets/stride, followed by
 // actual descriptor copies and storage shader dispatch that verify both array entries.
 #include "shaders/compute-spirv.h"
+#include "shaders/core11-compute-spirv.h"
 #include "shaders/device-group-compute-spirv.h"
 #include "shaders/robust-buffer-spirv.h"
 #include "shaders/storage-class-compute-spirv.h"
@@ -162,6 +163,18 @@ static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, Vk
                                    .codeSize = sizeof(storage_class_compute),
                                    .pCode = storage_class_compute};
     VkShaderModule shader;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    const uint32_t* futureShaders[] = {spirv11_compute, spirv12_compute, spirv13_compute, subgroup_elect_compute};
+    size_t futureSizes[] = {sizeof(spirv11_compute), sizeof(spirv12_compute), sizeof(spirv13_compute),
+                            sizeof(subgroup_elect_compute)};
+    for (unsigned i = 0; i < 4; i++) {
+        VkShaderModuleCreateInfo future = sm;
+        future.codeSize = futureSizes[i];
+        future.pCode = futureShaders[i];
+        shader = VK_NULL_HANDLE;
+        CHECK(vkCreateShaderModule(device, &future, NULL, &shader) == VK_ERROR_FEATURE_NOT_PRESENT && !shader);
+    }
+#endif
     CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_SUCCESS);
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,

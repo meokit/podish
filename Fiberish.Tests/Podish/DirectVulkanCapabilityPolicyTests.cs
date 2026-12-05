@@ -7,6 +7,32 @@ public sealed class DirectVulkanCapabilityPolicyTests
 {
     private static uint Api(int minor) => (1u << 22) | ((uint)minor << 12);
     [Theory]
+    [InlineData(0, 4, 4, 0)]
+    [InlineData(1, 0, 4, 0)]
+    [InlineData(1, 4, 0, 0)]
+    [InlineData(1, 1, 4, 1)]
+    [InlineData(4, 4, 4, 1)]
+    public void ShaderTargetUsesGuestAndNativeApiIntersection(int guest, int instance, int physical, int expected)
+    {
+        var target = DirectVulkanCapabilityPolicy.ShaderEnvironment(Api(guest), Api(instance), Api(physical));
+        Assert.Equal(expected == 0 ? ShaderTarget.Vulkan10 : ShaderTarget.Vulkan11, target);
+        Assert.True(DirectVulkanCapabilityPolicy.SpirvVersionSupported(target, 0x00010000));
+        for (uint v = 0x00010100; v <= 0x00010300; v += 0x100)
+            Assert.Equal(expected != 0, DirectVulkanCapabilityPolicy.SpirvVersionSupported(target, v));
+        Assert.False(DirectVulkanCapabilityPolicy.SpirvVersionSupported(target, 0x00010400));
+    }
+
+    [Fact]
+    public void SubgroupRequiresNativeBasicComputeAndValidSize()
+    {
+        Assert.True(new NativeSubgroupCapability(32, 32, 1).BasicCompute);
+        Assert.False(new NativeSubgroupCapability(32, 16, 1).BasicCompute);
+        Assert.False(new NativeSubgroupCapability(32, 32, 2).BasicCompute);
+        Assert.False(new NativeSubgroupCapability(0, 32, 1).BasicCompute);
+        Assert.False(new NativeSubgroupCapability(3, 32, 1).BasicCompute);
+    }
+
+    [Theory]
     [InlineData(0, 4, true, false)]
     [InlineData(4, 0, true, false)]
     [InlineData(1, 4, true, true)]

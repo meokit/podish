@@ -1,0 +1,10 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 2, std430) buffer Payload {
+    uvec4 source;
+    uvec4 destination;
+} data;
+void main() {
+    data.destination = subgroupElect() ? data.source + uvec4(7, 11, 13, 17) : uvec4(0);
+}

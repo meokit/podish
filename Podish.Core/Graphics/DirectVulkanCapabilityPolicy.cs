@@ -10,6 +10,13 @@ internal enum GuestExtension : uint
     Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384, DynamicRendering = 32768, DedicatedAllocation = 65536, DescriptorUpdateTemplate = 131072, DeviceGroupCreation = 262144, DeviceGroup = 524288, ExternalMemoryCapabilities = 1048576, ExternalFenceCapabilities = 2097152, ExternalSemaphoreCapabilities = 4194304, StorageBufferStorageClass = 8388608,
 }
 
+// Exact SPIRV-Tools target enum values for the pinned libspirv.h.
+internal enum ShaderTarget { Vulkan10 = 1, Vulkan11 = 18 }
+internal readonly record struct NativeSubgroupCapability(uint Size, uint Stages, uint Operations)
+{
+    internal bool BasicCompute => Size != 0 && (Size & (Size - 1)) == 0 && (Stages & 32) != 0 && (Operations & 1) != 0;
+}
+
 internal enum NativeSync2Path { None, Core, Khr }
 internal enum NativeTimelinePath { None, Core, Khr }
 internal enum NativeMaintenance1Path { None, Core, Khr }
@@ -29,6 +36,14 @@ internal readonly record struct NativeMultiviewCapability(NativeMultiviewPath Pa
 
 internal static class DirectVulkanCapabilityPolicy
 {
+    internal static ShaderTarget ShaderEnvironment(uint guestApi, uint nativeInstanceApi, uint nativePhysicalApi) =>
+        Math.Min(guestApi, Math.Min(nativeInstanceApi, nativePhysicalApi)) >= ((1u << 22) | (1u << 12))
+            ? ShaderTarget.Vulkan11 : ShaderTarget.Vulkan10;
+
+    internal static bool SpirvVersionSupported(ShaderTarget target, uint version) =>
+        version == 0x00010000 || target == ShaderTarget.Vulkan11 &&
+            version is 0x00010100 or 0x00010200 or 0x00010300;
+
     internal const uint MultiviewMinimumViews = 6, MultiviewMinimumInstanceIndex = (1u << 27) - 1;
     // Exact reviewed LP64 VkDeviceQueueInfo2 (protected queues disabled).
     internal static bool Queue2Request(ReadOnlySpan<byte> info, uint family)

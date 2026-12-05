@@ -18,13 +18,12 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal const int MaxModuleBytes = 64 * 1024;
     private const uint MaxIds = 4096;
     private const int Valid = 0, Unsupported = 1, Invalid = -4, NativeOutOfMemory = -2;
-    private const int Vulkan10 = 1;
     internal readonly record struct UniformRequirement(uint Binding, uint MinimumBytes);
     internal readonly record struct StorageAccess(uint Offset, bool Read, bool Write);
     internal sealed record StorageRequirement(uint Binding, uint MinimumBytes, StorageAccess[] Accesses);
     internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement? Uniform, bool VertexInput, StorageRequirement? Storage, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
 
-    private readonly nint _library, _context;
+    private readonly nint _library, _context10, _context11;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic;
     private readonly delegate* unmanaged[Cdecl]<nint, uint*, nuint, nint*, int> _validate;
     private readonly delegate* unmanaged[Cdecl]<nint, void*, uint*, nuint,
@@ -86,8 +85,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             _parse = (delegate* unmanaged[Cdecl]<nint, void*, uint*, nuint,
                 delegate* unmanaged[Cdecl]<void*, int, uint, uint, uint, uint, uint, int>,
                 delegate* unmanaged[Cdecl]<void*, ParsedInstruction*, int>, nint*, int>)Export("spvBinaryParse");
-            _context = createContext(Vulkan10);
-            if (_context == 0) throw new InvalidOperationException("SPIRV-Tools context initialization failed.");
+            _context10 = createContext((int)ShaderTarget.Vulkan10);
+            _context11 = createContext((int)ShaderTarget.Vulkan11);
+            if (_context10 == 0 || _context11 == 0) throw new InvalidOperationException("SPIRV-Tools context initialization failed.");
         }
         catch
         {
@@ -100,37 +100,40 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
     public void Dispose()
     {
-        if (_context != 0) _destroyContext(_context);
+        if (_context10 != 0) _destroyContext(_context10);
+        if (_context11 != 0) _destroyContext(_context11);
         NativeLibrary.Free(_library);
     }
 
     // Called only with a single bounded guest snapshot under the device gate.
     // Exact same snapshot is passed to the real driver after both checks.
-    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, out Shader? shader)
+    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, ShaderTarget target, bool subgroupBasic, out Shader? shader)
     {
         shader = null;
         if (bytes.Length < 20 || (bytes.Length & 3) != 0) return -3;
         if (bytes.Length > MaxModuleBytes) return -8;
         var words = MemoryMarshal.Cast<byte, uint>(bytes);
         if (!BitConverter.IsLittleEndian || words[0] != 0x07230203 || words[4] != 0 || words[3] == 0) return -3;
-        if (words[1] != 0x00010000 || words[3] > MaxIds) return -8;
+        if (!DirectVulkanCapabilityPolicy.SpirvVersionSupported(target, words[1]) || words[3] > MaxIds) return -8;
+        nint context = target == ShaderTarget.Vulkan11 ? _context11 : _context10;
+        bool core11 = target == ShaderTarget.Vulkan11;
         fixed (uint* code = words)
         {
             nint diagnostic = 0;
             int result;
             try
             {
-                result = _validate(_context, code, (nuint)words.Length, &diagnostic);
+                result = _validate(context, code, (nuint)words.Length, &diagnostic);
             }
             finally { if (diagnostic != 0) _destroyDiagnostic(diagnostic); }
             if (result != Valid) return result == NativeOutOfMemory ? -1 : -3;
 
-            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass);
+            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass || core11, core11 && subgroupBasic);
             var handle = GCHandle.Alloc(policy);
             diagnostic = 0;
             try
             {
-                result = _parse(_context, (void*)GCHandle.ToIntPtr(handle), code, (nuint)words.Length,
+                result = _parse(context, (void*)GCHandle.ToIntPtr(handle), code, (nuint)words.Length,
                     null, &Visit, &diagnostic);
                 if (result != Valid) return result == Unsupported ? -8 : result == NativeOutOfMemory ? -1 : -3;
                 shader = policy.Finish();
@@ -163,10 +166,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     // capability/storage class, and input/output declarations. SPIRV-Tools
     // owns binary decoding, instruction grammar, ID/type/control-flow rules,
     // and Vulkan environment validation. Unknown features fail closed.
-    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass)
+    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic)
     {
         private const uint Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12;
-        private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437;
+        private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
             FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26;
@@ -184,7 +187,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             VectorExtractDynamic = 77, VectorInsertDynamic = 78,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
-            ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246
+            ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246, GroupNonUniformElect = 333
         }
         private readonly record struct Type(Op Kind, uint A, uint B, uint[]? Members = null);
         private readonly record struct Variable(uint TypeId, uint Storage);
@@ -193,7 +196,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly uint[] _valueTypes = new uint[bound];
         private readonly Dictionary<uint, uint> _boundedIndices = [];
         private readonly HashSet<uint> _instanceIndexValues = [];
-        private bool _requiresInstanceZero, _usesMultiview;
+        private bool _requiresInstanceZero, _usesMultiview, _usesSubgroup;
         private readonly Variable[] _variables = new Variable[bound];
         private readonly Dictionary<uint, uint> _constants = [];
         private readonly Dictionary<uint, Decoration> _decorations = [];
@@ -364,9 +367,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             // This subset intentionally cannot contain loops, indirect calls,
             // specialization, addressing extensions, or resource-binding groups.
             // Validator verifies any remaining core instruction's legality.
+            if (opcode is >= 333 and <= 366 && opcode != (ushort)Op.GroupNonUniformElect) return false;
             switch ((Op)opcode)
             {
                 case Op.Capability:
+                    if (subgroupBasic && w[1] == GroupNonUniformCapability) { _usesSubgroup = true; return true; }
                     if (multiview && w[1] == MultiViewCapability) { _usesMultiview = true; return true; }
                     return w[1] is ShaderCapability or MatrixCapability || deviceGroup && w[1] == DeviceGroupCapability;
                 case Op.Extension: return storageClass && Literal(w[1..], "SPV_KHR_storage_buffer_storage_class\0"u8) || multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8) || deviceGroup && Literal(w[1..], "SPV_KHR_device_group\0"u8);
@@ -454,6 +459,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         case 0: case 18: return true;
                         default: return false;
                     }
+                case Op.GroupNonUniformElect:
+                    return subgroupBasic && _model == Compute && w.Length == 4 &&
+                        _constants.TryGetValue(w[3], out uint scope) && scope == 3;
                 case Op.DecorationGroup: case Op.GroupDecorate: case Op.GroupMemberDecorate:
                 case Op.SpecConstantTrue: case Op.SpecConstantFalse: case Op.SpecConstant: case Op.SpecConstantComposite: case Op.SpecConstantOp:
                 case Op.FunctionCall: case Op.ControlBarrier: case Op.MemoryBarrier: case Op.LoopMerge:
@@ -649,7 +657,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             // At most one plain vec2 user vertex input at location zero, no
             // varyings or fragment depth/sample output. The attribute profile
             // has no builtin vertex/instance index (separate procedural profile).
-            if (vertexInputs > 1 || vertexInputs != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute) return null;
+            if (vertexInputs > 1 || vertexInputs != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs == 1 ||
                 _model == Compute && storageBuffer != null
                 ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniform, vertexInputs == 1, storageBuffer, pushBytes, _usesMultiview, _requiresInstanceZero) : null;

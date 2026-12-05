@@ -156,7 +156,7 @@ def render():
     out += ['', '## Feature requirements', '',
         'All features below are optional unless the pinned registry specifies an unconditional or conditional requirement.',
         'Inherited mandatory robustBufferAccess is now host-gated, genuinely enabled on request and GPU-tested in the bounded dedicated-buffer shader domain; general dynamic and vertex access remain restricted.',
-        'SPIR-V 1.1–1.3, subgroup basic operations and compute-stage support are core 1.1 semantic requirements; current shader profile is SPIR-V 1.0 plus bounded extension validation.',
+        'SPIR-V 1.1–1.3 validator target and native compute subgroupElect are GPU/validator-tested; guest target remains SPIR-V 1.0 until core version promotion. Full subgroup basic stage/barrier/builtin and broader shader semantics remain blockers.',
         'Protected memory and YCbCr are optional; return explicit false and implement legal query/command domains before core promotion.',
         '', '| Field | Measured host | Guest policy | Registry requirement |', '|---|---|---|---|']
     out += [f'| {n} | {h} | {g} | {r} |' for n,h,g,r in features]

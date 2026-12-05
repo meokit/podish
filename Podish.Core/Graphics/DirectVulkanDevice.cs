@@ -213,6 +213,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         internal ulong[]? PhysicalTokens;
         internal nint CreateDevice, GetDeviceProc, Properties2;
         internal uint NativeApi;
+        // Future core promotion must explicitly update this negotiated
+        // guest API after the mandatory coverage matrix is satisfied.
+        internal readonly uint GuestApi = Version10;
         internal GuestExtension InstanceExtensions;
         internal readonly Dictionary<ulong, Device> Devices = [];
     }
@@ -935,7 +938,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
         if (destroy == 0) return InitializationFailed;
         Device device;
-        try { device = new Device(handle, destroy) { Extensions = enabled, RobustBufferAccess = robust, DepthResolveCapability = depthResolveCapability, MultiviewCapability = multiview ? multiviewCapability : default }; }
+        try { device = new Device(handle, destroy) { Extensions = enabled, RobustBufferAccess = robust,
+            ShaderTarget = DirectVulkanCapabilityPolicy.ShaderEnvironment(s.GuestApi, s.NativeApi, _hostMinimumPhysicalVersion), DepthResolveCapability = depthResolveCapability, MultiviewCapability = multiview ? multiviewCapability : default }; }
         catch
         {
             ((delegate* unmanaged<nint, void*, void>)destroy)(handle, null);
@@ -950,6 +954,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             initialized = device.CreateBuffer != 0 && device.DestroyBuffer != 0 && device.BufferRequirements != 0 &&
                 InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) && InitializeDedicatedAllocation(s, device) &&
                 InitializeCommands(s, device) && InitializeSync(s, device, U32(queues, (int)family * 24 + 8)) && InitializeImages(s, device, physical) && InitializeGraphics(s, device) && InitializeCache(s, device) && InitializeDescriptors(s, device) && InitializeVertex(s, device) && InitializeDynamic(s, device) && InitializeCompute(s, device) && InitializeIndirect(s, device) && InitializePush(s, device);
+            if (initialized && device.ShaderTarget == ShaderTarget.Vulkan11)
+                device.SubgroupBasic = NativeSubgroup(s, physical).BasicCompute;
             if (initialized && (enabled & GuestExtension.BindMemory2) != 0)
             {
                 device.BindBuffer2 = DeviceProc(s, handle, "vkBindBufferMemory2\0"u8);

@@ -798,3 +798,44 @@ FEATURE_NOT_PRESENT.
 feature negotiation have not been implemented. Relaxed block layout
 remains unadvertised: a trusted relaxed-layout validator alone would not
 suffice without matching byte-range reflection and pipeline semantics.
+
+### SPIR-V target negotiation and native subgroup capability
+
+The pinned SPIRV-Tools library now supplies Vulkan 1.0 and Vulkan 1.1
+contexts. A shader's target is bounded by the intersection of the
+**guest API**, native instance API, and minimum native physical API.
+The latter does not raise the guest's target. The 1.1 target accepts
+SPIR-V versions 1.0–1.3 and delegates environment legality to the
+official validator; 1.4+ is still rejected. The existing restricted
+resource policy remains in force (including 16-byte member layout,
+bounded aggregates, no arbitrary pointer or runtime array accesses).
+No new guest API is exposed. The guest remains 1.0, and the direct
+guest probe confirms higher-version modules are rejected even when
+the storage-class extension is enabled.
+
+Native subgroup discovery uses VkPhysicalDeviceSubgroupProperties,
+checking subgroup size and actual compute-stage and BASIC operation
+bits. The future core-1.1 shader policy permits only the small
+GroupNonUniformElect compute case with constant Subgroup scope,
+not other subgroup operations. This is not full basic subgroup
+support: barriers, subgroup builtins, general invocation geometry,
+and supported-stage coverage need further work. The query is not
+advertised to the current 1.0 guest.
+
+The same four test shader modules are validated by the pinned C#
+host validator test (explicitly configure the trusted validator path)
+and executed by the native-only `native-core11-shader-probe.c`.
+On actual KosmicKrisp with a native Vulkan 1.1 instance:
+subgroup size 32, supported stages 0x30 (fragment + compute),
+operations 0x6ff; SPIR-V 1.1, 1.2, 1.3 compute readbacks passed, and
+SPIR-V 1.3 subgroupElect returned the expected four values
+17,22,25,30. The test does not use any guest escape API.
+
+Reproduce native diagnostic:
+```sh
+clang -O2 -I"$VULKAN_HEADERS/include" tests/vulkan/native-core11-shader-probe.c -o /tmp/core11-shader
+/tmp/core11-shader "$PODISH_KOSMICKRISP_LIBRARY"
+```
+The shader fixtures are test-only; the production ELF generator remains
+Python-only. Core1.1 promotion is still blocked by the coverage matrix,
+including inherited core 1.0 limits and unsupported resource domains.
