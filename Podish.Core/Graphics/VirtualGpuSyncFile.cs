@@ -182,14 +182,18 @@ internal static class VirtualGpuSyncFile
                 Span<byte> merge = stackalloc byte[48];
                 if (!Read(task.CPU, arg, merge)) return Fault;
                 if (U32(merge, 40) != 0 || U32(merge, 44) != 0) return Invalid;
-                var other = task.Process.Syscalls.GetFD(unchecked((int)U32(merge, 32)), task);
-                if (GetFence(other) is not { } fence) return Missing;
-
-                var name = merge[..32].ToArray();
-                name[^1] = 0;
-                // A sync_file wrapper returned by the public ABI carries no permission to signal a guest fence.
-                var fd = CreateFenceFd(task, Fence.Merge(fence), name: name);
-                return WriteFd(task, arg, merge, 36, fd);
+                var other = task.Process.Syscalls.PinFD(unchecked((int)U32(merge, 32)), task);
+                if (other == null) return Missing;
+                try
+                {
+                    if (GetFence(other) is not { } fence) return Missing;
+                    var name = merge[..32].ToArray();
+                    name[^1] = 0;
+                    // A sync_file wrapper returned by the public ABI carries no permission to signal a guest fence.
+                    var fd = CreateFenceFd(task, Fence.Merge(fence), name: name);
+                    return WriteFd(task, arg, merge, 36, fd);
+                }
+                finally { other.Close(); }
             }
 
             if (request != syncFileInfo) return -(int)Errno.ENOTTY;

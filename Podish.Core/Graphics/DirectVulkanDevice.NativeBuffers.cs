@@ -67,7 +67,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, void*, void>)properties)(physical, p);
         }
         ulong alignment = U64(host, 16);
-        if (!IsPowerOfTwo(alignment) || alignment > MaxAllocationBytes ||
+        if (!IsPowerOfTwo(alignment) || alignment > (ulong)Environment.SystemPageSize || alignment > MaxAllocationBytes ||
             U32(props, 16) < Version11 || !NativeBufferFormat(query, physical, TransferDestination | TransferSource))
             return 0;
         return alignment;

@@ -434,7 +434,13 @@ public sealed class ContainerRuntimeService
 
             startupPhase = "mount-graphics";
             var venus = request.GuestVulkan;
-            if (venus == null && request.VenusRendererPath is { } rendererPath)
+            bool independentBacking = SharedGpuBackingDevice.Enabled;
+            bool disableVenusProtocol = independentBacking && Environment.GetEnvironmentVariable("PODISH_VENUS_PROTOCOL") == "0";
+            if (independentBacking)
+                runtime.Syscalls.RegisterVirtualCharacterDevice(SharedGpuBackingDevice.Name, sb => new SharedGpuBackingDevice(sb));
+            if (disableVenusProtocol && venus == null)
+                _logger.LogInformation("Venus guest protocol disabled; compositor framework may still be used.");
+            if (venus == null && !disableVenusProtocol && request.VenusRendererPath is { } rendererPath)
                 venus = VenusRenderer.TryLoad(rendererPath, _logger)
                     ?? throw new ContainerConfigurationException($"Could not load the Venus renderer at {rendererPath}.");
             if (request.EnableGles || request.EnableKmsDrm || request.CompositorScanout != null || venus != null)
@@ -452,7 +458,7 @@ public sealed class ContainerRuntimeService
             {
                 try
                 {
-                    directVulkan = new DirectVulkanDevice(directLibrary, _logger, nativeBufferBackingAvailable: venus != null);
+                    directVulkan = new DirectVulkanDevice(directLibrary, _logger, nativeBufferBackingAvailable: independentBacking || venus != null);
                 }
                 catch (Exception ex) when (venus != null &&
                                            ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)

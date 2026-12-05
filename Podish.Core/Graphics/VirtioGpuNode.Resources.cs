@@ -136,7 +136,7 @@ internal sealed partial class VirtioGpuNode
 
     internal static bool IsVirglPrimeFile(LinuxFile file) => file.OpenedInode is PrimeInode { Resource.IsVirgl: true };
 
-        internal static VirglScanoutBuffer? GetVirglPrimeBuffer(LinuxFile file, uint width, uint height,
+    internal static VirglScanoutBuffer? GetVirglPrimeBuffer(LinuxFile file, uint width, uint height,
         uint pitch, uint offset, uint format)
     {
         if (offset != 0 || file.OpenedInode is not PrimeInode { Resource: { Virgl: { } shape } resource } ||
