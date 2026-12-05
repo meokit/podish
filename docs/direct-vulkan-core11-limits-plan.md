@@ -1834,3 +1834,30 @@ checks all 64 output words (24 potential invocation writes), unchanged
 input and outer guards. Direct fixtures reject differing global/local
 index facts after a join, different resource write indices along
 branches, conditional image writes and conditional shared barriers.
+
+### Canonical constant-bounded compute loop
+
+The control-flow policy additionally accepts one reviewed loop with
+a preheader, header, separate condition, straight-line body, continue
+and merge. Every edge and predecessor is checked against that shape;
+the only backward edge is continue to header. All invocation-index
+facts at the header must remain valid on the backedge, so their proof
+holds on every iteration, not just at entry. The loop uses a direct
+function-local scalar counter set to constant zero in the preheader,
+tested with signed/unsigned less-than against a constant 1..16 in the
+condition, and incremented by one in the continue block. These are its
+only stores; pointer escapes remain rejected. The counter is not an
+approved resource index. Selection before/after this loop is allowed,
+but nested loops, early exits, arbitrary SSA induction/optimized CFG,
+other steps, data-dependent bounds, and divergent barriers remain
+outside the reviewed domain. General resource index and dispatch proof
+is unchanged.
+
+Two genuine native shaders use this path: five iterations compute
+a nontrivial per-element result followed by conditional array writes;
+four iterations with a signed counter perform repeated storage
+loads/stores. Across three workgroups, all 64 output words (24 active
+lanes), old untouched content, input and guards are checked. The
+direct and reflection tests reject oversized/data-dependent bounds,
+nonunit steps, extra counter mutation and an invocation index that
+changes across the backedge.

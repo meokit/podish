@@ -31,6 +31,7 @@
         <EmbeddedResource Include="../tests/vulkan/shaders/array-sample-spirv.h" LogicalName="ArraySampleFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/primitive-position-spirv.h" LogicalName="PrimitiveShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/instanced-mesh-spirv.h" LogicalName="InstanceShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/compute-bounded-loop-spirv.h" LogicalName="ComputeBoundedLoopShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/compute-selection-spirv.h" LogicalName="ComputeSelectionShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/workgroup-reduction-spirv.h" LogicalName="WorkgroupReductionShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/storage-image-spirv.h" LogicalName="StorageImageShaderFixtures" />

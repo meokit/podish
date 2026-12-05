@@ -269,7 +269,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             AccessChain = 65, InBoundsAccessChain = 66, PtrAccessChain = 67, InBoundsPtrAccessChain = 70,
             VectorExtractDynamic = 77, VectorInsertDynamic = 78, VectorShuffle = 79, CompositeConstruct = 80, CompositeExtract = 81, CopyObject = 83, Bitcast = 124,
             ImageRead = 98, ImageWrite = 99,
-            IAdd = 128, IMul = 132,
+            IAdd = 128, IMul = 132, ULessThan = 176, SLessThan = 177,
             SampledImage = 86, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
@@ -318,6 +318,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private uint[]? _interface;
         private uint _modeTarget, _workgroupSizeId;
         private readonly DirectVulkanComputeFlow _computeFlow = new();
+        private readonly Dictionary<uint, (uint Local, uint Block)> _loopLoads = [];
+        private readonly List<(uint Local, uint Value, uint Block)> _loopStores = [];
+        private readonly Dictionary<uint, (Op Opcode, uint Left, uint Right, uint Block)> _loopOps = [];
         private bool _originUpperLeft, _hasLocalSize, _insideFunction;
         private DirectVulkanComputeWorkgroup _localSize;
         private bool MultiCompute => _model == Compute && _hasLocalSize && _localSize.Multi;
@@ -487,11 +490,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 {
                     if (op == Op.Load && w.Length == 4 && w[3] == id && (Int32(typeId) || Int2(typeId)))
                     {
+                        if (Int32(typeId)) _loopLoads.Add(resultId, (id, _computeFlow.CurrentLabel));
                         if (_indexLocals.TryGetValue(id, out var index)) _invocationIndices[resultId] = index;
                         if (!_coordLocalEscapes.Contains(id) && _coordLocals.TryGetValue(id, out bool coord)) _invocationCoords[resultId] = coord;
                     }
                     else if (op == Op.Store && w.Length == 3 && w[1] == id)
                     {
+                        if (Int32(_types[variable.TypeId].A)) _loopStores.Add((id, w[2], _computeFlow.CurrentLabel));
                         if (_invocationIndices.TryGetValue(w[2], out var index)) _indexLocals[id] = index;
                         else _indexLocals.Remove(id);
                         if (!_coordLocalEscapes.Contains(id) && _invocationCoords.TryGetValue(w[2], out bool coord)) _coordLocals[id] = coord;
@@ -506,6 +511,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     else return false;
                 }
             }
+            if (op is Op.IAdd or Op.ULessThan or Op.SLessThan && w.Length == 5)
+                _loopOps.Add(resultId, (op, w[3], w[4], _computeFlow.CurrentLabel));
             if (Int32(typeId))
             {
                 if (op == Op.CompositeExtract && w.Length == 5 && _invocationVectors.TryGetValue(w[3], out bool global))
@@ -842,7 +849,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 else if (multiview && builtin.Value == ViewIndex && _model is Vertex or Fragment)
                     _boundedIndices[resultId] = DirectVulkanCapabilityPolicy.MultiviewMinimumViews - 1;
             }
-            // This subset intentionally cannot contain loops, indirect calls,
+            // This subset does not accept general loops, indirect calls,
             // specialization, addressing extensions, or resource-binding groups.
             // Validator verifies any remaining core instruction's legality.
             if (opcode is >= 333 and <= 366 && opcode != (ushort)Op.GroupNonUniformElect) return false;
@@ -947,7 +954,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 case Op.Branch:
                     return !MultiCompute || w.Length == 2 && _computeFlow.Branch(w[1], _indexLocals, _coordLocals);
                 case Op.BranchConditional:
-                    return !MultiCompute || w.Length is 4 or 6 && _computeFlow.Conditional(w[2], w[3], _indexLocals, _coordLocals);
+                    return !MultiCompute || w.Length is 4 or 6 && _computeFlow.Conditional(w[2], w[3], _indexLocals, _coordLocals, w[1]);
                 case Op.Switch:
                     return !MultiCompute;
                 case Op.Return: return !MultiCompute || _computeFlow.Return();
@@ -1012,7 +1019,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     return subgroupBasic && !MultiCompute && _model == Compute && w.Length == 3 &&
                         _constants.TryGetValue(w[1], out uint barrierScope) && barrierScope == 3 &&
                         _constants.TryGetValue(w[2], out uint memorySemantics) && memorySemantics is 0x48 or 0xd48;
-                case Op.FunctionCall: case Op.LoopMerge:
+                case Op.LoopMerge:
+                    return MultiCompute && w.Length == 4 && _computeFlow.LoopMerge(w[1], w[2], w[3]);
+                case Op.FunctionCall:
                 case Op.PtrAccessChain: case Op.InBoundsPtrAccessChain:
                     return false;
                 default: return true;
@@ -1165,12 +1174,35 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             return true;
         }
 
+        private bool ProveConstantLoop()
+        {
+            if (!_computeFlow.TryLoopShape(out var loop) ||
+                !_loopOps.TryGetValue(loop.ConditionValue, out var test) || test.Block != loop.Condition ||
+                test.Opcode is not (Op.ULessThan or Op.SLessThan) ||
+                !_loopLoads.TryGetValue(test.Left, out var load) || load.Block != loop.Condition ||
+                !_constants.TryGetValue(test.Right, out uint bound) || bound is 0 or > 16)
+                return false;
+            var stores = _loopStores.Where(store => store.Local == load.Local).ToArray();
+            if (stores.Length != 2) return false;
+            var initial = stores.FirstOrDefault(store => store.Block == loop.Preheader);
+            var step = stores.FirstOrDefault(store => store.Block == loop.Continue);
+            if (initial.Local == 0 || step.Local == 0 ||
+                !_constants.TryGetValue(initial.Value, out uint zero) || zero != 0 ||
+                !_loopOps.TryGetValue(step.Value, out var increment) || increment.Block != loop.Continue ||
+                increment.Opcode != Op.IAdd) return false;
+            bool CounterLoad(uint id) => _loopLoads.TryGetValue(id, out var source) &&
+                source.Local == load.Local && source.Block == loop.Continue;
+            bool One(uint id) => _constants.TryGetValue(id, out uint one) && one == 1;
+            return CounterLoad(increment.Left) && One(increment.Right) || CounterLoad(increment.Right) && One(increment.Left);
+        }
+
         internal Shader? Finish()
         {
             if (_entry == null || _interface == null || _model == None ||
                 (_model == Fragment ? !_originUpperLeft || _modeTarget != _entryId :
                  _model == Compute ? !_hasLocalSize || _modeTarget != _entryId : _originUpperLeft || _hasLocalSize)) return null;
-            if (MultiCompute && (_functionCount != 1 || !_computeFlow.Complete || _usesSubgroup || _usesMultiview)) return null;
+            if (MultiCompute && (_functionCount != 1 || !_computeFlow.Complete || _usesSubgroup || _usesMultiview ||
+                _computeFlow.HasLoop && !ProveConstantLoop())) return null;
             // Image definition and shared memory phase proof still require
             // every operation to execute in one straight-line block. A
             // conditional buffer store preserves its prior bytes instead.

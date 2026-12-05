@@ -5,6 +5,36 @@ namespace Fiberish.Tests.Podish;
 
 public sealed class DirectVulkanComputeFlowTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CanonicalLoopRequiresStableBackedgeIndexFacts(bool stable)
+    {
+        var flow = new DirectVulkanComputeFlow();
+        var global = new DirectVulkanComputeIndex(true, 1, 0);
+        var indices = new Dictionary<uint, DirectVulkanComputeIndex> { [10] = global };
+        var coords = new Dictionary<uint, bool>();
+        Assert.True(flow.Label(1, indices, coords));
+        Assert.True(flow.Branch(2, indices, coords));
+        Assert.True(flow.Label(2, indices, coords));
+        Assert.True(flow.LoopMerge(6, 5, 0));
+        Assert.True(flow.Branch(3, indices, coords));
+        Assert.True(flow.Label(3, indices, coords));
+        Assert.True(flow.Conditional(4, 6, indices, coords, 32));
+        Assert.True(flow.Label(4, indices, coords));
+        if (!stable) indices[10] = new(false, 1, 0);
+        Assert.True(flow.Branch(5, indices, coords));
+        Assert.True(flow.Label(5, indices, coords));
+        Assert.Equal(stable, flow.Branch(2, indices, coords));
+        if (!stable) { Assert.False(flow.Complete); return; }
+        Assert.True(flow.Label(6, indices, coords));
+        Assert.Equal(global, indices[10]);
+        Assert.True(flow.Return());
+        Assert.True(flow.Complete);
+        Assert.True(flow.TryLoopShape(out var shape));
+        Assert.Equal(new DirectVulkanComputeFlow.LoopShape(2, 3, 4, 5, 6, 1, 32), shape);
+    }
+
     [Fact]
     public void JoinRetainsOnlyFactsProvenOnBothPaths()
     {

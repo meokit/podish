@@ -10,6 +10,36 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorAcceptsConstantLoopsAndRejectsUnprovedTerminationOrIndex()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("ComputeBoundedLoopShaderFixtures")!);
+        int accepted = 0;
+        foreach (Match m in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(m.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(w => Convert.ToUInt32(w.Groups[1].Value, 16)).ToArray();
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (m.Groups[1].Value.Contains("unsafe"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            accepted++;
+            Assert.True(shader!.ComputeDomain!.Allows(3, 1, 1));
+            Assert.Equal(2, shader.Storages.Length);
+            Assert.All(shader.ComputeDomain.Arrays, a => Assert.Equal(new DirectVulkanComputeIndex(true, 1, 0), a.Index));
+            Assert.True(Assert.Single(Assert.Single(shader.Storages.Where(s => s.Address.Binding == 1)).Accesses).Write);
+        }
+        Assert.Equal(2, accepted);
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsConditionalBufferAccessAndRejectsUnprovedJoins()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
