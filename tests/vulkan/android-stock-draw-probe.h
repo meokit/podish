@@ -21,6 +21,7 @@
 #include "shaders/sample-texture-spirv.h"
 #include "shaders/triangle-spirv.h"
 #include "shaders/varying-mesh-spirv.h"
+#include "shaders/vertex-push-spirv.h"
 #include "shaders/vertex-uniform-spirv.h"
 #include <string.h>
 static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
@@ -96,6 +97,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const unsigned vertexResourceBase = 47 + 2 * compressedCount;
     const int uniformShared = viewportMode == vertexResourceBase;
     const int vertexUniform = uniformShared || viewportMode == vertexResourceBase + 1;
+    const int pushOverlap = viewportMode == vertexResourceBase + 3;
+    const int vertexPush = viewportMode == vertexResourceBase + 2 || pushOverlap;
+    const int vertexResources = vertexUniform || vertexPush;
     const int compressedTexture = viewportMode >= 47 && viewportMode - 47 < 2 * compressedCount;
     const int linearCompressed = compressedTexture && viewportMode - 47 >= compressedCount;
     const CompressedFixture* compressed =
@@ -113,7 +117,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int cubeSample = viewportMode == 39;
     const int addressSample = viewportMode >= 40 && viewportMode <= 43;
     const int arraySample = viewportMode == 37 || viewportMode == 38;
-    const int varying = (viewportMode >= 18 && viewportMode <= 36) || vertexUniform, uvTexture = viewportMode == 19;
+    const int varying = (viewportMode >= 18 && viewportMode <= 36) || vertexResources, uvTexture = viewportMode == 19;
     const int packed = viewportMode == 23, instanced = viewportMode == 24 || viewportMode == 25;
     const int multiDraw = viewportMode >= 20 && viewportMode <= 22, sharedIndices = viewportMode >= 21;
     const unsigned drawCount = viewportMode == 22 ? 4 : multiDraw ? 2 : 1;
@@ -124,7 +128,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int lineList = viewportMode == 28, lineStrip = viewportMode == 29 || restartLine, point = viewportMode == 30,
               smallPrimitive = lineList || lineStrip || point;
     const int interpolation = viewportMode == 35 || viewportMode == 36, decoratedProducer = viewportMode == 36;
-    const int mesh = (viewportMode >= 16 && viewportMode <= 36) || vertexUniform,
+    const int mesh = (viewportMode >= 16 && viewportMode <= 36) || vertexResources,
               meshIndexed = mesh && viewportMode >= 17 && viewportMode != 25 && viewportMode != 35 &&
                             (!strip || restart) && !lineList && !point;
     const unsigned restartCount = restartEmpty ? 4 : restartLine ? 7 : 14;
@@ -134,7 +138,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
     const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample ||
-                        extraTexture || compressedTexture || vertexUniform;
+                        extraTexture || compressedTexture || vertexResources;
     const int separate = viewportMode == 7 || viewportMode == 38;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
@@ -936,7 +940,22 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         lci.pushConstantRangeCount = 1;
         lci.pPushConstantRanges = &pushRange;
     }
+    VkPushConstantRange vertexPushRanges[2] = {
+        {VK_SHADER_STAGE_VERTEX_BIT, 0, 16},
+        {VK_SHADER_STAGE_FRAGMENT_BIT, pushOverlap ? 0u : 32u, pushOverlap ? 32u : 16u}};
+    if (vertexPush) {
+        lci.pushConstantRangeCount = 2;
+        lci.pPushConstantRanges = vertexPushRanges;
+    }
     VkPipelineLayout layout = 0;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    if (vertexPush) {
+        uint32_t oldStages = vertexPushRanges[1].stageFlags;
+        vertexPushRanges[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        CHECK(vkCreatePipelineLayout(device, &lci, NULL, &layout) != VK_SUCCESS && !layout);
+        vertexPushRanges[1].stageFlags = oldStages;
+    }
+#endif
     CHECK(vkCreatePipelineLayout(device, &lci, NULL, &layout) == VK_SUCCESS);
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkBuffer meshBuffers[4] = {0}, meshIndex = VK_NULL_HANDLE;
@@ -1252,6 +1271,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.codeSize = sizeof(vertex_uniform_vert);
         sm.pCode = vertex_uniform_vert;
     }
+    if (vertexPush) {
+        sm.codeSize = sizeof(vertex_push_vert);
+        sm.pCode = vertex_push_vert;
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.codeSize = relaxed ? sizeof(relaxed_frag) : sizeof(triangle_frag);
     sm.pCode = relaxed ? relaxed_frag : triangle_frag;
@@ -1313,6 +1336,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.codeSize = uniformShared ? sizeof(vertex_uniform_shared_frag) : sizeof(vertex_uniform_separate_frag);
         sm.pCode = uniformShared ? vertex_uniform_shared_frag : vertex_uniform_separate_frag;
     }
+    if (vertexPush) {
+        sm.codeSize = pushOverlap ? sizeof(vertex_push_overlap_frag) : sizeof(vertex_push_distinct_frag);
+        sm.pCode = pushOverlap ? vertex_push_overlap_frag : vertex_push_distinct_frag;
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
                                 .depthFailOp = VK_STENCIL_OP_KEEP,
@@ -1347,6 +1374,19 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) == VK_SUCCESS);
     VkPipeline checkPipeline = pipeline;
 #ifdef PODISH_VK_DIRECT_PROMOTED
+    if (vertexPush && pushOverlap) {
+        // The overlapping range requires both stages in each update.
+        VkCommandBuffer invalid;
+        VkCommandBufferAllocateInfo invalidInfo = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+        VkCommandBufferBeginInfo invalidBegin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        const float transform[4] = {.5f, .5f, .25f, -.125f};
+        CHECK(vkAllocateCommandBuffers(device, &invalidInfo, &invalid) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(invalid, &invalidBegin) == VK_SUCCESS);
+        vkCmdPushConstants(invalid, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, transform);
+        CHECK(vkEndCommandBuffer(invalid) != VK_SUCCESS);
+        vkFreeCommandBuffers(device, pool, 1, &invalid);
+    }
     if (vertexUniform && uniformShared) {
         VkDescriptorSetLayoutBinding wrongBindings[2] = {
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
@@ -1522,6 +1562,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             const float tint[4] = {1, 1, 1, 1}; // alpha at 0, vec3 at 4
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
             vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(tint), tint);
+        }
+        if (vertexPush) {
+            const float transform[4] = {.5f, .5f, .25f, -.125f}, tint[4] = {.5f, .75f, 1, .625f};
+            uint32_t stages = VK_SHADER_STAGE_VERTEX_BIT | (pushOverlap ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);
+            // Independent partial writes, then separately initialized nonoverlapping fragment words.
+            vkCmdPushConstants(cmd, layout, stages, 0, 8, transform);
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, pushOverlap ? 16 : 32, 16, tint);
+            vkCmdPushConstants(cmd, layout, stages, 8, 8, transform + 2);
         }
         if (meshIndexed) {
             // Partial binding calls at nonzero firstBinding; both required
@@ -1706,7 +1754,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     counts[instance]++;
                 }
             CHECK(outside == 640 && counts[0] == 128 && counts[1] == 128 && counts[2] == 128);
-        } else if (vertexUniform) {
+        } else if (vertexResources) {
             unsigned inside = 0, outside = 0, counts[4] = {0};
             for (unsigned y = 0; y < side; y++)
                 for (unsigned x = 0; x < side; x++) {
@@ -1964,6 +2012,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
              : sharedIndices
                  ? "PASS: two native indexed draws, shared coherent indices and independent rebound streams"
                  : "PASS: two native indexed draws, distinct index ranges/base and independent rebound streams");
+    else if (vertexPush)
+        line(pushOverlap
+                 ? "PASS: overlapping vertex/fragment push ranges, staged writes, texture and transformed 144 pixels"
+                 : "PASS: disjoint vertex/fragment push ranges with hole, staged writes, texture and transformed 144 "
+                   "pixels");
     else if (vertexUniform)
         line(uniformShared
                  ? "PASS: vertex+fragment shared uniform binding, texture/UV/color and transformed 144 pixels"

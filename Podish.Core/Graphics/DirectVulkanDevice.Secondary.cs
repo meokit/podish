@@ -48,7 +48,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         primary.BoundIndex = primary.IndexOffset = 0;
         primary.IndexType = 0;
         primary.DynamicSet = primary.ViewportRight = primary.ViewportBottom = primary.ScissorRight = primary.ScissorBottom = 0;
-        primary.PushLayout = 0; primary.PushMask = 0;
+        primary.PushState = default;
         primary.BoundCompute = primary.BoundComputeLayout = 0; Array.Clear(primary.BoundComputeSets);
         primary.ImageOperations++;
         return Success;

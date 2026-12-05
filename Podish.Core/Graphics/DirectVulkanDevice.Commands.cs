@@ -104,8 +104,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             BoundComputeSets = new ulong[DirectVulkanPhysicalProfile.DescriptorSetsCap];
         internal ulong BoundSetLayout, BoundCompute, BoundComputeLayout;
         internal int ComputeStart, ComputeCount;
-        internal ulong PushLayout;
-        internal uint PushMask;
+        internal DirectVulkanPushState PushState;
         internal readonly BoundVertexBuffer[] BoundVertices = new BoundVertexBuffer[DirectVulkanPhysicalProfile.VertexBindingCap];
         internal ulong BoundIndex, IndexOffset;
         internal uint IndexType;
@@ -256,7 +255,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Array.Clear(command.BoundSets); Array.Clear(command.BoundComputeSets);
         command.BoundSetLayout = command.BoundCompute = command.BoundComputeLayout = 0;
         command.ComputeStart = command.ComputeCount = 0;
-        command.PushLayout = 0; command.PushMask = 0;
+        command.PushState = default;
         Array.Clear(command.BoundVertices);
         command.BoundIndex = command.IndexOffset = 0;
         command.IndexType = 0; command.IndexReads.Clear(); command.Indirect = null; command.UsedBoundBuffers.Clear();

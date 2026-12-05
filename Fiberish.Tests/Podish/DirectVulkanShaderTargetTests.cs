@@ -10,6 +10,27 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsNonzeroPushOffsetsAndStaticWords()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("VertexPushShaderFixtures")!);
+        var shaders = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match m in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(m.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(w => Convert.ToUInt32(w.Groups[1].Value, 16)).ToArray();
+            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
+            shaders.Add(m.Groups[1].Value, shader!);
+        }
+        Assert.Equal((1u, 0xfu), (shaders["vertex_push_vert"].Stage, shaders["vertex_push_vert"].PushMask));
+        Assert.Equal((16u, 0xf00u), (shaders["vertex_push_distinct_frag"].Stage, shaders["vertex_push_distinct_frag"].PushMask));
+        Assert.Equal((16u, 0xf0u), (shaders["vertex_push_overlap_frag"].Stage, shaders["vertex_push_overlap_frag"].PushMask));
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsVertexUniformAndMergesStageRequirements()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

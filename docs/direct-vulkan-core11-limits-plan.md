@@ -1475,3 +1475,36 @@ pixels including texture quadrant, varying color interpolation and tint,
 and all 880 background pixels. The direct fixture also rejects a
 pipeline layout omitting the vertex stage. Token, stock Android SMP,
 four 1.1-ceiling HAL lifetimes and reflected-stage merge tests pass.
+
+### Stage-aware push constants and vertex-stage resources
+
+Push-constant reflection retains a 32-word mask of the statically loaded
+members (the full block declaration still undergoes the official SPIR-V
+layout validator and reviewed type/offset bounds). Pipeline layouts accept
+up to three reviewed ranges for vertex, fragment and compute, with any
+aligned offset within the existing 128-byte cap and each stage declared
+at most once. The command validates both directions of the Vulkan overlap
+rule: every requested stage covers every written word, and every stage
+whose range intersects the write must be included in stageFlags.
+
+Command buffers track initialized words and exact layout identity per
+stage. Incremental writes preserve other words and unrelated stages;
+a change of a stage's layout identity conservatively invalidates only
+that stage. Draw/dispatch requires the relevant pipeline's statically
+needed words to be initialized. No guest push data is interpreted as
+host pointers; native command recording owns the actual values. Command
+reset and secondary-scope invalidation clear the state. Different
+but specification-compatible layout identities are still conservatively
+rejected for push value reuse.
+
+The real indexed UV/color/texture mesh now also uses vertex push
+transform and fragment push tint: one layout uses disjoint ranges at
+0 and 32, the other overlapping ranges requiring both stage flags for
+the shared write. Incremental writes initialize vertex words in two
+halves around the fragment update; both GPU draws verify 144 transformed
+pixels and 880 background pixels. Direct probes reject duplicate stage
+ranges and the missing stage flag on an overlapping write. Pure tests
+exercise per-stage coverage, range bounds, incremental validity and
+layout identity, plus actual shader reflection for nonzero offsets.
+Token, Android stock SMP and four 1.1-ceiling HAL lifetimes pass,
+including the old fragment and compute push paths.

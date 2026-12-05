@@ -46,7 +46,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal enum Interpolation : byte { Smooth, Flat, NoPerspective }
     internal readonly record struct InterfaceVariable(uint Location, uint Components,
         Interpolation Mode = Interpolation.Smooth);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false, bool PointSizeOne = false);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false, bool PointSizeOne = false, uint PushMask = 0);
 
     internal static bool VaryingsCompatible(ReadOnlySpan<InterfaceVariable> vertex, ReadOnlySpan<InterfaceVariable> fragment)
     {
@@ -434,7 +434,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     var block = _types[blockId];
                     bool writable = !push && (_variables[id].Storage == StorageBuffer || _bufferBlocks.Contains(blockId));
 
-                    if ((push ? _model is not (Fragment or Compute) : writable ? _model != Compute : _model is not (Vertex or Fragment or Compute)) ||
+                    if ((push ? _model is not (Vertex or Fragment or Compute) : writable ? _model != Compute : _model is not (Vertex or Fragment or Compute)) ||
                         block.Kind != Op.TypeStruct || member >= block.Members!.Length ||
                         MemberBytes(block.Members[member], writable, push) == 0 ||
                         _types[typeId].B != _variables[id].Storage ||
@@ -910,7 +910,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             var resources = new HashSet<DescriptorAddress>();
             var declaredBindings = new HashSet<(uint Set, uint Binding)>();
             bool storageWrites = false;
-            uint pushBytes = 0;
+            uint pushBytes = 0, pushMask = 0;
             for (uint id = 1; id < _variables.Length; id++)
             {
                 var variable = _variables[id];
@@ -934,7 +934,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (variable.Storage == PushConstant)
                 {
                     var block = _types[pointer.A];
-                    if (_model is not (Compute or Fragment) || pushBytes != 0 || block.Kind != Op.TypeStruct ||
+                    if (_model is not (Vertex or Compute or Fragment) || pushBytes != 0 || block.Kind != Op.TypeStruct ||
                         !_blocks.Contains(pointer.A) || block.Members!.Length is < 1 or > 8) return null;
                     for (uint member = 0; member < block.Members.Length; member++)
                     {
@@ -942,7 +942,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         if (!_offsets.TryGetValue((pointer.A, member), out uint offset) ||
                             !MemberOffset(block.Members[member], offset, length, 128)) return null;
                         pushBytes = Math.Max(pushBytes, offset + length);
+                        if (_resourceAccesses.GetValueOrDefault((id, 0u, member)) != 0)
+                        {
+                            if (!DirectVulkanPushCoverage.TryWords(offset, length, 128, out uint words)) return null;
+                            pushMask |= words;
+                        }
                     }
+                    if (pushMask == 0) return null;
                     continue;
                 }
                 if (variable.Storage is Uniform or StorageBuffer)
@@ -1092,7 +1098,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (inputs.Count != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs != 0 && (fragmentOutputs & (fragmentOutputs + 1)) == 0 ||
                 _model == Compute && storageWrites
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), outputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex, _pointSizeOne) : null;
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), outputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex, _pointSizeOne, pushMask) : null;
         }
     }
 }
