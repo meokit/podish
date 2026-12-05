@@ -21,4 +21,18 @@ public sealed class DirectVulkanCapabilityPolicyTests
             properties2 ? GuestExtension.Properties2 : GuestExtension.None);
         Assert.Equal(expected, (uint)extensions);
     }
+
+    [Theory]
+    [InlineData(3, 4, false, true, 1)] // Actual native core path, no KHR required.
+    [InlineData(4, 3, false, true, 1)]
+    [InlineData(2, 4, true, true, 2)] // Native instance limits core qualification.
+    [InlineData(4, 2, true, true, 2)]
+    [InlineData(2, 4, false, true, 0)] // No actual extension and too low for core.
+    [InlineData(3, 4, true, false, 0)] // Feature bit is required even with core/extension.
+    [InlineData(2, 2, true, false, 0)]
+    public void Synchronization2RequiresActualFeatureAndCoreOrExtension(int instance,
+        int physical, bool extension, bool feature, int expected)
+    {
+        Assert.Equal(expected, (int)DirectVulkanCapabilityPolicy.Sync2(Api(instance), Api(physical), extension, feature));
+    }
 }

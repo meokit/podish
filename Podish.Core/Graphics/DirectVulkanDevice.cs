@@ -17,7 +17,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     internal const string GuestPath = "/run/podish-vulkan-direct";
     private const int Success = 0, Incomplete = 5, InitializationFailed = -3,
         LayerNotPresent = -6, ExtensionNotPresent = -7, FeatureNotPresent = -8, IncompatibleDriver = -9;
-    private const uint Version10 = 1u << 22, Version12 = Version10 | (2u << 12);
+    private const uint Version10 = 1u << 22, Version12 = Version10 | (2u << 12), Version13 = Version10 | (3u << 12);
     private const int MaxPhysicalDevices = 64, MaxQueueFamilies = 256, MaxInstances = 32, MaxDevices = 8, MaxBuffers = 64;
 
     private readonly nint _library;
@@ -28,7 +28,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     // VFS release/teardown and SMP callers must share the same lifetime gate.
     // No native function may run after the library is unloaded.
     private readonly Lock _gate = new();
-    private uint _hostInstanceVersion, _hostMinimumPhysicalVersion;
+    private uint _hostInstanceVersion, _hostMinimumPhysicalVersion, _nativeSessionApi;
     private readonly HashSet<Session> _sessions = [];
     private uint _nextToken = 1;
     private int _liveInstances;
@@ -51,7 +51,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             _create = (delegate* unmanaged<void*, void*, nint*, int>)Proc(0, "vkCreateInstance\0"u8);
             if (_create == null) throw new EntryPointNotFoundException("Host Vulkan vkCreateInstance");
             ValidateKosmicKrisp();
-            logger.LogInformation("Initialized KosmicKrisp direct Vulkan driver");
+            logger.LogInformation("Initialized KosmicKrisp direct Vulkan driver (native negotiated API {Major}.{Minor})",
+                _nativeSessionApi >> 22, (_nativeSessionApi >> 12) & 0x3ff);
             _shaderValidator = DirectVulkanShaderValidator.TryLoad(
                 Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment), logger);
         }
@@ -72,9 +73,19 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (version == null || version(&hostVersion) != Success || hostVersion < Version12)
             throw new InvalidOperationException("KosmicKrisp must provide the Vulkan 1.2 identity query.");
         _hostInstanceVersion = hostVersion;
+        // Trusted host-only diagnostic cap; never raise the native API or
+        // fabricate extension support. Useful for exercising actual KHR
+        // negotiation on a newer KosmicKrisp ICD.
+        uint ceiling = Environment.GetEnvironmentVariable("PODISH_KOSMICKRISP_API_CEILING") switch
+        {
+            null or "" or "1.3" => Version13,
+            "1.2" => Version12,
+            _ => throw new ArgumentException("PODISH_KOSMICKRISP_API_CEILING must be 1.2 or 1.3.")
+        };
+        _nativeSessionApi = Math.Min(hostVersion, ceiling);
         _hostMinimumPhysicalVersion = uint.MaxValue;
         const uint kosmicKrispDriverId = 28; // VK_DRIVER_ID_MESA_KOSMICKRISP, pinned Vulkan-Headers
-        var application = new ApplicationInfo { SType = 0, ApiVersion = Version12 };
+        var application = new ApplicationInfo { SType = 0, ApiVersion = _nativeSessionApi };
         var info = new InstanceInfo { SType = 1, Application = &application };
         nint instance = 0;
         if (_create(&info, null, &instance) != Success || instance == 0)
@@ -111,6 +122,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 _hostMinimumPhysicalVersion = Math.Min(_hostMinimumPhysicalVersion, U32(props, 16));
                 if (U32(driver, 16) != kosmicKrispDriverId)
                     throw new InvalidOperationException("Unsupported native Vulkan driver: only KosmicKrisp is supported.");
+                _hostAnySync2 |= QueryNativeSync2(instance, application.ApiVersion, device, U32(props, 16)) != NativeSync2Path.None;
             }
         }
         finally { destroy(instance, null); }
@@ -174,7 +186,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 : ValueTask.FromResult(-(int)Errno.ENOTTY);
     }
 
-    private sealed class Session
+    private sealed partial class Session
     {
         internal Process? Owner;
         internal SessionMode Mode;
@@ -189,6 +201,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         internal Dictionary<nint, ulong>? NativeBufferCapabilities;
         internal ulong[]? PhysicalTokens;
         internal nint CreateDevice, GetDeviceProc, Properties2;
+        internal uint NativeApi;
         internal GuestExtension InstanceExtensions;
         internal readonly Dictionary<ulong, Device> Devices = [];
     }
@@ -554,7 +567,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         ulong token = Token(fd);
         // Guest remains a restricted core 1.0 profile. The trusted native
         // session may use promoted core operations up to its actual API.
-        var application = new ApplicationInfo { SType = 0, ApiVersion = Math.Min(_hostInstanceVersion, Version12) };
+        var application = new ApplicationInfo { SType = 0, ApiVersion = _nativeSessionApi };
         var createInfo = new InstanceInfo { SType = 1, Application = &application };
         nint instance = 0;
         int rc = _create(&createInfo, null, &instance);
@@ -581,6 +594,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         }
         s.Token = token;
         s.InstanceExtensions = enabled;
+        s.NativeApi = application.ApiVersion;
         try { WriteDispatchable(s, task, output, DirectVulkanDispatchKind.Instance, token); }
         catch { CloseLocked(s); throw; }
         return Success;
@@ -703,6 +717,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private struct DeviceCreateInfo
     {
         [FieldOffset(0)] public uint SType;
+        [FieldOffset(8)] public void* Next;
         [FieldOffset(20)] public uint QueueCount;
         [FieldOffset(24)] public QueueCreateInfo* Queues;
         [FieldOffset(48)] public uint ExtensionCount;
@@ -735,24 +750,10 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (!TryExtensions(task, extensionCount, U64(bytes, 56), AvailableDeviceExtensions(s, physical), out var enabled))
             return ExtensionNotPresent;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
-        ulong enabledFeatures = U64(bytes, 64), chain = U64(bytes, 8);
-        if (chain != 0)
-        {
-            // The Properties2 instance extension permits the Features2 root
-            // instead of pEnabledFeatures, but no optional feature is enabled
-            // by this first promoted profile.
-            if (enabledFeatures != 0 || (s.InstanceExtensions & GuestExtension.Properties2) == 0)
-                return FeatureNotPresent;
-            Span<byte> features = stackalloc byte[240];
-            if (!ReadPromotedInput(task, chain, DirectVulkanStruct.PhysicalDeviceFeatures2, features) ||
-                features.Slice(16, 220).IndexOfAnyExcept((byte)0) >= 0) return FeatureNotPresent;
-        }
-        else if (enabledFeatures != 0)
-        {
-            Span<byte> features = stackalloc byte[220];
-            Read(task, enabledFeatures, features);
-            if (features.IndexOfAnyExcept((byte)0) >= 0) return FeatureNotPresent;
-        }
+        if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2))
+            return FeatureNotPresent;
+        NativeSync2Path sync2Path = sync2 ? NativeSync2(s, physical) : NativeSync2Path.None;
+        if (sync2 && sync2Path == NativeSync2Path.None) return FeatureNotPresent;
         ulong queueAddress = U64(bytes, 24);
         Read(task, queueAddress, bytes[..40]);
         if (U32(bytes, 0) != 2 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 || U32(bytes, 24) != 1)
@@ -780,10 +781,16 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var ci = new DeviceCreateInfo { SType = 3, QueueCount = 1, Queues = &queue };
         nint handle = 0;
         int rc;
-        fixed (byte* extension = ExternalMemoryHostName)
+        Span<byte> nativeFeature = stackalloc byte[24];
+        InitHeader(nativeFeature, (uint)DirectVulkanStruct.PhysicalDeviceSynchronization2Features);
+        Put32(nativeFeature, 16, sync2 ? 1u : 0u);
+        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, feature = nativeFeature)
         {
-            byte* nativeExtension = extension;
-            if (nativeBufferAlignment != 0) { ci.ExtensionCount = 1; ci.Extensions = &nativeExtension; }
+            byte** nativeExtensions = stackalloc byte*[2];
+            if (nativeBufferAlignment != 0) nativeExtensions[ci.ExtensionCount++] = extension;
+            if (sync2Path == NativeSync2Path.Khr) nativeExtensions[ci.ExtensionCount++] = syncExt;
+            if (ci.ExtensionCount != 0) ci.Extensions = nativeExtensions;
+            if (sync2) ci.Next = feature;
             rc = ((delegate* unmanaged<nint, void*, void*, nint*, int>)s.CreateDevice)(physical, &ci, null, &handle);
         }
         if (rc != Success) return rc;
@@ -820,6 +827,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 device.GetDescriptorLayoutSupport = DeviceProc(s, handle, "vkGetDescriptorSetLayoutSupport\0"u8);
                 initialized = device.GetDescriptorLayoutSupport != 0;
             }
+            if (initialized && sync2) initialized = InitializeSync2(s, device, sync2Path);
             if (initialized && nativeBufferAlignment != 0)
             {
                 device.GetHostPointerProperties = DeviceProc(s, handle, "vkGetMemoryHostPointerPropertiesEXT\0"u8);

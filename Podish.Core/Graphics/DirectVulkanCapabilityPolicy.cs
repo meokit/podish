@@ -7,11 +7,21 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128,
+    Maintenance3 = 128, Synchronization2 = 256,
 }
+
+internal enum NativeSync2Path { None, Core, Khr }
 
 internal static class DirectVulkanCapabilityPolicy
 {
+    internal static NativeSync2Path Sync2(uint hostInstance, uint hostPhysical, bool extension, bool feature)
+    {
+        if (!feature) return NativeSync2Path.None;
+        const uint v13 = (1u << 22) | (3u << 12);
+        if (Math.Min(hostInstance, hostPhysical) >= v13) return NativeSync2Path.Core;
+        return extension ? NativeSync2Path.Khr : NativeSync2Path.None;
+    }
+
     // The production ICD has its own stronger identity/version floor.
     // This policy deliberately handles lower API combinations as well:
     // lowered semantics do not need the promoted native entrypoint;

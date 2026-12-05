@@ -218,6 +218,12 @@ VULKAN_PROMOTED_POLICY = (
     ("vkCmdBlitImage2KHR", 159, 64, "device"),
     ("vkCmdResolveImage2KHR", 160, 64, "device"),
     ("vkGetDescriptorSetLayoutSupportKHR", 161, 128, "device"),
+    ("vkCmdPipelineBarrier2KHR", 162, 256, "device"),
+    ("vkCmdSetEvent2KHR", 163, 256, "device"),
+    ("vkCmdResetEvent2KHR", 164, 256, "device"),
+    ("vkCmdWaitEvents2KHR", 165, 256, "device"),
+    ("vkCmdWriteTimestamp2KHR", 166, 256, "device"),
+    ("vkQueueSubmit2KHR", 167, 256, "device"),
 )
 VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_POLICY}
 
@@ -255,6 +261,14 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkImageResolve2", 1000337010, 88),
     ("VkPhysicalDeviceMaintenance3Properties", 1000168000, 32),
     ("VkDescriptorSetLayoutSupport", 1000168001, 24),
+    ("VkPhysicalDeviceSynchronization2Features", 1000314007, 24),
+    ("VkDependencyInfo", 1000314003, 64),
+    ("VkMemoryBarrier2", 1000314000, 48),
+    ("VkBufferMemoryBarrier2", 1000314001, 80),
+    ("VkImageMemoryBarrier2", 1000314002, 96),
+    ("VkSubmitInfo2", 1000314004, 64),
+    ("VkSemaphoreSubmitInfo", 1000314005, 48),
+    ("VkCommandBufferSubmitInfo", 1000314006, 32),
 )
 
 def vulkan_canonical_name(name):

@@ -16,6 +16,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         new(GuestExtension.DriverProperties, "VK_KHR_driver_properties\0"u8.ToArray(), 1),
         new(GuestExtension.CopyCommands2, "VK_KHR_copy_commands2\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance3, "VK_KHR_maintenance3\0"u8.ToArray(), 1),
+        new(GuestExtension.Synchronization2, "VK_KHR_synchronization2\0"u8.ToArray(), 1),
         new(GuestExtension.NativeBuffer, "VK_ANDROID_native_buffer\0"u8.ToArray(), 7),
     ];
 
@@ -23,7 +24,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         DirectVulkanCapabilityPolicy.DeviceExtensions(_hostInstanceVersion, _hostMinimumPhysicalVersion, s.InstanceExtensions);
 
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
-        CommonDeviceExtensions(s) | (NativeBufferCapability(s, physical) != 0 ? GuestExtension.NativeBuffer : GuestExtension.None);
+        CommonDeviceExtensions(s) |
+        ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && NativeSync2(s, physical) != NativeSync2Path.None
+            ? GuestExtension.Synchronization2 : GuestExtension.None) | (NativeBufferCapability(s, physical) != 0 ? GuestExtension.NativeBuffer : GuestExtension.None);
 
     private static int EnumerateExtensions(FiberTask task, GuestExtension available, ulong countAddress, ulong output)
     {
@@ -92,7 +95,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             return bit != GuestExtension.Properties2 && s.Devices.TryGetValue(f[1], out var device) &&
                 (device.Extensions & bit) != 0 ? Success : ExtensionNotPresent;
         if (f[1] != s.Token) return InitializationFailed;
-        return ((bit == GuestExtension.Properties2 ? s.InstanceExtensions : CommonDeviceExtensions(s)) & bit) != 0
+        var available = CommonDeviceExtensions(s);
+        if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnySync2) available |= GuestExtension.Synchronization2;
+        return ((bit == GuestExtension.Properties2 ? s.InstanceExtensions : available) & bit) != 0
             ? Success : ExtensionNotPresent;
     }
 
@@ -129,10 +134,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         switch ((DirectVulkanOperation)f[0])
         {
             case DirectVulkanOperation.GetPhysicalDeviceFeatures2:
-                if (!PlainPromotedOutput(task, f[2], DirectVulkanStruct.PhysicalDeviceFeatures2)) return InitializationFailed;
-                Span<byte> features = stackalloc byte[220]; features.Clear();
-                Write(task, GuestOffset(f[2], 16), features);
-                return Success;
+                return FeaturesPromoted(s, task, physical, f[2]);
             case DirectVulkanOperation.GetPhysicalDeviceProperties2:
                 return PropertiesPromoted(s, task, physical, f[2]);
             case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties2:

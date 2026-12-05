@@ -21,7 +21,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Binary semaphore state is authoritative only after a completed
         // synchronous submit. Fence and event status come from the driver.
         internal bool Signaled;
-        internal uint EventStage; // source stage of an unambiguous completed signal (0 = reset/unknown)
+        internal ulong EventStage; // source stage of an unambiguous completed signal (0 = reset/unknown)
+        internal EventDependency2? EventDependency;
         internal readonly QueryState[] Queries = new QueryState[queryCount];
     }
 
