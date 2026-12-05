@@ -12,7 +12,9 @@ cli="$(cd "$(dirname "$3")" && pwd -P)/$(basename "$3")"
 ndk="$(cd "$4" && pwd -P)"
 mesa="$(cd "$5" && pwd -P)"
 headers="$(cd "$6" && pwd -P)"
-driver=$7; compositor=$8; validator=$9
+driver="$(cd "$(dirname "$7")" && pwd -P)/$(basename "$7")"
+compositor="$(cd "$(dirname "$8")" && pwd -P)/$(basename "$8")"
+validator="$(cd "$(dirname "$9")" && pwd -P)/$(basename "$9")"
 here="$(cd "$(dirname "$0")" && pwd -P)"
 repo="$(cd "$here/../.." && pwd -P)"
 if [[ $(uname -s) != Darwin ]]; then echo 'Independent native backing profile currently requires macOS.' >&2; exit 2; fi
@@ -111,7 +113,8 @@ export PODISH_DIRECT_VULKAN_LIBRARY="$driver" PODISH_DIRECT_VULKAN_SPIRV_TOOLS_L
 cd "$scratch/android-state"
 # The root service graph stays live for diagnostics/screenshot. The probe's
 # exit code is recorded independently under android-trial/output/probe.exit.
-exec gtimeout "${PODISH_ANDROID_BOOT_TIMEOUT:-180}s" "${DOTNET:-dotnet}" "$cli" \
+set +e
+gtimeout "${PODISH_ANDROID_BOOT_TIMEOUT:-180}s" "${DOTNET:-dotnet}" "$cli" \
     --log-level "${PODISH_ANDROID_LOG_LEVEL:-info}" --log-file "$trial/engine.log" \
     run --rm --android-binder --network private --fs-backend overlay-tmpfs "${cpu[@]}" \
     --wayland-server --wayland-desktop-size 540x320 --venus-renderer "$compositor" \
@@ -122,3 +125,16 @@ exec gtimeout "${PODISH_ANDROID_BOOT_TIMEOUT:-180}s" "${DOTNET:-dotnet}" "$cli" 
     androidboot.hardware=redroid androidboot.podish=1 androidboot.use_memfd=1 \
     androidboot.redroid_gpu_mode=guest androidboot.redroid_width=540 androidboot.redroid_height=320 \
     androidboot.redroid_dpi=120 androidboot.redroid_fps=60 androidboot.podish_direct_vulkan=1 androidboot.podish_wayland=1
+
+boot_status=$?
+set -e
+if [[ -f "$trial/output/probe.exit" ]]; then
+    # The guest probe reports its own result after actual service/graphics
+    # work. Keep it distinct from the outer observation-window timeout.
+    read -r probe_status < "$trial/output/probe.exit"
+    if [[ "$probe_status" =~ ^[0-9]+$ && "$probe_status" -le 255 ]]; then
+        echo "Android direct probe exit=$probe_status: $trial/output/runner.log"
+        exit "$probe_status"
+    fi
+fi
+exit "$boot_status"
