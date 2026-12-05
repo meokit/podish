@@ -209,7 +209,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
 | limits.maxFramebufferWidth | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferHeight | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
-| limits.maxFramebufferLayers | 256 | 2048 | 1 | BLOCKER | whole-array framebuffer profile |
+| limits.maxFramebufferLayers | 256 | 2048 | 16 | BLOCKER | ordinary layered framebuffer profile |
 | limits.maxColorAttachments | 4 | 8 | 8 | PASS | attachment profile |
 | limits.maxFragmentOutputAttachments | 4 | 8 | 8 | PASS | fragment output profile |
 | limits.maxPushConstantsSize | 128 | 256 | 128 | PASS | PhysicalProfile.PushBytes |
@@ -303,7 +303,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | subPixelInterpolationOffsetBits | 4 | UNVERIFIED: native value is not evidence of guest support |
 | maxFramebufferWidth | 16384 | minimum 4096, implemented cap 2048 |
 | maxFramebufferHeight | 16384 | minimum 4096, implemented cap 2048 |
-| maxFramebufferLayers | 2048 | minimum 256, implemented cap 1 |
+| maxFramebufferLayers | 2048 | minimum 256, implemented cap 16 |
 | framebufferColorSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
 | framebufferDepthSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
 | framebufferStencilSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |

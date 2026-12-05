@@ -16,7 +16,7 @@ internal sealed class DirectVulkanPhysicalProfile
     private readonly MemoryType[] _memoryTypes;
     internal ReadOnlySpan<MemoryType> MemoryTypes => _memoryTypes;
     internal readonly uint NativeAllocationCount, AllocationCount, ImageSide, ArrayLayers,
-        FramebufferWidth, FramebufferHeight, ViewportWidth, ViewportHeight, PushBytes, DescriptorSlots, DescriptorSets, ColorAttachments, TexelElements, UniformRange, StorageRange;
+        FramebufferWidth, FramebufferHeight, ViewportWidth, ViewportHeight, PushBytes, DescriptorSlots, DescriptorSets, ColorAttachments, FramebufferLayers, TexelElements, UniformRange, StorageRange;
     internal readonly ulong AllocationBytes, BufferBytes;
     internal uint NativeApi => U32(_nativeProperties, 0);
     internal ReadOnlySpan<byte> NativeProperties => _nativeProperties;
@@ -47,7 +47,7 @@ internal sealed class DirectVulkanPhysicalProfile
         ViewportHeight = Clamp(580, ImageSide);
         DescriptorSets = Clamp(360, DescriptorSetsCap); // maxBoundDescriptorSets
         Clamp(572, 1); // maxViewports
-        Clamp(668, 1); // maxFramebufferLayers
+        FramebufferLayers = Clamp(668, ArrayLayers); // ordinary framebuffer layers (not multiview view count)
         ColorAttachments = Math.Min(ColorAttachmentCap, Math.Min(U32(properties, 688), Math.Min(U32(properties, 500), U32(properties, 508))));
         Clamp(688, ColorAttachments); // maxColorAttachments
         Clamp(500, ColorAttachments); // maxFragmentOutputAttachments
@@ -74,7 +74,7 @@ internal sealed class DirectVulkanPhysicalProfile
             U32(properties, 328) == 0 || U32(properties, 332) == 0 ||
             U32(properties, 576) == 0 || U32(properties, 580) == 0 ||
             U32(properties, 660) == 0 || U32(properties, 664) == 0 ||
-            U32(properties, 688) == 0 || U32(properties, 500) == 0 || U32(properties, 508) == 0)
+            U32(properties, 668) == 0 || U32(properties, 688) == 0 || U32(properties, 500) == 0 || U32(properties, 508) == 0)
             return false;
         uint types = U32(memory, 0), heaps = U32(memory, 260);
         if (types is 0 or > 32 || heaps is 0 or > 16) return false;

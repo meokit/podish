@@ -3,7 +3,7 @@
 #include "shaders/mrt-spirv.h"
 #include <stdbool.h>
 static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
-                     unsigned count, unsigned mode, bool independent) {
+                     unsigned count, unsigned mode, bool independent, unsigned layers) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetPhysicalDeviceProperties);
     LOAD(vkGetDeviceProcAddr);
@@ -56,10 +56,12 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
         (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR");
     PFN_vkCmdEndRenderingKHR endDynamic = (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(device, "vkCmdEndRenderingKHR");
     CHECK(create2 && begin2 && end2 && beginDynamic && endDynamic);
-    CHECK((count == 2 || count == 4 || count == 8) && mode <= 2);
+    CHECK((count == 2 || count == 4 || count == 8) && mode <= 2 &&
+          (layers == 1 || layers >= 16 && count == 2 && !independent));
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
-    CHECK(props.limits.maxColorAttachments >= count && props.limits.maxFragmentOutputAttachments >= count);
+    CHECK(props.limits.maxColorAttachments >= count && props.limits.maxFragmentOutputAttachments >= count &&
+          props.limits.maxFramebufferLayers >= layers);
     enum { Side = 32, Pixels = Side * Side, Slice = Pixels * 4, Max = 8 };
     const unsigned depth = count < Max, total = count + depth;
     VkDeviceSize charged = 0;
@@ -67,13 +69,13 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
     VkImage images[Max + 1];
     VkDeviceMemory memories[Max + 1];
-    VkImageView views[Max + 1];
+    VkImageView views[Max + 1], singleViews[Max + 1] = {0};
     VkFormat formats[Max];
     VkClearValue clear[Max];
     VkClearAttachment rectClear[Max];
     uint32_t background[Max], patch[Max], drawn[Max];
-    VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkImageSubresourceRange depthRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+    VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    VkImageSubresourceRange depthRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, layers};
     for (unsigned i = 0; i < total; i++) {
         VkImageCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -81,7 +83,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
             .format = i < count ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_D32_SFLOAT_S8_UINT,
             .extent = {Side, Side, 1},
             .mipLevels = 1,
-            .arrayLayers = 1,
+            .arrayLayers = layers,
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .usage = i < count ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT
@@ -101,10 +103,16 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
         CHECK(vkBindImageMemory(device, images[i], memories[i], 0) == VK_SUCCESS);
         VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                     .image = images[i],
-                                    .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                    .viewType = layers == 1 ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_2D_ARRAY,
                                     .format = ci.format,
                                     .subresourceRange = i < count ? colorRange : depthRange};
         CHECK(vkCreateImageView(device, &vi, NULL, &views[i]) == VK_SUCCESS);
+        if (layers > 1) {
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.subresourceRange.baseArrayLayer = layers - 1;
+            vi.subresourceRange.layerCount = 1;
+            CHECK(vkCreateImageView(device, &vi, NULL, &singleViews[i]) == VK_SUCCESS);
+        }
         if (i < count) {
             formats[i] = ci.format;
             unsigned r = 16 + 7 * i, g = 32 + i, b = 48;
@@ -121,7 +129,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     VkBuffer buffer;
     VkDeviceMemory memory;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                             .size = count * Slice,
+                             .size = (VkDeviceSize)count * Slice * layers,
                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     CHECK(vkCreateBuffer(device, &bi, NULL, &buffer) == VK_SUCCESS);
     VkMemoryRequirements req;
@@ -139,7 +147,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     CHECK(vkBindBufferMemory(device, buffer, memory, 0) == VK_SUCCESS);
     VkMemoryPropertyFlags flags = mp.memoryTypes[type].propertyFlags;
     VkRenderPass pass = VK_NULL_HANDLE;
-    VkFramebuffer frame = VK_NULL_HANDLE;
+    VkFramebuffer frame = VK_NULL_HANDLE, singleFrame = VK_NULL_HANDLE;
     VkAttachmentDescription at[Max + 1] = {0};
     VkAttachmentReference refs[Max], dr = {count, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     VkAttachmentDescription2 at2[Max + 1] = {0};
@@ -221,8 +229,13 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
                                       .pAttachments = views,
                                       .width = Side,
                                       .height = Side,
-                                      .layers = 1};
+                                      .layers = layers};
         CHECK(vkCreateFramebuffer(device, &fi, NULL, &frame) == VK_SUCCESS);
+        if (layers > 1) {
+            fi.layers = 1;
+            fi.pAttachments = singleViews;
+            CHECK(vkCreateFramebuffer(device, &fi, NULL, &singleFrame) == VK_SUCCESS);
+        }
     }
     VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     VkPipelineLayout layout;
@@ -381,7 +394,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     VkSubpassEndInfo se = {.sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
     VkRenderingInfo dyn = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
                            .renderArea = {.extent = {Side, Side}},
-                           .layerCount = 1,
+                           .layerCount = layers,
                            .colorAttachmentCount = count,
                            .pColorAttachments = rendering,
                            .pDepthAttachment = depth ? &depthRendering : NULL,
@@ -392,7 +405,8 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
         begin2(cmd, &rp, &sb);
     else
         beginDynamic(cmd, &dyn);
-    VkClearRect rect = {.rect = {.extent = {4, 4}}, .layerCount = 1};
+    VkClearRect rect = {
+        .rect = {.extent = {4, 4}}, .baseArrayLayer = layers > 1 ? layers / 2 : 0, .layerCount = layers > 1 ? 4 : 1};
     vkCmdClearAttachments(cmd, count, rectClear, 1, &rect);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -406,6 +420,60 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
     CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
+    if (layers > 1) {
+        // Second scope targets just the last underlying layer through
+        // a 2D view. Depth at layer zero was written by the first draw;
+        // the last layer still has depth=1, so its LESS draw must pass.
+        CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        if (depth) {
+            VkPipelineStageFlags stage =
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            VkAccessFlags access =
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            VkImageMemoryBarrier db = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                .srcAccessMask = access,
+                .dstAccessMask = access,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = images[count],
+                .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, layers - 1, 1}};
+            vkCmdPipelineBarrier(cmd, stage, stage, 0, 0, NULL, 0, NULL, 1, &db);
+        }
+        if (mode == 0 || mode == 1)
+            rp.framebuffer = singleFrame;
+        else {
+            dyn.layerCount = 1;
+            for (unsigned i = 0; i < count; i++)
+                rendering[i].imageView = singleViews[i];
+            if (depth)
+                depthRendering.imageView = singleViews[count];
+        }
+        if (mode == 0)
+            vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        else if (mode == 1)
+            begin2(cmd, &rp, &sb);
+        else
+            beginDynamic(cmd, &dyn);
+        rect.baseArrayLayer = 0;
+        rect.layerCount = 1;
+        vkCmdClearAttachments(cmd, count, rectClear, 1, &rect);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        if (mode == 0)
+            vkCmdEndRenderPass(cmd);
+        else if (mode == 1)
+            end2(cmd, &se);
+        else
+            endDynamic(cmd);
+        CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+        CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        vkFreeCommandBuffers(device, pool, 1, &cmd);
+    }
     CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
     CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
     for (unsigned i = 0; i < count; i++) {
@@ -420,8 +488,8 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
                                         .subresourceRange = colorRange};
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                              NULL, 0, NULL, 1, &barrier);
-        VkBufferImageCopy region = {.bufferOffset = i * Slice,
-                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        VkBufferImageCopy region = {.bufferOffset = i * Slice * layers,
+                                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers},
                                     .imageExtent = {Side, Side, 1}};
         vkCmdCopyImageToBuffer(cmd, images[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
     }
@@ -437,36 +505,53 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
         CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
     }
     for (unsigned i = 0; i < count; i++) {
-        const uint32_t* pixels = (const uint32_t*)map + i * Pixels;
-        unsigned covered = 0, cleared = 0, unchanged = 0;
-        for (unsigned j = 0; j < Pixels; j++) {
-            if (j / Side < 4 && j % Side < 4) {
-                CHECK(pixels[j] == patch[i]);
-                ++cleared;
-            } else if (pixels[j] == drawn[i])
-                ++covered;
-            else {
-                CHECK(pixels[j] == background[i]);
-                ++unchanged;
+        for (unsigned layer = 0; layer < layers; layer++) {
+            const uint32_t* pixels = (const uint32_t*)map + (i * layers + layer) * Pixels;
+            bool drawLayer = layer == 0 || layer == layers - 1;
+            bool patchLayer = layers == 1 || layer == layers - 1 || (layer >= layers / 2 && layer < layers / 2 + 4);
+            unsigned covered = 0, cleared = 0, unchanged = 0;
+            for (unsigned j = 0; j < Pixels; j++) {
+                if (patchLayer && j / Side < 4 && j % Side < 4) {
+                    CHECK(pixels[j] == patch[i]);
+                    ++cleared;
+                } else if (drawLayer && pixels[j] == drawn[i])
+                    ++covered;
+                else {
+                    CHECK(pixels[j] == background[i]);
+                    ++unchanged;
+                }
             }
+            CHECK(covered == (drawLayer ? 288u : 0u) && cleared == (patchLayer ? 16u : 0u) &&
+                  unchanged == Pixels - covered - cleared &&
+                  pixels[16 * Side + 16] == (drawLayer ? drawn[i] : background[i]));
         }
-        CHECK(covered == 288 && cleared == 16 && unchanged == 720 && pixels[16 * Side + 16] == drawn[i]);
     }
     vkUnmapMemory(device, memory);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
+    if (singleFrame)
+        vkDestroyFramebuffer(device, singleFrame, NULL);
     if (frame)
         vkDestroyFramebuffer(device, frame, NULL);
     if (pass)
         vkDestroyRenderPass(device, pass, NULL);
     for (unsigned i = 0; i < total; i++) {
+        if (singleViews[i])
+            vkDestroyImageView(device, singleViews[i], NULL);
         vkDestroyImageView(device, views[i], NULL);
         vkDestroyImage(device, images[i], NULL);
         vkFreeMemory(device, memories[i], NULL);
     }
     vkDestroyBuffer(device, buffer, NULL);
     vkFreeMemory(device, memory, NULL);
-    if (independent)
+    if (layers > 1)
+        line(mode == 0   ? "PASS: ordinary layered RenderPass default layer draw, partial clear and last-layer 2D "
+                           "view/depth, all pixels"
+             : mode == 1 ? "PASS: ordinary layered RenderPass2 default layer draw, partial clear and last-layer 2D "
+                           "view/depth, all pixels"
+                         : "PASS: ordinary layered dynamic rendering default layer draw, partial clear and last-layer "
+                           "2D view/depth, all pixels");
+    else if (independent)
         line(mode == 0   ? "PASS: native independentBlend RenderPass, half destination vs unblended red"
              : mode == 1 ? "PASS: native independentBlend RenderPass2, half destination vs unblended red"
                          : "PASS: native independentBlend dynamic rendering, half destination vs unblended red");

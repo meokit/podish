@@ -26,18 +26,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal bool Bound => MemoryToken != 0 || Imported != null;
         internal uint Layout;
         internal bool Defined;
-        // Ordinary multi-subresource sampled-only optimal textures. All
-        // existing attachment/PGR1/linear paths retain their whole-image
-        // identity. No resource can mix the two state models.
-        internal readonly ImageState[]? TextureStates =
-            TextureDomain(format, tiling, usage) && (mips > 1 || layers > 1) ? new ImageState[mips * layers] : null;
-        internal ImageState State(int index) => TextureStates == null ? new(Layout, Defined) : TextureStates[index];
+        // Owned multi-subresource optimal images share one per-cell
+        // layout/definition model for transfers, sampling and attachments.
+        // Single-subresource/linear/PGR1 paths retain their original identity.
+        internal readonly ImageState[]? SubresourceStates =
+            tiling == 0 && (mips > 1 || layers > 1) ? new ImageState[mips * layers] : null;
+        internal ImageState State(int index) => SubresourceStates == null ? new(Layout, Defined) : SubresourceStates[index];
         internal void SetState(int index, uint layout, bool defined)
         {
-            if (TextureStates == null) { Layout = layout; Defined = defined; }
-            else TextureStates[index] = new(layout, defined);
+            if (SubresourceStates == null) { Layout = layout; Defined = defined; }
+            else SubresourceStates[index] = new(layout, defined);
         }
-        internal int Subresource(uint mip, uint layer) => TextureStates == null ? -1 : (int)(mip * Layers + layer);
+        internal int Subresource(uint mip, uint layer) => SubresourceStates == null ? -1 : (int)(mip * Layers + layer);
         internal uint MipWidth(uint mip) => Math.Max(1u, Width >> (int)mip);
         internal uint MipHeight(uint mip) => Math.Max(1u, Height >> (int)mip);
     }
@@ -93,7 +93,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool ReadImageSelection(ReadOnlySpan<byte> b, Image image, out ImageSelection selected)
     {
         selected = default;
-        if (image.TextureStates == null)
+        if (image.SubresourceStates == null)
         {
             if (!WholeRange(b, image.Aspect, image.Layers)) return false;
             selected = new(0, 1, 0, image.Layers);
@@ -132,7 +132,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             return true;
         }
-        if (image.TextureStates == null) return Track(-1);
+        if (image.SubresourceStates == null) return Track(-1);
         for (uint mip = selected.Mip; mip < selected.Mip + selected.Levels; mip++)
             for (uint layer = selected.Layer; layer < selected.Layer + selected.Layers; layer++)
                 if (!Track(image.Subresource(mip, layer))) return false;
@@ -408,7 +408,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static ImageUse? UseImage(Device d, CommandBuffer command, Image image, ulong token, uint layout, int subresource = -1)
     {
         if (image.Imported is { Acquired: false } ||
-            (image.TextureStates == null ? subresource != -1 : subresource < 0 || subresource >= image.TextureStates.Length))
+            (image.SubresourceStates == null ? subresource != -1 : subresource < 0 || subresource >= image.SubresourceStates.Length))
             return null;
         foreach (var use in command.UsedImages)
             if (use.Token == token && use.Subresource == subresource)
@@ -554,15 +554,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             (image.Usage & TransferDestination) == 0) return Poison(c);
         Span<byte> value = stackalloc byte[8], range = stackalloc byte[20];
         Read(task, f[4], value); Read(task, f[6], range);
-        if (!DepthStencilValue(value, 6) || !WholeRange(range, 6, image.Layers)) return Poison(c);
-        var use = UseImage(d, c, image, f[2], TransferDstLayout);
-        if (use == null) return Poison(c);
-        ImageRange(range, 6, image.Layers);
+        if (!DepthStencilValue(value, 6) || !ReadImageSelection(range, image, out var selected) ||
+            !TrackImageSelection(d, c, image, f[2], TransferDstLayout, selected, define: true)) return Poison(c);
+        WriteImageSelection(range, image, selected);
         fixed (byte* clr = value, sub = range)
             ((delegate* unmanaged<nint, ulong, uint, void*, uint, void*, void>)d.ClearDepthStencil)
                 (c.Handle, image.Handle, TransferDstLayout, clr, 1, sub);
         TransferBarrier(d, c);
-        use.Defined = true; c.ImageOperations++;
+        c.ImageOperations++;
         return Success;
     }
 
@@ -619,7 +618,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint mip = U32(b, 4), layer = U32(b, 8), layers = U32(b, 12);
         if (U32(b, 0) != 1 || mip >= image.Mips || layer >= image.Layers ||
             layers == 0 || layers > image.Layers - layer ||
-            (image.TextureStates == null && (mip != 0 || layer != 0 || layers != image.Layers))) return false;
+            (image.SubresourceStates == null && (mip != 0 || layer != 0 || layers != image.Layers))) return false;
         selected = new(mip, 1, layer, layers);
         return true;
     }

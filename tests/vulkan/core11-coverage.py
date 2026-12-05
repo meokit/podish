@@ -96,7 +96,7 @@ LIMITS = [
     ('limits.maxBoundDescriptorSets', 4, 4, 'Query + CreateLayout'),
     ('limits.maxFramebufferWidth', 4096, 2048, 'PhysicalProfile.ImageSide / framebuffer extent'),
     ('limits.maxFramebufferHeight', 4096, 2048, 'PhysicalProfile.ImageSide / framebuffer extent'),
-    ('limits.maxFramebufferLayers', 256, 1, 'whole-array framebuffer profile'),
+    ('limits.maxFramebufferLayers', 256, 16, 'ordinary layered framebuffer profile'),
     ('limits.maxColorAttachments', 4, 8, 'attachment profile'),
     ('limits.maxFragmentOutputAttachments', 4, 8, 'fragment output profile'),
     ('limits.maxPushConstantsSize', 128, 128, 'PhysicalProfile.PushBytes'),

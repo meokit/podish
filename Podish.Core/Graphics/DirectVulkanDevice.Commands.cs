@@ -451,7 +451,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!Header(inheritance, 41) || U32(inheritance, 40) != 0 || U32(inheritance, 44) != 0 ||
                 U32(inheritance, 48) != 0 ||
                 !GetGraphics(d, passToken, GraphicsKind.RenderPass, out var pass) || pass.ColorCount != 1 || pass.HasDepth || pass.ViewMask != 0 || subpass >= pass.SubpassCount ||
-                !GetGraphics(d, frameToken, GraphicsKind.Framebuffer, out var frame) || frame.ParentA != passToken ||
+                !GetGraphics(d, frameToken, GraphicsKind.Framebuffer, out var frame) || frame.ParentA != passToken || frame.FrameLayers != 1 ||
                 !GetGraphics(d, frame.ParentB, GraphicsKind.View, out _)) return InitializationFailed;
             viewToken = frame.ParentB;
             inheritance.Clear(); Put32(inheritance, 0, 41); Put64(inheritance, 16, pass.Handle);

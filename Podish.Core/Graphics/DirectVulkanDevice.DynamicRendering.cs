@@ -62,7 +62,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     // No synthetic guest/native render-pass or framebuffer handles.
-    private sealed record DynamicScope(uint Width, uint Height, uint Samples, uint ViewMask, bool HasDepth);
+    private sealed record DynamicScope(uint Width, uint Height, uint Samples, uint ViewMask, bool HasDepth, uint Layers);
 
     private static bool ReadDynamicPipeline(Device d, FiberTask task, ulong address, Span<byte> node, Span<uint> formats,
         out uint viewMask, out bool hasDepth, out uint colorCount)
@@ -88,23 +88,23 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool ReadRenderingView(Device d, FiberTask task, ulong address, Span<byte> attachment,
-        uint width, uint height, uint viewMask, uint format, out GraphicsObject view, out Image image)
+        uint width, uint height, uint layers, uint viewMask, uint format, out GraphicsObject view, out Image image)
     {
         view = null!; image = null!;
         if (!ReadPromotedInput(task, address, DirectVulkanStruct.RenderingAttachmentInfo, attachment) ||
             !GetGraphics(d, U64(attachment, 16), GraphicsKind.View, out var found) ||
             found.Width != width || found.Height != height ||
             !d.Images.TryGetValue(found.ParentA, out var actual) || actual.Format != format ||
-            !actual.Bound || !MultiviewAttachment(actual, viewMask) || actual.Tiling != 0 ||
+            !actual.Bound || !AttachmentViewCompatible(actual, found, layers, viewMask) || actual.Tiling != 0 ||
             (found.ViewUsage & (format == Rgba8 ? ColorAttachment : DepthAttachment)) == 0 ||
             (actual.Usage & TransientAttachment) != 0 || actual.Imported != null) return false;
         view = found; image = actual; return true;
     }
 
     private static bool ReadRenderingResolve(Device d, CommandBuffer c, Span<byte> attachment,
-        Image source, ulong sourceToken, uint mask, uint layout, out ImageUse? use)
+        Image source, ulong sourceToken, uint layers, uint mask, uint layout, out ImageUse[]? uses)
     {
-        use = null;
+        uses = null;
         if (U32(attachment, 28) == 0)
         {
             // Ignored when resolveMode is NONE. Never pass arbitrary guest
@@ -118,11 +118,12 @@ internal sealed unsafe partial class DirectVulkanDevice
             view.Width != source.Width || view.Height != source.Height ||
             !d.Images.TryGetValue(view.ParentA, out var image) || image.Format != source.Format || image.Samples != 1 ||
             !image.Bound || image.Tiling != 0 || image.Imported != null || image.Layers != source.Layers ||
-            !MultiviewAttachment(image, mask) || (image.Usage & TransientAttachment) != 0 ||
+            !AttachmentViewCompatible(image, view, layers, mask) || (image.Usage & TransientAttachment) != 0 ||
             (view.ViewUsage & (source.Format == Rgba8 ? ColorAttachment : DepthAttachment)) == 0) return false;
-        use = UseImage(d, c, image, view.ParentA, layout);
-        if (use == null || use.Rendered || source.Format == DepthStencil && (!use.Defined || !use.DepthReady))
-            return false;
+        bool depth = source.Format == DepthStencil;
+        uses = StartAttachmentUses(d, c, image, view.ParentA, view, layers, mask, layout, layout,
+            depth, depthReady: depth, markRendered: false);
+        if (uses == null) return false;
         Put64(attachment, 32, view.Handle); UseGraphics(c, token);
         return true;
     }
@@ -132,10 +133,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!d.DynamicRenderingEnabled || !CanGraphicsRecord(d, c) || c.Level != 0 || c.InRenderScope) return Poison(c);
         Span<byte> root = stackalloc byte[72], depth = stackalloc byte[72], stencil = stackalloc byte[72];
         if (!ReadChainedInput(task, address, DirectVulkanStruct.RenderingInfo, root) ||
-            U32(root, 16) != 0 || U32(root, 20) != 0 || U32(root, 24) != 0 || U32(root, 36) != 1 ||
+            U32(root, 16) != 0 || U32(root, 20) != 0 || U32(root, 24) != 0 || U32(root, 36) == 0 || U32(root, 36) > d.Profile.FramebufferLayers ||
             U32(root, 44) == 0 || U32(root, 44) > d.Profile.ColorAttachments || (U64(root, 56) == 0) != (U64(root, 64) == 0)) return Poison(c);
-        uint width = U32(root, 28), height = U32(root, 32), mask = U32(root, 40), colorCount = U32(root, 44);
-        if (colorCount > 1 && mask != 0) return Poison(c);
+        uint width = U32(root, 28), height = U32(root, 32), mask = U32(root, 40), colorCount = U32(root, 44), layers = U32(root, 36);
+        if (mask != 0 && (colorCount > 1 || layers != 1)) return Poison(c);
         Span<byte> colors = stackalloc byte[(int)colorCount * 72];
         if (width > d.Profile.FramebufferWidth || height > d.Profile.FramebufferHeight) return Poison(c);
         Span<byte> group = stackalloc byte[32], groupRect = stackalloc byte[16];
@@ -146,23 +147,25 @@ internal sealed unsafe partial class DirectVulkanDevice
         for (int i = 0; i < colorCount; i++)
         {
             var color = colors.Slice(i * 72, 72);
-            if (!ReadRenderingView(d, task, GuestOffset(U64(root, 48), (ulong)i * 72), color, width, height, mask, Rgba8,
+            if (!ReadRenderingView(d, task, GuestOffset(U64(root, 48), (ulong)i * 72), color, width, height, layers, mask, Rgba8,
                     out var colorView, out var colorImage) ||
                 U32(color, 24) != ColorLayout || U32(color, 44) > 1 || U32(color, 48) > 1 ||
                 U32(color, 44) == 1 && !ColorValue(color[52..68]) ||
-                colorCount > 1 && (colorImage.Samples != 1 || U32(color, 28) != 0)) return Poison(c);
+                (colorCount > 1 || layers > 1) && (colorImage.Samples != 1 || U32(color, 28) != 0)) return Poison(c);
             if (i == 0) samples = colorImage.Samples;
             else if (samples != colorImage.Samples) return Poison(c);
             bool load = U32(color, 44) == 0, stored = U32(color, 48) == 0;
             ulong token = U64(color, 16);
-            var use = UseImage(d, c, colorImage, colorView.ParentA, ColorLayout);
-            if (use == null || use.Rendered || load && !use.Defined) return Poison(c);
-            use.Rendered = true;
+            for (int prior = 0; prior < i; prior++)
+                if (c.ActiveColors[prior].Uses[0].Token == colorView.ParentA) return Poison(c);
+            var uses = StartAttachmentUses(d, c, colorImage, colorView.ParentA, colorView, layers, mask,
+                ColorLayout, ColorLayout, load);
+            if (uses == null) return Poison(c);
             if (U32(color, 28) is not (0 or 2) ||
-                !ReadRenderingResolve(d, c, color, colorImage, colorView.ParentA, mask, ColorLayout, out var resolve))
+                !ReadRenderingResolve(d, c, color, colorImage, colorView.ParentA, layers, mask, ColorLayout, out var resolves))
                 return Poison(c);
-            if (resolve != null) resolve.Rendered = true;
-            c.ActiveColors[i] = new(use, ColorLayout, stored, resolve);
+            if (resolves != null) foreach (var resolve in resolves) resolve.Rendered = true;
+            c.ActiveColors[i] = new(uses, ColorLayout, stored, resolves);
             UseGraphics(c, token);
             Put64(color, 16, colorView.Handle);
             if (load) color[52..].Clear();
@@ -171,25 +174,25 @@ internal sealed unsafe partial class DirectVulkanDevice
         bool hasDepth = U64(root, 56) != 0;
         if (hasDepth)
         {
-            if (!ReadRenderingView(d, task, U64(root, 56), depth, width, height, mask, DepthStencil, out var depthView, out var depthImage) ||
-                !ReadRenderingView(d, task, U64(root, 64), stencil, width, height, mask, DepthStencil, out _, out _) ||
+            if (!ReadRenderingView(d, task, U64(root, 56), depth, width, height, layers, mask, DepthStencil, out var depthView, out var depthImage) ||
+                !ReadRenderingView(d, task, U64(root, 64), stencil, width, height, layers, mask, DepthStencil, out _, out _) ||
                 U64(depth, 16) != U64(stencil, 16) || depthImage.Samples != samples ||
                 U32(depth, 24) != DepthLayout || U32(stencil, 24) != DepthLayout ||
                 U32(depth, 44) != 0 || U32(depth, 48) != 0 || U32(stencil, 44) != 0 || U32(stencil, 48) != 0) return Poison(c);
-            var depthUse = UseImage(d, c, depthImage, depthView.ParentA, DepthLayout);
-            if (depthUse == null || !depthUse.Defined || !depthUse.DepthReady || depthUse.Rendered) return Poison(c);
+            if (StartAttachmentUses(d, c, depthImage, depthView.ParentA, depthView, layers, mask,
+                DepthLayout, DepthLayout, true, depthReady: true) == null) return Poison(c);
             uint depthMode = U32(depth, 28), stencilMode = U32(stencil, 28);
             if ((depthMode != 0 || stencilMode != 0) &&
                 (!d.DepthResolveCapability.Supports(depthMode, stencilMode) ||
                  depthMode != 0 && stencilMode != 0 && U64(depth, 32) != U64(stencil, 32))) return Poison(c);
             // Identical depth/stencil resolve target may be used by both
             // aspects; acquire its ImageUse once, then mark it rendered.
-            if (!ReadRenderingResolve(d, c, depth, depthImage, depthView.ParentA, mask, DepthLayout, out var depthResolve) ||
-                !ReadRenderingResolve(d, c, stencil, depthImage, depthView.ParentA, mask, DepthLayout, out var stencilResolve))
+            if (!ReadRenderingResolve(d, c, depth, depthImage, depthView.ParentA, layers, mask, DepthLayout, out var depthResolve) ||
+                !ReadRenderingResolve(d, c, stencil, depthImage, depthView.ParentA, layers, mask, DepthLayout, out var stencilResolve))
                 return Poison(c);
-            if (depthResolve != null) depthResolve.Rendered = true;
-            if (stencilResolve != null) stencilResolve.Rendered = true;
-            depthUse.Rendered = true; UseGraphics(c, U64(depth, 16));
+            if (depthResolve != null) foreach (var resolve in depthResolve) resolve.Rendered = true;
+            if (stencilResolve != null) foreach (var resolve in stencilResolve) resolve.Rendered = true;
+            UseGraphics(c, U64(depth, 16));
             Put64(depth, 16, depthView.Handle); Put64(stencil, 16, depthView.Handle);
             depth[52..].Clear(); stencil[52..].Clear();
         }
@@ -200,7 +203,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             PutPointer(root, 48, col); PutPointer(root, 56, hasDepth ? ds : null); PutPointer(root, 64, hasDepth ? st : null);
             ((delegate* unmanaged<nint, void*, void>)d.BeginRendering)(c.Handle, r);
         }
-        c.Rendering = new(width, height, samples, mask, hasDepth);
+        c.Rendering = new(width, height, samples, mask, hasDepth, layers);
         c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }
@@ -210,7 +213,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!d.DynamicRenderingEnabled || !CanGraphicsRecord(d, c) || c.Rendering is not { } scope ||
             c.ActiveColorCount == 0 || c.ActiveQuery != 0) return Poison(c);
         ((delegate* unmanaged<nint, void>)d.EndRendering)(c.Handle);
-        EndColorScope(d, c, scope.ViewMask);
+        EndColorScope(c);
         c.Rendering = null; c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }

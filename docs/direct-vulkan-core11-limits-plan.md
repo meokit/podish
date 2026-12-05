@@ -605,3 +605,24 @@ disables blending and writes red. Both attachments verify all
 rectangle pixels and 720 background pixels. The old feature-disabled
 HAL data-plane path remains in regression. Pure capability tests
 check absent host support, disabled requests and unknown base fields.
+
+### Ordinary layered framebuffer attachments
+
+The physical framebuffer layer limit is independently intersected with
+the native limit and the verified image-array cap. Ordinary framebuffer
+and dynamic rendering scopes support one-mip 2D-array attachment views
+with an exact selected layer range; 2D views can select an individual
+nonzero layer. Per-mip/layer layout, defined-content and render-use
+state now also applies to color and depth/stencil attachments. Legacy,
+RenderPass2 and dynamic rendering share the same attachment-use
+selection. Ordinary layered clears address the scope-relative range.
+The existing multiview path remains limited to its separately verified
+six views and exact view mask. Ordinary multi-layer MSAA, resolves,
+secondary recording and shader Layer output are not enabled here.
+
+The real Bionic fixture uses two 32×32 color attachments and depth,
+with sixteen layers, mixed LOAD/CLEAR, native triangle draw to default
+layer zero and a partial four-layer clear. A second scope selects only
+the last layer with a 2D view and uses the independent depth state.
+Readback checks every pixel in both attachments across every layer.
+Memory and object budgets are unchanged.

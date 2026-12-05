@@ -108,7 +108,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
           properties.properties.limits.maxMemoryAllocationCount == 256 &&
           properties.properties.limits.maxFramebufferWidth == 2048 &&
           properties.properties.limits.maxFramebufferHeight == 2048 &&
-          properties.properties.limits.maxFramebufferLayers == 1 &&
+          properties.properties.limits.maxFramebufferLayers == 16 &&
           properties.properties.limits.maxColorAttachments == 8 &&
           properties.properties.limits.maxFragmentOutputAttachments == 8 &&
           properties.properties.limits.maxBoundDescriptorSets == 4 &&

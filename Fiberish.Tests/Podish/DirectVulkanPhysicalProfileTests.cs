@@ -13,13 +13,13 @@ public sealed class DirectVulkanPhysicalProfileTests
 
     internal static DirectVulkanPhysicalProfile Profile(uint nativeCount = 4096, ulong allocationSize = 1UL << 30,
         uint nativeSide = 4096, uint nativeLayers = 256, uint slots = 1024, ulong heapSize = 1UL << 30,
-        uint colors = 8, uint fragmentOutputs = 8, uint combinedOutputs = 4096)
+        uint colors = 8, uint fragmentOutputs = 8, uint combinedOutputs = 4096, uint framebufferLayers = 256)
     {
         Span<byte> properties = stackalloc byte[824], memory = stackalloc byte[520];
         properties.Clear(); memory.Clear();
         Put(properties, 0, (1u << 22) | (1u << 12));
         foreach (int offset in new[] {300, 576, 580, 660, 664}) Put(properties, offset, nativeSide);
-        Put(properties, 360, 32); Put(properties, 500, fragmentOutputs); Put(properties, 508, combinedOutputs); Put(properties, 688, colors); Put(properties, 312, nativeLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
+        Put(properties, 360, 32); Put(properties, 500, fragmentOutputs); Put(properties, 508, combinedOutputs); Put(properties, 688, colors); Put(properties, 312, nativeLayers); Put(properties, 668, framebufferLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
         Put(properties, 316, uint.MaxValue); Put(properties, 320, uint.MaxValue); Put(properties, 324, uint.MaxValue);
         Put(memory, 0, 1); Put(memory, 4, 7); Put(memory, 260, 1);
         BinaryPrimitives.WriteUInt64LittleEndian(memory[264..], heapSize);
@@ -36,6 +36,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(256u, profile.AllocationCount);
         Assert.Equal(2048u, profile.ImageSide);
         Assert.Equal(16u, profile.ArrayLayers);
+        Assert.Equal(16u, profile.FramebufferLayers);
         Assert.Equal(1024u, profile.DescriptorSlots);
         Assert.Equal(4u, profile.DescriptorSets);
         Assert.Equal(8u, profile.ColorAttachments);
@@ -58,11 +59,21 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(512u, profile.ViewportWidth);
         Assert.Equal(512u, profile.FramebufferHeight);
         Assert.Equal(4u, profile.ArrayLayers);
+        Assert.Equal(4u, profile.FramebufferLayers);
         Assert.Equal(8u, profile.DescriptorSlots);
         Assert.Equal(8UL * 1024 * 1024, profile.AllocationBytes);
         Assert.Equal(profile.AllocationBytes, profile.BufferBytes);
         Assert.Equal(profile.ImageSide, Get(profile.GuestProperties, 300));
         Assert.Equal(profile.ArrayLayers, Get(profile.GuestProperties, 312));
+    }
+
+    [Fact]
+    public void NativeFramebufferLimitIsIndependentOfImageLayers()
+    {
+        var profile = Profile(nativeLayers: 16, framebufferLayers: 4);
+        Assert.Equal(16u, profile.ArrayLayers);
+        Assert.Equal(4u, profile.FramebufferLayers);
+        Assert.Equal(4u, Get(profile.GuestProperties, 668));
     }
 
     [Theory]

@@ -103,11 +103,39 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool FullViewMaskCovered(uint layers, uint mask) => layers is > 0 and <= 32 &&
         mask == (layers == 32 ? uint.MaxValue : (1u << (int)layers) - 1);
 
-    private static bool MultiviewAttachment(Image image, uint mask)
+    private static bool AttachmentViewCompatible(Image image, GraphicsObject view, uint layers, uint mask)
     {
-        if (mask == 0) return image.Layers == 1;
-        return image.Imported == null && image.Tiling == 0 &&
-            (32 - BitOperations.LeadingZeroCount(mask)) <= image.Layers;
+        var selected = view.ViewSelection;
+        if (selected.Levels != 1) return false;
+        if (mask == 0)
+            return selected.Layers == layers && (layers == 1 || view.ViewType == 5 && image.Imported == null &&
+                image.Tiling == 0 && image.Samples == 1);
+        // Multiview remains the previously verified full-array view domain.
+        // Its view count is independent of ordinary framebuffer layers.
+        return layers == 1 && image.Imported == null && image.Tiling == 0 && selected.Layer == 0 &&
+            selected.Layers == image.Layers && (32 - BitOperations.LeadingZeroCount(mask)) <= image.Layers;
+    }
+
+    // Each active layer gets an exact tracked ImageUse. Native ordinary
+    // rendering touches the framebuffer's view range, while multiview
+    // affects only selected view indices. LOAD/clear and depth readiness
+    // are validated before any native begin/resolve.
+    private static ImageUse[]? StartAttachmentUses(Device d, CommandBuffer c, Image image, ulong token,
+        GraphicsObject view, uint layers, uint mask, uint initial, uint activeLayout, bool load, bool depthReady = false, bool markRendered = true)
+    {
+        if (!AttachmentViewCompatible(image, view, layers, mask)) return null;
+        var uses = new ImageUse[mask == 0 ? layers : (uint)BitOperations.PopCount(mask)];
+        int cursor = 0;
+        for (uint layer = 0; layer < view.ViewSelection.Layers; layer++)
+        {
+            if (mask != 0 && (layer >= 32 || (mask & (1u << (int)layer)) == 0)) continue;
+            var use = UseImage(d, c, image, token, initial, image.Subresource(view.ViewSelection.Mip, view.ViewSelection.Layer + layer));
+            if (use == null || use.Rendered || load && !use.Defined || depthReady && !use.DepthReady) return null;
+            if (markRendered) use.Rendered = true;
+            use.Layout = activeLayout;
+            uses[cursor++] = use;
+        }
+        return cursor == uses.Length ? uses : null;
     }
 
     private const uint MaxMultiviewDrawInstances = 16;

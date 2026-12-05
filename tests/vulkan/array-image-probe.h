@@ -299,16 +299,36 @@ static int array_image_probe(void* loader, VkPhysicalDevice physical, VkDevice d
         CHECK(((uint32_t*)map)[i] == 0xff00ff00);
     vkUnmapMemory(device, memory[1]);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
-#ifdef PODISH_VK_DIRECT_PROMOTED
+    // Partial layer transitions are now legal, with independent state.
     CHECK(vkAllocateCommandBuffers(device, &ai, &cmd) == VK_SUCCESS);
     CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
     ib.image = images[1];
     ib.subresourceRange.layerCount = Layers - 1;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
                          &ib);
-    CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
+    VkClearColorValue red = {.float32 = {1, 0, 0, 1}};
+    vkCmdClearColorImage(cmd, images[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1, &ib.subresourceRange);
+    ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &ib);
+    read2(cmd, &read);
+    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    CHECK(vkMapMemory(device, memory[1], 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS && map);
+    if (!(flags[1] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory[1], .size = VK_WHOLE_SIZE};
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    }
+    for (unsigned layer = 0; layer < Layers; layer++)
+        for (unsigned i = 0; i < Side * Side; i++)
+            CHECK(((uint32_t*)map)[layer * Side * Side + i] == (layer == Layers - 1 ? 0xff00ff00u : 0xff0000ffu));
+    vkUnmapMemory(device, memory[1]);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
-#endif
     for (unsigned i = 0; i < 3; i++) {
         vkDestroyImageView(device, views[i], NULL);
         vkDestroyImage(device, images[i], NULL);
