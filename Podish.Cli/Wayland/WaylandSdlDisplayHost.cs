@@ -20,7 +20,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     private readonly Dictionary<ulong, SurfaceTextureState> _surfaces = [];
     private readonly WaylandUiTheme _theme;
     private readonly bool _enableGles;
-    private readonly string? _venusRendererPath;
+    private readonly string? _compositorLibraryPath;
     private readonly List<ulong> _zOrder = [];
     private SdlDisplayBackend? _backend;
     private readonly Dictionary<(WaylandSceneHitKind Kind, WaylandColor Color, WaylandButtonBitmap? Bitmap), IDisplayTexture> _buttonIcons = [];
@@ -36,18 +36,18 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
     private DisplaySize _lastPreviewSizeRequest;
 
     public WaylandSdlDisplayHost(ILoggerFactory loggerFactory, WaylandDesktopOptions desktopOptions,
-        bool enableGles, string? venusRendererPath)
+        bool enableGles, string? compositorLibraryPath)
     {
         _loggerFactory = loggerFactory;
         _desktopOptions = desktopOptions;
         _enableGles = enableGles;
-        _venusRendererPath = venusRendererPath;
+        _compositorLibraryPath = compositorLibraryPath;
         _theme = desktopOptions.Theme;
         _logger = loggerFactory.CreateLogger<WaylandSdlDisplayHost>();
     }
 
     public bool IsClosed => _output?.IsClosed ?? false;
-    internal bool UsesVulkan => _venusRendererPath != null;
+    internal bool UsesVulkan => _compositorLibraryPath != null;
     internal KmsEglOutput? GuestTextures => (_renderer as AngleDisplayRenderer)?.GuestTextures;
     internal bool HasPendingGpuUploads => _renderer switch
     {
@@ -110,7 +110,7 @@ internal sealed class WaylandSdlDisplayHost : IDisposable
         Scale120 = ResolveOutputScale(displayScale, _desktopOptions.Width, _desktopOptions.Height);
         FitPreviewToScanout();
         var logical = new DisplaySize(_desktopOptions.Width, _desktopOptions.Height);
-        if (_venusRendererPath is { } rendererPath)
+        if (_compositorLibraryPath is { } rendererPath)
             _renderer = DesktopVulkanRenderer.CreateFromLibrary(rendererPath, output.KmsWindow.Handle, logical,
                 output.GetPixelSize(), _logger);
         else

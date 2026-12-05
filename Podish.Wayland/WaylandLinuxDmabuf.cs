@@ -21,7 +21,7 @@ internal sealed class LinuxDmabufResource(WaylandClient client, uint objectId, u
                 if (Client.Server.GpuBuffersEnabled)
                     await ZwpLinuxDmabufV1EventWriter.ModifierAsync(Client, ObjectId, format,
                         (uint)(ImplicitModifier >> 32), unchecked((uint)ImplicitModifier));
-                if (Client.Server.LinearPrimeEnabled || Client.Server.VirglPrimeEnabled)
+                if (Client.Server.LinearPrimeEnabled)
                     await ZwpLinuxDmabufV1EventWriter.ModifierAsync(Client, ObjectId, format, 0, 0);
             }
             else if (Client.Server.GpuBuffersEnabled)
@@ -127,15 +127,6 @@ internal sealed class LinuxBufferParamsResource(WaylandClient client, uint objec
                     throw Error(ZwpLinuxBufferParamsV1Error.OutOfBounds, "Linear plane bounds do not match the descriptor.");
 
                 buffer = explicitPrime = SharedGpuPrime.GetLinearBuffer(file, (uint)width, (uint)height,
-                    _stride, _offset, format);
-            }
-            else if (_modifier == LinuxDmabufResource.LinearModifier && Client.Server.VirglPrimeEnabled &&
-                     VirtioGpuNode.IsVirglPrimeFile(file))
-            {
-                if (_offset != 0 || _stride > int.MaxValue || _stride < (ulong)width * 4 || _stride % 4 != 0)
-                    throw Error(ZwpLinuxBufferParamsV1Error.OutOfBounds, "VirGL PRIME requires a complete texture plane.");
-
-                buffer = explicitPrime = VirtioGpuNode.GetVirglPrimeBuffer(file, (uint)width, (uint)height,
                     _stride, _offset, format);
             }
             else if (_modifier == LinuxDmabufResource.ImplicitModifier && Client.Server.GpuBuffersEnabled)

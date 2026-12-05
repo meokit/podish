@@ -22,7 +22,6 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     private readonly delegate* unmanaged[Cdecl]<nint, nint, int, int, int, int, byte*, int, int> _updateTexture;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, void> _destroyTexture;
     private readonly delegate* unmanaged[Cdecl]<nint, int, ulong, ulong, int, int, int, int, nint> _importTexture;
-    private readonly delegate* unmanaged[Cdecl]<nint, nint, int, int, int, nint> _importMetalTexture;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, DrawArgs*, void> _draw;
     private readonly delegate* unmanaged[Cdecl]<byte*> _lastError;
     private readonly HashSet<Texture> _usedImports = [];
@@ -48,8 +47,6 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         _updateTexture = (delegate* unmanaged[Cdecl]<nint, nint, int, int, int, int, byte*, int, int>)Symbol("texture_update");
         _destroyTexture = (delegate* unmanaged[Cdecl]<nint, nint, void>)Symbol("texture_destroy");
         _importTexture = (delegate* unmanaged[Cdecl]<nint, int, ulong, ulong, int, int, int, int, nint>)Symbol("texture_import_fd");
-        if (NativeLibrary.TryGetExport(library, "podish_compositor_texture_import_metal", out nint importMetalTexture))
-            _importMetalTexture = (delegate* unmanaged[Cdecl]<nint, nint, int, int, int, nint>)importMetalTexture;
         _draw = (delegate* unmanaged[Cdecl]<nint, nint, DrawArgs*, void>)Symbol("draw");
         _lastError = (delegate* unmanaged[Cdecl]<byte*>)Symbol("last_error");
 
@@ -83,7 +80,6 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     }
 
     internal bool HasPendingUploads => _retiredImports.Count != 0;
-    internal bool SupportsVirglTextures => _importMetalTexture != null;
 
     internal bool BeginScene()
     {
@@ -157,10 +153,6 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
                     format = 2; // The shared-buffer shader reads RGBA channel order.
                 texture = _importTexture(_renderer, source.HostFd, source.BackingSize, source.Offset,
                     checked((int)source.Pitch), descriptor.Width, descriptor.Height, format);
-                break;
-            case VirglScanoutBuffer source when SupportsVirglTextures:
-                texture = _importMetalTexture(_renderer, source.GetMetalTexture(), descriptor.Width, descriptor.Height,
-                    format);
                 break;
             default:
                 return null;
@@ -313,7 +305,7 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         {
             ObjectDisposedException.ThrowIf(Handle == 0, this);
             if (Source != null)
-                throw new InvalidOperationException("Cannot upload pixels into a Venus buffer.");
+                throw new InvalidOperationException("Cannot upload pixels into a shared GPU buffer.");
             if (rect.X < 0 || rect.Y < 0 || rect.Width <= 0 || rect.Height <= 0 ||
                 (long)rect.X + rect.Width > Width || (long)rect.Y + rect.Height > Height ||
                 pitch < (long)rect.Width * 4 || (long)(rect.Height - 1) * pitch + rect.Width * 4L > pixels.Length)

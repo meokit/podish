@@ -221,7 +221,7 @@ public static class ContainerLaunchSpecResolver
             UseGuestKmsLibraries = spec.UseGuestKmsLibraries,
             AndroidBinder = spec.AndroidBinder,
             ConfigureVirtualDaemons = spec.ConfigureVirtualDaemons,
-            VenusRendererPath = spec.VenusRendererPath,
+            CompositorLibraryPath = spec.CompositorLibraryPath,
             FbdevWidth = spec.FbdevWidth,
             FbdevHeight = spec.FbdevHeight,
             MemoryQuotaBytes = spec.MemoryQuotaBytes,

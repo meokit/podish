@@ -11,8 +11,6 @@ public sealed class SharedGpuEpochTests
     {
         using var scheduler = new KernelScheduler();
         var backing = new SharedGpuEpochs();
-        Assert.True(backing.SelectProducerMode(true));
-        Assert.False(backing.SelectProducerMode(false));
         Assert.Null(backing.SnapshotPublished());
         using var first = backing.ReserveWrite(scheduler)!;
         Assert.True(first.Ready.Signaled);
@@ -40,7 +38,6 @@ public sealed class SharedGpuEpochTests
     {
         using var scheduler = new KernelScheduler();
         var backing = new SharedGpuEpochs();
-        Assert.True(backing.SelectProducerMode(true));
         using (var first = backing.ReserveWrite(scheduler)!)
         {
             Assert.True(first.TryBegin());
@@ -71,7 +68,6 @@ public sealed class SharedGpuEpochTests
     {
         using var scheduler = new KernelScheduler();
         var backing = new SharedGpuEpochs();
-        backing.SelectProducerMode(true);
         using (var first = backing.ReserveWrite(scheduler)!)
         {
             Assert.True(first.TryBegin());
@@ -96,19 +92,17 @@ public sealed class SharedGpuEpochTests
     }
 
     [Fact]
-    public void ManagedImportCannotRaceAlreadyQueuedLegacyReader()
+    public void HeadlessProducerMayPublishAndReacquireWithoutAnyConsumer()
     {
         using var scheduler = new KernelScheduler();
         var backing = new SharedGpuEpochs();
-        Assert.True(backing.SelectProducerMode(false));
-        Assert.True(backing.TryRead(0, out var reader));
-        Assert.True(backing.SelectProducerMode(true));
-        using var write = backing.ReserveWrite(scheduler)!;
-        Assert.False(write.TryBegin());
-        Assert.False(backing.TryRead(0, out _));
-        reader!.Release();
-        Assert.True(write.TryBegin());
-        write.Publish();
-        Assert.False(backing.SelectProducerMode(false));
+        for (int i = 0; i < 3; ++i)
+        {
+            using var write = backing.ReserveWrite(scheduler)!;
+            Assert.True(write.Ready.Signaled);
+            Assert.True(write.TryBegin());
+            write.Publish();
+        }
+        Assert.Equal(3UL, backing.SnapshotPublished());
     }
 }

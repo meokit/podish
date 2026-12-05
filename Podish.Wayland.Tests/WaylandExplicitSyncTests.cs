@@ -7,21 +7,19 @@ namespace Podish.Wayland.Tests;
 public sealed class WaylandExplicitSyncTests
 {
     [Theory]
-    [InlineData(true, false, false, true, false)]
-    [InlineData(false, true, false, true, true)]
-    [InlineData(true, true, false, true, true)]
-    [InlineData(false, true, false, false, false)]
-    [InlineData(false, false, true, true, true)]
-    [InlineData(false, false, true, false, false)]
-    [InlineData(true, true, true, true, true)]
-    public async Task AdvertisesOnlyModifiersSupportedByTheBackend(bool legacy, bool venus, bool virgl,
+    [InlineData(true, false, true, false)]
+    [InlineData(false, true, true, true)]
+    [InlineData(true, true, true, true)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, false, true, false)]
+    public async Task AdvertisesOnlyModifiersSupportedByTheBackend(bool legacy, bool shared,
         bool explicitSync, bool linear)
     {
         using var env = new TestEnv();
         await env.InvokeOnSchedulerAsync(async () =>
         {
             var server = new WaylandServer(new GpuPresenter(), enableGpuBuffers: legacy,
-                enableExplicitSync: explicitSync, enableVenusPrime: venus, enableVirglPrime: virgl);
+                enableExplicitSync: explicitSync, enableLinearPrime: shared);
             var sent = new List<WaylandOutgoingMessage>();
             var client = server.CreateClient(message =>
             {
@@ -51,9 +49,9 @@ public sealed class WaylandExplicitSyncTests
                 .Select(ReadModifier).ToArray();
             Assert.Equal(legacy ? 2 : 0, modifiers.Count(entry => entry.Modifier == 0x00ff_ffff_ffff_ffff));
             var linearFormats = modifiers.Where(entry => entry.Modifier == 0).Select(entry => entry.Format).ToArray();
-            Assert.Equal(linear ? (venus && explicitSync ? 4 : 2) : 0, linearFormats.Length);
-            Assert.Equal(venus && explicitSync, linearFormats.Contains(DrmScanoutBuffer.Abgr8888));
-            Assert.Equal(venus && explicitSync, linearFormats.Contains(DrmScanoutBuffer.Xbgr8888));
+            Assert.Equal(linear ? 4 : 0, linearFormats.Length);
+            Assert.Equal(shared && explicitSync, linearFormats.Contains(DrmScanoutBuffer.Abgr8888));
+            Assert.Equal(shared && explicitSync, linearFormats.Contains(DrmScanoutBuffer.Xbgr8888));
         });
     }
 

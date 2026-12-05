@@ -8,11 +8,10 @@ namespace Podish.Core.Graphics;
 
 /// <summary>Backend-neutral completion: CPU or GPU signals once; a timeline identity is optional.</summary>
 internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timeline = null, uint ring = 0,
-    ulong sequence = 0, bool signaled = false, bool legacyVenus = false)
+    ulong sequence = 0, bool signaled = false)
 {
     private readonly object _gate = new();
     private readonly object? _timeline = timeline;
-    internal bool LegacyVenus { get; } = legacyVenus;
     private readonly uint _ring = ring;
     private readonly ulong _sequence = sequence;
     private volatile bool _signaled = signaled;
@@ -33,7 +32,7 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
         if (Signaled) return other;
         if (TryMerge(other, out var later)) return later;
 
-        var merged = new VirtualGpuFence(scheduler, legacyVenus: LegacyVenus && other.LegacyVenus) { _dependencies = (this, other) };
+        var merged = new VirtualGpuFence(scheduler) { _dependencies = (this, other) };
         _ = Task.WhenAll(Completion(), other.Completion()).ContinueWith(static (_, state) =>
         {
             if (((WeakReference<VirtualGpuFence>)state!).TryGetTarget(out var fence) &&
@@ -60,28 +59,13 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
             completion = _completion;
             _completion = null;
             _dependencies = null;
-            Monitor.PulseAll(_gate);
         }
         completion?.SetResult();
         if (scheduler.IsSchedulerThread) Ready.Set();
         else scheduler.ScheduleFromAnyThread(Ready.Set);
     }
 
-    internal int Wait()
-    {
-        // Only legacy callers with a native retirement source use a blocking wait.
-        lock (_gate)
-        {
-            var deadline = Environment.TickCount64 + 10000;
-            while (!_signaled)
-            {
-                var timeLeft = deadline - Environment.TickCount64;
-                if (timeLeft <= 0) return -(int)Errno.ETIMEDOUT;
-                Monitor.Wait(_gate, (int)timeLeft);
-            }
-        }
-        return 0;
-    }
+
 }
 
 /// <summary>Linux sync_file ABI over virtual GPU completions. No renderer or native context is required.</summary>
@@ -94,10 +78,10 @@ internal static class VirtualGpuSyncFile
     private static uint U32(ReadOnlySpan<byte> data, int offset) => BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);
     private static void Put(Span<byte> data, int offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(data[offset..], value);
 
-    internal static int CreateGuestReleaseFence(FiberTask task, ulong arg, bool legacyVenus = false)
+    internal static int CreateGuestReleaseFence(FiberTask task, ulong arg)
     {
         Span<byte> result = stackalloc byte[4];
-        var fence = new VirtualGpuFence(task.CommonKernel, legacyVenus: legacyVenus);
+        var fence = new VirtualGpuFence(task.CommonKernel);
         return WriteFd(task, arg, result, 0, CreateFenceFd(task, fence, guestSignal: true));
     }
 
@@ -116,10 +100,10 @@ internal static class VirtualGpuSyncFile
         finally { file.Close(); }
     }
 
-    internal static int CreateFenceFd(FiberTask task, VirtualGpuFence? fence, bool guestSignal = false, byte[]? name = null, bool legacyVenus = false)
+    internal static int CreateFenceFd(FiberTask task, VirtualGpuFence? fence, bool guestSignal = false, byte[]? name = null)
     {
         var syscalls = task.Process.Syscalls;
-        var inode = new FenceInode(syscalls.MemfdSuperBlock, fence ?? new VirtualGpuFence(task.CommonKernel, signaled: true, legacyVenus: legacyVenus),
+        var inode = new FenceInode(syscalls.MemfdSuperBlock, fence ?? new VirtualGpuFence(task.CommonKernel, signaled: true),
             guestSignal, name);
         var file = new LinuxFile(new Dentry("anon_inode:[sync_file]", inode, null, inode.SuperBlock), FileFlags.O_RDONLY, syscalls.AnonMount);
         return syscalls.AllocFD(file, closeOnExec: true, task: task);
@@ -206,15 +190,15 @@ internal static class VirtualGpuSyncFile
             {
                 Span<byte> detail = stackalloc byte[80];
                 detail.Clear();
-                (Fence.LegacyVenus ? "controlq"u8 : "completion"u8).CopyTo(detail);
-                (Fence.LegacyVenus ? "virtio_gpu"u8 : "podish-gpu"u8).CopyTo(detail[32..]);
+                "completion"u8.CopyTo(detail);
+                "podish-gpu"u8.CopyTo(detail[32..]);
                 Put(detail, 64, status);
                 if (!Write(task.CPU, U64(data, 48), detail)) return Fault;
             }
 
             data[..32].Clear();
             if (_name is { } nameBytes) nameBytes.CopyTo(data);
-            else (Fence.LegacyVenus ? "virtio_gpu-controlq"u8 : "podish-gpu-completion"u8).CopyTo(data);
+            else "podish-gpu-completion"u8.CopyTo(data);
             Put(data, 32, status);
             Put(data, 40, 1);
             return Write(task.CPU, arg, data) ? 0 : Fault;

@@ -68,14 +68,13 @@ public sealed class ContainerRunRequest
     public bool EnableKmsDrm { get; init; }
     public bool UseGuestKmsLibraries { get; init; }
     public bool EnableAndroidBinder { get; init; }
-    public string? VenusRendererPath { get; init; }
+    public bool EnableSharedGpuBacking { get; init; }
     public KmsEglWindow? KmsWindow { get; init; }
     public VirtualConsoleInput? KmsInput { get; init; }
     public VirtualDrmScanout? CompositorScanout { get; init; }
     internal KmsEglOutput? CompositorTextures { get; init; }
     public string? AngleLibraryDirectory { get; init; }
     public string? GlesGuestLibraryDirectory { get; init; }
-    internal VenusRenderer? GuestVulkan { get; init; }
     public bool MountRunTmpfs { get; init; }
     public int RunTmpfsUid { get; init; }
     public int RunTmpfsGid { get; init; }
@@ -433,39 +432,25 @@ public sealed class ContainerRuntimeService
                 runtime.Syscalls.MountStandardRun(request.RunTmpfsUid, request.RunTmpfsGid, request.RunTmpfsMode);
 
             startupPhase = "mount-graphics";
-            var venus = request.GuestVulkan;
-            bool independentBacking = SharedGpuBackingDevice.Enabled;
-            bool disableVenusProtocol = independentBacking && Environment.GetEnvironmentVariable("PODISH_VENUS_PROTOCOL") == "0";
+            bool independentBacking = OperatingSystem.IsMacOS() &&
+                (request.EnableSharedGpuBacking || SharedGpuBackingDevice.Enabled);
             if (independentBacking)
                 runtime.Syscalls.RegisterVirtualCharacterDevice(SharedGpuBackingDevice.Name, sb => new SharedGpuBackingDevice(sb));
-            if (disableVenusProtocol && venus == null)
-                _logger.LogInformation("Venus guest protocol disabled; compositor framework may still be used.");
-            if (venus == null && !disableVenusProtocol && request.VenusRendererPath is { } rendererPath)
-                venus = VenusRenderer.TryLoad(rendererPath, _logger)
-                    ?? throw new ContainerConfigurationException($"Could not load the Venus renderer at {rendererPath}.");
-            if (request.EnableGles || request.EnableKmsDrm || request.CompositorScanout != null || venus != null)
+            if (request.EnableGles || request.EnableKmsDrm || request.CompositorScanout != null)
             {
                 gles = ContainerGraphics.Mount(runtime.Syscalls, scheduler, request.Framebuffer, request.KmsInput,
                     request.EnableGles, request.EnableKmsDrm, request.KmsWindow, request.CompositorScanout,
                     request.CompositorTextures, _logger, request.AngleLibraryDirectory, request.GlesGuestLibraryDirectory,
-                    venus, request.UseGuestKmsLibraries);
+                    request.UseGuestKmsLibraries);
             }
 
 #if PODISH_NATIVE_VULKAN
-            // Explicit native-host opt-in; leave Venus and browser WebGPU selection unchanged.
+            // Explicit driver choice. A configured but unavailable driver is an error.
             if (!OperatingSystem.IsBrowser() &&
                 Environment.GetEnvironmentVariable(DirectVulkanDevice.LibraryEnvironment) is { Length: > 0 } directLibrary)
             {
-                try
-                {
-                    directVulkan = new DirectVulkanDevice(directLibrary, _logger, nativeBufferBackingAvailable: independentBacking || venus != null);
-                }
-                catch (Exception ex) when (venus != null &&
-                                           ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
-                {
-                    _logger.LogWarning(ex, "Direct Vulkan unavailable; retaining configured Venus renderer.");
-                }
-                directVulkan?.Mount(runtime.Syscalls);
+                directVulkan = new DirectVulkanDevice(directLibrary, _logger, nativeBufferBackingAvailable: independentBacking);
+                directVulkan.Mount(runtime.Syscalls);
             }
 #endif
 
@@ -560,8 +545,6 @@ public sealed class ContainerRuntimeService
                 autoEnvs.Add(prefix + ContainerGraphics.GuestPath +
                              (previous?.Length > prefix.Length ? ":" + previous[prefix.Length..] : ""));
             }
-
-            if (venus != null) autoEnvs.Add("PODISH_VULKAN=1");
 
             var finalEnvs = ContainerLaunchSpecResolver.MergeEnvironmentEntries(baseEnvs, request.GuestEnvs, autoEnvs);
 

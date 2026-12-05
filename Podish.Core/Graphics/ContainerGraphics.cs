@@ -14,7 +14,7 @@ internal static class ContainerGraphics
         FramebufferDevice? framebuffer, VirtualConsoleInput? kmsInput, bool gles, bool kmsDrm,
         KmsEglWindow? kmsWindow, VirtualDrmScanout? compositorScanout, KmsEglOutput? compositorTextures, ILogger logger,
         string? angleDirectory = null, string? guestDirectory = null,
-        VenusRenderer? venus = null, bool useGuestKmsLibraries = false)
+        bool useGuestKmsLibraries = false)
     {
         if (gles && OperatingSystem.IsBrowser())
             throw new ContainerConfigurationException("ANGLE GLES is not available in browser WebAssembly.");
@@ -49,15 +49,9 @@ internal static class ContainerGraphics
                     var input = framebuffer?.Input ?? kmsInput;
                     input?.RegisterEvdev(syscalls, scheduler);
                 }
-                if (venus != null)
-                {
-                    syscalls.RegisterVirtualCharacterDevice("dri/" + VirtioGpuNode.Name, sb => new VirtioGpuNode(sb, venus, logger));
-                    syscalls.RegisterVirtualCharacterDevice(VirtioGpuNode.DirectName,
-                        sb => new VirtioGpuNode(sb, venus, logger, direct: true));
-                }
-                if (kmsDrm || compositorScanout != null || venus != null)
-                    MountGraphicsSysfs(syscalls, kmsDrm || compositorScanout != null, venus != null,
-                        (kmsDrm || compositorScanout != null) && (framebuffer?.Input ?? kmsInput) != null);
+                if (kmsDrm || compositorScanout != null)
+                    MountGraphicsSysfs(syscalls, kmsDrm || compositorScanout != null,
+                        (framebuffer?.Input ?? kmsInput) != null);
                 return device;
             }
             catch
@@ -98,24 +92,18 @@ internal static class ContainerGraphics
         syscalls.BindMountSubtree(source.Mount!, "", GuestPath, readOnly: true);
     }
 
-    private static void MountGraphicsSysfs(SyscallManager syscalls, bool kms, bool venus, bool input)
+    private static void MountGraphicsSysfs(SyscallManager syscalls, bool kms, bool input)
     {
         using var source = new MountFile(syscalls.CreateDetachedTmpfsMount("podish-graphics-sysfs"));
         var mount = source.Mount!;
         // libudev verifies the filesystem type of the canonical device directory.
         mount.Root.SuperBlock.Type = new FileSystemType { Name = "sysfs" };
         const string kmsDevice = "devices/platform/podish-drm";
-        const string venusDevice = "devices/platform/podish-virtio-gpu";
         if (kms)
         {
             WriteNode(kmsDevice, "card0", 0);
             WriteNode(kmsDevice, "renderD128", 128);
             WriteDevice(kmsDevice, "DRIVER=podish\nMODALIAS=platform:podish-drm\n"u8);
-        }
-        if (venus)
-        {
-            WriteNode(venusDevice, VirtioGpuNode.Name, VirtioGpuNode.Minor);
-            WriteDevice(venusDevice, "DRIVER=virtio_gpu\nMODALIAS=platform:podish-virtio-gpu\n"u8);
         }
         syscalls.WriteFileInDetachedMount(mount, "bus/platform/uevent", []);
         if (input) MountInputDiscovery(syscalls, mount);

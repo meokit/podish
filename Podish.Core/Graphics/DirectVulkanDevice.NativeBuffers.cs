@@ -204,7 +204,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         var file = task.Process.Syscalls.PinFD(fd, task);
         if (file == null) return InvalidExternalHandle;
         SharedGpuPrimeLease? lease;
-        try { lease = SharedGpuPrime.AcquireDirect(file, size, d.NativeBufferAlignment, participateInEpochs: true); }
+        try { lease = SharedGpuPrime.AcquireDirect(file, size, d.NativeBufferAlignment); }
         finally { file.Close(); }
         if (lease == null) return InvalidExternalHandle;
         ulong native = 0, memory = 0, optimal = 0, optimalMemory = 0, optimalSize = 0, copyPool = 0;
@@ -390,9 +390,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         int rc = ValidateNativeAcquire(d, f[2], f[4], f[5], out var imported, out ulong signal, out ulong fence);
         if (rc != Success) return rc;
         var write = imported!.Lease.ReserveWrite(task.CommonKernel);
-        if (imported.Lease.ParticipatesInEpochs && write == null) return InitializationFailed;
-        if (write != null)
-            ready = ready?.Merge(write.Ready) ?? write.Ready;
+        if (write == null) return InitializationFailed;
+        ready = ready?.Merge(write.Ready) ?? write.Ready;
         if (ready is { Signaled: false })
         {
             if (!allowPending || session == null) { write?.Dispose(); return FeatureNotPresent; }

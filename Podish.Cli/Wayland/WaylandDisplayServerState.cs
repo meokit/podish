@@ -25,12 +25,12 @@ internal sealed class WaylandDisplayServerState : IDisposable
     private bool _disposed;
 
     public WaylandDisplayServerState(ILoggerFactory loggerFactory, WaylandDesktopOptions desktopOptions,
-        bool enableGles, string? venusRendererPath)
+        bool enableGles, string? compositorLibraryPath)
     {
         LoggerFactory = loggerFactory;
         Logger = loggerFactory.CreateLogger<WaylandDisplayServerState>();
         DesktopOptions = desktopOptions;
-        _host = new WaylandSdlDisplayHost(loggerFactory, desktopOptions, enableGles, venusRendererPath);
+        _host = new WaylandSdlDisplayHost(loggerFactory, desktopOptions, enableGles, compositorLibraryPath);
         Presenter = new WaylandSdlFramePresenter(
             desktopOptions,
             EnqueueCommand,

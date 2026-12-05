@@ -8,7 +8,7 @@ namespace Podish.Core.Graphics;
 
 // Only trusted emulator file types can implement these contracts. The guest
 // supplies an fd, never a host address, an arbitrary native fd or a backend
-// object reference. Venus PRIME is one provider, not the interface owner.
+// object reference. Only emulator-owned shared allocations implement this interface.
 internal interface ILinearGpuPrimeFile
 {
     ILinearGpuBacking? LinearBacking { get; }
@@ -21,13 +21,12 @@ internal interface ILinearGpuBacking
     int HostFd { get; }
     LinuxFile? Backing { get; }
     bool CanDirectImport { get; }
-    SharedGpuEpochs? Epochs => null;
+    SharedGpuEpochs Epochs { get; }
     bool TryClaimDirectProducer();
     void ReleaseDirectProducer();
     void Retain();
     void Release();
-    // Called only with a retained backing. Providers may preserve an existing
-    // public buffer subtype without making consumers depend on that provider.
+    // Called only with a retained backing. The scanout has a separate backing lifetime.
     LinearPrimeScanoutBuffer CreateScanout(uint width, uint height, uint pitch, uint offset, uint format) =>
         new(width, height, pitch, offset, format, HostFd, HostSize, Release, Epochs);
 }
@@ -109,14 +108,13 @@ internal sealed class SharedGpuMappedInode : MappingBackedInode
 }
 
 /// <summary>Exclusive direct producer lease over a validated, retained shared GPU allocation.</summary>
-internal sealed class SharedGpuPrimeLease(nint pointer, ulong size, SharedGpuEpochs? epochs, Action release) : IDisposable
+internal sealed class SharedGpuPrimeLease(nint pointer, ulong size, SharedGpuEpochs epochs, Action release) : IDisposable
 {
     private readonly object _gate = new();
     private Action? _release = release;
     private SharedGpuEpochs.WriteEpoch? _write;
     internal nint Pointer { get; } = pointer;
     internal ulong Size { get; } = size;
-    internal bool ParticipatesInEpochs => epochs != null;
 
     // The import owner may reserve successive writes; publishing/canceling
     // ends the reservation, not the native import.
@@ -124,7 +122,7 @@ internal sealed class SharedGpuPrimeLease(nint pointer, ulong size, SharedGpuEpo
     {
         lock (_gate)
         {
-            if (_release == null || epochs?.ReserveWrite(scheduler) is not { } write) return null;
+            if (_release == null || epochs.ReserveWrite(scheduler) is not { } write) return null;
             _write = write;
             return write;
         }
@@ -149,7 +147,7 @@ internal static class SharedGpuPrime
     internal static bool IsLinearPrimeFile(LinuxFile file) =>
         file.OpenedInode is ILinearGpuPrimeFile { LinearBacking: { HostFd: >= 0, Backing: not null } };
 
-    internal static SharedGpuPrimeLease? AcquireDirect(LinuxFile file, ulong size, ulong alignment, bool participateInEpochs = false)
+    internal static SharedGpuPrimeLease? AcquireDirect(LinuxFile file, ulong size, ulong alignment)
     {
         if (!OperatingSystem.IsMacOS() || (file.Flags & FileFlags.O_ACCMODE) != FileFlags.O_RDWR ||
             file.OpenedInode is not ILinearGpuPrimeFile { LinearBacking: { CanDirectImport: true, HostFd: >= 0, Backing: not null } resource } ||
@@ -162,9 +160,7 @@ internal static class SharedGpuPrime
         try
         {
             if (pointer == -1 || pointer == 0 || (ulong)pointer % alignment != 0) return null;
-            if ((participateInEpochs && resource.Epochs == null) ||
-                resource.Epochs?.SelectProducerMode(participateInEpochs) == false) return null;
-            var lease = new SharedGpuPrimeLease(pointer, size, participateInEpochs ? resource.Epochs : null, () =>
+            var lease = new SharedGpuPrimeLease(pointer, size, resource.Epochs, () =>
             {
                 resource.ReleaseDirectProducer();
                 resource.Release();

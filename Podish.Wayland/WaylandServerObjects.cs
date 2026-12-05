@@ -1649,7 +1649,7 @@ internal sealed class WlBufferResource : WaylandResource
 
     public LinuxFile File { get; }
     public DrmScanoutBuffer? Gpu { get; }
-    public bool RequiresAcquireFence => Gpu is LinearPrimeScanoutBuffer or VirglScanoutBuffer;
+    public bool RequiresAcquireFence => Gpu is LinearPrimeScanoutBuffer;
     private bool YInverted { get; }
     public int Offset { get; }
     public int Width { get; }

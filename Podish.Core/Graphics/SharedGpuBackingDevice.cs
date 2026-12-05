@@ -11,7 +11,8 @@ internal sealed class SharedGpuBackingDevice : Inode
 {
     internal const string Name = "podish-gpu";
     internal static bool Enabled => OperatingSystem.IsMacOS() &&
-        Environment.GetEnvironmentVariable("PODISH_DIRECT_VULKAN_NATIVE_BUFFER") == "1";
+        (Environment.GetEnvironmentVariable("PODISH_DIRECT_VULKAN_NATIVE_BUFFER") == "1" ||
+         Environment.GetEnvironmentVariable("PODISH_SHARED_GPU") == "1");
     private const ulong MaxAllocation = 32UL << 20, MaxTotal = 256UL << 20;
     private const int MaxBuffers = 128;
     private readonly object _gate = new();

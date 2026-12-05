@@ -90,7 +90,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             Type = InodeType.CharDev;
             Ino = 0x5056;
             Mode = 0x1b6;
-            Rdev = 0xf002; // Distinct from GLES (240:0) and Venus (240:1).
+            Rdev = 0xf002; // Distinct from GLES (240:0) and shared GPU (240:3).
             SetInitialLinkCount(1, "Vulkan discovery bridge");
         }
 

@@ -1067,7 +1067,7 @@ internal sealed class DesktopWaylandDaemon : IVirtualDaemon
         int width, int height, bool enableGpuBuffers, uint scale120,
         bool mobileMode = false, int reservedBottomInset = 0, int initialGlobalDpi = 0,
         Action<WaylandServer.ToplevelSnapshot[]>? onToplevelsChanged = null,
-        bool enableExplicitSync = false, bool enableVenusPrime = false, bool enableVirglPrime = false)
+        bool enableExplicitSync = false, bool enableLinearPrime = false)
     {
         UnixPath = unixPath;
         _ownerPid = ownerPid;
@@ -1076,13 +1076,12 @@ internal sealed class DesktopWaylandDaemon : IVirtualDaemon
         _displayPolicy = new DesktopDisplayPolicy(mobileMode, initialGlobalDpi, _logger);
         _server = new WaylandServer(presenter, new WaylandServer.OutputInfo(
             width, height, Math.Max(1, (int)((scale120 + 119) / 120)),
-            "WL-1", "Podish Apple Display", "Podish", enableVenusPrime ? "Vulkan" : "Metal ANGLE")
+            "WL-1", "Podish Apple Display", "Podish", enableLinearPrime ? "Vulkan" : "Metal ANGLE")
         {
             Scale120 = scale120,
             ClientDpi = (int)Math.Round(scale120 * 96.0 / 120.0)
         },
-            _logger, appId => _icons?.Resolve(appId), enableGpuBuffers, enableExplicitSync, enableVenusPrime,
-            enableVirglPrime)
+            _logger, appId => _icons?.Resolve(appId), enableGpuBuffers, enableExplicitSync, enableLinearPrime)
         {
             MobileMode = mobileMode,
             ReservedBottomInset = Math.Max(0, reservedBottomInset),
@@ -2124,8 +2123,7 @@ internal sealed class DesktopCompositorHost : IDisposable
     private bool CanImportGpu(DrmScanoutBuffer buffer)
     {
 #if PODISH_APPLE_VULKAN
-        return _renderer is DesktopVulkanRenderer renderer && (buffer is LinearPrimeScanoutBuffer ||
-            (buffer is VirglScanoutBuffer && renderer.SupportsVirglTextures));
+        return _renderer is DesktopVulkanRenderer && buffer is LinearPrimeScanoutBuffer;
 #else
         return (_renderer as DesktopAngleRenderer)?.CanImport(buffer) == true;
 #endif
