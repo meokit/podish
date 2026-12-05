@@ -1,0 +1,52 @@
+import contract from '../../../spec/android/device-v1.json' with {type: 'json'}
+
+export const policy = contract.browser
+export const defaultDevice = () => ({...contract.defaults})
+export const storageKey = 'podish.android.devices.v1'
+
+export function validateDevice(device) {
+    if (!device || typeof device !== 'object' || Array.isArray(device)
+        || Object.keys(device).length !== Object.keys(contract.defaults).length
+        || !Object.keys(contract.defaults).every(key => Object.hasOwn(device, key))
+        || device.version !== contract.version)
+        return 'Unsupported device configuration. Expected a complete version 1 profile.'
+    if (typeof device.name !== 'string' || device.name.length < 1 || device.name.length > 60
+        || device.name.trim() !== device.name || [...device.name].some(c => { const code = c.charCodeAt(0); return code < 32 || (code >= 127 && code <= 159) }))
+        return 'Enter a device name (1–60 printable characters, no leading or trailing spaces).'
+    if (typeof device.imagePath !== 'string' || device.imagePath.length > 512
+        || !/^\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*image\.json$/u.test(device.imagePath)
+        || /[\r\n]/u.test(device.imagePath))
+        return 'Enter a same-origin image.json path, for example /android/image.json.'
+    if (!policy.memoryMiB.includes(device.memoryMiB)) return 'Choose a supported memory budget.'
+    if (typeof device.orientation !== 'string' || !Object.hasOwn(policy.orientations, device.orientation))
+        return 'Choose landscape or portrait.'
+    if (!policy.fps.includes(device.fps)) return 'Choose a supported frame rate.'
+    return ''
+}
+
+export function readLibrary(storage) {
+    const raw = storage.getItem(storageKey)
+    if (raw === null) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed) || parsed.length > 40) throw new Error('Invalid saved device library.')
+    const seen = new Set()
+    for (const item of parsed) {
+        if (!item || typeof item.id !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/u.test(item.id)
+            || seen.has(item.id) || validateDevice(item.device))
+            throw new Error('Invalid saved device library.')
+        seen.add(item.id)
+    }
+    return parsed
+}
+
+export function saveLibrary(storage, devices) {
+    storage.setItem(storageKey, JSON.stringify(devices))
+}
+
+export function runtimeBlocker() {
+    if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer === 'undefined')
+        return 'This browser needs a cross-origin isolated Podish deployment (COOP/COEP).'
+    if (typeof Worker === 'undefined' || typeof WebAssembly === 'undefined' || typeof Atomics === 'undefined')
+        return 'This browser does not provide the required worker, WebAssembly and Atomics APIs.'
+    return ''
+}

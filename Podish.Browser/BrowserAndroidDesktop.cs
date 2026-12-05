@@ -21,15 +21,16 @@ internal sealed partial class BrowserAndroidDesktop : IVirtualDaemon, IWaylandFr
     private byte[] _pixels = [];
     private ulong? _displayedSurface;
 
-    private BrowserAndroidDesktop()
+    private BrowserAndroidDesktop(int width, int height)
     {
-        _server = new WaylandServer(this, new WaylandServer.OutputInfo(Width, Height), _logger);
+        _server = new WaylandServer(this, new WaylandServer.OutputInfo(width, height), _logger);
     }
 
-    internal static void Register(KernelRuntime runtime, KernelScheduler scheduler, UTSNamespace? uts, int ownerPid)
+    internal static void Register(KernelRuntime runtime, KernelScheduler scheduler, UTSNamespace? uts, int ownerPid,
+        int width, int height)
     {
         var registry = new VirtualDaemonRegistry(runtime.Syscalls, scheduler);
-        registry.Spawn(new BrowserAndroidDesktop(), parentPid: ownerPid, uts: uts);
+        registry.Spawn(new BrowserAndroidDesktop(width, height), parentPid: ownerPid, uts: uts);
     }
 
     public string Name => "podish-wayland";

@@ -20,6 +20,10 @@
 
     </PropertyGroup>
 
+    <ItemGroup>
+        <EmbeddedResource Include="../spec/android/device-v1.json" LogicalName="Podish.Android.DeviceV1"/>
+    </ItemGroup>
+
     <!-- The guest bridge is generated independently of the host/guest C toolchain. -->
     <PropertyGroup>
         <DefineConstants Condition="'$(IsBrowserWasm)' != 'true' And '$(FiberGuestAArch64)' == 'true'">$(DefineConstants);PODISH_NATIVE_VULKAN</DefineConstants>

@@ -1,0 +1,83 @@
+using System.Text.Json;
+using Podish.Core;
+using Xunit;
+
+namespace Fiberish.Tests.Podish;
+
+public sealed class AndroidDeviceConfigTests
+{
+    private const string DefaultJson = """
+        {"version":1,"name":"Pocket 13","imagePath":"/android/image.json","memoryMiB":1536,"orientation":"landscape","fps":30}
+        """;
+
+    [Fact]
+    public void LegacyBrowserDefaultsRemainUnchanged()
+    {
+        var device = AndroidDeviceConfig.Default;
+        var spec = device.CreateBrowserSpec("http://localhost/android/image.json", 24, 80, (_, _, _, _) => {});
+        Assert.Equal("/init", spec.Exe);
+        Assert.Equal(1536L * 1024 * 1024, spec.MemoryQuotaBytes);
+        Assert.Equal(1, spec.AArch64VirtualCpuCount);
+        Assert.Equal(new[] { "JitMode=exact", "BlockCacheSize=8m" }, spec.CpuOptions);
+        Assert.True(spec.AndroidBinder);
+        Assert.True(spec.WaylandServer);
+        Assert.Equal(540, spec.WaylandDesktopWidth);
+        Assert.Equal(320, spec.WaylandDesktopHeight);
+        Assert.Equal(new[] {
+            "androidboot.hardware=redroid", "androidboot.podish=1", "androidboot.podish_wasm=1",
+            "androidboot.use_memfd=1", "androidboot.redroid_gpu_mode=guest", "androidboot.podish_wayland=1",
+            "androidboot.podish_webgpu=0", "androidboot.redroid_width=540", "androidboot.redroid_height=320",
+            "androidboot.redroid_dpi=120", "androidboot.redroid_fps=30"
+        }, spec.ExeArgs);
+        Assert.Contains("androidboot.podish_webgpu=1", device.CreateBrowserSpec("http://localhost/android/image.json",
+            24, 80, (_, _, _, _) => {}, true).ExeArgs);
+    }
+
+    [Fact]
+    public void BrowserAndNativeReceiveIdenticalPortableSettings()
+    {
+        var device = AndroidDeviceConfig.Parse(DefaultJson.Replace("1536", "2048")
+            .Replace("landscape", "portrait").Replace("\"fps\":30", "\"fps\":15"));
+        var spec = device.CreateBrowserSpec("http://localhost/android/image.json", 24, 80, (_, _, _, _) => {});
+        var args = device.NativeSoftwareRunArguments("localhost/podish-android:test");
+        Assert.Equal(2048L * 1024 * 1024, spec.MemoryQuotaBytes);
+        Assert.Equal(320, spec.WaylandDesktopWidth);
+        Assert.Equal(540, spec.WaylandDesktopHeight);
+        Assert.Contains("2048M", args);
+        Assert.Contains("320x540", args);
+        Assert.Contains("androidboot.redroid_fps=15", args);
+        Assert.Contains("private", args);
+        Assert.DoesNotContain("androidboot.podish_wasm=1", args);
+        foreach (var value in spec.ExeArgs.Where(x => !x.Contains("podish_wasm") && !x.Contains("podish_webgpu")))
+            Assert.Contains(value, args);
+        foreach (var option in spec.CpuOptions)
+            Assert.Contains(option, args);
+    }
+
+    [Theory]
+    [InlineData("https://example.com/image.json")]
+    [InlineData("//evil/image.json")]
+    [InlineData("/a/../image.json")]
+    [InlineData("/%2e%2e/image.json")]
+    [InlineData("/image.json?token=private")]
+    [InlineData("/image.json\n")]
+    public void RejectsNonLocalAndMalformedImagePaths(string path)
+    {
+        var json = DefaultJson.Replace("\"/android/image.json\"", JsonSerializer.Serialize(path));
+        Assert.ThrowsAny<ArgumentException>(() => AndroidDeviceConfig.Parse(json));
+    }
+
+    [Theory]
+    [InlineData("\"version\":1", "\"version\":2")]
+    [InlineData("\"version\":1", "\"version\":1,\"version\":1")]
+    [InlineData("\"version\":1", "\"version\":1,\"unexpected\":true")]
+    [InlineData("1536", "256")]
+    [InlineData("landscape", "__proto__")]
+    [InlineData("\"fps\":30", "\"fps\":60")]
+    public void RejectsInvalidVersionOrPreferences(string original, string replacement) =>
+        Assert.ThrowsAny<ArgumentException>(() => AndroidDeviceConfig.Parse(DefaultJson.Replace(original, replacement)));
+
+    [Fact]
+    public void RejectsNativeImageOptionInjection() =>
+        Assert.ThrowsAny<ArgumentException>(() => AndroidDeviceConfig.Default.NativeSoftwareRunArguments("--rootfs"));
+}

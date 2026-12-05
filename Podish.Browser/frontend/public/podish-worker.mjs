@@ -310,6 +310,8 @@ async function invoke(method, args) {
     const fn = browserExports[method];
     if (typeof fn !== 'function')
         throw new Error(`Unknown BrowserExports method: ${method}`);
+    if (method === 'StartAndroidDevice' && new URL(args[0]).origin !== self.location.origin)
+        throw new Error('Device image must be served from the same origin');
     if (method === 'StartAndroidDesktopWithWebGpu') {
         if (!desktopGpuCanvas || !await prepareAngleWebGpuProbe(desktopGpuCanvas))
             throw new Error('Android WebGPU display initialization failed');
