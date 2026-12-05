@@ -8,6 +8,7 @@ internal sealed class DirectVulkanPhysicalProfile
 {
     internal const uint ImageSideCap = 2048, ArrayLayerCap = 256, AllocationCountCap = 2048,
         PushBytesCap = 128, DescriptorSlotsCap = 1024, DescriptorSetsCap = 4, ColorAttachmentCap = 8;
+    internal const uint VertexAttributeCap = 4, VertexBindingCap = 4, VertexStrideCap = 256, VertexOffsetCap = 248;
     internal const ulong AllocationBytesCap = 32UL * 1024 * 1024, BufferBytesCap = 16UL * 1024 * 1024;
 
     internal readonly record struct MemoryType(uint Flags, uint HeapIndex, ulong HeapSize);
@@ -17,6 +18,7 @@ internal sealed class DirectVulkanPhysicalProfile
     internal ReadOnlySpan<MemoryType> MemoryTypes => _memoryTypes;
     internal readonly uint NativeAllocationCount, AllocationCount, ImageSide, ArrayLayers,
         FramebufferWidth, FramebufferHeight, ViewportWidth, ViewportHeight, PushBytes, DescriptorSlots, DescriptorSets, ColorAttachments, FramebufferLayers, TexelElements, UniformRange, StorageRange;
+    internal readonly uint VertexAttributes, VertexBindings, VertexStride, VertexAttributeOffset;
     internal readonly ulong AllocationBytes, BufferBytes;
     internal uint NativeApi => U32(_nativeProperties, 0);
     internal ReadOnlySpan<byte> NativeProperties => _nativeProperties;
@@ -50,6 +52,10 @@ internal sealed class DirectVulkanPhysicalProfile
         ViewportWidth = Clamp(576, ImageSide);
         ViewportHeight = Clamp(580, ImageSide);
         DescriptorSets = Clamp(360, DescriptorSetsCap); // maxBoundDescriptorSets
+        VertexAttributes = Clamp(424, VertexAttributeCap);
+        VertexBindings = Clamp(428, VertexBindingCap);
+        VertexAttributeOffset = Clamp(432, VertexOffsetCap);
+        VertexStride = Clamp(436, VertexStrideCap);
         Clamp(572, 1); // maxViewports
         FramebufferLayers = Clamp(668, ArrayLayers); // ordinary framebuffer layers (not multiview view count)
         ColorAttachments = Math.Min(ColorAttachmentCap, Math.Min(U32(properties, 688), Math.Min(U32(properties, 500), U32(properties, 508))));

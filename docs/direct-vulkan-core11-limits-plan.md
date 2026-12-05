@@ -780,3 +780,34 @@ existing device byte budget before backing allocations. Neither
 4080 nor 4096 is advertised or exercised here. Vulkan core version,
 32 MiB per-allocation cap, 64/256 MiB byte budgets and shared backing
 ABI remain unchanged.
+
+### Typed multiple vertex attributes and bindings
+
+The vertex stage now reflects explicit location and component count
+for ordinary float32 vec2/vec3/vec4 attributes, with no input pointer
+aliasing. Pipeline creation snapshots bounded native binding and
+attribute descriptions, requires a matching type/location for each
+shader input, checks native VERTEX_BUFFER format support, unique
+locations/bindings, per-vertex rate, alignment and byte extent inside
+stride. The native device limits are intersected with four attributes,
+four bindings, stride 256 and aligned attribute offset 248. These are
+conservative profile caps, not core-conformance minima. The three
+reviewed native formats are also queried through the guest format APIs.
+
+Per-binding host state retains typed buffer tokens and checked offsets;
+partial and batched vkCmdBindVertexBuffers calls snapshot all arrays
+before native recording. Each draw tracks the byte envelope of all
+attributes fetched from each binding and retains the exact allocation.
+Reset and secondary execution invalidate all binding state. Indexed
+draw continues validating the coherent index snapshot before upload.
+No arbitrary guest pointer enters native code, no instancing rate,
+integer/packed format or additional vertex stage feature is enabled.
+
+An actual Bionic shader consumes four float vector inputs (vec2/vec3/
+vec4/vec2). One fixture binds four separate buffers in one call;
+the indexed fixture uses two unordered sparse bindings, interleaved
+attributes, nonzero binding and attribute offsets, separate partial
+bind calls and nonzero uint16 firstIndex. Both render the expected
+288 foreground and 736 background pixels. Token, stock SMP and
+native 1.1-ceiling HAL paths pass, using the same native shader
+compiler and official SPIRV-Tools validation.

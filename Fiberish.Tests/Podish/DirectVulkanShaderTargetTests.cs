@@ -10,6 +10,21 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsFourTypedVertexInputs()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("MultiVertexShaderFixture")!);
+        var words = Regex.Matches(source.ReadToEnd(), @"0x([\da-fA-F]{8})u")
+            .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+        Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
+        Assert.Equal(new uint[] { 2, 3, 4, 2 }, shader!.Inputs.OrderBy(i => i.Location).Select(i => i.Components));
+        Assert.Equal(new uint[] { 0, 1, 2, 3 }, shader.Inputs.OrderBy(i => i.Location).Select(i => i.Location));
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsMipSamplingWithImplicitExplicitAndGradients()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

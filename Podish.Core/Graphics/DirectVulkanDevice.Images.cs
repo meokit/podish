@@ -153,7 +153,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         Span<byte> p = stackalloc byte[12];
         p.Clear();
-        if (s.FormatProperties != 0 && format == VertexFloat2)
+        if (s.FormatProperties != 0 && VertexComponents(format) != 0)
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
             uint buffer = U32(p, 8) & 0x40u; p.Clear(); Put32(p, 8, buffer);
@@ -230,10 +230,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.OptimalFormatFeatures = U32(features, 4);
         d.LinearFormatFeatures = U32(features, 0);
         d.BufferFormatFeatures = U32(features, 8);
-        features.Clear();
-        fixed (byte* p = features)
-            ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, VertexFloat2, p);
-        d.VertexFormatFeatures = U32(features, 8);
+        for (uint components = 2; components <= 4; components++)
+        {
+            features.Clear();
+            fixed (byte* p = features)
+                ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, VertexFormat(components), p);
+            if ((U32(features, 8) & 0x40u) != 0) d.VertexFormatFeatures |= 1u << (int)components;
+        }
         return d.ImageFormatQuery != 0 && d.CreateImage != 0 && d.DestroyImage != 0 && d.ImageRequirements != 0 &&
             d.BindImage != 0 && d.ClearDepthStencil != 0 && d.ClearImage != 0 && d.CopyImageToBuffer != 0 &&
             d.CopyBufferToImage != 0 && d.CopyImageRegion != 0 && d.BlitImage != 0 && d.ImageSubresourceLayout != 0 && d.ResolveImage != 0;

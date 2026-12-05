@@ -106,7 +106,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal int ComputeStart, ComputeCount;
         internal ulong PushLayout;
         internal uint PushMask;
-        internal ulong BoundVertex, VertexOffset, BoundIndex, IndexOffset;
+        internal readonly BoundVertexBuffer[] BoundVertices = new BoundVertexBuffer[DirectVulkanPhysicalProfile.VertexBindingCap];
+        internal ulong BoundIndex, IndexOffset;
         internal uint IndexType;
         internal uint DynamicSet;
         internal uint ViewportRight, ViewportBottom, ScissorRight, ScissorBottom;
@@ -256,7 +257,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.BoundSetLayout = command.BoundCompute = command.BoundComputeLayout = 0;
         command.ComputeStart = command.ComputeCount = 0;
         command.PushLayout = 0; command.PushMask = 0;
-        command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
+        Array.Clear(command.BoundVertices);
+        command.BoundIndex = command.IndexOffset = 0;
         command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;

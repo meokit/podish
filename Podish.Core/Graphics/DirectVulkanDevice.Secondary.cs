@@ -44,7 +44,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         // execution. Retain historical resource references, but require
         // fresh state if a later inline subpass uses them.
         primary.BoundPipeline = primary.BoundSetLayout = 0; Array.Clear(primary.BoundSets);
-        primary.BoundVertex = primary.VertexOffset = primary.BoundIndex = primary.IndexOffset = 0;
+        Array.Clear(primary.BoundVertices);
+        primary.BoundIndex = primary.IndexOffset = 0;
         primary.IndexType = 0;
         primary.DynamicSet = primary.ViewportRight = primary.ViewportBottom = primary.ScissorRight = primary.ScissorBottom = 0;
         primary.PushLayout = 0; primary.PushMask = 0;

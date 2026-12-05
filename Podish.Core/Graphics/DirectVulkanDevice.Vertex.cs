@@ -1,13 +1,18 @@
 #if PODISH_NATIVE_VULKAN
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using Fiberish.Core;
 
 namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    private const uint VertexFloat2 = 103, VertexUsage = 128, IndexUsage = 64;
-    private readonly record struct VertexLayout(uint Stride, uint AttributeOffset);
+    private const uint VertexUsage = 128, IndexUsage = 64;
+    private static uint VertexComponents(uint format) => format switch { 103 => 2, 106 => 3, 109 => 4, _ => 0 };
+    private static uint VertexFormat(uint components) => 103 + (components - 2) * 3;
+    private readonly record struct VertexBinding(uint Binding, uint Stride, uint FirstByte, uint EndByte);
+    private sealed record VertexLayout(VertexBinding[] Bindings, uint AttributeCount);
+    private readonly record struct BoundVertexBuffer(ulong Token, ulong Offset);
     private readonly record struct IndexRead(ResourceRange Range, uint Type);
 
     private sealed partial class Device
@@ -23,21 +28,55 @@ internal sealed unsafe partial class DirectVulkanDevice
         return d.BindVertexBuffers != 0 && d.BindIndexBuffer != 0 && d.DrawIndexed != 0;
     }
 
-    private static bool ReadVertexLayout(Device d, FiberTask task, ReadOnlySpan<byte> info, bool required,
-        Span<byte> binding, Span<byte> attribute, out VertexLayout? layout)
+    private static bool ReadVertexLayout(Device d, FiberTask task, ReadOnlySpan<byte> info,
+        ReadOnlySpan<DirectVulkanShaderValidator.InterfaceVariable> required, Span<byte> binding, Span<byte> attribute,
+        out VertexLayout? layout)
     {
         layout = null;
         if (!CreateHeader(info, 19)) return false;
-        if (!required) return U32(info, 20) == 0 && U32(info, 32) == 0;
-        if (U32(info, 20) != 1 || U32(info, 32) != 1 || (d.VertexFormatFeatures & 0x40u) == 0) return false;
-        Read(task, U64(info, 24), binding); Read(task, U64(info, 40), attribute);
-        uint stride = U32(binding, 4), offset = U32(attribute, 12);
-        // Single per-vertex binding and single float2 attribute, location
-        // zero, conservative stride/offset inside the device's core minima.
-        if (U32(binding, 0) != 0 || U32(binding, 8) != 0 || stride is < 8 or > 256 || (stride & 3) != 0 ||
-            U32(attribute, 0) != 0 || U32(attribute, 4) != 0 || U32(attribute, 8) != VertexFloat2 ||
-            (offset & 3) != 0 || offset > stride - 8) return false;
-        layout = new(stride, offset);
+        uint bindings = U32(info, 20), attributes = U32(info, 32);
+        if (required.IsEmpty) return bindings == 0 && attributes == 0;
+        if (bindings == 0 || bindings > d.Profile.VertexBindings || attributes != required.Length ||
+            attributes > d.Profile.VertexAttributes) return false;
+        Read(task, U64(info, 24), binding[..((int)bindings * 12)]);
+        Read(task, U64(info, 40), attribute[..((int)attributes * 16)]);
+        Span<uint> strides = stackalloc uint[(int)DirectVulkanPhysicalProfile.VertexBindingCap];
+        Span<uint> first = stackalloc uint[strides.Length], end = stackalloc uint[strides.Length];
+        strides.Clear(); first.Fill(uint.MaxValue); end.Clear();
+        for (int i = 0; i < bindings; i++)
+        {
+            var b = binding.Slice(i * 12, 12);
+            uint index = U32(b, 0), stride = U32(b, 4);
+            if (index >= d.Profile.VertexBindings || strides[(int)index] != 0 || U32(b, 8) != 0 ||
+                stride < 8 || stride > d.Profile.VertexStride || (stride & 3) != 0) return false;
+            strides[(int)index] = stride;
+        }
+        uint locations = 0;
+        for (int i = 0; i < attributes; i++)
+        {
+            var a = attribute.Slice(i * 16, 16);
+            uint location = U32(a, 0), index = U32(a, 4), components = VertexComponents(U32(a, 8)), offset = U32(a, 12);
+            if (location >= d.Profile.VertexAttributes || (locations & (1u << (int)location)) != 0 ||
+                index >= d.Profile.VertexBindings || components == 0 || (d.VertexFormatFeatures & (1u << (int)components)) == 0 ||
+                (offset & 3) != 0 || offset > d.Profile.VertexAttributeOffset ||
+                strides[(int)index] < 4 * components || offset > strides[(int)index] - components * 4) return false;
+            bool matched = false;
+            foreach (var input in required)
+                if (input.Location == location && input.Components == components) { matched = true; break; }
+            if (!matched) return false;
+            locations |= 1u << (int)location;
+            first[(int)index] = Math.Min(first[(int)index], offset);
+            end[(int)index] = Math.Max(end[(int)index], offset + 4 * components);
+        }
+        var result = new VertexBinding[bindings];
+        int cursor = 0;
+        for (uint i = 0; i < strides.Length; i++)
+        {
+            if (strides[(int)i] == 0) continue;
+            if (end[(int)i] == 0) return false; // unused bindings stay outside this profile
+            result[cursor++] = new(i, strides[(int)i], first[(int)i], end[(int)i]);
+        }
+        layout = new(result, attributes);
         return true;
     }
 
@@ -59,14 +98,21 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int BindVertexBuffer(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
-        if (!CanGraphicsRecord(d, c) || (uint)f[2] != 0 || (uint)f[3] != 1) return Poison(c);
-        Span<byte> b = stackalloc byte[8]; Read(task, f[4], b); ulong token = U64(b, 0);
-        Read(task, f[5], b); ulong offset = U64(b, 0);
-        if ((offset & 3) != 0 || !BindableBuffer(d, token, offset, VertexUsage, out var buffer) ||
-            !TrackBoundBuffer(c, token)) return Poison(c);
-        ulong handle = buffer.Handle;
-        ((delegate* unmanaged<nint, uint, uint, ulong*, ulong*, void>)d.BindVertexBuffers)(c.Handle, 0, 1, &handle, &offset);
-        c.BoundVertex = token; c.VertexOffset = offset; c.ImageOperations++;
+        uint first = (uint)f[2], count = (uint)f[3];
+        if (!CanGraphicsRecord(d, c) || count == 0 || first >= d.Profile.VertexBindings ||
+            count > d.Profile.VertexBindings - first) return Poison(c);
+        Span<ulong> tokens = stackalloc ulong[(int)count], offsets = stackalloc ulong[(int)count], handles = stackalloc ulong[(int)count];
+        Read(task, f[4], MemoryMarshal.AsBytes(tokens)); Read(task, f[5], MemoryMarshal.AsBytes(offsets));
+        for (int i = 0; i < count; i++)
+        {
+            if ((offsets[i] & 3) != 0 || !BindableBuffer(d, tokens[i], offsets[i], VertexUsage, out var buffer) ||
+                !TrackBoundBuffer(c, tokens[i])) return Poison(c);
+            handles[i] = buffer.Handle;
+        }
+        fixed (ulong* h = handles, o = offsets)
+            ((delegate* unmanaged<nint, uint, uint, ulong*, ulong*, void>)d.BindVertexBuffers)(c.Handle, first, count, h, o);
+        for (int i = 0; i < count; i++) c.BoundVertices[first + (uint)i] = new(tokens[i], offsets[i]);
+        c.ImageOperations++;
         return Success;
     }
 
@@ -83,10 +129,15 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool RecordVertexRead(Device d, CommandBuffer c, GraphicsObject pipeline)
     {
         if (pipeline.Vertex is not { } vertex) return true;
-        if (c.Transfers.Count >= MaxTransfers ||
-            !TryResourceRange(d, c.BoundVertex, c.VertexOffset + vertex.AttributeOffset,
-                2UL * vertex.Stride + 8, VertexUsage, out _, out var read)) return false;
-        c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
+        if (c.Transfers.Count + vertex.Bindings.Length > MaxTransfers) return false;
+        foreach (var binding in vertex.Bindings)
+        {
+            var bound = c.BoundVertices[binding.Binding];
+            if (!TryResourceRange(d, bound.Token, bound.Offset + binding.FirstByte,
+                    2UL * binding.Stride + binding.EndByte - binding.FirstByte, VertexUsage, out _, out var read))
+                return false;
+            c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
+        }
         return true;
     }
 

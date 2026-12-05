@@ -599,10 +599,10 @@ internal sealed unsafe partial class DirectVulkanDevice
             !CreateHeader(multisample, 24) || U32(multisample, 20) != passSamples || U32(multisample, 24) != 0 ||
             U64(multisample, 32) != 0 || U32(multisample, 40) != 0 || U32(multisample, 44) != 0 ||
             !CreateHeader(blend, 26) || U32(blend, 20) != 0 || U32(blend, 28) != colorCount) return InitializationFailed;
-        Span<byte> vertexBinding = stackalloc byte[12], vertexAttribute = stackalloc byte[16];
+        Span<byte> vertexBinding = stackalloc byte[12 * (int)DirectVulkanPhysicalProfile.VertexBindingCap], vertexAttribute = stackalloc byte[16 * (int)DirectVulkanPhysicalProfile.VertexAttributeCap];
         if (passViewMask == 0 && (vertexShader!.Multiview || fragmentShader!.Multiview)) return FeatureNotPresent;
         if (vertexShader!.LayerIndex != null && (passViewMask != 0 || passSamples != 1)) return FeatureNotPresent;
-        if (!ReadVertexLayout(d, task, vertex, vertexShader.VertexInput, vertexBinding, vertexAttribute, out var vertexLayout))
+        if (!ReadVertexLayout(d, task, vertex, vertexShader.Inputs, vertexBinding, vertexAttribute, out var vertexLayout))
             return InitializationFailed;
         if (!CompatiblePush(layout, fragmentShader!.PushBytes, 16) ||
             fragmentShader.FragmentOutputMask != (1u << (int)colorCount) - 1) return InitializationFailed;
@@ -724,8 +724,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             if (vertexLayout != null)
             {
-                Put32(vertex, 20, 1); PutPointer(vertex, 24, vb);
-                Put32(vertex, 32, 1); PutPointer(vertex, 40, va);
+                Put32(vertex, 20, (uint)vertexLayout.Bindings.Length); PutPointer(vertex, 24, vb);
+                Put32(vertex, 32, vertexLayout.AttributeCount); PutPointer(vertex, 40, va);
             }
             PutPointer(stages, 32, vertexEntry); PutPointer(stages, 80, fragmentEntry);
             if ((dynamicMask & DynamicViewport) == 0) PutPointer(viewport, 24, v);

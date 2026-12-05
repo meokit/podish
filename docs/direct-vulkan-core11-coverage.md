@@ -207,6 +207,10 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxImageArrayLayers | 256 | 2048 | 256 | PASS | PhysicalProfile.ArrayLayers |
 | limits.maxMemoryAllocationCount | 4096 | 4096 | 2048 | BLOCKER | PhysicalProfile.AllocationCount |
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
+| limits.maxVertexInputAttributes | 16 | 32 | 4 | BLOCKER | typed float vector vertex attributes |
+| limits.maxVertexInputBindings | 16 | 32 | 4 | BLOCKER | per-binding owner and range validation |
+| limits.maxVertexInputAttributeOffset | 2047 | 2047 | 248 | BLOCKER | bounded aligned native attribute offset |
+| limits.maxVertexInputBindingStride | 2048 | 2048 | 256 | BLOCKER | bounded per-vertex stride |
 | limits.maxFramebufferWidth | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferHeight | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferLayers | 256 | 2048 | 256 | PASS | ordinary layered framebuffer profile |
@@ -253,10 +257,10 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxDescriptorSetSampledImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxDescriptorSetStorageImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxDescriptorSetInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxVertexInputAttributes | 32 | UNVERIFIED: native value is not evidence of guest support |
-| maxVertexInputBindings | 32 | UNVERIFIED: native value is not evidence of guest support |
-| maxVertexInputAttributeOffset | 2047 | UNVERIFIED: native value is not evidence of guest support |
-| maxVertexInputBindingStride | 2048 | UNVERIFIED: native value is not evidence of guest support |
+| maxVertexInputAttributes | 32 | minimum 16, implemented cap 4 |
+| maxVertexInputBindings | 32 | minimum 16, implemented cap 4 |
+| maxVertexInputAttributeOffset | 2047 | minimum 2047, implemented cap 248 |
+| maxVertexInputBindingStride | 2048 | minimum 2048, implemented cap 256 |
 | maxVertexOutputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
 | maxTessellationGenerationLevel | 64 | UNVERIFIED: native value is not evidence of guest support |
 | maxTessellationPatchSize | 32 | UNVERIFIED: native value is not evidence of guest support |
