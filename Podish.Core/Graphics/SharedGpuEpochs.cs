@@ -37,7 +37,7 @@ internal sealed class SharedGpuEpochs
         lock (_gate)
         {
             if (_writer != null) return null;
-            return _writer = new WriteEpoch(this, new VirtualGpuFence(scheduler, signaled: _readers == 0));
+            return _writer = new WriteEpoch(this, new VirtualGpuFence(scheduler, signaled: _readers == 0), _published);
         }
     }
 
@@ -71,10 +71,13 @@ internal sealed class SharedGpuEpochs
         }
     }
 
-    internal sealed class WriteEpoch(SharedGpuEpochs owner, VirtualGpuFence ready) : IDisposable
+    internal sealed class WriteEpoch(SharedGpuEpochs owner, VirtualGpuFence ready, ulong priorPublished) : IDisposable
     {
         private bool _active;
         internal VirtualGpuFence Ready { get; } = ready;
+        // Immutable publication captured at reservation; only the active
+        // producer may read those bytes after all existing readers retire.
+        internal ulong PriorPublished { get; } = priorPublished;
 
         internal bool TryBegin()
         {

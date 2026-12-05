@@ -54,7 +54,7 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
     CHECK(handle->numFds == 1 && handle->numInts == 8 && handle->data[1] == 0x50475231 && handle->data[2] == 32 &&
           handle->data[3] == 32 && handle->data[5] == stride && handle->data[6] == stride * 4 &&
           fcntl(handle->data[0], 1) >= 0);
-    line("PASS: actual direct-profile gralloc HAL allocated PGR1 using stock libvulkan layout device");
+    line("PASS: actual backend-neutral gralloc HAL allocated deterministic PGR1");
 
     // The public stock loader's WSI implementation makes these private
     // driver calls itself. This fixture invokes the same generated veneers

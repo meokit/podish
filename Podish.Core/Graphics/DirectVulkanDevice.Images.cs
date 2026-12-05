@@ -297,11 +297,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, image.Handle, null);
         if (imported != null)
         {
-            if (imported.RenderTarget)
-            {
-                ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, imported.LinearImage, null);
-                ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, imported.RenderMemory, null);
-            }
+            ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyBuffer)(d.Handle, imported.Buffer, null);
+            ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, imported.RenderMemory, null);
             ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, imported.Memory, null);
             ulong bytes = imported.Lease.Size + imported.RenderSize;
             d.MemoryBytes -= bytes; _liveMemoryBytes -= bytes;

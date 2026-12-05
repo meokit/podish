@@ -831,8 +831,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (initialized && nativeBufferAlignment != 0)
             {
                 device.GetHostPointerProperties = DeviceProc(s, handle, "vkGetMemoryHostPointerPropertiesEXT\0"u8);
-                device.NativeImageFormatQuery = Proc(s.Instance, "vkGetPhysicalDeviceImageFormatProperties2\0"u8);
-                initialized = device.GetHostPointerProperties != 0 && device.NativeImageFormatQuery != 0;
+                initialized = device.GetHostPointerProperties != 0;
                 device.NativeBufferAlignment = nativeBufferAlignment;
             }
         }
