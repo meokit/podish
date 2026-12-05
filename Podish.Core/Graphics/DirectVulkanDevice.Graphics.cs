@@ -245,7 +245,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             usage = U32(extension, 16);
             if ((usage & ~image.Usage) != 0) return InitializationFailed;
         }
-        if ((usage & (ColorAttachment | SampledImage | DepthAttachment)) == 0) return InitializationFailed;
+        if ((usage & (ColorAttachment | SampledImage | StorageImage | DepthAttachment)) == 0) return InitializationFailed;
         InitHeader(b, 15); Put64(b, 24, image.Handle); Put32(b, 32, viewType); Put32(b, 36, image.Format); WriteImageSelection(b[56..], image, selected);
         fixed (byte* ptr = b, ext = extension)
         {
@@ -274,6 +274,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 drawParameters: (d.Extensions & GuestExtension.ShaderDrawParameters) != 0,
                 shaderViewportIndexLayer: (d.Extensions & GuestExtension.ShaderViewportIndexLayer) != 0);
             if (rc != Success || shader == null) return rc == Success ? FeatureNotPresent : rc;
+            if (shader.StorageImages is { Length: > 0 } && (d.OptimalFeatures(Rgba8) & 2u) == 0) return FeatureNotPresent;
             if (shader.PointSizeOne && !d.Profile.NativePointOne) return FeatureNotPresent;
             if (shader.ComputeDomain is { } domain && !domain.Workgroup.FitsNative(
                 U32(d.Profile.NativeProperties, 528), U32(d.Profile.NativeProperties, 532),

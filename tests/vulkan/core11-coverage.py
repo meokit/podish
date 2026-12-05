@@ -186,6 +186,8 @@ def render():
         'lineWidthRange': '1, 1: native unit line width, wideLines disabled',
         'strictLines': 'native non-strict line behavior retained; unit line pixel domain verified',
         'maxComputeWorkGroupSize': 'reviewed 8,4,1 caps; only 1x1, 8x1 and 4x4 shapes',
+        'maxPerStageDescriptorStorageImages': 'BLOCKER: reviewed scalar compute RGBA8 storage images; broader shader/format/count domain unverified',
+        'maxDescriptorSetStorageImages': 'BLOCKER: native typed compute descriptor layouts; complete capacity/consumption domain unverified',
         'maxComputeWorkGroupCount': 'BLOCKER: direct dispatch proven for bounded 64-invocation grids; native limit retained for legacy singleton DispatchBase',
     }
     for member in VULKAN_INVENTORY['structures']['VkPhysicalDeviceLimits']['members']:

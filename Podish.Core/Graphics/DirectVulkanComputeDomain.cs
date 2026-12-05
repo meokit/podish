@@ -51,14 +51,14 @@ internal readonly record struct DirectVulkanComputeArrayAccess(DirectVulkanCompu
     }
 }
 
-internal sealed record DirectVulkanComputeDomain(DirectVulkanComputeWorkgroup Workgroup, DirectVulkanComputeArrayAccess[] Arrays)
+internal sealed record DirectVulkanComputeDomain(DirectVulkanComputeWorkgroup Workgroup, DirectVulkanComputeArrayAccess[] Arrays, bool HasImages = false)
 {
     internal bool Multi => Workgroup.Multi;
     internal bool Allows(uint x, uint y, uint z)
     {
         if (!Workgroup.Reviewed || x == 0 || y == 0 || z != 1) return false;
         if (!Multi) return x == 1 && y == 1;
-        if (Arrays.Length == 0 || x > DirectVulkanComputeWorkgroup.GroupAxisCap || y > DirectVulkanComputeWorkgroup.GroupAxisCap) return false;
+        if (Arrays.Length == 0 && !HasImages || x > DirectVulkanComputeWorkgroup.GroupAxisCap || y > DirectVulkanComputeWorkgroup.GroupAxisCap) return false;
         uint width = Workgroup.X * x, height = Workgroup.Y * y;
         if (width * height > DirectVulkanComputeWorkgroup.InvocationsCap) return false;
         foreach (var array in Arrays)

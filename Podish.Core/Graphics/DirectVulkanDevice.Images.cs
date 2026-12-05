@@ -7,8 +7,8 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    private const uint Rgba8 = DirectVulkanTextureCopyLayout.Rgba8, Image2D = 1, ColorAttachment = 16, SampledImage = 4, DepthStencil = 130, DepthAttachment = 32, TransientAttachment = 64;
-    private const uint Undefined = 0, ColorLayout = 2, DepthLayout = 3, ShaderReadLayout = 5, TransferSrcLayout = 6, TransferDstLayout = 7;
+    private const uint Rgba8 = DirectVulkanTextureCopyLayout.Rgba8, Image2D = 1, ColorAttachment = 16, SampledImage = 4, StorageImage = 8, DepthStencil = 130, DepthAttachment = 32, TransientAttachment = 64;
+    private const uint Undefined = 0, GeneralLayout = 1, ColorLayout = 2, DepthLayout = 3, ShaderReadLayout = 5, TransferSrcLayout = 6, TransferDstLayout = 7;
     private const uint ColorStage = 0x400, ColorWrite = 0x100, TopStage = 1, DepthStage = 0x300, DepthAccess = 0x600;
     private const uint IgnoredFamily = uint.MaxValue;
     private const int MaxImages = 8, FormatNotSupported = -11;
@@ -87,7 +87,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool ImageUsage(uint usage, uint format) => format switch
     {
         Rgba8 => usage == (ColorAttachment | TransientAttachment) ||
-            usage != 0 && (usage & ~(TransferSource | TransferDestination | ColorAttachment | SampledImage)) == 0,
+            usage != 0 && ((usage & StorageImage) != 0
+                ? (usage & ~(StorageImage | TransferSource | TransferDestination | SampledImage)) == 0
+                : (usage & ~(TransferSource | TransferDestination | ColorAttachment | SampledImage)) == 0),
         DepthStencil => usage != 0 && (usage & ~(DepthAttachment | TransferDestination)) == 0,
         _ => TextureFormat(format) && usage != 0 && (usage & ~(TransferSource | TransferDestination | SampledImage |
             (OrdinaryColorFormat(format) ? ColorAttachment : 0u))) == 0
@@ -167,7 +169,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (s.FormatProperties != 0 && format == Rgba8)
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xdd81u, buffer = U32(p, 8) & 0x58u;
+            uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xdd83u, buffer = U32(p, 8) & 0x58u;
             p.Clear(); Put32(p, 0, linear); Put32(p, 4, optimal); Put32(p, 8, buffer);
         }
         else if (s.FormatProperties != 0 && TextureFormat(format))
@@ -196,6 +198,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (proc == 0 || !ImageUsage(usage, format) || tiling > 1 || (format == DepthStencil && tiling != 0) || (tiling == 1 && (usage & ~(TransferSource | TransferDestination)) != 0)) return FormatNotSupported;
         if (format != Rgba8 && format != DepthStencil && (tiling != 0 || flags != 0)) return FormatNotSupported;
+        if ((usage & StorageImage) != 0 && (format != Rgba8 || tiling != 0 || flags != 0)) return FormatNotSupported;
         if (flags != 0 && (flags != CubeCompatible || !TextureDomain(format, tiling, usage) ||
             profile.CubeSide == 0 || profile.ArrayLayers < 6)) return FormatNotSupported;
         p.Clear();
@@ -209,7 +212,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint side = flags == CubeCompatible ? profile.CubeSide : profile.ImageSide;
         if (flags == CubeCompatible && U32(p, 16) < 6) return FormatNotSupported;
         Put32(p, 0, Math.Min(U32(p, 0), side)); Put32(p, 4, Math.Min(U32(p, 4), side));
-        Put32(p, 8, 1); Put32(p, 12, TextureDomain(format, tiling, usage) ? Math.Min(U32(p, 12), TextureMipCap) : 1u); Put32(p, 16, Math.Min(U32(p, 16), tiling == 1 ? 1u : profile.ArrayLayers)); Put32(p, 20, U32(p, 20) & (tiling == 0 && (format == Rgba8 && (usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 || format == DepthStencil && (usage & DepthAttachment) != 0) ? 5u : 1u));
+        Put32(p, 8, 1); Put32(p, 12, TextureDomain(format, tiling, usage) ? Math.Min(U32(p, 12), TextureMipCap) : 1u); Put32(p, 16, Math.Min(U32(p, 16), tiling == 1 || (usage & StorageImage) != 0 ? 1u : profile.ArrayLayers)); Put32(p, 20, U32(p, 20) & (tiling == 0 && (format == Rgba8 && (usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 || format == DepthStencil && (usage & DepthAttachment) != 0) ? 5u : 1u));
         Put64(p, 24, Math.Min(U64(p, 24), profile.AllocationBytes));
         return Success;
     }
@@ -323,6 +326,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             mips == 0 || mips > TextureMipCap || mips > 1 && (!TextureDomain(format, tiling, usage) || samples != 1) || layers == 0 || layers > d.Profile.ArrayLayers || samples is not (1 or 4) || tiling > 1 ||
             !ImageUsage(usage, format) || U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined)
             return FormatNotSupported;
+        if ((usage & StorageImage) != 0 && (format != Rgba8 || tiling != 0 || layers != 1 || mips != 1 || samples != 1 || flags != 0 || (d.OptimalFeatures(format) & 2u) == 0)) return FormatNotSupported;
         if ((usage & SampledImage) != 0 && TextureFormat(format) && (d.OptimalFeatures(format) & 1u) == 0 ||
             (usage & ColorAttachment) != 0 && (d.OptimalFeatures(format) & 0x80u) == 0) return FormatNotSupported;
         if (flags == CubeCompatible && (width != height || layers < 6 || samples != 1)) return FormatNotSupported;
@@ -467,6 +471,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         (stage, access, usage) = layout switch
         {
             Undefined => (TopStage, 0u, 0u),
+            GeneralLayout => (ComputeStage, ShaderRead | ShaderWrite, StorageImage),
             TransferDstLayout => (TransferStage, TransferWriteAccess, TransferDestination),
             TransferSrcLayout => (TransferStage, TransferReadAccess, TransferSource),
             ColorLayout => (ColorStage, ColorWrite, ColorAttachment),
@@ -551,7 +556,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool ExtendedAttachmentScope(Device d, uint layout, ulong stage, ulong access) =>
         ResolveDepthBarrier(d, layout) && stage == ResolveDepthStage && access == ResolveDepthAccess ||
         layout == ColorLayout && stage == ColorStage && access == 0x180u ||
-        layout == ShaderReadLayout && SampledGraphicsScope(stage) && access == 0x20u;
+        layout == ShaderReadLayout && SampledGraphicsScope(stage) && access == 0x20u ||
+        layout == GeneralLayout && stage == ComputeStage && access != 0 && (access & ~(ulong)(ShaderRead | ShaderWrite)) == 0;
 
     private static int ImageBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
@@ -569,6 +575,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((uint)f[3] != dstStage || U32(b, 20) != dstAccess) && !ExtendedAttachmentScope(d, next, (uint)f[3], U32(b, 20)) ||
             U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily || !d.Images.TryGetValue(token, out var image) || !image.Bound || !ReadImageSelection(b[48..], image, out var selected) ||
             (image.Usage & (srcUsage | dstUsage)) != (srcUsage | dstUsage) ||
+            ((old == GeneralLayout || next == GeneralLayout) && (d.QueueFlags & 2) == 0) ||
             ((old is ColorLayout or ShaderReadLayout || next is ColorLayout or ShaderReadLayout || AttachmentDepthLayout(old) || AttachmentDepthLayout(next)) && (d.QueueFlags & 1) == 0)) return Poison(c);
         if (!TrackImageSelection(d, c, image, token, old, selected, next: next)) return Poison(c);
         if (old == ShaderReadLayout) srcStage = SampledGraphicsStages;

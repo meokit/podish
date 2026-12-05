@@ -32,10 +32,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint flags = U32(info, 16);
         if (!Header(info, 29) || (flags != 0 && (flags != DispatchBaseFlag || !d.DeviceGroupEnabled)) || U64(info, 80) != 0 || unchecked((int)U32(info, 88)) != -1 ||
             !GetGraphics(d, layoutToken, GraphicsKind.Layout, out var layout) ||
-            !ReadStage(d, task, info.Slice(24, 48), 32, out var name, out var shader) || shader!.Storages.Length == 0 ||
+            !ReadStage(d, task, info.Slice(24, 48), 32, out var name, out var shader) || (shader!.Storages.Length == 0 && shader.StorageImages is not { Length: > 0 }) ||
             !layout.PushCoverage.Covers(DirectVulkanPushCoverage.ForStages(32, shader.PushMask))) return InitializationFailed;
         foreach (var resource in shader.Storages)
             if (!ShaderDescriptorCompatible(d, layout, resource.Address, resource.DeclaredCount, 7, 32)) return InitializationFailed;
+        foreach (var resource in shader.StorageImages ?? [])
+            if (!ShaderDescriptorCompatible(d, layout, resource.Address, 1, 3, 32)) return InitializationFailed;
         foreach (var resource in shader.Uniforms)
             if (!ShaderDescriptorCompatible(d, layout, resource.Address, resource.DeclaredCount, 6, 32)) return InitializationFailed;
         Put64(info, 72, layout.Handle);
@@ -70,9 +72,9 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static bool RecordComputeResources(Device d, CommandBuffer c)
     {
-        if (!CanComputeRecord(d, c) || c.ComputeCount != 0 ||
+        if (!CanComputeRecord(d, c) || c.ComputeRecorded ||
             !GetGraphics(d, c.BoundCompute, GraphicsKind.ComputePipeline, out var pipeline) ||
-            pipeline.Storages.Length == 0 || !PushReady(c, pipeline)) return false;
+            (pipeline.Storages.Length == 0 && pipeline.Shader?.StorageImages is not { Length: > 0 }) || !PushReady(c, pipeline)) return false;
         c.ComputeStart = c.Transfers.Count;
         foreach (var uniform in pipeline.Uniforms)
         {
@@ -107,7 +109,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (a.Write is { } aw && b.Read is { } br && RangesOverlap(aw, br) ||
                     b.Write is { } bw && a.Read is { } ar && RangesOverlap(bw, ar)) return false;
             }
-        c.ComputeCount = c.Transfers.Count - c.ComputeStart;
+        c.ComputeCount = c.Transfers.Count - c.ComputeStart; c.ComputeRecorded = true;
         return true;
     }
 
@@ -131,7 +133,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!GetGraphics(d, c.BoundCompute, GraphicsKind.ComputePipeline, out var pipeline) ||
             pipeline.Shader?.ComputeDomain is not { } domain || !domain.Allows(x, y, z) ||
             x > d.MaxDispatchX || y > d.MaxDispatchY || z > d.MaxDispatchZ ||
-            !RecordComputeResources(d, c)) return Poison(c);
+            !RecordComputeResources(d, c) || !RecordStorageImages(d, c, pipeline, x, y)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, void>)d.DispatchCompute)(c.Handle, x, y, z);
         ComputeBarrier(d, c); c.ImageOperations++;
         return Success;

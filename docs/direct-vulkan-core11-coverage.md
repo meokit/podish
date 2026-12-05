@@ -253,7 +253,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxPerStageDescriptorUniformBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxPerStageDescriptorStorageBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxPerStageDescriptorSampledImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxPerStageDescriptorStorageImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxPerStageDescriptorStorageImages | 1048576 | BLOCKER: reviewed scalar compute RGBA8 storage images; broader shader/format/count domain unverified |
 | maxPerStageDescriptorInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxPerStageResources | 4294967295 | UNVERIFIED: native value is not evidence of guest support |
 | maxDescriptorSetSamplers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
@@ -262,7 +262,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxDescriptorSetStorageBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxDescriptorSetStorageBuffersDynamic | 32 | minimum 4, implemented cap 4 |
 | maxDescriptorSetSampledImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxDescriptorSetStorageImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetStorageImages | 1048576 | BLOCKER: native typed compute descriptor layouts; complete capacity/consumption domain unverified |
 | maxDescriptorSetInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxVertexInputAttributes | 32 | minimum 16, implemented cap 4 |
 | maxVertexInputBindings | 32 | minimum 16, implemented cap 4 |

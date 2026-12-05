@@ -10,6 +10,38 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsSeparatedStorageImageAccessAndRejectsUnprovedCoordinates()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("StorageImageShaderFixtures")!);
+        foreach (Match m in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(m.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(w => Convert.ToUInt32(w.Groups[1].Value, 16)).ToArray();
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (m.Groups[1].Value.Contains("unsafe"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            Assert.Empty(shader!.Storages);
+            Assert.NotNull(shader.ComputeDomain);
+            Assert.True(shader.ComputeDomain!.HasImages);
+            Assert.True(shader.ComputeDomain.Allows(2, 2, 1));
+            Assert.False(shader.ComputeDomain.Allows(3, 2, 1));
+            var images = shader.StorageImages!.OrderBy(i => i.Address.Binding).ToArray();
+            Assert.Equal(2, images.Length);
+            Assert.Equal(new DirectVulkanShaderValidator.StorageImageRequirement(new(0, 0, 0), true, true, false), images[0]);
+            Assert.Equal(new DirectVulkanShaderValidator.StorageImageRequirement(new(0, 1, 0), true, false, true), images[1]);
+        }
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsComputeIndexDomainsAndRejectsRacingAccess()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

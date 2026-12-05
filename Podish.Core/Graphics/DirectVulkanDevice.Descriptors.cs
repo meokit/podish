@@ -100,9 +100,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             d.FreeDescriptorSets != 0 && d.UpdateDescriptorSets != 0 && d.BindDescriptorSets != 0;
     }
 
-    // Basic and dynamic buffer descriptors; no immutable samplers, storage images,
+    // Basic, dynamic buffers and reviewed compute storage images; no immutable samplers,
     // input attachments, descriptor indexing, mutation or push descriptors.
-    private static bool DescriptorType(uint type) => type < DescriptorTypes && type != 3;
+    private static bool DescriptorType(uint type) => type < DescriptorTypes;
     private static bool ReferencedByDescriptors(Device d, ulong token)
     {
         foreach (var set in d.DescriptorSets.Values)
@@ -220,7 +220,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             var b = native.Slice(i * 24, 24);
             uint binding = U32(b, 0), type = U32(b, 4), n = U32(b, 8), stages = U32(b, 12);
             if (binding >= 32 || !DescriptorType(type) || n == 0 || n > profile.DescriptorSlots || stages == 0 || (stages & ~0x31u) != 0 ||
-                U64(b, 16) != 0 || n > profile.DescriptorSlots - (uint)slots) return false;
+                type == 3 && stages != 32 || U64(b, 16) != 0 || n > profile.DescriptorSlots - (uint)slots) return false;
             for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return false;
             totals[type] += n;
             if (type == 8 && totals[type] > profile.DynamicUniforms || type == 9 && totals[type] > profile.DynamicStorages) return false;
@@ -404,6 +404,13 @@ internal sealed unsafe partial class DirectVulkanDevice
             Put64(b, 0, view.Handle); reference = new(token, 0); return true;
         }
         ulong samplerToken = token, imageToken = U64(b, 8), sampler = 0, image = 0;
+        if (type == 3)
+        {
+            if (U32(b, 16) != GeneralLayout || !StorageImageView(d, imageToken, out var storageView, out _)) return false;
+            b.Clear(); Put64(b, 8, storageView.Handle); Put32(b, 16, GeneralLayout);
+            reference = new(imageToken, 0);
+            return true;
+        }
         if (type is 0 or 1)
         {
             if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var obj)) return false;
@@ -510,7 +517,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                     bool counts = category switch
                     {
                         0 => binding.Type is 0 or 1, 1 => binding.Type is 6 or 8, 2 => binding.Type is 7 or 9,
-                        3 => binding.Type is 1 or 2 or 4, 4 => binding.Type == 5, _ => false
+                        3 => binding.Type is 1 or 2 or 4, 4 => binding.Type is 3 or 5, _ => false
                     };
                     if (!counts) continue;
                     totals[category] += n;
@@ -668,6 +675,42 @@ internal sealed unsafe partial class DirectVulkanDevice
             c.Transfers.Add(new Transfer(read, null));
         }
         return RecordTextureReads(d, c, pipeline);
+    }
+
+    private static bool StorageImageView(Device d, ulong token, out GraphicsObject view, out Image image)
+    {
+        image = null!;
+        return GetGraphics(d, token, GraphicsKind.View, out view) && view.ViewType == 1 &&
+            view.ViewSelection == new ImageSelection(0, 1, 0, 1) && (view.ViewUsage & StorageImage) != 0 &&
+            d.Images.TryGetValue(view.ParentA, out image!) && image.Imported == null && image.MemoryToken != 0 &&
+            image.Format == Rgba8 && image.Tiling == 0 && image.Samples == 1 && image.Mips == 1 && image.Layers == 1 &&
+            (d.OptimalFeatures(Rgba8) & 2u) != 0;
+    }
+
+    private static bool RecordStorageImages(Device d, CommandBuffer c, GraphicsObject pipeline, uint groupsX, uint groupsY)
+    {
+        if (pipeline.Shader?.StorageImages is not { Length: > 0 } images) return true;
+        var workgroup = pipeline.Shader.ComputeDomain!.Workgroup;
+        uint width = workgroup.X * groupsX, height = workgroup.Y * groupsY;
+        Span<ulong> seen = stackalloc ulong[8];
+        int count = 0;
+        foreach (var access in images)
+        {
+            if (!access.Global && (groupsX != 1 || groupsY != 1) ||
+                !TryBoundDescriptor(d, c, pipeline, true, access.Address, 1, 3, 32, out var reference) ||
+                !StorageImageView(d, reference.A, out var view, out var image) ||
+                width > image.Width || height > image.Height ||
+                count >= seen.Length || seen[..count].Contains(view.ParentA)) return false;
+            // Images exclusively own their allocations, so parent identity
+            // also excludes distinct views of the same writable storage.
+            seen[count++] = view.ParentA;
+            var use = UseImage(d, c, image, view.ParentA, GeneralLayout);
+            if (use == null || access.Read && !use.Defined ||
+                access.Write && !use.Defined && (width != image.Width || height != image.Height)) return false;
+            if (access.Write) use.Defined = true; // every invocation writes once in straight-line code
+            UseGraphics(c, reference.A);
+        }
+        return true;
     }
 
     private static bool RecordTextureReads(Device d, CommandBuffer c, GraphicsObject pipeline)

@@ -1702,3 +1702,65 @@ core compute workgroup minima. In particular the native max group
 count remains exposed for the earlier singleton DispatchBase domain;
 it is not a claim that all such direct dispatch counts are supported.
 The coverage matrix records that blocker and the new local size caps.
+
+### Current priority order: game compatibility versus core blockers
+
+After the dynamic descriptor minima and first multi-invocation profile,
+the most useful bounded next increments are:
+1. Typed storage images and compute-to-sample workflows. These are used
+   by ordinary compute post-processing and texture generation; the
+   storage image descriptor and per-format mandatory semantics were
+   previously missing entirely.
+2. Actual workgroup memory and uniform execution barriers for bounded
+   local reductions, not merely a larger advertised workgroup count.
+   Shared memory size and full legal workgroup shapes remain mandatory
+   compute blockers. Control-flow proof and wider dispatch domains are
+   subsequent work.
+3. More general shader buffer/resource access and structured control
+   flow, then the remaining vertex/texture/descriptor/attachment
+   minimums by real native capability and achievable usage. Remaining
+   core limits (including allocations, image extent, vertex inputs,
+   varying components, descriptor and shader domains) still bar a
+   core 1.1 version claim even if proc availability is complete.
+   Optional compression, sparse and other features remain independently
+   gated. No pressure-test-driven budget increase is part of this batch.
+
+### Native typed storage images
+
+The reviewed storage image domain is owned optimal RGBA8 UNORM 2D,
+one level/layer/sample, with storage, optional sampled and transfer
+usage. Native STORAGE_IMAGE format support is queried and gates actual
+creation and shader use; incompatible tiling, formats, cube/multilayer,
+MSAA and attachment/storage combinations remain unsupported. The typed
+descriptor path accepts native STORAGE_IMAGE with compute visibility,
+a single-cell 2D view and GENERAL; descriptor writes, copies,
+templates, layout limits and destruction use the existing same-device
+metadata. No imported PGR1 image or host pointer can enter this path.
+
+The official SPIRV-Tools policy recognizes explicit Rgba8 ImageRead /
+ImageWrite, one access per scalar readonly/writeonly descriptor and
+straight-line multi-invocation compute. Integer 2D coordinates must be
+the matching x/y invocation pair (direct builtin extraction/shuffle,
+value-preserving conversion and non-escaped local copies). Every actual
+dispatch proves the grid fits the owned image dimensions; local ID
+coordinates require a single workgroup. Input must already be defined;
+an undefined output becomes defined only for a full, injective
+straight-line write. Partial writes require previously defined content.
+Separate images are required for read and write (exclusive allocations
+also exclude backing aliases). Multi-dispatch, indirect and nonzero
+DispatchBase remain outside this profile. The synchronous command
+lifetime is authoritative even for image-only compute, not inferred
+from the number of buffer transfers.
+
+Legacy and synchronization2 GENERAL transitions validate compute
+stage/access, including storage-read/write sync2 access bits, and use
+real native barriers conservatively covering both storage access modes.
+The native GPU maps four colors via channel-swizzle ImageLoad/Store
+across 64 texels (4x4 local, 2x2 groups), checks every texel by native
+image-to-buffer copy, then samples the same output in a real fragment
+draw (288 foreground pixels) without CPU staging the image to graphics.
+Both barrier spellings run through the stock Android loader. Direct
+fixtures reject unproved coordinates, aliased read/write views,
+undefined input, incomplete definition, oversized dispatch and a
+second dispatch in the same command. No new optional storage-image
+feature bits or core version are advertised.

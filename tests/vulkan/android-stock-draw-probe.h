@@ -26,6 +26,7 @@
 #include "shaders/vertex-push-spirv.h"
 #include "shaders/vertex-texture-lod-spirv.h"
 #include "shaders/vertex-uniform-spirv.h"
+#include "storage-image-probe.h"
 #include <string.h>
 static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
                       VkBuffer readback, VkDeviceMemory memory, VkMemoryPropertyFlags flags, unsigned viewportMode,
@@ -111,6 +112,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int vertexSample = viewportMode == vertexResourceBase + 8 || viewportMode == vertexResourceBase + 9;
     const int vertexSampleSync2 = viewportMode == vertexResourceBase + 9;
     const int vertexResources = vertexUniform || vertexPush || vertexSample;
+    const int storageSample = viewportMode == vertexResourceBase + 10 || viewportMode == vertexResourceBase + 11;
+    const int storageSync2 = viewportMode == vertexResourceBase + 11;
     // Column-major matrix: rotate 90 degrees, scale by .5, translate.
     const float matrixTransform[16] = {0, -.5f, 0, 0, .5f, 0, 0, 0, 0, 0, 1, 0, .25f, -.125f, 0, 1};
     const unsigned vertexBytes = matrixUniform ? 64 : 16;
@@ -152,7 +155,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
     const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample ||
-                        extraTexture || compressedTexture || vertexResources;
+                        extraTexture || compressedTexture || vertexResources || storageSample;
     const int separate = viewportMode == 7 || viewportMode == 38;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
@@ -295,6 +298,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkSampler sampler = VK_NULL_HANDLE;
     VkFramebuffer textureFrame = VK_NULL_HANDLE;
     uint32_t texels[4] = {0xff0000ff, 0xff00ff00, 0xff00ffff, 0xffff00ff};
+    if (storageSample) {
+        const uint32_t source[4] = {0xff204080u, 0xff408020u, 0xff802040u, 0xffa0c060u};
+        memcpy(texels, source, sizeof(texels));
+    }
     const uint32_t srgbEncoded[4] = {0xa0c04080, 0x6080c040, 0xe04080c0, 0xc0e0a020};
     const uint32_t srgbDecoded[4] = {0xa0860d37, 0x6037860d, 0xe00d3786, 0xc0be5a04};
     if (extraTexture)
@@ -308,7 +315,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         for (unsigned i = 0; i < 5; i++)
             memcpy(compressedWords + slots[i] * blockBytes, compressed->block[i], blockBytes);
     }
-    if (sampled) {
+    if (storageSample) {
+        CHECK(storage_image_probe(loader, physical, device, queue, pool, readback, memory, flags, storageSync2, texels,
+                                  &texture, &textureMemory, &textureView) == 0);
+    }
+    if (sampled && !storageSample) {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(physical, textureFormat, &fp);
         CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
@@ -796,7 +807,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             vkDestroyBuffer(device, upload, NULL);
         if (uploadMemory)
             vkFreeMemory(device, uploadMemory, NULL);
-
+    }
+    if (sampled) {
         VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
                                    .magFilter = (linear || linearCompressed) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
                                    .minFilter = (linear || linearCompressed) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
@@ -2209,6 +2221,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
              : sharedIndices
                  ? "PASS: two native indexed draws, shared coherent indices and independent rebound streams"
                  : "PASS: two native indexed draws, distinct index ranges/base and independent rebound streams");
+    else if (storageSample)
+        line("PASS: compute-produced RGBA8 image sampled by native fragment shader, 288 foreground pixels");
     else if (vertexSample)
         line(vertexSampleSync2
                  ? "PASS: native vertex explicit LOD1 + fragment LOD3, shared sampler and sync2, transformed 144 pixels"
