@@ -120,6 +120,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
             size_t size;
         } unsupported[] = {{unsupported_vertex_format_vert, sizeof(unsupported_vertex_format_vert)},
                            {unsupported_uniform_array_frag, sizeof(unsupported_uniform_array_frag)},
+                           {unsupported_private_index_frag, sizeof(unsupported_private_index_frag)},
                            {unsupported_float64_frag, sizeof(unsupported_float64_frag)},
                            {unsupported_location_frag, sizeof(unsupported_location_frag)},
                            {unsupported_point_size_vert, sizeof(unsupported_point_size_vert)}};
@@ -129,7 +130,8 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
             CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_ERROR_FEATURE_NOT_PRESENT && !vertex);
         }
         if (seed == 0)
-            line("PASS: malformed SPIR-V rejected; legal vertex-format/uniform-array/Float64/color-location/point-size "
+            line("PASS: malformed SPIR-V rejected; legal "
+                 "vertex-format/uniform-array/unbounded-index/Float64/color-location/point-size "
                  "modules unsupported");
     }
     sm.pCode = vertexInput ? vertex_input_vert : alternative ? triangle_alt_vert : triangle_vert;

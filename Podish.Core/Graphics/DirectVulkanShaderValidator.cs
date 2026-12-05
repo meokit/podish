@@ -179,6 +179,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             SpecConstantTrue = 48, SpecConstantFalse = 49, SpecConstant = 50, SpecConstantComposite = 51, SpecConstantOp = 52,
             Function = 54, FunctionEnd = 56, FunctionCall = 57, Variable = 59, Load = 61,
             AccessChain = 65, InBoundsAccessChain = 66, PtrAccessChain = 67, InBoundsPtrAccessChain = 70,
+            VectorExtractDynamic = 77, VectorInsertDynamic = 78,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
             ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246
@@ -187,6 +188,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly record struct Variable(uint TypeId, uint Storage);
         private readonly record struct Decoration(uint Kind, uint Value);
         private readonly Type[] _types = new Type[bound];
+        private readonly uint[] _valueTypes = new uint[bound];
+        private readonly Dictionary<uint, uint> _boundedIndices = [];
         private readonly Variable[] _variables = new Variable[bound];
         private readonly Dictionary<uint, uint> _constants = [];
         private readonly Dictionary<uint, Decoration> _decorations = [];
@@ -271,10 +274,55 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             return true;
         }
 
+        private bool BoundedIndex(uint id, uint length) =>
+            (_constants.TryGetValue(id, out uint value) || _boundedIndices.TryGetValue(id, out value)) && value < length;
+
+        private bool BoundedAggregateAccess(Op op, ReadOnlySpan<uint> w)
+        {
+            // This is a bound check on already validated/decoded type and ID
+            // metadata, not a new SPIR-V grammar parser. The only nonconstant
+            // index proof is a direct load of a builtin whose draw domain is
+            // fixed by the host (VertexIndex 0..2, InstanceIndex 0).
+            if (op is Op.AccessChain or Op.InBoundsAccessChain)
+            {
+                uint baseType = _valueTypes[w[3]];
+                if (_types[baseType].Kind != Op.TypePointer) return false;
+                uint pointee = _types[baseType].A;
+                for (int i = 4; i < w.Length; i++)
+                {
+                    var t = _types[pointee];
+                    switch (t.Kind)
+                    {
+                        case Op.TypeStruct:
+                            if (!_constants.TryGetValue(w[i], out uint member) || member >= t.Members!.Length) return false;
+                            pointee = t.Members[member]; break;
+                        case Op.TypeArray:
+                            if (!ArrayLength(t, out uint count) || !BoundedIndex(w[i], count)) return false;
+                            pointee = t.A; break;
+                        case Op.TypeVector: case Op.TypeMatrix:
+                            if (!BoundedIndex(w[i], t.B)) return false;
+                            pointee = t.A; break;
+                        default: return false;
+                    }
+                }
+            }
+            else if (op is Op.VectorExtractDynamic or Op.VectorInsertDynamic)
+            {
+                var t = _types[_valueTypes[w[3]]];
+                if (t.Kind != Op.TypeVector || !BoundedIndex(w[op == Op.VectorExtractDynamic ? 4 : 5], t.B)) return false;
+            }
+            return true;
+        }
+
         internal bool Visit(ushort opcode, uint typeId, uint resultId, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
         {
             if (++_instructions > 4096 || (_insideFunction && (!PositionOnlyBlockAccess((Op)opcode, w, operands) ||
-                !UniformAccess((Op)opcode, typeId, resultId, w, operands)))) return false;
+                !UniformAccess((Op)opcode, typeId, resultId, w, operands) || !BoundedAggregateAccess((Op)opcode, w)))) return false;
+            if (resultId != 0 && typeId != 0) _valueTypes[resultId] = typeId;
+            if ((Op)opcode == Op.Load && w.Length == 4 && _model == Vertex && Int32(typeId) &&
+                _variables[w[3]].Storage == Input && _decorations.TryGetValue(w[3], out var builtin) &&
+                builtin.Kind == BuiltIn && builtin.Value is VertexIndex or InstanceIndex)
+                _boundedIndices[resultId] = builtin.Value == VertexIndex ? 2u : 0u;
             // This subset intentionally cannot contain loops, indirect calls,
             // specialization, addressing extensions, or resource-binding groups.
             // Validator verifies any remaining core instruction's legality.
