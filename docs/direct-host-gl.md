@@ -1,8 +1,10 @@
 # Direct Host GL: common bridge and presentation plan
 
-Base: `feature/android13-emulator` at `e52fd757`. The direct path is
-opt-in; existing Guest VirtGL, Guest Zink, Venus and ANGLE defaults are
-not replaced. This document distinguishes rendering from presentation.
+Originally based on `feature/android13-emulator` at `e52fd757`; updated
+with the approved transport removal at `af5fdb87`. The old guest VirGL
+and Venus transport are removed. Host ANGLE remains the default GL
+backend; Host Zink is an explicit selection. This document distinguishes
+rendering from presentation.
 
 ## Existing boundaries
 
@@ -12,13 +14,13 @@ not replaced. This document distinguishes rendering from presentation.
 | `AngleDevice*.cs`, `GuestMemory`, `GuestGraphicsStringCache` | Native device translates i386 wire pointers, arrays, buffer maps, GLsync tokens, GL/EGL errors, context/session/share groups and bindings. Now dispatches through `HostGlLibrary` instead of a fixed ANGLE library. |
 | `BrowserAngleGles.cs`, ANGLE WebGPU JS | AArch64 64-bit frame and browser GPU resources; shares generated registry and guest string storage. No native Vulkan dependency. Reuse the ABI and validation policy; browser imports are not native EGL pointers. |
 | `graphics/guest/{egl,wayland,android-window,gbm}.c` | Keep real guest native window ABI, Wayland proxy and Android dequeue/queue/callback glue. No guest callback passed to native EGL. Move remaining portable EGL bookkeeping to C# incrementally. |
-| `scripts/apple/host-zink`, `scripts/apple/venus/virgl.mm` | Existing static Mesa Zink EGL framework accepts a Vulkan resolver and legacy VirGL desktop GL callbacks. New exclusive direct EGL lease exposes native EGL to C#; does not create a hidden primary context or use VirGL commands. |
-| `KmsEglOutput`, Wayland compositor, Android gralloc/HWC | Existing ANGLE texture BO route and separate Venus paths. Converge on shared typed backing and fences once their actual import capabilities are established; keep legacy providers as adapters. |
+| `scripts/apple/host-zink` | Static Mesa Zink EGL framework accepts a Vulkan resolver and grants an exclusive initialized EGL display lease to C#. No hidden primary context or legacy command/context callbacks. |
+| `KmsEglOutput`, Wayland compositor, Android gralloc/HWC | Existing ANGLE texture BO route and independent Vulkan compositor. Converge on shared typed backing and fences as actual native import capabilities are established. |
 
 Native ANGLE implements GLES and uses Metal on Apple, Vulkan on supported
 Linux/Windows. Browser ANGLE uses WebGPU. Neither currently exposes a
 desktop GL guest personality. Mesa Zink supports desktop GL contexts via
-the legacy driver bridge, but GLES/desktop GL capabilities depend on the
+standard native EGL API, but GLES/desktop GL capabilities depend on the
 actual Vulkan driver. Do not infer desktop or ES3 capability from a non-null
 `eglGetProcAddress`. The direct GLES profile uses actual EGL config
 renderable bits, caps the reported GL/GLSL version to the implemented
@@ -40,18 +42,17 @@ guest Vulkan ICD. Default/unset backend remains ANGLE with
 C# owns context/surface creation and actual share relationships. The
 native Zink lease just initializes EGL and injects the selected Vulkan
 resolver. Direct ICD invocation fills the loader's missing zero-layer
-enumeration, matching the legacy Apple Vulkan shim. Direct and legacy
-VirGL display leases are mutually exclusive in the same loaded framework;
-the resolver stays alive until EGL termination. The built-in window
-compositor and direct Zink presentation are intentionally rejected rather
-than switched to CPU readback.
+enumeration. Native display leases are exclusive in the same loaded
+framework; the resolver stays alive until EGL termination. Slice 1
+initially rejected direct Zink presentation rather than switching to CPU
+readback; slice 2 adds the shared linear path.
 
 ABI v2 PG_INIT adds optional output pointers for surface and conformance
 bits in words 2/3 after the existing renderable output. Existing
 ANGLE/WebGPU hosts ignore those words, and new adapters preserve their
 old defaults when ignored. Zink requires the new adapter, advertises
-pbuffer only and no conformance bits, and rejects old adapters/window
-surfaces. Other opcodes and generated ELF images are unchanged. The
+pbuffer only in the headless profile and no conformance bits, and rejects
+old adapters. Other opcodes and generated ELF images are unchanged. The
 new Zink selector always mounts the embedded generated core: no
 `PODISH_GENERATED_GLES` opt-in or on-disk GLES core required. The
 guest-only EGL adapter still needs the existing build script.
@@ -106,10 +107,9 @@ into this worktree after the parent accepted it) establishes:
   `LinearPrimeScanoutBuffer` and actual compositor retirement;
   `VirtualGpuFence` / `VirtualGpuSyncFile` for explicit acquire/release.
   Observing or merging a fence does not grant signal authority.
-- The existing Diligent compositor samples the imported linear
-  backing without CPU pixel relay and can disable runtime Venus
-  protocol initialization. Package linkage remains until separately
-  split.
+- The independent Diligent compositor samples the imported linear
+  backing without CPU pixel relay. It is now packaged as
+  `PodishCompositor.framework`, with no guest graphics protocol.
 
 Both tested Apple drivers support this linear image only for transfer;
 do not render into or sample it as a GL texture by assuming EGLImage
@@ -129,7 +129,7 @@ CPU or make a second Zink device solely for presentation.
 Ordered milestones (slice 2 implements the first Wayland presentation below):
 
 1. Native direct EGL/GLES selection, real guest loader/draw; verify
-   driver limits and fallbacks (this slice).
+   driver limits and explicit unsupported features (this slice).
 2. Prove the native GPU transfer into the shared backing on an actual
    Wayland consumer; no new independent allocator. Reuse Stage7b
    ownership, typed descriptors, fence and display target. Consecutive
@@ -160,10 +160,10 @@ Ordered milestones (slice 2 implements the first Wayland presentation below):
 | Zink / MoltenVK GLES2 | FAIL strict initial context error check: GL_OUT_OF_MEMORY in Mesa framebuffer resize with D24/S8; diagnostic no-depth context worked, not used to misadvertise config |
 | Invalid selection and old guest adapter | PASS, unsupported fbdev startup and old adapter initialization explicitly rejected |
 | Zink GLES3 | No actual EGL config on either tested driver; not advertised |
-| Native lease ownership | PASS direct/legacy mutual exclusion, legacy desktop GL 2.1 context, and reacquisition |
+| Native lease ownership | PASS exclusive display ownership, native desktop GL 2.1 context, and reacquisition (original test also checked the removed callback lease) |
 | Wasm AArch64 publish & actual Chrome/WebGPU generated draw | PASS with baseline native Wasm archive; 540×320 canvas (center red, corner blue (32,64,128)); static ELF fixture loader, not full Android split HAL |
 | Compiler-free generation | 9/9 tests, generated wrappers check |
-| Real Wayland/Android Zink window, GLES3, desktop GL, VirGL guest workload | Pending; not claims of full replacement |
+| Real Wayland/Android Zink window, GLES3, guest desktop GL | Pending; not claims of full replacement |
 
 Zink warns that the real drivers lack parts of its base feature
 requirements (KosmicKrisp: fillModeNonSolid and custom border color;
@@ -223,7 +223,7 @@ queue, or copy-time intermediate image is created.
   it on the GPU.
 - The later shared epoch API (parent `89ca3300`) closes the producer/
   consumer race independently of guest release events. Native GL now
-  participates via `AcquireDirect(..., participateInEpochs: true)`.
+  participates via `AcquireDirect(file, size, alignment)` (mandatory participation).
   Each swap reserves a write, waits for existing actual GPU readers
   outside the EGL/display lock using the asynchronous ioctl path, then
   revalidates the exact owner, binding, surface and native import.
@@ -257,18 +257,16 @@ Debian i386 glibc root filesystem with `libwayland-client0`,
 
 ```sh
 python3 tests/gles/host-zink-linear.py "$zink" "$kosmickrisp"
-PODISH_GLES_WESTON=1 tests/gles/run-direct-wayland.sh     "$cli" "$i386_root" "$zink" "$kosmickrisp" "$venus_compositor"
+PODISH_GLES_WESTON=1 tests/gles/run-direct-wayland.sh     "$cli" "$i386_root" "$zink" "$kosmickrisp" "$compositor"
 ```
 
-The runner enables `PODISH_SHARED_GPU_BACKING=1` (neutral alias for
-the existing Stage7b native-buffer allocator opt-in) and
-`PODISH_VENUS_PROTOCOL=0`. It does not enable the guest Direct Vulkan
-ICD. The existing Diligent compositor still resides in
-PodishVenus.framework, so pass its executable with `--venus-renderer`.
-There is no runtime Venus guest protocol initialization. The
-`PODISH_HOST_GL_BACKEND=zink` window route requires this compositor;
-fbdev/KMS native window targets are still rejected. Native ANGLE and
-Wasm ANGLE defaults are unchanged.
+The runner enables `PODISH_SHARED_GPU=1`. It does not enable the guest
+Direct Vulkan ICD. Build the standalone Diligent compositor with
+`scripts/apple/prepare-compositor.sh` and pass its
+`PodishCompositor.framework/PodishCompositor` executable with
+`--compositor`. The `PODISH_HOST_GL_BACKEND=zink` window route requires
+this compositor; fbdev/KMS native window targets are still rejected.
+Native ANGLE and Wasm ANGLE defaults are unchanged.
 
 ### Slice 2 acceptance (Apple M5 Max, 2026-12-05)
 
@@ -277,10 +275,10 @@ Wasm ANGLE defaults are unchanged.
 | Native Zink capability + GPU copy probe | PASS: actual 16 KiB import alignment, invalid alignment/stride rejected, two GPU color patterns and row order, retained import, default draw-buffer picked even when a different user FBO is bound |
 | Real i386 glibc / libwayland / EGL probe | PASS: 8 transfers, 8 GPU compositions, 64x64 then 96x64, invalid non-typed fd and pitch rejected, 6 persistent imports created/retired across both sizes |
 | Unmodified Debian Weston 10.0.1 `weston-simple-egl` GLES2 | PASS: 3s bounded run, 1196 GPU transfers/compositions, 3 persistent 250x250 imports all retired, 1057 output-present events; no GL-frame CPU relay |
-| Native Zink headless + legacy desktop GL lease | PASS, real GLES2 draw and actual GL 2.1 context, exclusive lease reacquisition |
+| Native Zink headless + native desktop GL lease | PASS, real GLES2 draw and actual GL 2.1 context, exclusive lease reacquisition |
 | Native ANGLE generated/legacy GLES3 | PASS both |
 | Existing ANGLE Wayland path | Guest loader and 8 GPU submissions PASS, compositor import FAIL (8 warnings); reproduced identically on pre-slice-2 commit `d5a1e48a` using same ANGLE framework. Not a presentation pass or useful FPS comparison. |
-| AArch64 native Stage7b Vulkan regression / KosmicKrisp | PASS: quota and VMA ownership, typed PRIME, fence merge/authority, independent allocation without Venus, duplicate producer rejection, GPU red/green transfer |
+| AArch64 native Stage7b Vulkan regression / KosmicKrisp | PASS: quota and VMA ownership, typed PRIME, fence merge/authority, independent allocation, duplicate producer rejection, GPU red/green transfer |
 | Compiler-free GLES generation / WebGPU manifest | PASS 9/9 and manifest check |
 | Wasm AArch64 published smoke | PASS actual Chrome/WebGPU 540x320 image, center red and corner (32,64,128); reused baseline native Wasm archive |
 | AArch64 split guest adapter build / real Bionic wire oracle | PASS, new Android adapter builds with NDK; actual Bionic linker, 15 AAPCS64 argument/return calls, fork-safe descriptor lifetimes (wire oracle, not actual Native GLES backend) |
@@ -333,3 +331,46 @@ WebGPU generated GLES3 draw also pass (center red, blue corner at
 `/tmp/host-gl-epochs-normal/{probe,probe-engine,weston,weston-engine}.log`
 and `/tmp/host-gl-epochs-final/epoch-{wait,cancel}{,-engine}.log`,
 `/tmp/host-gl-epochs-{angle-generated,angle-legacy,headless,core,browser-smoke}.log`.
+
+## Slice 2c: independent compositor, mandatory epochs, no transport
+
+Merged the accepted removal group at `af5fdb87` into this worktree.
+Direct Zink retains its surfaceless native EGL display, real Vulkan
+resolver, GPU copy/import entry points and native texture export.
+The old private context creation/current/share-group callbacks are
+removed from the native bridge and framework exports; C# owns EGL
+objects using standard EGL. The native display lease test now creates
+a desktop GL 2.1 context directly via standard EGL (host capability
+only, not a new guest GL API).
+
+The GL-only CLI uses the independent compositor and shared allocator
+request flag, not a guest protocol selection. The adapter's ordinary
+Wayland buffer release is awaited before invoking the swap ioctl; the
+host then independently gates writing on actual GPU reader retirement.
+There is no explicit incoming guest retire fence argument in this GL
+ABI. When adding Android native-window acquire fences, wait for that
+dependency before reserving a write, as specified by the common
+lifecycle contract, so delayed legitimate Wayland commits are not
+locked out. Native import teardown and write publication remain the
+same.
+
+Actual acceptance against the standalone KosmicKrisp and
+PodishCompositor frameworks on Apple M5 Max:
+
+| Gate | Result |
+|---|---|
+| Rebuilt native Host Zink, exported symbols | PASS; only direct lease, typed native copy/import and texture export helpers remain, along with standard EGL |
+| Native display lease / GPU copy diagnostics | PASS: native desktop GL 2.1 via EGL, exclusive reacquisition, real GPU pixel/orientation and FBO preservation |
+| GL-only i386 guest Wayland | PASS: allocator node present; removed transport nodes and unrelated direct Vulkan node absent, 8 transfers / 8 compositions, 6 imports retired across resize |
+| Real native consumer epoch wait / cancel | PASS both, two transfers / one composition per test; canceled reservation did not copy; one import retired |
+| Unmodified Weston GLES2 | PASS: 1165 transfers / compositions in bounded 3s run, 3 persistent imports retired (another run: 1193) |
+| Native headless | PASS Zink GLES2, generated and legacy ANGLE GLES3 |
+| Native API and CLI builds | PASS, macOS managed builds |
+| Shared epoch unit tests / generated ELF | PASS 4/4 and 9/9; wrapper generation check |
+| Browser AArch64 | PASS publish and actual Chrome/WebGPU guest draw, center red and blue corner in 540×320 canvas, baseline native Wasm archive |
+
+Logs: `/tmp/host-gl-no-transport-final/`, `/tmp/host-gl-no-transport-*.log`.
+Native ANGLE shared linear Wayland, Native AArch64 GLES, Android
+EGL/gralloc/HWC presentation and iOS remain unverified. The native
+Apple desktop app's Vulkan compositor profile still disables guest GL;
+the verified window route here is CLI Wayland, not that app package.

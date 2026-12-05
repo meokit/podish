@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VENUS_DIR="${PODISH_VENUS_DIR:-${SRCROOT}/artifacts/venus/vulkan}"
+VULKAN_ARTIFACTS_DIR="${PODISH_VULKAN_ARTIFACTS_DIR:-${SRCROOT}/artifacts/vulkan/vulkan}"
 
 embed_framework() {
     local name="$1" directory="$2"
@@ -18,8 +18,8 @@ embed_framework() {
     fi
 }
 
-embed_framework PodishKosmicKrisp "${VENUS_DIR}"
-embed_framework PodishVenus "${VENUS_DIR}"
+embed_framework PodishKosmicKrisp "${VULKAN_ARTIFACTS_DIR}"
+embed_framework PodishCompositor "${VULKAN_ARTIFACTS_DIR}"
 if [[ -n "${PODISH_HOST_ZINK_DIR:-}" ]]; then
     embed_framework PodishHostZink "${PODISH_HOST_ZINK_DIR}"
 fi

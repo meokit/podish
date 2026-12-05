@@ -22,7 +22,6 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     private readonly delegate* unmanaged[Cdecl]<nint, nint, int, int, int, int, byte*, int, int> _updateTexture;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, void> _destroyTexture;
     private readonly delegate* unmanaged[Cdecl]<nint, int, ulong, ulong, int, int, int, int, nint> _importTexture;
-    private readonly delegate* unmanaged[Cdecl]<nint, nint, int, int, int, nint> _importMetalTexture;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, DrawArgs*, void> _draw;
     private readonly delegate* unmanaged[Cdecl]<byte*> _lastError;
     private readonly HashSet<Texture> _usedImports = [];
@@ -48,8 +47,6 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         _updateTexture = (delegate* unmanaged[Cdecl]<nint, nint, int, int, int, int, byte*, int, int>)Symbol("texture_update");
         _destroyTexture = (delegate* unmanaged[Cdecl]<nint, nint, void>)Symbol("texture_destroy");
         _importTexture = (delegate* unmanaged[Cdecl]<nint, int, ulong, ulong, int, int, int, int, nint>)Symbol("texture_import_fd");
-        if (NativeLibrary.TryGetExport(library, "podish_compositor_texture_import_metal", out nint importMetalTexture))
-            _importMetalTexture = (delegate* unmanaged[Cdecl]<nint, nint, int, int, int, nint>)importMetalTexture;
         _draw = (delegate* unmanaged[Cdecl]<nint, nint, DrawArgs*, void>)Symbol("draw");
         _lastError = (delegate* unmanaged[Cdecl]<byte*>)Symbol("last_error");
 
@@ -64,7 +61,7 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
 
     internal static DesktopVulkanRenderer Create(string frameworkDirectory, nint layer,
         DisplaySize logicalSize, DisplaySize pixelSize, ILogger logger) =>
-        CreateFromLibrary(Path.Combine(frameworkDirectory, "PodishVenus.framework", "PodishVenus"),
+        CreateFromLibrary(Path.Combine(frameworkDirectory, "PodishCompositor.framework", "PodishCompositor"),
             layer, logicalSize, pixelSize, logger);
 
     internal static DesktopVulkanRenderer CreateFromLibrary(string libraryPath, nint layer,
@@ -83,7 +80,6 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     }
 
     internal bool HasPendingUploads => _retiredImports.Count != 0;
-    internal bool SupportsVirglTextures => _importMetalTexture != null;
 
     internal bool BeginScene()
     {
@@ -158,10 +154,6 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
                 texture = _importTexture(_renderer, source.HostFd, source.BackingSize, source.Offset,
                     checked((int)source.Pitch), descriptor.Width, descriptor.Height, format);
                 break;
-            case VirglScanoutBuffer source when SupportsVirglTextures:
-                texture = _importMetalTexture(_renderer, source.GetMetalTexture(), descriptor.Width, descriptor.Height,
-                    format);
-                break;
             default:
                 return null;
         }
@@ -173,10 +165,28 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
             return null;
         }
 
-        frame.Buffer.Retain();
-        var result = new Texture(this, texture, descriptor, frame.ForkConsumer());
-        _liveImports.Add(result);
-        return result;
+        WaylandGpuFrame? retained = null;
+        try
+        {
+            var owned = frame.ForkConsumer();
+            frame.Buffer.Retain();
+            retained = owned;
+            var result = new Texture(this, texture, descriptor, owned);
+            _liveImports.Add(result);
+            return result;
+        }
+        catch
+        {
+            // Import succeeded but no draw has used it. Retire immediately,
+            // and give back only the references acquired by this import.
+            _destroyTexture(_renderer, texture);
+            if (retained is { } owned)
+            {
+                owned.ReleaseConsumer();
+                owned.Buffer.Release();
+            }
+            throw;
+        }
     }
 
     public void FillRect(DisplayRect rect, DisplayColor color) =>
@@ -255,8 +265,11 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
     {
         if (_disposed) return;
         _destroyTexture(_renderer, handle);
-        if (texture.Source != null && _liveImports.Remove(texture))
+        if (texture.Source != null && _liveImports.Contains(texture))
+        {
             _retiredImports.Enqueue(texture.Frame!.Value, _usedImports.Contains(texture) ? ulong.MaxValue : texture.LastUse);
+            _liveImports.Remove(texture);
+        }
     }
 
     public void Dispose()
@@ -313,7 +326,7 @@ internal sealed unsafe class DesktopVulkanRenderer : IDesktopSceneRenderer
         {
             ObjectDisposedException.ThrowIf(Handle == 0, this);
             if (Source != null)
-                throw new InvalidOperationException("Cannot upload pixels into a Venus buffer.");
+                throw new InvalidOperationException("Cannot upload pixels into a shared GPU buffer.");
             if (rect.X < 0 || rect.Y < 0 || rect.Width <= 0 || rect.Height <= 0 ||
                 (long)rect.X + rect.Width > Width || (long)rect.Y + rect.Height > Height ||
                 pitch < (long)rect.Width * 4 || (long)(rect.Height - 1) * pitch + rect.Width * 4L > pixels.Length)

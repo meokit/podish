@@ -176,7 +176,7 @@ internal class Program
         var glesOption = new Option<bool>("--gles", "Expose host EGL and OpenGL ES up to 3.0 to the IA-32 guest (ANGLE by default)");
         var kmsDrmOption = new Option<bool>("--kmsdrm", "Expose virtual DRM and the guest libgbm. Combine with --gles for guest GPU output");
         var kmsDrmDevicesOption = new Option<bool>("--kmsdrm-devices-only", "Expose virtual DRM without mounting guest libgbm");
-        var venusRendererOption = new Option<string?>("--venus-renderer", "Path to the host PodishVenus framework executable");
+        var compositorLibraryOption = new Option<string?>("--compositor", "Path to the host GPU compositor library");
         var androidBinderOption = new Option<bool>("--android-binder", "Expose Android Binder devices inside the guest");
         var fbdevSizeOption = new Option<string>(
             "--fbdev-size",
@@ -220,7 +220,7 @@ internal class Program
         runCommand.AddOption(kmsDrmOption);
         runCommand.AddOption(kmsDrmDevicesOption);
         runCommand.AddOption(androidBinderOption);
-        runCommand.AddOption(venusRendererOption);
+        runCommand.AddOption(compositorLibraryOption);
         runCommand.AddOption(fbdevSizeOption);
         runCommand.AddArgument(runArgsArgument);
 
@@ -506,7 +506,7 @@ internal class Program
                 KmsDrm = kmsDrmDevicesOnly || context.ParseResult.GetValueForOption(kmsDrmOption),
                 UseGuestKmsLibraries = kmsDrmDevicesOnly,
                 AndroidBinder = context.ParseResult.GetValueForOption(androidBinderOption),
-                VenusRendererPath = context.ParseResult.GetValueForOption(venusRendererOption) is { } rendererPath
+                CompositorLibraryPath = context.ParseResult.GetValueForOption(compositorLibraryOption) is { } rendererPath
                     ? Path.GetFullPath(rendererPath)
                     : null,
                 FbdevWidth = fbdevSize.Width,
@@ -586,7 +586,7 @@ internal class Program
                 spec.WaylandServer,
                 waylandDesktopOptions,
                 spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm,
-                spec.UseGuestKmsLibraries, spec.AndroidBinder, spec.VenusRendererPath));
+                spec.UseGuestKmsLibraries, spec.AndroidBinder, spec.CompositorLibraryPath));
             metadata.State = "exited";
             metadata.Running = false;
             metadata.ExitCode = exitCode;
@@ -817,7 +817,7 @@ internal class Program
                 spec.WaylandServer,
                 waylandDesktopOptions,
                 spec.Fbdev ? new DisplaySize(spec.FbdevWidth, spec.FbdevHeight) : null, spec.Gles, spec.KmsDrm,
-                spec.UseGuestKmsLibraries, spec.AndroidBinder, spec.VenusRendererPath));
+                spec.UseGuestKmsLibraries, spec.AndroidBinder, spec.CompositorLibraryPath));
             metadata.State = "exited";
             metadata.Running = false;
             metadata.ExitCode = exitCode;
@@ -1453,7 +1453,7 @@ internal class Program
             "--wayland-desktop-size",
             "--wayland-theme",
             "--fbdev-size",
-            "--venus-renderer"
+            "--compositor"
         };
         var optionsNoValue = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -1770,7 +1770,7 @@ internal class Program
         ContainerEventStore eventStore, IReadOnlyList<PublishedPortSpec> publishedPorts, string? guestStatsExportDir,
         long? memoryQuotaBytes, int virtualCpuCount, string[] cpuOptions, bool enablePulseServer, bool enableWaylandServer,
         WaylandDesktopOptions waylandDesktopOptions, DisplaySize? fbdevSize, bool enableGles,
-        bool enableKmsDrm, bool useGuestKmsLibraries, bool enableAndroidBinder, string? venusRendererPath)
+        bool enableKmsDrm, bool useGuestKmsLibraries, bool enableAndroidBinder, string? compositorLibraryPath)
     {
         using var _logScope = Logging.BeginScope(ProgramLoggerFactory);
         using var runtimeThread = new ContainerRuntimeThread(Logger, ProgramLoggerFactory);
@@ -1782,9 +1782,15 @@ internal class Program
             return 125;
         }
 
+        if (compositorLibraryPath != null && (!OperatingSystem.IsMacOS() || !enableWaylandServer))
+        {
+            Logger.LogError("--compositor requires macOS and --wayland-server.");
+            return 125;
+        }
+
         var waylandDisplayState = enableWaylandServer
             ? new WaylandDisplayServerState(ProgramLoggerFactory, waylandDesktopOptions, enableGles,
-                OperatingSystem.IsMacOS() ? venusRendererPath : null)
+                OperatingSystem.IsMacOS() ? compositorLibraryPath : null)
             : null;
         var waylandIngressBridge = enableWaylandServer ? new WaylandDisplayIngressBridge() : null;
         var framebuffer = fbdevSize is DisplaySize size ? new FramebufferDevice(size.Width, size.Height) : null;
@@ -1857,7 +1863,7 @@ internal class Program
                 EnableKmsDrm = enableKmsDrm,
                 UseGuestKmsLibraries = useGuestKmsLibraries,
                 EnableAndroidBinder = enableAndroidBinder,
-                VenusRendererPath = venusRendererPath,
+                EnableSharedGpuBacking = waylandDisplayState?.UsesVulkan == true,
                 KmsWindow = kmsOutput?.KmsWindow,
                 KmsInput = kmsInput,
                 CompositorScanout = waylandDisplayState?.Scanout,
@@ -1975,7 +1981,7 @@ internal class Program
                 waylandDesktopOptions,
                 enableGpuBuffers: waylandDisplayState?.GuestTextures != null,
                 scale120: waylandDisplayState?.Scale120 ?? 120,
-                enableVenusPrime: waylandDisplayState?.UsesVulkan == true);
+                enableLinearPrime: waylandDisplayState?.UsesVulkan == true);
             var waylandRuntime = registry.Spawn(waylandDaemon, parentPid: ownerPid, uts: uts);
             Logger.LogInformationDeferred("Registered Podish virtual Wayland daemon pid={Pid} ownerPid={OwnerPid} path={Path}",
                 $"{waylandRuntime.Process.TGID}{ownerPid}{waylandDaemon.UnixPath}");

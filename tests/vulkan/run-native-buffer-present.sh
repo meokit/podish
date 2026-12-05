@@ -3,7 +3,7 @@
 # independent integration probe only, not generated HAL or production glue.
 set -euo pipefail
 if [[ $# != 5 ]]; then
-    echo "Usage: $0 CLI_DLL ANDROID13_ROOTFS DIRECT_DRIVER VENUS_COMPOSITOR NDK_CLANG" >&2
+    echo "Usage: $0 CLI_DLL ANDROID13_ROOTFS DIRECT_DRIVER COMPOSITOR NDK_CLANG" >&2
     exit 2
 fi
 cli=$1; android=$2; driver=$3; renderer=$4; cc=$5
@@ -27,6 +27,6 @@ extra=()
 if [[ -n "${PODISH_VK_PRESENT_LOG:-}" ]]; then
     extra+=(--log-file "$PODISH_VK_PRESENT_LOG")
 fi
-PODISH_VENUS_PROTOCOL=0 PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1 PODISH_DIRECT_VULKAN_LIBRARY="$driver" \
+PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1 PODISH_DIRECT_VULKAN_LIBRARY="$driver" \
     "${DOTNET:-dotnet}" "$cli" run --rm --network private --wayland-server --wayland-desktop-size 160x160 \
-    --venus-renderer "$renderer" --log-level debug "${extra[@]}" --rootfs "$root" -- /probe
+    --compositor "$renderer" --log-level debug "${extra[@]}" --rootfs "$root" -- /probe

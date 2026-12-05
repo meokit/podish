@@ -1,5 +1,10 @@
 # Native Vulkan headless data plane (experimental)
 
+> Historical milestone record. Previous transport/fallback comparisons are
+> evidence from that stage, not current options. Current configuration and
+> removal status: [host Vulkan and compositor](host-vulkan-apple.md) and
+> [Android WSI](direct-vulkan-android-wsi.md).
+
 The [generated Vulkan bridge](direct-vulkan-bridge.md) is still opt-in and
 does not replace Android's loader/HAL or Venus. This stage extends its
 ordinary Vulkan API with a bounded resource and transfer data plane.

@@ -1,0 +1,54 @@
+diff --git a/gpu_config.sh b/gpu_config.sh
+index f43e935..6078179 100755
+--- a/gpu_config.sh
++++ b/gpu_config.sh
+@@ -75,6 +75,36 @@ gpu_setup_host() {
+ gpu_setup_guest() {
+     echo "use GPU guest mode"
+
++    # Explicit direct Vulkan profile; never silently choose another renderer.
++    if [ "$(getprop ro.boot.podish_direct_vulkan 0)" = "1" ]; then
++        if [ ! -c /dev/podish-vulkan-direct ] || [ ! -c /dev/podish-gpu ] ||
++           [ ! -f /vendor/lib64/hw/vulkan.podish-direct.so ] ||
++           [ ! -f /vendor/lib64/hw/gralloc.podish.so ]; then
++            echo "ERROR: incomplete Podish direct Vulkan profile" >&2
++            return 1
++        fi
++        if [ ! -f /vendor/lib64/egl/libEGL_angle.so ] && [ ! -f /system/lib64/libEGL_angle.so ]; then
++            echo "ERROR: direct graphics profile requires ANGLE (no software fallback)" >&2
++            return 1
++        fi
++        setprop ro.hardware.vulkan podish-direct &&
++        setprop ro.hardware.gralloc podish &&
++        setprop ro.hardware.egl angle
++        return
++    fi
++
++    if [ "$(getprop ro.boot.podish_webgpu 0)" = "1" ] &&
++       [ -c /dev/podish-gles ] && [ -c /dev/podish-angle-webgpu ] &&
++       [ -f /vendor/lib64/egl/libGLES_podish_webgpu.so ] &&
++       [ -f /vendor/lib64/hw/gralloc.podish_webgpu.so ] &&
++       [ -f /vendor/lib64/hw/hwcomposer.podish.so ]; then
++        setprop ro.hardware.egl podish_webgpu
++        setprop ro.hardware.gralloc podish_webgpu
++        setprop ro.hardware.hwcomposer podish
++        setprop debug.renderengine.backend skiagl
++        return
++    fi
++
+     VENDOR_EGL_DIR=/vendor/lib64/egl
+     SYSTEM_EGL_DIR=/system/lib64
+     EGL_ANGLE=libEGL_angle.so
+@@ -116,4 +146,12 @@ gpu_setup() {
+     fi
+ }
+
++if [ "$(getprop ro.boot.podish_wayland 0)" = "1" ] &&
++   [ -f /vendor/lib64/hw/hwcomposer.podish.so ] &&
++   [ -S /run/wayland-0 ] &&
++   chown root:graphics /run/wayland-0 &&
++   chmod 0660 /run/wayland-0; then
++    setprop ro.hardware.hwcomposer podish
++fi
++
+ gpu_setup

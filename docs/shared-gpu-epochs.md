@@ -6,7 +6,7 @@ guest's retire fence or on a guest receiving `wl_buffer.release`.
 
 ## API and ownership (Host GL integration)
 
-* `SharedGpuPrime.AcquireDirect(file, size, alignment, participateInEpochs: true)`
+* `SharedGpuPrime.AcquireDirect(file, size, alignment)`
   obtains a validated exclusive native import lease for the allocation.
   Keep it for the lifetime of the native import; never pass its pointer
   to another device unless the driver supports the actual mapped range.
@@ -65,15 +65,25 @@ on the backing, not the fd alias, WlBuffer, device, or surface.
 
 ## Wiring
 
-Direct Vulkan's native image acquire reserves at the HAL ioctl. It combines
-the guest acquire completion and actual backing retirement, drops its owner
-gate, uses the emulator scheduler wait and revalidates the exact reservation,
-session, device, image and native sync objects. Consumer-dependent pending
-acquire has a bounded 10 s cancellation path. The write begins only after
-retirement. Native image release publishes after the real GPU copy/queue
-completion; failed release retains the exclusive write, and safe teardown
-cancels it without publication. The conservative epoch covers the full
-Vulkan acquisition, even if its optimal image does not write backing until
+Direct Vulkan consumes and validates the guest dependency under its
+owner gate. If that dependency is pending, the device-level pending
+reservation pins the image and native sync object identities, but does
+**not** close backing reader admission yet: a real HWC retire fence can
+refer to a preceding Wayland commit that has not reached the server.
+The scheduler waits for the guest dependency, revalidates, and only then
+reserves the backing write. For absent or already-completed guest fences,
+backing reservation is immediate. In both cases actual consumer
+retirement is a separate wait and must complete before `TryBegin`.
+Each pending stage is bounded to 10 s and holds neither the device gate
+nor display gate. Cancellation removes only the exact pending reservation
+and is safe against late signals. Final revalidation of the original
+session/device/image/fence occurs before native acquire. A malicious early
+guest signal cannot authorize a concurrent GPU write.
+
+Native image release publishes after real GPU copy/queue completion.
+Failed release retains the exclusive write; safe teardown cancels it
+without publication. The conservative epoch covers the full Vulkan
+acquisition, even if its optimal image does not write the backing until
 release-copy.
 
 Wayland accepts a read only after explicit-sync readiness and publication
@@ -93,10 +103,8 @@ are no longer the write arbitration authority.
 This is GPU producer/consumer arbitration, not a revocation mechanism for
 arbitrary guest CPU mmap writes. CPU mapper accesses still require the
 ordinary gralloc usage/synchronization contract; no protection against
-concurrent raw writable CPU mappings is claimed. Native code outside the
-participating API cannot be asserted compliant. This intermediate commit
-keeps the old standalone PRIME/legacy import mode for the previous baseline:
-unmanaged producers do not promise write exclusion. Once a backing chooses
-managed mode a nonparticipating direct import is rejected. The separate
-upcoming Venus removal will remove the legacy provider/selection path;
-Host GL should use the managed import API above, not an independent allocator.
+concurrent raw writable CPU mappings is claimed. All emulator-owned native GPU producer imports use this epoch contract.
+The independent native import is the only producer API. Host GL must
+reserve/begin before writing, publish only after native queue retirement,
+and keep the import lease until native teardown. It must not invent an
+independent allocator or bypass backing epochs.

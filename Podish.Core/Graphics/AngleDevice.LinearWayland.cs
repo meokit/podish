@@ -100,7 +100,7 @@ internal sealed partial class AngleDevice
             if (!imports.TryGetValue(file, out var import))
             {
                 if (imports.Count >= 3) return -0x3003;
-                var lease = SharedGpuPrime.AcquireDirect(file, size, _angle.LinearCopyAlignment, participateInEpochs: true);
+                var lease = SharedGpuPrime.AcquireDirect(file, size, _angle.LinearCopyAlignment);
                 if (lease == null) return -0x300C;
                 nint native = _angle.ImportDrawLinear(lease);
                 if (native == 0)

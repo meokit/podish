@@ -37,7 +37,7 @@ inline bool ArmNativeMemory(const void* host, uint64_t address) {
     return ArmNativeScalars && FiberArmNativePairs && ((reinterpret_cast<uintptr_t>(host) - address) & 15) == 0;
 }
 
-// A single guest CPU can still race a native host thread (for example Venus).
+// A single guest CPU can still race a native host GPU worker.
 inline bool ArmNativeAtomicMemory(const void* host, uint64_t address, size_t size) {
 #if FIBERCPU_AARCH64_SMP
     return ArmNativeMemory(host, address);

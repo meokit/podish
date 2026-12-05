@@ -48,7 +48,7 @@ public sealed class PodishRunSpec
     public bool UseGuestKmsLibraries { get; init; }
     public bool AndroidBinder { get; init; }
     internal Action<KernelRuntime, KernelScheduler, UTSNamespace?, int>? ConfigureVirtualDaemons { get; init; }
-    public string? VenusRendererPath { get; init; }
+    public string? CompositorLibraryPath { get; init; }
     public int FbdevWidth { get; init; } = 640;
     public int FbdevHeight { get; init; } = 480;
     public long? MemoryQuotaBytes { get; init; }
@@ -545,7 +545,7 @@ public sealed class PodishContext : IDisposable
             KmsDrm = spec.KmsDrm,
             UseGuestKmsLibraries = spec.UseGuestKmsLibraries,
             AndroidBinder = spec.AndroidBinder,
-            VenusRendererPath = spec.VenusRendererPath,
+            CompositorLibraryPath = spec.CompositorLibraryPath,
             FbdevWidth = spec.FbdevWidth,
             FbdevHeight = spec.FbdevHeight,
             MemoryQuotaBytes = spec.MemoryQuotaBytes,
@@ -668,7 +668,7 @@ public sealed class PodishContext : IDisposable
             EnableKmsDrm = effectiveSpec.KmsDrm,
             UseGuestKmsLibraries = effectiveSpec.UseGuestKmsLibraries,
             EnableAndroidBinder = effectiveSpec.AndroidBinder,
-            VenusRendererPath = effectiveSpec.VenusRendererPath,
+            EnableSharedGpuBacking = effectiveSpec.CompositorLibraryPath != null,
             Framebuffer = effectiveSpec.Fbdev ? new FramebufferDevice(effectiveSpec.FbdevWidth, effectiveSpec.FbdevHeight) : null,
             TerminalRows = effectiveSpec.TerminalRows,
             TerminalCols = effectiveSpec.TerminalCols,

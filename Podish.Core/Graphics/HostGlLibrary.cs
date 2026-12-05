@@ -179,7 +179,7 @@ internal sealed unsafe class HostGlLibrary
                 var initializeDirect = (delegate* unmanaged[Cdecl]<nint, nint>)Egl("podish_zink_initialize_direct");
                 Display = initializeDirect(resolver);
                 if (Display == 0)
-                    throw new InvalidOperationException("Direct Host Zink could not acquire an EGL display (driver unavailable or legacy VirGL owns it).");
+                    throw new InvalidOperationException("Direct Host Zink could not acquire an EGL display (driver unavailable or display lease already active).");
                 if (_copyDrawLinear != null)
                     LinearCopyAlignment = ((delegate* unmanaged[Cdecl]<ulong>)Egl("podish_zink_linear_alignment"))();
             }

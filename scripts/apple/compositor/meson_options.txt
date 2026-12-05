@@ -1,0 +1,5 @@
+option('apple_platform', type: 'combo', choices: ['macosx', 'iphoneos'])
+option('vulkan_headers', type: 'string')
+option('kosmickrisp_library', type: 'string')
+option('diligent_source', type: 'string')
+option('diligent_archive', type: 'string')

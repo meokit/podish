@@ -1,5 +1,10 @@
 # Generated Android HAL experiment
 
+> Historical milestone record. Previous transport/fallback comparisons are
+> evidence from that stage, not current options. Current configuration and
+> removal status: [host Vulkan and compositor](host-vulkan-apple.md) and
+> [Android WSI](direct-vulkan-android-wsi.md).
+
 The existing ordinary Vulkan token bridge and Venus default remain unchanged.
 This is an opt-in HAL personality following [the HAL design](direct-vulkan-hal-design.md).
 

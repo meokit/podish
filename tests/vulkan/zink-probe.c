@@ -232,11 +232,11 @@ static void check_gl43(const struct gl_api* gl) {
 }
 
 int main(int argc, char** argv) {
-    const bool gles = argc == 2 && strcmp(argv[1], "--gles") == 0;
-    const bool virgl = argc == 2 && strcmp(argv[1], "--virgl") == 0;
+    const bool gles = argc == 2 && (strcmp(argv[1], "--gles") == 0 || strcmp(argv[1], "--angle") == 0);
+    const bool angle = argc == 2 && strcmp(argv[1], "--angle") == 0;
     const bool gl43 = argc == 2 && strcmp(argv[1], "--gl43") == 0;
-    if (argc != 1 && !gles && !virgl && !gl43) {
-        fprintf(stderr, "Usage: %s [--gles|--virgl|--gl43]\n", argv[0]);
+    if (argc != 1 && !gles && !gl43) {
+        fprintf(stderr, "Usage: %s [--gles|--angle|--gl43]\n", argv[0]);
         return 2;
     }
 
@@ -303,23 +303,12 @@ int main(int argc, char** argv) {
     const char* version = (const char*)gl.get_string(GL_VERSION);
     const char* api = gles ? "OpenGL ES" : "OpenGL";
     printf("%s renderer %s / version %s\n", api, renderer ? renderer : "unknown", version ? version : "unknown");
-    const char* vulkan = getenv("PODISH_VULKAN");
-    bool expect_zink = !gles || (vulkan && strcmp(vulkan, "1") == 0);
-    if (virgl) {
-        PFNEGLGETDISPLAYDRIVERNAMEPROC get_driver_name =
-            (PFNEGLGETDISPLAYDRIVERNAMEPROC)eglGetProcAddress("eglGetDisplayDriverName");
-        const char* driver = get_driver_name ? get_driver_name(egl) : NULL;
-        printf("EGL driver %s\n", driver ? driver : "unknown");
-        require(driver && strcmp(driver, "virtio_gpu") == 0 && renderer && strstr(renderer, "zink") &&
-                    !strstr(renderer, "Venus") && !strstr(renderer, "llvmpipe"),
-                "GL is not using VirGL through host Zink");
-    } else if (expect_zink) {
-        require(renderer && strstr(renderer, "zink") && strstr(renderer, "Venus") && !strstr(renderer, "llvmpipe"),
-                "GL is not using Zink over a Venus GPU");
-    } else {
+    if (angle)
         require(renderer && strstr(renderer, "ANGLE") && strstr(renderer, "Metal"),
                 "OpenGL ES is not using ANGLE Metal");
-    }
+    else
+        require(renderer && strstr(renderer, "zink") && !strstr(renderer, "llvmpipe"),
+                "GL is not using hardware Host Zink");
 
     const char es_prefix[] = "OpenGL ES ";
     if (gles) {
@@ -349,10 +338,7 @@ int main(int argc, char** argv) {
         wl_callback_destroy(callback);
         require(!window.closed, "Wayland compositor closed the probe window");
     }
-    printf("%s rendered and presented %u changing %s frames over Wayland\n",
-           virgl         ? "VirGL over host Zink"
-           : expect_zink ? "Zink"
-                         : "ANGLE Metal",
+    printf("%s rendered and presented %u changing %s frames over Wayland\n", angle ? "ANGLE Metal" : "Host Zink",
            frame_count, api);
 
     eglMakeCurrent(egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

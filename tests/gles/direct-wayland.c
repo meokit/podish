@@ -121,6 +121,12 @@ static int find_new_slot(uint64_t before) {
 }
 
 int main(void) {
+    /* GL-only container: the common allocator is present, not old transport
+     * devices or an independently selected guest Vulkan driver. */
+    CHECK(access("/dev/podish-gpu", F_OK) == 0);
+    CHECK(access("/dev/dri/renderD129", F_OK) != 0);
+    CHECK(access("/dev/podish-vulkan", F_OK) != 0);
+    CHECK(access("/dev/podish-vulkan-direct", F_OK) != 0);
     struct wl_display* display = wl_display_connect(NULL);
     CHECK(display);
     struct wl_registry* registry = wl_display_get_registry(display);

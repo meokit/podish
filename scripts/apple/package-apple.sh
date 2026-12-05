@@ -28,7 +28,7 @@ case "${BACKEND}:${HOST_ZINK}" in
 esac
 DIST_DIR="${PODISH_DIST_DIR:-${REPO_ROOT}/dist/apple}/${VARIANT}"
 DERIVED_DATA="${DIST_DIR}/_derived"
-VENUS_DIR="${PODISH_VENUS_DIR:-${REPO_ROOT}/PodishApp/artifacts/venus/${VARIANT}}"
+VULKAN_ARTIFACTS_DIR="${PODISH_VULKAN_ARTIFACTS_DIR:-${REPO_ROOT}/PodishApp/artifacts/vulkan/${VARIANT}}"
 HOST_ZINK_DIR="${PODISH_HOST_ZINK_DIR:-${REPO_ROOT}/PodishApp/artifacts/host-zink}"
 ANGLE_DIR="${PODISH_ANGLE_XCFRAMEWORK_DIR:-${REPO_ROOT}/PodishApp/artifacts/angle}"
 NATIVE_DIR="${REPO_ROOT}/PodishApp/artifacts/podish-native/${BACKEND}"
@@ -60,10 +60,10 @@ fi
 
 if [[ "${FULL_BUILD}" -eq 1 ]]; then
     if [[ "${BACKEND}" == vulkan ]]; then
-        echo "=== Building Apple Venus Vulkan renderer ==="
-        PODISH_VENUS_DIR="${VENUS_DIR}" bash "${SCRIPT_DIR}/prepare-venus.sh" "${APPLE_PLATFORMS[@]}"
+        echo "=== Building Apple host Vulkan driver and GPU compositor ==="
+        PODISH_VULKAN_ARTIFACTS_DIR="${VULKAN_ARTIFACTS_DIR}" bash "${SCRIPT_DIR}/prepare-compositor.sh" "${APPLE_PLATFORMS[@]}"
         if [[ "${HOST_ZINK}" == 1 ]]; then
-            PODISH_VENUS_DIR="${VENUS_DIR}" PODISH_HOST_ZINK_DIR="${HOST_ZINK_DIR}" \
+            PODISH_VULKAN_ARTIFACTS_DIR="${VULKAN_ARTIFACTS_DIR}" PODISH_HOST_ZINK_DIR="${HOST_ZINK_DIR}" \
                 bash "${SCRIPT_DIR}/prepare-host-zink.sh" "${APPLE_PLATFORMS[@]}"
         fi
     else
@@ -100,13 +100,13 @@ done
 BUILD_SETTINGS=("PODISH_GRAPHICS_BACKEND=${BACKEND}" "PODISH_ROOTFS_STORE_DIR=$(cd "${ROOTFS_DIR}" && pwd)")
 if [[ "${BACKEND}" == vulkan ]]; then
     for platform in "${APPLE_PLATFORMS[@]}"; do
-        if [[ ! -f "${VENUS_DIR}/${platform}/PodishVenus.framework/PodishVenus" ||
-              ! -f "${VENUS_DIR}/${platform}/PodishKosmicKrisp.framework/PodishKosmicKrisp" ]]; then
-            echo "error: missing Venus or KosmicKrisp framework for ${platform}. Run with --full." >&2
+        if [[ ! -f "${VULKAN_ARTIFACTS_DIR}/${platform}/PodishCompositor.framework/PodishCompositor" ||
+              ! -f "${VULKAN_ARTIFACTS_DIR}/${platform}/PodishKosmicKrisp.framework/PodishKosmicKrisp" ]]; then
+            echo "error: missing compositor or KosmicKrisp framework for ${platform}. Run with --full." >&2
             exit 1
         fi
     done
-    BUILD_SETTINGS+=("PODISH_VENUS_DIR=$(cd "${VENUS_DIR}" && pwd)")
+    BUILD_SETTINGS+=("PODISH_VULKAN_ARTIFACTS_DIR=$(cd "${VULKAN_ARTIFACTS_DIR}" && pwd)")
     if [[ "${HOST_ZINK}" == 1 ]]; then
         for platform in "${APPLE_PLATFORMS[@]}"; do
             if [[ ! -f "${HOST_ZINK_DIR}/${platform}/PodishHostZink.framework/PodishHostZink" ]]; then
@@ -136,25 +136,30 @@ verify_app_graphics() {
         resources="${bundle_root}/Resources"
     fi
     dependencies="$(otool -L "${executable}")"
+    # Reusing Xcode output must not accidentally retain the removed framework.
+    if [[ -e "${frameworks}/PodishVenus.framework" || "${dependencies}" == *PodishVenus.framework* ]]; then
+        echo "error: retired guest GPU framework is still present in ${app}" >&2
+        return 1
+    fi
     if [[ "${BACKEND}" == vulkan ]]; then
-        local venus="${frameworks}/PodishVenus.framework/PodishVenus"
+        local compositor="${frameworks}/PodishCompositor.framework/PodishCompositor"
         local kosmickrisp="${frameworks}/PodishKosmicKrisp.framework/PodishKosmicKrisp"
-        if [[ ! -f "${venus}" || ! -f "${kosmickrisp}" ||
+        if [[ ! -f "${compositor}" || ! -f "${kosmickrisp}" ||
               -e "${frameworks}/libEGL.framework" || -e "${frameworks}/libGLESv2.framework" ||
               -e "${resources}/PodishGlesGuest" || "${dependencies}" == *libEGL.framework* ||
               "${dependencies}" == *libGLESv2.framework* ]]; then
-            echo "error: expected a Venus-only app bundle at ${app}" >&2
+            echo "error: expected a Vulkan compositor app bundle at ${app}" >&2
             return 1
         fi
-        if [[ "$(otool -L "${venus}")" != *@rpath/PodishKosmicKrisp.framework/* ]]; then
-            echo "error: PodishVenus in ${app} must load the packaged KosmicKrisp driver." >&2
+        if [[ "$(otool -L "${compositor}")" != *@rpath/PodishKosmicKrisp.framework/* ]]; then
+            echo "error: PodishCompositor in ${app} must load the packaged KosmicKrisp driver." >&2
             return 1
         fi
         if [[ "${HOST_ZINK}" == 1 && ! -f "${frameworks}/PodishHostZink.framework/PodishHostZink" ]]; then
             echo "error: expected the Host Zink framework in ${app}" >&2
             return 1
         fi
-    elif [[ -e "${frameworks}/PodishVenus.framework" || "${dependencies}" == *PodishVenus.framework* ||
+    elif [[ -e "${frameworks}/PodishCompositor.framework" || "${dependencies}" == *PodishCompositor.framework* ||
              -e "${frameworks}/PodishKosmicKrisp.framework" || "${dependencies}" == *PodishKosmicKrisp.framework* ||
              ! -f "${frameworks}/libEGL.framework/libEGL" || ! -f "${frameworks}/libGLESv2.framework/libGLESv2" ||
              ! -f "${resources}/PodishGlesGuest/libEGL.so.1" ]]; then

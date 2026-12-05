@@ -22,15 +22,6 @@ PODISH_ZINK_EXPORT int podish_zink_destroy_draw_linear(void* imported);
 PODISH_ZINK_EXPORT int podish_zink_copy_draw_linear(void* imported, uint32_t width, uint32_t height, uint32_t pitch,
                                                     uint32_t* format);
 
-/* Lifecycle calls are serialized by the VirGL renderer worker. */
-PODISH_ZINK_EXPORT int podish_zink_initialize(void* vk_get_instance_proc_addr);
-PODISH_ZINK_EXPORT void podish_zink_shutdown(void);
-PODISH_ZINK_EXPORT void* podish_zink_create_context(bool shared, int major, int minor, bool compatibility);
-PODISH_ZINK_EXPORT void podish_zink_destroy_context(void* context);
-PODISH_ZINK_EXPORT int podish_zink_make_current(void* context);
-PODISH_ZINK_EXPORT void* podish_zink_get_proc_address(const char* name);
-PODISH_ZINK_EXPORT void* podish_zink_get_egl_display(void);
-
 /* Borrowed MTLTexture while the shared GL texture remains alive. */
 PODISH_ZINK_EXPORT void* podish_zink_export_texture(uint32_t texture);
 

@@ -46,7 +46,6 @@ echo "Building i386 Debian Trixie + LXQt + podish-launcher (${BACKEND}) inside $
     --platform linux/386 \
     --name "${CTR_NAME}" \
     -v "${LAUNCHER_SRC}:/src/podish-launcher:ro" \
-    -v "${REPO_ROOT}/tests/vulkan:/src/vulkan-tests:ro" \
     -e DEBIAN_FRONTEND=noninteractive \
     -e PODISH_GRAPHICS_BACKEND="${BACKEND}" \
     "${DEBIAN_IMAGE}" \
@@ -54,7 +53,7 @@ echo "Building i386 Debian Trixie + LXQt + podish-launcher (${BACKEND}) inside $
 apt-get update
 
 if [[ "$PODISH_GRAPHICS_BACKEND" == vulkan ]]; then
-    renderer_packages=(libvulkan1)
+    renderer_packages=(libvulkan1 libegl-mesa0 libgl1-mesa-dri)
 else
     renderer_packages=(libgl4es0)
 fi
@@ -135,26 +134,6 @@ build_packages=(
     pkg-config \
     qt6-base-dev
 )
-if [[ "$PODISH_GRAPHICS_BACKEND" == vulkan ]]; then
-    build_packages+=(
-        meson \
-        bison \
-        flex \
-        patch \
-        python3-mako \
-        python3-packaging \
-        python3-yaml \
-        libdrm-dev \
-        libexpat1-dev \
-        libglvnd-dev \
-        libvulkan-dev \
-        libwayland-dev \
-        libwayland-egl-backend-dev \
-        libzstd-dev \
-        zlib1g-dev \
-        wayland-protocols
-    )
-fi
 apt-get install -y --no-install-recommends "${build_packages[@]}"
 
 cmake -S /src/podish-launcher -B /tmp/build-launcher -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -164,11 +143,7 @@ cmake --build /tmp/build-launcher
 cmake --install /tmp/build-launcher --strip
 install -d /usr/local/libexec
 printf "%s\n" "$PODISH_GRAPHICS_BACKEND" > /usr/local/libexec/podish-graphics-backend
-if [[ "$PODISH_GRAPHICS_BACKEND" == vulkan ]]; then
-    bash /src/podish-launcher/build-mesa.sh
-    bash /src/vulkan-tests/build.sh /usr/local/bin
-    install -Dm644 /src/podish-launcher/podish-vulkan-env /usr/local/libexec/podish-vulkan-env
-else
+if [[ "$PODISH_GRAPHICS_BACKEND" == gles ]]; then
     install -d /run/podish-gles
 fi
 install -Dm755 /src/podish-launcher/podish-desktop-session /usr/local/bin/podish-desktop-session
@@ -228,18 +203,13 @@ rm -rf \
 file /usr/local/bin/podish-launcher
 ldd /usr/local/bin/podish-launcher
 if [[ "$PODISH_GRAPHICS_BACKEND" == vulkan ]]; then
-    test -r /usr/local/lib/podish-zink/share/vulkan/icd.d/virtio_icd.json
-    test -r /usr/local/lib/podish-zink/share/glvnd/egl_vendor.d/50_podish_zink.json
+    test -r /usr/lib/i386-linux-gnu/libEGL_mesa.so.0
     test ! -e /usr/local/lib/podish-gl4es-sdl-shim.so
     test ! -e /usr/lib/i386-linux-gnu/gl4es
     test ! -e /run/podish-gles
 else
     test -r /usr/local/lib/podish-gl4es-sdl-shim.so
     test -r /usr/lib/i386-linux-gnu/gl4es/libGL.so.1
-    test ! -e /usr/local/lib/podish-zink
-    test ! -e /usr/local/libexec/podish-vulkan-env
-    test ! -e /usr/lib/i386-linux-gnu/libvulkan_virtio.so
-    ! compgen -G "/usr/share/vulkan/icd.d/virtio_icd*.json"
 fi
 '
 

@@ -1,56 +1,40 @@
-"""Exercise real framework ownership in one process, without a guest."""
-import ctypes
+"""Exercise exclusive native EGL ownership and desktop GL without a guest."""
+import ctypes as C
 import sys
 
-zink = ctypes.CDLL(sys.argv[1])
-vk = ctypes.CDLL(sys.argv[2])
-resolver = ctypes.cast(getattr(vk, "vkGetInstanceProcAddr", None)
-                       or vk.vk_icdGetInstanceProcAddr, ctypes.c_void_p)
+zink, vk = C.CDLL(sys.argv[1]), C.CDLL(sys.argv[2])
+ptr, i, u = C.c_void_p, C.c_int, C.c_uint
+resolver = C.cast(getattr(vk, "vkGetInstanceProcAddr", None)
+                  or vk.vk_icdGetInstanceProcAddr, ptr)
 
 def bind(name, result, *args):
     fn = getattr(zink, name)
     fn.restype, fn.argtypes = result, args
     return fn
 
-ptr = ctypes.c_void_p
 direct = bind("podish_zink_initialize_direct", ptr, ptr)
-release_direct = bind("podish_zink_shutdown_direct", None)
-legacy = bind("podish_zink_initialize", ctypes.c_int, ptr)
-release_legacy = bind("podish_zink_shutdown", None)
-current = bind("podish_zink_get_egl_display", ptr)
-create = bind("podish_zink_create_context", ptr, ctypes.c_bool, ctypes.c_int,
-              ctypes.c_int, ctypes.c_bool)
-destroy = bind("podish_zink_destroy_context", None, ptr)
-make_current = bind("podish_zink_make_current", ctypes.c_int, ptr)
-get_proc = bind("podish_zink_get_proc_address", ptr, ctypes.c_char_p)
-
+release = bind("podish_zink_shutdown_direct", None)
 display = direct(resolver)
-assert display and current() == display
-assert not direct(resolver)
-assert legacy(resolver) == -1
-release_legacy()
-assert current() == display
-release_direct()
-assert not current()
-
-assert legacy(resolver) == 0
-display = current()
-assert display
-assert not direct(resolver)
-release_direct()
-assert current() == display
-context = create(False, 2, 1, True)
-assert context and make_current(context) == 0
-get_string = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_uint)(get_proc(b"glGetString"))
-version = get_string(0x1F02)
+assert display and not direct(resolver)
+assert bind("eglBindAPI", u, u)(0x30a2)
+config, count = ptr(), i()
+attrs = (i * 11)(0x3033, 1, 0x3040, 8, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038)
+assert bind("eglChooseConfig", u, ptr, ptr, ptr, i, ptr)(
+    display, attrs, C.byref(config), 1, C.byref(count)) and count.value
+context = bind("eglCreateContext", ptr, ptr, ptr, ptr, ptr)(
+    display, config, None, (i * 5)(0x3098, 2, 0x30fb, 1, 0x3038))
+surface = bind("eglCreatePbufferSurface", ptr, ptr, ptr, ptr)(
+    display, config, (i * 5)(0x3057, 1, 0x3056, 1, 0x3038))
+make = bind("eglMakeCurrent", u, ptr, ptr, ptr, ptr)
+assert context and surface and make(display, surface, surface, context)
+get_proc = bind("eglGetProcAddress", ptr, C.c_char_p)
+version = C.CFUNCTYPE(C.c_char_p, u)(get_proc(b"glGetString"))(0x1f02)
 assert version and not version.startswith(b"OpenGL ES"), version
-print("Legacy desktop GL:", version.decode())
-assert make_current(None) == 0
-destroy(context)
-release_legacy()
-assert not current()
-
+print("Native desktop GL:", version.decode())
+assert make(display, None, None, None)
+assert bind("eglDestroySurface", u, ptr, ptr)(display, surface)
+assert bind("eglDestroyContext", u, ptr, ptr)(display, context)
+release()
 assert direct(resolver)
-release_direct()
-assert not current()
-print("PASS: exclusive direct EGL / legacy VirGL display lease and reacquisition")
+release()
+print("PASS: exclusive direct EGL display lease and reacquisition")

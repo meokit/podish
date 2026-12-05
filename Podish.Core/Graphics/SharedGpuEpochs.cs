@@ -2,14 +2,11 @@ using Fiberish.Core;
 
 namespace Podish.Core.Graphics;
 
-/// <summary>Per-backing arbitration. Only participating producers promise GPU completion.
-/// Legacy producers remain outside the write protocol; their display readers are
-/// nevertheless counted so a subsequent participating import cannot race them.</summary>
+/// <summary>Per-backing arbitration for native GPU producers and display consumers.</summary>
 internal sealed class SharedGpuEpochs
 {
     private readonly object _gate = new();
     private ulong _published, _sequence;
-    private bool _managed;
     private int _readers;
     private WriteEpoch? _writer;
 
@@ -18,7 +15,7 @@ internal sealed class SharedGpuEpochs
     internal ulong? SnapshotPublished()
     {
         lock (_gate)
-            return _writer != null || (_managed && _published == 0) ? null : _published;
+            return _writer != null || _published == 0 ? null : _published;
     }
 
     internal bool TryRead(ulong ticket, out ConsumerLease? reader)
@@ -26,21 +23,9 @@ internal sealed class SharedGpuEpochs
         lock (_gate)
         {
             reader = null;
-            if (_writer != null || ticket != _published || (_managed && ticket == 0)) return false;
-            _readers++;
+            if (_writer != null || ticket != _published || ticket == 0) return false;
             reader = new ConsumerLease(this);
-            return true;
-        }
-    }
-
-    // Called once under the backing's exclusive producer import claim.
-    // A legacy producer must not enter a backing that has opted in.
-    internal bool SelectProducerMode(bool managed)
-    {
-        lock (_gate)
-        {
-            if (!managed) return !_managed;
-            _managed = true;
+            _readers = checked(_readers + 1);
             return true;
         }
     }
@@ -52,7 +37,6 @@ internal sealed class SharedGpuEpochs
         lock (_gate)
         {
             if (_writer != null) return null;
-            if (!_managed) return null;
             return _writer = new WriteEpoch(this, new VirtualGpuFence(scheduler, signaled: _readers == 0));
         }
     }
@@ -68,8 +52,9 @@ internal sealed class SharedGpuEpochs
             lock (owner._gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                var fork = new ConsumerLease(owner);
                 owner._readers = checked(owner._readers + 1);
-                return new ConsumerLease(owner);
+                return fork;
             }
         }
 

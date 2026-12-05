@@ -12,22 +12,14 @@ void podish_mesa_zink_set_vk_get_instance_proc_addr(PFN_vkGetInstanceProcAddr ge
 void* podish_mesa_zink_export_resource(struct pipe_resource* resource);
 struct pipe_resource* podish_mesa_current_texture_resource(uint32_t texture);
 
-struct podish_zink_context {
-    EGLContext context;
-    EGLSurface surface;
-};
-
 static EGLDisplay display;
-static EGLConfig config;
-static struct podish_zink_context* primary;
-/* The injected Vulkan resolver and Mesa EGL display are process-global.
- * Direct EGL and the legacy VirGL worker must not own them simultaneously. */
+/* Exclusive process-global native EGL display and injected Vulkan resolver. */
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static bool direct_owner;
 static PFN_vkGetInstanceProcAddr vk_provider;
 
 /* An ICD resolver lacks loader-owned layer enumeration. Match the existing
- * Apple Venus loader shim: direct ICD use has no enabled layers. */
+ * Apple compositor loader shim: direct ICD use has no enabled layers. */
 static VKAPI_ATTR VkResult VKAPI_CALL no_instance_layers(uint32_t* count, VkLayerProperties* properties) {
     (void)properties;
     *count = 0;
@@ -85,120 +77,6 @@ void podish_zink_shutdown_direct(void) {
         vk_provider = NULL;
     }
     pthread_mutex_unlock(&lifecycle);
-}
-
-int podish_zink_initialize(void* vk_get_instance_proc_addr) {
-    pthread_mutex_lock(&lifecycle);
-    if (display != EGL_NO_DISPLAY) {
-        int result = direct_owner ? -1 : 0;
-        pthread_mutex_unlock(&lifecycle);
-        return result;
-    }
-    EGLDisplay candidate = open_display(vk_get_instance_proc_addr);
-    if (candidate == EGL_NO_DISPLAY) {
-        pthread_mutex_unlock(&lifecycle);
-        return -1;
-    }
-
-    const EGLint visual[] = {EGL_SURFACE_TYPE,
-                             EGL_PBUFFER_BIT,
-                             EGL_RENDERABLE_TYPE,
-                             EGL_OPENGL_BIT,
-                             EGL_RED_SIZE,
-                             8,
-                             EGL_GREEN_SIZE,
-                             8,
-                             EGL_BLUE_SIZE,
-                             8,
-                             EGL_NONE};
-    EGLint count = 0;
-    if (!eglBindAPI(EGL_OPENGL_API) || !eglChooseConfig(candidate, visual, &config, 1, &count) || count != 1) {
-        eglTerminate(candidate);
-        podish_mesa_zink_set_vk_get_instance_proc_addr(NULL);
-        vk_provider = NULL;
-        pthread_mutex_unlock(&lifecycle);
-        return -1;
-    }
-    display = candidate;
-    pthread_mutex_unlock(&lifecycle);
-    return 0;
-}
-
-void podish_zink_shutdown(void) {
-    pthread_mutex_lock(&lifecycle);
-    if (display == EGL_NO_DISPLAY || direct_owner) {
-        pthread_mutex_unlock(&lifecycle);
-        return;
-    }
-    eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglTerminate(display);
-    display = EGL_NO_DISPLAY;
-    config = NULL;
-    primary = NULL;
-    podish_mesa_zink_set_vk_get_instance_proc_addr(NULL);
-    vk_provider = NULL;
-    pthread_mutex_unlock(&lifecycle);
-}
-
-void* podish_zink_create_context(bool shared, int major, int minor, bool compatibility) {
-    if (display == EGL_NO_DISPLAY || !eglBindAPI(EGL_OPENGL_API))
-        return NULL;
-    EGLint attributes[] = {EGL_CONTEXT_MAJOR_VERSION,
-                           major,
-                           EGL_CONTEXT_MINOR_VERSION,
-                           minor,
-                           EGL_CONTEXT_OPENGL_PROFILE_MASK,
-                           compatibility ? EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT
-                                         : EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-                           EGL_NONE};
-    if (major < 3 || (major == 3 && minor < 2))
-        attributes[4] = EGL_NONE;
-
-    struct podish_zink_context* context = calloc(1, sizeof(*context));
-    if (!context)
-        return NULL;
-    EGLContext share = shared && primary ? primary->context : EGL_NO_CONTEXT;
-    context->context = eglCreateContext(display, config, share, attributes);
-    if (context->context != EGL_NO_CONTEXT) {
-        EGLint pbuffer[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
-        context->surface = eglCreatePbufferSurface(display, config, pbuffer);
-        if (context->surface != EGL_NO_SURFACE) {
-            if (!primary)
-                primary = context;
-            return context;
-        }
-        eglDestroyContext(display, context->context);
-    }
-    free(context);
-    return NULL;
-}
-
-void podish_zink_destroy_context(void* opaque) {
-    struct podish_zink_context* context = opaque;
-    if (!context)
-        return;
-    if (primary == context)
-        primary = NULL;
-    if (eglGetCurrentContext() == context->context)
-        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglDestroySurface(display, context->surface);
-    eglDestroyContext(display, context->context);
-    free(context);
-}
-
-int podish_zink_make_current(void* opaque) {
-    struct podish_zink_context* context = opaque;
-    EGLContext egl_context = context ? context->context : EGL_NO_CONTEXT;
-    EGLSurface surface = context ? context->surface : EGL_NO_SURFACE;
-    return eglMakeCurrent(display, surface, surface, egl_context) ? 0 : -1;
-}
-
-void* podish_zink_get_proc_address(const char* name) {
-    return name ? (void*)eglGetProcAddress(name) : NULL;
-}
-
-void* podish_zink_get_egl_display(void) {
-    return display;
 }
 
 void* podish_zink_export_texture(uint32_t texture) {

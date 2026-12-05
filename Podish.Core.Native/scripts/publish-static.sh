@@ -81,7 +81,7 @@ build_library_for_rid() {
   local headers_dir="$rid_out/include"
   local static_out="$rid_out/libPodishCore.a"
   local fibercpu_static="$ROOT_DIR/Fiberish.X86/build_native/$rid/libfibercpu.a"
-  local native_dir sdk_dir assets_file
+  local native_dir sdk_dir assets_file native_aot_archive
   local -a merge_inputs
   local archive
   local netstack_target netstack_static
@@ -108,8 +108,12 @@ build_library_for_rid() {
   cp "$ROOT_DIR/Podish.Core.Native/podish.h" "$headers_dir/podish.h"
   cp "$native_dir/libbootstrapperdll.o" "$rid_out/podish_bootstrapper.o"
 
-  if [ ! -f "$rid_out/podishcore.a" ]; then
-    echo "error: missing podishcore.a for RID '$rid'." >&2
+  native_aot_archive="$rid_out/libpodishcore.a"
+  if [ ! -f "$native_aot_archive" ]; then
+    native_aot_archive="$rid_out/podishcore.a"
+  fi
+  if [ ! -f "$native_aot_archive" ]; then
+    echo "error: missing native AOT archive for RID '$rid'." >&2
     exit 1
   fi
   if [ ! -f "$fibercpu_static" ]; then
@@ -122,7 +126,7 @@ build_library_for_rid() {
   fi
 
   sdk_dir="$native_dir/../sdk"
-  merge_inputs=("$rid_out/podishcore.a" "$fibercpu_static" "$netstack_static")
+  merge_inputs=("$native_aot_archive" "$fibercpu_static" "$netstack_static")
   for archive in "$native_dir"/*.a "$sdk_dir"/*.a; do
     if [[ -f "$archive" ]]; then
       merge_inputs+=("$archive")

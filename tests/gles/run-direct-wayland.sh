@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Real guest Wayland loader and GPU compositor, no Venus guest protocol.
+# Real guest Wayland loader and GPU compositor, independent shared backing.
 set -euo pipefail
 if [[ $# != 5 ]]; then
-    echo "Usage: $0 CLI_DLL I386_GLIBC_ROOTFS ZINK_FRAMEWORK VULKAN_DRIVER VENUS_COMPOSITOR" >&2
+    echo "Usage: $0 CLI_DLL I386_GLIBC_ROOTFS ZINK_FRAMEWORK VULKAN_DRIVER COMPOSITOR_FRAMEWORK" >&2
     exit 2
 fi
 cli=$1; root=$2; zink=$3; driver=$4; compositor=$5
@@ -20,16 +20,16 @@ cc=("${ZIG:-zig}" cc -target x86-linux-gnu.2.11 -O2 -Wall -Wextra -Werror)
     -L"$glue" -L"$root/usr/lib/i386-linux-gnu" -lEGL -lGLESv2 -lwayland-client -lwayland-egl -pthread \
     -o "$root/podish-direct-wayland-probe"
 export PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" PODISH_HOST_ZINK_VULKAN_LIBRARY="$driver"
-export PODISH_GLES_GUEST_DIR="$glue" PODISH_SHARED_GPU_BACKING=1 PODISH_VENUS_PROTOCOL=0
+export PODISH_GLES_GUEST_DIR="$glue" PODISH_SHARED_GPU=1
+unset PODISH_DIRECT_VULKAN_LIBRARY
 run=("${DOTNET:-dotnet}" "$cli" run --rm --network private --gles --wayland-server
-      --venus-renderer "$compositor" --log-level debug --rootfs "$root")
+      --compositor "$compositor" --log-level debug --rootfs "$root")
 "${run[@]}" --wayland-desktop-size 160x160 --log-file "$logs/probe-engine.log" \
     -e PODISH_EXPECT_RENDERER=zink -- /podish-direct-wayland-probe >"$logs/probe.log" 2>&1
 grep 'PASS: real Wayland GLES window' "$logs/probe.log"
 python3 - "$logs/probe-engine.log" <<'PY'
 import re, sys
 log = open(sys.argv[1]).read()
-assert "Venus guest protocol disabled" in log
 assert log.count("Host GL shared GPU transfer ") == 8
 assert log.count("Composited a Wayland GPU buffer") == 8
 assert "Could not import the GPU buffer" not in log

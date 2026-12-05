@@ -1,5 +1,10 @@
 # Native Vulkan offscreen graphics (experimental)
 
+> Historical milestone record. Previous transport/fallback comparisons are
+> evidence from that stage, not current options. Current configuration and
+> removal status: [host Vulkan and compositor](host-vulkan-apple.md) and
+> [Android WSI](direct-vulkan-android-wsi.md).
+
 This fourth stage builds on the [headless transfer slice](direct-vulkan-data-plane.md).
 It remains opt-in and does not implement an Android loader, HAL or WSI.
 
@@ -116,7 +121,7 @@ export PODISH_DIRECT_VULKAN_SPIRV_TOOLS_LIBRARY=/absolute/path/libSPIRV-Tools-sh
 The existing `scripts/apple/prepare-kosmickrisp.sh` build already builds
 and installs SPIRV-Tools at Khronos revision
 `ef96ed763b43b59b33b31b362f09a02b729fa1c9` (v2026.4), including its shared
-library under `${PODISH_VENUS_DIR}/_kosmickrisp-tools/lib` (or the configured
+library under `${PODISH_VULKAN_ARTIFACTS_DIR}/_kosmickrisp-tools/lib` (or the configured
 external toolchain). The bridge reuses that **host-native** artifact and
 checks the complete revision string via `spvSoftwareVersionDetailsString`
 before binding the C API. Other hosts may build the same pinned revision

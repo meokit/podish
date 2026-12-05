@@ -1,22 +1,3 @@
-diff --git a/gpu_config.sh b/gpu_config.sh
-index 092cf6b..427fde1 100755
---- a/gpu_config.sh
-+++ b/gpu_config.sh
-@@ -92,3 +92,3 @@ gpu_setup_guest() {
-     setprop ro.hardware.egl $egl
--    setprop ro.hardware.gralloc redroid
-+    gralloc=redroid
-     if [ "$(getprop ro.boot.podish_vulkan 0)" = "1" ] &&
-@@ -96,2 +96,5 @@ gpu_setup_guest() {
-         setprop ro.hardware.vulkan podish
-+        if [ -f /vendor/lib64/hw/gralloc.podish.so ]; then
-+            gralloc=podish
-+        fi
-     else
-@@ -99,2 +102,3 @@ gpu_setup_guest() {
-     fi
-+    setprop ro.hardware.gralloc "$gralloc"
- }
 diff --git a/gralloc-podish/Android.bp b/gralloc-podish/Android.bp
 new file mode 100644
 index 0000000..88f74d5
@@ -35,10 +16,10 @@ index 0000000..88f74d5
 +}
 diff --git a/gralloc-podish/gralloc.c b/gralloc-podish/gralloc.c
 new file mode 100644
-index 0000000..b0d2674
+index 0000000..36ef384
 --- /dev/null
 +++ b/gralloc-podish/gralloc.c
-@@ -0,0 +1,510 @@
+@@ -0,0 +1,448 @@
 +/* SPDX-License-Identifier: Apache-2.0 */
 +#include <errno.h>
 +#include <fcntl.h>
@@ -50,6 +31,7 @@ index 0000000..b0d2674
 +#include <sys/ioctl.h>
 +#include <sys/mman.h>
 +#include <sys/stat.h>
++#include <sys/system_properties.h>
 +#include <unistd.h>
 +
 +#include <android/log.h>
@@ -58,54 +40,7 @@ index 0000000..b0d2674
 +
 +#include "podish_buffer.h"
 +
-+#define DEVICE "/dev/podish-vulkan"
-+#define IOCTL_KIND 0xb7
-+
-+enum {
-+    PODISH_ABI_VERSION = 1,
-+    VENUS_CAPSET = 4,
-+    CONTEXT_PARAM_CAPSET = 1,
-+    PARAM_HOST_BLOB_ALIGNMENT = 9,
-+    BLOB_MEMORY_HOST3D = 2,
-+    BLOB_FLAG_MAPPABLE = 1,
-+};
-+
 +#define LOG_ERROR(...) __android_log_print(ANDROID_LOG_ERROR, "podish-gralloc", __VA_ARGS__)
-+
-+struct parameter {
-+    uint64_t key;
-+    uint64_t value;
-+};
-+
-+struct context_init {
-+    uint32_t count;
-+    uint32_t padding;
-+    uint64_t parameters;
-+};
-+
-+struct blob_create {
-+    uint32_t memory;
-+    uint32_t flags;
-+    uint32_t handle;
-+    uint32_t resource;
-+    uint64_t size;
-+    uint32_t padding;
-+    uint32_t command_size;
-+    uint64_t command;
-+    uint64_t id;
-+};
-+
-+struct prime_export {
-+    uint32_t handle;
-+    uint32_t flags;
-+    int32_t fd;
-+};
-+
-+#define IOCTL_VERSION _IOR(IOCTL_KIND, 0x00, uint32_t)
-+#define IOCTL_PRIME_EXPORT _IOWR(IOCTL_KIND, 0x2d, struct prime_export)
-+#define IOCTL_GET_PARAM _IOWR(IOCTL_KIND, 0x43, struct parameter)
-+#define IOCTL_CREATE_BLOB _IOWR(IOCTL_KIND, 0x4a, struct blob_create)
-+#define IOCTL_CONTEXT_INIT _IOWR(IOCTL_KIND, 0x4b, struct context_init)
 +
 +struct podish_device {
 +    alloc_device_t base;
@@ -169,10 +104,16 @@ index 0000000..b0d2674
 +    if (podish->device)
 +        return 0;
 +
++    // This HAL is selected only by the direct graphics profile.
++    char hardware[PROP_VALUE_MAX] = "";
++    __system_property_get("ro.hardware.vulkan", hardware);
++    if (strcmp(hardware, "podish-direct") != 0)
++        return -ENODEV;
++
 +    const VkApplicationInfo application = {
 +        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
 +        .pApplicationName = "Podish gralloc",
-+        .apiVersion = VK_API_VERSION_1_1,
++        .apiVersion = VK_API_VERSION_1_0,
 +    };
 +    const VkInstanceCreateInfo instance = {
 +        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -238,8 +179,7 @@ index 0000000..b0d2674
 +        .arrayLayers = 1,
 +        .samples = VK_SAMPLE_COUNT_1_BIT,
 +        .tiling = VK_IMAGE_TILING_LINEAR,
-+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
 +        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 +    };
 +    VkImage image;
@@ -258,62 +198,41 @@ index 0000000..b0d2674
 +    return 0;
 +}
 +
-+static int create_backing(VkDeviceSize size, int *allocation_size)
++static int create_shared_backing(VkDeviceSize size, int *allocation_size)
 +{
-+    int device = open(DEVICE, O_RDWR | O_CLOEXEC);
++    int device = open("/dev/podish-gpu", O_RDWR | O_CLOEXEC);
 +    if (device < 0)
 +        return -errno;
-+
++    uint32_t version = 0, alignment = 0;
 +    int result;
-+    uint32_t version;
-+    if (ioctl(device, IOCTL_VERSION, &version) < 0) {
++    if (ioctl(device, 0x8004b800UL, &version) < 0 ||
++        ioctl(device, 0x8004b802UL, &alignment) < 0) {
 +        result = -errno;
 +        goto finish;
 +    }
-+    if (version != PODISH_ABI_VERSION) {
-+        result = -EPROTONOSUPPORT;
-+        goto finish;
-+    }
-+
-+    uint32_t alignment;
-+    const struct parameter capset = {CONTEXT_PARAM_CAPSET, VENUS_CAPSET};
-+    const struct context_init context = {.count = 1, .parameters = (uintptr_t)&capset};
-+    const struct parameter query = {PARAM_HOST_BLOB_ALIGNMENT, (uintptr_t)&alignment};
-+    if (ioctl(device, IOCTL_CONTEXT_INIT, &context) < 0 ||
-+        ioctl(device, IOCTL_GET_PARAM, &query) < 0) {
-+        result = -errno;
-+        goto finish;
-+    }
-+
-+    if (!size || size > INT_MAX || !alignment || (alignment & (alignment - 1))) {
++    if (version != 1 || !alignment || (alignment & (alignment - 1)) ||
++        !size || size > INT_MAX) {
 +        result = -EINVAL;
 +        goto finish;
 +    }
-+    uint64_t padded_size = (size + alignment - 1) & ~((uint64_t)alignment - 1);
-+    if (padded_size > INT_MAX) {
++    struct {
++        uint64_t size;
++        uint32_t flags;
++        int32_t fd;
++    } allocation = {
++        .size = (size + alignment - 1) & ~((uint64_t)alignment - 1),
++        .fd = -1,
++    };
++    if (allocation.size > INT_MAX) {
 +        result = -EOVERFLOW;
 +        goto finish;
 +    }
-+
-+    /* A mappable HOST3D blob with id 0 requests independent shared backing. */
-+    struct blob_create blob = {
-+        .memory = BLOB_MEMORY_HOST3D,
-+        .flags = BLOB_FLAG_MAPPABLE,
-+        .size = padded_size,
-+    };
-+    if (ioctl(device, IOCTL_CREATE_BLOB, &blob) < 0) {
++    if (ioctl(device, 0xc010b801UL, &allocation) < 0) {
 +        result = -errno;
 +        goto finish;
 +    }
-+
-+    struct prime_export prime = {.handle = blob.handle, .flags = O_CLOEXEC | O_RDWR};
-+    if (ioctl(device, IOCTL_PRIME_EXPORT, &prime) < 0) {
-+        result = -errno;
-+        goto finish;
-+    }
-+
-+    *allocation_size = (int)padded_size;
-+    result = prime.fd;
++    *allocation_size = (int)allocation.size;
++    result = allocation.fd;
 +finish:
 +    close(device);
 +    return result;
@@ -342,7 +261,7 @@ index 0000000..b0d2674
 +        return -EINVAL;
 +
 +    int allocation_size;
-+    int fd = create_backing(size, &allocation_size);
++    int fd = create_shared_backing(size, &allocation_size);
 +    if (fd < 0) {
 +        LOG_ERROR("cannot allocate shared Vulkan buffer for %dx%d, error=%d", width, height, fd);
 +        return fd;
