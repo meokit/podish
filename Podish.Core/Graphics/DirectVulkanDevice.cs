@@ -12,7 +12,7 @@ namespace Podish.Core.Graphics;
 /// <summary>Opt-in, headless Vulkan discovery and resource bridge. Not an Android Vulkan HAL or a full ICD.</summary>
 internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 {
-    internal const string LibraryEnvironment = "PODISH_DIRECT_VULKAN_LIBRARY";
+    internal const string LibraryEnvironment = "PODISH_KOSMICKRISP_LIBRARY";
     internal const string Name = DirectVulkanAbi.Device;
     internal const string GuestPath = "/run/podish-vulkan-direct";
     private const int Success = 0, Incomplete = 5, InitializationFailed = -3,
@@ -24,7 +24,6 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private readonly DirectVulkanShaderValidator? _shaderValidator;
     private readonly delegate* unmanaged<nint, byte*, nint> _getProc;
     private readonly delegate* unmanaged<void*, void*, nint*, int> _create;
-    private readonly nint _destroy, _destroyDevice;
     // The synchronous syscall owner normally serializes device calls, but
     // VFS release/teardown and SMP callers must share the same lifetime gate.
     // No native function may run after the library is unloaded.
@@ -36,22 +35,22 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
     internal DirectVulkanDevice(string path, ILogger logger, bool nativeBufferBackingAvailable = false)
     {
-        if (OperatingSystem.IsBrowser() || !Environment.Is64BitProcess)
-            throw new PlatformNotSupportedException("Direct Vulkan requires a native 64-bit host.");
+        if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) ||
+            RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
+            throw new PlatformNotSupportedException("Direct Vulkan requires KosmicKrisp on an Apple ARM64 host.");
+        if (!Path.IsPathFullyQualified(path))
+            throw new ArgumentException("PODISH_KOSMICKRISP_LIBRARY must be an absolute host path.", nameof(path));
         _nativeBuffersRequested = nativeBufferBackingAvailable && OperatingSystem.IsMacOS() &&
             Environment.GetEnvironmentVariable("PODISH_DIRECT_VULKAN_NATIVE_BUFFER") == "1";
         _library = NativeLibrary.Load(path);
         try
         {
-            // Prefer the ordinary loader API. The bundled Apple KosmicKrisp
-            // framework intentionally exports only the ICD resolver.
-            if (!NativeLibrary.TryGetExport(_library, "vkGetInstanceProcAddr", out var resolver))
-                resolver = NativeLibrary.GetExport(_library, "vk_icdGetInstanceProcAddr");
-            _getProc = (delegate* unmanaged<nint, byte*, nint>)resolver;
+            // Bind directly to the packaged ICD, never the system Vulkan loader.
+            _getProc = (delegate* unmanaged<nint, byte*, nint>)NativeLibrary.GetExport(_library, "vk_icdGetInstanceProcAddr");
             _create = (delegate* unmanaged<void*, void*, nint*, int>)Proc(0, "vkCreateInstance\0"u8);
             if (_create == null) throw new EntryPointNotFoundException("Host Vulkan vkCreateInstance");
-            NativeLibrary.TryGetExport(_library, "vkDestroyInstance", out _destroy);
-            NativeLibrary.TryGetExport(_library, "vkDestroyDevice", out _destroyDevice);
+            ValidateKosmicKrisp();
+            logger.LogInformation("Initialized KosmicKrisp direct Vulkan driver");
             _shaderValidator = DirectVulkanShaderValidator.TryLoad(
                 Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment), logger);
         }
@@ -60,6 +59,54 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             NativeLibrary.Free(_library);
             throw;
         }
+    }
+
+    // Driver identity is queried once, before exposing any guest device. A name,
+    // filename or an ICD resolver alone does not identify the native backend.
+    // The driver chosen by the administrator is trusted, not guest code.
+    private void ValidateKosmicKrisp()
+    {
+        const uint version12 = Version10 | (2u << 12);
+        const uint kosmicKrispDriverId = 28; // VK_DRIVER_ID_MESA_KOSMICKRISP, pinned Vulkan-Headers
+        var application = new ApplicationInfo { SType = 0, ApiVersion = version12 };
+        var info = new InstanceInfo { SType = 1, Application = &application };
+        nint instance = 0;
+        if (_create(&info, null, &instance) != Success || instance == 0)
+            throw new InvalidOperationException("Could not initialize the KosmicKrisp Vulkan 1.2 identity probe.");
+        var destroy = (delegate* unmanaged<nint, void*, void>)Proc(instance, "vkDestroyInstance\0"u8);
+        if (destroy == null) throw new EntryPointNotFoundException("KosmicKrisp vkDestroyInstance");
+        try
+        {
+            var enumerate = (delegate* unmanaged<nint, uint*, nint*, int>)Proc(instance, "vkEnumeratePhysicalDevices\0"u8);
+            var properties = (delegate* unmanaged<nint, void*, void>)Proc(instance, "vkGetPhysicalDeviceProperties2\0"u8);
+            if (enumerate == null || properties == null)
+                throw new EntryPointNotFoundException("KosmicKrisp physical device identity queries");
+            uint count = 0;
+            if (enumerate(instance, &count, null) != Success || count is 0 or > MaxPhysicalDevices)
+                throw new InvalidOperationException("KosmicKrisp reported no usable physical devices.");
+            Span<nint> physical = stackalloc nint[(int)count];
+            fixed (nint* devices = physical)
+                if (enumerate(instance, &count, devices) != Success || count != physical.Length)
+                    throw new InvalidOperationException("KosmicKrisp physical device enumeration failed.");
+
+            // LP64 VkPhysicalDeviceProperties2 and VkPhysicalDeviceDriverProperties
+            // sizes are 840 and 536 respectively (checked against pinned headers).
+            Span<byte> props = stackalloc byte[840];
+            Span<byte> driver = stackalloc byte[536];
+            foreach (nint device in physical)
+            {
+                InitHeader(props, 1000059001);
+                InitHeader(driver, 1000196000);
+                fixed (byte* p = props, d = driver)
+                {
+                    PutPointer(props, 8, d);
+                    properties(device, p);
+                }
+                if (U32(driver, 16) != kosmicKrispDriverId)
+                    throw new InvalidOperationException("Unsupported native Vulkan driver: only KosmicKrisp is supported.");
+            }
+        }
+        finally { destroy(instance, null); }
     }
 
     internal void Mount(SyscallManager syscalls)
@@ -496,7 +543,6 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         _liveInstances++;
         // Destruction must remain available even on partial initialization.
         s.Destroy = Proc(instance, "vkDestroyInstance\0"u8);
-        if (s.Destroy == 0) s.Destroy = _destroy;
         s.Enumerate = Proc(instance, "vkEnumeratePhysicalDevices\0"u8);
         s.Properties = Proc(instance, "vkGetPhysicalDeviceProperties\0"u8);
         s.Features = Proc(instance, "vkGetPhysicalDeviceFeatures\0"u8);
@@ -690,7 +736,6 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         // symbol cannot be resolved.
         var destroy = DeviceProc(s, handle, "vkDestroyDevice\0"u8);
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
-        if (destroy == 0) destroy = _destroyDevice;
         if (destroy == 0) return InitializationFailed;
         Device device;
         try { device = new Device(handle, destroy); }

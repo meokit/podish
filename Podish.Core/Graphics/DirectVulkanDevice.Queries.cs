@@ -96,9 +96,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                     QueryActionKind.End => state == QueryState.Active,
                     // WAIT may depend on an earlier completed query in
                     // this ordered stream, never a future query. A no-WAIT
-                    // copy only accepts a prior completed submission:
-                    // MoltenVK was observed to overwrite unavailable value
-                    // slots without PARTIAL, so that domain is not exposed.
+                    // copy only accepts a prior completed submission;
+                    // unavailable query results are outside this profile.
                     QueryActionKind.Copy => state == QueryState.Available && (action.Wait || !inRecording),
                     _ => false
                 };

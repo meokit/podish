@@ -1,5 +1,10 @@
 # Generated native Vulkan bridge (experimental)
 
+> **Current backend policy:** Only the pinned, packaged KosmicKrisp host ICD is
+> supported. Historical multi-driver results below describe earlier experiments,
+> not supported configurations. Use `PODISH_KOSMICKRISP_LIBRARY`; see
+> [host Vulkan build and selection](host-vulkan-apple.md).
+
 This is an opt-in AArch64 guest resource/discovery and headless transfer prototype. It calls ordinary
 host Vulkan entry points directly. The original token bridge
 **is not** a complete Vulkan implementation, an Android hardware module, a
@@ -24,7 +29,7 @@ requirements are unchanged.
 
 ```sh
 dotnet build Podish.Cli -c Release
-export PODISH_DIRECT_VULKAN_LIBRARY=/absolute/path/to/host/libvulkan.so.1
+export PODISH_KOSMICKRISP_LIBRARY=/absolute/path/to/PodishKosmicKrisp.framework/PodishKosmicKrisp
 dotnet Podish.Cli/bin/Release/net12.0/Podish.Cli.dll run --rm \
     --rootfs "$rootfs" -- /path/to/explicit-bridge-client
 ```
@@ -33,11 +38,12 @@ The host environment variable selects a trusted **host** library, not a guest
 file. To enable shader creation, also configure the
 [pinned host SPIRV-Tools validator](direct-vulkan-draw.md#trusted-shader-validator);
 without it, shader module creation fails closed while transfer/image clear
-remain available. For macOS testing, a native MoltenVK dylib or the
+remain available. Use the
 `PodishKosmicKrisp.framework/PodishKosmicKrisp` binary produced by
-`scripts/apple/prepare-kosmickrisp.sh` works. The adapter resolves either the public
-Vulkan loader resolver or the latter driver's ICD resolver. No host driver
-is downloaded or chosen by guest code.
+`scripts/apple/prepare-kosmickrisp.sh`. The bridge uses the ICD resolver
+directly and verifies VK_DRIVER_ID_MESA_KOSMICKRISP on all physical devices
+at startup. Other drivers and the system loader are not supported. No host
+driver is downloaded or chosen by guest code.
 
 When enabled, Podish mounts the embedded ELF read-only at
 `/run/podish-vulkan-direct/libvulkan-podish.so` and registers

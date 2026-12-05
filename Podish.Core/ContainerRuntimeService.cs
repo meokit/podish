@@ -451,11 +451,11 @@ public sealed class ContainerRuntimeService
             }
 
 #if PODISH_NATIVE_VULKAN
-            // Explicit driver choice. A configured but unavailable driver is an error.
+            // Explicit KosmicKrisp opt-in. No native Vulkan driver fallback.
             if (!OperatingSystem.IsBrowser() &&
-                Environment.GetEnvironmentVariable(DirectVulkanDevice.LibraryEnvironment) is { Length: > 0 } directLibrary)
+                Environment.GetEnvironmentVariable(DirectVulkanDevice.LibraryEnvironment) is { Length: > 0 } kosmicKrispLibrary)
             {
-                directVulkan = new DirectVulkanDevice(directLibrary, _logger, nativeBufferBackingAvailable: independentBacking);
+                directVulkan = new DirectVulkanDevice(kosmicKrispLibrary, _logger, nativeBufferBackingAvailable: independentBacking);
                 directVulkan.Mount(runtime.Syscalls);
             }
 #endif

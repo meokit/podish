@@ -1,5 +1,10 @@
 # Direct Android native-buffer Vulkan and presentation
 
+> **Current backend policy:** Only the pinned, packaged KosmicKrisp host ICD is
+> supported. Historical multi-driver results below describe earlier experiments,
+> not supported configurations. Use `PODISH_KOSMICKRISP_LIBRARY`; see
+> [host Vulkan build and selection](host-vulkan-apple.md).
+
 ## Current status
 
 The native ARM64 Vulkan bridge translates ordinary Vulkan APIs to a

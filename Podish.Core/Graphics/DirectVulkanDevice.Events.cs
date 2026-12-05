@@ -51,10 +51,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong token = f[2]; uint stage = (uint)f[3];
         if (!CanRecord(d, c) || c.EventActions.Count >= MaxEventActions || stage == 0 ||
             (stage & ~EventGpuStages) != 0 || !TrySync(d, token, SyncKind.Event, out var ev)) return Poison(c);
-        // Some native implementations (observed MoltenVK 1.4.1)
-        // do not publish the final reset status when set and reset of
-        // the same event occur in one submission. Restrict to a single
-        // state transition per event per command; waits may follow a set.
+        // Bound the supported event state machine to one transition
+        // per event per command; waits may follow a set.
         foreach (var action in c.EventActions)
             if (action.Token == token && action.Kind != EventActionKind.Wait) return Poison(c);
         ((delegate* unmanaged<nint, ulong, uint, void>)(set ? d.CmdSetEvent : d.CmdResetEvent))

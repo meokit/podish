@@ -3,7 +3,7 @@
 # The user's rootfs is read-only input; copy actual dependency closure only.
 set -euo pipefail
 if [[ $# != 4 ]]; then
-    echo "Usage: $0 PODISH_CLI_DLL ANDROID13_ROOTFS HOST_VULKAN_LIBRARY VULKAN_HEADERS_INCLUDE_DIR" >&2
+    echo "Usage: $0 PODISH_CLI_DLL ANDROID13_ROOTFS KOSMICKRISP_LIBRARY VULKAN_HEADERS_INCLUDE_DIR" >&2
     exit 2
 fi
 cli=$1 android=$2 driver=$3 headers=$4
@@ -109,4 +109,4 @@ if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 ]]; then
         run_extra+=(--log-level debug --log-file "$PODISH_VK_PRESENT_LOG")
     fi
 fi
-PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private "${run_extra[@]}" --env LD_LIBRARY_PATH=/vendor/lib64/hw --rootfs "$root" -- /probe
+PODISH_DIRECT_VULKAN_HAL=1 PODISH_KOSMICKRISP_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private "${run_extra[@]}" --env LD_LIBRARY_PATH=/vendor/lib64/hw --rootfs "$root" -- /probe

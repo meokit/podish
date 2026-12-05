@@ -1,5 +1,10 @@
 # Native Vulkan headless data plane (experimental)
 
+> **Current backend policy:** Only the pinned, packaged KosmicKrisp host ICD is
+> supported. Historical multi-driver results below describe earlier experiments,
+> not supported configurations. Use `PODISH_KOSMICKRISP_LIBRARY`; see
+> [host Vulkan build and selection](host-vulkan-apple.md).
+
 > Historical milestone record. Previous transport/fallback comparisons are
 > evidence from that stage, not current options. Current configuration and
 > removal status: [host Vulkan and compositor](host-vulkan-apple.md) and

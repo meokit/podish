@@ -1,5 +1,10 @@
 # Generated Android HAL experiment
 
+> **Current backend policy:** Only the pinned, packaged KosmicKrisp host ICD is
+> supported. Historical multi-driver results below describe earlier experiments,
+> not supported configurations. Use `PODISH_KOSMICKRISP_LIBRARY`; see
+> [host Vulkan build and selection](host-vulkan-apple.md).
+
 > Historical milestone record. Previous transport/fallback comparisons are
 > evidence from that stage, not current options. Current configuration and
 > removal status: [host Vulkan and compositor](host-vulkan-apple.md) and
@@ -23,7 +28,7 @@ complete ANativeWindow swapchain or production WSI implementation.
 
 Native AArch64 builds generate and embed `vulkan.podish-direct.so` using the
 same Python-only generator/MSBuild target as the existing bridges. Set
-`PODISH_DIRECT_VULKAN_LIBRARY` to a trusted native Vulkan driver and
+`PODISH_KOSMICKRISP_LIBRARY` to a trusted native Vulkan driver and
 `PODISH_DIRECT_VULKAN_HAL=1` before container startup to mount the read-only
 experimental HAL file at `/run/podish-vulkan-direct/vulkan.podish-direct.so`.
 No Android property, `/vendor` HAL selection, Venus or ANGLE default changes.

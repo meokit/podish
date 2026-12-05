@@ -45,17 +45,8 @@ checkout_dependency() {
     fi
 }
 
-if [[ "${PODISH_KOSMICKRISP_TEST_DRIVER:-0}" != 1 ]]; then
-    PODISH_VULKAN_ARTIFACTS_DIR="${OUT_DIR}" PODISH_VULKAN_DEPS_DIR="${CACHE_DIR}" \
-        bash "${SCRIPT_DIR}/prepare-kosmickrisp.sh" "$@"
-else
-    for platform in "$@"; do
-        if [[ ! -f "${OUT_DIR}/${platform}/PodishKosmicKrisp.framework/PodishKosmicKrisp" ]]; then
-            echo "error: Stage the test driver for ${platform} under ${OUT_DIR} first." >&2
-            exit 2
-        fi
-    done
-fi
+PODISH_VULKAN_ARTIFACTS_DIR="${OUT_DIR}" PODISH_VULKAN_DEPS_DIR="${CACHE_DIR}" \
+    bash "${SCRIPT_DIR}/prepare-kosmickrisp.sh" "$@"
 checkout_dependency Vulkan-Headers "${VULKAN_HEADERS_REV}" https://github.com/KhronosGroup/Vulkan-Headers.git
 vulkan_headers="${CACHE_DIR}/Vulkan-Headers/include"
 
