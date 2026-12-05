@@ -12,9 +12,9 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | vkBindImageMemory2 | no | vkBindImageMemory2KHR | KHR native requirements / bind / trim |
 | vkCmdDispatchBase | no | — | missing device group |
 | vkCmdSetDeviceMask | no | — | missing device group |
-| vkCreateDescriptorUpdateTemplate | no | — | missing descriptor template |
+| vkCreateDescriptorUpdateTemplate | no | vkCreateDescriptorUpdateTemplateKHR | KHR native descriptor template; bounded entries and typed snapshot |
 | vkCreateSamplerYcbcrConversion | no | — | optional YCbCr feature disabled; core commands missing |
-| vkDestroyDescriptorUpdateTemplate | no | — | missing descriptor template |
+| vkDestroyDescriptorUpdateTemplate | no | vkDestroyDescriptorUpdateTemplateKHR | KHR native descriptor template; bounded entries and typed snapshot |
 | vkDestroySamplerYcbcrConversion | no | — | optional YCbCr feature disabled; core commands missing |
 | vkEnumerateInstanceVersion | yes | — | version-only (returns 1.0) |
 | vkEnumeratePhysicalDeviceGroups | no | — | missing device group |
@@ -35,7 +35,7 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | vkGetPhysicalDeviceQueueFamilyProperties2 | no | vkGetPhysicalDeviceQueueFamilyProperties2KHR | KHR bounded queries |
 | vkGetPhysicalDeviceSparseImageFormatProperties2 | no | vkGetPhysicalDeviceSparseImageFormatProperties2KHR | KHR bounded queries |
 | vkTrimCommandPool | no | vkTrimCommandPoolKHR | KHR native requirements / bind / trim |
-| vkUpdateDescriptorSetWithTemplate | no | — | missing descriptor template |
+| vkUpdateDescriptorSetWithTemplate | no | vkUpdateDescriptorSetWithTemplateKHR | KHR native descriptor template; bounded entries and typed snapshot |
 
 ## All promoted extension groups
 
@@ -44,7 +44,7 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | VK_KHR_16bit_storage | disabled: validator + typed 16-bit storage required | (VK_KHR_get_physical_device_properties2+VK_KHR_storage_buffer_storage_class),VK_VERSION_1_1 | — |
 | VK_KHR_bind_memory2 | bounded batches; device-group/plane pNext absent | — | — |
 | VK_KHR_dedicated_allocation | native dedicated requirements and typed dedicated binding; ordinary owned resources | VK_KHR_get_memory_requirements2,VK_VERSION_1_1 | — |
-| VK_KHR_descriptor_update_template | missing typed template snapshot and lifetime | — | vkCmdPushDescriptorSetWithTemplateKHR |
+| VK_KHR_descriptor_update_template | native template, typed snapshot and lifetime; no push descriptors | — | vkCmdPushDescriptorSetWithTemplateKHR |
 | VK_KHR_device_group | missing single-device mask, submit/bind chains, DispatchBase; WSI separate | VK_KHR_device_group_creation | vkAcquireNextImage2KHR, vkGetDeviceGroupPresentCapabilitiesKHR, vkGetDeviceGroupSurfacePresentModesKHR, vkGetPhysicalDevicePresentRectanglesKHR |
 | VK_KHR_device_group_creation | missing actual group query and device-create chain | — | — |
 | VK_KHR_external_fence | disabled: no guest native external handles | VK_KHR_external_fence_capabilities | — |
@@ -83,8 +83,8 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkDescriptorSetLayoutSupport | yes | VK_KHR_maintenance3 |
 | VkDescriptorUpdateTemplate | — | VK_KHR_descriptor_update_template |
 | VkDescriptorUpdateTemplateCreateFlags | — | VK_KHR_descriptor_update_template |
-| VkDescriptorUpdateTemplateCreateInfo | — | VK_KHR_descriptor_update_template |
-| VkDescriptorUpdateTemplateEntry | — | VK_KHR_descriptor_update_template |
+| VkDescriptorUpdateTemplateCreateInfo | yes | VK_KHR_descriptor_update_template |
+| VkDescriptorUpdateTemplateEntry | yes | VK_KHR_descriptor_update_template |
 | VkDescriptorUpdateTemplateType | — | VK_KHR_descriptor_update_template |
 | VkDeviceGroupBindSparseInfo | — | VK_KHR_device_group |
 | VkDeviceGroupCommandBufferBeginInfo | — | VK_KHR_device_group |
@@ -215,6 +215,139 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | core11Properties.maxMemoryAllocationSize | 1073741824 | 41747087360 | 33554432 | BLOCKER | MaxAllocationBytes |
 | core11Properties.maxMultiviewViewCount | 6 | 32 | 6 | PASS | multiview negotiated |
 | core11Properties.maxMultiviewInstanceIndex | 134217727 | 4294967295 | 134217727 | PASS | multiview negotiated |
+
+## Complete native limit inventory and pending guest audit
+
+Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Unknown minimum/implemented semantics remain blockers, even if the guest currently copies a native value.
+
+| Field | Host snapshot | Guest audit |
+|---|---:|---|
+| maxImageDimension1D | 32768 | UNVERIFIED: native value is not evidence of guest support |
+| maxImageDimension2D | 32768 | minimum 4096, implemented cap 1024 |
+| maxImageDimension3D | 2048 | UNVERIFIED: native value is not evidence of guest support |
+| maxImageDimensionCube | 32768 | UNVERIFIED: native value is not evidence of guest support |
+| maxImageArrayLayers | 2048 | minimum 256, implemented cap 6 |
+| maxTexelBufferElements | 268435456 | UNVERIFIED: native value is not evidence of guest support |
+| maxUniformBufferRange | 65536 | UNVERIFIED: native value is not evidence of guest support |
+| maxStorageBufferRange | 4294967295 | UNVERIFIED: native value is not evidence of guest support |
+| maxPushConstantsSize | 256 | minimum 128, implemented cap 128 |
+| maxMemoryAllocationCount | 4096 | minimum 4096, implemented cap 64 |
+| maxSamplerAllocationCount | 4000 | UNVERIFIED: native value is not evidence of guest support |
+| bufferImageGranularity | 16 | UNVERIFIED: native value is not evidence of guest support |
+| sparseAddressSpaceSize | 549755813888 | UNVERIFIED: native value is not evidence of guest support |
+| maxBoundDescriptorSets | 32 | minimum 4, implemented cap 1 |
+| maxPerStageDescriptorSamplers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxPerStageDescriptorUniformBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxPerStageDescriptorStorageBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxPerStageDescriptorSampledImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxPerStageDescriptorStorageImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxPerStageDescriptorInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxPerStageResources | 4294967295 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetSamplers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetUniformBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetUniformBuffersDynamic | 32 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetStorageBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetStorageBuffersDynamic | 32 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetSampledImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetStorageImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxDescriptorSetInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxVertexInputAttributes | 32 | UNVERIFIED: native value is not evidence of guest support |
+| maxVertexInputBindings | 32 | UNVERIFIED: native value is not evidence of guest support |
+| maxVertexInputAttributeOffset | 2047 | UNVERIFIED: native value is not evidence of guest support |
+| maxVertexInputBindingStride | 2048 | UNVERIFIED: native value is not evidence of guest support |
+| maxVertexOutputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxTessellationGenerationLevel | 64 | UNVERIFIED: native value is not evidence of guest support |
+| maxTessellationPatchSize | 32 | UNVERIFIED: native value is not evidence of guest support |
+| maxTessellationControlPerVertexInputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxTessellationControlPerVertexOutputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxTessellationControlPerPatchOutputComponents | 120 | UNVERIFIED: native value is not evidence of guest support |
+| maxTessellationControlTotalOutputComponents | 4216 | UNVERIFIED: native value is not evidence of guest support |
+| maxTessellationEvaluationInputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxTessellationEvaluationOutputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxGeometryShaderInvocations | 32 | UNVERIFIED: native value is not evidence of guest support |
+| maxGeometryInputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxGeometryOutputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxGeometryOutputVertices | 1024 | UNVERIFIED: native value is not evidence of guest support |
+| maxGeometryTotalOutputComponents | 1024 | UNVERIFIED: native value is not evidence of guest support |
+| maxFragmentInputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxFragmentOutputAttachments | 8 | UNVERIFIED: native value is not evidence of guest support |
+| maxFragmentDualSrcAttachments | 1 | UNVERIFIED: native value is not evidence of guest support |
+| maxFragmentCombinedOutputResources | 1048576 | UNVERIFIED: native value is not evidence of guest support |
+| maxComputeSharedMemorySize | 32768 | UNVERIFIED: native value is not evidence of guest support |
+| maxComputeWorkGroupCount | 2147483647, 65535, 65535 | UNVERIFIED: native value is not evidence of guest support |
+| maxComputeWorkGroupInvocations | 1024 | UNVERIFIED: native value is not evidence of guest support |
+| maxComputeWorkGroupSize | 1024, 1024, 1024 | UNVERIFIED: native value is not evidence of guest support |
+| subPixelPrecisionBits | 8 | UNVERIFIED: native value is not evidence of guest support |
+| subTexelPrecisionBits | 8 | UNVERIFIED: native value is not evidence of guest support |
+| mipmapPrecisionBits | 8 | UNVERIFIED: native value is not evidence of guest support |
+| maxDrawIndexedIndexValue | 4294967295 | UNVERIFIED: native value is not evidence of guest support |
+| maxDrawIndirectCount | 65535 | UNVERIFIED: native value is not evidence of guest support |
+| maxSamplerLodBias | 15 | UNVERIFIED: native value is not evidence of guest support |
+| maxSamplerAnisotropy | 16 | UNVERIFIED: native value is not evidence of guest support |
+| maxViewports | 16 | UNVERIFIED: native value is not evidence of guest support |
+| maxViewportDimensions | 32768, 32768 | UNVERIFIED: native value is not evidence of guest support |
+| viewportBoundsRange | -65536, 65536 | UNVERIFIED: native value is not evidence of guest support |
+| viewportSubPixelBits | 8 | UNVERIFIED: native value is not evidence of guest support |
+| minMemoryMapAlignment | 16384 | UNVERIFIED: native value is not evidence of guest support |
+| minTexelBufferOffsetAlignment | 16 | UNVERIFIED: native value is not evidence of guest support |
+| minUniformBufferOffsetAlignment | 64 | UNVERIFIED: native value is not evidence of guest support |
+| minStorageBufferOffsetAlignment | 16 | UNVERIFIED: native value is not evidence of guest support |
+| minTexelOffset | 18446744073709551608 | UNVERIFIED: native value is not evidence of guest support |
+| maxTexelOffset | 7 | UNVERIFIED: native value is not evidence of guest support |
+| minTexelGatherOffset | 18446744073709551608 | UNVERIFIED: native value is not evidence of guest support |
+| maxTexelGatherOffset | 7 | UNVERIFIED: native value is not evidence of guest support |
+| minInterpolationOffset | -0.5 | UNVERIFIED: native value is not evidence of guest support |
+| maxInterpolationOffset | 0.4375 | UNVERIFIED: native value is not evidence of guest support |
+| subPixelInterpolationOffsetBits | 4 | UNVERIFIED: native value is not evidence of guest support |
+| maxFramebufferWidth | 16384 | minimum 4096, implemented cap 1024 |
+| maxFramebufferHeight | 16384 | minimum 4096, implemented cap 1024 |
+| maxFramebufferLayers | 2048 | minimum 256, implemented cap 1 |
+| framebufferColorSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
+| framebufferDepthSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
+| framebufferStencilSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
+| framebufferNoAttachmentsSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
+| maxColorAttachments | 8 | minimum 4, implemented cap 1 |
+| sampledImageColorSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
+| sampledImageIntegerSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
+| sampledImageDepthSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
+| sampledImageStencilSampleCounts | 15 | UNVERIFIED: native value is not evidence of guest support |
+| storageImageSampleCounts | 1 | UNVERIFIED: native value is not evidence of guest support |
+| maxSampleMaskWords | 1 | UNVERIFIED: native value is not evidence of guest support |
+| timestampComputeAndGraphics | 1 | UNVERIFIED: native value is not evidence of guest support |
+| timestampPeriod | 41.6667 | UNVERIFIED: native value is not evidence of guest support |
+| maxClipDistances | 8 | UNVERIFIED: native value is not evidence of guest support |
+| maxCullDistances | 8 | UNVERIFIED: native value is not evidence of guest support |
+| maxCombinedClipAndCullDistances | 8 | UNVERIFIED: native value is not evidence of guest support |
+| discreteQueuePriorities | 2 | UNVERIFIED: native value is not evidence of guest support |
+| pointSizeRange | 1, 511 | UNVERIFIED: native value is not evidence of guest support |
+| lineWidthRange | 1, 1 | UNVERIFIED: native value is not evidence of guest support |
+| pointSizeGranularity | 0.0625 | UNVERIFIED: native value is not evidence of guest support |
+| lineWidthGranularity | 0 | UNVERIFIED: native value is not evidence of guest support |
+| strictLines | 0 | UNVERIFIED: native value is not evidence of guest support |
+| standardSampleLocations | 1 | UNVERIFIED: native value is not evidence of guest support |
+| optimalBufferCopyOffsetAlignment | 1 | UNVERIFIED: native value is not evidence of guest support |
+| optimalBufferCopyRowPitchAlignment | 1 | UNVERIFIED: native value is not evidence of guest support |
+| nonCoherentAtomSize | 64 | UNVERIFIED: native value is not evidence of guest support |
+
+## Complete 1.1 aggregate property inventory
+
+| Field | Host snapshot | Guest disposition |
+|---|---:|---|
+| deviceUUID | 209, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 | ID properties absent |
+| driverUUID | 182, 191, 139, 205, 249, 158, 55, 110, 185, 179, 56, 128, 247, 60, 42, 51 | ID properties absent |
+| deviceLUID | 0, 0, 0, 0, 0, 0, 0, 0 | ID properties absent |
+| deviceNodeMask | 0 | ID properties absent |
+| deviceLUIDValid | 0 | ID properties absent |
+| subgroupSize | 32 | subgroup execution absent |
+| subgroupSupportedStages | 48 | subgroup execution absent |
+| subgroupSupportedOperations | 1791 | subgroup execution absent |
+| subgroupQuadOperationsInAllStages | 1 | subgroup execution absent |
+| pointClippingBehavior | 1 | actual maintenance2 property |
+| maxMultiviewViewCount | 32 | 6, native gated |
+| maxMultiviewInstanceIndex | 4294967295 | 2^27-1, native gated |
+| protectedNoFault | 0 | protected memory disabled; query absent |
+| maxPerSetDescriptors | 4294967295 | 16: mandatory minimum blocker |
+| maxMemoryAllocationSize | 41747087360 | 32 MiB: mandatory minimum blocker |
 
 Sources: [Feature requirements](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements), [Core revisions](https://docs.vulkan.org/spec/latest/appendices/versions.html), [Limits](https://docs.vulkan.org/spec/latest/chapters/limits.html).
 Priority: dedicated allocation; descriptor templates; single-device group + queue2; external capability queries; shader/feature, resource/profile and minimum-limit audit. No version bump until all mandatory semantics and minimum limits are proven.

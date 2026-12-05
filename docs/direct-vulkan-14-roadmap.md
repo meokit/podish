@@ -604,3 +604,26 @@ queries real dedicated requirements, binds them and verifies native
 fill/copy and image readback. Direct negative cases include mismatched
 size/type, crossing dedicated memory between buffers, malformed resource
 identity, mapping a dedicated image, and missing extension dependency.
+
+`VK_KHR_descriptor_update_template` v1: native core 1.1 create/destroy/update
+entrypoints, with generated KHR thunks. Templates keep bounded guest
+offset/stride metadata and a separate compact native layout, validating
+each binding/type/range before creating the native template. At update,
+all typed guest descriptor data is snapshotted and translated through the
+existing buffer/image/sampler/view checks before one real native update.
+Templates recognize identically-defined layouts independent of binding
+order; owner and layout lifetimes are retained, and descriptor mutation
+invalidates previously recorded command streams. The restricted profile
+does not implement push descriptors, cross-binding spans, overlapping
+destination entries or unrestricted descriptor indexing.
+
+The GPU probe creates a two-entry template with guest offsets 24 and
+128, array stride 64, updates an identically-defined reversed-layout set,
+then copies each array element to a storage shader binding and dispatches
+the actual native compute shader. Both distinct buffers' numeric readbacks
+and untouched sentinels verify native state. Invalid offset/type and a
+bad final payload element are rejected before native mutation, and
+template updates invalidate previously recorded commands. This proves
+storage-buffer consumption; other supported descriptor types reuse the
+existing validated descriptor translation, not new sampled-image shader
+support.

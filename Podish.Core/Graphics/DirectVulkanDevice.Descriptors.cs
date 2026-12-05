@@ -120,7 +120,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (f[2] == 0) return Success;
                 foreach (var set in d.DescriptorSets.Values)
                     if (set.LayoutToken == f[2]) return InitializationFailed;
-                if (ReferencedByGraphics(d, f[2]) || !d.DescriptorLayouts.Remove(f[2], out var layout)) return InitializationFailed;
+                if (ReferencedByTemplates(d, f[2]) || ReferencedByGraphics(d, f[2]) || !d.DescriptorLayouts.Remove(f[2], out var layout)) return InitializationFailed;
                 DestroyDescriptorNative(d, d.DestroyDescriptorLayout, layout.Handle);
                 return Success;
             case DirectVulkanOperation.DestroyDescriptorPool:
@@ -440,13 +440,18 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, uint, void*, uint, void*, void>)d.UpdateDescriptorSets)
                 (d.Handle, writeCount, wp, copyCount, cp);
         }
+        ApplyDescriptorChanges(d, changes);
+        return Success;
+    }
+
+    private static void ApplyDescriptorChanges(Device d, List<DescriptorChange> changes)
+    {
         foreach (var change in changes)
         {
             change.Set.Slots[change.Slot] = change.Value;
             foreach (var command in d.Commands.Values)
                 if (command.UsedDescriptorSets.Contains(change.Set)) command.State = CommandState.Invalid;
         }
-        return Success;
     }
 
     private static void InvalidateDescriptorCommands(Device d, ulong token)

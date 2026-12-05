@@ -22,7 +22,18 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
     lines.extend([f'_Static_assert(sizeof({name}) == {size}, "{name} size");',
                   f'_Static_assert({constant} == {stype}, "{name} sType");',
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
+lines.append('_Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");')
 for name, member, offset in [
+    ("VkDescriptorUpdateTemplateCreateInfo", "descriptorUpdateEntryCount", 20),
+    ("VkDescriptorUpdateTemplateCreateInfo", "pDescriptorUpdateEntries", 24),
+    ("VkDescriptorUpdateTemplateCreateInfo", "templateType", 32),
+    ("VkDescriptorUpdateTemplateCreateInfo", "descriptorSetLayout", 40),
+    ("VkDescriptorUpdateTemplateEntry", "dstBinding", 0),
+    ("VkDescriptorUpdateTemplateEntry", "dstArrayElement", 4),
+    ("VkDescriptorUpdateTemplateEntry", "descriptorCount", 8),
+    ("VkDescriptorUpdateTemplateEntry", "descriptorType", 12),
+    ("VkDescriptorUpdateTemplateEntry", "offset", 16),
+    ("VkDescriptorUpdateTemplateEntry", "stride", 24),
     ("VkMemoryDedicatedRequirements", "prefersDedicatedAllocation", 16),
     ("VkMemoryDedicatedRequirements", "requiresDedicatedAllocation", 20),
     ("VkMemoryDedicatedAllocateInfo", "image", 16),

@@ -10,6 +10,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static readonly ExtensionDefinition[] GuestExtensions =
     [
         new(GuestExtension.Properties2, "VK_KHR_get_physical_device_properties2\0"u8.ToArray(), 2),
+        new(GuestExtension.DescriptorUpdateTemplate, "VK_KHR_descriptor_update_template\0"u8.ToArray(), 1),
         new(GuestExtension.DedicatedAllocation, "VK_KHR_dedicated_allocation\0"u8.ToArray(), 3),
         new(GuestExtension.Requirements2, "VK_KHR_get_memory_requirements2\0"u8.ToArray(), 1),
         new(GuestExtension.BindMemory2, "VK_KHR_bind_memory2\0"u8.ToArray(), 1),
@@ -314,6 +315,12 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return DispatchTimeline(d, task, f);
             case DirectVulkanOperation.WaitSemaphores:
                 return PrepareTimelineWait(null, 0, d, task, f, false, out _);
+            case DirectVulkanOperation.CreateDescriptorUpdateTemplate:
+                return CreateDescriptorTemplate(s, d, task, f[2], f[3], f[4]);
+            case DirectVulkanOperation.DestroyDescriptorUpdateTemplate:
+                return DestroyDescriptorTemplate(d, f[2], f[3]);
+            case DirectVulkanOperation.UpdateDescriptorSetWithTemplate:
+                return UpdateDescriptorTemplate(d, task, f[2], f[3], f[4]);
             case DirectVulkanOperation.GetDescriptorSetLayoutSupport:
                 return DescriptorLayoutSupport(d, task, f[2], f[3]);
             case DirectVulkanOperation.GetBufferMemoryRequirements2:

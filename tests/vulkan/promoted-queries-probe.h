@@ -17,8 +17,9 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_depth_stencil_resolve") ? 16 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_dynamic_rendering") ? 32 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_dedicated_allocation") ? 64 : 0;
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_descriptor_update_template") ? 128 : 0;
     }
-    CHECK(maintenanceBits == 127);
+    CHECK(maintenanceBits == 255);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);
@@ -40,7 +41,8 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     features.features.geometryShader = VK_TRUE;
     vkGetPhysicalDeviceFeatures2KHR(physical, &features);
     CHECK(dynamicRendering.dynamicRendering == VK_TRUE);
-    CHECK(!features.features.geometryShader && !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
+    CHECK(!features.features.robustBufferAccess && !features.features.geometryShader &&
+          !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
           timeline.timelineSemaphore == VK_TRUE && mv.multiview == VK_TRUE && !mv.multiviewGeometryShader &&
           !mv.multiviewTessellationShader);
     VkPhysicalDeviceDepthStencilResolveProperties ds = {
@@ -66,6 +68,12 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     CHECK(maintenance.maxPerSetDescriptors == 16 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);
     CHECK(properties.properties.apiVersion == VK_API_VERSION_1_0 && driver.driverID == 28 && driver.driverName[0]);
     CHECK(properties.properties.limits.maxImageDimension2D <= 1024 &&
+          properties.properties.limits.maxImageArrayLayers == 6 &&
+          properties.properties.limits.maxMemoryAllocationCount == 64 &&
+          properties.properties.limits.maxFramebufferWidth <= 1024 &&
+          properties.properties.limits.maxFramebufferHeight <= 1024 &&
+          properties.properties.limits.maxFramebufferLayers == 1 &&
+          properties.properties.limits.maxColorAttachments == 1 &&
           properties.properties.limits.maxBoundDescriptorSets == 1 &&
           properties.properties.limits.maxPushConstantsSize <= 128 && properties.properties.limits.maxViewports == 1);
     VkPhysicalDeviceMemoryProperties2 memory = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};

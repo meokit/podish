@@ -40,11 +40,11 @@ public sealed class DirectVulkanCapabilityPolicyTests
     [Theory]
     [InlineData(0, 4, true, 74)] // Lowered requirements/map/copy only.
     [InlineData(4, 0, true, 74)]
-    [InlineData(1, 4, true, 65742)] // Native bind & maintenance3, no driver properties.
-    [InlineData(4, 1, true, 65742)]
-    [InlineData(3, 4, true, 65758)]
-    [InlineData(4, 4, true, 65758)]
-    [InlineData(4, 4, false, 65550)] // Not even native 1.4 satisfies guest dependency.
+    [InlineData(1, 4, true, 196814)] // Native bind & maintenance3, no driver properties.
+    [InlineData(4, 1, true, 196814)]
+    [InlineData(3, 4, true, 196830)]
+    [InlineData(4, 4, true, 196830)]
+    [InlineData(4, 4, false, 196622)] // Not even native 1.4 satisfies guest dependency.
     [InlineData(0, 0, false, 10)]
     public void NativeApiAndGuestDependencyAreIndependent(int instance, int physical, bool properties2, uint expected)
     {

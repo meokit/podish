@@ -15,7 +15,7 @@ HOST = dict(line.split('=', 1) for line in
             (ROOT / 'tests/vulkan/capabilities/kosmickrisp-m5-max-mesa-26.2.7.txt').read_text().splitlines()
             if '=' in line and not line.startswith(('deviceExtension ', 'instanceExtension ')))
 EXPORTED = {entry[0] for entry in VULKAN}
-ABI = {name for name, _, _ in VULKAN_PROMOTED_STRUCTURES}
+ABI = {name for name, _, _ in VULKAN_PROMOTED_STRUCTURES} | {"VkDescriptorUpdateTemplateEntry"}
 
 # Explicit disposition for every core command, independent of symbol counts.
 COMMANDS = {
@@ -30,7 +30,7 @@ COMMANDS = {
         'vkGetDescriptorSetLayoutSupport'],
     'missing device group': ['vkEnumeratePhysicalDeviceGroups', 'vkCmdDispatchBase',
         'vkCmdSetDeviceMask', 'vkGetDeviceGroupPeerMemoryFeatures'],
-    'missing descriptor template': ['vkCreateDescriptorUpdateTemplate',
+    'KHR native descriptor template; bounded entries and typed snapshot': ['vkCreateDescriptorUpdateTemplate',
         'vkDestroyDescriptorUpdateTemplate', 'vkUpdateDescriptorSetWithTemplate'],
     'optional YCbCr feature disabled; core commands missing': ['vkCreateSamplerYcbcrConversion',
         'vkDestroySamplerYcbcrConversion'],
@@ -45,7 +45,7 @@ GROUPS = {
     'VK_KHR_16bit_storage': 'disabled: validator + typed 16-bit storage required',
     'VK_KHR_bind_memory2': 'bounded batches; device-group/plane pNext absent',
     'VK_KHR_dedicated_allocation': 'native dedicated requirements and typed dedicated binding; ordinary owned resources',
-    'VK_KHR_descriptor_update_template': 'missing typed template snapshot and lifetime',
+    'VK_KHR_descriptor_update_template': 'native template, typed snapshot and lifetime; no push descriptors',
     'VK_KHR_device_group': 'missing single-device mask, submit/bind chains, DispatchBase; WSI separate',
     'VK_KHR_device_group_creation': 'missing actual group query and device-create chain',
     'VK_KHR_external_fence': 'disabled: no guest native external handles',
@@ -162,6 +162,39 @@ def render():
     out += ['', '## Known limiting minima (not exhaustive)', '',
         '| Limit | Core minimum | Host measured | Guest cap | Status | Implementation |', '|---|---:|---:|---:|---|---|']
     out += [f'| {n} | {m} | {HOST[n]} | {g} | {"PASS" if g>=m and int(HOST[n])>=m else "BLOCKER"} | {s} |' for n,m,g,s in LIMITS]
+    out += ['', '## Complete native limit inventory and pending guest audit', '',
+        'Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. '
+        'Unknown minimum/implemented semantics remain blockers, even if the guest currently copies a native value.',
+        '', '| Field | Host snapshot | Guest audit |', '|---|---:|---|']
+    known = {n.removeprefix('limits.'): (m, g) for n, m, g, _ in LIMITS if n.startswith('limits.')}
+    for member in VULKAN_INVENTORY['structures']['VkPhysicalDeviceLimits']['members']:
+        field = member['name']
+        values = [(k, v) for k, v in HOST.items() if k == 'limits.' + field or k.startswith('limits.' + field + '[')]
+        assert values, f'Missing native measurement for {field}'
+        measurements = ', '.join(v for _, v in values)
+        audit = (f'minimum {known[field][0]}, implemented cap {known[field][1]}' if field in known
+                 else 'UNVERIFIED: native value is not evidence of guest support')
+        out.append(f'| {field} | {measurements} | {audit} |')
+    out += ['', '## Complete 1.1 aggregate property inventory', '',
+        '| Field | Host snapshot | Guest disposition |', '|---|---:|---|']
+    properties = {
+        'deviceUUID': 'ID properties absent', 'driverUUID': 'ID properties absent',
+        'deviceLUID': 'ID properties absent', 'deviceNodeMask': 'ID properties absent',
+        'deviceLUIDValid': 'ID properties absent', 'subgroupSize': 'subgroup execution absent',
+        'subgroupSupportedStages': 'subgroup execution absent', 'subgroupSupportedOperations': 'subgroup execution absent',
+        'subgroupQuadOperationsInAllStages': 'subgroup execution absent',
+        'pointClippingBehavior': 'actual maintenance2 property', 'maxMultiviewViewCount': '6, native gated',
+        'maxMultiviewInstanceIndex': '2^27-1, native gated', 'protectedNoFault': 'protected memory disabled; query absent',
+        'maxPerSetDescriptors': '16: mandatory minimum blocker', 'maxMemoryAllocationSize': '32 MiB: mandatory minimum blocker',
+    }
+    fields = [m['name'] for m in VULKAN_INVENTORY['structures']['VkPhysicalDeviceVulkan11Properties']['members']
+              if m['name'] not in ('sType', 'pNext')]
+    assert set(fields) == set(properties)
+    for field in fields:
+        values = [v for k, v in HOST.items() if k == 'core11Properties.' + field
+                  or k.startswith('core11Properties.' + field + '[')]
+        assert values
+        out.append(f'| {field} | {", ".join(values)} | {properties[field]} |')
     out += ['', 'Sources: [Feature requirements](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements), '
         '[Core revisions](https://docs.vulkan.org/spec/latest/appendices/versions.html), '
         '[Limits](https://docs.vulkan.org/spec/latest/chapters/limits.html).',

@@ -1,0 +1,224 @@
+// Real native template update with nontrivial guest offsets/stride, followed by
+// actual descriptor copies and storage shader dispatch that verify both array entries.
+#include "shaders/compute-spirv.h"
+#include <string.h>
+_Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");
+static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
+                                     VkCommandPool pool) {
+    LOAD(vkGetPhysicalDeviceMemoryProperties);
+    LOAD(vkGetDeviceProcAddr);
+    LOAD(vkCreateBuffer);
+    LOAD(vkDestroyBuffer);
+    LOAD(vkGetBufferMemoryRequirements);
+    LOAD(vkAllocateMemory);
+    LOAD(vkFreeMemory);
+    LOAD(vkBindBufferMemory);
+    LOAD(vkMapMemory);
+    LOAD(vkUnmapMemory);
+    LOAD(vkFlushMappedMemoryRanges);
+    LOAD(vkInvalidateMappedMemoryRanges);
+    LOAD(vkCreateDescriptorSetLayout);
+    LOAD(vkDestroyDescriptorSetLayout);
+    LOAD(vkCreateDescriptorPool);
+    LOAD(vkDestroyDescriptorPool);
+    LOAD(vkAllocateDescriptorSets);
+    LOAD(vkUpdateDescriptorSets);
+    LOAD(vkCreateShaderModule);
+    LOAD(vkDestroyShaderModule);
+    LOAD(vkCreatePipelineLayout);
+    LOAD(vkDestroyPipelineLayout);
+    LOAD(vkCreateComputePipelines);
+    LOAD(vkDestroyPipeline);
+    LOAD(vkAllocateCommandBuffers);
+    LOAD(vkFreeCommandBuffers);
+    LOAD(vkBeginCommandBuffer);
+    LOAD(vkEndCommandBuffer);
+    LOAD(vkCmdBindPipeline);
+    LOAD(vkCmdBindDescriptorSets);
+    LOAD(vkCmdDispatch);
+    LOAD(vkQueueSubmit);
+    LOAD(vkQueueWaitIdle);
+    PFN_vkCreateDescriptorUpdateTemplateKHR create =
+        (PFN_vkCreateDescriptorUpdateTemplateKHR)vkGetDeviceProcAddr(device, "vkCreateDescriptorUpdateTemplateKHR");
+    PFN_vkDestroyDescriptorUpdateTemplateKHR destroy =
+        (PFN_vkDestroyDescriptorUpdateTemplateKHR)vkGetDeviceProcAddr(device, "vkDestroyDescriptorUpdateTemplateKHR");
+    PFN_vkUpdateDescriptorSetWithTemplateKHR update =
+        (PFN_vkUpdateDescriptorSetWithTemplateKHR)vkGetDeviceProcAddr(device, "vkUpdateDescriptorSetWithTemplateKHR");
+    CHECK(create && destroy && update);
+    CHECK(!vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetWithTemplateKHR"));
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    VkBuffer buffers[2];
+    VkDeviceMemory memories[2];
+    VkMemoryPropertyFlags flags[2];
+    void* maps[2];
+    for (unsigned i = 0; i < 2; i++) {
+        VkBufferCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+        CHECK(vkCreateBuffer(device, &ci, NULL, &buffers[i]) == VK_SUCCESS);
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device, buffers[i], &req);
+        uint32_t type = 0;
+        while (type < mp.memoryTypeCount &&
+               (!(req.memoryTypeBits & (1u << type)) ||
+                !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
+            type++;
+        CHECK(type < mp.memoryTypeCount);
+        flags[i] = mp.memoryTypes[type].propertyFlags;
+        VkMemoryAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+        CHECK(vkAllocateMemory(device, &ai, NULL, &memories[i]) == VK_SUCCESS);
+        CHECK(vkBindBufferMemory(device, buffers[i], memories[i], 0) == VK_SUCCESS);
+        CHECK(vkMapMemory(device, memories[i], 0, VK_WHOLE_SIZE, 0, &maps[i]) == VK_SUCCESS);
+        float* data = maps[i];
+        for (unsigned j = 0; j < 16; j++)
+            data[j] = j < 4 ? (float)(j + 2 + 10 * i) : -99.0f;
+        if (!(flags[i] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange r = {
+                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[i], .size = VK_WHOLE_SIZE};
+            CHECK(vkFlushMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+        }
+    }
+    VkDescriptorSetLayoutBinding bindings[2] = {{.binding = 2,
+                                                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                 .descriptorCount = 1,
+                                                 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+                                                {.binding = 3,
+                                                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                 .descriptorCount = 2,
+                                                 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
+    VkDescriptorSetLayoutCreateInfo di = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bindings};
+    VkDescriptorSetLayout layout;
+    CHECK(vkCreateDescriptorSetLayout(device, &di, NULL, &layout) == VK_SUCCESS);
+    VkDescriptorSetLayoutBinding reversed[2] = {bindings[1], bindings[0]};
+    di.pBindings = reversed;
+    VkDescriptorSetLayout compatible;
+    CHECK(vkCreateDescriptorSetLayout(device, &di, NULL, &compatible) == VK_SUCCESS);
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+    VkDescriptorPoolCreateInfo pi = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
+    VkDescriptorPool descriptorPool;
+    CHECK(vkCreateDescriptorPool(device, &pi, NULL, &descriptorPool) == VK_SUCCESS);
+    VkDescriptorSetAllocateInfo dai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                       .descriptorPool = descriptorPool,
+                                       .descriptorSetCount = 1,
+                                       .pSetLayouts = &compatible};
+    VkDescriptorSet set;
+    CHECK(vkAllocateDescriptorSets(device, &dai, &set) == VK_SUCCESS);
+    VkDescriptorUpdateTemplateEntry entries[2] = {{.dstBinding = 2,
+                                                   .descriptorCount = 1,
+                                                   .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                   .offset = 24,
+                                                   .stride = 32},
+                                                  {.dstBinding = 3,
+                                                   .descriptorCount = 2,
+                                                   .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                   .offset = 128,
+                                                   .stride = 64}};
+    VkDescriptorUpdateTemplateCreateInfo ti = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+                                               .descriptorUpdateEntryCount = 2,
+                                               .pDescriptorUpdateEntries = entries,
+                                               .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+                                               .descriptorSetLayout = layout};
+    VkDescriptorUpdateTemplate templ = VK_NULL_HANDLE;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    entries[1].offset = UINT64_MAX;
+    CHECK(create(device, &ti, NULL, &templ) != VK_SUCCESS && !templ);
+    entries[1].offset = 128;
+    entries[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    CHECK(create(device, &ti, NULL, &templ) != VK_SUCCESS && !templ);
+    entries[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+#endif
+    CHECK(create(device, &ti, NULL, &templ) == VK_SUCCESS && templ);
+    unsigned char payload[256] = {0};
+    VkDescriptorBufferInfo bi[2] = {{buffers[0], 0, 48}, {buffers[1], 0, 48}};
+    memcpy(payload + 24, &bi[0], sizeof(bi[0]));
+    memcpy(payload + 128, &bi[0], sizeof(bi[0]));
+    memcpy(payload + 192, &bi[1], sizeof(bi[1]));
+    update(device, set, templ, payload);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    // Last descriptor is bad. Neither of the earlier descriptors may be
+    // mutated; later copies+GPU reads must still select A and B.
+    VkDescriptorBufferInfo bad = {(VkBuffer)0x1234, 0, 48};
+    memcpy(payload + 128, &bi[1], sizeof(bi[1]));
+    memcpy(payload + 192, &bad, sizeof(bad));
+    update(device, set, templ, payload);
+    memcpy(payload + 128, &bi[0], sizeof(bi[0]));
+    memcpy(payload + 192, &bi[1], sizeof(bi[1]));
+#endif
+    VkPipelineLayoutCreateInfo li = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &compatible};
+    VkPipelineLayout pipelineLayout;
+    CHECK(vkCreatePipelineLayout(device, &li, NULL, &pipelineLayout) == VK_SUCCESS);
+    VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                   .codeSize = sizeof(storage_compute),
+                                   .pCode = storage_compute};
+    VkShaderModule shader;
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_SUCCESS);
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                                                .module = shader,
+                                                .pName = "main"},
+                                      .layout = pipelineLayout,
+                                      .basePipelineIndex = -1};
+    VkPipeline pipeline;
+    CHECK(vkCreateComputePipelines(device, 0, 1, &ci, NULL, &pipeline) == VK_SUCCESS);
+    vkDestroyShaderModule(device, shader, NULL);
+    VkCommandBufferAllocateInfo ca = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    for (unsigned i = 0; i < 2; i++) {
+        VkCopyDescriptorSet copy = {.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+                                    .srcSet = set,
+                                    .srcBinding = 3,
+                                    .srcArrayElement = i,
+                                    .dstSet = set,
+                                    .dstBinding = 2,
+                                    .descriptorCount = 1};
+        vkUpdateDescriptorSets(device, 0, NULL, 1, &copy);
+        VkCommandBuffer cmd;
+        CHECK(vkAllocateCommandBuffers(device, &ca, &cmd) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, NULL);
+        vkCmdDispatch(cmd, 1, 1, 1);
+        CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VkSubmitInfo submit = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+        CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        if (!(flags[i] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange r = {
+                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[i], .size = VK_WHOLE_SIZE};
+            CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+        }
+        const float* data = maps[i];
+        for (unsigned j = 0; j < 4; j++)
+            CHECK(data[4 + j] == (float)(j + 2 + 10 * i) * (j + 2) + 1.0f);
+        for (unsigned j = 8; j < 16; j++)
+            CHECK(data[j] == -99.0f);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+        if (i == 1) {
+            update(device, set, templ, payload); // recorded set contents invalidated
+            CHECK(vkQueueSubmit(queue, 1, &submit, 0) != VK_SUCCESS);
+        }
+#endif
+        vkFreeCommandBuffers(device, pool, 1, &cmd);
+    }
+    destroy(device, templ, NULL);
+    vkDestroyPipeline(device, pipeline, NULL);
+    vkDestroyPipelineLayout(device, pipelineLayout, NULL);
+    vkDestroyDescriptorPool(device, descriptorPool, NULL);
+    vkDestroyDescriptorSetLayout(device, compatible, NULL);
+    vkDestroyDescriptorSetLayout(device, layout, NULL);
+    for (unsigned i = 0; i < 2; i++) {
+        vkUnmapMemory(device, memories[i]);
+        vkDestroyBuffer(device, buffers[i], NULL);
+        vkFreeMemory(device, memories[i], NULL);
+    }
+    line("PASS: actual native descriptor update template, sparse guest offsets/stride, identically defined reversed "
+         "layout, both array elements copied and GPU storage shader readback");
+    return 0;
+}
