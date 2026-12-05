@@ -60,6 +60,12 @@ struct image {
     uint32_t id;
     struct image* next;
 };
+#if defined(PODISH_ANDROID_WINDOW)
+struct fence_sync {
+    uintptr_t id;
+    struct fence_sync* next;
+};
+#endif
 struct display {
     EGLenum platform;
     void* native;
@@ -69,11 +75,17 @@ struct display {
     struct context* contexts;
     struct surface* surfaces;
     struct image* images;
+#if defined(PODISH_ANDROID_WINDOW)
+    struct fence_sync* fences;
+#endif
     struct display* next;
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct display* displays;
+#if defined(PODISH_ANDROID_WINDOW)
+static uintptr_t next_fence_id = 1;
+#endif
 static _Thread_local EGLint error = EGL_SUCCESS;
 static _Thread_local struct display* current;
 static _Thread_local uint32_t current_context;
@@ -364,6 +376,13 @@ EGLBoolean eglTerminate(EGLDisplay display) {
     struct display* d = lookup(display, 0);
     if (!d)
         return EGL_FALSE;
+#if defined(PODISH_ANDROID_WINDOW)
+    while (d->fences) {
+        struct fence_sync* fence = d->fences;
+        d->fences = fence->next;
+        free(fence);
+    }
+#endif
     while (d->images) {
         struct image* image = d->images;
         d->images = image->next;
@@ -417,7 +436,7 @@ const char* eglQueryString(EGLDisplay display, EGLint name) {
 #if defined(PODISH_ANDROID_WINDOW)
         if (d->platform == PG_PLATFORM_ANDROID)
             return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context "
-                   "EGL_KHR_image_base EGL_ANDROID_image_native_buffer";
+                   "EGL_KHR_image_base EGL_ANDROID_image_native_buffer EGL_KHR_fence_sync";
 #endif
         if (d->managed_gbm)
             return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context EGL_KHR_image_base "
@@ -1199,6 +1218,146 @@ EGLBoolean eglDestroyImage(EGLDisplay display, EGLImage image) {
     return eglDestroyImageKHR(display, image);
 }
 
+#if defined(PODISH_ANDROID_WINDOW)
+enum { PG_GL_FINISH = 108 };
+
+static struct display* lookup_fence_display(EGLDisplay display) {
+    struct display* d = lookup(display, 1);
+    if (d && d->platform != PG_PLATFORM_ANDROID) {
+        fail(EGL_BAD_DISPLAY);
+        return NULL;
+    }
+    return d;
+}
+
+static struct fence_sync** lookup_fence(EGLDisplay display, EGLSync sync) {
+    struct display* d = lookup_fence_display(display);
+    if (!d)
+        return NULL;
+    for (struct fence_sync** link = &d->fences; *link; link = &(*link)->next)
+        if ((*link)->id == (uintptr_t)sync)
+            return link;
+    fail(EGL_BAD_PARAMETER);
+    return NULL;
+}
+
+static EGLSync create_fence(EGLDisplay display, EGLenum type, int has_attributes) {
+    WITH_LOCK;
+    struct display* d = lookup_fence_display(display);
+    if (!d)
+        return EGL_NO_SYNC;
+    if (type != EGL_SYNC_FENCE || has_attributes)
+        return (fail(EGL_BAD_ATTRIBUTE), EGL_NO_SYNC);
+    if (d != current || !current_context)
+        return (fail(EGL_BAD_MATCH), EGL_NO_SYNC);
+    if (!next_fence_id)
+        return (fail(EGL_BAD_ALLOC), EGL_NO_SYNC);
+    struct fence_sync* fence = malloc(sizeof(*fence));
+    if (!fence)
+        return (fail(EGL_BAD_ALLOC), EGL_NO_SYNC);
+    // Finish on the current host context before exposing the fence to other threads.
+    if (!called(pg_gl(PG_GL_FINISH))) {
+        free(fence);
+        return EGL_NO_SYNC;
+    }
+    *fence = (struct fence_sync){next_fence_id++, d->fences};
+    d->fences = fence;
+    return (EGLSync)fence->id;
+}
+
+EGLSync eglCreateSync(EGLDisplay display, EGLenum type, const EGLAttrib* attrs) {
+    return create_fence(display, type, attrs && attrs[0] != EGL_NONE);
+}
+
+PODISH_EXPORT EGLSync eglCreateSyncKHR(EGLDisplay display, EGLenum type, const EGLint* attrs) {
+    return create_fence(display, type, attrs && attrs[0] != EGL_NONE);
+}
+
+static EGLBoolean destroy_fence(EGLDisplay display, EGLSync sync) {
+    WITH_LOCK;
+    struct fence_sync** link = lookup_fence(display, sync);
+    if (!link)
+        return EGL_FALSE;
+    struct fence_sync* fence = *link;
+    *link = fence->next;
+    free(fence);
+    return EGL_TRUE;
+}
+
+EGLBoolean eglDestroySync(EGLDisplay display, EGLSync sync) {
+    return destroy_fence(display, sync);
+}
+
+PODISH_EXPORT EGLBoolean eglDestroySyncKHR(EGLDisplay display, EGLSync sync) {
+    return destroy_fence(display, sync);
+}
+
+static EGLint client_wait_fence(EGLDisplay display, EGLSync sync, EGLint flags, EGLTime timeout) {
+    WITH_LOCK;
+    (void)timeout;
+    if (!lookup_fence(display, sync))
+        return EGL_FALSE;
+    if (flags & ~EGL_SYNC_FLUSH_COMMANDS_BIT)
+        return fail(EGL_BAD_PARAMETER);
+    return EGL_CONDITION_SATISFIED;
+}
+
+EGLint eglClientWaitSync(EGLDisplay display, EGLSync sync, EGLint flags, EGLTime timeout) {
+    return client_wait_fence(display, sync, flags, timeout);
+}
+
+PODISH_EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay display, EGLSync sync, EGLint flags, EGLTime timeout) {
+    return client_wait_fence(display, sync, flags, timeout);
+}
+
+EGLBoolean eglWaitSync(EGLDisplay display, EGLSync sync, EGLint flags) {
+    WITH_LOCK;
+    if (!lookup_fence(display, sync))
+        return EGL_FALSE;
+    if (flags)
+        return fail(EGL_BAD_PARAMETER);
+    if (display != current || !current_context)
+        return fail(EGL_BAD_MATCH);
+    return EGL_TRUE;
+}
+
+static EGLBoolean get_fence_attribute(EGLDisplay display, EGLSync sync, EGLint attr, EGLAttrib* value) {
+    WITH_LOCK;
+    if (!lookup_fence(display, sync))
+        return EGL_FALSE;
+    if (!value)
+        return fail(EGL_BAD_PARAMETER);
+    switch (attr) {
+    case EGL_SYNC_TYPE:
+        *value = EGL_SYNC_FENCE;
+        break;
+    case EGL_SYNC_STATUS:
+        *value = EGL_SIGNALED;
+        break;
+    case EGL_SYNC_CONDITION:
+        *value = EGL_SYNC_PRIOR_COMMANDS_COMPLETE;
+        break;
+    default:
+        return fail(EGL_BAD_ATTRIBUTE);
+    }
+    return EGL_TRUE;
+}
+
+EGLBoolean eglGetSyncAttrib(EGLDisplay display, EGLSync sync, EGLint attr, EGLAttrib* value) {
+    return get_fence_attribute(display, sync, attr, value);
+}
+
+PODISH_EXPORT EGLBoolean eglGetSyncAttribKHR(EGLDisplay display, EGLSync sync, EGLint attr, EGLint* value) {
+    if (!value)
+        return fail(EGL_BAD_PARAMETER);
+    EGLAttrib result;
+    if (!get_fence_attribute(display, sync, attr, &result))
+        return EGL_FALSE;
+    *value = (EGLint)result;
+    return EGL_TRUE;
+}
+#endif
+
 __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* name) {
     if (!name)
         return NULL;
@@ -1215,6 +1374,17 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* name) {
     PROC(eglDestroyImageKHR);
     PROC(eglCreateImage);
     PROC(eglDestroyImage);
+#if defined(PODISH_ANDROID_WINDOW)
+    PROC(eglCreateSync);
+    PROC(eglDestroySync);
+    PROC(eglClientWaitSync);
+    PROC(eglGetSyncAttrib);
+    PROC(eglWaitSync);
+    PROC(eglCreateSyncKHR);
+    PROC(eglDestroySyncKHR);
+    PROC(eglClientWaitSyncKHR);
+    PROC(eglGetSyncAttribKHR);
+#endif
     PROC(eglQueryDmaBufFormatsEXT);
     PROC(eglQueryDmaBufModifiersEXT);
     PROC(glEGLImageTargetRenderbufferStorageOES);
