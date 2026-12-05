@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Fiberish.Native;
@@ -14,11 +15,47 @@ internal sealed class AdaptivePageBindingIndex
     private const int DemoteCount = 16;
     private const ulong BlockMask = ~(PagesPerBlock * (ulong)LinuxConstants.PageSize - 1);
 
+    // Only the exact 64-slot bucket is used. Retain at most 160 KiB of
+    // reusable binding arrays for the entire runtime, not per address space
+    // or CPU. Sparse-only runtimes never initialize this pool.
+    private const int MaxCachedSlotArrays = 64;
+    private static ArrayPool<MappedPageBinding>? s_slotPool;
+
+    private static MappedPageBinding[] RentSlots()
+    {
+        var pool = Volatile.Read(ref s_slotPool);
+        if (pool is null)
+        {
+            var created = ArrayPool<MappedPageBinding>.Create(PagesPerBlock, MaxCachedSlotArrays);
+            pool = Interlocked.CompareExchange(ref s_slotPool, created, null) ?? created;
+        }
+        return pool.Rent(PagesPerBlock);
+    }
+
     private sealed class DenseBlock(ulong blockBase)
     {
         internal readonly ulong Base = blockBase;
-        internal readonly MappedPageBinding[] Slots = new MappedPageBinding[PagesPerBlock];
+        internal MappedPageBinding[] Slots { get; private set; } = RentSlots();
         internal ulong Occupied;
+
+        internal void RecycleSlots()
+        {
+            // Called only after unpublishing the block under the existing
+            // exclusive writer gate. Detached block references never retain
+            // or address a subsequently reused array.
+            var slots = Slots;
+            Slots = null!;
+            Occupied = 0;
+            Array.Clear(slots);
+            try
+            {
+                Volatile.Read(ref s_slotPool)!.Return(slots);
+            }
+            catch (OutOfMemoryException)
+            {
+                // Recycling is optional; releasing the mapping must continue.
+            }
+        }
     }
 
     private readonly Dictionary<ulong, MappedPageBinding> _sparse = [];
@@ -144,7 +181,7 @@ internal sealed class AdaptivePageBindingIndex
         // preliminary lookup scan is needed.
         // Allocate/publish before mutating the sparse dictionary. OOM in an
         // optional representation change must not fail an already added binding.
-        DenseBlock block;
+        DenseBlock? block = null;
         try
         {
             block = new DenseBlock(blockBase);
@@ -152,6 +189,7 @@ internal sealed class AdaptivePageBindingIndex
         }
         catch (OutOfMemoryException)
         {
+            block?.RecycleSlots();
             _candidateHits = 0;
             return;
         }
@@ -221,9 +259,10 @@ internal sealed class AdaptivePageBindingIndex
 
     private void RemoveBlock(ulong blockBase)
     {
-        _dense!.Remove(blockBase);
+        if (!_dense!.Remove(blockBase, out var removed)) return;
         if (_cachedBlock?.Base == blockBase) _cachedBlock = null;
         if (_dense.Count == 0) _dense = null;
+        removed.RecycleSlots();
     }
 
     private void TryDemote(ulong blockBase, DenseBlock block)
@@ -265,7 +304,18 @@ internal sealed class AdaptivePageBindingIndex
         if (source._dense is null) return;
         _dense = new(source._dense.Count);
         foreach (var blockBase in source._dense.Keys)
-            _dense.Add(blockBase, new DenseBlock(blockBase));
+        {
+            var block = new DenseBlock(blockBase);
+            try
+            {
+                _dense.Add(blockBase, block);
+            }
+            catch
+            {
+                block.RecycleSlots();
+                throw;
+            }
+        }
     }
 
     internal void CompleteCloneReservation()

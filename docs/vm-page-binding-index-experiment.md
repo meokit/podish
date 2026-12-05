@@ -113,3 +113,57 @@ raw timings, allocation traces and test logs):
 `/private/tmp/podish-adaptive-binding.x99u3Z`. The final timing table is
 `ab3.log`, the final tests are `tests3.log` and `smp3.log`, and final
 allocation trace JSONs are named `*-base3.json` and `*-current3.json`.
+
+## Follow-up: bound dense-slot array churn
+
+A later integrated rmap benchmark observed repeated dense-slot allocations in
+a 64-alias / 200-round transient mapping workload. The follow-up pools **only**
+the 64-binding array, not the dense block object or its immutable address key.
+A private lazy `ArrayPool.Create(64, 64)` bounds retained payload to 160 KiB
+across the runtime; isolated sparse workloads do not initialize the pool.
+Before reuse, the writer removes the block from the directory and clears its
+single-reference cache, detaches its array and clears **every slot**. Neither
+removed blocks nor the pool retain any owner object or page handle. Existing
+writer exclusivity is required, just as for the original dictionary and
+unpooled dense index. An allocation failure during optional recycling does not
+prevent the mapping reference from being released.
+
+Five rotating three-variant guest runs against the original compact-binding
+baseline (P0), unpooled P3, and pooled P3, using the same native library:
+
+| Workload | P0 ms | P3 ms | P3 + pool ms |
+|---|---:|---:|---:|
+| 64 transient aliases × 200 | 859.706 | 785.870 | 840.915 |
+| 16 transient aliases × 200 | 325.883 | 329.366 | 334.764 |
+| Dense 16,384 | 81.728 | 83.289 | 83.168 |
+| Shared 4 × 4,096 | 65.534 | 66.974 | 68.511 |
+| Fork 4,096 × 20 | 192.466 | 186.170 | 184.768 |
+| Sparse 1,024 | 8.474 | 8.458 | 8.708 |
+| mmap/munmap 100,000 | 528.272 | 530.661 | 527.881 |
+
+The transient-alias times were noisy: the pooled variant did not establish a
+CPU improvement over unpooled P3. Sampled GC allocation (MB) in separate
+EventPipe captures:
+
+| Workload | P0 | P3 | P3 + pool |
+|---|---:|---:|---:|
+| 64 aliases × 200 | 295.895 | 295.789 | 295.608 |
+| 16 aliases × 200 | 69.354 | 69.330 | 69.355 |
+| Dense 16,384 | 26.809 | 25.493 | 25.493 |
+| Shared 4 × 4,096 | 12.634 | 11.292 | 11.221 |
+| Fork 4,096 × 20 | 40.196 | 37.059 | 33.916 |
+| Sparse 1,024 | 4.236 | 4.242 | 4.286 |
+| mmap/munmap 100,000 | 262.984 | 262.889 | 262.913 |
+
+The older pre-rmap baseline used here has approximately 280 MB of sampled
+rmap-related allocations in the 64-alias test; its allocation ticks did not
+attribute a material portion directly to P3's binding arrays. Therefore
+these alias captures cannot quantify the improvement against the later
+post-rmap integrated trace. The fork test does show a clear additional
+allocation improvement: unpooled to pooled P3 total 37.059 → 33.916 MB, of
+which binding-array sample attribution is 2.662 → 0.107 MB. The bounded pool
+and correctness changes are independent of rmap and can be evaluated against
+the integration's cleaner allocation baseline.
+
+Local artifacts: `/private/tmp/podish-p3-slot-pool.a3jV5Z` (`ab.log`,
+`tests.log`, `smp.log`, per-workload GC traces and JSON).

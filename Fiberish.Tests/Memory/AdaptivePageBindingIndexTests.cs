@@ -1,3 +1,5 @@
+using System.Collections;
+using System.Reflection;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Xunit;
@@ -166,6 +168,74 @@ public class AdaptivePageBindingIndexTests
         finally
         {
             anon.Release();
+        }
+    }
+
+    [Fact]
+    public void RecycledDenseStorageDetachesOldBlockAndClearsNewReservation()
+    {
+        using var context = new MemoryRuntimeContext();
+        var oldOwner = new AnonVma(context);
+        var newOwner = new AnonVma(context);
+        try
+        {
+            static object BlockAt(AdaptivePageBindingIndex index, ulong blockBase)
+            {
+                var directory = typeof(AdaptivePageBindingIndex)
+                    .GetField("_dense", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(index);
+                return ((IDictionary)directory!)[blockBase]!;
+            }
+            static MappedPageBinding[] Slots(object block) =>
+                (MappedPageBinding[])block.GetType()
+                    .GetProperty("Slots", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(block)!;
+
+            var source = new AdaptivePageBindingIndex();
+            for (uint page = 0; page < 64; page++)
+                Assert.True(source.TryAdd(page * Page, MappedPageBinding.FromAnonVmaPage(oldOwner, page, default)));
+            var oldBlock = BlockAt(source, 0);
+            Assert.Equal(64, Slots(oldBlock).Length);
+
+            // Demotion recycles a block with live values in its old slots.
+            // Those values remain in the dictionary and only that dictionary
+            // can retain them now; the detached object cannot access the array.
+            for (uint page = 0; page < 48; page++) Assert.True(source.Remove(page * Page, out _));
+            Assert.Null(Slots(oldBlock));
+            for (uint page = 48; page < 64; page++)
+            {
+                Assert.True(source.TryGetValue(page * Page, out var binding));
+                Assert.Same(oldOwner, binding.AnonVma);
+                Assert.True(source.Remove(page * Page, out _));
+            }
+
+            var dense = new AdaptivePageBindingIndex();
+            for (uint page = 0; page < 64; page++)
+                Assert.True(dense.TryAdd(Chunk + page * Page, MappedPageBinding.FromAnonVmaPage(newOwner, page, default)));
+            var clone = new AdaptivePageBindingIndex();
+            clone.EnsureCapacityFrom(dense);
+            var cloneBlock = BlockAt(clone, Chunk);
+            var slots = Slots(cloneBlock);
+            Assert.Equal(64, slots.Length);
+            Assert.All(slots, binding =>
+            {
+                Assert.Null(binding.AnonVma);
+                Assert.Null(binding.Mapping);
+                Assert.Equal(IntPtr.Zero, binding.Ptr);
+            });
+            // Empty reservations are removed and recycled without exposing
+            // stale bindings or retaining a pooled array on the old block.
+            clone.CompleteCloneReservation();
+            Assert.Null(Slots(cloneBlock));
+            Assert.Equal(0, clone.Count);
+            Assert.Empty(clone.Snapshot());
+            for (uint page = 0; page < 64; page++)
+                Assert.True(dense.Remove(Chunk + page * Page, out _, allowDemotion: false));
+        }
+        finally
+        {
+            oldOwner.Release();
+            newOwner.Release();
         }
     }
 
