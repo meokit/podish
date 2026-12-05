@@ -205,7 +205,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxImageDimension2D | 4096 | 32768 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxImageArrayLayers | 256 | 2048 | 16 | BLOCKER | PhysicalProfile.ArrayLayers |
 | limits.maxMemoryAllocationCount | 4096 | 4096 | 256 | BLOCKER | PhysicalProfile.AllocationCount |
-| limits.maxBoundDescriptorSets | 4 | 32 | 1 | BLOCKER | Query + CreateLayout |
+| limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
 | limits.maxFramebufferWidth | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferHeight | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferLayers | 256 | 2048 | 1 | BLOCKER | whole-array framebuffer profile |
@@ -235,7 +235,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxSamplerAllocationCount | 4000 | UNVERIFIED: native value is not evidence of guest support |
 | bufferImageGranularity | 16 | UNVERIFIED: native value is not evidence of guest support |
 | sparseAddressSpaceSize | 549755813888 | UNVERIFIED: native value is not evidence of guest support |
-| maxBoundDescriptorSets | 32 | minimum 4, implemented cap 1 |
+| maxBoundDescriptorSets | 32 | minimum 4, implemented cap 4 |
 | maxPerStageDescriptorSamplers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxPerStageDescriptorUniformBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxPerStageDescriptorStorageBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |

@@ -10,6 +10,7 @@
 #include "array-image-probe.h"
 #include "depth-resolve-probe.h"
 #include "descriptor-template-probe.h"
+#include "four-sets-probe.h"
 #include "multiview-probe.h"
 #include "pending-images-probe.h"
 #include "pending-resources-probe.h"
@@ -652,6 +653,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(multiview_probe(loader, physical, device, queue, pool, 1) == 0);
     CHECK(depth_resolve_probe(loader, physical, device, queue, pool) == 0);
     CHECK(descriptor_template_probe(loader, physical, device, queue, pool) == 0);
+    CHECK(four_sets_probe(loader, physical, device, queue, pool) == 0);
 #endif
     vkDestroyCommandPool(device, pool, NULL);
     for (unsigned i = 0; i < 2; ++i) {

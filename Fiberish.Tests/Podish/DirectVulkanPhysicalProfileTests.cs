@@ -18,7 +18,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         properties.Clear(); memory.Clear();
         Put(properties, 0, (1u << 22) | (1u << 12));
         foreach (int offset in new[] {300, 576, 580, 660, 664}) Put(properties, offset, nativeSide);
-        Put(properties, 312, nativeLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
+        Put(properties, 360, 32); Put(properties, 312, nativeLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
         Put(properties, 316, uint.MaxValue); Put(properties, 320, uint.MaxValue); Put(properties, 324, uint.MaxValue);
         Put(memory, 0, 1); Put(memory, 4, 7); Put(memory, 260, 1);
         BinaryPrimitives.WriteUInt64LittleEndian(memory[264..], heapSize);
@@ -36,6 +36,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(2048u, profile.ImageSide);
         Assert.Equal(16u, profile.ArrayLayers);
         Assert.Equal(16u, profile.DescriptorSlots);
+        Assert.Equal(4u, profile.DescriptorSets);
         Assert.Equal(32UL * 1024 * 1024, profile.AllocationBytes);
         Assert.Equal(16UL * 1024 * 1024, profile.BufferBytes);
         Assert.Equal(256u, Get(profile.GuestProperties, 332));

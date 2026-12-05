@@ -18,10 +18,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal const int MaxModuleBytes = 64 * 1024;
     private const uint MaxIds = 4096;
     private const int Valid = 0, Unsupported = 1, Invalid = -4, NativeOutOfMemory = -2;
-    internal readonly record struct UniformRequirement(uint Binding, uint MinimumBytes, bool RobustEligible);
+    internal readonly record struct DescriptorAddress(uint Set, uint Binding, uint Element);
+    internal readonly record struct UniformRequirement(DescriptorAddress Address, uint MinimumBytes, bool RobustEligible);
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
-    internal sealed record StorageRequirement(uint Binding, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement? Uniform, bool VertexInput, StorageRequirement? Storage, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
+    internal sealed record StorageRequirement(DescriptorAddress Address, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, bool VertexInput, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
 
     private readonly nint _library, _context10, _context11, _relaxedLayoutOptions;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic, _destroyOptions;
@@ -224,6 +225,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly Dictionary<uint, Decoration> _decorations = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _memberBuiltIns = [];
         private readonly HashSet<uint> _blocks = [], _bufferBlocks = [];
+        private readonly HashSet<(uint Type, uint Member)> _nonWritableMembers = [];
         private readonly Dictionary<uint, uint> _descriptorSets = [], _bindings = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _offsets = [];
         private readonly Dictionary<uint, (uint Root, uint Member, bool Writable, uint MemberType)> _resourcePointers = [];
@@ -282,7 +284,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     bool push = _variables[id].Storage == PushConstant;
                     bool writable = !push && (_variables[id].Storage == StorageBuffer || _bufferBlocks.Contains(blockId));
 
-                    if ((push ? _model is not (Fragment or Compute) : writable ? _model != Compute : _model != Fragment) ||
+                    if ((push ? _model is not (Fragment or Compute) : writable ? _model != Compute : _model is not (Fragment or Compute)) ||
                         block.Kind != Op.TypeStruct || member >= block.Members!.Length ||
                         MemberBytes(block.Members[member], writable, push) == 0 ||
                         _types[typeId].B != _variables[id].Storage ||
@@ -302,7 +304,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         typeId == pointer.MemberType;
                     bool store = pointer.Writable && op == Op.Store && w.Length == 3 && w[1] == id &&
                         _valueTypes[w[2]] == pointer.MemberType;
-                    if (!load && !store) return false;
+                    if (!load && !store || store && _nonWritableMembers.Contains((_types[_variables[pointer.Root].TypeId].A, pointer.Member))) return false;
                     // Validated direct resource member only, no pointer
                     // escape, atomics or arbitrary accesses. Reflect both
                     // conditional and unconditional accesses conservatively.
@@ -480,6 +482,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     {
                         case BuiltIn: return _memberBuiltIns.TryAdd((w[1], w[2]), w[4]);
                         case 35: return _offsets.TryAdd((w[1], w[2]), w[4]); // Offset
+                        case 24: return _nonWritableMembers.Add((w[1], w[2])); // NonWritable
                         case 0: case 18: return true;
                         default: return false;
                     }
@@ -628,8 +631,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (t.Kind is Op.TypeArray or Op.TypeStruct && StorageBytes(id) == 0) return null;
             }
             int storage = 0, positions = 0, fragmentOutputs = 0, vertexInputs = 0, vertexBuiltins = 0;
-            UniformRequirement? uniform = null;
-            StorageRequirement? storageBuffer = null;
+            var uniforms = new List<UniformRequirement>();
+            var storages = new List<StorageRequirement>();
+            var resources = new HashSet<DescriptorAddress>();
+            bool storageWrites = false;
             uint pushBytes = 0;
             for (uint id = 1; id < _variables.Length; id++)
             {
@@ -658,11 +663,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     var block = _types[pointer.A];
                     bool writable = variable.Storage == StorageBuffer || _bufferBlocks.Contains(pointer.A);
                     if (variable.Storage == StorageBuffer && (!storageClass || !_blocks.Contains(pointer.A))) return null;
-                    if (writable ? _model != Compute || storageBuffer != null : _model != Fragment || uniform != null || !_blocks.Contains(pointer.A))
+                    if (writable ? _model != Compute : _model is not (Fragment or Compute) || !_blocks.Contains(pointer.A))
                         return null;
                     if (block.Kind != Op.TypeStruct || block.Members!.Length is < 1 or > 4 ||
-                        !_descriptorSets.TryGetValue(id, out uint set) || set != 0 ||
+                        !_descriptorSets.TryGetValue(id, out uint set) || set >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
                         !_bindings.TryGetValue(id, out uint binding) || binding >= 32) return null;
+                    var address = new DescriptorAddress(set, binding, 0);
+                    if (resources.Count >= 8 || !resources.Add(address)) return null;
                     uint required = 0;
                     var accesses = new List<StorageAccess>(4);
                     bool writes = false, robustEligible = true;
@@ -682,10 +689,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     }
                     if (writable)
                     {
-                        if (!writes) return null;
-                        storageBuffer = new StorageRequirement(binding, required, accesses.ToArray(), robustEligible);
+                        storageWrites |= writes;
+                        if (accesses.Count == 0) return null;
+                        storages.Add(new StorageRequirement(address, required, accesses.ToArray(), robustEligible));
                     }
-                    else uniform = new UniformRequirement(binding, required, robustEligible);
+                    else uniforms.Add(new UniformRequirement(address, required, robustEligible));
                     continue;
                 }
                 if (variable.Storage is not (Input or Output)) continue;
@@ -736,8 +744,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             // has no builtin vertex/instance index (separate procedural profile).
             if (vertexInputs > 1 || vertexInputs != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs == 1 ||
-                _model == Compute && storageBuffer != null
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniform, vertexInputs == 1, storageBuffer, pushBytes, _usesMultiview, _requiresInstanceZero) : null;
+                _model == Compute && storageWrites
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), vertexInputs == 1, storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero) : null;
         }
     }
 }

@@ -93,7 +93,7 @@ LIMITS = [
     ('limits.maxImageDimension2D', 4096, 2048, 'PhysicalProfile.ImageSide / framebuffer extent'),
     ('limits.maxImageArrayLayers', 256, 16, 'PhysicalProfile.ArrayLayers'),
     ('limits.maxMemoryAllocationCount', 4096, 256, 'PhysicalProfile.AllocationCount'),
-    ('limits.maxBoundDescriptorSets', 4, 1, 'Query + CreateLayout'),
+    ('limits.maxBoundDescriptorSets', 4, 4, 'Query + CreateLayout'),
     ('limits.maxFramebufferWidth', 4096, 2048, 'PhysicalProfile.ImageSide / framebuffer extent'),
     ('limits.maxFramebufferHeight', 4096, 2048, 'PhysicalProfile.ImageSide / framebuffer extent'),
     ('limits.maxFramebufferLayers', 256, 1, 'whole-array framebuffer profile'),

@@ -10,6 +10,26 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsSeparateFourSetResources()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("FourSetsShaderFixture")!);
+        var words = Regex.Matches(source.ReadToEnd(), @"0x([\da-fA-F]{8})u")
+            .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+        Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
+        Assert.NotNull(shader);
+        Assert.Equal(new[] { new DirectVulkanShaderValidator.DescriptorAddress(0, 3, 0), new(1, 3, 0) },
+            shader!.Uniforms.Select(x => x.Address).OrderBy(x => x.Set));
+        var storage = shader.Storages.OrderBy(x => x.Address.Set).ToArray();
+        Assert.Equal(new[] { new DirectVulkanShaderValidator.DescriptorAddress(2, 7, 0), new(3, 7, 0) }, storage.Select(x => x.Address));
+        Assert.Equal(new DirectVulkanShaderValidator.StorageAccess(0, 16, true, false), Assert.Single(storage[0].Accesses));
+        Assert.Equal(new DirectVulkanShaderValidator.StorageAccess(0, 16, false, true), Assert.Single(storage[1].Accesses));
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsExact16BitResourceIntervals()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
@@ -22,12 +42,13 @@ public sealed class DirectVulkanShaderTargetTests
         var bytes = MemoryMarshal.AsBytes(words.AsSpan());
         Assert.Equal(-8, validator!.Check(bytes, false, false, true, ShaderTarget.Vulkan10, false, out _));
         Assert.Equal(0, validator.Check(bytes, false, false, true, ShaderTarget.Vulkan10, false, out var shader, storage16: true));
-        Assert.NotNull(shader?.Storage);
-        Assert.Equal(18u, shader!.Storage!.MinimumBytes);
-        Assert.False(shader.Storage.RobustEligible);
+        Assert.NotNull(shader);
+        Assert.Single(shader!.Storages);
+        Assert.Equal(18u, shader!.Storages[0].MinimumBytes);
+        Assert.False(shader.Storages[0].RobustEligible);
         Assert.Equal(new DirectVulkanShaderValidator.StorageAccess[] {
             new(0, 8, true, false), new(8, 8, false, true), new(16, 2, false, true)
-        }, shader.Storage.Accesses);
+        }, shader.Storages[0].Accesses);
     }
 
     [Fact]
@@ -50,16 +71,16 @@ public sealed class DirectVulkanShaderTargetTests
             Assert.Equal(0, validator.Check(bytes, false, false, true, ShaderTarget.Vulkan11, false, out _));
             if (module.Groups[1].Value == "relaxed_compute")
             {
-                Assert.Equal(32u, shader!.Storage!.MinimumBytes);
-                Assert.False(shader.Storage.RobustEligible);
+                Assert.Equal(32u, shader!.Storages[0].MinimumBytes);
+                Assert.False(shader.Storages[0].RobustEligible);
                 Assert.Equal(new DirectVulkanShaderValidator.StorageAccess[] {
                     new(0, 4, true, false), new(4, 12, true, false), new(20, 12, false, true)
-                }, shader.Storage.Accesses);
+                }, shader.Storages[0].Accesses);
             }
             else
             {
-                Assert.Equal(16u, shader!.Uniform!.Value.MinimumBytes);
-                Assert.False(shader.Uniform.Value.RobustEligible);
+                Assert.Equal(16u, shader!.Uniforms[0].MinimumBytes);
+                Assert.False(shader.Uniforms[0].RobustEligible);
                 Assert.Equal(16u, shader.PushBytes);
             }
         }
@@ -104,12 +125,13 @@ public sealed class DirectVulkanShaderTargetTests
             Assert.Equal(-8, validator!.Check(bytes, false, false, true, ShaderTarget.Vulkan10, true, out _));
             Assert.Equal(subgroup ? -8 : 0, validator.Check(bytes, false, false, false, ShaderTarget.Vulkan11, false, out _));
             Assert.Equal(0, validator.Check(bytes, false, false, false, ShaderTarget.Vulkan11, true, out var shader));
-            Assert.NotNull(shader?.Storage);
-            Assert.Equal(2u, shader!.Storage!.Binding);
+            Assert.NotNull(shader);
+            Assert.Single(shader!.Storages);
+            Assert.Equal(2u, shader!.Storages[0].Address.Binding);
             if (module.Groups[1].Value == "subgroup_basic_compute")
                 Assert.Equal(new DirectVulkanShaderValidator.StorageAccess[] {
                     new(0, 16, true, true), new(16, 16, false, true)
-                }, shader.Storage.Accesses);
+                }, shader.Storages[0].Accesses);
         }
     }
 }

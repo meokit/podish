@@ -100,8 +100,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly List<ulong> UsedGraphics = new(MaxGraphicsObjects);
         internal readonly List<DescriptorSet> UsedDescriptorSets = new(MaxDescriptorSets);
         internal readonly List<ResourceRange> ShaderReads = new(MaxTransfers);
-        internal ulong BoundSet, BoundSetLayout;
-        internal ulong BoundCompute, BoundComputeSet, BoundComputeLayout;
+        internal readonly ulong[] BoundSets = new ulong[DirectVulkanPhysicalProfile.DescriptorSetsCap],
+            BoundComputeSets = new ulong[DirectVulkanPhysicalProfile.DescriptorSetsCap];
+        internal ulong BoundSetLayout, BoundCompute, BoundComputeLayout;
         internal int ComputeStart, ComputeCount;
         internal ulong PushLayout;
         internal uint PushMask;
@@ -250,8 +251,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.ImageOperations = 0;
         command.UsedGraphics.Clear();
         command.UsedDescriptorSets.Clear(); command.ShaderReads.Clear();
-        command.BoundSet = command.BoundSetLayout = 0;
-        command.BoundCompute = command.BoundComputeSet = command.BoundComputeLayout = 0;
+        Array.Clear(command.BoundSets); Array.Clear(command.BoundComputeSets);
+        command.BoundSetLayout = command.BoundCompute = command.BoundComputeLayout = 0;
         command.ComputeStart = command.ComputeCount = 0;
         command.PushLayout = 0; command.PushMask = 0;
         command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;

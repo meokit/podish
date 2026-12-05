@@ -32,11 +32,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint flags = U32(info, 16);
         if (!Header(info, 29) || (flags != 0 && (flags != DispatchBaseFlag || !d.DeviceGroupEnabled)) || U64(info, 80) != 0 || unchecked((int)U32(info, 88)) != -1 ||
             !GetGraphics(d, layoutToken, GraphicsKind.Layout, out var layout) ||
-            !ReadStage(d, task, info.Slice(24, 48), 32, out var name, out var shader) || shader!.Storage is not { } storage ||
-            !d.DescriptorLayouts.TryGetValue(layout.ParentA, out var descriptorLayout) ||
-            !descriptorLayout.Find(storage.Binding, 0, 1, out var binding) || binding.Count != 1 ||
-            binding.Type != 7 || (binding.Stages & 32) == 0 ||
+            !ReadStage(d, task, info.Slice(24, 48), 32, out var name, out var shader) || shader!.Storages.Length == 0 ||
             !CompatiblePush(layout, shader.PushBytes, 32)) return InitializationFailed;
+        foreach (var resource in shader.Storages)
+            if (!ShaderDescriptorCompatible(d, layout, resource.Address, 7, 32)) return InitializationFailed;
+        foreach (var resource in shader.Uniforms)
+            if (!ShaderDescriptorCompatible(d, layout, resource.Address, 6, 32)) return InitializationFailed;
         Put64(info, 72, layout.Handle);
         WriteToken(task, f[6], 0);
         ulong token = Token((uint)s.Token), handle = 0;
@@ -53,7 +54,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return rc;
         }
         return SaveGraphics(d, task, token, f[6], GraphicsKind.ComputePipeline, handle, layoutToken, 0,
-            0, 0, null, storage: storage, pushBytes: shader.PushBytes, pushStages: 32, dispatchBase: flags == DispatchBaseFlag);
+            0, 0, null, uniform: shader.Uniforms, storage: shader.Storages, pushBytes: shader.PushBytes, pushStages: 32, dispatchBase: flags == DispatchBaseFlag);
     }
 
     private static bool CanComputeRecord(Device d, CommandBuffer c) => (d.QueueFlags & 2) != 0 &&
@@ -71,32 +72,42 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!CanComputeRecord(d, c) || c.ComputeCount != 0 ||
             !GetGraphics(d, c.BoundCompute, GraphicsKind.ComputePipeline, out var pipeline) ||
-            pipeline.Storage is not { } storage || !PushReady(c, pipeline) || c.BoundComputeLayout != pipeline.ParentA ||
-            !d.DescriptorSets.TryGetValue(c.BoundComputeSet, out var set) ||
-            !set.Layout.Find(storage.Binding, 0, 1, out var binding) || binding.Type != 7 ||
-            c.Transfers.Count + storage.Accesses.Length > MaxTransfers) return false;
-        var reference = set.Slots[binding.Start];
-        if (!reference.Initialized) return false;
-        if (storage.MinimumBytes > reference.Range)
-        {
-            if (!storage.RobustEligible || !TryRobustRange(d, reference.A, reference.Offset, reference.Range, storage.MinimumBytes, 32, out var robust))
-                return false;
-            c.ComputeStart = c.Transfers.Count;
-            c.Transfers.Add(new Transfer(robust, robust));
-            c.ComputeCount = 1;
-            return true;
-        }
-
+            pipeline.Storages.Length == 0 || !PushReady(c, pipeline)) return false;
         c.ComputeStart = c.Transfers.Count;
-        foreach (var access in storage.Accesses)
+        foreach (var uniform in pipeline.Uniforms)
         {
-            if (!TryResourceRange(d, reference.A, reference.Offset + access.Offset, access.Length, 32, out _, out var range))
-                return false;
-            // Even a conditionally written member starts with the existing
-            // coherent guest bytes. Upload as read and download actual writes.
-            c.Transfers.Add(new Transfer(range, access.Write ? range : null));
+            if (c.Transfers.Count >= MaxTransfers || !UniformRange(d, c, pipeline, true, uniform, out var read)) return false;
+            c.Transfers.Add(new Transfer(read, null));
         }
-        c.ComputeCount = storage.Accesses.Length;
+        foreach (var storage in pipeline.Storages)
+        {
+            if (!TryBoundDescriptor(d, c, pipeline, true, storage.Address, 7, out var reference) ||
+                c.Transfers.Count + storage.Accesses.Length > MaxTransfers) return false;
+            if (storage.MinimumBytes > reference.Range)
+            {
+                if (!storage.RobustEligible || !TryRobustRange(d, reference.A, reference.Offset, reference.Range,
+                        storage.MinimumBytes, 32, out var robust)) return false;
+                c.Transfers.Add(new Transfer(robust, robust));
+                continue;
+            }
+            foreach (var access in storage.Accesses)
+            {
+                if (!TryResourceRange(d, reference.A, reference.Offset + access.Offset, access.Length, 32, out _, out var range))
+                    return false;
+                // Preserve conditional writes and track exact reflected members.
+                c.Transfers.Add(new Transfer(range, access.Write ? range : null));
+            }
+        }
+        // Reject overlapping descriptor write ranges; the one-invocation
+        // profile does not prove distinct interface variables alias safely.
+        for (int i = c.ComputeStart; i < c.Transfers.Count; i++)
+            for (int j = c.ComputeStart; j < i; j++)
+            {
+                var a = c.Transfers[i]; var b = c.Transfers[j];
+                if (a.Write is { } aw && b.Read is { } br && RangesOverlap(aw, br) ||
+                    b.Write is { } bw && a.Read is { } ar && RangesOverlap(bw, ar)) return false;
+            }
+        c.ComputeCount = c.Transfers.Count - c.ComputeStart;
         return true;
     }
 

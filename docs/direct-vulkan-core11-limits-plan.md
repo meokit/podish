@@ -325,3 +325,32 @@ A separate native 4× MSAA image clear/resolve/readback checks every
 layer. The fills use their own bounded command buffer; no recording
 quota or memory budget is increased. This is not a claim of 256 layers
 or arbitrary per-subresource layout support.
+
+### Descriptor sets: four native sets
+
+The profile now clamps maxBoundDescriptorSets to four. Pipeline layouts
+retain ordered descriptor-layout identities, validate aggregate native
+per-stage and per-layout descriptor counts, and own references to every
+definition. Command buffers keep separate four-entry graphics and compute
+binding tables. Partial bind ranges on the same layout preserve the
+other entries; changing layout identity conservatively requires fresh
+bindings. Every historically bound set stays retained for recording
+invalidation. Descriptor work is still synchronous; deferred transfer
+submission excludes commands using descriptor sets, and the owner gate
+does not permit descriptor mutations during native pending work.
+
+The validator reflects every supported resource by (set,binding,element).
+This slice permits up to eight independent plain buffer block variables
+with static member accesses, element zero (no shader descriptor arrays
+yet). Fragment uniform and compute uniform/storage resources are recorded
+as exact validated resource ranges. Compute requires at least one actual
+storage write; read-only storage inputs are supported, and overlapping
+interface write ranges are rejected. All ranges and the unchanged
+16-transfer command budget are validated before native dispatch.
+The actual Bionic probe binds four native sets in nonzero suffix/prefix
+batches and rebinds one middle set, then dispatches a Vulkan 1.0 shader
+using two uniforms at binding 3, storage input/output at binding 7 in
+different sets. It verifies four computed floats and unchanged inputs
+and guard words. The same SPIR-V is checked by the pinned-validator
+reflection test. This does not enable asynchronous descriptor work,
+shader descriptor arrays, sampling, or descriptor indexing.

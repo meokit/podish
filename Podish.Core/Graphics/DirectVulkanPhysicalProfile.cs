@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 internal sealed class DirectVulkanPhysicalProfile
 {
     internal const uint ImageSideCap = 2048, ArrayLayerCap = 16, AllocationCountCap = 256,
-        PushBytesCap = 128, DescriptorSlotsCap = 16;
+        PushBytesCap = 128, DescriptorSlotsCap = 16, DescriptorSetsCap = 4;
     internal const ulong AllocationBytesCap = 32UL * 1024 * 1024, BufferBytesCap = 16UL * 1024 * 1024;
 
     internal readonly record struct MemoryType(uint Flags, uint HeapIndex, ulong HeapSize);
@@ -16,7 +16,7 @@ internal sealed class DirectVulkanPhysicalProfile
     private readonly MemoryType[] _memoryTypes;
     internal ReadOnlySpan<MemoryType> MemoryTypes => _memoryTypes;
     internal readonly uint NativeAllocationCount, AllocationCount, ImageSide, ArrayLayers,
-        FramebufferWidth, FramebufferHeight, ViewportWidth, ViewportHeight, PushBytes, DescriptorSlots, TexelElements, UniformRange, StorageRange;
+        FramebufferWidth, FramebufferHeight, ViewportWidth, ViewportHeight, PushBytes, DescriptorSlots, DescriptorSets, TexelElements, UniformRange, StorageRange;
     internal readonly ulong AllocationBytes, BufferBytes;
     internal uint NativeApi => U32(_nativeProperties, 0);
     internal ReadOnlySpan<byte> NativeProperties => _nativeProperties;
@@ -45,7 +45,7 @@ internal sealed class DirectVulkanPhysicalProfile
         FramebufferHeight = Clamp(664, ImageSide);
         ViewportWidth = Clamp(576, ImageSide);
         ViewportHeight = Clamp(580, ImageSide);
-        Clamp(360, 1); // maxBoundDescriptorSets
+        DescriptorSets = Clamp(360, DescriptorSetsCap); // maxBoundDescriptorSets
         Clamp(572, 1); // maxViewports
         Clamp(668, 1); // maxFramebufferLayers
         Clamp(688, 1); // maxColorAttachments
