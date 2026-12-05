@@ -45,13 +45,39 @@ public sealed class DirectVulkanDescriptorBudgetTests
         var profile = Profile(stageResources: 4);
         var budget = new DirectVulkanDescriptorBudget(profile);
         Assert.True(budget.Add(1, 3, 16));
-        Assert.True(budget.Add(0, 5, 16));
+        Assert.True(budget.Add(0, 13, 16));
         Assert.True(budget.FragmentColorsFit(1));
         Assert.False(budget.FragmentColorsFit(2));
         Assert.False(budget.Add(0, 1, 16));
         budget = new(profile);
         Assert.True(budget.Add(1, 4, 1));
         Assert.False(budget.Add(2, 1, 1)); // another resource, despite category capacity
+    }
+
+    [Fact]
+    public void CombinedSamplerUsesIndependentNativeSamplerAndImageLimits()
+    {
+        var original = Profile();
+        var props = original.NativeProperties.ToArray();
+        BinaryPrimitives.WriteUInt32LittleEndian(props.AsSpan(364), 4);
+        BinaryPrimitives.WriteUInt32LittleEndian(props.AsSpan(376), 6);
+        BinaryPrimitives.WriteUInt32LittleEndian(props.AsSpan(392), 9);
+        BinaryPrimitives.WriteUInt32LittleEndian(props.AsSpan(412), 13);
+        Assert.True(DirectVulkanPhysicalProfile.TryCreate(props, original.NativeMemoryProperties, 1024, 1UL << 30, out var profile));
+        var budget = new DirectVulkanDescriptorBudget(profile);
+        Assert.True(budget.Add(1, 4, 1));
+        Assert.True(budget.Add(2, 2, 1));
+        Assert.False(budget.Add(0, 1, 1));
+        budget = new(profile);
+        Assert.True(budget.Add(1, 4, 1));
+        Assert.True(budget.Add(1, 4, 16));
+        Assert.True(budget.Add(1, 1, 32));
+        Assert.False(budget.Add(1, 1, 32));
+        budget = new(profile);
+        Assert.True(budget.Add(2, 6, 1));
+        Assert.True(budget.Add(2, 6, 16));
+        Assert.True(budget.Add(2, 1, 32));
+        Assert.False(budget.Add(2, 1, 32));
     }
 
     [Fact]

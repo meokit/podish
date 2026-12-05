@@ -210,10 +210,10 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
 | limits.maxPerStageDescriptorUniformBuffers | 12 | 1048576 | 72 | PASS | native 12/24/72 compute, plus 36 vertex and 36 fragment ranges |
 | limits.maxDescriptorSetUniformBuffers | 72 | 1048576 | 72 | PASS | all 72 distinct ranges consumed in native compute and graphics |
-| limits.maxPerStageDescriptorSamplers | 16 | 1048576 | 8 | BLOCKER | bounded layout count; full shader consumption pending |
-| limits.maxDescriptorSetSamplers | 96 | 1048576 | 24 | BLOCKER | bounded aggregate layout count; full shader consumption pending |
-| limits.maxPerStageDescriptorSampledImages | 16 | 1048576 | 8 | BLOCKER | bounded layout count; full shader consumption pending |
-| limits.maxDescriptorSetSampledImages | 96 | 1048576 | 24 | BLOCKER | bounded aggregate layout count; full shader consumption pending |
+| limits.maxPerStageDescriptorSamplers | 16 | 1048576 | 16 | PASS | 16 native vertex and fragment combined, 16 separate sampler descriptors |
+| limits.maxDescriptorSetSamplers | 96 | 1048576 | 32 | BLOCKER | 32 native combined across vertex/fragment; opaque array expansion pending |
+| limits.maxPerStageDescriptorSampledImages | 16 | 1048576 | 16 | PASS | 16 native RGBA8 2D layers; combined and separate |
+| limits.maxDescriptorSetSampledImages | 96 | 1048576 | 32 | BLOCKER | 32 native combined across vertex/fragment; opaque array expansion pending |
 | limits.maxPerStageDescriptorStorageImages | 4 | 1048576 | 2 | BLOCKER | two typed compute storage images |
 | limits.maxDescriptorSetStorageImages | 24 | 1048576 | 2 | BLOCKER | two typed compute storage images |
 | limits.maxPerStageDescriptorInputAttachments | 4 | 1048576 | 0 | BLOCKER | input attachments not supported |
@@ -260,19 +260,19 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | bufferImageGranularity | 16 | UNVERIFIED: native value is not evidence of guest support |
 | sparseAddressSpaceSize | 549755813888 | UNVERIFIED: native value is not evidence of guest support |
 | maxBoundDescriptorSets | 32 | minimum 4, implemented cap 4 |
-| maxPerStageDescriptorSamplers | 1048576 | minimum 16, implemented cap 8 |
+| maxPerStageDescriptorSamplers | 1048576 | minimum 16, implemented cap 16 |
 | maxPerStageDescriptorUniformBuffers | 1048576 | minimum 12, implemented cap 72 |
 | maxPerStageDescriptorStorageBuffers | 1048576 | layout cap 1025 (verified sparse 1024 + output); full static consumption pending |
-| maxPerStageDescriptorSampledImages | 1048576 | minimum 16, implemented cap 8 |
+| maxPerStageDescriptorSampledImages | 1048576 | minimum 16, implemented cap 16 |
 | maxPerStageDescriptorStorageImages | 1048576 | minimum 4, implemented cap 2 |
 | maxPerStageDescriptorInputAttachments | 1048576 | minimum 4, implemented cap 0 |
 | maxPerStageResources | 4294967295 | layout cap 1025 (verified sparse array + output); simultaneous full shader resource consumption pending |
-| maxDescriptorSetSamplers | 1048576 | minimum 96, implemented cap 24 |
+| maxDescriptorSetSamplers | 1048576 | minimum 96, implemented cap 32 |
 | maxDescriptorSetUniformBuffers | 1048576 | minimum 72, implemented cap 72 |
 | maxDescriptorSetUniformBuffersDynamic | 32 | minimum 8, implemented cap 8 |
 | maxDescriptorSetStorageBuffers | 1048576 | layout aggregate cap 1025; full static consumption/minimum semantics pending |
 | maxDescriptorSetStorageBuffersDynamic | 32 | minimum 4, implemented cap 4 |
-| maxDescriptorSetSampledImages | 1048576 | minimum 96, implemented cap 24 |
+| maxDescriptorSetSampledImages | 1048576 | minimum 96, implemented cap 32 |
 | maxDescriptorSetStorageImages | 1048576 | minimum 24, implemented cap 2 |
 | maxDescriptorSetInputAttachments | 1048576 | minimum 4, implemented cap 0 |
 | maxVertexInputAttributes | 32 | minimum 16, implemented cap 16 |

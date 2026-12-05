@@ -748,7 +748,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         if (FloatInterfaceComponents(_valueTypes[w[4]]) != (viewType == 1 ? 2u : 3u) ||
                             explicitLod && !ExplicitSampleOperands(w, viewType)) return false;
                         _samples.Add(sample);
-                        return _samples.Count <= 8;
+                        return _samples.Count <= 16;
                     default: return false;
                 }
             }
@@ -1272,9 +1272,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             var opaqueAddresses = new Dictionary<uint, DescriptorAddress>();
             var resources = new HashSet<DescriptorAddress>();
             var declaredBindings = new HashSet<(uint Set, uint Binding)>();
-            const int nonUniformCap = 8;
-            const int bindingCap = (int)DirectVulkanPhysicalProfile.UniformDescriptorCap + nonUniformCap;
-            int nonUniformResources = 0;
+            const int storageCap = 8, opaqueCap = 32; // sixteen separate image + sampler pairs
+            const int bindingCap = (int)DirectVulkanPhysicalProfile.UniformDescriptorCap + storageCap + opaqueCap;
+            int storageResources = 0, opaqueResources = 0;
             bool storageWrites = false;
             uint pushBytes = 0, pushMask = 0;
             for (uint id = 1; id < _variables.Length; id++)
@@ -1290,7 +1290,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         !_bindings.TryGetValue(id, out uint sampleBinding) || sampleBinding >= 32 ||
                         declaredBindings.Count >= bindingCap || !declaredBindings.Add((sampleSet, sampleBinding))) return null;
                     var address = new DescriptorAddress(sampleSet, sampleBinding, 0);
-                    if (++nonUniformResources > nonUniformCap || !resources.Add(address)) return null;
+                    if ((MultiCompute ? ++storageResources > storageCap : ++opaqueResources > opaqueCap) ||
+                        !resources.Add(address)) return null;
                     if (MultiCompute)
                     {
                         if (!_storageImageAccesses.TryGetValue(id, out var access) ||
@@ -1384,7 +1385,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         used = true;
                         var address = new DescriptorAddress(set, binding, element);
                         if (!resources.Add(address) ||
-                            (writable ? ++nonUniformResources > nonUniformCap : uniforms.Count >= DirectVulkanPhysicalProfile.UniformDescriptorCap)) return null;
+                            (writable ? ++storageResources > storageCap : uniforms.Count >= DirectVulkanPhysicalProfile.UniformDescriptorCap)) return null;
                         if (writable)
                         {
                             storageWrites |= writes;

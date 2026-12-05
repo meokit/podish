@@ -1949,3 +1949,16 @@ resource record ceiling is 96, overall record ceiling 128, and
 transfer/operation ceilings remain 16. The shader validator's
 uniform count is independent of the older eight non-uniform
 resources. Unrestricted descriptor addressing is not enabled.
+
+The sampled descriptor stage minima are now 16 per sampler/image
+category and 32 aggregate. A four-set native draw consumes 16
+combined sampler descriptors in the vertex shader (explicit LOD)
+and 16 distinct descriptor slots in the fragment shader, with
+16 different 2D views of one 16-layer image and four native address
+modes. Another draw consumes 16 separate image and 16 separate
+sampler descriptors. Both verify 576 pixels including row-dependent
+samples and 448 untouched pixels. The resource validator's bounded
+opaque and buffer limits are independent. The aggregate minimum
+96 is not yet met: the current eight-binding-per-set scalar opaque
+path tops out at 32 distinct bindings, so static opaque array
+reflection/retirement is the next prerequisite.

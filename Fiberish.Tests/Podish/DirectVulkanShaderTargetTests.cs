@@ -500,6 +500,37 @@ public sealed class DirectVulkanShaderTargetTests
     }
 
     [Fact]
+    public void PinnedValidatorReflectsSixteenCombinedOrSeparateSamplerPairs()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("SamplerMinimaShaderFixtures")!);
+        int accepted = 0;
+        foreach (Match module in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u").Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
+            string fixture = module.Groups[1].Value;
+            bool separate = fixture.Contains("separate"), vertex = fixture.EndsWith("_vert");
+            uint stage = vertex ? 1u : 16u;
+            int count = separate && vertex ? 0 : 16;
+            Assert.Equal(count, shader!.Samples.Length);
+            Assert.Equal(count, shader.Samples.Select(s => s.Image).Distinct().Count());
+            Assert.All(shader.Samples, s =>
+            {
+                Assert.Equal(stage, s.Stages);
+                Assert.Equal(separate, s.Sampler.HasValue);
+                Assert.Equal(1u, s.ViewType);
+            });
+            if (separate && !vertex) Assert.Equal(16, shader.Samples.Select(s => s.Sampler).Distinct().Count());
+            ++accepted;
+        }
+        Assert.Equal(4, accepted);
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsEveryUniformElementWithCorrectStage()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

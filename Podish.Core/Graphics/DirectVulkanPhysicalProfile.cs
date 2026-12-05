@@ -66,8 +66,8 @@ internal sealed class DirectVulkanPhysicalProfile
         // 1024-element + output sparse-array path.
         Clamp(368, Math.Min(UniformDescriptorCap, pipelineSlots));
         uint uniformTotal = Clamp(396, Math.Min(UniformDescriptorCap, pipelineSlots));
-        Clamp(364, Math.Min(8u, pipelineSlots)); Clamp(392, Math.Min(24u, pipelineSlots));
-        Clamp(376, Math.Min(8u, pipelineSlots)); Clamp(412, Math.Min(24u, pipelineSlots));
+        Clamp(364, Math.Min(16u, pipelineSlots)); Clamp(392, Math.Min(32u, pipelineSlots));
+        Clamp(376, Math.Min(16u, pipelineSlots)); Clamp(412, Math.Min(32u, pipelineSlots));
         Clamp(372, Math.Min(1025u, pipelineSlots)); uint storageTotal = Clamp(404, Math.Min(1025u, pipelineSlots));
         Clamp(380, Math.Min(2u, pipelineSlots)); Clamp(416, Math.Min(2u, pipelineSlots));
         Clamp(384, 0); Clamp(420, 0); // input attachments not supported
