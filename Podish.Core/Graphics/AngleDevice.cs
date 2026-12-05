@@ -61,7 +61,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     internal Inode CreateInode(SuperBlock superBlock) => new DeviceInode(superBlock, this);
 
-    private sealed class DeviceInode : Inode
+    private sealed class DeviceInode : Inode, IAsyncIoctl
     {
         private readonly AngleDevice _device;
 
@@ -81,7 +81,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             base.Open(file);
             var session = new Session();
             file.PrivateData = session;
-            _device._sessions.Add(session);
+            using (_device._angle.EnterDisplayLock())
+                _device._sessions.Add(session);
         }
 
         public override void Release(LinuxFile file)
@@ -93,8 +94,13 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg) =>
             request is RequestV1 or RequestV2 && file.PrivateData is Session session
-                ? _device.Invoke(session, task, arg, request == RequestV2)
+                ? _device.Invoke(session, task, arg, request == RequestV2, false, out _)
                 : -(int)Errno.ENOTTY;
+
+        ValueTask<int> IAsyncIoctl.IoctlAsync(LinuxFile file, FiberTask task, uint request, ulong arg) =>
+            request is RequestV1 or RequestV2 && file.PrivateData is Session session
+                ? _device.InvokeIoctlAsync(session, task, arg, request == RequestV2)
+                : ValueTask.FromResult(-(int)Errno.ENOTTY);
     }
 
     private sealed class Session
@@ -134,16 +140,21 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal bool Deleted;
         internal GbmBuffers? Buffers;
         internal Dictionary<LinuxFile, LinearImport>? LinearImports;
+        internal PendingLinearPresent? PendingPresent;
     }
 
     private readonly record struct Binding(uint Context, uint Draw, uint Read);
 
-    private int Invoke(Session session, FiberTask task, ulong address, bool extended)
+    private ValueTask<int> InvokeIoctlAsync(Session session, FiberTask task, ulong address, bool extended)
     {
-        if (_disposed) return -(int)Errno.ENODEV;
-        // Forked guests reopen the device and never reuse the parent's guest addresses.
-        session.Owner ??= task.Process;
-        if (!ReferenceEquals(session.Owner, task.Process)) return -(int)Errno.EPERM;
+        int result = Invoke(session, task, address, extended, true, out var pending);
+        return pending == null ? ValueTask.FromResult(result) : FinishLinearPresentAsync(pending, task, address);
+    }
+
+    private int Invoke(Session session, FiberTask task, ulong address, bool extended, bool allowPending,
+        out PendingLinearPresent? pending)
+    {
+        pending = null;
         var guest = new GuestMemory(task);
         Span<uint> wire = stackalloc uint[1 + 11];
         try
@@ -156,6 +167,10 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             int value;
             using (_angle.EnterDisplayLock())
             {
+                if (_disposed || !_sessions.Contains(session)) return -(int)Errno.ENODEV;
+                // Forked guests reopen the device and never reuse the parent's guest addresses.
+                session.Owner ??= task.Process;
+                if (!ReferenceEquals(session.Owner, task.Process)) return -(int)Errno.EPERM;
                 bool stringAddress = extended && op is GeneratedGlesAbi.StringAddress or GeneratedGlesAbi.StringIndexAddress;
                 if (stringAddress || op >= GlFirst && op - GlFirst < GlNames.Length)
                 {
@@ -184,17 +199,27 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                         value = 0;
                     }
                 }
+                else if (_linearWayland && op == (uint)EglOperation.PresentWaylandGpu)
+                    value = PrepareLinearPresent(session, task, args[0], (int)args[1], args[2], allowPending, out pending);
                 else
                     value = DispatchEgl(session, task, op, args, guest);
             }
 
-            return task.CPU.CopyToUser(address + sizeof(uint), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in value)))
-                ? 0 : -(int)Errno.EFAULT;
+            if (pending != null) return 0;
+            return WriteIoctlResult(task, address, value, _linearWayland && op == (uint)EglOperation.PresentWaylandGpu);
         }
         catch (GuestTransferException ex)
         {
             return -(int)ex.Errno;
         }
+    }
+
+    private static int WriteIoctlResult(FiberTask task, ulong address, int value, bool fenceResult)
+    {
+        if (task.CPU.CopyToUser(address + sizeof(uint), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in value))))
+            return 0;
+        if (fenceResult && value >= 0) task.Process.Syscalls.TryFreeFD(value, task);
+        return -(int)Errno.EFAULT;
     }
 
     private int DispatchEgl(Session session, FiberTask task, uint op, Span<uint> a, GuestMemory guest)
@@ -482,8 +507,6 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         if (!session.Surfaces.TryGetValue(id, out var surface) || surface.Kind != Wayland ||
             !session.Bindings.TryGetValue(task, out var binding) || binding.Draw != id)
             return -0x300D;
-        if (_linearWayland)
-            return PresentLinearWayland(session, task, surface, binding, fd, pitch);
         if (_kms == null) return -0x300D;
         var file = task.Process.Syscalls.GetFD(fd, task);
         if (DrmCardInode.GetGpuPrimeBuffer(file, (uint)surface.Width, (uint)surface.Height, pitch, 0x34325258)

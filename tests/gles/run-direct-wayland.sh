@@ -17,7 +17,7 @@ if [[ ! -f "$glue/libEGL.so.1" ]]; then
 fi
 cc=("${ZIG:-zig}" cc -target x86-linux-gnu.2.11 -O2 -Wall -Wextra -Werror)
 "${cc[@]}" -I"$repo/graphics/guest/include" -I"$root/usr/include" "$here/direct-wayland.c" \
-    -L"$glue" -L"$root/usr/lib/i386-linux-gnu" -lEGL -lGLESv2 -lwayland-client -lwayland-egl \
+    -L"$glue" -L"$root/usr/lib/i386-linux-gnu" -lEGL -lGLESv2 -lwayland-client -lwayland-egl -pthread \
     -o "$root/podish-direct-wayland-probe"
 export PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" PODISH_HOST_ZINK_VULKAN_LIBRARY="$driver"
 export PODISH_GLES_GUEST_DIR="$glue" PODISH_SHARED_GPU_BACKING=1 PODISH_VENUS_PROTOCOL=0
@@ -41,6 +41,30 @@ retired = sum(map(int, re.findall(r"Host GL retired (\d+) shared GPU slot import
 assert retired == imports, (retired, imports)
 print(f"PASS: 8 transfers, 8 GPU compositions, {imports} persistent imports retired")
 PY
+if [[ ${PODISH_GLES_EPOCH_TESTS:-0} == 1 ]]; then
+    for mode in wait cancel; do
+        "${run[@]}" --wayland-desktop-size 160x160 --log-file "$logs/epoch-$mode-engine.log" \
+            -e PODISH_EXPECT_RENDERER=zink -e PODISH_TEST_GPU_EPOCH="$mode" -- /podish-direct-wayland-probe \
+            >"$logs/epoch-$mode.log" 2>&1
+        grep "PASS: shared GPU epoch $mode" "$logs/epoch-$mode.log"
+        python3 - "$logs/epoch-$mode-engine.log" "$mode" <<'PY'
+import sys
+log = open(sys.argv[1]).read()
+assert log.count("Host GL waiting for shared GPU consumer retirement") >= (2 if sys.argv[2] == "cancel" else 1)
+assert log.count("Host GL shared GPU transfer ") == 2
+assert log.count("Composited a Wayland GPU buffer") == 1
+# Reader must actually have reached the native compositor, then the
+# detach's empty output must be submitted before the second copy.
+composited = log.index("Composited a Wayland GPU buffer")
+detached = log.index("Wayland SDL host presented surfaces=0", composited)
+assert detached < log.rindex("Host GL shared GPU transfer ")
+assert log.count("Host GL imported shared GPU slot") == 1
+assert "Host GL retired 1 shared GPU slot imports" in log
+assert "failed to retire" not in log and "Could not import the GPU buffer" not in log
+print("PASS: host write reservation waited without copying until real reader retirement")
+PY
+    done
+fi
 if [[ ${PODISH_GLES_WESTON:-0} == 1 ]]; then
     # Unmodified distro application. timeout may report 124 on requested stop.
     status=0

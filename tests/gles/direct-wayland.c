@@ -5,9 +5,11 @@
 #include "../../graphics/guest/transport.h"
 #include <GLES2/gl2.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-egl.h>
@@ -82,6 +84,42 @@ static void (*wm_listener[])(void) = {(void (*)(void))ping};
 static void (*surf_listener[])(void) = {(void (*)(void))configure};
 static void (*top_listener[])(void) = {(void (*)(void))top_configure, (void (*)(void))top_close};
 
+struct retire_args {
+    struct wl_display* display;
+    struct wl_surface* surface;
+    int result;
+};
+
+static void* detach_later(void* opaque) {
+    struct retire_args* args = opaque;
+    usleep(200000);
+    wl_surface_attach(args->surface, NULL, 0, 0);
+    wl_surface_commit(args->surface);
+    args->result = wl_display_roundtrip(args->display);
+    return NULL;
+}
+
+static uint64_t open_fds(void) {
+    uint64_t mask = 0;
+    for (int fd = 0; fd < 64; ++fd)
+        if (fcntl(fd, F_GETFD) >= 0)
+            mask |= UINT64_C(1) << fd;
+    return mask;
+}
+
+static int find_new_slot(uint64_t before) {
+    int found = -1;
+    for (int fd = 0; fd < 64; ++fd) {
+        struct stat st;
+        if (!(before & (UINT64_C(1) << fd)) && fstat(fd, &st) == 0 && st.st_size >= 64 * 64 * 4) {
+            if (found >= 0)
+                return -1;
+            found = fd;
+        }
+    }
+    return found;
+}
+
 int main(void) {
     struct wl_display* display = wl_display_connect(NULL);
     CHECK(display);
@@ -128,7 +166,9 @@ int main(void) {
         CHECK(pg_gl(PG_PRESENT_WAYLAND_GPU, pg_ptr(s), (uint32_t)-1, 1) == -EGL_BAD_PARAMETER);
         close(invalid_fd);
     }
-    for (int i = 0; i < 8; ++i) {
+    const char* epoch_test = getenv("PODISH_TEST_GPU_EPOCH");
+    uint64_t original_fds = epoch_test ? open_fds() : 0;
+    for (int i = 0; i < (epoch_test ? 1 : 8); ++i) {
         int width = i < 4 ? 64 : 96;
         int height = 64;
         if (i == 4) {
@@ -149,6 +189,32 @@ int main(void) {
         printf("Submitted frame %d (%dx%d)\n", i + 1, width, height);
         usleep(30000);
     }
+    if (epoch_test) {
+        // Deliberately omit the usual wl_buffer.release gate in this test.
+        // Host arbitration must block this raw request while the compositor
+        // still holds an accepted reader for the original frame.
+        int slot = find_new_slot(original_fds);
+        CHECK(slot >= 0);
+        struct retire_args retire = {display, surface, -1};
+        pthread_t thread;
+        int fence;
+        if (!strcmp(epoch_test, "wait")) {
+            CHECK(pthread_create(&thread, NULL, detach_later, &retire) == 0);
+            fence = pg_gl(PG_PRESENT_WAYLAND_GPU, pg_ptr(s), (uint32_t)slot, 256);
+            CHECK(pthread_join(thread, NULL) == 0 && retire.result >= 0);
+        } else {
+            CHECK(!strcmp(epoch_test, "cancel"));
+            CHECK(pg_gl(PG_PRESENT_WAYLAND_GPU, pg_ptr(s), (uint32_t)slot, 256) == -EGL_BAD_ACCESS);
+            // The canceled reservation must not poison the cached import.
+            // Retire the previous reader from a different guest thread.
+            CHECK(pthread_create(&thread, NULL, detach_later, &retire) == 0);
+            fence = pg_gl(PG_PRESENT_WAYLAND_GPU, pg_ptr(s), (uint32_t)slot, 256);
+            CHECK(pthread_join(thread, NULL) == 0 && retire.result >= 0);
+        }
+        CHECK(fence >= 0);
+        close(fence);
+        printf("PASS: shared GPU epoch %s and reacquisition\n", epoch_test);
+    }
     CHECK(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
     CHECK(eglDestroySurface(d, s) && eglDestroyContext(d, context) && eglTerminate(d));
     wl_egl_window_destroy(window);
@@ -160,6 +226,7 @@ int main(void) {
     wl_compositor_destroy(compositor);
     CHECK(wl_display_roundtrip(display) >= 0);
     wl_display_disconnect(display);
-    puts("PASS: real Wayland GLES window, eight frames and resize");
+    if (!epoch_test)
+        puts("PASS: real Wayland GLES window, eight frames and resize");
     return 0;
 }

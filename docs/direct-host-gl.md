@@ -221,14 +221,21 @@ queue, or copy-time intermediate image is created.
   C# device handles existing ANGLE dispatch. The existing Vulkan
   compositor imports the shared memory as a storage buffer and samples
   it on the GPU.
-- This is the same explicit producer/consumer handoff contract as
-  Stage7b (not a host-wide implicit reservation system). The producer
-  lease prevents a second native importer; a well-behaved client must
-  wait for compositor release before writing its slot again. A
-  malicious/incorrect guest's arbitrary out-of-protocol writes are
-  not globally prevented by this profile. Shared reader/writer
-  retirement enforcement should be coordinated with Vulkan, not added
-  as GL-only state.
+- The later shared epoch API (parent `89ca3300`) closes the producer/
+  consumer race independently of guest release events. Native GL now
+  participates via `AcquireDirect(..., participateInEpochs: true)`.
+  Each swap reserves a write, waits for existing actual GPU readers
+  outside the EGL/display lock using the asynchronous ioctl path, then
+  revalidates the exact owner, binding, surface and native import.
+  `TryBegin` precedes any backing write; `Publish` follows actual GPU
+  completion and successful EGL swap. Timeout, task retirement and
+  surface teardown cancel pending reservations. A failed copy retires
+  the native import before abandoning the active write, or quarantines
+  the import and epoch together on unproven GPU retirement. No separate
+  GL-specific backing or reader arbitration. Ordinary guest buffer
+  release still controls the guest adapter's slot selection. As with
+  the shared Vulkan contract, arbitrary guest CPU mmap writes are
+  outside GPU epoch arbitration.
 
 ABI v2 PG_INIT word 4 is an additional optional output indicating the
 linear presentation profile. Old hosts ignore it and new guest adapters
@@ -289,3 +296,40 @@ into the shared backing, not zero-copy rendering into it.
 Acceptance logs: `/tmp/host-gl-final-accept2/{probe,probe-engine,weston,weston-engine}.log`,
 `/tmp/host-gl-linear-{native-final,headless,lease-final,vk-regression,angle-generated,angle-legacy,browser-smoke}.log`,
 `/tmp/host-gl-{base-angle-wayland,angle-wayland-regression}-engine.log`.
+
+
+## Slice 2b: actual shared write/reader epochs
+
+Updated the independent Host GL worktree with accepted common layer
+`89ca3300`. The existing generated GLES ABI and native Zink copy are
+unchanged. Only PG_PRESENT_WAYLAND_GPU on a participating native linear
+surface can suspend; all other GLES ioctls retain the ready synchronous
+path. The frame is captured once and the result written only after the
+reservation resumes. An acquire descriptor that cannot be copied back
+is closed. See [the shared lifecycle contract](shared-gpu-epochs.md).
+
+Run the real Wayland test with `PODISH_GLES_EPOCH_TESTS=1` in addition
+to the slice-2 runner options. The extra tests intentionally use the
+already imported first slot without waiting for the guest's ordinary
+release event. They use the real compositor, not a fake consumer:
+
+- `wait`: a separate guest thread detaches the surface after 200 ms.
+  The raw graphics ioctl waits while the compositor retains the reader,
+  then the same slot's GPU copy completes only after the detach and
+  actual retirement. One imported slot, two GPU transfers, one GPU
+  composition, normal destruction.
+- `cancel`: leave the reader retained for the bounded 10 s wait.
+  The request returns EGL_BAD_ACCESS without GPU copying. Re-reserve
+  the same native import, detach from another guest thread, and
+  complete after actual retirement. One import, exactly two transfers
+  and one composition; canceled request did not write or publish.
+
+Normal eight-frame/resize probe and stock Weston still pass (1177
+GPU transfers/compositions in the bounded 3 s run, three native imports
+all retired). Native generated and legacy ANGLE GLES3, native Zink
+headless GLES2, shared epoch unit tests (4/4), and actual Chrome
+WebGPU generated GLES3 draw also pass (center red, blue corner at
+540x320). No CPU pixel fallback. Logs:
+`/tmp/host-gl-epochs-normal/{probe,probe-engine,weston,weston-engine}.log`
+and `/tmp/host-gl-epochs-final/epoch-{wait,cancel}{,-engine}.log`,
+`/tmp/host-gl-epochs-{angle-generated,angle-legacy,headless,core,browser-smoke}.log`.
