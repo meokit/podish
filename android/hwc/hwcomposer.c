@@ -43,6 +43,7 @@ static const gralloc_module_t* gralloc;
 static void* gralloc_library;
 static unsigned frame_count;
 static bool use_webgpu;
+static bool direct_gpu_only;
 
 static const gralloc_module_t* open_gralloc(void) {
     if (gralloc)
@@ -259,7 +260,7 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
                     submitted = true;
                 }
             }
-            if (!submitted)
+            if (!submitted && !direct_gpu_only)
                 submitted = present_shm(target_layer, &target);
             if (submitted && (++frame_count == 1 || frame_count % 120 == 0))
                 __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Presented Android frame %u via %s %ux%u", frame_count,
@@ -267,6 +268,13 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
         }
     }
     int rc = stock_set(device, count, displays);
+    if (direct_gpu_only && display && display->numHwLayers && !submitted) {
+        // The direct profile has no CPU presentation relay. Preserve the
+        // stock HWC descriptor cleanup, but report the failed GPU path.
+        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "Direct Vulkan target was not submitted via GPU dma-buf");
+        if (!rc)
+            rc = -EIO;
+    }
     if (release >= 0) {
         if (display->retireFenceFd >= 0)
             close(display->retireFenceFd);
@@ -321,6 +329,9 @@ static int device_open(const hw_module_t* module, const char* id, hw_device_t** 
     char gralloc_name[PROP_VALUE_MAX] = "";
     __system_property_get("ro.hardware.gralloc", gralloc_name);
     use_webgpu = strcmp(gralloc_name, "podish_webgpu") == 0;
+    char vulkan_name[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.hardware.vulkan", vulkan_name);
+    direct_gpu_only = strcmp(vulkan_name, "podish-direct") == 0;
     stock_prepare = stock_device->prepare;
     stock_set = stock_device->set;
     stock_close = stock_device->common.close;
