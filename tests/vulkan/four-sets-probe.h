@@ -1,8 +1,9 @@
 // Four actual descriptor sets with repeated binding numbers across sets.
 #include "shaders/four-sets-spirv.h"
-static int four_sets_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
-                           VkCommandPool pool) {
+static int four_sets_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
+                           bool dynamic) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
+    LOAD(vkGetPhysicalDeviceProperties);
     LOAD(vkGetDeviceProcAddr);
     LOAD(vkCreateBuffer);
     LOAD(vkDestroyBuffer);
@@ -37,13 +38,25 @@ static int four_sets_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
     LOAD(vkQueueWaitIdle);
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    VkPhysicalDeviceProperties pp;
+    vkGetPhysicalDeviceProperties(physical, &pp);
+    uint32_t steps[4] = {16, 16, 16, 16}, words[4] = {16, 16, 16, 16};
+    if (dynamic) {
+        for (unsigned i = 0; i < 4; ++i) {
+            VkDeviceSize align =
+                i < 2 ? pp.limits.minUniformBufferOffsetAlignment : pp.limits.minStorageBufferOffsetAlignment;
+            CHECK(align && align <= 65536);
+            steps[i] = align < 16 ? 16 : (uint32_t)align;
+            words[i] = (3 * steps[i] + 16) / 4;
+        }
+    }
     VkBuffer buffers[4];
     VkDeviceMemory memories[4];
     VkMemoryPropertyFlags flags[4];
     void* maps[4];
     for (unsigned i = 0; i < 4; i++) {
         VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                 .size = 64,
+                                 .size = words[i] * 4,
                                  .usage =
                                      i < 2 ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
         CHECK(vkCreateBuffer(device, &ci, NULL, &buffers[i]) == VK_SUCCESS);
@@ -66,8 +79,14 @@ static int four_sets_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
         CHECK(vkBindBufferMemory(device, buffers[i], memories[i], 0) == VK_SUCCESS);
         CHECK(vkMapMemory(device, memories[i], 0, VK_WHOLE_SIZE, 0, &maps[i]) == VK_SUCCESS);
         float* data = maps[i];
-        for (unsigned j = 0; j < 16; j++)
-            data[j] = j < 4 ? (float)(j + 1 + 10 * i) : -99.0f;
+        for (unsigned j = 0; j < words[i]; j++)
+            data[j] = dynamic ? -99.0f : j < 4 ? (float)(j + 1 + 10 * i) : -99.0f;
+        if (dynamic && i < 3) {
+            for (unsigned j = 0; j < 4; ++j) {
+                data[steps[i] / 4 + j] = (float)(j + 1 + 10 * i);
+                data[2 * steps[i] / 4 + j] = (float)(101 + j + 10 * i);
+            }
+        }
         if (!(flags[i] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
             VkMappedMemoryRange r = {
                 .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[i], .size = VK_WHOLE_SIZE};
@@ -78,16 +97,18 @@ static int four_sets_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
     VkDescriptorSetLayout layouts[4];
     VkDescriptorSetLayoutBinding binding[4];
     for (unsigned i = 0; i < 4; ++i) {
-        binding[i] = (VkDescriptorSetLayoutBinding){.binding = i < 2 ? 3 : 7,
-                                                    .descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
-                                                                            : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                                    .descriptorCount = 1,
-                                                    .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+        binding[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i < 2 ? 3 : 7,
+            .descriptorType =
+                i < 2 ? (dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                      : (dynamic ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
         VkDescriptorSetLayoutCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding[i]};
         CHECK(vkCreateDescriptorSetLayout(device, &ci, NULL, &layouts[i]) == VK_SUCCESS);
     }
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
+    VkDescriptorPoolSize sizes[2] = {{binding[0].descriptorType, 2}, {binding[2].descriptorType, 2}};
     VkDescriptorPoolCreateInfo pi = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4, .poolSizeCount = 2, .pPoolSizes = sizes};
     VkDescriptorPool descriptorPool;
@@ -101,7 +122,7 @@ static int four_sets_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
     VkDescriptorBufferInfo infos[4];
     VkWriteDescriptorSet writes[4];
     for (unsigned i = 0; i < 4; ++i) {
-        infos[i] = (VkDescriptorBufferInfo){buffers[i], 0, 16};
+        infos[i] = (VkDescriptorBufferInfo){buffers[i], dynamic ? steps[i] : 0, 16};
         writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                            .dstSet = sets[i],
                                            .dstBinding = binding[i].binding,
@@ -132,19 +153,43 @@ static int four_sets_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VkCommandBuffer cmd;
-    CHECK(vkAllocateCommandBuffers(device, &ai, &cmd) == VK_SUCCESS);
-    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    // Bind the nonzero suffix first, then the prefix, and replace one
-    // middle slot without disturbing any other slot for the same layout.
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 2, 2, &sets[2], 0, NULL);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets, 0, NULL);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1, 1, &sets[1], 0, NULL);
-    vkCmdDispatch(cmd, 1, 1, 1);
-    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
-    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
-    CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
-    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    if (dynamic) {
+        uint32_t bad[] = {1, 4 * steps[3]};
+        for (unsigned i = 0; i < 2; ++i) {
+            if (i == 0 && pp.limits.minStorageBufferOffsetAlignment == 1)
+                continue;
+            CHECK(vkAllocateCommandBuffers(device, &ai, &cmd) == VK_SUCCESS);
+            CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 3, 1, &sets[3], 1, &bad[i]);
+            CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
+            vkFreeCommandBuffers(device, pool, 1, &cmd);
+        }
+    }
+#endif
+    for (unsigned pass = 0; pass < (dynamic ? 2u : 1u); ++pass) {
+        CHECK(vkAllocateCommandBuffers(device, &ai, &cmd) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        // Bind the nonzero suffix first, then the prefix, and replace one
+        // middle slot without disturbing any other slot for the same layout.
+        if (dynamic) {
+            uint32_t offsets[4] = {pass * steps[0], pass * steps[1], pass * steps[2], (1 - pass) * steps[3]};
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 4, sets, 4, offsets);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 2, 1, &sets[2], 1, &offsets[2]);
+        } else {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 2, 2, &sets[2], 0, NULL);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets, 0, NULL);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1, 1, &sets[1], 0, NULL);
+        }
+        vkCmdDispatch(cmd, 1, 1, 1);
+        CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VkSubmitInfo submit = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+        CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        vkFreeCommandBuffers(device, pool, 1, &cmd);
+    }
     for (unsigned i = 0; i < 4; ++i) {
         if (!(flags[i] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
             VkMappedMemoryRange r = {
@@ -152,10 +197,20 @@ static int four_sets_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
             CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
         }
         float* data = maps[i];
-        for (unsigned j = 0; j < 16; ++j)
-            CHECK(data[j] == (j < 4 ? (i == 3 ? (float)(34 + 4 * j) : (float)(j + 1 + 10 * i)) : -99.0f));
+        for (unsigned j = 0; j < words[i]; ++j) {
+            float expected = -99;
+            if (!dynamic && j < 4)
+                expected = i == 3 ? (float)(34 + 4 * j) : (float)(j + 1 + 10 * i);
+            if (dynamic) {
+                unsigned step = steps[i] / 4;
+                if (j >= step && j < step + 4)
+                    expected = i == 3 ? (float)(434 + 4 * (j - step)) : (float)(j - step + 1 + 10 * i);
+                if (j >= 2 * step && j < 2 * step + 4)
+                    expected = i == 3 ? (float)(34 + 4 * (j - 2 * step)) : (float)(101 + j - 2 * step + 10 * i);
+            }
+            CHECK(data[j] == expected);
+        }
     }
-    vkFreeCommandBuffers(device, pool, 1, &cmd);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyShaderModule(device, shader, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
@@ -166,7 +221,9 @@ static int four_sets_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
         vkDestroyBuffer(device, buffers[i], NULL);
         vkFreeMemory(device, memories[i], NULL);
     }
-    line("PASS: four native descriptor sets, partial rebind, two uniform inputs and storage input/output GPU readback, "
-         "guards intact");
+    line(dynamic ? "PASS: mixed native dynamic uniform/storage, opposite offsets on two compute submissions, exact "
+                   "guards and readback"
+                 : "PASS: four native descriptor sets, partial rebind, two uniform inputs and storage input/output GPU "
+                   "readback, guards intact");
     return 0;
 }

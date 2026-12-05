@@ -1567,3 +1567,21 @@ texture quadrant, interpolated colors, and different tint/alpha.
 Direct fixtures reject wrong counts, unaligned offsets and ranges beyond
 the buffer. All native token, Android stock SMP and native 1.1-ceiling
 HAL paths execute the positive fixtures on KosmicKrisp.
+
+### Dynamic storage buffer descriptors
+
+The same native dynamic-offset path accepts STORAGE_BUFFER_DYNAMIC with
+storage-specific alignment, usage, and limits. The aggregate reviewed
+storage dynamic count is two (clamped to the native driver); uniform and
+storage dynamic descriptors share one ordered offset stream. Compute
+resource recording resolves effective offsets before calculating exact
+reflected intervals and runs the existing nonaliasing/hazard checks.
+The one-dispatch-per-command and synchronous compute restrictions remain.
+
+The four-set typed uniform/storage compute fixture additionally runs
+with all four descriptors dynamic and nonzero base offsets. Two
+separate genuine native dispatches read different aligned regions and
+write opposite destination regions, using a partial rebind. The mapped
+readback checks all computed vector components, preserves input
+values, and checks every guard word around the ranges. Direct probes
+also reject unaligned storage offsets and offsets beyond the buffer.

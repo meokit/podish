@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int MaxDescriptorLayouts = 16, MaxDescriptorPools = 8, MaxDescriptorSets = 32;
-    private const int MaxBindings = 8, MaxDescriptorBatch = 8, DescriptorTypes = 9;
+    private const int MaxBindings = 8, MaxDescriptorBatch = 8, DescriptorTypes = 10;
     private readonly record struct DescriptorBinding(uint Binding, uint Type, uint Count, int Start, uint Stages);
     private readonly record struct DescriptorRef(ulong A, ulong B, ulong Offset = 0, ulong Range = 0)
     {
@@ -22,8 +22,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Vulkan consumes offsets in binding-number order, then array order,
         // independent of the order in pBindings or descriptor writes.
         internal readonly DescriptorBinding[] DynamicBindings =
-            bindings.Where(b => b.Type == 8).OrderBy(b => b.Binding).ToArray();
-        internal int DynamicCount => (int)Counts[8];
+            bindings.Where(b => b.Type is 8 or 9).OrderBy(b => b.Binding).ToArray();
+        internal int DynamicCount => (int)(Counts[8] + Counts[9]);
         internal bool Find(uint binding, uint first, uint count, out DescriptorBinding found)
         {
             foreach (var b in Bindings)
@@ -100,7 +100,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             d.FreeDescriptorSets != 0 && d.UpdateDescriptorSets != 0 && d.BindDescriptorSets != 0;
     }
 
-    // Basic and dynamic uniform descriptors; no immutable samplers, storage images,
+    // Basic and dynamic buffer descriptors; no immutable samplers, storage images,
     // input attachments, descriptor indexing, mutation or push descriptors.
     private static bool DescriptorType(uint type) => type < DescriptorTypes && type != 3;
     private static bool ReferencedByDescriptors(Device d, ulong token)
@@ -223,7 +223,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 U64(b, 16) != 0 || n > profile.DescriptorSlots - (uint)slots) return false;
             for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return false;
             totals[type] += n;
-            if (type == 8 && totals[type] > profile.DynamicUniforms) return false;
+            if (type == 8 && totals[type] > profile.DynamicUniforms || type == 9 && totals[type] > profile.DynamicStorages) return false;
             layouts[i] = new(binding, type, n, slots, stages); slots += (int)n;
         }
         return true;
@@ -386,7 +386,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         reference = default;
         ulong token = U64(b, 0);
-        if (type is 6 or 7 or 8)
+        if (type is 6 or 7 or 8 or 9)
         {
             if (!d.Buffers.TryGetValue(token, out var buffer)) return false;
             ulong offset = U64(b, 8), range = U64(b, 16), alignment = type is 6 or 8 ? d.UniformAlignment : d.StorageAlignment;
@@ -447,7 +447,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 uint binding = U32(w, 24), first = U32(w, 28), count = U32(w, 32), type = U32(w, 36);
                 if (!Header(w, 35) || !d.DescriptorSets.TryGetValue(U64(w, 16), out var set) ||
                     !set.Layout.Find(binding, first, count, out var b) || b.Type != type) return InitializationFailed;
-                int field = type is 6 or 7 or 8 ? 48 : type is 4 or 5 ? 56 : 40, size = field == 56 ? 8 : 24;
+                int field = type is 6 or 7 or 8 or 9 ? 48 : type is 4 or 5 ? 56 : 40, size = field == 56 ? 8 : 24;
                 var data = payload.Slice(cursor, (int)count * size);
                 Read(task, U64(w, field), data);
                 for (int j = 0; j < count; j++)
@@ -498,17 +498,18 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         Span<uint> totals = stackalloc uint[5], stageTotals = stackalloc uint[15], resources = stackalloc uint[3];
         totals.Clear(); stageTotals.Clear(); resources.Clear();
-        uint dynamicUniforms = 0;
+        uint dynamicUniforms = 0, dynamicStorages = 0;
         foreach (ulong token in tokens)
             foreach (var binding in d.DescriptorLayouts[token].Bindings)
             {
                 uint n = binding.Count;
                 if (binding.Type == 8) dynamicUniforms += n;
+                if (binding.Type == 9) dynamicStorages += n;
                 for (int category = 0; category < 5; category++)
                 {
                     bool counts = category switch
                     {
-                        0 => binding.Type is 0 or 1, 1 => binding.Type is 6 or 8, 2 => binding.Type == 7,
+                        0 => binding.Type is 0 or 1, 1 => binding.Type is 6 or 8, 2 => binding.Type is 7 or 9,
                         3 => binding.Type is 1 or 2 or 4, 4 => binding.Type == 5, _ => false
                     };
                     if (!counts) continue;
@@ -522,7 +523,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                         resources[stage] += n;
             }
         ReadOnlySpan<int> totalOffsets = [392, 396, 404, 412, 416];
-        if (dynamicUniforms > profile.DynamicUniforms) return false;
+        if (dynamicUniforms > profile.DynamicUniforms || dynamicStorages > profile.DynamicStorages) return false;
         var properties = profile.NativeProperties;
         for (int i = 0; i < 5; i++)
         {
@@ -542,16 +543,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         CompatibleShaderDescriptor(type, binding.Type) && (binding.Stages & stage) == stage;
 
     private static bool CompatibleShaderDescriptor(uint shaderType, uint layoutType) =>
-        shaderType == layoutType || shaderType == 6 && layoutType == 8;
+        shaderType == layoutType || shaderType == 6 && layoutType == 8 || shaderType == 7 && layoutType == 9;
 
-    private static bool DynamicUniformRange(Device d, DescriptorRef reference, uint dynamicOffset, out DescriptorRef effective)
+    private static bool DynamicBufferRange(Device d, uint type, DescriptorRef reference, uint dynamicOffset, out DescriptorRef effective)
     {
         effective = default;
-        if (!IsPowerOfTwo(d.UniformAlignment) || dynamicOffset % d.UniformAlignment != 0) return false;
+        ulong alignment = type == 8 ? d.UniformAlignment : d.StorageAlignment;
+        if (!IsPowerOfTwo(alignment) || dynamicOffset % alignment != 0) return false;
         if (!reference.Initialized) return true; // unused descriptors may be uninitialized
         if (reference.Offset > ulong.MaxValue - dynamicOffset) return false;
         ulong offset = reference.Offset + dynamicOffset;
-        if (!TryResourceRange(d, reference.A, offset, reference.Range, 16, out _, out _)) return false;
+        if (!TryResourceRange(d, reference.A, offset, reference.Range, type == 8 ? 16u : 32u, out _, out _)) return false;
         effective = reference with { Offset = offset };
         return true;
     }
@@ -560,7 +562,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         uint bindPoint = (uint)f[2], first = (uint)f[4], count = (uint)f[5];
         if (!(bindPoint == 0 ? CanGraphicsRecord(d, c) : bindPoint == 1 && CanComputeRecord(d, c)) ||
-            count == 0 || (uint)f[8] > d.Profile.DynamicUniforms || !GetGraphics(d, f[3], GraphicsKind.Layout, out var layout) ||
+            count == 0 || (uint)f[8] > d.Profile.DynamicUniforms + d.Profile.DynamicStorages || !GetGraphics(d, f[3], GraphicsKind.Layout, out var layout) ||
             first >= layout.SetLayouts.Length || count > layout.SetLayouts.Length - first)
             return Poison(c);
         Span<ulong> tokens = stackalloc ulong[(int)DirectVulkanPhysicalProfile.DescriptorSetsCap],
@@ -589,7 +591,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             snapshots[i] = dynamicOffsets.AsSpan(cursor, set.Layout.DynamicCount).ToArray();
             foreach (var binding in set.Layout.DynamicBindings)
                 for (int j = 0; j < binding.Count; j++)
-                    if (!DynamicUniformRange(d, set.Slots[binding.Start + j], dynamicOffsets[cursor++], out _))
+                    if (!DynamicBufferRange(d, binding.Type, set.Slots[binding.Start + j], dynamicOffsets[cursor++], out _))
                         return Poison(c);
         }
         fixed (ulong* handles = native)
@@ -627,7 +629,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (address.Element >= declaredCount) return false;
         reference = set.Slots[binding.Start + (int)address.Element];
         if (!reference.Initialized) return false;
-        if (binding.Type == 8)
+        if (binding.Type is 8 or 9)
         {
             var offsets = (compute ? c.BoundComputeDynamicOffsets : c.BoundDynamicOffsets)[address.Set];
             if (offsets == null) return false;
@@ -636,7 +638,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             {
                 if (dynamicBinding.Binding == binding.Binding)
                     return ordinal + address.Element < offsets.Length &&
-                        DynamicUniformRange(d, reference, offsets[ordinal + address.Element], out reference);
+                        DynamicBufferRange(d, binding.Type, reference, offsets[ordinal + address.Element], out reference);
                 ordinal += (int)dynamicBinding.Count;
             }
             return false;

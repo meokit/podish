@@ -79,17 +79,18 @@ public sealed class DirectVulkanPhysicalProfileTests
     }
 
     [Theory]
-    [InlineData(2u, 2u)]
-    [InlineData(32u, 4u)]
-    public void DynamicUniformsAreBoundedByNativeAndReviewedCount(uint native, uint expected)
+    [InlineData(1u, 1u, 1u)]
+    [InlineData(32u, 4u, 2u)]
+    public void DynamicBufferDescriptorsAreBoundedByNativeAndReviewedCount(uint native, uint expected, uint expectedStorage)
     {
         var original = Profile();
         var props = original.NativeProperties.ToArray();
-        Put(props, 396, 64); Put(props, 400, native); Put(props, 408, 32);
+        Put(props, 396, 64); Put(props, 400, native); Put(props, 404, 64); Put(props, 408, native);
         Assert.True(DirectVulkanPhysicalProfile.TryCreate(props, original.NativeMemoryProperties, 1024, 1UL << 30, out var profile));
         Assert.Equal(expected, profile.DynamicUniforms);
         Assert.Equal(expected, Get(profile.GuestProperties, 400));
-        Assert.Equal(0u, Get(profile.GuestProperties, 408));
+        Assert.Equal(expectedStorage, profile.DynamicStorages);
+        Assert.Equal(expectedStorage, Get(profile.GuestProperties, 408));
         Assert.Equal(native, Get(profile.NativeProperties, 400));
     }
 

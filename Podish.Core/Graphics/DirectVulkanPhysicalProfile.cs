@@ -20,7 +20,7 @@ internal sealed class DirectVulkanPhysicalProfile
     internal ReadOnlySpan<MemoryType> MemoryTypes => _memoryTypes;
     internal readonly uint NativeAllocationCount, AllocationCount, ImageSide, CubeSide, ArrayLayers,
         FramebufferWidth, FramebufferHeight, ViewportWidth, ViewportHeight, PushBytes, DescriptorSlots, DescriptorSets, ColorAttachments, FramebufferLayers, TexelElements, UniformRange, StorageRange;
-    internal readonly uint DynamicUniforms;
+    internal readonly uint DynamicUniforms, DynamicStorages;
     internal readonly uint VertexAttributes, VertexBindings, VertexStride, VertexAttributeOffset, MaxDrawIndex, VertexOutputComponents, FragmentInputComponents;
     internal readonly ulong AllocationBytes, BufferBytes;
     internal readonly bool NativePointOne, NativeLineOne;
@@ -57,7 +57,7 @@ internal sealed class DirectVulkanPhysicalProfile
         ViewportWidth = Clamp(576, ImageSide);
         ViewportHeight = Clamp(580, ImageSide);
         DynamicUniforms = Clamp(400, Math.Min(4, Math.Min(DescriptorSlots, U32(properties, 396)))); // reviewed dynamic uniform descriptor count
-        Clamp(408, 0); // dynamic storage not yet supported
+        DynamicStorages = Clamp(408, Math.Min(2, Math.Min(DescriptorSlots, U32(properties, 404))));
         DescriptorSets = Clamp(360, DescriptorSetsCap); // maxBoundDescriptorSets
         VertexAttributes = Clamp(424, VertexAttributeCap);
         VertexBindings = Clamp(428, VertexBindingCap);
