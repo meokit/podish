@@ -126,6 +126,7 @@ static VkMappedMemoryRange whole_range(const struct resource* r) {
 #endif
 
 #ifdef PODISH_VK_SYNC
+#include "direct-event-probe.h"
 #include "direct-sync-probe.h"
 #endif
 
@@ -420,6 +421,8 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     }
 
 #ifdef PODISH_VK_SYNC
+    CHECK(run_gpu_events(deviceGet, device, otherDevice, queue, command, gpu.buffer, src.buffer, dst.buffer, source,
+                         dest, srcRange, dstRange, srcCoherent, dstCoherent, seed) == 0);
     CHECK(run_sync(deviceGet, device, otherDevice, queue, command, dst.buffer, qp[family].timestampValidBits, seed) ==
           0);
     if (!dstCoherent)

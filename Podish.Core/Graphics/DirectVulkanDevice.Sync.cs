@@ -19,6 +19,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Binary semaphore state is authoritative only after a completed
         // synchronous submit. Fence and event status come from the driver.
         internal bool Signaled;
+        internal uint EventStage; // source stage of an unambiguous completed signal (0 = reset/unknown)
         internal readonly QueryState[] Queries = new QueryState[queryCount];
     }
 
@@ -58,7 +59,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             d.DestroySemaphore != 0 && d.CreateEvent != 0 && d.DestroyEvent != 0 &&
             d.GetEventStatus != 0 && d.SetEvent != 0 && d.ResetEvent != 0 &&
             d.CreateQueryPool != 0 && d.DestroyQueryPool != 0 && d.GetQueryPoolResults != 0 &&
-            d.CmdResetQueryPool != 0 && d.CmdWriteTimestamp != 0;
+            d.CmdResetQueryPool != 0 && d.CmdWriteTimestamp != 0 && InitializeEvents(s, d);
     }
 
     private static bool TrySync(Device d, ulong token, SyncKind kind, out SyncObject obj)
@@ -150,6 +151,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             foreach (var command in d.Commands.Values)
                 foreach (var action in command.QueryActions)
                     if (action.Pool == token) { command.State = CommandState.Invalid; break; }
+        if (kind == SyncKind.Event)
+            foreach (var command in d.Commands.Values)
+                foreach (var action in command.EventActions)
+                    if (action.Token == token || action.WaitTokens?.Contains(token) == true)
+                    { command.State = CommandState.Invalid; break; }
         DestroyNativeSync(d, kind, obj.Handle);
         return Success;
     }
@@ -229,9 +235,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.SetEvent:
             case DirectVulkanOperation.ResetEvent:
                 if (!TrySync(d, f[2], SyncKind.Event, out var ev)) return InitializationFailed;
-                nint proc = op == DirectVulkanOperation.SetEvent ? d.SetEvent :
-                    op == DirectVulkanOperation.ResetEvent ? d.ResetEvent : d.GetEventStatus;
-                return ((delegate* unmanaged<nint, ulong, int>)proc)(d.Handle, ev.Handle);
+                return HostEvent(d, ev, op);
             case DirectVulkanOperation.GetQueryPoolResults:
                 return GetQueryResults(d, task, f[2], (uint)f[3], (uint)f[4], f[5], f[6], f[8], (uint)f[9]);
             default: return InitializationFailed;

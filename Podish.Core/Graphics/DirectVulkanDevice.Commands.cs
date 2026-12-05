@@ -86,6 +86,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly nint Handle = handle;
         internal readonly ulong PoolToken = poolToken;
         internal readonly List<QueryAction> QueryActions = new(MaxQueryActions);
+        internal readonly List<EventAction> EventActions = new(MaxEventActions);
         internal readonly List<Transfer> Transfers = new(MaxTransfers);
         internal readonly List<ImageUse> UsedImages = new(MaxImages);
         internal int ImageOperations;
@@ -225,6 +226,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         command.Transfers.Clear();
         command.QueryActions.Clear();
+        command.EventActions.Clear();
         command.UsedImages.Clear();
         command.ImageOperations = 0;
         command.UsedGraphics.Clear();
@@ -319,6 +321,12 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return End(d, command);
             case DirectVulkanOperation.ResetCommandBuffer:
                 return ResetCommand(d, command, (uint)f[2]);
+            case DirectVulkanOperation.CmdSetEvent:
+            case DirectVulkanOperation.CmdResetEvent:
+                return RecordSetResetEvent(d, command, f);
+            case DirectVulkanOperation.CmdWaitEvents:
+                try { return RecordWaitEvents(d, command, task, f); }
+                catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
             case DirectVulkanOperation.CmdResetQueryPool:
             case DirectVulkanOperation.CmdWriteTimestamp:
                 return RecordQuery(d, command, f);
@@ -354,6 +362,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         int rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(command.Handle, &ci);
         command.Transfers.Clear();
         command.QueryActions.Clear();
+        command.EventActions.Clear();
         command.UsedImages.Clear();
         command.ImageOperations = 0;
         command.UsedGraphics.Clear();
@@ -590,6 +599,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             command.NativeRecording) return InitializationFailed;
 
         if (!ValidateQueryActions(d, command)) return Poison(command);
+        int eventResult = ValidateEventActions(d, command);
+        if (eventResult != Success) { command.State = CommandState.Invalid; return eventResult; }
         foreach (ulong graphicsToken in command.UsedGraphics)
             if (!d.Graphics.ContainsKey(graphicsToken)) return Poison(command);
         foreach (var use in command.UsedImages)
@@ -652,6 +663,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (ulong semaphore in waitTokens[..(int)waitCount]) d.SyncObjects[semaphore].Signaled = false;
         foreach (ulong semaphore in signalTokens[..(int)signalCount]) d.SyncObjects[semaphore].Signaled = true;
         CommitQueryActions(d, command);
+        CommitEventActions(d, command);
         foreach (var use in command.UsedImages)
         {
             var image = d.Images[use.Token];

@@ -157,6 +157,9 @@ _VULKAN_POLICY = (
     ("vkCmdDrawIndexedIndirect", 115, "borrow", "device"),
     ("vkCmdDispatchIndirect", 116, "borrow", "device"),
     ("vkCmdPushConstants", 117, "borrow", "device"),
+    ("vkCmdSetEvent", 118, "borrow", "device"),
+    ("vkCmdResetEvent", 119, "borrow", "device"),
+    ("vkCmdWaitEvents", 120, "borrow", "device"),
 )
 
 def vulkan_argument_locations(name):
