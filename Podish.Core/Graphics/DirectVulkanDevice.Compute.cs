@@ -35,9 +35,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             !ReadStage(d, task, info.Slice(24, 48), 32, out var name, out var shader) || shader!.Storages.Length == 0 ||
             !CompatiblePush(layout, shader.PushBytes, 32)) return InitializationFailed;
         foreach (var resource in shader.Storages)
-            if (!ShaderDescriptorCompatible(d, layout, resource.Address, 7, 32)) return InitializationFailed;
+            if (!ShaderDescriptorCompatible(d, layout, resource.Address, resource.DeclaredCount, 7, 32)) return InitializationFailed;
         foreach (var resource in shader.Uniforms)
-            if (!ShaderDescriptorCompatible(d, layout, resource.Address, 6, 32)) return InitializationFailed;
+            if (!ShaderDescriptorCompatible(d, layout, resource.Address, resource.DeclaredCount, 6, 32)) return InitializationFailed;
         Put64(info, 72, layout.Handle);
         WriteToken(task, f[6], 0);
         ulong token = Token((uint)s.Token), handle = 0;
@@ -81,7 +81,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         foreach (var storage in pipeline.Storages)
         {
-            if (!TryBoundDescriptor(d, c, pipeline, true, storage.Address, 7, out var reference) ||
+            if (!TryBoundDescriptor(d, c, pipeline, true, storage.Address, storage.DeclaredCount, 7, out var reference) ||
                 c.Transfers.Count + storage.Accesses.Length > MaxTransfers) return false;
             if (storage.MinimumBytes > reference.Range)
             {

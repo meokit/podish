@@ -19,9 +19,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     private const uint MaxIds = 4096;
     private const int Valid = 0, Unsupported = 1, Invalid = -4, NativeOutOfMemory = -2;
     internal readonly record struct DescriptorAddress(uint Set, uint Binding, uint Element);
-    internal readonly record struct UniformRequirement(DescriptorAddress Address, uint MinimumBytes, bool RobustEligible);
+    internal readonly record struct UniformRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, bool RobustEligible);
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
-    internal sealed record StorageRequirement(DescriptorAddress Address, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
+    internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, bool VertexInput, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
 
     private readonly nint _library, _context10, _context11, _relaxedLayoutOptions;
@@ -228,8 +228,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly HashSet<(uint Type, uint Member)> _nonWritableMembers = [];
         private readonly Dictionary<uint, uint> _descriptorSets = [], _bindings = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _offsets = [];
-        private readonly Dictionary<uint, (uint Root, uint Member, bool Writable, uint MemberType)> _resourcePointers = [];
-        private readonly Dictionary<(uint Root, uint Member), uint> _storageAccesses = [];
+        private readonly Dictionary<uint, (uint Root, uint Element, uint Block, uint Member, bool Writable, uint MemberType)> _resourcePointers = [];
+        private readonly Dictionary<(uint Root, uint Element, uint Member), uint> _resourceAccesses = [];
         private uint _model = None, _entryId;
         private byte[]? _entry;
         private uint[]? _interface;
@@ -270,18 +270,27 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         {
             bool uniformResult = typeId != 0 && _types[typeId].Kind == Op.TypePointer && _types[typeId].B is Uniform or PushConstant or StorageBuffer;
             if (uniformResult && op is not (Op.AccessChain or Op.InBoundsAccessChain)) return false;
-            (uint Root, uint Member, bool Writable, uint MemberType)? chain = null;
+            (uint Root, uint Element, uint Block, uint Member, bool Writable, uint MemberType)? chain = null;
             foreach (var operand in operands)
             {
                 if (operand.Kind != 1 || operand.WordCount != 1) continue;
                 uint id = w[operand.Offset];
                 if (_variables[id].TypeId != 0 && _variables[id].Storage is Uniform or PushConstant or StorageBuffer)
                 {
-                    if (op is not (Op.AccessChain or Op.InBoundsAccessChain) || w.Length != 5 || w[3] != id ||
-                        !uniformResult || !_constants.TryGetValue(w[4], out uint member)) return false;
-                    uint blockId = _types[_variables[id].TypeId].A;
-                    var block = _types[blockId];
+                    if (op is not (Op.AccessChain or Op.InBoundsAccessChain) || w.Length is not (5 or 6) ||
+                        w[3] != id || !uniformResult) return false;
+                    uint blockId = _types[_variables[id].TypeId].A, element = 0;
                     bool push = _variables[id].Storage == PushConstant;
+                    if (_types[blockId].Kind == Op.TypeArray)
+                    {
+                        if (push || w.Length != 6 ||
+                            !DescriptorArray(_types[blockId], out uint count) ||
+                            !_constants.TryGetValue(w[4], out element) || element >= count) return false;
+                        blockId = _types[blockId].A;
+                    }
+                    else if (w.Length != 5) return false;
+                    if (!_constants.TryGetValue(w[^1], out uint member)) return false;
+                    var block = _types[blockId];
                     bool writable = !push && (_variables[id].Storage == StorageBuffer || _bufferBlocks.Contains(blockId));
 
                     if ((push ? _model is not (Fragment or Compute) : writable ? _model != Compute : _model is not (Fragment or Compute)) ||
@@ -289,7 +298,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         MemberBytes(block.Members[member], writable, push) == 0 ||
                         _types[typeId].B != _variables[id].Storage ||
                         _types[typeId].A != block.Members[member]) return false;
-                    chain = (id, member, writable, block.Members[member]);
+                    chain = (id, element, blockId, member, writable, block.Members[member]);
                 }
                 else if (_variables[id].TypeId != 0 && _variables[id].Storage == Input &&
                     _decorations.TryGetValue(id, out var input) && input.Kind == Location)
@@ -304,15 +313,12 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         typeId == pointer.MemberType;
                     bool store = pointer.Writable && op == Op.Store && w.Length == 3 && w[1] == id &&
                         _valueTypes[w[2]] == pointer.MemberType;
-                    if (!load && !store || store && _nonWritableMembers.Contains((_types[_variables[pointer.Root].TypeId].A, pointer.Member))) return false;
+                    if (!load && !store || store && _nonWritableMembers.Contains((pointer.Block, pointer.Member))) return false;
                     // Validated direct resource member only, no pointer
                     // escape, atomics or arbitrary accesses. Reflect both
                     // conditional and unconditional accesses conservatively.
-                    if (pointer.Writable)
-                    {
-                        var key = (pointer.Root, pointer.Member);
-                        _storageAccesses[key] = _storageAccesses.GetValueOrDefault(key) | (load ? 1u : 2u);
-                    }
+                    var key = (pointer.Root, pointer.Element, pointer.Member);
+                    _resourceAccesses[key] = _resourceAccesses.GetValueOrDefault(key) | (load ? 1u : 2u);
                 }
             }
             if (uniformResult)
@@ -354,7 +360,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             if (!_constants.TryGetValue(w[i], out uint member) || member >= t.Members!.Length) return false;
                             pointee = t.Members[member]; break;
                         case Op.TypeArray:
-                            if (!ArrayLength(t, out uint count) || !BoundedIndex(w[i], count)) return false;
+                            if (DescriptorArray(t, out uint descriptors))
+                            {
+                                if (!_constants.TryGetValue(w[i], out uint element) || element >= descriptors) return false;
+                            }
+                            else if (!ArrayLength(t, out uint count) || !BoundedIndex(w[i], count)) return false;
                             pointee = t.A; break;
                         case Op.TypeVector: case Op.TypeMatrix:
                             if (!BoundedIndex(w[i], t.B)) return false;
@@ -550,6 +560,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             return (offset & (alignment - 1)) == 0;
         }
 
+        private bool DescriptorArray(Type t, out uint count)
+        {
+            count = 0;
+            return t.Kind == Op.TypeArray && _types[t.A].Kind == Op.TypeStruct &&
+                (_blocks.Contains(t.A) || _bufferBlocks.Contains(t.A)) &&
+                _constants.TryGetValue(t.B, out count) && count > 0 && count <= DirectVulkanPhysicalProfile.DescriptorSlotsCap;
+        }
         private bool ArrayLength(Type t, out uint count) => _constants.TryGetValue(t.B, out count) && count is > 0 and <= 64;
         // Bound aggregate storage without implementing arbitrary recursive type
         // analysis: simple vectors/matrices, one-dimensional arrays of scalars
@@ -574,6 +591,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private int StorageBytes(uint id)
         {
             var t = _types[id];
+            if (DescriptorArray(t, out _)) return StorageBytes(t.A);
             if (t.Kind != Op.TypeStruct) return SimpleBytes(id);
             int size = 0;
             foreach (uint member in t.Members!)
@@ -634,6 +652,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             var uniforms = new List<UniformRequirement>();
             var storages = new List<StorageRequirement>();
             var resources = new HashSet<DescriptorAddress>();
+            var declaredBindings = new HashSet<(uint Set, uint Binding)>();
             bool storageWrites = false;
             uint pushBytes = 0;
             for (uint id = 1; id < _variables.Length; id++)
@@ -642,6 +661,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (variable.TypeId == 0) continue;
                 var pointer = _types[variable.TypeId];
                 if (pointer.Kind != Op.TypePointer || pointer.B != variable.Storage) return null;
+                if (DescriptorArray(_types[pointer.A], out _) && variable.Storage is not (Uniform or StorageBuffer)) return null;
                 int bytes = StorageBytes(pointer.A);
                 if (bytes == 0 || (storage += bytes) > 16 * 1024) return null;
                 if (variable.Storage == PushConstant)
@@ -660,40 +680,59 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 }
                 if (variable.Storage is Uniform or StorageBuffer)
                 {
-                    var block = _types[pointer.A];
-                    bool writable = variable.Storage == StorageBuffer || _bufferBlocks.Contains(pointer.A);
-                    if (variable.Storage == StorageBuffer && (!storageClass || !_blocks.Contains(pointer.A))) return null;
-                    if (writable ? _model != Compute : _model is not (Fragment or Compute) || !_blocks.Contains(pointer.A))
+                    uint blockId = pointer.A, declaredCount = 1;
+                    if (_types[blockId].Kind == Op.TypeArray)
+                    {
+                        if (!DescriptorArray(_types[blockId], out declaredCount)) return null;
+                        blockId = _types[blockId].A;
+                    }
+                    var block = _types[blockId];
+                    bool writable = variable.Storage == StorageBuffer || _bufferBlocks.Contains(blockId);
+                    if (variable.Storage == StorageBuffer && (!storageClass || !_blocks.Contains(blockId))) return null;
+                    if (writable ? _model != Compute : _model is not (Fragment or Compute) || !_blocks.Contains(blockId))
                         return null;
                     if (block.Kind != Op.TypeStruct || block.Members!.Length is < 1 or > 4 ||
                         !_descriptorSets.TryGetValue(id, out uint set) || set >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
-                        !_bindings.TryGetValue(id, out uint binding) || binding >= 32) return null;
-                    var address = new DescriptorAddress(set, binding, 0);
-                    if (resources.Count >= 8 || !resources.Add(address)) return null;
+                        !_bindings.TryGetValue(id, out uint binding) || binding >= 32 || declaredBindings.Count >= 8 || !declaredBindings.Add((set, binding))) return null;
                     uint required = 0;
-                    var accesses = new List<StorageAccess>(4);
-                    bool writes = false, robustEligible = true;
+                    bool robustEligible = true;
+                    var lengths = new uint[block.Members.Length];
+                    var offsets = new uint[block.Members.Length];
                     for (uint member = 0; member < block.Members.Length; member++)
                     {
                         uint length = MemberBytes(block.Members[member], writable, false);
-                        if (!_offsets.TryGetValue((pointer.A, member), out uint offset) ||
+                        if (!_offsets.TryGetValue((blockId, member), out uint offset) ||
                             !MemberOffset(block.Members[member], offset, length, 256)) return null;
+                        lengths[member] = length; offsets[member] = offset;
                         robustEligible &= length == 16 && (offset & 15) == 0;
                         required = Math.Max(required, offset + length);
-                        uint access = _storageAccesses.GetValueOrDefault((id, member));
-                        if (access != 0)
+                    }
+                    // A statically indexed descriptor array can be large,
+                    // but the number of accessed elements remains bounded.
+                    bool used = false;
+                    for (uint element = 0; element < declaredCount; element++)
+                    {
+                        List<StorageAccess>? accesses = null;
+                        bool writes = false;
+                        for (uint member = 0; member < block.Members.Length; member++)
                         {
-                            accesses.Add(new StorageAccess(offset, length, (access & 1) != 0, (access & 2) != 0));
+                            uint access = _resourceAccesses.GetValueOrDefault((id, element, member));
+                            if (access == 0) continue;
+                            (accesses ??= new List<StorageAccess>(4)).Add(new StorageAccess(offsets[member], lengths[member], (access & 1) != 0, (access & 2) != 0));
                             writes |= (access & 2) != 0;
                         }
+                        if (accesses == null) continue;
+                        used = true;
+                        var address = new DescriptorAddress(set, binding, element);
+                        if (resources.Count >= 8 || !resources.Add(address)) return null;
+                        if (writable)
+                        {
+                            storageWrites |= writes;
+                            storages.Add(new StorageRequirement(address, declaredCount, required, accesses.ToArray(), robustEligible));
+                        }
+                        else uniforms.Add(new UniformRequirement(address, declaredCount, required, robustEligible));
                     }
-                    if (writable)
-                    {
-                        storageWrites |= writes;
-                        if (accesses.Count == 0) return null;
-                        storages.Add(new StorageRequirement(address, required, accesses.ToArray(), robustEligible));
-                    }
-                    else uniforms.Add(new UniformRequirement(address, required, robustEligible));
+                    if (!used) return null;
                     continue;
                 }
                 if (variable.Storage is not (Input or Output)) continue;

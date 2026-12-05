@@ -354,3 +354,34 @@ different sets. It verifies four computed floats and unchanged inputs
 and guard words. The same SPIR-V is checked by the pinned-validator
 reflection test. This does not enable asynchronous descriptor work,
 shader descriptor arrays, sampling, or descriptor indexing.
+
+### Descriptor slots: bounded transactions and static descriptor arrays
+
+The per-binding/type count is now bounded by the profile's total slot
+limit instead of an independent four-slot cap. Pool declarations are
+bounded to maxSets × profile slots with existing eight-set/pool,
+eight-pool and 32-live-set quotas. Native layout support is queried
+on the same validated layout at creation whenever available.
+
+Large updates translate bounded outer arrays first, calculate payload
+size only after checking counts/types against the profile, and allocate
+exact heap scratch. Per-destination copy-on-write slot snapshots give
+constant-time staged access; copies see preceding writes/copies, no
+native mutation occurs before complete validation, and snapshots are
+committed with command invalidation once per affected command. Template
+payloads are bounded heap scratch; touched slots use a per-layout
+boolean table rather than a 32-bit mask. Template offset/stride bounds
+remain 64 KiB. No new pending descriptor mutation or async graphics
+path is enabled.
+
+The shader profile additionally permits one-dimensional descriptor
+arrays of supported plain buffer blocks with constant element and
+member indices only. It reflects the declared count and only actual
+accessed elements; the pipeline must provide the full declared count
+and all elements must be initialized. At most eight accessed elements
+and existing transfer/resource quotas still apply. Dynamic/nonuniform
+indices, arrays of struct members and descriptor indexing remain
+unsupported. Actual 16-slot native layout support, allocation, bulk
+write+copy in one call, two-entry sparse template update and separate
+GPU dispatches read first/middle/last elements (47/54/61/68 then
+87/94/101/108); all input and guard values remain unchanged.

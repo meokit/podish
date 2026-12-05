@@ -24,6 +24,7 @@
     </ItemGroup>
 
     <ItemGroup Condition="'$(FiberGuestAArch64)' == 'true'">
+        <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-array-spirv.h" LogicalName="DescriptorArrayShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/four-sets-spirv.h" LogicalName="FourSetsShaderFixture" />
         <EmbeddedResource Include="../tests/vulkan/shaders/core11-compute-spirv.h" LogicalName="Core11ShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/storage16-compute-spirv.h" LogicalName="Storage16ShaderFixture" />

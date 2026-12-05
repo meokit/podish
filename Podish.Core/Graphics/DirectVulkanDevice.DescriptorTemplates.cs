@@ -61,16 +61,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, U64(info, 24), entries);
         var metadata = new TemplateEntry[count];
         int cursor = 0;
-        uint touched = 0;
+        var touched = new bool[layout.Slots];
         for (int i = 0; i < count; i++)
         {
             var entry = entries.Slice(i * 32, 32);
             uint binding = U32(entry, 0), first = U32(entry, 4), n = U32(entry, 8), type = U32(entry, 12);
             if (!layout.Find(binding, first, n, out var b) || b.Type != type) return InitializationFailed;
             int slot = b.Start + (int)first, size = type is 4 or 5 ? 8 : 24;
-            uint mask = ((1u << (int)n) - 1) << slot;
-            if ((touched & mask) != 0) return InitializationFailed; // no overlapping destination writes
-            touched |= mask;
+            for (int j = slot; j < slot + (int)n; j++)
+            {
+                if (touched[j]) return InitializationFailed; // no overlapping destination writes
+                touched[j] = true;
+            }
             ulong guestOffset = U64(entry, 16), guestStride = U64(entry, 24);
             if (guestOffset > MaxTemplateGuestBytes || guestStride > MaxTemplateGuestBytes ||
                 guestOffset + guestStride * (n - 1) + (uint)size > MaxTemplateGuestBytes)
@@ -125,8 +127,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!d.DescriptorSets.TryGetValue(setToken, out var set) ||
             !d.DescriptorTemplates.TryGetValue(templateToken, out var template) || !CompatibleTemplateLayout(template.Definition, set.Layout))
             return InitializationFailed;
-        Span<byte> payload = stackalloc byte[template.NativeSize];
-        var changes = new List<DescriptorChange>(MaxSlots);
+        Span<byte> payload = new byte[template.NativeSize];
+        var changes = new DescriptorChanges();
         foreach (var entry in template.Entries)
         {
             if (!set.Layout.Find(entry.Binding, entry.First, (uint)entry.Count, out var binding) || binding.Type != entry.Type)
@@ -136,13 +138,13 @@ internal sealed unsafe partial class DirectVulkanDevice
                 var data = payload.Slice(entry.NativeOffset + i * entry.Size, entry.Size);
                 Read(task, GuestOffset(address, entry.GuestOffset + entry.GuestStride * (ulong)i), data);
                 if (!TranslateDescriptor(d, entry.Type, data, out var reference)) return InitializationFailed;
-                changes.Add(new(set, binding.Start + (int)entry.First + i, reference));
+                changes.Set(set, binding.Start + (int)entry.First + i, reference);
             }
         }
         // All typed references validated before the single real native update.
         fixed (byte* p = payload)
             ((delegate* unmanaged<nint, ulong, ulong, void*, void>)d.UpdateDescriptorTemplate)(d.Handle, set.Handle, template.Handle, p);
-        ApplyDescriptorChanges(d, changes);
+        changes.Apply(d);
         return Success;
     }
 }

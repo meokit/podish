@@ -556,7 +556,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CompatiblePush(layout, fragmentShader!.PushBytes, 16)) return InitializationFailed;
         var uniform = fragmentShader.Uniforms;
         foreach (var requirement in uniform)
-            if (!ShaderDescriptorCompatible(d, layout, requirement.Address, 6, 16)) return InitializationFailed;
+            if (!ShaderDescriptorCompatible(d, layout, requirement.Address, requirement.DeclaredCount, 6, 16)) return InitializationFailed;
         Span<byte> dynamicInfo = stackalloc byte[32], dynamicStates = stackalloc byte[32];
         if (!ReadDynamicState(task, U64(b, 96), dynamicInfo, dynamicStates, out uint dynamicMask)) return InitializationFailed;
         bool depthBias = U32(raster, 40) != 0;

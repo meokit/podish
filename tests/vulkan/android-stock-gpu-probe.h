@@ -9,6 +9,7 @@
 #ifdef PODISH_VK_STOCK_PROMOTED
 #include "array-image-probe.h"
 #include "depth-resolve-probe.h"
+#include "descriptor-array-probe.h"
 #include "descriptor-template-probe.h"
 #include "four-sets-probe.h"
 #include "multiview-probe.h"
@@ -103,7 +104,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     vkDestroyDescriptorPool(device, descriptorPool, NULL);
     vkDestroyDescriptorSetLayout(device, layout, NULL);
     line("PASS: maintenance1 descriptor pool exhaustion real OUT_OF_POOL_MEMORY");
-    binding.descriptorCount = 5; // Exceeds the restricted bridge's per-type cap.
+    binding.descriptorCount = 17; // Exceeds the current per-set cap.
     vkGetDescriptorSetLayoutSupportKHR(device, &layoutInfo, &support);
     CHECK(!support.supported);
     line("PASS: native maintenance3 properties/descriptor layout support and actual creation");
@@ -654,6 +655,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(depth_resolve_probe(loader, physical, device, queue, pool) == 0);
     CHECK(descriptor_template_probe(loader, physical, device, queue, pool) == 0);
     CHECK(four_sets_probe(loader, physical, device, queue, pool) == 0);
+    CHECK(descriptor_array_probe(loader, physical, device, queue, pool, 16) == 0);
 #endif
     vkDestroyCommandPool(device, pool, NULL);
     for (unsigned i = 0; i < 2; ++i) {

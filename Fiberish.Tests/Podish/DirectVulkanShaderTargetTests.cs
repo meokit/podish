@@ -10,6 +10,42 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsOnlyStaticallyAccessedArrayElements()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("DescriptorArrayShaderFixtures")!);
+        var modules = Regex.Matches(source.ReadToEnd(), @"static const uint32_t descriptor_array_(\d+)\[\] = \{([^}]+)\};");
+        Assert.Equal(4, modules.Count);
+        foreach (Match module in modules)
+        {
+            uint count = uint.Parse(module.Groups[1].Value);
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false,
+                ShaderTarget.Vulkan10, false, out var shader);
+            if (count > DirectVulkanPhysicalProfile.DescriptorSlotsCap)
+            {
+                Assert.Equal(-8, rc);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            var reads = shader!.Storages.Where(s => s.Address.Set == 0).OrderBy(s => s.Address.Element).ToArray();
+            Assert.Equal(new uint[] { 0, count / 2, count - 1 }, reads.Select(x => x.Address.Element));
+            Assert.All(reads, r =>
+            {
+                Assert.Equal(count, r.DeclaredCount);
+                Assert.Equal(3u, r.Address.Binding);
+                Assert.Equal(new DirectVulkanShaderValidator.StorageAccess(0, 16, true, false), Assert.Single(r.Accesses));
+            });
+            var output = Assert.Single(shader.Storages.Where(s => s.Address.Set == 1));
+            Assert.Equal(new DirectVulkanShaderValidator.StorageAccess(0, 16, false, true), Assert.Single(output.Accesses));
+        }
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsSeparateFourSetResources()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

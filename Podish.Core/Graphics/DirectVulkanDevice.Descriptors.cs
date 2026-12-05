@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int MaxDescriptorLayouts = 16, MaxDescriptorPools = 8, MaxDescriptorSets = 32;
-    private const int MaxBindings = 8, MaxSlots = (int)DirectVulkanPhysicalProfile.DescriptorSlotsCap, MaxDescriptorBatch = 8, DescriptorTypes = 8;
+    private const int MaxBindings = 8, MaxDescriptorBatch = 8, DescriptorTypes = 8;
     private readonly record struct DescriptorBinding(uint Binding, uint Type, uint Count, int Start, uint Stages);
     private readonly record struct DescriptorRef(ulong A, ulong B, ulong Offset = 0, ulong Range = 0)
     {
@@ -42,7 +42,31 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly DescriptorLayout Layout = layout;
         internal readonly DescriptorRef[] Slots = new DescriptorRef[layout.Slots];
     }
-    private readonly record struct DescriptorChange(DescriptorSet Set, int Slot, DescriptorRef Value);
+    // Bounded copy-on-write transaction. At most two descriptor batches
+    // touch destinations; clone each affected set once. Reads from copies
+    // observe earlier writes and preceding copies in Vulkan order.
+    private sealed class DescriptorChanges
+    {
+        private readonly Dictionary<DescriptorSet, DescriptorRef[]> _snapshots = [];
+        internal DescriptorRef Get(DescriptorSet set, int slot) =>
+            _snapshots.TryGetValue(set, out var snapshot) ? snapshot[slot] : set.Slots[slot];
+        internal void Set(DescriptorSet set, int slot, DescriptorRef value)
+        {
+            if (!_snapshots.TryGetValue(set, out var snapshot))
+            {
+                snapshot = (DescriptorRef[])set.Slots.Clone();
+                _snapshots.Add(set, snapshot);
+            }
+            snapshot[slot] = value;
+        }
+        internal void Apply(Device d)
+        {
+            foreach (var (set, snapshot) in _snapshots) snapshot.CopyTo(set.Slots, 0);
+            foreach (var command in d.Commands.Values)
+                foreach (var set in command.UsedDescriptorSets)
+                    if (_snapshots.ContainsKey(set)) { command.State = CommandState.Invalid; break; }
+        }
+    }
 
     private sealed partial class Device
     {
@@ -164,7 +188,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         int rc;
         fixed (byte* p = info, b = native)
         {
-            PutPointer(info, 24, b);
+            if (count != 0) PutPointer(info, 24, b);
+            if (d.GetDescriptorLayoutSupport != 0 && !NativeDescriptorLayoutSupported(d, p))
+                return FeatureNotPresent;
             rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.CreateDescriptorLayout)(d.Handle, p, null, &handle);
         }
         if (rc != Success) return rc;
@@ -188,14 +214,22 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             var b = native.Slice(i * 24, 24);
             uint binding = U32(b, 0), type = U32(b, 4), n = U32(b, 8), stages = U32(b, 12);
-            if (binding >= 32 || !DescriptorType(type) || n is 0 or > 4 || stages == 0 || (stages & ~0x31u) != 0 ||
-                U64(b, 16) != 0 || slots + n > profile.DescriptorSlots) return false;
+            if (binding >= 32 || !DescriptorType(type) || n == 0 || n > profile.DescriptorSlots || stages == 0 || (stages & ~0x31u) != 0 ||
+                U64(b, 16) != 0 || n > profile.DescriptorSlots - (uint)slots) return false;
             for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return false;
             totals[type] += n;
-            if (totals[type] > 4) return false;
             layouts[i] = new(binding, type, n, slots, stages); slots += (int)n;
         }
         return true;
+    }
+
+    private static bool NativeDescriptorLayoutSupported(Device d, void* info)
+    {
+        Span<byte> support = stackalloc byte[24];
+        InitHeader(support, (uint)DirectVulkanStruct.DescriptorSetLayoutSupport);
+        fixed (byte* result = support)
+            ((delegate* unmanaged<nint, void*, void*, void>)d.GetDescriptorLayoutSupport)(d.Handle, info, result);
+        return U32(support, 16) != 0;
     }
 
     private static int DescriptorLayoutSupport(Device d, FiberTask task, ulong address, ulong output)
@@ -203,19 +237,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.GetDescriptorLayoutSupport == 0 ||
             !PlainPromotedOutput(task, output, DirectVulkanStruct.DescriptorSetLayoutSupport)) return InitializationFailed;
         Span<byte> info = stackalloc byte[32], storage = stackalloc byte[MaxBindings * 24];
-        Span<byte> support = stackalloc byte[24];
-        InitHeader(support, (uint)DirectVulkanStruct.DescriptorSetLayoutSupport);
+        uint supported = 0;
         if (ReadDescriptorLayout(d.Profile, task, address, info, storage, out _, out _, out _))
         {
             uint count = U32(info, 20);
             InitHeader(info, 32); Put32(info, 20, count);
-            fixed (byte* p = info, b = storage, result = support)
+            fixed (byte* p = info, b = storage)
             {
                 if (count != 0) PutPointer(info, 24, b);
-                ((delegate* unmanaged<nint, void*, void*, void>)d.GetDescriptorLayoutSupport)(d.Handle, p, result);
+                supported = NativeDescriptorLayoutSupported(d, p) ? 1u : 0u;
             }
         }
-        Write(task, GuestOffset(output, 16), support.Slice(16, 4));
+        WriteCount(task, GuestOffset(output, 16), supported);
         return Success;
     }
 
@@ -229,11 +262,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> native = stackalloc byte[(int)count * 8];
         if (count != 0) Read(task, U64(info, 32), native);
         uint[] capacity = new uint[DescriptorTypes];
+        uint remaining = d.Profile.DescriptorSlots * sets;
         for (int i = 0; i < count; i++)
         {
             uint type = U32(native, i * 8), n = U32(native, i * 8 + 4);
-            if (!DescriptorType(type) || n is 0 or > 64 || capacity[type] != 0) return InitializationFailed;
-            capacity[type] = n;
+            if (!DescriptorType(type) || n == 0 || n > remaining || capacity[type] != 0) return InitializationFailed;
+            capacity[type] = n; remaining -= n;
         }
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token), handle = 0;
@@ -342,13 +376,6 @@ internal sealed unsafe partial class DirectVulkanDevice
         return rc;
     }
 
-    private static DescriptorRef PendingSlot(List<DescriptorChange> changes, DescriptorSet set, int slot)
-    {
-        for (int i = changes.Count - 1; i >= 0; i--)
-            if (ReferenceEquals(changes[i].Set, set) && changes[i].Slot == slot) return changes[i].Value;
-        return set.Slots[slot];
-    }
-
     private static bool TranslateDescriptor(Device d, uint type, Span<byte> b, out DescriptorRef reference)
     {
         reference = default;
@@ -392,11 +419,19 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (writeCount > MaxDescriptorBatch || copyCount > MaxDescriptorBatch) return InitializationFailed;
         Span<byte> writes = stackalloc byte[(int)writeCount * 64], copies = stackalloc byte[(int)copyCount * 56];
-        // At most four entries per binding and one binding per operation.
-        Span<byte> payload = stackalloc byte[MaxDescriptorBatch * 4 * 24];
-        var changes = new List<DescriptorChange>(MaxDescriptorBatch * 4 * 2);
         if (writeCount != 0) Read(task, writeAddress, writes);
         if (copyCount != 0) Read(task, copyAddress, copies);
+        // Fixed-size outer snapshots, then exact bounded heap payload.
+        // Never size stack or heap directly from unvalidated guest counts.
+        int payloadBytes = 0;
+        for (int i = 0; i < writeCount; i++)
+        {
+            uint count = U32(writes, i * 64 + 32), type = U32(writes, i * 64 + 36);
+            if (count == 0 || count > d.Profile.DescriptorSlots || !DescriptorType(type)) return InitializationFailed;
+            payloadBytes += (int)count * (type is 4 or 5 ? 8 : 24);
+        }
+        Span<byte> payload = new byte[payloadBytes];
+        var changes = new DescriptorChanges();
         fixed (byte* wp = writes, cp = copies, pp = payload)
         {
             int cursor = 0;
@@ -412,7 +447,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 for (int j = 0; j < count; j++)
                 {
                     if (!TranslateDescriptor(d, type, data.Slice(j * size, size), out var reference)) return InitializationFailed;
-                    changes.Add(new(set, b.Start + (int)first + j, reference));
+                    changes.Set(set, b.Start + (int)first + j, reference);
                 }
                 InitHeader(w, 35); Put64(w, 16, set.Handle); Put32(w, 24, binding); Put32(w, 28, first);
                 Put32(w, 32, count); Put32(w, 36, type); PutPointer(w, field, pp + cursor);
@@ -429,9 +464,9 @@ internal sealed unsafe partial class DirectVulkanDevice
                     return InitializationFailed;
                 for (int j = 0; j < count; j++)
                 {
-                    var value = PendingSlot(changes, src, sb.Start + (int)srcFirst + j);
+                    var value = changes.Get(src, sb.Start + (int)srcFirst + j);
                     if (!value.Initialized) return InitializationFailed;
-                    changes.Add(new(dst, db.Start + (int)dstFirst + j, value));
+                    changes.Set(dst, db.Start + (int)dstFirst + j, value);
                 }
                 InitHeader(c, 36); Put64(c, 16, src.Handle); Put32(c, 24, srcBinding); Put32(c, 28, srcFirst);
                 Put64(c, 32, dst.Handle); Put32(c, 40, dstBinding); Put32(c, 44, dstFirst); Put32(c, 48, count);
@@ -440,18 +475,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, uint, void*, uint, void*, void>)d.UpdateDescriptorSets)
                 (d.Handle, writeCount, wp, copyCount, cp);
         }
-        ApplyDescriptorChanges(d, changes);
+        changes.Apply(d);
         return Success;
-    }
-
-    private static void ApplyDescriptorChanges(Device d, List<DescriptorChange> changes)
-    {
-        foreach (var change in changes)
-        {
-            change.Set.Slots[change.Slot] = change.Value;
-            foreach (var command in d.Commands.Values)
-                if (command.UsedDescriptorSets.Contains(change.Set)) command.State = CommandState.Invalid;
-        }
     }
 
     private static void InvalidateDescriptorCommands(Device d, ulong token)
@@ -501,10 +526,10 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool ShaderDescriptorCompatible(Device d, GraphicsObject layout,
-        DirectVulkanShaderValidator.DescriptorAddress address, uint type, uint stage) =>
+        DirectVulkanShaderValidator.DescriptorAddress address, uint declaredCount, uint type, uint stage) =>
         address.Set < layout.SetLayouts.Length &&
         d.DescriptorLayouts.TryGetValue(layout.SetLayouts[address.Set], out var definition) &&
-        definition.Find(address.Binding, address.Element, 1, out var binding) &&
+        definition.Find(address.Binding, 0, declaredCount, out var binding) &&
         binding.Type == type && (binding.Stages & stage) != 0;
 
     private static int BindDescriptorSet(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
@@ -545,15 +570,17 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool TryBoundDescriptor(Device d, CommandBuffer c, GraphicsObject pipeline, bool compute,
-        DirectVulkanShaderValidator.DescriptorAddress address, uint type, out DescriptorRef reference)
+        DirectVulkanShaderValidator.DescriptorAddress address, uint declaredCount, uint type, out DescriptorRef reference)
     {
         reference = default;
         var bound = compute ? c.BoundComputeSets : c.BoundSets;
         ulong layout = compute ? c.BoundComputeLayout : c.BoundSetLayout;
         if (layout != pipeline.ParentA || address.Set >= bound.Length ||
             !d.DescriptorSets.TryGetValue(bound[address.Set], out var set) ||
-            !set.Layout.Find(address.Binding, address.Element, 1, out var binding) || binding.Type != type)
+            !set.Layout.Find(address.Binding, 0, declaredCount, out var binding) || binding.Type != type)
             return false;
+        for (int i = 0; i < declaredCount; i++)
+            if (!set.Slots[binding.Start + i].Initialized) return false;
         reference = set.Slots[binding.Start + (int)address.Element];
         return reference.Initialized;
     }
@@ -562,7 +589,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         DirectVulkanShaderValidator.UniformRequirement requirement, out ResourceRange read)
     {
         read = default;
-        if (!TryBoundDescriptor(d, c, pipeline, compute, requirement.Address, 6, out var reference)) return false;
+        if (!TryBoundDescriptor(d, c, pipeline, compute, requirement.Address, requirement.DeclaredCount, 6, out var reference)) return false;
         if (requirement.MinimumBytes > reference.Range)
             return requirement.RobustEligible && TryRobustRange(d, reference.A, reference.Offset, reference.Range,
                 requirement.MinimumBytes, 16, out read);
