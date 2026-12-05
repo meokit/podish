@@ -209,7 +209,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             Function = 54, FunctionEnd = 56, FunctionCall = 57, Variable = 59, Load = 61, Store = 62,
             AccessChain = 65, InBoundsAccessChain = 66, PtrAccessChain = 67, InBoundsPtrAccessChain = 70,
             VectorExtractDynamic = 77, VectorInsertDynamic = 78,
-            SampledImage = 86, ImageSampleImplicitLod = 87,
+            SampledImage = 86, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
             ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246, GroupNonUniformElect = 333
@@ -224,6 +224,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private bool _requiresInstanceZero, _usesMultiview, _usesSubgroup;
         private readonly Variable[] _variables = new Variable[bound];
         private readonly Dictionary<uint, uint> _constants = [];
+        private readonly Dictionary<uint, float> _floatConstants = [];
         private readonly Dictionary<uint, Decoration> _decorations = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _memberBuiltIns = [];
         private readonly HashSet<uint> _blocks = [], _bufferBlocks = [];
@@ -338,12 +339,12 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
         // Only direct fragment loads from scalar descriptor variables,
         // optional pairing of separate image/sampler, and normalized 2D
-        // implicit-LOD sampling. No opaque value may escape this SSA chain.
+        // implicit or finite constant explicit LOD sampling. No opaque value may escape this SSA chain.
         private bool SampleAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w,
             ReadOnlySpan<ParsedOperand> operands)
         {
             bool opaqueResult = typeId != 0 && OpaqueType(typeId);
-            if (opaqueResult || op is Op.SampledImage or Op.ImageSampleImplicitLod)
+            if (opaqueResult || op is Op.SampledImage or Op.ImageSampleImplicitLod or Op.ImageSampleExplicitLod)
             {
                 if (_model != Fragment) return false;
                 switch (op)
@@ -363,7 +364,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         _sampledValues.Add(resultId, (image, sampler));
                         return true;
                     case Op.ImageSampleImplicitLod:
-                        if (w.Length != 5 || !Float4(typeId) || !Float2(_valueTypes[w[4]]) ||
+                    case Op.ImageSampleExplicitLod:
+                        bool explicitLod = op == Op.ImageSampleExplicitLod;
+                        if ((!explicitLod ? w.Length != 5 : w.Length != 7 || w[5] != 2 ||
+                                !_floatConstants.TryGetValue(w[6], out float lod) || !float.IsFinite(lod)) ||
+                            !Float4(typeId) || !Float2(_valueTypes[w[4]]) ||
                             !_sampledValues.TryGetValue(w[3], out var sample)) return false;
                         _samples.Add(sample);
                         return _samples.Count <= 8;
@@ -510,6 +515,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 case Op.TypeRuntimeArray: case Op.TypeOpaque: case Op.TypeForwardPointer: return false;
                 case Op.Constant:
                     if (w.Length == 4 && Int32(typeId)) _constants[resultId] = w[3];
+                    if (w.Length == 4 && Float32(typeId)) _floatConstants[resultId] = BitConverter.UInt32BitsToSingle(w[3]);
                     return true;
                 case Op.ConstantComposite:
                     // In Vulkan 1.0 the WorkgroupSize builtin may override
@@ -529,6 +535,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     return true;
                 case Op.ConstantNull:
                     if (Int32(typeId)) _constants[resultId] = 0;
+                    if (Float32(typeId)) _floatConstants[resultId] = 0;
                     return true;
                 case Op.Function: _insideFunction = true; return true;
                 case Op.FunctionEnd: _insideFunction = false; return true;

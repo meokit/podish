@@ -553,3 +553,31 @@ no depth image; two/four retain actual depth/stencil coverage. This
 is not an increase to the image or memory quotas. Multi-attachment
 depth beyond available object budget, independent blend, MSAA,
 multiview, resolves and secondary recording remain separate work.
+
+### Native mip-chain sampling
+
+Ordinary pure texture images now support 2D single-layer views with
+multiple of the already-verified four mip levels, including nonzero base
+mip and remaining-level-count normalization. The view retains the exact
+checked selection; at draw time every visible level must be bound,
+defined and in shader-read layout, and all corresponding ImageUse
+cells are retained. The native sampler applies finite min/max LOD
+clamps and nearest/linear mipmap selection. Linear format capability
+is required for linear texel or mip filtering.
+
+After formal SPIRV-Tools validation the profile accepts the ordinary
+float2 implicit LOD operation and explicit LOD with the sole Lod
+operand, a finite scalar float constant. Native LOD clamp handles
+values beyond the view-relative chain (negative and positive).
+Dynamic explicit LOD operands, gradients, bias, offsets, gather,
+texture arrays and depth comparison remain unsupported.
+
+Three actual Bionic shaders sample a native 16×16 texture with four
+distinct GPU-cleared mip levels: explicit fractional nearest LOD
+selects different levels in each quadrant; explicit linear mipmap
+sampling checks the interpolated colors and clamps -1 to minLod=.5
+and 8 to maxLod=3; an implicit derivative LOD uses a view beginning
+at mip1 with maxLod=1, proving selection of image mip2. Each case
+checks 288 exact covered pixels (UNORM rounding tolerance for
+interpolation) and 736 untouched background pixels. No image-format,
+memory budget or core-version limit is raised.

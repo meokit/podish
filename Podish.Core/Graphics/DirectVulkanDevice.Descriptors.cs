@@ -628,11 +628,16 @@ internal sealed unsafe partial class DirectVulkanDevice
                 image.MemoryToken == 0 || image.Imported != null || image.Format != Rgba8 || image.Tiling != 0 ||
                 image.Samples != 1 || (d.OptimalFormatFeatures & 1u) == 0)
                 return false;
-            // ImageUse shares the same tracked whole-image layout/content
-            // as uploads and attachment writes. A current attachment is in
-            // Color/Depth layout, so it cannot be sampled through this path.
-            var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout, view.ViewSubresource);
-            if (use == null || !use.Defined || ActiveColorImage(c, use)) return false;
+            // Require every mip visible to the native view, irrespective of
+            // the sampler's LOD clamp. ImageUse retains each exact cell and
+            // the same authoritative layout/content as transfers/attachments.
+            var selection = view.ViewSelection;
+            if (selection.Layers != 1 || selection.Levels == 0) return false;
+            for (uint mip = selection.Mip; mip < selection.Mip + selection.Levels; mip++)
+            {
+                var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout, image.Subresource(mip, selection.Layer));
+                if (use == null || !use.Defined || ActiveColorImage(c, use)) return false;
+            }
             UseGraphics(c, imageRef.A); UseGraphics(c, samplerToken);
         }
         return true;

@@ -1,6 +1,7 @@
 // Legal public-loader triangle probe. Deliberate invalid arguments remain
 // in direct bridge fixtures because a stock loader may dereference invalid
 // dispatchable handles before reaching the HAL.
+#include "shaders/mip-chain-spirv.h"
 #include "shaders/relaxed-block-spirv.h"
 #include "shaders/sample-texture-spirv.h"
 #include "shaders/triangle-spirv.h"
@@ -72,8 +73,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
-    const int sampled =
-        viewportMode == 6 || viewportMode == 7 || viewportMode == 8 || viewportMode == 9 || viewportMode == 10;
+    const int chain = viewportMode >= 11 && viewportMode <= 13;
+    const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
+    const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain;
     const int separate = viewportMode == 7;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
@@ -218,7 +220,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &fp);
         CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
-        if (linear)
+        if (linear || mipLinear)
             CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         VkImageCreateInfo ti = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                 .imageType = VK_IMAGE_TYPE_2D,
@@ -230,6 +232,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                 .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
         if (attachmentSample)
             ti.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (chain) {
+            ti.extent.width = ti.extent.height = 16;
+            ti.mipLevels = 4;
+        }
         if (mipmapped) {
             ti.extent.width = ti.extent.height = 16;
             ti.mipLevels = 4;
@@ -266,6 +272,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             tv.subresourceRange.baseMipLevel = 3;
             tv.subresourceRange.baseArrayLayer = 15;
         }
+        if (chain) {
+            tv.subresourceRange.baseMipLevel = mipImplicit ? 1 : 0;
+            tv.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+        }
         CHECK(vkCreateImageView(device, &tv, NULL, &textureView) == VK_SUCCESS);
         if (attachmentSample) {
             VkFramebufferCreateInfo tf = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
@@ -278,22 +288,24 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             CHECK(vkCreateFramebuffer(device, &tf, NULL, &textureFrame) == VK_SUCCESS);
         }
 
-        VkBuffer upload;
-        VkDeviceMemory uploadMemory;
-        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                 .size = sizeof(texels),
-                                 .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-        CHECK(vkCreateBuffer(device, &bi, NULL, &upload) == VK_SUCCESS);
-        vkGetBufferMemoryRequirements(device, upload, &req);
-        for (type = 0; type < mp.memoryTypeCount &&
-                       (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu));
-             ++type) {
+        VkBuffer upload = VK_NULL_HANDLE;
+        VkDeviceMemory uploadMemory = VK_NULL_HANDLE;
+        if (!chain) {
+            VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                     .size = sizeof(texels),
+                                     .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            CHECK(vkCreateBuffer(device, &bi, NULL, &upload) == VK_SUCCESS);
+            vkGetBufferMemoryRequirements(device, upload, &req);
+            for (type = 0; type < mp.memoryTypeCount &&
+                           (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu));
+                 ++type) {
+            }
+            CHECK(type < mp.memoryTypeCount);
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = type;
+            CHECK(vkAllocateMemory(device, &ai, NULL, &uploadMemory) == VK_SUCCESS);
+            CHECK(vkBindBufferMemory(device, upload, uploadMemory, 0) == VK_SUCCESS);
         }
-        CHECK(type < mp.memoryTypeCount);
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = type;
-        CHECK(vkAllocateMemory(device, &ai, NULL, &uploadMemory) == VK_SUCCESS);
-        CHECK(vkBindBufferMemory(device, upload, uploadMemory, 0) == VK_SUCCESS);
         VkCommandBufferAllocateInfo ucai = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
         VkCommandBufferBeginInfo ub = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -340,12 +352,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             CHECK(vkAllocateCommandBuffers(device, &ucai, &uc) == VK_SUCCESS);
             CHECK(vkBeginCommandBuffer(uc, &ub) == VK_SUCCESS);
         }
-        vkCmdUpdateBuffer(uc, upload, 0, sizeof(texels), texels);
-        VkMemoryBarrier uploadBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                                         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                                         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
-        vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &uploadBarrier,
-                             0, NULL, 0, NULL);
+        if (!chain) {
+            vkCmdUpdateBuffer(uc, upload, 0, sizeof(texels), texels);
+            VkMemoryBarrier uploadBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                             .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+            vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                                 &uploadBarrier, 0, NULL, 0, NULL);
+        }
         VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -354,6 +368,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                    .image = texture,
                                    .subresourceRange = tv.subresourceRange};
+        if (chain)
+            ib.subresourceRange =
+                (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
         if (!mipmapped)
             vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
                                  NULL, 1, &ib);
@@ -362,7 +379,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             region.imageSubresource.mipLevel = 3;
             region.imageSubresource.baseArrayLayer = 15;
         }
-        vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        if (chain) {
+            // Actual native writes to every level; each level has a unique
+            // color and all visible levels are defined before sampling.
+            for (unsigned mip = 0; mip < 4; ++mip) {
+                VkClearColorValue value = {.float32 = {(float)(texels[mip] & 255) / 255.0f,
+                                                       (float)((texels[mip] >> 8) & 255) / 255.0f,
+                                                       (float)((texels[mip] >> 16) & 255) / 255.0f, 1}};
+                VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0, 1};
+                vkCmdClearColorImage(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+            }
+        } else
+            vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -508,17 +536,23 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             vkDestroyImage(device, clone, NULL);
             vkFreeMemory(device, cloneMemory, NULL);
         }
-        vkDestroyBuffer(device, upload, NULL);
-        vkFreeMemory(device, uploadMemory, NULL);
+        if (upload)
+            vkDestroyBuffer(device, upload, NULL);
+        if (uploadMemory)
+            vkFreeMemory(device, uploadMemory, NULL);
 
         VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
                                    .magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
                                    .minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-                                   .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                   .mipmapMode =
+                                       mipLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
                                    .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                    .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                    .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                   .maxLod = 0};
+                                   .minLod = mipLinear ? 0.5f : 0.0f,
+                                   .maxLod = mipImplicit ? 1.0f
+                                             : chain     ? 3.0f
+                                                         : 0.0f};
         CHECK(vkCreateSampler(device, &sci, NULL, &sampler) == VK_SUCCESS);
         VkDescriptorSetLayoutBinding bindings[2] = {
             {.binding = 3,
@@ -664,6 +698,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     if (sampled) {
         sm.codeSize = separate ? sizeof(sample_separate_frag) : sizeof(sample_combined_frag);
         sm.pCode = separate ? sample_separate_frag : sample_combined_frag;
+    }
+    if (chain) {
+        sm.codeSize = mipLinear     ? sizeof(mip_linear_frag)
+                      : mipImplicit ? sizeof(mip_implicit_frag)
+                                    : sizeof(mip_nearest_frag);
+        sm.pCode = mipLinear ? mip_linear_frag : mipImplicit ? mip_implicit_frag : mip_nearest_frag;
     }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
@@ -869,7 +909,20 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 if (pixels[i] == 0xffff0000u)
                     continue;
                 unsigned quadrant = (i / side >= side / 2 ? 2 : 0) + (i % side >= side / 2 ? 1 : 0);
-                if (linear) {
+                if (chain) {
+                    if (mipLinear && quadrant < 3) {
+                        // -1 clamps to minLod=.5; 1.5 and 2.5 interpolate,
+                        // and 8 clamps to the last view-relative level.
+                        for (unsigned channel = 0; channel < 4; ++channel) {
+                            float expected = (((texels[quadrant] >> (8 * channel)) & 255) +
+                                              ((texels[quadrant + 1] >> (8 * channel)) & 255)) /
+                                             2.0f;
+                            float error = (float)((pixels[i] >> (8 * channel)) & 255) - expected;
+                            CHECK(error >= -1.1f && error <= 1.1f);
+                        }
+                    } else
+                        CHECK(pixels[i] == texels[mipImplicit ? 2 : quadrant]);
+                } else if (linear) {
                     float x = ((float)(i % side) + 0.5f) * 2.0f / side - 0.5f;
                     float y = ((float)(i / side) + 0.5f) * 2.0f / side - 0.5f;
                     x = x < 0 ? 0 : x > 1 ? 1 : x;
@@ -951,6 +1004,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (chain)
+        line(mipLinear     ? "PASS: real explicit mip LOD linear interpolation and min/max clamp, 4-level view"
+             : mipImplicit ? "PASS: native implicit derivative LOD, nonzero base mip view and sampler max clamp"
+                           : "PASS: native explicit nearest mip LOD, four distinct levels and exact sampled pixels");
     else if (attachmentSample)
         line("PASS: native color attachment clear -> shader-read barrier -> separate render scope samples 288 magenta "
              "pixels");
