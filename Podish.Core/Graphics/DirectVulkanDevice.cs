@@ -21,6 +21,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private const int MaxPhysicalDevices = 64, MaxQueueFamilies = 256, MaxInstances = 32, MaxDevices = 8, MaxBuffers = 64;
 
     private readonly nint _library;
+    private readonly ILogger _logger;
     private readonly DirectVulkanShaderValidator? _shaderValidator;
     private readonly delegate* unmanaged<nint, byte*, nint> _getProc;
     private readonly delegate* unmanaged<void*, void*, nint*, int> _create;
@@ -37,6 +38,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
     internal DirectVulkanDevice(string path, ILogger logger, bool nativeBufferBackingAvailable = false)
     {
+        _logger = logger;
         if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) ||
             RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
             throw new PlatformNotSupportedException("Direct Vulkan requires KosmicKrisp on an Apple ARM64 host.");
@@ -273,12 +275,18 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             CancelTimelineWaits(device, InitializationFailed);
             CancelDeferredWaits(device, InitializationFailed);
             CancelUnsubmitted(device);
+            // Query the native fence at owner close. If it has already
+            // completed, retire synchronously without any native wait.
+            if (device.ExtensionQueueBusy && !device.DeferredUnknown) PumpDeferred(device);
             if (device.ExtensionQueueBusy && !device.DeferredUnknown)
             {
                 // No future dependency was forwarded. Poll actual native
                 // retirement without waiting while holding the owner gate.
                 device.DeferredCloseSession = session;
                 _deferredCloseSessions.Add(session);
+                // PumpDeferred has just observed the actual native fence
+                // as VK_NOT_READY under this same lifetime gate.
+                _logger.LogInformation("Direct Vulkan owner closed with native fence NOT_READY; retirement deferred (device {DeviceToken})", token);
                 ScheduleRetirement(device);
                 continue;
             }
@@ -308,6 +316,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         {
             ulong token = session.Devices.First(pair => ReferenceEquals(pair.Value, device)).Key;
             session.Devices.Remove(token);
+            _logger.LogInformation("Direct Vulkan deferred native device retired and destroyed (device {DeviceToken})", token);
         }
         else Quarantine(device);
         if (session.Devices.Values.Any(d => d.DeferredCloseSession != null)) return;

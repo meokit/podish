@@ -103,3 +103,21 @@ pending does not release the conservative device-wide mutation freeze. Next
 stage: per-resource pending references and projected state at admission,
 then graphics/staging/epoch and binary/multiple queue domains. No guest
 version or extension additions in this batch.
+
+### Owner close with actually running GPU work
+
+The separate `PODISH_VK_PROMOTED=1 PODISH_VK_HAL_WRAPPERS=1
+PODISH_VK_INFLIGHT_CLOSE=1` mode of `tests/vulkan/run-direct-bridge.sh`
+records a real 16MiB native fill followed by fifteen 16MiB alternating buffer
+copies (256MiB of bounded transfer commands, 32MiB allocated). The future
+timeline dependency is satisfied by a real native host signal and the instance
+fd is immediately closed. Close polls the **actual** native fence under the
+owner gate: a completed fence takes ordinary immediate teardown; a NOT_READY
+fence retains the session/device/library and polls without blocking. The test
+requires host log evidence of actual NOT_READY at close and destruction of
+the same opaque device after retirement; a guest 'PASS' alone is insufficient.
+
+Native results: one actual NOT_READY fd close and deferred destroy (19ms).
+SMP results: four independent devices all observed NOT_READY on fd close,
+and four matching deferred destroys 16–18ms later. No synthetic delay/fence,
+mock driver, or CPU copy. The workload is within existing native quotas.

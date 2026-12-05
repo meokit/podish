@@ -31,6 +31,91 @@ struct lookup {
 #define PODISH_VK_DIRECT_PROMOTED
 #include "android-stock-gpu-probe.h"
 #include "promoted-queries-probe.h"
+#if defined(PODISH_VK_INFLIGHT_CLOSE) && defined(PODISH_VK_HAL_WRAPPERS)
+static int inflight_close(void* loader, VkPhysicalDevice physical, VkInstance instance, VkDevice device) {
+    LOAD(vkGetPhysicalDeviceMemoryProperties);
+    LOAD(vkCreateBuffer);
+    LOAD(vkGetBufferMemoryRequirements);
+    LOAD(vkAllocateMemory);
+    LOAD(vkBindBufferMemory);
+    LOAD(vkCreateCommandPool);
+    LOAD(vkAllocateCommandBuffers);
+    LOAD(vkBeginCommandBuffer);
+    LOAD(vkEndCommandBuffer);
+    LOAD(vkCmdFillBuffer);
+    LOAD(vkCmdCopyBuffer);
+    LOAD(vkGetDeviceQueue);
+    LOAD(vkCreateSemaphore);
+    LOAD(vkQueueSubmit);
+    LOAD(vkGetDeviceProcAddr);
+    PFN_vkSignalSemaphoreKHR signalHost = (PFN_vkSignalSemaphoreKHR)vkGetDeviceProcAddr(device, "vkSignalSemaphoreKHR");
+    CHECK(signalHost);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    enum { Bytes = 16 * 1024 * 1024 };
+    VkBuffer buffers[2];
+    VkDeviceMemory memories[2];
+    for (unsigned k = 0; k < 2; k++) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                 .size = Bytes,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        CHECK(vkCreateBuffer(device, &bi, NULL, &buffers[k]) == VK_SUCCESS);
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device, buffers[k], &req);
+        uint32_t type = 0;
+        while (type < mp.memoryTypeCount &&
+               (!(req.memoryTypeBits & (1u << type)) ||
+                !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)))
+            type++;
+        CHECK(type < mp.memoryTypeCount);
+        VkMemoryAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+        CHECK(vkAllocateMemory(device, &ai, NULL, &memories[k]) == VK_SUCCESS);
+        CHECK(vkBindBufferMemory(device, buffers[k], memories[k], 0) == VK_SUCCESS);
+    }
+    VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandPool pool;
+    CHECK(vkCreateCommandPool(device, &pi, NULL, &pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo ca = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+    VkCommandBuffer cmd;
+    CHECK(vkAllocateCommandBuffers(device, &ca, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    vkCmdFillBuffer(cmd, buffers[0], 0, Bytes, 0x4367cd90);
+    VkBufferCopy region = {.size = Bytes};
+    for (unsigned k = 0; k < 15; k++)
+        vkCmdCopyBuffer(cmd, buffers[k & 1], buffers[(k + 1) & 1], 1, &region);
+    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+    VkSemaphore sem;
+    CHECK(vkCreateSemaphore(device, &si, NULL, &sem) == VK_SUCCESS);
+    VkQueue queue;
+    vkGetDeviceQueue(device, 0, 0, &queue);
+    uint64_t value = 1;
+    VkTimelineSemaphoreSubmitInfo ti = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                        .waitSemaphoreValueCount = 1,
+                                        .pWaitSemaphoreValues = &value};
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                           .pNext = &ti,
+                           .waitSemaphoreCount = 1,
+                           .pWaitSemaphores = &sem,
+                           .pWaitDstStageMask = &stage,
+                           .commandBufferCount = 1,
+                           .pCommandBuffers = &cmd};
+    CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    VkSemaphoreSignalInfo signalInfo = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = sem, .value = 1};
+    CHECK(signalHost(device, &signalInfo) == VK_SUCCESS);
+    extern int close(int);
+    CHECK(close(HAL_WRAPPER_FD(instance)) == 0);
+    usleep(100000);
+    line("PASS: real 256MiB GPU transfer submitted then instance fd closed");
+    return 0;
+}
+#endif
 static int run_promoted(void) {
 #ifdef PODISH_VK_HAL_WRAPPERS
     void* lib = dlopen("/run/podish-vulkan-direct/vulkan.podish-direct.so", 2);
@@ -116,6 +201,11 @@ static int run_promoted(void) {
     timeline.timelineSemaphore = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
+#if defined(PODISH_VK_INFLIGHT_CLOSE) && defined(PODISH_VK_HAL_WRAPPERS)
+    CHECK(inflight_close(loader, physical, instance, device) == 0);
+    CHECK(hal->common.close((struct hal_device_common*)hal) == 0);
+    return 0;
+#endif
     CHECK(stock_gpu(loader, physical, device, 0, -1) == 0);
     // Deliberate lifetime cancellation: close the native device while
     // another guest thread is suspended; no native wait has been retained.

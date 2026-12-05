@@ -55,6 +55,10 @@ fi
 if [[ ${PODISH_VK_PROMOTED:-0} == 1 ]]; then
     probe=direct-promoted-probe.c
 fi
+if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
+    extra+=(-DPODISH_VK_INFLIGHT_CLOSE)
+    run_extra+=(--log-level info --log-file "$tmp/engine.log")
+fi
 if [[ ${PODISH_VK_HAL_WRAPPERS:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_HAL_WRAPPERS)
     export PODISH_DIRECT_VULKAN_HAL=1
@@ -81,3 +85,15 @@ ASM
     "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" -o "$root/probe"
 PODISH_KOSMICKRISP_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
     "${run_extra[@]}" --rootfs "$root" -- /probe
+
+if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
+    # Require host evidence from an actual VK_NOT_READY observation under
+    # the owner close gate and matching native device destruction.
+    grep 'Direct Vulkan owner closed with native fence NOT_READY' "$tmp/engine.log"
+    grep 'Direct Vulkan deferred native device retired and destroyed' "$tmp/engine.log"
+    # Match every observed in-flight close to retirement of the same
+    # opaque device token; do not infer success from an unrelated close.
+    sed -n 's/.*owner closed with native fence NOT_READY.*(device \([0-9]*\)).*/\1/p' "$tmp/engine.log" | sort > "$tmp/closed"
+    sed -n 's/.*deferred native device retired and destroyed (device \([0-9]*\)).*/\1/p' "$tmp/engine.log" | sort > "$tmp/retired"
+    diff -u "$tmp/closed" "$tmp/retired"
+fi
