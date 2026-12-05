@@ -35,8 +35,16 @@ public partial class KernelScheduler
                 .Select(p => $"{p.Key.Pid}:{p.Key.Name}={Ms(p.Value):F0}"));
             var waits = string.Join(",", kernel._tasks.Values.GroupBy(t => (t.Status, t.ExecutionMode))
                 .Select(g => $"{g.Key.Status}/{g.Key.ExecutionMode}={g.Count()}"));
+            // Android changes task names through prctl. The executable path
+            // identifies the zygote and its forked Java services even after that.
+            var servicePids = kernel._processes.Values.Where(p =>
+            {
+                var name = Path.GetFileName(p.ExecutablePath);
+                return name is "app_process64" or "app_process32" or "surfaceflinger" or "bootanimation"
+                    or "servicemanager" or "hwservicemanager";
+            }).Select(p => p.TGID).ToHashSet();
             var services = string.Join(",", kernel._tasks.Values
-                .Where(t => t.Process.Comm == "system_server" || t.Process.Comm.StartsWith("zygote"))
+                .Where(t => servicePids.Contains(t.PID))
                 .GroupBy(t => (t.PID, t.Status, t.ExecutionMode, Syscall: t.ExecutionMode == TaskExecutionMode.WaitingAsyncSyscall ? t.SyscallNr : 0))
                 .Select(g => $"{g.Key.PID}:{g.Key.Status}/{g.Key.ExecutionMode}/{g.Key.Syscall}={g.Count()}"));
             var memory = kernel.Runtime?.MemoryContext;
@@ -49,6 +57,18 @@ public partial class KernelScheduler
                 if (task != null)
                     Logger.LogWarning("[boot profile cache] pid={Pid} name={Name} {Stats}", p.Key.Pid, p.Key.Name, task.CPU.DumpStats());
             }
+            foreach (var task in kernel._tasks.Values.Where(t => servicePids.Contains(t.PID) && !t.Exited &&
+                (t.TID == t.PID || t.Status == FiberTaskStatus.Ready || t.BootProfileBinderWait != null)))
+            {
+                var pc = task.CPU.InstructionPointer;
+                var area = task.Process.Mem.FindVmArea(pc);
+                var location = area == null ? $"0x{pc:x}" :
+                    $"{area.Name}+0x{pc - area.Start + (ulong)area.Offset:x}";
+                Logger.LogWarning("[boot profile service] pid={Pid} tid={Tid} name={Name} status={Status}/{Mode} syscall={Syscall} pc={Location} binder={Binder}",
+                    task.PID, task.TID, task.Process.Comm, task.Status, task.ExecutionMode,
+                    task.ExecutionMode == TaskExecutionMode.WaitingAsyncSyscall ? task.SyscallNr : 0,
+                    location, task.BootProfileBinderWait?.Invoke() ?? "-");
+            }
             _byProcess.Clear();
             _idle = _slices = 0;
             _last = Stopwatch.GetTimestamp();
@@ -56,4 +76,8 @@ public partial class KernelScheduler
     }
 }
 
+public partial class FiberTask
+{
+    internal Func<string>? BootProfileBinderWait { get; set; }
+}
 #endif

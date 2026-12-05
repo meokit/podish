@@ -162,10 +162,16 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
                 thread.WaitingForProcessWork = CanTakeIncoming(thread);
                 try
                 {
+#if PODISH_BOOT_PROFILE
+                    task.BootProfileBinderWait = () => DescribeBinderWait(connection, thread);
+#endif
                     readiness = await thread.Readable.WaitInterruptiblyAsync(task);
                 }
                 finally
                 {
+#if PODISH_BOOT_PROFILE
+                    task.BootProfileBinderWait = null;
+#endif
                     thread.WaitingForProcessWork = false;
                 }
                 if (readiness == AwaitResult.Interrupted)
@@ -357,6 +363,13 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
 
         var transaction = reply || oneWay
             ? null : new PendingTransaction(connection, thread, (flags & TfAcceptFds) != 0, pending);
+#if PODISH_BOOT_PROFILE
+        if (transaction != null)
+        {
+            transaction.ProfileTarget = target;
+            transaction.ProfileCode = U32(body, 16);
+        }
+#endif
         var message = new Message(reply ? BrReply : BrTransaction, U32(body, 16), flags,
             reply || oneWay ? 0 : connection.Owner.TGID, connection.Owner.EUID, buffer, data.Length,
             transaction, node?.Pointer ?? 0,
@@ -791,7 +804,22 @@ internal sealed partial class BinderDeviceInode : Inode, ITaskContextBoundInode,
 
     private readonly record struct TransactionFrame(PendingTransaction Transaction, bool Outgoing);
     private sealed record PendingTransaction(Connection Sender, BinderThread SenderThread, bool AcceptsFds,
-        PendingTransaction? Parent);
+        PendingTransaction? Parent)
+    {
+#if PODISH_BOOT_PROFILE
+        internal Connection? ProfileTarget { get; set; }
+        internal uint ProfileCode { get; set; }
+#endif
+    }
+
+#if PODISH_BOOT_PROFILE
+    private static string DescribeBinderWait(Connection connection, BinderThread thread)
+    {
+        if (thread.WaitingForReply && thread.Frames[^1].Transaction is { ProfileTarget: { } target } transaction)
+            return $"reply target={target.Owner.TGID}:{target.Owner.Comm} code={transaction.ProfileCode} incoming={target.Incoming.Count} threads={target.Threads.Count} loopers={target.Threads.Values.Count(t => t.Looper)}";
+        return $"incoming queue={connection.Incoming.Count} private={thread.Messages.Count} looper={thread.Looper}";
+    }
+#endif
     private sealed record Message(uint Command, uint Code = 0, uint Flags = 0, int Pid = 0, int Uid = 0,
         ulong Buffer = 0, int DataSize = 0, PendingTransaction? Pending = null, ulong Pointer = 0,
         ulong Cookie = 0, int OffsetsSize = 0, BinderNode? ReleasedNode = null, PendingTransaction? Completes = null);
