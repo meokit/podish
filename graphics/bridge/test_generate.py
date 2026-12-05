@@ -5,7 +5,7 @@ import struct
 import tempfile
 import unittest
 
-from abi import VULKAN
+from abi import VULKAN, VULKAN_HAL_SONAME
 from generate import PAGE, SONAME, elf, thunks, write_if_changed
 
 
@@ -38,6 +38,35 @@ class GeneratedElfTests(unittest.TestCase):
                 self.assertEqual(words[12], 0xF9002FEA)
             elif argc == 7:
                 self.assertEqual(words[8:11], (0xF90027FF, 0xF9002BFF, 0xF9002FFF))
+
+    def test_hal_data_symbol_and_relative_relocations(self):
+        image = thunks(hal=True)
+        self.assertEqual(image, thunks(hal=True))
+        _, machine, _, _, phoff, _, _, _, phsize, phnum, *_ = struct.unpack_from("<HHIQQQIHHHHHH", image, 16)
+        self.assertEqual(machine, 183)
+        ph = [struct.unpack_from("<IIQQQQQQ", image, phoff + i * phsize) for i in range(phnum)]
+        rx, rw = [p for p in ph if p[0] == 1]
+        self.assertEqual((rx[1], rw[1]), (5, 6))
+        dynamic = next(p for p in ph if p[0] == 2)
+        tags = dict(struct.iter_unpack("<qQ", image[dynamic[2]:dynamic[2]+dynamic[5]]))
+        self.assertEqual(set(tags), {0, 4, 5, 6, 7, 8, 9, 10, 11, 14})
+        strings = image[tags[5]:tags[5]+tags[10]]
+        self.assertEqual(strings[tags[14]:].split(b"\0",1)[0], VULKAN_HAL_SONAME.encode())
+        self.assertEqual(struct.unpack_from("<II", image, tags[4]), (1, 2))  # HMI only
+        name, info, _, section, address, size = struct.unpack_from("<IBBHQQ", image, tags[6]+24)
+        self.assertEqual(strings[name:].split(b"\0",1)[0], b"HMI")
+        self.assertEqual((info, address, size), (0x11, rw[3], 248))
+        self.assertGreater(section, 1)
+        self.assertEqual(struct.unpack_from("<IHH", image, address), (0x48574d54, 1, 0x100))
+        self.assertEqual((tags[8], tags[9]), (120, 24))
+        relas = list(struct.iter_unpack("<QQq", image[tags[7]:tags[7]+tags[8]]))
+        self.assertEqual([offset-address for offset, _, _ in relas], [8, 16, 24, 32, 248])
+        for offset, typ, addend in relas:
+            self.assertEqual(typ, 1027)  # symbol zero, R_AARCH64_RELATIVE
+            self.assertLess(offset+7, rw[3]+rw[5])
+            self.assertTrue(rx[3] <= addend < rx[3]+rx[5] or rw[3] <= addend < rw[3]+rw[5])
+        self.assertEqual(image[relas[0][2]:].split(b"\0",1)[0], b"vulkan")
+        self.assertEqual(relas[3][2], address + 248)
 
     def test_shader_fixture_headers_and_validator_pin(self):
         root = pathlib.Path(__file__).resolve().parents[2]

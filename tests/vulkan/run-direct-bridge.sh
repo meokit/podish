@@ -25,7 +25,10 @@ done
 extra=()
 run_extra=()
 probe=direct-discovery-probe.c
-if [[ ${PODISH_VK_SHADER_DISABLED:-0} == 1 ]]; then
+if [[ ${PODISH_VK_HAL_MODULE:-0} == 1 ]]; then
+    probe=direct-hal-probe.c
+    export PODISH_DIRECT_VULKAN_HAL=1
+elif [[ ${PODISH_VK_SHADER_DISABLED:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_IMAGE -DPODISH_VK_DRAW -DPODISH_VK_SHADER_DISABLED)
     probe=direct-data-plane-probe.c
 elif [[ ${PODISH_VK_DRAW:-0} == 1 ]]; then

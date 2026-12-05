@@ -63,12 +63,17 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
     internal void Mount(SyscallManager syscalls)
     {
-        using var stream = typeof(DirectVulkanDevice).Assembly.GetManifestResourceStream("Podish.Graphics." + DirectVulkanAbi.Soname)
-            ?? throw new InvalidOperationException("Generated Vulkan guest resource is missing.");
-        using var image = new MemoryStream();
-        stream.CopyTo(image);
         using var tmpfs = new MountFile(syscalls.CreateDetachedTmpfsMount(Name));
-        syscalls.WriteFileInDetachedMount(tmpfs.Mount!, DirectVulkanAbi.Soname, image.ToArray());
+        void AddResource(string soname)
+        {
+            using var stream = typeof(DirectVulkanDevice).Assembly.GetManifestResourceStream("Podish.Graphics." + soname)
+                ?? throw new InvalidOperationException("Generated Vulkan guest resource is missing.");
+            using var image = new MemoryStream();
+            stream.CopyTo(image);
+            syscalls.WriteFileInDetachedMount(tmpfs.Mount!, soname, image.ToArray());
+        }
+        AddResource(DirectVulkanAbi.Soname);
+        if (_halEnabled) AddResource(DirectVulkanAbi.HalSoname);
         syscalls.BindMountSubtree(tmpfs.Mount!, "", GuestPath, readOnly: true);
         syscalls.RegisterVirtualCharacterDevice(Name, sb => new DeviceInode(sb, this));
     }
@@ -104,14 +109,18 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         }
 
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong address) =>
-            (request == Request || request == DirectVulkanAbi.ExtendedRequest) && file.PrivateData is Session session
-                ? _device.Invoke(session, task, request, address)
+            (request == Request || request == DirectVulkanAbi.ExtendedRequest ||
+             request == DirectVulkanAbi.HalRequest || request == DirectVulkanAbi.HalExtendedRequest) && file.PrivateData is Session session
+                ? _device.Invoke(session, file, task, request, address)
                 : -(int)Errno.ENOTTY;
     }
 
     private sealed class Session
     {
         internal Process? Owner;
+        internal SessionMode Mode;
+        internal GuestArena? Arena;
+        internal ulong HalDeviceAddress;
         internal ulong Token;
         internal nint Instance;
         internal nint Destroy, Enumerate, Properties, Features, Memory, Queues, FormatProperties, ImageFormatProperties;
@@ -200,6 +209,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (_disposed) return;
             _disposed = true;
             foreach (var session in _sessions.ToArray()) CloseLocked(session);
+            CloseHalArenas();
             _shaderValidator?.Dispose();
             if (!_retainLibrary) NativeLibrary.Free(_library);
         }
@@ -233,18 +243,20 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         Write(task, address, bytes);
     }
 
-    private int Invoke(Session session, FiberTask task, uint request, ulong address)
+    private int Invoke(Session session, LinuxFile file, FiberTask task, uint request, ulong address)
     {
-        lock (_gate) return InvokeLocked(session, task, request, address);
+        lock (_gate) return InvokeLocked(session, file, task, request, address);
     }
 
-    private int InvokeLocked(Session session, FiberTask task, uint request, ulong address)
+    private int InvokeLocked(Session session, LinuxFile file, FiberTask task, uint request, ulong address)
     {
         if (_disposed || !_sessions.Contains(session)) return -(int)Errno.ENODEV;
         if (!task.CPU.IsAArch64) return -(int)Errno.ENOTTY;
         session.Owner ??= task.Process;
         if (!ReferenceEquals(session.Owner, task.Process)) return -(int)Errno.EPERM;
-        bool extended = request == DirectVulkanAbi.ExtendedRequest;
+        bool hal = request is DirectVulkanAbi.HalRequest or DirectVulkanAbi.HalExtendedRequest;
+        if (hal && !_halEnabled) return -(int)Errno.ENOTTY;
+        bool extended = request is DirectVulkanAbi.ExtendedRequest or DirectVulkanAbi.HalExtendedRequest;
         Span<ulong> frame = stackalloc ulong[extended ? DirectVulkanAbi.ExtendedFrameWords : DirectVulkanAbi.FrameWords];
         try
         {
@@ -252,8 +264,15 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (extended != DirectVulkanAbi.UsesExtendedFrame(frame[0]))
                 return -(int)Errno.EINVAL;
             if (frame[7] > int.MaxValue) return -(int)Errno.EINVAL;
+            if (hal && !ReferenceEquals(task.Process.Syscalls.GetFD((int)frame[7], task), file))
+                return -(int)Errno.EBADF;
+            if (!hal)
+            {
+                if (session.Mode is not (SessionMode.None or SessionMode.Token)) return -(int)Errno.ENOTTY;
+                session.Mode = SessionMode.Token;
+            }
             int result;
-            try { result = Dispatch(session, task, frame); }
+            try { result = hal ? DispatchHal(session, task, frame) : Dispatch(session, task, frame); }
             catch (OutOfMemoryException) { result = OutOfHostMemory; }
             frame[0] = unchecked((ulong)(long)result);
             Write(task, address, MemoryMarshal.AsBytes(frame[..1]));

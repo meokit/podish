@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Deterministic, relocation-free Vulkan/GLES guest ELF generator (Python stdlib only)."""
+"""Deterministic Vulkan/GLES guest ELF generator (Python stdlib only)."""
 import argparse
 import pathlib
 
 from abi import (VULKAN, VULKAN_DEVICE, VULKAN_FRAME_WORDS,
                  VULKAN_REQUEST as REQUEST, VULKAN_SONAME as SONAME,
-                 VULKAN_EXTENDED_FRAME_WORDS, VULKAN_EXTENDED_REQUEST)
+                 VULKAN_EXTENDED_FRAME_WORDS, VULKAN_EXTENDED_REQUEST,
+                 VULKAN_HAL_SONAME, VULKAN_HAL_REQUEST, VULKAN_HAL_EXTENDED_REQUEST,
+                 VULKAN_HAL_OPEN, VULKAN_HAL_CLOSE, VULKAN_HAL_DEVICE_SIZE,
+                 VULKAN_HAL_FD_OFFSET, VULKAN_WRAPPER_FD_OFFSET)
 
 DEVICE = "/dev/" + VULKAN_DEVICE
 
 
-from elf import Code, elf, PAGE
+from elf import Code, elf, PAGE, pack, rw_segment_offset, text_offset
 
-def thunks():
+def thunks(hal=False):
     c = Code()
     symbols = []
     for name, op, argc, lifetime, _ in VULKAN:
@@ -48,10 +51,13 @@ def thunks():
             c.svc(56)  # openat
             c.emit(0x7100001F)  # cmp w0,#0
             c.cond(11, name + ":error")  # lt
+        elif hal:
+            c.load(0, VULKAN_WRAPPER_FD_OFFSET, base=0, wide=False)
         else:
             c.copy(0, 0, False)  # lower 32 bits of opaque handle = guest fd
         c.store(0, 56)
-        c.mov(1, VULKAN_EXTENDED_REQUEST if extended else REQUEST)
+        c.mov(1, (VULKAN_HAL_EXTENDED_REQUEST if extended else VULKAN_HAL_REQUEST) if hal else
+              (VULKAN_EXTENDED_REQUEST if extended else REQUEST))
         c.emit(0x910003E2)  # mov x2,sp
         c.svc(29)  # ioctl
         c.cbz(0, name + ":ioerr", nonzero=True)
@@ -94,7 +100,77 @@ def thunks():
     for symbol, _, _ in symbols:
         c.literal("str:" + symbol, symbol.encode() + b"\0")
     c.literal("device", DEVICE.encode() + b"\0")
+    if hal:
+        return hal_image(c)
     return c.finish(), symbols
+
+
+def hal_open_close(c):
+    # hw_module_t::methods.open(module, "vk0", out). Verify local module
+    # identity and the device ID in guest code before opening a descriptor.
+    c.label("hal_open")
+    for reg in (0, 1, 2):
+        c.cbz(reg, "hal_open:invalid", wide=True)
+    c.adr(9, "HMI")
+    c.emit(0xEB09001F)  # cmp x0,x9
+    c.cond(1, "hal_open:invalid")
+    c.load(9, 0, base=1, wide=False)
+    c.mov(10, 0x00306b76)  # "vk0\0"
+    c.emit(0x6B0A013F)  # cmp w9,w10
+    c.cond(1, "hal_open:invalid")
+    c.emit(0xD10143FF)  # sub sp,sp,#80
+    for i in range(6):
+        c.store(i if i < 3 else 31, 8*(i+1))
+    c.mov(9, VULKAN_HAL_OPEN); c.store(9, 0)
+    c.mov(0, -100); c.adr(1, "device"); c.mov(2, 0x80002); c.mov(3, 0); c.svc(56)
+    c.emit(0x7100001F); c.cond(11, "hal_open:return")  # openat error
+    c.store(0, 56); c.mov(1, VULKAN_HAL_REQUEST); c.emit(0x910003E2); c.svc(29)
+    c.cbz(0, "hal_open:close", nonzero=True)
+    c.load(0, 0); c.cbz(0, "hal_open:close", nonzero=True)
+    # Host allocated a guest-owned public hwvulkan_device_t. Fill only
+    # guest ELF addresses, from our own labels, without a host pointer.
+    c.load(10, 24); c.load(11, 0, base=10)
+    for off, label in ((8, "HMI"), (112, "hal_close"), (120, "vkEnumerateInstanceExtensionProperties"),
+                       (128, "vkCreateInstance"), (136, "vkGetInstanceProcAddr")):
+        c.adr(12, label); c.store(12, off, base=11)
+    c.branch("hal_open:return")
+    c.label("hal_open:close")
+    c.store(0, 64); c.load(0, 56); c.svc(57); c.load(0, 64)
+    c.label("hal_open:return")
+    c.emit(0x910143FF); c.emit(0xD65F03C0)
+    c.label("hal_open:invalid"); c.mov(0, -22); c.emit(0xD65F03C0)
+
+    c.label("hal_close")
+    c.cbz(0, "hal_close:invalid", wide=True)
+    c.emit(0xD10143FF)
+    c.store(0, 8)
+    for i in range(2, 7): c.store(31, i*8)
+    c.mov(9, VULKAN_HAL_CLOSE); c.store(9, 0)
+    c.load(0, VULKAN_HAL_FD_OFFSET, base=0, wide=False)
+    c.store(0, 56); c.mov(1, VULKAN_HAL_REQUEST); c.emit(0x910003E2); c.svc(29)
+    c.cbz(0, "hal_close:return", nonzero=True)
+    c.load(0, 0); c.cbz(0, "hal_close:return", nonzero=True)
+    c.load(0, 56); c.svc(57)
+    c.label("hal_close:return"); c.emit(0x910143FF); c.emit(0xD65F03C0)
+    c.label("hal_close:invalid"); c.mov(0, -22); c.emit(0xD65F03C0)
+
+
+def hal_image(c):
+    hal_open_close(c)
+    c.literal("hal:id", b"vulkan\0")
+    c.literal("hal:name", b"Podish experimental Vulkan HAL\0")
+    c.literal("hal:author", b"Podish\0")
+    # Android LP64: hw_module_t/hwvulkan_module_t 248 bytes; method table
+    # follows in RW data. HMI is the only exported symbol, as in Mesa HAL.
+    data = pack("IHH", 0x48574d54, 1, 0x100) + bytes(248)
+    objects = (("HMI", 0, 248),)
+    rw_at = rw_segment_offset(VULKAN_HAL_SONAME, len(c.data), objects, 64, 5)
+    c.labels["HMI"] = rw_at - text_offset(64)
+    def va(label): return text_offset(64) + c.labels[label]
+    relatives = ((8, va("hal:id")), (16, va("hal:name")), (24, va("hal:author")),
+                 (32, rw_at + 248), (248, va("hal_open")))
+    return elf(VULKAN_HAL_SONAME, c.finish(), (), data=data, data_at=rw_at,
+               objects=objects, relatives=relatives)
 
 
 def resolver(c, symbols, name):
@@ -139,8 +215,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=pathlib.Path)
     parser.add_argument("--host", type=pathlib.Path, help="emit matching C# wire constants")
+    parser.add_argument("--hal", action="store_true", help="emit experimental AArch64 Vulkan HAL personality")
     parser.add_argument("--gles", choices=("i386", "aarch64"), help="generate the selected GLES core library")
     args = parser.parse_args()
+    if args.hal:
+        if args.gles or args.host:
+            parser.error("--hal emits a separate guest resource only")
+        write_if_changed(args.output, thunks(hal=True))
+        return
     if args.gles:
         from gles import generate_gles, SONAMES
         from abi import GLES_STRING_ADDRESS, GLES_STRING_INDEX_ADDRESS, GLES_IOCTL32, GLES_IOCTL64, GLES_WORDS
@@ -170,6 +252,14 @@ def main():
                   f"    internal const int FrameWords = {VULKAN_FRAME_WORDS};\n"
                   f"    internal const uint ExtendedRequest = 0x{VULKAN_EXTENDED_REQUEST:08x};\n"
                   f"    internal const int ExtendedFrameWords = {VULKAN_EXTENDED_FRAME_WORDS};\n"
+                  f'    internal const string HalSoname = "{VULKAN_HAL_SONAME}";\n'
+                  f"    internal const uint HalRequest = 0x{VULKAN_HAL_REQUEST:08x};\n"
+                  f"    internal const uint HalExtendedRequest = 0x{VULKAN_HAL_EXTENDED_REQUEST:08x};\n"
+                  f"    internal const ulong HalOpen = {VULKAN_HAL_OPEN};\n"
+                  f"    internal const ulong HalClose = {VULKAN_HAL_CLOSE};\n"
+                  f"    internal const int HalDeviceSize = {VULKAN_HAL_DEVICE_SIZE};\n"
+                  f"    internal const int HalFdOffset = {VULKAN_HAL_FD_OFFSET};\n"
+                  f"    internal const int WrapperFdOffset = {VULKAN_WRAPPER_FD_OFFSET};\n"
                   "    internal static bool UsesExtendedFrame(ulong operation) => operation is " +
                   " or ".join(str(op) for _, op, argc, *_ in VULKAN if argc > 6) + ";\n"
                   "}\n"
