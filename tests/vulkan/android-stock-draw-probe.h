@@ -6,6 +6,8 @@
 #include "shaders/address-sample-spirv.h"
 #include "shaders/array-sample-spirv.h"
 #include "shaders/compressed-fixtures.h"
+#include "shaders/compressed-linear-edge-spirv.h"
+#include "shaders/compressed-signed-linear-edge-spirv.h"
 #include "shaders/cube-sample-spirv.h"
 #include "shaders/eac-signed-edge-spirv.h"
 #include "shaders/etc2-edge-spirv.h"
@@ -88,9 +90,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdPushConstants);
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
-    const int compressedTexture =
-        viewportMode >= 47 && viewportMode - 47 < sizeof(compressedFixtures) / sizeof(compressedFixtures[0]);
-    const CompressedFixture* compressed = compressedTexture ? &compressedFixtures[viewportMode - 47] : NULL;
+    const unsigned compressedCount = sizeof(compressedFixtures) / sizeof(compressedFixtures[0]);
+    const int compressedTexture = viewportMode >= 47 && viewportMode - 47 < 2 * compressedCount;
+    const int linearCompressed = compressedTexture && viewportMode - 47 >= compressedCount;
+    const CompressedFixture* compressed =
+        compressedTexture ? &compressedFixtures[(viewportMode - 47) % compressedCount] : NULL;
     unsigned blockWidth = compressed ? compressed->width : 4, blockHeight = compressed ? compressed->height : 4,
              blockBytes = compressed ? compressed->bytes : 8;
     const VkExtent3D baseExtent = {2 * blockWidth - 1, blockHeight + 1, 1},
@@ -283,7 +287,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(physical, textureFormat, &fp);
         CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
-        if (linear || mipLinear)
+        if (linear || mipLinear || linearCompressed)
             CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         VkImageCreateInfo ti = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                 .imageType = VK_IMAGE_TYPE_2D,
@@ -608,10 +612,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             }
             vkUnmapMemory(device, memory);
         }
-        if (compressedTexture)
+        if (compressedTexture && !linearCompressed)
             CHECK(compressed_copy_probe(loader, physical, device, queue, pool, texture, upload, readback, memory, flags,
                                         compressed, baseExtent, edgeExtent) == 0);
-        if (compressedTexture)
+        if (compressedTexture && !linearCompressed)
             CHECK(compressed_blit_probe(loader, physical, device, queue, pool, texture, readback, memory, flags,
                                         compressed, baseExtent, edgeExtent) == 0);
         if (mipmapped) {
@@ -746,8 +750,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             vkFreeMemory(device, uploadMemory, NULL);
 
         VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-                                   .magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-                                   .minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+                                   .magFilter = (linear || linearCompressed) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+                                   .minFilter = (linear || linearCompressed) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
                                    .mipmapMode =
                                        mipLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
                                    .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -1207,8 +1211,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = address_sample_frag;
     }
     if (compressedTexture) {
-        sm.codeSize = compressed->signedChannels ? sizeof(eac_signed_edge_frag) : sizeof(etc2_edge_frag);
-        sm.pCode = compressed->signedChannels ? eac_signed_edge_frag : etc2_edge_frag;
+        if (linearCompressed) {
+            sm.codeSize = compressed->signedChannels ? sizeof(compressed_signed_linear_edge_frag)
+                                                     : sizeof(compressed_linear_edge_frag);
+            sm.pCode = compressed->signedChannels ? compressed_signed_linear_edge_frag : compressed_linear_edge_frag;
+        } else {
+            sm.codeSize = compressed->signedChannels ? sizeof(eac_signed_edge_frag) : sizeof(etc2_edge_frag);
+            sm.pCode = compressed->signedChannels ? eac_signed_edge_frag : etc2_edge_frag;
+        }
     }
     if (varying) {
         sm.codeSize = uvTexture ? sizeof(varying_texture_frag) : sizeof(varying_color_frag);
@@ -1666,8 +1676,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     uint32_t expected = compressed->pixel[cell];
                     blockCounts[cell]++;
                     for (unsigned ch = 0; ch < 4; ch++) {
-                        int error = (int)((pixels[i] >> (ch * 8)) & 255) - (int)((expected >> (ch * 8)) & 255);
-                        CHECK(error >= -1 && error <= 1);
+                        float value = (float)((expected >> (ch * 8)) & 255);
+                        if (linearCompressed && (cell == 1 || cell == 3)) {
+                            // At u=.52 on a (2*blockWidth-1)-texel mip:
+                            // base coordinate is the last texel of left
+                            // block plus .02*width across the boundary.
+                            float w = .02f * baseExtent.width;
+                            float previous = (float)((compressed->pixel[cell - 1] >> (ch * 8)) & 255);
+                            value = previous * (1 - w) + value * w;
+                        }
+                        float error = (float)((pixels[i] >> (ch * 8)) & 255) - value;
+                        float tolerance = linearCompressed ? 2.5f : 1.0f;
+                        CHECK(error >= -tolerance && error <= tolerance);
                     }
                 } else if (extraTexture) {
                     for (unsigned ch = 0; ch < 4; ch++) {
@@ -1837,7 +1857,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
              "(288+0 red)");
     else if (compressedTexture) {
         line(compressed->name);
-        line("PASS: native compressed format legacy + KHR Copy2 padded upload, raw readback, five edge-mip GPU colors");
+        line(linearCompressed ? "PASS: native compressed LINEAR sampler across block boundary and edge mip GPU pixels"
+                              : "PASS: native compressed format legacy + KHR Copy2 padded upload, raw readback, five "
+                                "edge-mip GPU colors");
     } else if (extraTexture)
         line(bgraTexture
                  ? (srgbTexture

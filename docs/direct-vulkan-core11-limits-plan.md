@@ -1424,3 +1424,30 @@ All 38 formats pass direct token, stock SMP and four concurrent 1.1
 ceiling HAL lifetimes. Large rectangular footprint and alignment tests
 also pass; the largest blit readback fits within the existing 4096-byte
 fixture buffer. No host resource pressure or budget increase.
+
+### All-format native linear sampler verification and exposure decision
+
+In addition to actual linear blits, a second real GPU draw for each of
+the 38 compressed formats creates a native LINEAR sampler and samples
+across an adjacent-block boundary at normalized u=.52, alternating
+base and edge mip. For the base mip, the independently calculated
+interpolation weight is .02 times the texel width; signed EAC is
+remapped only after sampling in the validated shader. This verifies
+real linear interpolation (not just constant-color filtering), sRGB
+and alpha, all 288 foreground and 736 background pixels per draw.
+Nearest sampling, same-format image copies and both blit filters remain
+in the same full regression matrix.
+
+The mandatory sampled/linear/blit-source *format flags* have thus been
+checked for all 38 members on the native driver, and the reviewed
+operation subset has real GPU evidence. The base feature policy remains
+deliberately fail-closed; these flags alone do not establish complete
+legal feature semantics in this restricted guest. Remaining blockers:
+single-region API domain and partial definition tracking for arbitrary
+copy/upload/readback, full uncompressed destination-format and
+subregion/reversed-offset blit domain, compressed cube views and general
+(non-fragment) shader consumption, and the deliberately smaller core
+resource/mip limits. Both `textureCompressionETC2` and
+`textureCompressionASTC_LDR` remain false and explicit requests are
+rejected rather than enabling native family bits implicitly. BC,
+ASTC HDR/3D and compressed destination blit are not claimed.
