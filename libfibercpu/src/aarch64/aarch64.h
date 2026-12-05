@@ -94,7 +94,7 @@ struct Memory {
     mem::DispatchStats* dispatch_stats = nullptr;
 #endif
     detail::IndirectBranchCache* indirect_targets = nullptr;
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
     // Resolves an aligned atomic operand as one host span, including faults and COW.
     void* (*resolve_atomic)(void*, uint64_t, bool read, bool write) = nullptr;
     void (*trace_atomic)(void*, uint64_t, const void*, size_t, bool write) = nullptr;

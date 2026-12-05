@@ -1,6 +1,6 @@
 #include "mem/arm_shared_memory.h"
 
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
 #include <algorithm>
 #include <array>
 #include <mutex>
@@ -116,7 +116,7 @@ void ArmLockedCopy(void* dest, const void* source, size_t size) {
 
 template <bool write>
 void ArmSharedCopySlow(void* dest, const void* source, size_t size, uint64_t address) {
-    if (!ArmNativeMemory(write ? dest : source, address)) {
+    if (!ArmNativeAtomicMemory(write ? dest : source, address, size)) {
         ArmLockedCopy<write>(dest, source, size);
         return;
     }
@@ -160,7 +160,7 @@ extern "C" void FiberArmSharedStoreSlow(void* dest, const void* source, size_t s
 
 extern "C" bool FiberArmAtomicCompareExchange(void* host, void* expected, const void* desired, size_t size,
                                               uint64_t address) {
-    if (ArmNativeMemory(host, address)) {
+    if (ArmNativeAtomicMemory(host, address, size)) {
         switch (size) {
             case 1:
                 return NativeCompareExchange<uint8_t>(host, expected, desired);

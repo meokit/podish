@@ -65,6 +65,8 @@ A64_FORCE_INLINE StepResult ProbeAtomicOperation(State& state, const DecodedInst
                 return ExecuteNativeAtomic<action, T, order>(state, op, address, registers, host);
         }
     }
+#endif
+#if FIBERCPU_AARCH64_HOST_ATOMICS
     const HostAtomicTransfers memory{state, readable, writable};
 #else
     const CachedAtomicTransfers memory{state, readable, writable};

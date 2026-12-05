@@ -392,7 +392,7 @@ struct CallbackTransfers {
     }
 };
 
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
 struct HostAtomicTransfers {
     State& state;
     const void* read;
@@ -405,13 +405,13 @@ struct HostAtomicTransfers {
     }
 
     bool Read(uint64_t address, void* dest, unsigned size) const {
-        mem::ArmSharedLoad(dest, read, size, address);
+        mem::ArmAtomicLoad(dest, read, size, address);
         Trace(address, dest, size, false);
         return true;
     }
 
     bool Write(uint64_t address, const void* source, unsigned size) const {
-        mem::ArmSharedStore(write, source, size, address);
+        mem::ArmAtomicStore(write, source, size, address);
         ClearOverlappingExclusive(state, address, size);
         Trace(address, source, size, true);
         return true;
@@ -445,7 +445,7 @@ inline StepResult ExclusiveMemoryOp(State& state, const DecodedInstruction& op, 
         if (Field(op.word, 15, 1)) ReleaseFence();
         uint64_t actual;
         uint64_t actual2 = 0;
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
         if constexpr (HasCompareExchange<Transfers>) {
             std::array<uint8_t, 16> desired;
             WriteElement(data.data(), op.width, registers.Read(op.rm, op.width));
@@ -504,7 +504,7 @@ inline StepResult ExclusiveMemoryOp(State& state, const DecodedInstruction& op, 
             registers.Write(op.rm, 32, 1);
             return {};
         }
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
         if constexpr (HasCompareExchange<Transfers>) {
             if (ordered) ReleaseFence();
             auto expected = state.exclusive_value;
@@ -566,7 +566,7 @@ inline StepResult AtomicMemoryOp(const DecodedInstruction& op, uint64_t address,
     if (!memory.Read(address, data.data(), bytes)) return Fault(address, Access::Write);
     auto previous = ReadElement(data.data(), op.width);
     const auto operand = registers.Read(op.rm, op.width);
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
     if constexpr (HasCompareExchange<Transfers>) {
         std::array<uint8_t, 8> desired;
         while (true) {
@@ -586,7 +586,7 @@ inline StepResult AtomicMemoryOp(const DecodedInstruction& op, uint64_t address,
     return {};
 }
 
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
 template <Kind kind>
 inline StepResult ResolveAtomic(State& state, const Memory& memory, const DecodedInstruction& op,
                                 const ScalarRegisters& registers) {
@@ -624,7 +624,7 @@ inline StepResult ResolveAtomic(State& state, const Memory& memory, const Decode
 
 inline StepResult ExclusiveMemory(State& state, const Memory& memory, const DecodedInstruction& op) {
     const ScalarRegisters registers{state};
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
     if (memory.resolve_atomic) return ResolveAtomic<Kind::LoadStoreExclusive>(state, memory, op, registers);
 #endif
     const auto address = UntagDataAddress(registers.Read(op.rn, 64, true));
@@ -633,7 +633,7 @@ inline StepResult ExclusiveMemory(State& state, const Memory& memory, const Deco
 
 inline StepResult AtomicMemory(State& state, const Memory& memory, const DecodedInstruction& op) {
     const ScalarRegisters registers{state};
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
     if (memory.resolve_atomic) return ResolveAtomic<Kind::LoadStoreAtomic>(state, memory, op, registers);
 #endif
     const auto address = UntagDataAddress(registers.Read(op.rn, 64, true));

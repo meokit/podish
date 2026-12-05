@@ -173,7 +173,7 @@ bool Write(void* opaque, uint64_t address, const void* source, size_t size) {
     return TransferBytes<true>(*static_cast<EmuState*>(opaque), address, const_cast<void*>(source), size);
 }
 
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
 void* ResolveAtomic(void* opaque, uint64_t address, bool read, bool write) {
     auto& engine = *static_cast<EmuState*>(opaque);
     const auto permission =
@@ -339,7 +339,7 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
                            LookupCachedBlock,
                            AllocateBlock,
                            CacheBlock};
-#if FIBERCPU_AARCH64_SMP
+#if FIBERCPU_AARCH64_HOST_ATOMICS
     memory.resolve_atomic = ResolveAtomic;
     memory.trace_atomic = TraceAtomic;
 #endif
