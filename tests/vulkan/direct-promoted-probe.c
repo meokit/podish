@@ -144,10 +144,16 @@ static int run_promoted(void) {
     PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
 #endif
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
-    const char* name[] = {"VK_KHR_get_physical_device_properties2", "VK_KHR_device_group_creation"};
+    const char* name[] = {"VK_KHR_get_physical_device_properties2", "VK_KHR_device_group_creation",
+                          "VK_KHR_external_memory_capabilities", "VK_KHR_external_fence_capabilities",
+                          "VK_KHR_external_semaphore_capabilities"};
     VkInstanceCreateInfo ci = {
-        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .enabledExtensionCount = 2, .ppEnabledExtensionNames = name};
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .enabledExtensionCount = 5, .ppEnabledExtensionNames = name};
     VkInstance instance = NULL;
+    VkInstanceCreateInfo externalOnly = ci;
+    externalOnly.enabledExtensionCount = 1;
+    externalOnly.ppEnabledExtensionNames = &name[2];
+    CHECK(create(&externalOnly, NULL, &instance) == VK_ERROR_EXTENSION_NOT_PRESENT && !instance);
     CHECK(create(&ci, NULL, &instance) == VK_SUCCESS);
     CHECK(!get(instance, "vkGetPhysicalDeviceFeatures2"));
     struct lookup lookup = {get, instance};

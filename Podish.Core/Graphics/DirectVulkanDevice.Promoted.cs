@@ -11,6 +11,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     [
         new(GuestExtension.DeviceGroup, "VK_KHR_device_group\0"u8.ToArray(), 4),
         new(GuestExtension.DeviceGroupCreation, "VK_KHR_device_group_creation\0"u8.ToArray(), 1),
+        new(GuestExtension.ExternalMemoryCapabilities, "VK_KHR_external_memory_capabilities\0"u8.ToArray(), 1),
+        new(GuestExtension.ExternalFenceCapabilities, "VK_KHR_external_fence_capabilities\0"u8.ToArray(), 1),
+        new(GuestExtension.ExternalSemaphoreCapabilities, "VK_KHR_external_semaphore_capabilities\0"u8.ToArray(), 1),
         new(GuestExtension.Properties2, "VK_KHR_get_physical_device_properties2\0"u8.ToArray(), 2),
         new(GuestExtension.DescriptorUpdateTemplate, "VK_KHR_descriptor_update_template\0"u8.ToArray(), 1),
         new(GuestExtension.DedicatedAllocation, "VK_KHR_dedicated_allocation\0"u8.ToArray(), 3),
@@ -161,8 +164,11 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int DispatchPromotedPhysical(Session s, FiberTask task, nint physical, ReadOnlySpan<ulong> f)
     {
-        if (DirectVulkanAbi.RequiredExtension(f[0]) != (uint)GuestExtension.Properties2 ||
-            (s.InstanceExtensions & GuestExtension.Properties2) == 0) return ExtensionNotPresent;
+        var bit = (GuestExtension)DirectVulkanAbi.RequiredExtension(f[0]);
+        if ((s.InstanceExtensions & bit) == 0) return ExtensionNotPresent;
+        if ((bit & ExternalCapabilityMask) != 0)
+            return QueryExternalProperties(s, task, physical, f, bit);
+        if (bit != GuestExtension.Properties2) return ExtensionNotPresent;
         switch ((DirectVulkanOperation)f[0])
         {
             case DirectVulkanOperation.GetPhysicalDeviceFeatures2:
@@ -177,18 +183,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (!PlainPromotedOutput(task, f[3], DirectVulkanStruct.FormatProperties2)) return InitializationFailed;
                 return FormatProperties(s, task, physical, (uint)f[2], GuestOffset(f[3], 16));
             case DirectVulkanOperation.GetPhysicalDeviceImageFormatProperties2:
-            {
-                Span<byte> input = stackalloc byte[40];
-                if (!ReadPromotedInput(task, f[2], DirectVulkanStruct.PhysicalDeviceImageFormatInfo2, input) ||
-                    !PlainPromotedOutput(task, f[3], DirectVulkanStruct.ImageFormatProperties2)) return FormatNotSupported;
-                uint format = U32(input, 16), type = U32(input, 20), tiling = U32(input, 24), usage = U32(input, 28);
-                if (format is not (Rgba8 or DepthStencil) || type != Image2D || tiling > 1 || U32(input, 32) != 0)
-                    return FormatNotSupported;
-                Span<byte> properties = stackalloc byte[32];
-                int rc = ImageFormat(s.ImageFormatProperties, physical, usage, tiling, properties, format);
-                if (rc == Success) Write(task, GuestOffset(f[3], 16), properties);
-                return rc;
-            }
+                return QueryImageFormatPromoted(s, task, physical, f[2], f[3]);
             case DirectVulkanOperation.GetPhysicalDeviceQueueFamilyProperties2:
                 return QueuesPromoted(s, task, physical, f[2], f[3]);
             case DirectVulkanOperation.GetPhysicalDeviceSparseImageFormatProperties2:
@@ -209,8 +204,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!ReadPromotedOutput(task, output, DirectVulkanStruct.PhysicalDeviceProperties2, out ulong next))
             return InitializationFailed;
-        Span<ulong> nodes = stackalloc ulong[6];
-        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[6];
+        Span<ulong> nodes = stackalloc ulong[7];
+        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[7];
         Span<byte> header = stackalloc byte[16];
         int count = 0;
         while (next != 0)
@@ -220,6 +215,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             var type = (DirectVulkanStruct)U32(header, 0);
             var required = type switch
             {
+                DirectVulkanStruct.PhysicalDeviceIDProperties => ExternalCapabilityMask,
                 DirectVulkanStruct.PhysicalDeviceDriverProperties => GuestExtension.DriverProperties,
                 DirectVulkanStruct.PhysicalDeviceMaintenance3Properties => GuestExtension.Maintenance3,
                 DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreProperties => GuestExtension.TimelineSemaphore,
@@ -228,7 +224,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 DirectVulkanStruct.PhysicalDeviceDepthStencilResolveProperties => GuestExtension.DepthStencilResolve,
                 _ => GuestExtension.None
             };
-            if (required == GuestExtension.None || (AvailableDeviceExtensions(s, physical) & required) == 0 ||
+            if (required == GuestExtension.None || ((required & ExternalCapabilityMask) != 0 ? (s.InstanceExtensions & required) == 0 : (AvailableDeviceExtensions(s, physical) & required) == 0) ||
                 !ReadPromotedOutput(task, next, type, out ulong following)) return InitializationFailed;
             for (int i = 0; i < count; i++)
                 if (types[i] == type || nodes[i] == next) return InitializationFailed;
@@ -245,7 +241,11 @@ internal sealed unsafe partial class DirectVulkanDevice
                 PutPointer(root, 8, d);
                 ((delegate* unmanaged<nint, void*, void>)s.Properties2)(physical, p);
             }
-            if (type == DirectVulkanStruct.PhysicalDeviceDriverProperties)
+            if (type == DirectVulkanStruct.PhysicalDeviceIDProperties)
+            {
+                if (!VirtualizeExternalIdentity(native)) return InitializationFailed;
+            }
+            else if (type == DirectVulkanStruct.PhysicalDeviceDriverProperties)
             {
                 if (U32(native, 16) != 28) return InitializationFailed;
                 native[20..].Clear();

@@ -88,6 +88,49 @@ def extension_nodes():
     return "\n".join(code)
 
 
+def external_capabilities():
+    return r'''
+        PFN_vkGetPhysicalDeviceExternalBufferProperties eb =
+            (PFN_vkGetPhysicalDeviceExternalBufferProperties)get(instance,"vkGetPhysicalDeviceExternalBufferProperties");
+        PFN_vkGetPhysicalDeviceExternalFenceProperties ef =
+            (PFN_vkGetPhysicalDeviceExternalFenceProperties)get(instance,"vkGetPhysicalDeviceExternalFenceProperties");
+        PFN_vkGetPhysicalDeviceExternalSemaphoreProperties es =
+            (PFN_vkGetPhysicalDeviceExternalSemaphoreProperties)get(instance,"vkGetPhysicalDeviceExternalSemaphoreProperties");
+        PFN_vkGetPhysicalDeviceImageFormatProperties2 ei =
+            (PFN_vkGetPhysicalDeviceImageFormatProperties2)get(instance,"vkGetPhysicalDeviceImageFormatProperties2");
+        CHECK(eb && ef && es && ei);
+        VkExternalMemoryHandleTypeFlagBits extMemoryTypes[] = {VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT};
+        for (unsigned j=0;j<2;j++) {
+            if (j && !has_extension(exts, ecount, "VK_EXT_external_memory_host")) continue;
+            VkPhysicalDeviceExternalBufferInfo in = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+                .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,.handleType=extMemoryTypes[j]};
+            VkExternalBufferProperties out = {.sType=VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+            eb(p,&in,&out);
+            printf("external.buffer.%u.features=%u\n", in.handleType, out.externalMemoryProperties.externalMemoryFeatures);
+            printf("external.buffer.%u.exportFrom=%u\n", in.handleType, out.externalMemoryProperties.exportFromImportedHandleTypes);
+            printf("external.buffer.%u.compatible=%u\n", in.handleType, out.externalMemoryProperties.compatibleHandleTypes);
+        }
+        VkPhysicalDeviceExternalFenceInfo fi={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,
+            .handleType=VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT};
+        VkExternalFenceProperties fo={.sType=VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
+        ef(p,&fi,&fo);
+        printf("external.fence.syncfd.features=%u\n",fo.externalFenceFeatures);
+        VkPhysicalDeviceExternalSemaphoreInfo si={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+            .handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT};
+        VkExternalSemaphoreProperties so={.sType=VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+        es(p,&si,&so);
+        printf("external.semaphore.opaquefd.features=%u\n",so.externalSemaphoreFeatures);
+        VkPhysicalDeviceExternalImageFormatInfo ii={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+            .handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+        VkPhysicalDeviceImageFormatInfo2 im={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .pNext=&ii,.format=VK_FORMAT_R8G8B8A8_UNORM,.type=VK_IMAGE_TYPE_2D,.tiling=VK_IMAGE_TILING_OPTIMAL,
+            .usage=VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        VkExternalImageFormatProperties eo={.sType=VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+        VkImageFormatProperties2 ip={.sType=VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,.pNext=&eo};
+        printf("external.image.opaquefd.result=%d\n", ei(p,&im,&ip));
+'''
+
 def generate():
     return r'''
 #include <vulkan/vulkan.h>
@@ -141,7 +184,7 @@ int main(int argc,char **argv) {
         VkPhysicalDeviceMemoryProperties m; memory(p,&m);
         for(uint32_t j=0;j<m.memoryTypeCount;j++) printf("memoryType[%u] flags=0x%x heap=%u\n",j,m.memoryTypes[j].propertyFlags,m.memoryTypes[j].heapIndex);
         for(uint32_t j=0;j<m.memoryHeapCount;j++) printf("heap[%u] size=%llu flags=0x%x\n",j,(unsigned long long)m.memoryHeaps[j].size,m.memoryHeaps[j].flags);
-''' + aggregate("Features") + "\n" + aggregate("Properties") + "\n" + extension_nodes() + r'''
+''' + aggregate("Features") + "\n" + aggregate("Properties") + "\n" + extension_nodes() + "\n" + external_capabilities() + r'''
     }
     ((PFN_vkDestroyInstance)get(instance,"vkDestroyInstance"))(instance,NULL);
     dlclose(lib);

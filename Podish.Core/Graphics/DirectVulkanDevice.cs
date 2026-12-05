@@ -111,6 +111,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 if (enumerate(instance, &count, devices) != Success || count != physical.Length)
                     throw new InvalidOperationException("KosmicKrisp physical device enumeration failed.");
 
+            _hostExternalCapabilities = NativeExternalCapabilities(instance);
             _hostSingletonGroups = QuerySingletonGroups(instance, Proc(instance, "vkEnumeratePhysicalDeviceGroups\0"u8), physical, out _);
             // LP64 VkPhysicalDeviceProperties2 and VkPhysicalDeviceDriverProperties
             // sizes are 840 and 536 respectively (checked against pinned headers).
@@ -118,6 +119,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             Span<byte> driver = stackalloc byte[536];
             foreach (nint device in physical)
             {
+                if (_hostExternalCapabilities != GuestExtension.None && !NativeExternalIdentity(instance, device))
+                    _hostExternalCapabilities = GuestExtension.None;
                 InitHeader(props, 1000059001);
                 InitHeader(driver, 1000196000);
                 fixed (byte* p = props, d = driver)
@@ -625,6 +628,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (BinaryPrimitives.ReadUInt32LittleEndian(bytes[32..]) != 0) return LayerNotPresent;
         if (!TryExtensions(task, U32(bytes, 48), U64(bytes, 56), AvailableInstanceExtensions, out var enabled))
             return ExtensionNotPresent;
+        if ((enabled & ExternalCapabilityMask) != 0 && (enabled & GuestExtension.Properties2) == 0) return ExtensionNotPresent;
         var app = BinaryPrimitives.ReadUInt64LittleEndian(bytes[24..]);
         if (app != 0)
         {
@@ -673,6 +677,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if ((enabled & GuestExtension.DeviceGroupCreation) != 0)
             s.EnumerateGroups = Proc(instance, "vkEnumeratePhysicalDeviceGroups\0"u8);
         s.NativeApi = application.ApiVersion;
+        if ((enabled & ExternalCapabilityMask) != 0 && !InitializeExternalQueries(s))
+        { CloseLocked(s); return InitializationFailed; }
         if ((enabled & GuestExtension.DeviceGroupCreation) != 0 && !EnsureSingletonGroups(s))
         {
             CloseLocked(s); return InitializationFailed;

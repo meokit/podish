@@ -35,7 +35,7 @@ COMMANDS = {
         'vkDestroyDescriptorUpdateTemplate', 'vkUpdateDescriptorSetWithTemplate'],
     'optional YCbCr feature disabled; core commands missing': ['vkCreateSamplerYcbcrConversion',
         'vkDestroySamplerYcbcrConversion'],
-    'missing external capability queries': ['vkGetPhysicalDeviceExternalBufferProperties',
+    'KHR actual native capability query, no guest generic handle interop': ['vkGetPhysicalDeviceExternalBufferProperties',
         'vkGetPhysicalDeviceExternalFenceProperties', 'vkGetPhysicalDeviceExternalSemaphoreProperties'],
     'native queue2 backend verified; core spelling remains gated': ['vkGetDeviceQueue2'],
 }
@@ -50,13 +50,13 @@ GROUPS = {
     'VK_KHR_device_group': 'native singleton mask, allocation/bind/submit/render chains, DispatchBase + DeviceIndex shader; no WSI/peer domain',
     'VK_KHR_device_group_creation': 'actual native singleton groups and group device-create chain; multi-device absent',
     'VK_KHR_external_fence': 'disabled: no guest native external handles',
-    'VK_KHR_external_fence_capabilities': 'missing zero-support query / ID properties',
+    'VK_KHR_external_fence_capabilities': 'actual native query / virtual ID; no guest import/export',
     'VK_KHR_external_memory': 'disabled: private PGR1 is not generic external memory',
-    'VK_KHR_external_memory_capabilities': 'missing zero-support buffer/image query / ID properties',
+    'VK_KHR_external_memory_capabilities': 'actual buffer/image query / virtual ID; no guest import/export',
     'VK_KHR_external_semaphore': 'disabled: no guest native external handles',
-    'VK_KHR_external_semaphore_capabilities': 'missing zero-support query / ID properties',
+    'VK_KHR_external_semaphore_capabilities': 'actual native query / virtual ID; no guest import/export',
     'VK_KHR_get_memory_requirements2': 'bounded native object queries; dedicated chain implemented, plane absent',
-    'VK_KHR_get_physical_device_properties2': 'bounded core and selected chains; ID/subgroup/protected/external absent',
+    'VK_KHR_get_physical_device_properties2': 'bounded core and selected chains including external ID; subgroup/protected absent',
     'VK_KHR_maintenance1': 'native trim, negative viewport, transfer queries; restricted limits',
     'VK_KHR_maintenance2': 'view usage + mixed depth/stencil; tessellation/input attachment absent',
     'VK_KHR_maintenance3': 'native layout query; limits below mandatory minima',
@@ -179,9 +179,9 @@ def render():
     out += ['', '## Complete 1.1 aggregate property inventory', '',
         '| Field | Host snapshot | Guest disposition |', '|---|---:|---|']
     properties = {
-        'deviceUUID': 'ID properties absent', 'driverUUID': 'ID properties absent',
-        'deviceLUID': 'ID properties absent', 'deviceNodeMask': 'ID properties absent',
-        'deviceLUIDValid': 'ID properties absent', 'subgroupSize': 'subgroup execution absent',
+        'deviceUUID': 'virtual device identity from actual native UUIDs; no LUID interoperability', 'driverUUID': 'virtual device identity from actual native UUIDs; no LUID interoperability',
+        'deviceLUID': 'virtual device identity from actual native UUIDs; no LUID interoperability', 'deviceNodeMask': 'virtual device identity from actual native UUIDs; no LUID interoperability',
+        'deviceLUIDValid': 'virtual device identity from actual native UUIDs; no LUID interoperability', 'subgroupSize': 'subgroup execution absent',
         'subgroupSupportedStages': 'subgroup execution absent', 'subgroupSupportedOperations': 'subgroup execution absent',
         'subgroupQuadOperationsInAllStages': 'subgroup execution absent',
         'pointClippingBehavior': 'actual maintenance2 property', 'maxMultiviewViewCount': '6, native gated',
@@ -196,6 +196,21 @@ def render():
                   or k.startswith('core11Properties.' + field + '[')]
         assert values
         out.append(f'| {field} | {", ".join(values)} | {properties[field]} |')
+    out += ['', '## Measured native external capability versus guest policy', '',
+        'The native snapshot is an actual trusted ICD query, generated with probe-host-capabilities.py. '
+        'The guest exposes the three standard query extensions but no generic external import/export.',
+        '', '| Native query | Host | Guest result |', '|---|---:|---|']
+    external = dict(line.split('=', 1) for line in
+        (ROOT / 'tests/vulkan/capabilities/kosmickrisp-external-m5-max-mesa-26.2.7.txt').read_text().splitlines()
+        if line.startswith('external.'))
+    policy = {
+        'external.buffer.1.features': '0', 'external.buffer.1.exportFrom': '0', 'external.buffer.1.compatible': '1 (self)',
+        'external.buffer.256.features': '0', 'external.buffer.256.exportFrom': '0', 'external.buffer.256.compatible': '256 (self)',
+        'external.fence.syncfd.features': '0', 'external.semaphore.opaquefd.features': '0',
+        'external.image.opaquefd.result': '-11 (format not supported)',
+    }
+    assert set(external) == set(policy)
+    out += [f'| {key} | {value} | {policy[key]} |' for key, value in external.items()]
     out += ['', 'Sources: [Feature requirements](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements), '
         '[Core revisions](https://docs.vulkan.org/spec/latest/appendices/versions.html), '
         '[Limits](https://docs.vulkan.org/spec/latest/chapters/limits.html).',

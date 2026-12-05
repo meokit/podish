@@ -224,10 +224,15 @@ int main(void) {
     CHECK(version(&api) == VK_SUCCESS && api == VK_API_VERSION_1_0);
     LOAD(vkEnumerateInstanceExtensionProperties, extensions, NULL);
     uint32_t count = 100;
-    CHECK(extensions(NULL, &count, NULL) == VK_SUCCESS && count == 2);
-    VkExtensionProperties ep[2] = {0};
-    CHECK(extensions(NULL, &count, ep) == VK_SUCCESS && count == 2);
-    CHECK((ep[0].specVersion == 1 && ep[1].specVersion == 2) || (ep[0].specVersion == 2 && ep[1].specVersion == 1));
+    CHECK(extensions(NULL, &count, NULL) == VK_SUCCESS && count == 5);
+    VkExtensionProperties ep[5] = {0};
+    CHECK(extensions(NULL, &count, ep) == VK_SUCCESS && count == 5);
+    unsigned version2 = 0;
+    for (unsigned i = 0; i < count; i++) {
+        CHECK(ep[i].specVersion == 1 || ep[i].specVersion == 2);
+        version2 += ep[i].specVersion == 2;
+    }
+    CHECK(version2 == 1);
     count = 0;
     CHECK(extensions(NULL, &count, ep) == VK_INCOMPLETE && count == 0);
     LOAD(vkCreateInstance, create, NULL);
@@ -241,6 +246,9 @@ int main(void) {
     info.pNext = NULL;
     CHECK(create(&info, NULL, &instance) == VK_SUCCESS && instance);
     CHECK(!get(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    CHECK(!get(instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+    CHECK(!get(instance, "vkGetPhysicalDeviceExternalFencePropertiesKHR"));
+    CHECK(!get(instance, "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR"));
 #ifdef PODISH_VK_HAL_WRAPPERS
     CHECK(HAL_WRAPPER_WORDS(instance)[0] == PODISH_HAL_MAGIC);
     // Emulate the loader's writable dispatch word and deliberately change

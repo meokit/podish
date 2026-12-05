@@ -19,6 +19,9 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_dedicated_allocation") ? 64 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_descriptor_update_template") ? 128 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_device_group") ? 256 : 0;
+        CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_memory"));
+        CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_fence"));
+        CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_semaphore"));
     }
     CHECK(maintenanceBits == 511);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
@@ -28,6 +31,9 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     QUERY(vkGetPhysicalDeviceFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceImageFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceSparseImageFormatProperties2KHR);
+    QUERY(vkGetPhysicalDeviceExternalBufferPropertiesKHR);
+    QUERY(vkGetPhysicalDeviceExternalFencePropertiesKHR);
+    QUERY(vkGetPhysicalDeviceExternalSemaphorePropertiesKHR);
     VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
     VkPhysicalDeviceMultiviewFeatures mv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
@@ -46,8 +52,9 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
           !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
           timeline.timelineSemaphore == VK_TRUE && mv.multiview == VK_TRUE && !mv.multiviewGeometryShader &&
           !mv.multiviewTessellationShader);
+    VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceDepthStencilResolveProperties ds = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES, .pNext = &id};
     VkPhysicalDeviceMultiviewProperties mp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES,
                                               .pNext = &ds};
     VkPhysicalDevicePointClippingProperties clipping = {
@@ -61,6 +68,18 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                               .pNext = &driver};
     vkGetPhysicalDeviceProperties2KHR(physical, &properties);
+    uint8_t nonzeroDevice = 0, nonzeroDriver = 0, differs = 0;
+    for (unsigned i = 0; i < VK_UUID_SIZE; i++) {
+        nonzeroDevice |= id.deviceUUID[i];
+        nonzeroDriver |= id.driverUUID[i];
+        differs |= id.deviceUUID[i] ^ id.driverUUID[i];
+    }
+    CHECK(nonzeroDevice && nonzeroDriver && differs && !id.deviceLUIDValid && !id.deviceNodeMask);
+    VkPhysicalDeviceIDProperties id2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 idRoot = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id2};
+    vkGetPhysicalDeviceProperties2KHR(physical, &idRoot);
+    for (unsigned i = 0; i < VK_UUID_SIZE; i++)
+        CHECK(id.deviceUUID[i] == id2.deviceUUID[i] && id.driverUUID[i] == id2.driverUUID[i]);
     CHECK(timelineProps.maxTimelineSemaphoreValueDifference >= UINT32_MAX);
     CHECK((ds.supportedDepthResolveModes & ds.supportedStencilResolveModes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) != 0);
     CHECK(!(ds.supportedStencilResolveModes & VK_RESOLVE_MODE_AVERAGE_BIT));
@@ -101,6 +120,72 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     VkImageFormatProperties2 image = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
     CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
     CHECK(image.imageFormatProperties.maxExtent.width >= 32);
+    VkPhysicalDeviceExternalBufferInfo externalBuffer = {.sType =
+                                                             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+                                                         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+    VkExternalBufferProperties externalBufferProps = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+        .externalMemoryProperties = {.externalMemoryFeatures = UINT32_MAX,
+                                     .exportFromImportedHandleTypes = UINT32_MAX,
+                                     .compatibleHandleTypes = UINT32_MAX}};
+    vkGetPhysicalDeviceExternalBufferPropertiesKHR(physical, &externalBuffer, &externalBufferProps);
+    CHECK(!externalBufferProps.externalMemoryProperties.externalMemoryFeatures &&
+          !externalBufferProps.externalMemoryProperties.exportFromImportedHandleTypes &&
+          externalBufferProps.externalMemoryProperties.compatibleHandleTypes == externalBuffer.handleType);
+    externalBuffer.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+    vkGetPhysicalDeviceExternalBufferPropertiesKHR(physical, &externalBuffer, &externalBufferProps);
+    CHECK(!externalBufferProps.externalMemoryProperties.externalMemoryFeatures &&
+          !externalBufferProps.externalMemoryProperties.exportFromImportedHandleTypes &&
+          externalBufferProps.externalMemoryProperties.compatibleHandleTypes == externalBuffer.handleType);
+    VkPhysicalDeviceExternalFenceInfo externalFence = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,
+                                                       .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT};
+    VkExternalFenceProperties externalFenceProps = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES,
+                                                    .externalFenceFeatures = UINT32_MAX,
+                                                    .exportFromImportedHandleTypes = UINT32_MAX,
+                                                    .compatibleHandleTypes = UINT32_MAX};
+    vkGetPhysicalDeviceExternalFencePropertiesKHR(physical, &externalFence, &externalFenceProps);
+    CHECK(!externalFenceProps.externalFenceFeatures && !externalFenceProps.exportFromImportedHandleTypes &&
+          !externalFenceProps.compatibleHandleTypes);
+    VkPhysicalDeviceExternalSemaphoreInfo externalSemaphore = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT};
+    VkExternalSemaphoreProperties externalSemaphoreProps = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
+                                                            .externalSemaphoreFeatures = UINT32_MAX,
+                                                            .exportFromImportedHandleTypes = UINT32_MAX,
+                                                            .compatibleHandleTypes = UINT32_MAX};
+    vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(physical, &externalSemaphore, &externalSemaphoreProps);
+    CHECK(!externalSemaphoreProps.externalSemaphoreFeatures && !externalSemaphoreProps.exportFromImportedHandleTypes &&
+          !externalSemaphoreProps.compatibleHandleTypes);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    externalBuffer.handleType =
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    externalBufferProps.externalMemoryProperties.externalMemoryFeatures = UINT32_MAX;
+    vkGetPhysicalDeviceExternalBufferPropertiesKHR(physical, &externalBuffer, &externalBufferProps);
+    CHECK(externalBufferProps.externalMemoryProperties.externalMemoryFeatures ==
+          UINT32_MAX); // invalid multi-bit type never writes
+#endif
+    VkPhysicalDeviceExternalImageFormatInfo externalImage = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+    VkExternalImageFormatProperties externalImageProps = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+        .externalMemoryProperties = {.externalMemoryFeatures = UINT32_MAX}};
+    input.pNext = &externalImage;
+    image.pNext = &externalImageProps;
+    CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    CHECK(image.imageFormatProperties.maxExtent.width == 0 && image.imageFormatProperties.maxMipLevels == 0 &&
+          image.imageFormatProperties.maxResourceSize == 0);
+    externalImage.handleType = 0; // regular image query; external output ignored
+    externalImageProps.externalMemoryProperties.externalMemoryFeatures = UINT32_MAX;
+    CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
+    CHECK(image.imageFormatProperties.maxExtent.width >= 32 &&
+          externalImageProps.externalMemoryProperties.externalMemoryFeatures == UINT32_MAX);
+    input.pNext = NULL;
+    image.pNext = NULL;
+    line("PASS: actual external memory/fence/semaphore capabilities intersect empty guest generic import/export "
+         "domain, stable virtual device ID and image rejection");
+
     VkPhysicalDeviceSparseImageFormatInfo2 sparse = {.sType =
                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2,
                                                      .format = input.format,

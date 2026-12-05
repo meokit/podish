@@ -121,10 +121,15 @@ int main(void) {
                              .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
-    const char* instanceExts[] = {"VK_KHR_surface", "VK_KHR_android_surface", "VK_KHR_device_group_creation"
+    const char* instanceExts[] = {"VK_KHR_surface",
+                                  "VK_KHR_android_surface",
+                                  "VK_KHR_device_group_creation"
 #ifdef PODISH_VK_STOCK_SYNC2_PRESENT
                                   ,
-                                  "VK_KHR_get_physical_device_properties2"
+                                  "VK_KHR_get_physical_device_properties2",
+                                  "VK_KHR_external_memory_capabilities",
+                                  "VK_KHR_external_fence_capabilities",
+                                  "VK_KHR_external_semaphore_capabilities"
 #endif
     };
     ci.enabledExtensionCount = sizeof(instanceExts) / sizeof(instanceExts[0]);
@@ -134,8 +139,10 @@ int main(void) {
     LOAD(vkGetDeviceProcAddr);
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
-    const char* promotedInstance[] = {"VK_KHR_get_physical_device_properties2", "VK_KHR_device_group_creation"};
-    ci.enabledExtensionCount = 2;
+    const char* promotedInstance[] = {"VK_KHR_get_physical_device_properties2", "VK_KHR_device_group_creation",
+                                      "VK_KHR_external_memory_capabilities", "VK_KHR_external_fence_capabilities",
+                                      "VK_KHR_external_semaphore_capabilities"};
+    ci.enabledExtensionCount = 5;
     ci.ppEnabledExtensionNames = promotedInstance;
     LOAD(vkGetInstanceProcAddr);
 #endif
@@ -206,6 +213,28 @@ int main(void) {
             hasSwapchain = 1;
         }
     }
+#ifdef PODISH_VK_STOCK_SYNC2_PRESENT
+    PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR extBuffer =
+        (PFN_vkGetPhysicalDeviceExternalBufferPropertiesKHR)vkGetInstanceProcAddr(
+            instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR");
+    PFN_vkGetPhysicalDeviceExternalFencePropertiesKHR extFence =
+        (PFN_vkGetPhysicalDeviceExternalFencePropertiesKHR)vkGetInstanceProcAddr(
+            instance, "vkGetPhysicalDeviceExternalFencePropertiesKHR");
+    CHECK(extBuffer && extFence);
+    VkPhysicalDeviceExternalBufferInfo extBufferIn = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT};
+    VkExternalBufferProperties extBufferOut = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    extBuffer(physical, &extBufferIn, &extBufferOut);
+    CHECK(!extBufferOut.externalMemoryProperties.externalMemoryFeatures);
+    VkPhysicalDeviceExternalFenceInfo extFenceIn = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,
+                                                    .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT};
+    VkExternalFenceProperties extFenceOut = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
+    extFence(physical, &extFenceIn, &extFenceOut);
+    CHECK(!extFenceOut.externalFenceFeatures);
+    line("PASS: private PGR1 WSI profile still has no generic external host memory or sync-fd handle capability");
+#endif
     CHECK(hasSwapchain && vkGetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR") &&
           vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
     line("PASS: stock loader maps private native_buffer v7 to public VK_KHR_swapchain v68 and owns Android surface "

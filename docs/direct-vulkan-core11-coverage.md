@@ -24,9 +24,9 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | vkGetDeviceQueue2 | no | — | native queue2 backend verified; core spelling remains gated |
 | vkGetImageMemoryRequirements2 | no | vkGetImageMemoryRequirements2KHR | KHR native requirements / bind / trim |
 | vkGetImageSparseMemoryRequirements2 | no | vkGetImageSparseMemoryRequirements2KHR | KHR native requirements / bind / trim |
-| vkGetPhysicalDeviceExternalBufferProperties | no | — | missing external capability queries |
-| vkGetPhysicalDeviceExternalFenceProperties | no | — | missing external capability queries |
-| vkGetPhysicalDeviceExternalSemaphoreProperties | no | — | missing external capability queries |
+| vkGetPhysicalDeviceExternalBufferProperties | no | vkGetPhysicalDeviceExternalBufferPropertiesKHR | KHR actual native capability query, no guest generic handle interop |
+| vkGetPhysicalDeviceExternalFenceProperties | no | vkGetPhysicalDeviceExternalFencePropertiesKHR | KHR actual native capability query, no guest generic handle interop |
+| vkGetPhysicalDeviceExternalSemaphoreProperties | no | vkGetPhysicalDeviceExternalSemaphorePropertiesKHR | KHR actual native capability query, no guest generic handle interop |
 | vkGetPhysicalDeviceFeatures2 | no | vkGetPhysicalDeviceFeatures2KHR | KHR bounded queries |
 | vkGetPhysicalDeviceFormatProperties2 | no | vkGetPhysicalDeviceFormatProperties2KHR | KHR bounded queries |
 | vkGetPhysicalDeviceImageFormatProperties2 | no | vkGetPhysicalDeviceImageFormatProperties2KHR | KHR bounded queries |
@@ -48,13 +48,13 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | VK_KHR_device_group | native singleton mask, allocation/bind/submit/render chains, DispatchBase + DeviceIndex shader; no WSI/peer domain | VK_KHR_device_group_creation | vkAcquireNextImage2KHR, vkGetDeviceGroupPresentCapabilitiesKHR, vkGetDeviceGroupSurfacePresentModesKHR, vkGetPhysicalDevicePresentRectanglesKHR |
 | VK_KHR_device_group_creation | actual native singleton groups and group device-create chain; multi-device absent | — | — |
 | VK_KHR_external_fence | disabled: no guest native external handles | VK_KHR_external_fence_capabilities | — |
-| VK_KHR_external_fence_capabilities | missing zero-support query / ID properties | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
+| VK_KHR_external_fence_capabilities | actual native query / virtual ID; no guest import/export | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
 | VK_KHR_external_memory | disabled: private PGR1 is not generic external memory | VK_KHR_external_memory_capabilities,VK_VERSION_1_1 | — |
-| VK_KHR_external_memory_capabilities | missing zero-support buffer/image query / ID properties | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
+| VK_KHR_external_memory_capabilities | actual buffer/image query / virtual ID; no guest import/export | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
 | VK_KHR_external_semaphore | disabled: no guest native external handles | VK_KHR_external_semaphore_capabilities | — |
-| VK_KHR_external_semaphore_capabilities | missing zero-support query / ID properties | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
+| VK_KHR_external_semaphore_capabilities | actual native query / virtual ID; no guest import/export | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
 | VK_KHR_get_memory_requirements2 | bounded native object queries; dedicated chain implemented, plane absent | — | — |
-| VK_KHR_get_physical_device_properties2 | bounded core and selected chains; ID/subgroup/protected/external absent | — | — |
+| VK_KHR_get_physical_device_properties2 | bounded core and selected chains including external ID; subgroup/protected absent | — | — |
 | VK_KHR_maintenance1 | native trim, negative viewport, transfer queries; restricted limits | — | — |
 | VK_KHR_maintenance2 | view usage + mixed depth/stencil; tessellation/input attachment absent | — | — |
 | VK_KHR_maintenance3 | native layout query; limits below mandatory minima | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
@@ -96,13 +96,13 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkExportFenceCreateInfo | — | VK_KHR_external_fence |
 | VkExportMemoryAllocateInfo | — | VK_KHR_external_memory |
 | VkExportSemaphoreCreateInfo | — | VK_KHR_external_semaphore |
-| VkExternalBufferProperties | — | VK_KHR_external_memory_capabilities |
+| VkExternalBufferProperties | yes | VK_KHR_external_memory_capabilities |
 | VkExternalFenceFeatureFlagBits | — | VK_KHR_external_fence_capabilities |
 | VkExternalFenceFeatureFlags | — | VK_KHR_external_fence_capabilities |
 | VkExternalFenceHandleTypeFlagBits | — | VK_KHR_external_fence_capabilities |
 | VkExternalFenceHandleTypeFlags | — | VK_KHR_external_fence_capabilities |
-| VkExternalFenceProperties | — | VK_KHR_external_fence_capabilities |
-| VkExternalImageFormatProperties | — | VK_KHR_external_memory_capabilities |
+| VkExternalFenceProperties | yes | VK_KHR_external_fence_capabilities |
+| VkExternalImageFormatProperties | yes | VK_KHR_external_memory_capabilities |
 | VkExternalMemoryBufferCreateInfo | — | VK_KHR_external_memory |
 | VkExternalMemoryFeatureFlagBits | — | VK_KHR_external_memory_capabilities |
 | VkExternalMemoryFeatureFlags | — | VK_KHR_external_memory_capabilities |
@@ -114,7 +114,7 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkExternalSemaphoreFeatureFlags | — | VK_KHR_external_semaphore_capabilities |
 | VkExternalSemaphoreHandleTypeFlagBits | — | VK_KHR_external_semaphore_capabilities |
 | VkExternalSemaphoreHandleTypeFlags | — | VK_KHR_external_semaphore_capabilities |
-| VkExternalSemaphoreProperties | — | VK_KHR_external_semaphore_capabilities |
+| VkExternalSemaphoreProperties | yes | VK_KHR_external_semaphore_capabilities |
 | VkFenceImportFlagBits | — | VK_KHR_external_fence |
 | VkFenceImportFlags | — | VK_KHR_external_fence |
 | VkFormatProperties2 | yes | VK_KHR_get_physical_device_properties2 |
@@ -133,13 +133,13 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkPeerMemoryFeatureFlagBits | — | VK_KHR_device_group |
 | VkPeerMemoryFeatureFlags | — | VK_KHR_device_group |
 | VkPhysicalDevice16BitStorageFeatures | — | VK_KHR_16bit_storage |
-| VkPhysicalDeviceExternalBufferInfo | — | VK_KHR_external_memory_capabilities |
-| VkPhysicalDeviceExternalFenceInfo | — | VK_KHR_external_fence_capabilities |
-| VkPhysicalDeviceExternalImageFormatInfo | — | VK_KHR_external_memory_capabilities |
-| VkPhysicalDeviceExternalSemaphoreInfo | — | VK_KHR_external_semaphore_capabilities |
+| VkPhysicalDeviceExternalBufferInfo | yes | VK_KHR_external_memory_capabilities |
+| VkPhysicalDeviceExternalFenceInfo | yes | VK_KHR_external_fence_capabilities |
+| VkPhysicalDeviceExternalImageFormatInfo | yes | VK_KHR_external_memory_capabilities |
+| VkPhysicalDeviceExternalSemaphoreInfo | yes | VK_KHR_external_semaphore_capabilities |
 | VkPhysicalDeviceFeatures2 | yes | VK_KHR_get_physical_device_properties2 |
 | VkPhysicalDeviceGroupProperties | yes | VK_KHR_device_group_creation |
-| VkPhysicalDeviceIDProperties | — | VK_KHR_external_fence_capabilities, VK_KHR_external_memory_capabilities, VK_KHR_external_semaphore_capabilities |
+| VkPhysicalDeviceIDProperties | yes | VK_KHR_external_fence_capabilities, VK_KHR_external_memory_capabilities, VK_KHR_external_semaphore_capabilities |
 | VkPhysicalDeviceImageFormatInfo2 | yes | VK_KHR_get_physical_device_properties2 |
 | VkPhysicalDeviceMaintenance3Properties | yes | VK_KHR_maintenance3 |
 | VkPhysicalDeviceMemoryProperties2 | yes | VK_KHR_get_physical_device_properties2 |
@@ -333,11 +333,11 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 
 | Field | Host snapshot | Guest disposition |
 |---|---:|---|
-| deviceUUID | 209, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 | ID properties absent |
-| driverUUID | 182, 191, 139, 205, 249, 158, 55, 110, 185, 179, 56, 128, 247, 60, 42, 51 | ID properties absent |
-| deviceLUID | 0, 0, 0, 0, 0, 0, 0, 0 | ID properties absent |
-| deviceNodeMask | 0 | ID properties absent |
-| deviceLUIDValid | 0 | ID properties absent |
+| deviceUUID | 209, 6, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 | virtual device identity from actual native UUIDs; no LUID interoperability |
+| driverUUID | 182, 191, 139, 205, 249, 158, 55, 110, 185, 179, 56, 128, 247, 60, 42, 51 | virtual device identity from actual native UUIDs; no LUID interoperability |
+| deviceLUID | 0, 0, 0, 0, 0, 0, 0, 0 | virtual device identity from actual native UUIDs; no LUID interoperability |
+| deviceNodeMask | 0 | virtual device identity from actual native UUIDs; no LUID interoperability |
+| deviceLUIDValid | 0 | virtual device identity from actual native UUIDs; no LUID interoperability |
 | subgroupSize | 32 | subgroup execution absent |
 | subgroupSupportedStages | 48 | subgroup execution absent |
 | subgroupSupportedOperations | 1791 | subgroup execution absent |
@@ -348,6 +348,22 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | protectedNoFault | 0 | protected memory disabled; query absent |
 | maxPerSetDescriptors | 4294967295 | 16: mandatory minimum blocker |
 | maxMemoryAllocationSize | 41747087360 | 32 MiB: mandatory minimum blocker |
+
+## Measured native external capability versus guest policy
+
+The native snapshot is an actual trusted ICD query, generated with probe-host-capabilities.py. The guest exposes the three standard query extensions but no generic external import/export.
+
+| Native query | Host | Guest result |
+|---|---:|---|
+| external.buffer.1.features | 0 | 0 |
+| external.buffer.1.exportFrom | 0 | 0 |
+| external.buffer.1.compatible | 1 | 1 (self) |
+| external.buffer.256.features | 4 | 0 |
+| external.buffer.256.exportFrom | 0 | 0 |
+| external.buffer.256.compatible | 384 | 256 (self) |
+| external.fence.syncfd.features | 3 | 0 |
+| external.semaphore.opaquefd.features | 0 | 0 |
+| external.image.opaquefd.result | -11 | -11 (format not supported) |
 
 Sources: [Feature requirements](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements), [Core revisions](https://docs.vulkan.org/spec/latest/appendices/versions.html), [Limits](https://docs.vulkan.org/spec/latest/chapters/limits.html).
 Priority: dedicated allocation; descriptor templates; single-device group + queue2; external capability queries; shader/feature, resource/profile and minimum-limit audit. No version bump until all mandatory semantics and minimum limits are proven.

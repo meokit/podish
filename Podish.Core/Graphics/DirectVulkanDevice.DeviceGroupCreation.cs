@@ -5,9 +5,9 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    private const GuestExtension InstanceExtensionMask = GuestExtension.Properties2 | GuestExtension.DeviceGroupCreation;
+    private const GuestExtension InstanceExtensionMask = GuestExtension.Properties2 | GuestExtension.DeviceGroupCreation | ExternalCapabilityMask;
     private GuestExtension AvailableInstanceExtensions => GuestExtension.Properties2 |
-        (_hostSingletonGroups ? GuestExtension.DeviceGroupCreation : GuestExtension.None);
+        (_hostSingletonGroups ? GuestExtension.DeviceGroupCreation : GuestExtension.None) | _hostExternalCapabilities;
 
     private readonly record struct NativeSingletonGroup(nint Physical, bool SubsetAllocation);
     private sealed partial class Session

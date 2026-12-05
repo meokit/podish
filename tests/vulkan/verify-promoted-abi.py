@@ -24,6 +24,19 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 lines.append('_Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");')
 for name, member, offset in [
+    ("VkPhysicalDeviceIDProperties", "deviceUUID", 16), ("VkPhysicalDeviceIDProperties", "driverUUID", 32),
+    ("VkPhysicalDeviceIDProperties", "deviceLUID", 48), ("VkPhysicalDeviceIDProperties", "deviceNodeMask", 56),
+    ("VkPhysicalDeviceIDProperties", "deviceLUIDValid", 60),
+    ("VkPhysicalDeviceExternalBufferInfo", "flags", 16), ("VkPhysicalDeviceExternalBufferInfo", "usage", 20),
+    ("VkPhysicalDeviceExternalBufferInfo", "handleType", 24),
+    ("VkExternalBufferProperties", "externalMemoryProperties", 16),
+    ("VkExternalImageFormatProperties", "externalMemoryProperties", 16),
+    ("VkPhysicalDeviceExternalImageFormatInfo", "handleType", 16),
+    ("VkPhysicalDeviceExternalFenceInfo", "handleType", 16), ("VkPhysicalDeviceExternalSemaphoreInfo", "handleType", 16),
+    ("VkExternalFenceProperties", "exportFromImportedHandleTypes", 16),
+    ("VkExternalFenceProperties", "compatibleHandleTypes", 20), ("VkExternalFenceProperties", "externalFenceFeatures", 24),
+    ("VkExternalSemaphoreProperties", "exportFromImportedHandleTypes", 16),
+    ("VkExternalSemaphoreProperties", "compatibleHandleTypes", 20), ("VkExternalSemaphoreProperties", "externalSemaphoreFeatures", 24),
     ("VkDeviceQueueInfo2", "flags", 16), ("VkDeviceQueueInfo2", "queueFamilyIndex", 20),
     ("VkDeviceQueueInfo2", "queueIndex", 24),
     ("VkMemoryAllocateFlagsInfo", "flags", 16), ("VkMemoryAllocateFlagsInfo", "deviceMask", 20),

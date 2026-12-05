@@ -241,6 +241,9 @@ VULKAN_PROMOTED_POLICY = (
     ("vkCmdSetDeviceMaskKHR", 182, 524288, "device"),
     ("vkCmdDispatchBaseKHR", 183, 524288, "device"),
     ("vkGetDeviceGroupPeerMemoryFeaturesKHR", 184, 524288, "device"),
+    ("vkGetPhysicalDeviceExternalBufferPropertiesKHR", 185, 1048576, "instance"),
+    ("vkGetPhysicalDeviceExternalFencePropertiesKHR", 186, 2097152, "instance"),
+    ("vkGetPhysicalDeviceExternalSemaphorePropertiesKHR", 187, 4194304, "instance"),
 )
 VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_POLICY}
 
@@ -267,6 +270,15 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkDeviceGroupCommandBufferBeginInfo", 1000060004, 24),
     ("VkDeviceGroupSubmitInfo", 1000060005, 64),
     ("VkDeviceQueueInfo2", 1000145003, 32),
+    ("VkPhysicalDeviceExternalImageFormatInfo", 1000071000, 24),
+    ("VkExternalImageFormatProperties", 1000071001, 32),
+    ("VkPhysicalDeviceExternalBufferInfo", 1000071002, 32),
+    ("VkExternalBufferProperties", 1000071003, 32),
+    ("VkPhysicalDeviceIDProperties", 1000071004, 64),
+    ("VkPhysicalDeviceExternalFenceInfo", 1000112000, 24),
+    ("VkExternalFenceProperties", 1000112001, 32),
+    ("VkPhysicalDeviceExternalSemaphoreInfo", 1000076000, 24),
+    ("VkExternalSemaphoreProperties", 1000076001, 32),
     ("VkBindBufferMemoryDeviceGroupInfo", 1000060013, 32),
     ("VkBindImageMemoryDeviceGroupInfo", 1000060014, 48),
     ("VkBufferMemoryRequirementsInfo2", 1000146000, 24),

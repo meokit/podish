@@ -711,3 +711,40 @@ unsupported. The core 1.1 guest symbol is intentionally **not** exposed
 while the guest version is 1.0 (there is no promoted KHR alias).
 The unit test checks the exact queue2 structure and negative domains;
 the real GPU probes exercise the actual Queue2-retrieved native queue.
+
+### External capability queries and virtual device identity
+
+The three standard instance extensions
+`VK_KHR_external_memory_capabilities`,
+`VK_KHR_external_fence_capabilities` and
+`VK_KHR_external_semaphore_capabilities` now use native core 1.1
+queries and actual physical-device ID properties. The Properties2
+instance dependency and individual native proc availability are checked.
+The guest-ID query uses domain-separated stable UUIDs derived from the
+actual native UUIDs, because this virtual GPU cannot be treated as a
+native external-handle peer; Win32 LUID/node interop remains invalid.
+
+This is capability discovery, **not generic external memory or sync
+handle import/export**. Actual native core handle capability results are
+intersected with the implemented guest domain (empty). Buffer feature
+and export-from-imported bits are zero; queried-type self compatibility
+is reported per the external memory property contract. Fence/semaphore
+feature/export/compatibility bits are zero. Nonzero external image
+handle types return FORMAT_NOT_SUPPORTED with zero image format bounds;
+handleType zero behaves as the ordinary native image query and ignores
+the external output node. Unknown/multi-bit handle types and unsupported
+chains are rejected. No external device extension or raw host pointer/
+host fd is exposed. PGR1 stays on its independent typed shared backing
+and virtual sync lifecycle.
+
+Actual host diagnostic via `probe-host-capabilities.py`:
+KosmicKrisp M5 Max reports HOST_MAPPED_FOREIGN buffer IMPORTABLE (4),
+compatible types 384, and SYNC_FD fence import/export features 3.
+Both guest capabilities correctly report zero features, despite actual
+positive native support. OPAQUE_FD external images return -11. The
+measured snapshot is in `tests/vulkan/capabilities/kosmickrisp-external-m5-max-mesa-26.2.7.txt`.
+See [Vulkan additional capabilities](https://docs.vulkan.org/spec/latest/chapters/capabilities.html).
+The actual Bionic probes validate these query semantics, stable ID,
+dependency and resolver gates, followed by native GPU readback. The
+guest core version remains 1.0; native Queue2 retrieval is verified but
+its new core name remains gated.
