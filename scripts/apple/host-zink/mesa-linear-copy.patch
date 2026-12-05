@@ -1,7 +1,7 @@
 diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
 --- a/src/gallium/drivers/zink/zink_context.c
 +++ b/src/gallium/drivers/zink/zink_context.c
-@@ -5801,3 +5801,241 @@
+@@ -5801,3 +5801,329 @@
     if (emitted)
        VKCTX(CmdEndDebugUtilsLabelEXT)(cmdbuf);
  }
@@ -15,17 +15,22 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   VkDeviceMemory memory;
 +   uint64_t size;
 +   bool pending;
++   VkBufferUsageFlags usage;
 +};
 +
 +uint64_t podish_zink_screen_linear_alignment(struct pipe_screen *pipe);
 +void *podish_zink_import_linear(struct pipe_context *pipe, void *pointer, uint64_t size);
++void *podish_zink_import_read_linear_pipe(struct pipe_context *pipe, void *pointer, uint64_t size);
++int podish_zink_copy_linear_to_texture_pipe(struct pipe_context *pipe, struct pipe_resource *resource,
++                                      void *opaque, uint32_t width, uint32_t height, uint32_t pitch,
++                                      uint32_t format);
 +int podish_zink_destroy_linear(void *opaque);
 +int podish_zink_copy_linear(struct pipe_context *pipe, struct pipe_resource *resource,
 +                           void *opaque, uint32_t width, uint32_t height,
 +                           uint32_t pitch, uint32_t *format);
 +
-+uint64_t
-+podish_zink_screen_linear_alignment(struct pipe_screen *pipe)
++static uint64_t
++podish_zink_screen_linear_alignment_for(struct pipe_screen *pipe, VkBufferUsageFlags usage)
 +{
 +   /* Do not cast a trace/debug wrapper or another driver to zink_screen. */
 +   if (!pipe || pipe->context_create != zink_context_create)
@@ -40,7 +45,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
 +   VkPhysicalDeviceExternalBufferInfo ext_info = {
 +      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
-+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++      .usage = usage,
 +      .handleType = type,
 +   };
 +   VkExternalBufferProperties ext_props = {
@@ -54,13 +59,19 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   return align;
 +}
 +
-+void *
-+podish_zink_import_linear(struct pipe_context *pipe, void *pointer, uint64_t size)
++uint64_t
++podish_zink_screen_linear_alignment(struct pipe_screen *pipe)
++{
++   return podish_zink_screen_linear_alignment_for(pipe, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
++}
++
++static void *
++podish_zink_import_linear_for(struct pipe_context *pipe, void *pointer, uint64_t size, VkBufferUsageFlags usage)
 +{
 +   if (!pipe || !pointer || !size)
 +      return NULL;
 +   pipe = threaded_context_unwrap_sync(pipe);
-+   VkDeviceSize align = podish_zink_screen_linear_alignment(pipe->screen);
++   VkDeviceSize align = podish_zink_screen_linear_alignment_for(pipe->screen, usage);
 +   if (!align || (uintptr_t)pointer % align || size % align)
 +      return NULL;
 +   struct zink_screen *screen = zink_screen(pipe->screen);
@@ -73,7 +84,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
 +      .pNext = &external,
 +      .size = size,
-+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++      .usage = usage,
 +      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 +   };
 +   VkBuffer buffer = VK_NULL_HANDLE;
@@ -123,12 +134,25 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   imported->buffer = buffer;
 +   imported->memory = memory;
 +   imported->size = size;
++   imported->usage = usage;
 +   return imported;
 +done:
 +   VKSCR(DestroyBuffer)(screen->dev, buffer, NULL);
 +   if (memory)
 +      VKSCR(FreeMemory)(screen->dev, memory, NULL);
 +   return NULL;
++}
++
++void *
++podish_zink_import_linear(struct pipe_context *pipe, void *pointer, uint64_t size)
++{
++   return podish_zink_import_linear_for(pipe, pointer, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
++}
++
++void *
++podish_zink_import_read_linear_pipe(struct pipe_context *pipe, void *pointer, uint64_t size)
++{
++   return podish_zink_import_linear_for(pipe, pointer, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
 +}
 +
 +/* If a batch fence cannot establish completion, do not free or unmap
@@ -178,7 +202,8 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   struct zink_screen *screen = zink_screen(pipe->screen);
 +   struct zink_resource *src = zink_resource(resource);
 +   struct podish_linear_buffer *imported = opaque;
-+   if (!imported || imported->pending || imported->screen != screen || !format || !width || !height ||
++   if (!imported || imported->pending || imported->screen != screen ||
++       imported->usage != VK_BUFFER_USAGE_TRANSFER_DST_BIT || !format || !width || !height ||
 +       pitch % 4 || (uint64_t)width * 4 > pitch || (uint64_t)pitch * height > imported->size ||
 +       screen->device_lost || resource->target != PIPE_TEXTURE_2D || resource->nr_samples > 1 ||
 +       resource->width0 != width || resource->height0 != height ||
@@ -242,11 +267,74 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +
 +   return result;
 +}
++
++/* Reader: use the existing optimal GL texture and ordered Zink batch.
++ * The host only calls this with a live reader epoch; completion is proven
++ * before returning zero, allowing the backing producer to proceed. */
++int
++podish_zink_copy_linear_to_texture_pipe(struct pipe_context *pipe, struct pipe_resource *resource,
++                                  void *opaque, uint32_t width, uint32_t height,
++                                  uint32_t pitch, uint32_t format)
++{
++   if (!pipe || !resource)
++      return -1;
++   pipe = threaded_context_unwrap_sync(pipe);
++   if (pipe->flush != zink_flush)
++      return -1;
++   struct zink_context *ctx = zink_context(pipe);
++   struct zink_screen *screen = zink_screen(pipe->screen);
++   struct zink_resource *dst = zink_resource(resource);
++   struct podish_linear_buffer *imported = opaque;
++   if (!imported || imported->pending || imported->screen != screen ||
++       imported->usage != VK_BUFFER_USAGE_TRANSFER_SRC_BIT || !width || !height ||
++       pitch % 4 || (uint64_t)width * 4 > pitch || (uint64_t)pitch * height > imported->size ||
++       screen->device_lost || resource->target != PIPE_TEXTURE_2D || resource->nr_samples > 1 ||
++       resource->width0 != width || resource->height0 != height ||
++       !dst->obj || !dst->obj->image || !(dst->obj->vkusage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
++       dst->aspect != VK_IMAGE_ASPECT_COLOR_BIT)
++      return -1;
++   if (!((dst->format == VK_FORMAT_B8G8R8A8_UNORM && format == 0x34325241) ||
++         (dst->format == VK_FORMAT_R8G8B8A8_UNORM && format == 0x34324241)))
++      return -2;
++   bool no_reorder = ctx->no_reorder;
++   ctx->no_reorder = true;
++   screen->image_barrier(ctx, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++   VkCommandBuffer command = zink_get_cmdbuf(ctx, dst, NULL);
++   zink_batch_reference_resource_rw(ctx, dst, true);
++   VkBufferMemoryBarrier barrier = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++      .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
++      .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++      .buffer = imported->buffer,
++      .size = VK_WHOLE_SIZE,
++   };
++   VKCTX(CmdPipelineBarrier)(command, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             0, 0, NULL, 1, &barrier, 0, NULL);
++   VkBufferImageCopy copy = {
++      .bufferRowLength = pitch / 4,
++      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++      .imageExtent = {width, height, 1},
++   };
++   imported->pending = true;
++   VKCTX(CmdCopyBufferToImage)(command, imported->buffer, dst->obj->image, dst->layout, 1, &copy);
++   ctx->no_reorder = no_reorder;
++   struct pipe_fence_handle *fence = NULL;
++   pipe->flush(pipe, &fence, 0);
++   bool completed = fence && pipe->screen->fence_finish(pipe->screen, pipe, fence, UINT64_MAX);
++   pipe->screen->fence_reference(pipe->screen, &fence, NULL);
++   if (!completed)
++      completed = podish_zink_wait_linear(screen);
++   imported->pending = !completed;
++   return completed && !screen->device_lost ? 0 : -6;
++}
 +#endif
 diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 --- a/src/mesa/main/texobj.c
 +++ b/src/mesa/main/texobj.c
-@@ -2502,3 +2502,39 @@
+@@ -2502,3 +2502,67 @@
     return object ? object->pt : NULL;
  }
  #endif
@@ -254,6 +342,12 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +
 +#ifdef __APPLE__
 +void *podish_zink_import_linear(struct pipe_context *, void *, uint64_t);
++void *podish_zink_import_read_linear_pipe(struct pipe_context *, void *, uint64_t);
++int podish_zink_copy_linear_to_texture_pipe(struct pipe_context *, struct pipe_resource *, void *,
++                                      uint32_t, uint32_t, uint32_t, uint32_t);
++void *podish_mesa_import_read_linear(void *pointer, uint64_t size);
++int podish_mesa_copy_linear_to_texture(void *opaque, uint32_t texture, uint32_t width,
++                                      uint32_t height, uint32_t pitch, uint32_t format);
 +int podish_zink_copy_linear(struct pipe_context *, struct pipe_resource *, void *,
 +                            uint32_t, uint32_t, uint32_t, uint32_t *);
 +void *podish_mesa_import_linear(void *pointer, uint64_t size);
@@ -284,6 +378,28 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +      return -1;
 +   return podish_zink_copy_linear(st_context(ctx)->pipe, rb->texture, opaque,
 +                                  width, height, pitch, format);
++}
++
++void *
++podish_mesa_import_read_linear(void *pointer, uint64_t size)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   return ctx ? podish_zink_import_read_linear_pipe(st_context(ctx)->pipe, pointer, size) : NULL;
++}
++
++int
++podish_mesa_copy_linear_to_texture(void *opaque, uint32_t texture, uint32_t width,
++                                   uint32_t height, uint32_t pitch, uint32_t format)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   struct gl_texture_object *object = ctx && texture ? _mesa_lookup_texture(ctx, texture) : NULL;
++   if (!object)
++      return -1;
++   _mesa_flush(ctx);
++   struct pipe_context *pipe = st_context(ctx)->pipe;
++   if (!st_finalize_texture(ctx, pipe, object, 0) || !object->pt)
++      return -1;
++   return podish_zink_copy_linear_to_texture_pipe(pipe, object->pt, opaque, width, height, pitch, format);
 +}
 +#endif
 diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/platform_surfaceless.c

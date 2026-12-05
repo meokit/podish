@@ -697,3 +697,37 @@ again with the real gralloc HAL and shared C# metadata parser. Next:
 validate stock BufferQueue and implement a shared EGLImage consumer lifecycle. A producer must not
 be blocked for the full lifetime of a cached Android EGLImage;
 reader admission and real GPU retirement must be per publication/use.
+
+## Slice 6 (native reader capability probe)
+
+The approved next design uses a shared C# reader lifetime and publication
+ticket; the native sampling implementations need not be identical:
+
+- ANGLE Metal: import the existing coherent pages with
+  `newBufferWithBytesNoCopy`, create a same-storage linear MTLTexture
+  (BGRA/RGBA), and hand it to the actual
+  `EGL_ANGLE_metal_texture_client_buffer` implementation. Do not keep a
+  reader epoch merely because an EGLImage or texture binding remains
+  cached. A native alias may be sampled only while its publication is
+  held through actual GL queue retirement.
+- Zink: import the same backing as a HOST_MAPPED_FOREIGN transfer-source
+  VkBuffer and use the existing Gallium/Zink queue to copy to a
+  reusable optimal GL texture. Retire the read epoch after actual copy
+  completion; cache the copied publication, not a separate image per
+  draw/texture sibling. The native copy validates source and destination
+  byte order and format, and does not use CPU pixel staging.
+
+`tests/gles/host-gl-reader.py` is a host-only capability test before
+enabling a guest extension. On Apple M5 Max it passes for **both**
+backends: actual EGL pbuffer producer GPU writes two different BGRA
+publications with padded 97x63/512-byte rows; the first is red with
+half alpha and second is green. Actual GLES2 shader sampling through
+two EGLImage texture siblings returns the expected RGBA pixel for
+each publication. The ANGLE mapping is never copied; Zink uses one
+GPU copy per publication and the second sibling sees the same
+optimal texture storage. Diagnostic pixel readback is not part of
+the display path. Both native drivers report no native
+`GL_OES_EGL_image_external` in this configuration, so the capability
+test uses real `GL_TEXTURE_2D`, not a fake external texture extension.
+Guest external-texture lowering, reader epoch wiring, RGBX semantics
+and the stock Android RenderEngine are separate acceptance gates.

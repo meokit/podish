@@ -206,3 +206,51 @@ PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, ui
         return 0;
     }
 }
+
+// Read-only native import. Lifetime is independent from publication reads:
+// the C# owner holds mapped pages until every image sibling and GPU access
+// retires. Merely keeping this texture alive does not reserve a read epoch.
+PODISH_EXPORT void *podish_angle_import_read_linear(void *nativeDisplay, void *pointer, uint64_t size,
+                                                    uint32_t width, uint32_t height,
+                                                    uint32_t pitch, uint32_t format)
+{
+    @autoreleasepool
+    {
+        if (!podish_angle_linear_alignment(nativeDisplay) || !pointer ||
+            reinterpret_cast<uintptr_t>(pointer) % getpagesize() || !size || size % getpagesize() ||
+            size > (32u << 20) || !width || !height || width > 4096 || height > 4096 ||
+            uint64_t(width) * 4 > pitch || uint64_t(pitch) * height > size)
+            return nullptr;
+        MTLPixelFormat pixelFormat;
+        switch (format)
+        {
+            case 0x34325241: pixelFormat = MTLPixelFormatBGRA8Unorm; break;
+            case 0x34324241: pixelFormat = MTLPixelFormatRGBA8Unorm; break;
+            default: return nullptr; // Do not reinterpret RGBX alpha.
+        }
+        auto device = rx::mtl::GetImpl(static_cast<egl::Display *>(nativeDisplay))->getMetalDevice();
+        if (pitch % [device minimumLinearTextureAlignmentForPixelFormat:pixelFormat])
+            return nullptr;
+        auto buffer = angle::adoptObjCPtr([device newBufferWithBytesNoCopy:pointer
+                                                                  length:size
+                                                                 options:MTLResourceStorageModeShared
+                                                             deallocator:nil]);
+        if (!buffer || buffer.get().contents != pointer)
+            return nullptr;
+        MTLTextureDescriptor *descriptor =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat width:width height:height mipmapped:NO];
+        descriptor.storageMode = MTLStorageModeShared;
+        descriptor.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> texture = [buffer.get() newTextureWithDescriptor:descriptor offset:0 bytesPerRow:pitch];
+        if (!texture)
+            return nullptr;
+        // newTexture owns its backing MTLBuffer. Transfer the +1 native
+        // texture reference to the caller (released only after GPU retirement).
+        return (__bridge void *)texture;
+    }
+}
+
+PODISH_EXPORT void podish_angle_destroy_read_linear(void *texture)
+{
+    [(__bridge id<MTLTexture>)texture release];
+}

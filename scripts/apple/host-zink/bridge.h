@@ -23,6 +23,10 @@ PODISH_ZINK_EXPORT int podish_zink_destroy_draw_linear(void* imported);
 PODISH_ZINK_EXPORT int podish_zink_copy_draw_linear(void* imported, uint32_t width, uint32_t height, uint32_t pitch,
                                                     uint32_t* format);
 
+PODISH_ZINK_EXPORT void* podish_zink_import_read_linear(void* pointer, uint64_t size);
+PODISH_ZINK_EXPORT int podish_zink_copy_linear_to_texture(void* opaque, uint32_t texture, uint32_t width,
+                                                          uint32_t height, uint32_t pitch, uint32_t format);
+
 /* Borrowed MTLTexture while the shared GL texture remains alive. */
 PODISH_ZINK_EXPORT void* podish_zink_export_texture(uint32_t texture);
 
