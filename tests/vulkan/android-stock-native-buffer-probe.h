@@ -7,7 +7,30 @@
 #include "android-stock-native-color-draw.h"
 #ifdef PODISH_VK_STOCK_PRESENT
 #include "wayland.h"
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
 #endif
+#endif
+#ifdef PODISH_VK_STOCK_PRESENT
+struct consumer_blocked_acquire {
+    VkResult (*acquire)(VkDevice, VkImage, int, VkSemaphore, VkFence);
+    VkDevice device;
+    VkImage image;
+    int done;
+    VkResult result;
+};
+static void ignore_consumer_signal(int sig) {
+    (void)sig;
+}
+static void* consumer_acquire_worker(void* opaque) {
+    struct consumer_blocked_acquire* p = opaque;
+    // No guest retire fence: the emulator itself must wait for the real
+    // display read retirement, not trust the caller's claim of readiness.
+    p->result = p->acquire(p->device, p->image, -1, 0, 0);
+    __atomic_store_n(&p->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
 #endif
 static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) {
     CHECK(open("/dev/podish-vulkan", 2) < 0 && open("/dev/dri/renderD129", 2) < 0);
@@ -151,12 +174,24 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
     int retire[2] = {-1, -1};
 #ifdef PODISH_VK_STOCK_PRESENT
     CHECK(podish_wayland_ready() && podish_wayland_has_dmabuf());
+    pthread_t consumer_waiter;
+    CHECK(signal(SIGUSR1, ignore_consumer_signal) != SIG_ERR);
+    struct consumer_blocked_acquire early = {acquire, device, colorImages[0], 0, VK_ERROR_UNKNOWN};
 #endif
     for (unsigned frame = 0; frame < 3; ++frame) {
         unsigned k = frame % 2;
         // Hand the actual HWC retire fd directly to the driver. It may
         // still be pending; the emulator must suspend without blocking HWC.
-        CHECK(acquire(device, colorImages[k], retire[k], 0, 0) == VK_SUCCESS);
+#ifdef PODISH_VK_STOCK_PRESENT
+        if (frame == 2) {
+            CHECK(!pthread_join(consumer_waiter, NULL) && early.result == VK_SUCCESS);
+            struct pollfd old = {retire[0], POLLIN, 0};
+            CHECK(poll(&old, 1, 5000) == 1 && (old.revents & POLLIN));
+            close(retire[0]);
+            line("PASS: omitted guest retire fence still waited for actual consumer GPU retirement");
+        } else
+#endif
+            CHECK(acquire(device, colorImages[k], retire[k], 0, 0) == VK_SUCCESS);
         retire[k] = -1;
         CHECK(stock_native_draw(loader, device, queue, pool, colorImages[k], frame == 2, frame == 1) == 0);
         int releaseFd = -1;
@@ -168,6 +203,20 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
             podish_wayland_present_dmabuf(colorHandles[k]->data[0], 32, 32, strides[k] * 4, 0, 0x34324241, releaseFd);
         CHECK(retire[k] >= 0);
         close(releaseFd);
+        CHECK(podish_wayland_test_roundtrip());
+        if (frame == 0) {
+            CHECK(!pthread_create(&consumer_waiter, NULL, consumer_acquire_worker, &early));
+            usleep(50000);
+            CHECK(!__atomic_load_n(&early.done, __ATOMIC_ACQUIRE));
+            CHECK(!pthread_kill(consumer_waiter, SIGUSR1));
+            CHECK(!pthread_join(consumer_waiter, NULL) && early.result != VK_SUCCESS);
+            early.done = 0;
+            early.result = VK_ERROR_UNKNOWN;
+            CHECK(!pthread_create(&consumer_waiter, NULL, consumer_acquire_worker, &early));
+            usleep(50000);
+            CHECK(!__atomic_load_n(&early.done, __ATOMIC_ACQUIRE));
+            line("PASS: acquire cancellation did not release the actual consumer or strand the next reservation");
+        }
 #else
         // Test-only observation; no presentation relay.
         const unsigned char* bytes =
