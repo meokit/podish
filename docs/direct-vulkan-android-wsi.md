@@ -706,3 +706,221 @@ Local acceptance logs: `/tmp/stage7c-final-{async,legacy,stock}-*.log`,
 
 Chrome regression logs: `/tmp/stage7c-browser-{generated,legacy}.log` and
 `/tmp/stage7c-{generated,legacy}-gles.png`.
+
+## Stage 7d: real Android init, graphics service graph and native-window blocker
+
+This stage runs the **actual Android 13 service environment**, not the
+isolated property-area loader fixture from Stage 7c. It reuses the
+previously prepared stock ReDroid OCI image and its existing boot
+compatibility overlays (including the actual patched init executable).
+Each run clones only that prepared image's OCI state, copies the boot
+configuration/services, and writes all test artifacts/state into a new
+scratch directory. The original image/configuration remains untouched.
+Actual init, property service, Binder/hwbinder/vndbinder, servicemanager,
+hwservicemanager, vendor graphics allocator 2.0 and mapper 2.0/2.1 are
+not replaced or given fake readiness properties.
+
+### Explicit profile and actual service allocation
+
+Patch `0010-select-podish-direct-vulkan.patch` adds
+`androidboot.podish_direct_vulkan=1` to the ReDroid guest-mode
+selection. It requires the two actual character devices and the
+generated `vulkan.podish-direct.so` and actual `gralloc.podish.so`
+files. It sets `ro.hardware.vulkan=podish-direct`,
+`ro.hardware.gralloc=podish`, and selects existing Android ANGLE.
+It does not silently choose a software EGL backend when ANGLE or an
+essential file/device is absent. No change to default Venus/WebGPU
+selection. Existing `androidboot.podish_wayland=1` uses the actual
+Stage 7c HWC module; its direct-profile wl_shm fallback stays disabled.
+The patch was checked against a scratch copy of the original ReDroid
+source with the preceding 0002/0003/0004/0006 GPU config patches.
+
+A real init property-triggered probe waits for **actual**
+`hwservicemanager.ready=true` and the actual vendor allocator service
+running, then exercises the stock system libraries. Logs show
+actual selected properties, `/dev/podish-gpu` and
+`/dev/podish-vulkan-direct`, no Venus guest protocol initialization,
+and actual `android.hardware.graphics.allocator@2.0::IAllocator/default`
+registration. The mapper negotiates its real available 2.x
+implementation, not fabricated 3/4 readiness.
+
+A public `AHardwareBuffer_allocate` with RGBA8, 32×32,
+GPU color output + sampled-image + read-only CPU usage returns a
+real native handle with one fd and eight ints (PGR1) across the
+HIDL allocator/mapper boundary. The actual observed legacy usage
+is 0x303, whose Android GrallocUsageConversion mapping gives
+producer 0x206 and consumer 0x106. Stage 7c's metadata gate was
+too narrow for this legitimate read-only consumer. The host now
+validates the **exact** conversion for the bounded legacy mask
+(0x300 GPU bits plus CPU read rarely/often), requires GPU render
+target, and rejects CPU_WRITE, protected, invalid/mismatched or
+unknown usage metadata. No arbitrary external writer, new native
+pointer or GPU sharing across devices is introduced. CPU read
+permission is for legal test-only final observation, not a CPU
+presentation path.
+
+`android-real-gralloc-service-probe.c` takes the actual allocation,
+uses Android's real SP-HAL load mechanism to invoke the private HAL
+native-image/acquire/release operations on a stock-created device,
+draws using public stock Vulkan, and performs native GPU release-copy.
+Actual `AHardwareBuffer_lock` via the real mapper then reads the final
+pixels: 288 red and 736 blue. CPU-write/mismatched gralloc metadata
+is rejected. Both KosmicKrisp and MoltenVK pass this in the real
+Android service graph.
+
+Its optional `--present` mode allocates two **GPU-only** AHardwareBuffers
+(usage 0x300, no CPU read/write bit), draws three frames and hands the
+actual PGR1 fd + actual GPU completion through the existing Android
+HWC Wayland client helper. Retire fd is passed to reacquire, then
+LOAD preserves the first frame. Both producer drivers pass, and
+the actual macOS compositor window screenshot shows the red
+triangle on blue. No guest CPU pixel mappings in these frames.
+These are actual simple native test applications running in the
+booted Android service environment, **not SurfaceFlinger composition
+or an Android app window managed by SurfaceFlinger**. The real HWC
+service is opened, but the test directly uses the HWC client helper
+because the real SurfaceFlinger has not completed startup in this
+profile.
+
+### Real ANativeWindow and stock swapchain: exact blocker
+
+`android-real-swapchain-probe.c` uses the original Android
+AImageReader/BufferQueue and stock public libvulkan. It genuinely
+obtains an ANativeWindow, creates a public VkInstance and
+`vkCreateAndroidSurfaceKHR`, and queries surface support and
+capabilities from that window. Real boot now gets past the isolated
+fixture's Stage 7c Binder/HIDL startup blocker:
+
+- AImageReader_newWithUsage = 0, getWindow = 0.
+- Native GPU reports Apple M5 Max, Vulkan API 1.0.
+- Stock VkSurface creation succeeds, actual buffer queue surface
+  capabilities report 32×32, min 3 / max 64, usage mask 0x9f.
+- Stock `vkGetPhysicalDeviceSurfaceFormatsKHR` waits for the
+  real SurfaceFlingerAIDL service. The actual Android 13 source
+  `frameworks/native/vulkan/libvulkan/swapchain.cpp` calls
+  `native_window_get_wide_color_support`; the real
+  `Surface::getWideColorSupport` queries ComposerServiceAIDL's
+  internal display token. Local AImageReader is therefore not a
+  way to avoid this SurfaceFlinger dependency on this stock image.
+- As a separate diagnostic, the probe can select the actual
+  Android-guaranteed RGBA8 UNORM/SRGB_NONLINEAR pair directly,
+  without pretending the blocked format query returned successfully.
+  It calls the actual stock `vkCreateSwapchainKHR`, but that
+  call also waits for SurfaceFlingerAIDL in this service environment.
+  Guest timeout expires (124) in both tests. A real debuggerd
+  backtrace was captured, but mapped library names appear as
+  MMAP2/ELF_LOAD so individual internal frames were not symbolicated.
+
+The root cause is now a concrete graphics-service dependency,
+not absent Binder or fake window ABI. Actual SurfaceFlinger is
+launched by original init and opens the real HWC service, but
+its stock ANGLE RenderEngine aborts:
+
+```
+ANGLE Error:RendererVk.cpp:127 (VerifyExtensionsPresent):
+Extension not supported: VK_KHR_maintenance1
+ANGLE Display::initialize error 0: ... (-7)
+RenderEngine: no suitable EGLConfig found, giving up
+SurfaceFlinger received signal 6
+```
+
+The real ServiceManager then reports repeated waits for
+`SurfaceFlingerAIDL`. No fake service, property, extension or
+successful no-op implementation was added to bypass this.
+Maintenance1 is the **first observed ANGLE requirement**, not proof
+that it is the only extension/features/API block. Advertising it
+without implementing its real semantics would be incorrect.
+The existing transfer/color and read-only usage subset does
+not claim general ANGLE or RenderEngine compatibility.
+
+As an independent control, the **unmodified original Venus selection**
+in a separately cloned identical boot graph initialized actual
+SurfaceFlinger/ANGLE RenderEngine with
+`Virtio-GPU Venus (Apple M5 Max)` and submitted the first 540×320
+HWC dma-buf frame. Within the bounded 100 s control run we did
+not observe full launcher boot or a nonblack desktop screenshot;
+do not count that as full Android boot. The direct profile's
+repeated SurfaceFlinger crash is specific to its graphics
+capabilities, not absent real services.
+
+Next stage must either integrate a genuinely compatible host
+GLES RenderEngine backend with the shared GPU resource interface
+(in coordination with the separate Host GL work), or implement
+the necessary Vulkan extension/features set that stock ANGLE
+actually consumes. Only after real SF startup can the unmodified
+stock surface-format/swapchain, acquire, draw, present and
+AImageReader consumer-readback test complete. The C probe retains
+that entire intended path; it has not been executed beyond
+vkCreateSwapchainKHR yet. No claim of general stock Android
+swapchain, application/game or launcher compatibility.
+
+### Reproduce the independent real boot
+
+`tests/vulkan/run-android-direct-boot.sh` takes:
+
+```sh
+PODISH_ANDROID_BOOT_PROBE=allocator \
+PODISH_ANDROID_JIT_LIB=/path/to/trusted/existing/jit/libfibercpu.dylib \
+PODISH_VULKAN_HEADERS=/path/to/Vulkan-Headers/include \
+PODISH_ANDROID_BOOT_TIMEOUT=60 \
+tests/vulkan/run-android-direct-boot.sh \
+  PREPARED_BASE_BOOT_DIR NEW_SCRATCH CLI_DLL NDK MESA AOSP_HWC_HEADERS \
+  HOST_VULKAN_DRIVER COMPOSITOR_FRAMEWORK_BINARY SPIRV_TOOLS_LIBRARY
+```
+
+The prepared base directory is the previous known boot fixture
+containing `android-trial/{init,init.rc,boringssl.rc,services,
+fuse-connections}` and `android-state/.fiberpod/oci`. The runner
+requires an unused scratch path and copies the OCI and overlays,
+builds actual gralloc/HWC with the NDK, generates the HAL without
+a cross compiler, and makes a private CLI copy. A trusted existing
+JIT-enabled libfibercpu can be provided explicitly; otherwise use
+a JIT-enabled CLI or set `PODISH_ANDROID_CPU_OPT=""` for interpreter
+mode. It records actual guest probe status in
+`android-trial/output/probe.exit` and result in `runner.log`.
+The outer timeout keeps the actual services alive for observation;
+the runner reports the recorded guest result when available.
+Probe modes: `allocator`, `allocator-present` (holds last frame
+20 s for screenshot), `swapchain`, `swapchain-known` (diagnostic).
+No override paths outside the new scratch are written.
+
+### Stage 7d acceptance results (2026-12-05)
+
+| Check | Result |
+| --- | --- |
+| Real Android init + actual HIDL service registration + actual AImageReader Surface | PASS up to real stock surface/capabilities |
+| Actual registered allocator/mapper PGR1 transfer | Both real drivers PASS; usage 0x303, exact shape, actual descriptor and mapper lock/unlock |
+| Actual service allocated image, public stock GPU triangle + GPU release-copy | Both drivers PASS, exact 288 red/736 blue mapper readback |
+| HIDL GPU-only allocation → existing HWC Wayland helper → actual compositor | Both drivers, three frames, retire/reacquire, real macOS window screenshots PASS |
+| Actual stock surface formats / swapchain creation | BLOCKED: real SurfaceFlingerAIDL dependency; first ANGLE failure VK_KHR_maintenance1 |
+| Original Venus selection control | Actual Venus/ANGLE RenderEngine startup and first 540×320 DMA-BUF frame PASS, no full launcher claim |
+| Existing stock native color + LOAD and old fenced readback | Four dual-driver Native/SMP runs PASS |
+| Existing pending acquire/legacy provider | Both drivers Native/SMP signal, cancellation and owner teardown PASS |
+| Existing direct core data plane | Eight dual-driver Native/SMP token/HAL draw/compute/transfer/sync runs PASS |
+| Native Core / Wayland / generator | 2452 PASS + 1 skip / 51 PASS / 9 PASS and Python-only generation |
+| Native/SMP CLI build/publish, old ANGLE GLES, Venus fallback | PASS |
+
+All boot tests used newly built managed CLI from this worktree and
+a copied existing trusted JIT-enabled native emulator artifact from
+the prior approved boot trial, not a fresh native engine compilation.
+No original rootfs/config/process or other worktree was mutated.
+
+Local artifacts (the two screenshots are actual own compositor
+windows, not generated illustrations):
+
+- KosmicKrisp boot scratch:
+  `/private/tmp/podish-stage7d.O3xFfv`. Normal surface-query attempt:
+  `android-trial/output-boot2/{runner.log,logcat.txt}`; guaranteed
+  pair attempt: `android-trial/output-boot3/{runner.log,logcat.txt,swapchain-backtrace.out}`.
+  Actual allocator GPU readback: `android-trial/output/runner.log`.
+  Actual presentation: `android-trial/output/allocator-present.out`
+  and `allocator-present.png`.
+- MoltenVK actual allocator fixture:
+  `/private/tmp/podish-stage7d-molten-b008bd7c/android-trial/output/runner.log`.
+  MoltenVK actual presentation:
+  `/private/tmp/podish-stage7d-molten-present-d6c03887/android-trial/output/runner.log`
+  and `/private/tmp/podish-stage7d-molten-present-d6c03887/allocator-present.png`.
+- Original Venus control:
+  `/private/tmp/podish-stage7d-default-197cb621/android-trial/output/logcat.txt`.
+- Old regression logs: `/tmp/stage7d-{stock,async,legacy,data,present,engine,stock-default}-*.log`,
+  `/tmp/stage7d-{native-build,smp-build,publish,core,wayland,generator,python-only,generated-gles,legacy-gles,venus,venus-fallback}.log`.

@@ -126,3 +126,25 @@ dotnet "$cli" run --rm --android-binder --network private \
 ```
 
 `androidboot.podish_vulkan=1` selects both Podish graphics HALs when present. SurfaceFlinger renders via ANGLE on the host GPU. The composer HAL imports the client target into Wayland as a linear DMA-BUF with explicit fences. Check `RenderEngine` for the host GPU name and `PodishWaylandHwc` for `via dma-buf` in Android's logcat.
+
+### Experimental direct Vulkan Android service profile
+
+The separate `androidboot.podish_direct_vulkan=1` profile (patch
+0010) selects the compiler-free generated `vulkan.podish-direct.so`
+and independent PGR1 gralloc/HWC with the host environment
+`PODISH_DIRECT_VULKAN_HAL=1`,
+`PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1`,
+`PODISH_DIRECT_VULKAN_LIBRARY=/path/to/trusted/driver` and
+`PODISH_VENUS_PROTOCOL=0`. The existing Wayland compositor package
+can still be used with the protocol disabled. This does **not**
+change the default Venus or WebGPU Android selection.
+
+The real-service boot diagnostic
+[`run-android-direct-boot.sh`](../tests/vulkan/run-android-direct-boot.sh)
+clones a prepared stock boot fixture into a new scratch directory
+and runs actual Android init, HIDL graphics allocator/mapper and a
+native GPU test. Actual service-allocated color image rendering and
+GPU-only Wayland presentation pass; stock SurfaceFlinger ANGLE
+currently needs unsupported Vulkan capabilities, so real
+ANativeWindow swapchain creation is still blocked. See
+[Stage 7d results and reproduction](../docs/direct-vulkan-android-wsi.md#stage-7d-real-android-init-graphics-service-graph-and-native-window-blocker).
