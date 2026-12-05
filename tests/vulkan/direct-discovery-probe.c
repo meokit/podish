@@ -2,6 +2,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <vulkan/vulkan.h>
+#ifdef PODISH_VK_HAL_WRAPPERS
+#include "direct-hal-abi.h"
+extern int close(int);
+extern int madvise(void*, size_t, int);
+#endif
 extern void* dlopen(const char*, int);
 extern void* dlsym(void*, const char*);
 extern const char* dlerror(void);
@@ -193,12 +198,23 @@ static int memory_probe(PFN_vkGetDeviceProcAddr get, VkDevice device, VkBuffer b
 }
 
 int main(void) {
+#ifdef PODISH_VK_HAL_WRAPPERS
+    void* lib = dlopen("/run/podish-vulkan-direct/vulkan.podish-direct.so", 2);
+#else
     void* lib = dlopen("/run/podish-vulkan-direct/libvulkan-podish.so", 2);
+#endif
     if (!lib) {
         message(dlerror());
         return 1;
     }
+#ifdef PODISH_VK_HAL_WRAPPERS
+    struct hal_module* module = dlsym(lib, "HMI");
+    struct hal_device* hal = NULL;
+    CHECK(module && module->methods->open(module, "vk0", (struct hal_device_common**)&hal) == 0 && hal);
+    PFN_vkGetInstanceProcAddr get = hal->get;
+#else
     PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+#endif
     CHECK(get);
     CHECK(!get(NULL, "vkCreateDevice"));
     CHECK(!get(NULL, "vkEnumeratePhysicalDevices"));
@@ -219,6 +235,13 @@ int main(void) {
     CHECK(create(&info, NULL, &instance) != VK_SUCCESS && instance == NULL);
     info.pNext = NULL;
     CHECK(create(&info, NULL, &instance) == VK_SUCCESS && instance);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(HAL_WRAPPER_WORDS(instance)[0] == PODISH_HAL_MAGIC);
+    // Emulate the loader's writable dispatch word and deliberately change
+    // the diagnostic token; neither is authorization for native dispatch.
+    HAL_WRAPPER_WORDS(instance)[0] = (uintptr_t)get;
+    HAL_WRAPPER_WORDS(instance)[1] = 0;
+#endif
     LOAD(vkEnumeratePhysicalDevices, enumerate, instance);
     LOAD(vkDestroyInstance, destroy, instance);
     LOAD(vkGetPhysicalDeviceProperties, properties, instance);
@@ -227,6 +250,8 @@ int main(void) {
     LOAD(vkGetPhysicalDeviceQueueFamilyProperties, queues, instance);
     LOAD(vkCreateDevice, createDevice, instance);
     LOAD(vkGetDeviceProcAddr, getDevice, instance);
+    LOAD(vkGetPhysicalDeviceSparseImageFormatProperties, sparseFormat, instance);
+    LOAD(vkEnumerateDeviceLayerProperties, deviceLayers, instance);
     count = 0;
     CHECK(enumerate(instance, &count, NULL) == VK_SUCCESS && count > 0 && count <= 64);
     VkPhysicalDevice physical[64] = {0};
@@ -234,12 +259,34 @@ int main(void) {
     CHECK(enumerate(instance, &capacity, physical) == VK_INCOMPLETE && capacity == 0);
     capacity = count;
     CHECK(enumerate(instance, &capacity, physical) == VK_SUCCESS && capacity == count);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(HAL_WRAPPER_WORDS(physical[0])[0] == PODISH_HAL_MAGIC);
+    VkPhysicalDevice again[64] = {0};
+    capacity = count;
+    CHECK(enumerate(instance, &capacity, again) == VK_SUCCESS && again[0] == physical[0]);
+    HAL_WRAPPER_WORDS(physical[0])[0] = (uintptr_t)get;
+    HAL_WRAPPER_WORDS(physical[0])[1] = 0;
+    VkInstance foreign = NULL;
+    CHECK(create(&info, NULL, &foreign) == VK_SUCCESS && foreign != instance);
+    int fd = HAL_WRAPPER_FD(instance);
+    HAL_WRAPPER_FD(instance) = HAL_WRAPPER_FD(foreign);
+    capacity = 0;
+    CHECK(enumerate(instance, &capacity, NULL) != VK_SUCCESS);
+    HAL_WRAPPER_FD(instance) = fd;
+    CHECK(enumerate(foreign, &capacity, NULL) == VK_SUCCESS && capacity > 0);
+    destroy(foreign, NULL);
+    message("PASS: guest dispatch/token words ignored; exact wrapper/session identity and stable physical wrappers");
+#endif
     VkPhysicalDeviceProperties p = {0};
     VkPhysicalDeviceFeatures f = {0};
     VkPhysicalDeviceMemoryProperties m = {0};
     properties(physical[0], &p);
     features(physical[0], &f);
     memory(physical[0], &m);
+    uint32_t sparseCount = 99, layerCount = 99;
+    sparseFormat(physical[0], VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, VK_SAMPLE_COUNT_1_BIT,
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_TILING_OPTIMAL, &sparseCount, NULL);
+    CHECK(sparseCount == 0 && deviceLayers(physical[0], &layerCount, NULL) == VK_SUCCESS && layerCount == 0);
     CHECK(p.deviceName[0] && p.apiVersion == VK_API_VERSION_1_0 && m.memoryTypeCount > 0);
     message(p.deviceName);
     count = 0;
@@ -261,6 +308,11 @@ int main(void) {
     CHECK(createDevice(physical[0], &dci, NULL, &device) != VK_SUCCESS && !device);
     qci.queueFamilyIndex = 0;
     CHECK(createDevice(physical[0], &dci, NULL, &device) == VK_SUCCESS && device);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(HAL_WRAPPER_WORDS(device)[0] == PODISH_HAL_MAGIC);
+    HAL_WRAPPER_WORDS(device)[0] = (uintptr_t)get;
+    HAL_WRAPPER_WORDS(device)[1] = 0;
+#endif
     PFN_vkCreateBuffer createBuffer = (PFN_vkCreateBuffer)getDevice(device, "vkCreateBuffer");
     PFN_vkDestroyBuffer destroyBuffer = (PFN_vkDestroyBuffer)getDevice(device, "vkDestroyBuffer");
     PFN_vkGetBufferMemoryRequirements requirements =
@@ -316,7 +368,11 @@ int main(void) {
     CHECK(createDevice(abandonedPhysical, &dci, NULL, &abandonedDevice) == VK_SUCCESS && abandonedDevice);
     VkBuffer abandonedBuffer = VK_NULL_HANDLE;
     CHECK(createBuffer(abandonedDevice, &bci, NULL, &abandonedBuffer) == VK_SUCCESS && abandonedBuffer);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(close(HAL_WRAPPER_FD(abandoned)) == 0);
+#else
     CHECK(close((int)(uintptr_t)abandoned) == 0);
+#endif
     abandonedCount = 0;
     CHECK(enumerate(abandoned, &abandonedCount, NULL) != VK_SUCCESS);
     VkInstance replacement = NULL;
@@ -329,6 +385,20 @@ int main(void) {
     destroy(instance, NULL);
     count = 0;
     CHECK(enumerate(instance, &count, NULL) != VK_SUCCESS);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    // Deliberate guest VMA flag change must invalidate the original arena
+    // identity (no guest writable fd/header can reauthorize it).
+    VkInstance detached = NULL;
+    CHECK(create(&info, NULL, &detached) == VK_SUCCESS && detached != instance);
+    int detachedFd = HAL_WRAPPER_FD(detached), controlFd = HAL_DEVICE_FD(hal);
+    CHECK(madvise((void*)((uintptr_t)detached & ~(uintptr_t)4095), 4096, 11) == 0); // MADV_DOFORK
+    count = 0;
+    CHECK(enumerate(detached, &count, NULL) != VK_SUCCESS);
+    CHECK(close(detachedFd) == 0 && close(controlFd) == 0);
+    VkInstance denied = NULL;
+    CHECK(create(&info, NULL, &denied) != VK_SUCCESS && !denied);
+    message("PASS: modified guest arena rejected; no replacement wrappers at stale addresses");
+#endif
     dlclose(lib);
     message("PASS: generated Vulkan instance/device/buffer bridge");
     return 0;

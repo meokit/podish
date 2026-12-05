@@ -139,7 +139,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.AllocateCommandBuffers:
                 return d.Lost ? DeviceLost : AllocateCommand(s, d, task, f[2], f[3]);
             case DirectVulkanOperation.FreeCommandBuffers:
-                return FreeCommands(d, task, f[2], (uint)f[3], f[4]);
+                return FreeCommands(s, d, task, f[2], (uint)f[3], f[4]);
             default:
                 return DispatchImages(s, d, task, f);
         }
@@ -241,7 +241,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         try
         {
             d.Commands.Add(token, new CommandBuffer(handle, poolToken));
-            WriteToken(task, output, token);
+            WriteDispatchable(s, task, output, DirectVulkanDispatchKind.CommandBuffer, token);
         }
         catch
         {
@@ -252,7 +252,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int FreeCommands(Device d, FiberTask task, ulong poolToken, uint count, ulong address)
+    private static int FreeCommands(Session s, Device d, FiberTask task, ulong poolToken, uint count, ulong address)
     {
         if (count is 0 or > MaxCommands || !d.Pools.TryGetValue(poolToken, out var pool))
             return InitializationFailed;
@@ -261,6 +261,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<nint> handles = stackalloc nint[(int)count];
         for (int i = 0; i < tokens.Length; i++)
         {
+            if (!ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, tokens[i], out ulong token))
+                return InitializationFailed;
+            tokens[i] = token;
             if (tokens[..i].Contains(tokens[i]) ||
                 !d.Commands.TryGetValue(tokens[i], out var command) || command.PoolToken != poolToken)
                 return InitializationFailed;
@@ -430,12 +433,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int DispatchQueue(Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    private static int DispatchQueue(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
         return (DirectVulkanOperation)f[0] switch
         {
             DirectVulkanOperation.QueueWaitIdle => WaitQueue(d),
-            DirectVulkanOperation.QueueSubmit => d.Lost ? DeviceLost : Submit(d, task, (uint)f[2], f[3], f[4]),
+            DirectVulkanOperation.QueueSubmit => d.Lost ? DeviceLost : Submit(s, d, task, (uint)f[2], f[3], f[4]),
             _ => InitializationFailed
         };
     }
@@ -468,7 +471,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return true;
     }
 
-    private static int Submit(Device d, FiberTask task, uint count, ulong address, ulong fence)
+    private static int Submit(Session s, Device d, FiberTask task, uint count, ulong address, ulong fence)
     {
         if (count != 1 || fence != 0 || !SupportsTransfer(d)) return InitializationFailed;
         Span<byte> bytes = stackalloc byte[72];
@@ -477,7 +480,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             U32(bytes, 40) != 1 || U32(bytes, 56) != 0) return InitializationFailed;
         ulong commands = U64(bytes, 48);
         Read(task, commands, bytes[..8]);
-        ulong token = U64(bytes, 0);
+        if (!ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, U64(bytes, 0), out ulong token))
+            return InitializationFailed;
         if (!d.Commands.TryGetValue(token, out var command) || command.State != CommandState.Executable ||
             command.NativeRecording) return InitializationFailed;
 

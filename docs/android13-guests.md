@@ -47,7 +47,10 @@ validates native buffer allocation/binding, staging map/unmap, GPU fill/copy
 and synchronous readback. The [offscreen draw slice](direct-vulkan-draw.md)
 adds a real GPU triangle via a restricted graphics pipeline and documents
 the Android loader/HAL compatibility gap. It is not an Android Vulkan HAL
-or a complete driver; keep Venus for applications.
+or a complete driver; keep Venus for applications. A separate opt-in
+[generated HAL experiment](direct-vulkan-hal.md) now demonstrates actual
+stock Android loader instance and physical-device discovery; stock logical
+device creation remains blocked by the mandatory core device dispatch table.
 The subsequent [generated GLES core bridge](generated-gles-bridge.md)
 adds embedded IA-32 and AArch64 core libraries for Native and WebGPU
 ANGLE, preserving the existing platform adapters as the default.

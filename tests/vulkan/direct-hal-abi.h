@@ -46,4 +46,7 @@ _Static_assert(offsetof(struct hal_device, get) == 136, "LP64 get");
 #define PODISH_HAL_DEVICE_FD 144u
 #define PODISH_HAL_WRAPPER_FD 16u
 #define PODISH_HAL_MAGIC 0x01cdc0deu
+#define HAL_WRAPPER_WORDS(p) ((uint64_t*)(uintptr_t)(p))
+#define HAL_WRAPPER_FD(p) (*(int*)((unsigned char*)(uintptr_t)(p) + PODISH_HAL_WRAPPER_FD))
+#define HAL_DEVICE_FD(p) (*(int*)((unsigned char*)(uintptr_t)(p) + PODISH_HAL_DEVICE_FD))
 #endif

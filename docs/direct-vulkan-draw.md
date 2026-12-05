@@ -324,6 +324,7 @@ zero-copy driver memory, arbitrary SPIR-V, general asynchronous sync or
 performance improvement is claimed. The safe default remains Venus, and
 Wasm still uses WebGPU ANGLE.
 
-See [proposed HAL veneer and C#-owned guest dispatch wrappers](direct-vulkan-hal-design.md)
-for the next-stage engineering design. It is not implemented or selected by
-Android in this stage.
+See [HAL veneer and C#-owned guest dispatch wrappers](direct-vulkan-hal-design.md)
+for the design, and [stage 5 implementation/stock loader acceptance](direct-vulkan-hal.md)
+for current behavior. The experimental HAL is not selected by Android by default;
+stock logical-device creation remains blocked.

@@ -95,7 +95,29 @@ VULKAN = (
     ("vkCmdEndRenderPass", 60, 1, "borrow", "device"),
     ("vkCmdBindPipeline", 61, 3, "borrow", "device"),
     ("vkCmdDraw", 62, 5, "borrow", "device"),
+    ("vkGetPhysicalDeviceSparseImageFormatProperties", 63, 8, "borrow", "instance"),
+    ("vkEnumerateDeviceLayerProperties", 64, 3, "borrow", "instance"),
+    ("vkGetImageSparseMemoryRequirements", 65, 4, "borrow", "device"),
 )
+
+# First dispatchable parameter kind, used by the HAL host personality.
+# Global operations have no dispatchable first argument; all remaining
+# signatures route through a wrapper and are resolved by C#.
+def vulkan_dispatch_kind(entry):
+    name, _, _, lifetime, scope = entry
+    if lifetime in ("create", "temporary"):
+        return "None"
+    if name in ("vkDestroyInstance", "vkEnumeratePhysicalDevices"):
+        return "Instance"
+    if scope == "instance":
+        return "PhysicalDevice"
+    if name.startswith("vkQueue"):
+        return "Queue"
+    if name.startswith("vkCmd") or name in ("vkBeginCommandBuffer", "vkEndCommandBuffer", "vkResetCommandBuffer"):
+        return "CommandBuffer"
+    assert scope == "device"
+    return "Device"
+
 
 # Additive pointer-return operations. The legacy 135/266 copy-out commands
 # remain valid; map/unmap still use their existing GLES opcodes.

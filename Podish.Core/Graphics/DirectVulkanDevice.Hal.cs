@@ -27,7 +27,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         private ulong _next;
         private bool SameArea => !Owner.MemoryReleased && ReferenceEquals(Owner.Mem, Memory) &&
             ReferenceEquals(Memory.FindVmArea(Start), Area) && Area.Start == Start && Area.Length == Length && !Area.IsFileBacked;
-        internal bool Valid => SameArea && Area.DontFork;
+        internal bool Valid => SameArea && Area.DontFork && Area.Perms == (Protection.Read | Protection.Write) &&
+            (Area.Flags & (MapFlags.Private | MapFlags.Anonymous | MapFlags.Shared)) == (MapFlags.Private | MapFlags.Anonymous);
         internal bool Retired => Owner.MemoryReleased || !ReferenceEquals(Owner.Mem, Memory);
 
         internal ulong Allocate(FiberTask task, int size)
@@ -60,13 +61,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             _halArenas.Remove(owner); // old exec address space is gone
         }
-        // Bounded even if many guest processes open the HAL.
-        if (_halArenas.Count >= MaxHalArenas)
-        {
-            foreach (var pair in _halArenas.ToArray())
-                if (pair.Value.Retired) _halArenas.Remove(pair.Key);
-            if (_halArenas.Count >= MaxHalArenas) throw new OutOfMemoryException();
-        }
+        // Retire exited/exec-replaced address spaces before charging a new
+        // arena. A modified but still-live VMA is never replaced.
+        foreach (var pair in _halArenas.ToArray())
+            if (pair.Value.Retired) _halArenas.Remove(pair.Key);
+        if (_halArenas.Count >= MaxHalArenas) throw new OutOfMemoryException();
         var memory = owner.Mem;
         var area = memory.MapDeviceStaging(task.CPU, HalArenaBytes, "Vulkan guest dispatch wrappers");
         try
@@ -87,6 +86,62 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var arena in _halArenas.Values) arena.Release();
         _halArenas.Clear();
     }
+
+    private readonly record struct GuestWrapper(DirectVulkanDispatchKind Kind, ulong Token);
+
+    private static bool LiveDispatchable(Session s, DirectVulkanDispatchKind kind, ulong token)
+    {
+        if (s.Instance == 0 || token == 0) return false;
+        switch (kind)
+        {
+            case DirectVulkanDispatchKind.Instance: return token == s.Token;
+            case DirectVulkanDispatchKind.PhysicalDevice: return s.PhysicalTokens?.Contains(token) == true;
+            case DirectVulkanDispatchKind.Device: return s.Devices.ContainsKey(token);
+            case DirectVulkanDispatchKind.Queue:
+            case DirectVulkanDispatchKind.CommandBuffer:
+                foreach (var device in s.Devices.Values)
+                    if (kind == DirectVulkanDispatchKind.Queue ? device.QueueToken == token : device.Commands.ContainsKey(token))
+                        return true;
+                return false;
+            default: return false;
+        }
+    }
+
+    // Authoritative host map, not the guest-writable loader word, token or
+    // routing fd. Stale slots remain bounded by the monotonic arena quota;
+    // live object membership is checked on every resolution, including after
+    // device/pool destruction, fd release or failed creation rollback.
+    private static bool ResolveDispatchable(Session s, FiberTask task, DirectVulkanDispatchKind kind, ulong input, out ulong token)
+    {
+        token = input;
+        if (s.Mode != SessionMode.HalInstance) return s.Mode == SessionMode.Token;
+        if (s.Arena?.Valid != true || !ReferenceEquals(s.Owner, task.Process) ||
+            !s.Wrappers.TryGetValue(input, out var wrapper) || wrapper.Kind != kind ||
+            !LiveDispatchable(s, kind, wrapper.Token)) return false;
+        token = wrapper.Token;
+        return true;
+    }
+
+    private static ulong DispatchableOutput(Session s, FiberTask task, DirectVulkanDispatchKind kind, ulong token)
+    {
+        if (s.Mode != SessionMode.HalInstance) return token;
+        if (s.Arena?.Valid != true || !ReferenceEquals(s.Owner, task.Process) || !LiveDispatchable(s, kind, token))
+            throw new GuestTransferException(Errno.EFAULT);
+        if (s.WrapperAddresses.TryGetValue(token, out ulong existing)) return existing;
+        ulong address = s.Arena.Allocate(task, 32);
+        Span<byte> record = stackalloc byte[32]; record.Clear();
+        Put64(record, 0, 0x01cdc0de); // HWVULKAN_DISPATCH_MAGIC, loader owns first word afterwards
+        Put64(record, 8, token);     // diagnostic identity only, never trusted
+        Put32(record, DirectVulkanAbi.WrapperFdOffset, (uint)s.Token); // guest routing fd only
+        Write(task, address, record);
+        s.Wrappers.Add(address, new GuestWrapper(kind, token));
+        try { s.WrapperAddresses.Add(token, address); }
+        catch { s.Wrappers.Remove(address); throw; }
+        return address;
+    }
+
+    private static void WriteDispatchable(Session s, FiberTask task, ulong output, DirectVulkanDispatchKind kind, ulong token) =>
+        WriteToken(task, output, DispatchableOutput(s, task, kind, token));
 
     private int DispatchHal(Session s, FiberTask task, Span<ulong> f)
     {
@@ -123,10 +178,19 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (s.Mode is not (SessionMode.None or SessionMode.HalTemporary)) return InitializationFailed;
                 s.Mode = SessionMode.HalTemporary;
                 return Dispatch(s, task, f);
+            case (ulong)DirectVulkanOperation.CreateInstance:
+                if (s.Mode != SessionMode.None) return InitializationFailed;
+                s.Arena = ArenaFor(task);
+                s.Mode = SessionMode.HalInstance;
+                return Dispatch(s, task, f);
             default:
-                // Wrapper-aware Vulkan object dispatch is the next slice;
-                // never return a token to a HAL caller as a dispatch pointer.
-                return FeatureNotPresent;
+                var kind = DirectVulkanAbi.HalDispatchKind(f[0]);
+                if (kind == DirectVulkanDispatchKind.None || s.Mode != SessionMode.HalInstance ||
+                    !ResolveDispatchable(s, task, kind, f[1], out ulong token)) return InitializationFailed;
+                // Only the host snapshot is rewritten; guest frame still
+                // contains a guest address, never the native object address.
+                f[1] = token;
+                return Dispatch(s, task, f);
         }
     }
 }

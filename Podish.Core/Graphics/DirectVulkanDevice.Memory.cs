@@ -176,7 +176,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                     op == DirectVulkanOperation.FlushMappedMemoryRanges);
             case DirectVulkanOperation.GetDeviceQueue:
                 if ((uint)f[2] != d.QueueFamily || (uint)f[3] != 0) return InitializationFailed;
-                WriteToken(task, f[4], d.QueueToken);
+                WriteDispatchable(s, task, f[4], DirectVulkanDispatchKind.Queue, d.QueueToken);
                 return Success;
             case DirectVulkanOperation.DeviceWaitIdle:
                 return WaitDevice(d);

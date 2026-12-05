@@ -19,6 +19,7 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
     LOAD(vkCreateImage);
     LOAD(vkDestroyImage);
     LOAD(vkGetImageMemoryRequirements);
+    LOAD(vkGetImageSparseMemoryRequirements);
     LOAD(vkBindImageMemory);
     LOAD(vkMapMemory);
     LOAD(vkUnmapMemory);
@@ -69,6 +70,9 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
     CHECK(vkCreateImage(device, &ic, NULL, &image) == VK_SUCCESS && image);
     VkMemoryRequirements req = {0};
     vkGetImageMemoryRequirements(device, image, &req);
+    uint32_t sparseCount = 99;
+    vkGetImageSparseMemoryRequirements(device, image, &sparseCount, NULL);
+    CHECK(sparseCount == 0);
     CHECK(req.size && req.alignment && req.memoryTypeBits);
     int best = -1;
     for (uint32_t i = 0; i < mp->memoryTypeCount; ++i) {

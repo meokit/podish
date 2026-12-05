@@ -63,7 +63,12 @@ static int run_lifetime(struct hal_module* m, int check_owner) {
     CHECK(a->common.close(&a->common) != 0);
     *route_fd(a) = fd_a;
     uint64_t frame[8] = {PODISH_HAL_CLOSE, (uint64_t)(uintptr_t)a, 0, 0, 0, 0, 0, (uint64_t)fd_b};
-    CHECK(ioctl(fd_a, PODISH_HAL_REQUEST, frame) != 0); // incorrect descriptor in frame rejected
+    CHECK(ioctl(fd_a, PODISH_HAL_REQUEST, frame) != 0);
+    frame[0] = 10;
+    frame[1] = (uint64_t)(uintptr_t)&fd_b;
+    frame[7] = (uint64_t)fd_a;
+    CHECK(ioctl(fd_a, 0xc0405056u, frame) != 0); // token personality cannot use HAL control fd
+    frame[1] = (uint64_t)(uintptr_t)a;           // incorrect descriptor in frame rejected
     if (check_owner) {
         int child = fork();
         CHECK(child >= 0);

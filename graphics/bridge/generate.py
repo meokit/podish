@@ -8,7 +8,7 @@ from abi import (VULKAN, VULKAN_DEVICE, VULKAN_FRAME_WORDS,
                  VULKAN_EXTENDED_FRAME_WORDS, VULKAN_EXTENDED_REQUEST,
                  VULKAN_HAL_SONAME, VULKAN_HAL_REQUEST, VULKAN_HAL_EXTENDED_REQUEST,
                  VULKAN_HAL_OPEN, VULKAN_HAL_CLOSE, VULKAN_HAL_DEVICE_SIZE,
-                 VULKAN_HAL_FD_OFFSET, VULKAN_WRAPPER_FD_OFFSET)
+                 VULKAN_HAL_FD_OFFSET, VULKAN_WRAPPER_FD_OFFSET, vulkan_dispatch_kind)
 
 DEVICE = "/dev/" + VULKAN_DEVICE
 
@@ -114,10 +114,10 @@ def hal_open_close(c):
     c.adr(9, "HMI")
     c.emit(0xEB09001F)  # cmp x0,x9
     c.cond(1, "hal_open:invalid")
-    c.load(9, 0, base=1, wide=False)
-    c.mov(10, 0x00306b76)  # "vk0\0"
-    c.emit(0x6B0A013F)  # cmp w9,w10
-    c.cond(1, "hal_open:invalid")
+    for offset, expected in enumerate(b"vk0\0"):
+        c.emit(0x39400029 | (offset << 10))  # ldrb w9,[x1,#offset]
+        c.emit(0x7100013F | (expected << 10))  # cmp w9,#expected
+        c.cond(1, "hal_open:invalid")
     c.emit(0xD10143FF)  # sub sp,sp,#80
     for i in range(6):
         c.store(i if i < 3 else 31, 8*(i+1))
@@ -262,7 +262,12 @@ def main():
                   f"    internal const int WrapperFdOffset = {VULKAN_WRAPPER_FD_OFFSET};\n"
                   "    internal static bool UsesExtendedFrame(ulong operation) => operation is " +
                   " or ".join(str(op) for _, op, argc, *_ in VULKAN if argc > 6) + ";\n"
+                  "    internal static DirectVulkanDispatchKind HalDispatchKind(ulong operation) => operation switch\n    {\n" +
+                  "".join(f"        {op} => DirectVulkanDispatchKind.{vulkan_dispatch_kind(entry)},\n"
+                          for entry in VULKAN for op in (entry[1],) if vulkan_dispatch_kind(entry) != "None") +
+                  "        _ => DirectVulkanDispatchKind.None\n    };\n"
                   "}\n"
+                  "internal enum DirectVulkanDispatchKind : byte { None, Instance, PhysicalDevice, Device, Queue, CommandBuffer }\n"
                   "internal enum DirectVulkanOperation : ulong\n{\n" +
                   "".join(f"    {name[2:]} = {op},\n" for name, op, *_ in VULKAN) +
                   "}\n")

@@ -3,6 +3,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <vulkan/vulkan.h>
+#ifdef PODISH_VK_HAL_WRAPPERS
+#include "direct-hal-abi.h"
+extern int ioctl(int, unsigned long, ...);
+extern int mincore(void*, size_t, unsigned char*);
+#endif
 
 extern void* dlopen(const char*, int);
 extern void* dlsym(void*, const char*);
@@ -120,6 +125,9 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     VkInstance instance = NULL;
     CHECK(create(&ci, NULL, &instance) == VK_SUCCESS && instance);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(HAL_WRAPPER_WORDS(instance)[0] == PODISH_HAL_MAGIC);
+#endif
     INSTANCE(vkDestroyInstance);
     INSTANCE(vkEnumeratePhysicalDevices);
     INSTANCE(vkGetPhysicalDeviceProperties);
@@ -131,6 +139,9 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     VkPhysicalDevice physical = NULL;
     uint32_t count = 1;
     CHECK(vkEnumeratePhysicalDevices(instance, &count, &physical) >= VK_SUCCESS && count == 1 && physical);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(HAL_WRAPPER_WORDS(physical)[0] == PODISH_HAL_MAGIC);
+#endif
     VkPhysicalDeviceProperties props = {0};
     VkPhysicalDeviceMemoryProperties mp = {0};
     vkGetPhysicalDeviceProperties(physical, &props);
@@ -175,6 +186,9 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     features.robustBufferAccess = VK_FALSE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(HAL_WRAPPER_WORDS(device)[0] == PODISH_HAL_MAGIC);
+#endif
     PFN_vkGetDeviceProcAddr deviceGet = vkGetDeviceProcAddr;
 
     LOAD(vkDestroyDevice);
@@ -208,14 +222,33 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     CHECK(!queue);
     vkGetDeviceQueue(device, family, 0, &queue);
     CHECK(queue);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(HAL_WRAPPER_WORDS(queue)[0] == PODISH_HAL_MAGIC);
+    VkQueue again = NULL;
+    vkGetDeviceQueue(device, family, 0, &again);
+    CHECK(again == queue);
+    HAL_WRAPPER_WORDS(queue)[0] = (uintptr_t)get;
+    HAL_WRAPPER_WORDS(queue)[1] = 0;
+#endif
 
     // An inherited descriptor must not grant the child access to the parent's
     // native objects. Run before worker threads start; parent remains usable.
     if (seed == 0) {
+#ifdef PODISH_VK_HAL_WRAPPERS
+        int queueFd = HAL_WRAPPER_FD(queue);
+#endif
         int child = fork();
         CHECK(child >= 0);
-        if (child == 0)
+        if (child == 0) {
+#ifdef PODISH_VK_HAL_WRAPPERS
+            uint64_t frame[8] = {25, (uint64_t)(uintptr_t)queue, 0, 0, 0, 0, 0, (uint64_t)queueFd};
+            unsigned char vec = 0;
+            int missing = mincore((void*)((uintptr_t)queue & ~(uintptr_t)4095), 4096, &vec) != 0;
+            _exit(missing && ioctl(queueFd, PODISH_HAL_REQUEST, frame) != 0 ? 0 : 1);
+#else
             _exit(vkQueueWaitIdle(queue) == VK_SUCCESS ? 1 : 0);
+#endif
+        }
         int status = -1;
         CHECK(waitpid(child, &status, 0) == child && status == 0);
         CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
@@ -296,6 +329,16 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     CHECK(vkAllocateCommandBuffers(device, &cai, (VkCommandBuffer*)(uintptr_t)1) != VK_SUCCESS);
     CHECK(vkAllocateCommandBuffers(device, &cai, &command) == VK_SUCCESS && command);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(HAL_WRAPPER_WORDS(command)[0] == PODISH_HAL_MAGIC);
+    uint64_t diagnosticToken = HAL_WRAPPER_WORDS(command)[1];
+    HAL_WRAPPER_WORDS(command)[0] = (uintptr_t)get;
+    HAL_WRAPPER_WORDS(command)[1] = 0;
+    VkCommandBuffer wrong = (VkCommandBuffer)queue;
+    vkFreeCommandBuffers(device, pool, 1, &wrong); // wrong kind in nested guest array
+    VkCommandBuffer dup[2] = {command, command};
+    vkFreeCommandBuffers(device, pool, 2, dup); // duplicate wrapper cannot free real object
+#endif
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VkSubmitInfo submit = {
@@ -307,6 +350,13 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     CHECK(vkQueueSubmit((VkQueue)device, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
     submit.pCommandBuffers = (VkCommandBuffer*)(uintptr_t)1;
     CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
+#ifdef PODISH_VK_HAL_WRAPPERS
+    submit.pCommandBuffers = &wrong;
+    CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
+    VkCommandBuffer tokenNotWrapper = (VkCommandBuffer)(uintptr_t)diagnosticToken;
+    submit.pCommandBuffers = &tokenNotWrapper;
+    CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
+#endif
     submit.pCommandBuffers = &command;
     // The same Vulkan function pointer does not grant access to another
     // device's resources or command stream.
@@ -421,7 +471,11 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     if (seed == 4) {
         void* abandonedMap = NULL;
         CHECK(vkMapMemory(device, src.memory, 0, VK_WHOLE_SIZE, 0, &abandonedMap) == VK_SUCCESS && abandonedMap);
+#ifdef PODISH_VK_HAL_WRAPPERS
+        CHECK(close(HAL_WRAPPER_FD(instance)) == 0);
+#else
         CHECK(close((int)(uintptr_t)instance) == 0);
+#endif
         CHECK(vkQueueWaitIdle(queue) != VK_SUCCESS);
         line("PASS: SMP abandoned descriptor cleans live command pool, bound memory and mapping");
         return 0;
@@ -463,12 +517,23 @@ static void* worker_run(void* argument) {
 #endif
 
 int main(void) {
+#ifdef PODISH_VK_HAL_WRAPPERS
+    void* lib = dlopen("/run/podish-vulkan-direct/vulkan.podish-direct.so", 2);
+#else
     void* lib = dlopen("/run/podish-vulkan-direct/libvulkan-podish.so", 2);
+#endif
     if (!lib) {
         line(dlerror());
         return 1;
     }
+#ifdef PODISH_VK_HAL_WRAPPERS
+    struct hal_module* module = dlsym(lib, "HMI");
+    struct hal_device* hal = NULL;
+    CHECK(module && module->methods->open(module, "vk0", (struct hal_device_common**)&hal) == 0 && hal);
+    PFN_vkGetInstanceProcAddr get = hal->get;
+#else
     PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+#endif
     CHECK(get);
     CHECK(run_plane(get, 0) == 0);
     line("PASS: real Vulkan GPU copy 1024 bytes, GPU fill/copy 4096 bytes, mapped readback and lifetime checks");
@@ -485,6 +550,10 @@ int main(void) {
         CHECK(pthread_join(threads[i], &result) == 0 && !result);
     }
     line("PASS: 4 concurrent independent Vulkan GPU data-plane lifetimes");
+#endif
+#ifdef PODISH_VK_HAL_WRAPPERS
+    CHECK(hal->common.close(&hal->common) == 0);
+    line("PASS: HAL dispatch wrappers and nested command handles on real GPU data plane");
 #endif
     dlclose(lib);
     return 0;

@@ -36,6 +36,8 @@ class GeneratedElfTests(unittest.TestCase):
                 self.assertEqual(words[10], 0xF9002BEA)
                 self.assertEqual(words[11], 0xF9403FEA)  # caller stack arg 10
                 self.assertEqual(words[12], 0xF9002FEA)
+            elif argc == 8:
+                self.assertEqual(words[8:11], (0xF90027E7, 0xF9002BFF, 0xF9002FFF))
             elif argc == 7:
                 self.assertEqual(words[8:11], (0xF90027FF, 0xF9002BFF, 0xF9002FFF))
 

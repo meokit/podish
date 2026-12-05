@@ -140,6 +140,11 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return Success;
             case DirectVulkanOperation.BindImageMemory:
                 return d.Lost ? DeviceLost : BindImage(d, f[2], f[3], f[4]);
+            case DirectVulkanOperation.GetImageSparseMemoryRequirements:
+                // All accepted images are non-sparse (creation flags zero).
+                if (!d.Images.ContainsKey(f[2])) return InitializationFailed;
+                WriteCount(task, f[3], 0);
+                return Success;
             default:
                 return DispatchGraphics(s, d, task, f);
         }

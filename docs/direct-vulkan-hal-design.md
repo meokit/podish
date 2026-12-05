@@ -4,7 +4,10 @@ The current [direct Vulkan bridge](direct-vulkan-draw.md) is an explicit
 Bionic `dlopen` experiment. The stock Android 13 loader cannot use it merely
 by renaming its ELF. An incremental HAL design can keep all substantial
 state/translation in C# while retaining a very small generated guest ABI.
-No new HAL library or unsupported dispatch stubs are provided at this stage.
+The subsequent [stage 5 HAL implementation and acceptance](direct-vulkan-hal.md)
+records the realized module/wrapper path and the stock loader device-table
+blocker. This document preserves the original design proposal; no stub
+shortcut is used.
 
 ## Evidence from the Android 13 loader and guest Mesa
 
@@ -104,4 +107,5 @@ or expose native function pointers. Wrapper memory is only guest memory.
    sync-FD hooks with typed ownership, then surface/swapchain and HWC.
    Existing Venus default selection and fallback must remain until parity.
 
-This is a future design, not implemented ABI or compatibility commitment.
+This is the historical design proposal, not a compatibility commitment. See
+[stage 5 implementation](direct-vulkan-hal.md) for the implemented subset.

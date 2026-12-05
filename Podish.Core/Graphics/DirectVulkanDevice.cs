@@ -121,6 +121,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         internal SessionMode Mode;
         internal GuestArena? Arena;
         internal ulong HalDeviceAddress;
+        internal readonly Dictionary<ulong, GuestWrapper> Wrappers = [];
+        internal readonly Dictionary<ulong, ulong> WrapperAddresses = [];
         internal ulong Token;
         internal nint Instance;
         internal nint Destroy, Enumerate, Properties, Features, Memory, Queues, FormatProperties, ImageFormatProperties;
@@ -273,7 +275,10 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             }
             int result;
             try { result = hal ? DispatchHal(session, task, frame) : Dispatch(session, task, frame); }
-            catch (OutOfMemoryException) { result = OutOfHostMemory; }
+            catch (OutOfMemoryException)
+            {
+                result = hal && frame[0] == DirectVulkanAbi.HalOpen ? -(int)Errno.ENOMEM : OutOfHostMemory;
+            }
             frame[0] = unchecked((ulong)(long)result);
             Write(task, address, MemoryMarshal.AsBytes(frame[..1]));
             return 0;
@@ -346,7 +351,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         foreach (var candidate in s.Devices.Values)
         {
             if (candidate.QueueToken == f[1])
-                return Track(candidate, DispatchQueue(candidate, task, f));
+                return Track(candidate, DispatchQueue(s, candidate, task, f));
             if (candidate.Commands.TryGetValue(f[1], out var command))
                 return Track(candidate, DispatchCommand(candidate, command, task, f));
         }
@@ -374,6 +379,15 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             case DirectVulkanOperation.GetPhysicalDeviceQueueFamilyProperties: return Queues(s, task, physical, f[2], f[3]);
             case DirectVulkanOperation.CreateDevice:
                 return CreateLogicalDevice(s, task, physical, f[2], f[3], f[4]);
+            case DirectVulkanOperation.GetPhysicalDeviceSparseImageFormatProperties:
+                // Sparse binding/residency are never advertised by this
+                // bridge; every format query has an empty property list.
+                WriteCount(task, f[8], 0);
+                return Success;
+            case DirectVulkanOperation.EnumerateDeviceLayerProperties:
+                // The bridge has no driver layers.
+                WriteCount(task, f[2], 0);
+                return Success;
             case DirectVulkanOperation.EnumerateDeviceExtensionProperties:
                 if (f[2] != 0) return LayerNotPresent;
                 WriteCount(task, f[3], 0);
@@ -468,8 +482,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             return InitializationFailed;
         }
         s.Token = token;
-        BinaryPrimitives.WriteUInt64LittleEndian(bytes, token);
-        try { Write(task, output, bytes[..8]); }
+        try { WriteDispatchable(s, task, output, DirectVulkanDispatchKind.Instance, token); }
         catch { CloseLocked(s); throw; }
         return Success;
     }
@@ -504,7 +517,16 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         }
         uint written = Math.Min(ReadCount(task, countAddress), available);
         if (written != 0)
-            Write(task, output, MemoryMarshal.AsBytes(s.PhysicalTokens.AsSpan(0, (int)written)));
+        {
+            if (s.Mode == SessionMode.HalInstance)
+            {
+                Span<ulong> wrappers = stackalloc ulong[(int)written];
+                for (int i = 0; i < wrappers.Length; i++)
+                    wrappers[i] = DispatchableOutput(s, task, DirectVulkanDispatchKind.PhysicalDevice, s.PhysicalTokens[i]);
+                Write(task, output, MemoryMarshal.AsBytes(wrappers));
+            }
+            else Write(task, output, MemoryMarshal.AsBytes(s.PhysicalTokens.AsSpan(0, (int)written)));
+        }
         WriteCount(task, countAddress, written);
         return written < available ? Incomplete : Success;
     }
@@ -650,8 +672,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         try
         {
             s.Devices.Add(token, device);
-            BinaryPrimitives.WriteUInt64LittleEndian(bytes, token);
-            Write(task, output, bytes[..8]);
+            WriteDispatchable(s, task, output, DirectVulkanDispatchKind.Device, token);
         }
         catch { s.Devices.Remove(token); CloseDevice(device); throw; }
         return Success;
