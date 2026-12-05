@@ -152,6 +152,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         // All successful submissions complete before leaving the lifetime gate.
         // Command pools own the native command buffers: destroy before resources.
         CloseCommandPools(device);
+        CloseSyncObjects(device);
         CloseGraphics(device);
         CloseImages(device);
         foreach (var buffer in device.Buffers.Values)
@@ -661,7 +662,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             device.BufferRequirements = DeviceProc(s, handle, "vkGetBufferMemoryRequirements\0"u8);
             initialized = device.CreateBuffer != 0 && device.DestroyBuffer != 0 && device.BufferRequirements != 0 &&
                 InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) &&
-                InitializeCommands(s, device) && InitializeImages(s, device, physical) && InitializeGraphics(s, device);
+                InitializeCommands(s, device) && InitializeSync(s, device, U32(queues, (int)family * 24 + 8)) && InitializeImages(s, device, physical) && InitializeGraphics(s, device);
         }
         catch { CloseDevice(device); throw; }
         if (!initialized)

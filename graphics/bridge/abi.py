@@ -102,6 +102,23 @@ _VULKAN_POLICY = (
     ("vkGetPhysicalDeviceSparseImageFormatProperties", 63, "borrow", "instance"),
     ("vkEnumerateDeviceLayerProperties", 64, "borrow", "instance"),
     ("vkGetImageSparseMemoryRequirements", 65, "borrow", "device"),
+    ("vkCreateFence", 66, "borrow", "device"),
+    ("vkDestroyFence", 67, "borrow", "device"),
+    ("vkResetFences", 68, "borrow", "device"),
+    ("vkGetFenceStatus", 69, "borrow", "device"),
+    ("vkWaitForFences", 70, "borrow", "device"),
+    ("vkCreateSemaphore", 71, "borrow", "device"),
+    ("vkDestroySemaphore", 72, "borrow", "device"),
+    ("vkCreateEvent", 73, "borrow", "device"),
+    ("vkDestroyEvent", 74, "borrow", "device"),
+    ("vkGetEventStatus", 75, "borrow", "device"),
+    ("vkSetEvent", 76, "borrow", "device"),
+    ("vkResetEvent", 77, "borrow", "device"),
+    ("vkCreateQueryPool", 78, "borrow", "device"),
+    ("vkDestroyQueryPool", 79, "borrow", "device"),
+    ("vkGetQueryPoolResults", 80, "borrow", "device"),
+    ("vkCmdResetQueryPool", 81, "borrow", "device"),
+    ("vkCmdWriteTimestamp", 82, "borrow", "device"),
 )
 
 # Current thunk supports integer/pointer AAPCS64 arguments only. Refuse to

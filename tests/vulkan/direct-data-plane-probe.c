@@ -119,6 +119,10 @@ static VkMappedMemoryRange whole_range(const struct resource* r) {
 #include "direct-image-probe.h"
 #endif
 
+#ifdef PODISH_VK_SYNC
+#include "direct-sync-probe.h"
+#endif
+
 static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
     CHECK(create);
@@ -371,7 +375,6 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     CHECK(vkCreateBuffer(otherDevice, &otherBci, NULL, &otherBuffer) == VK_SUCCESS && otherBuffer);
     CHECK(vkBindBufferMemory(otherDevice, otherBuffer, src.memory, 0) != VK_SUCCESS);
     vkDestroyBuffer(otherDevice, otherBuffer, NULL);
-    vkDestroyDevice(otherDevice, NULL);
     CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
     CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
     if (!dstCoherent)
@@ -390,6 +393,17 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
         unsigned char expected = (i >= 512 && i < 1536) ? source[i - 512 + 128] : 0xee;
         CHECK(dest[i] == expected);
     }
+
+#ifdef PODISH_VK_SYNC
+    CHECK(run_sync(deviceGet, device, otherDevice, queue, command, dst.buffer, qp[family].timestampValidBits,
+                   seed == 4) == 0);
+    if (!dstCoherent)
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &dstRange) == VK_SUCCESS);
+    for (unsigned i = 0; i < Bytes / 4; ++i)
+        CHECK(((uint32_t*)dest)[i] == 0x17283940);
+    line("PASS: fenced GPU fill and semaphore-ordered readback (4096 bytes)");
+#endif
+    vkDestroyDevice(otherDevice, NULL);
 
     // The source of the second copy is an allocation never mapped by this guest.
     // A CPU upload path cannot produce the expected GPU fill contents.

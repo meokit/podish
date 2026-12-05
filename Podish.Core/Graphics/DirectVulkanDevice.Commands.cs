@@ -58,8 +58,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     private struct SubmitInfo
     {
         [FieldOffset(0)] public uint SType;
+        [FieldOffset(16)] public uint WaitCount;
+        [FieldOffset(24)] public ulong* WaitSemaphores;
+        [FieldOffset(32)] public uint* WaitStages;
         [FieldOffset(40)] public uint Count;
         [FieldOffset(48)] public nint* Commands;
+        [FieldOffset(56)] public uint SignalCount;
+        [FieldOffset(64)] public ulong* SignalSemaphores;
     }
 
     private sealed class CommandPool(ulong handle, uint flags)
@@ -79,6 +84,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         internal readonly nint Handle = handle;
         internal readonly ulong PoolToken = poolToken;
+        internal readonly List<QueryAction> QueryActions = new(MaxQueryActions);
         internal readonly List<Transfer> Transfers = new(MaxTransfers);
         internal readonly List<ImageUse> UsedImages = new(MaxImages);
         internal int ImageOperations;
@@ -141,7 +147,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.FreeCommandBuffers:
                 return FreeCommands(s, d, task, f[2], (uint)f[3], f[4]);
             default:
-                return DispatchImages(s, d, task, f);
+                return op is >= DirectVulkanOperation.CreateFence and <= DirectVulkanOperation.GetQueryPoolResults
+                    ? DispatchSync(s, d, task, f) : DispatchImages(s, d, task, f);
         }
     }
 
@@ -201,6 +208,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static void ClearCommand(CommandBuffer command)
     {
         command.Transfers.Clear();
+        command.QueryActions.Clear();
         command.UsedImages.Clear();
         command.ImageOperations = 0;
         command.UsedGraphics.Clear();
@@ -278,7 +286,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int DispatchCommand(Device d, CommandBuffer command, FiberTask task, ReadOnlySpan<ulong> f)
     {
-        if (d.Lost) return DeviceLost;
+        if (d.Lost || d.Pending) return DeviceLost;
         switch ((DirectVulkanOperation)f[0])
         {
             case DirectVulkanOperation.BeginCommandBuffer:
@@ -287,6 +295,9 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return End(d, command);
             case DirectVulkanOperation.ResetCommandBuffer:
                 return ResetCommand(d, command, (uint)f[2]);
+            case DirectVulkanOperation.CmdResetQueryPool:
+            case DirectVulkanOperation.CmdWriteTimestamp:
+                return RecordQuery(d, command, f);
             case DirectVulkanOperation.CmdFillBuffer:
                 return RecordFill(d, command, f[2], f[3], f[4], (uint)f[5]);
             case DirectVulkanOperation.CmdCopyBuffer:
@@ -315,6 +326,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         var ci = new CommandBeginInfo { SType = 42, Flags = flags };
         int rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(command.Handle, &ci);
         command.Transfers.Clear();
+        command.QueryActions.Clear();
         command.UsedImages.Clear();
         command.ImageOperations = 0;
         command.UsedGraphics.Clear();
@@ -438,7 +450,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return (DirectVulkanOperation)f[0] switch
         {
             DirectVulkanOperation.QueueWaitIdle => WaitQueue(d),
-            DirectVulkanOperation.QueueSubmit => d.Lost ? DeviceLost : Submit(s, d, task, (uint)f[2], f[3], f[4]),
+            DirectVulkanOperation.QueueSubmit => d.Lost || d.Pending ? DeviceLost : Submit(s, d, task, (uint)f[2], f[3], f[4]),
             _ => InitializationFailed
         };
     }
@@ -473,11 +485,39 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int Submit(Session s, Device d, FiberTask task, uint count, ulong address, ulong fence)
     {
-        if (count != 1 || fence != 0 || !SupportsTransfer(d)) return InitializationFailed;
+        if (count != 1 || !SupportsTransfer(d)) return InitializationFailed;
+        ulong nativeFence = 0;
+        if (fence != 0)
+        {
+            if (!TrySync(d, fence, SyncKind.Fence, out var obj)) return InitializationFailed;
+            int status = ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, obj.Handle);
+            if (status != NotReady) return status == Success ? InitializationFailed : status;
+            nativeFence = obj.Handle;
+        }
         Span<byte> bytes = stackalloc byte[72];
         Read(task, address, bytes);
-        if (U32(bytes, 0) != 4 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 ||
-            U32(bytes, 40) != 1 || U32(bytes, 56) != 0) return InitializationFailed;
+        if (U32(bytes, 0) != 4 || U64(bytes, 8) != 0 || U32(bytes, 40) != 1)
+            return InitializationFailed;
+        uint waitCount = U32(bytes, 16), signalCount = U32(bytes, 56);
+        ulong* waitHandles = stackalloc ulong[MaxSyncBatch], signalHandles = stackalloc ulong[MaxSyncBatch];
+        uint* waitStages = stackalloc uint[MaxSyncBatch];
+        Span<ulong> waitTokens = stackalloc ulong[MaxSyncBatch], signalTokens = stackalloc ulong[MaxSyncBatch];
+        if (!TranslateSyncArray(d, task, U64(bytes, 24), waitCount, SyncKind.Semaphore,
+                waitTokens, new Span<ulong>(waitHandles, MaxSyncBatch)) ||
+            !TranslateSyncArray(d, task, U64(bytes, 64), signalCount, SyncKind.Semaphore,
+                signalTokens, new Span<ulong>(signalHandles, MaxSyncBatch)))
+            return InitializationFailed;
+        if (waitCount != 0)
+            Read(task, U64(bytes, 32), MemoryMarshal.AsBytes(new Span<uint>(waitStages, (int)waitCount)));
+        // Only completed earlier signals can be consumed. Otherwise a host
+        // queue wait would deadlock under the single synchronous owner gate.
+        for (int i = 0; i < waitCount; i++)
+            if (!d.SyncObjects[waitTokens[i]].Signaled || waitStages[i] == 0 ||
+                (waitStages[i] & ~(1u | TransferStage | 0x10000u)) != 0)
+                return InitializationFailed;
+        for (int i = 0; i < signalCount; i++)
+            if (d.SyncObjects[signalTokens[i]].Signaled || waitTokens[..(int)waitCount].Contains(signalTokens[i]))
+                return InitializationFailed;
         ulong commands = U64(bytes, 48);
         Read(task, commands, bytes[..8]);
         if (!ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, U64(bytes, 0), out ulong token))
@@ -485,6 +525,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!d.Commands.TryGetValue(token, out var command) || command.State != CommandState.Executable ||
             command.NativeRecording) return InitializationFailed;
 
+        if (!ValidateQueryActions(d, command)) return Poison(command);
         foreach (ulong graphicsToken in command.UsedGraphics)
             if (!d.Graphics.ContainsKey(graphicsToken)) return Poison(command);
         foreach (var use in command.UsedImages)
@@ -514,9 +555,14 @@ internal sealed unsafe partial class DirectVulkanDevice
                 Upload(task, mapping, offset, length);
 
         nint native = command.Handle;
-        var submit = new SubmitInfo { SType = 4, Count = 1, Commands = &native };
+        var submit = new SubmitInfo
+        {
+            SType = 4, Count = 1, Commands = &native,
+            WaitCount = waitCount, WaitSemaphores = waitHandles, WaitStages = waitStages,
+            SignalCount = signalCount, SignalSemaphores = signalHandles
+        };
         int rc = ((delegate* unmanaged<nint, uint, SubmitInfo*, ulong, int>)d.QueueSubmit)
-            (d.Queue, 1, &submit, 0);
+            (d.Queue, 1, &submit, nativeFence);
         if (rc != Success) return rc;
         // Synchronous subset: immediately wait on the real GPU queue.
         d.Pending = true;
@@ -529,6 +575,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             return rc;
         }
 
+        foreach (ulong semaphore in waitTokens[..(int)waitCount]) d.SyncObjects[semaphore].Signaled = false;
+        foreach (ulong semaphore in signalTokens[..(int)signalCount]) d.SyncObjects[semaphore].Signaled = true;
+        CommitQueryActions(d, command);
         foreach (var use in command.UsedImages)
         {
             var image = d.Images[use.Token];
