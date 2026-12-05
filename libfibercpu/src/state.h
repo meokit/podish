@@ -11,6 +11,7 @@
 #include "i386/decoder.h"  // For BasicBlock definition
 #include "logger.h"
 #include "mem/mmu.h"
+#include "syscall_frame.h"
 
 namespace fiberish {
 
@@ -47,6 +48,7 @@ struct HandlerNGramHash {
 using FaultHandler = int (*)(EmuState* state, uint32_t addr, int is_write, void* userdata);
 using MemHook = void (*)(EmuState* state, uint32_t addr, uint32_t size, int is_write, uint64_t val, void* userdata);
 using InterruptHandler = int (*)(EmuState* state, uint32_t vector, void* userdata);
+using SyscallFrameHandler = int (*)(EmuState* state, X86_SyscallFrame* frame, void* userdata);
 
 struct alignas(16) PendingMemoryAccess {
     std::array<std::byte, 16> data;
@@ -119,6 +121,8 @@ struct EmuState {
 
     InterruptHandler interrupt_handlers[256] = {nullptr};
     void* interrupt_userdata[256] = {nullptr};
+    SyscallFrameHandler syscall_frame_handler = nullptr;
+    void* syscall_frame_userdata = nullptr;
 
     LogCallback log_callback = nullptr;
     void* log_userdata = nullptr;

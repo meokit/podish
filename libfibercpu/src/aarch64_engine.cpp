@@ -493,7 +493,20 @@ static int RunArmEngineImpl(EmuState& engine, uint64_t end_pc, uint64_t budget, 
         switch (result.reason) {
             case aarch64::Stop::Syscall:
                 cpu.ClearExclusive();
-                if (!engine.hooks.on_interrupt(&engine, 0x80)) engine.status = EmuStatus::Fault;
+                if (engine.syscall_frame_handler) {
+                    X86_SyscallFrame frame{};
+                    frame.pc_after = cpu.pc;
+                    std::copy_n(cpu.x.begin(), 6, frame.arguments);
+                    frame.number = static_cast<uint32_t>(cpu.x[8]);
+                    const bool handled =
+                        engine.syscall_frame_handler(&engine, &frame, engine.syscall_frame_userdata) != 0;
+                    if (!handled)
+                        engine.status = EmuStatus::Fault;
+                    else if (frame.flags & X86_SYSCALL_RESULT_VALID)
+                        cpu.x[0] = frame.result;
+                } else if (!engine.hooks.on_interrupt(&engine, 0x80)) {
+                    engine.status = EmuStatus::Fault;
+                }
                 break;
             case aarch64::Stop::Budget:
                 break;

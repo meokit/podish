@@ -113,11 +113,10 @@ public partial class FiberTask
 
         CPU.PageFaultResolver = HandlePageFault;
 
-#if FIBER_AARCH64_SMP
         CPU.InstallTaskInterruptHandler(HandleInterrupt);
+#if FIBER_AARCH64_SMP
         CPU.InstallTaskFaultHandler(HandleNativeFault);
 #else
-        CPU.InterruptHandler = HandleInterrupt;
         CPU.ExtendedFaultHandler = HandleNativeFault;
 #endif
     }
@@ -650,6 +649,12 @@ public partial class FiberTask
         {
             Interlocked.Decrement(ref _pageFaultDepth);
         }
+    }
+
+    internal unsafe bool HandleSyscallFrame(Engine engine, X86Native.SyscallFrame* frame)
+    {
+        FiberTaskLog.HandleInterruptVector(Logger, 0x80);
+        return Process.Syscalls.HandleSyscallFrame(engine, frame);
     }
 
     private bool HandleInterrupt(Engine engine, uint vector)

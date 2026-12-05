@@ -17,15 +17,8 @@ public partial class Engine
     private bool _completedParallelSyscall;
     private GuestService _deferredGuestService;
     private uint _deferredInterruptVector;
-    private Func<Engine, uint, bool>? _taskInterruptHandler;
     private Func<Engine, ulong, NativeFaultAccess, bool>? _taskFaultHandler;
     private VMAManager.PreparedDemandZeroPage? _preparedDemandZeroPage;
-
-    internal void InstallTaskInterruptHandler(Func<Engine, uint, bool> handler)
-    {
-        _taskInterruptHandler = handler;
-        InterruptHandler = handler;
-    }
 
     internal void InstallTaskFaultHandler(Func<Engine, ulong, NativeFaultAccess, bool> handler)
     {

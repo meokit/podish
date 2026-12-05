@@ -6,6 +6,8 @@ using Fiberish.Diagnostics;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.VFS;
+using Fiberish.X86.Native;
+
 using Microsoft.Extensions.Logging;
 
 #if FIBER_GUEST_I386 && FIBER_GUEST_AARCH64
@@ -1479,7 +1481,43 @@ public partial class SyscallManager
 
     internal void HandlePtraceDeferredSyscall(FiberTask task) => HandleSyscall(task.CPU, deferred: true);
 
-    private bool HandleSyscall(Engine engine, bool deferred)
+    private unsafe bool HandleSyscall(Engine engine, bool deferred) =>
+        HandleSyscall(engine, deferred, null, 0, 0);
+
+    // Only operations whose ordinary completion writes a result register may
+    // consume an input frame. The same dispatcher and completion logic run for
+    // both ABIs; ptrace and tracing retain the legacy path. An ioctl which
+    // suspends has already dispatched and must not be retried.
+    internal unsafe bool HandleSyscallFrame(Engine engine, X86Native.SyscallFrame* frame)
+    {
+        if (frame == null || Strace ||
+            engine.Owner is not FiberTask { Ptrace: null, IsRetiring: false, Exited: false, PendingSyscall: null })
+            return HandleSyscall(engine, deferred: false);
+
+        var (operation, sizes) = engine.IsAArch64 ? DecodeAArch64Syscall(frame->Number) : (frame->Number, 0u);
+        if (operation is not (X86SyscallNumbers.getpid or X86SyscallNumbers.getppid or X86SyscallNumbers.gettid or
+            X86SyscallNumbers.ioctl or X86SyscallNumbers.clock_gettime or X86SyscallNumbers.clock_gettime64 or
+            X86SyscallNumbers.clock_getres or X86SyscallNumbers.clock_getres_time64 or X86SyscallNumbers.gettimeofday))
+            return HandleSyscall(engine, deferred: false);
+
+        return HandleSyscall(engine, deferred: false, frame, operation, sizes);
+    }
+
+    private static unsafe void StoreSyscallResult(Engine engine, FiberTask? task, X86Native.SyscallFrame* frame, long value)
+    {
+        // A tracer needs the architectural result before reporting its stop.
+        // If one attached during dispatch, preserve the ordinary result store.
+        if (frame != null && task?.Ptrace == null)
+        {
+            frame->Result = unchecked((ulong)value);
+            frame->Flags |= X86Native.SyscallFrame.ResultValid;
+        }
+        else
+            engine.SetSyscallResult(value);
+    }
+
+    private unsafe bool HandleSyscall(Engine engine, bool deferred, X86Native.SyscallFrame* frame, uint frameOperation,
+        uint frameSizes)
     {
         var previous = engine.CurrentSyscallManager;
         engine.CurrentSyscallManager = this;
@@ -1495,11 +1533,22 @@ public partial class SyscallManager
             // The CPU has advanced past the syscall instruction.
             var isAArch64 = engine.IsAArch64;
             if (fiberTask != null && !deferred)
-                fiberTask.SyscallEip = engine.InstructionPointer - (isAArch64 ? 4u : 2u);
+                fiberTask.SyscallEip = (frame != null ? frame->PcAfter : engine.InstructionPointer) - (isAArch64 ? 4u : 2u);
 
             SyscallCpu cpu = engine;
-            Span<ulong> args = stackalloc ulong[6];
-            var number = cpu.ReadSyscall(args);
+            Span<ulong> registerArguments = stackalloc ulong[6];
+            uint number;
+            ReadOnlySpan<ulong> args;
+            if (frame != null)
+            {
+                number = frame->Number;
+                args = new ReadOnlySpan<ulong>(frame->Arguments, 6);
+            }
+            else
+            {
+                number = cpu.ReadSyscall(registerArguments);
+                args = registerArguments;
+            }
             if (deferred)
             {
                 number = fiberTask!.PtraceSyscallNumber;
@@ -1523,9 +1572,9 @@ public partial class SyscallManager
                 }
             }
             if (fiberTask?.Ptrace != null) fiberTask.PtraceSyscallArg0 = args[0];
-            var (operation, sizes) = isAArch64
-                ? DecodeAArch64Syscall(number)
-                : (number, 0u);
+            var (operation, sizes) = frame != null
+                ? (frameOperation, frameSizes)
+                : isAArch64 ? DecodeAArch64Syscall(number) : (number, 0u);
 
             var a1 = (uint)args[0];
             var a2 = (uint)args[1];
@@ -1614,7 +1663,7 @@ public partial class SyscallManager
             {
                 var ret = wideResult ?? completedRet;
                 var isSigReturn = operation is X86SyscallNumbers.rt_sigreturn or X86SyscallNumbers.sigreturn;
-                if (!isSigReturn || (isAArch64 && ret < 0)) engine.SetSyscallResult(ret);
+                if (!isSigReturn || (isAArch64 && ret < 0)) StoreSyscallResult(engine, fiberTask, frame, ret);
                 if (Strace)
                     SyscallTracer.TraceExit(Logger, this, tid, operation, ret, a1, a2, a3);
             }
@@ -1647,7 +1696,7 @@ public partial class SyscallManager
 
             void Complete(int result)
             {
-                engine.SetSyscallResult(result);
+                StoreSyscallResult(engine, fiberTask, frame, result);
                 if (Strace)
                     SyscallTracer.TraceExit(Logger, this, tid, operation, result, a1, a2, a3);
             }

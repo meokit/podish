@@ -2,10 +2,10 @@
 
 This investigation used the Android branch with .NET SDK
 `12.0.100-alpha.1.26604.107`, CoreCLR browser ReadyToRun, and an AArch64-only
-native library. The ABI experiments are synthetic; they do not implement a new
-syscall path yet.
+native library. The original ABI experiments below are synthetic; production
+implementation and whole-guest results appear later.
 
-## Current boundary
+## Original boundary
 
 On the serial CPU path `Engine.OnNativeInterrupt` invokes
 `SyscallManager.HandleSyscall`. For a normal AArch64 `getpid`, the managed
@@ -81,7 +81,56 @@ use five alternating runs of the same R2R build settings. The Vulkan-device
 query exercises the actual `/dev/podish-vulkan` fd, ioctl and four-byte output,
 not Vulkan command execution or GPU throughput. All fixture checks passed;
 166 targeted Binder/socket/ptrace/wait/AArch64 tests passed in the prototype.
-It has not been merged or made the production ABI.
+The production immediate dispatcher shares identity results with the generic
+handlers and preserves the already-dispatched pending ioctl.
+
+## Production syscall frame
+
+The optional internal `X86_SyscallFrame` ABI is 72 bytes on both native and
+wasm32: guest PC after the syscall, six 64-bit arguments, 64-bit result, 32-bit
+number, and 32-bit flags. The frame is native-stack-owned and only valid for
+the duration of the callback. Serial task-owned callbacks use the frame for
+identity, ioctl, and clock queries. Trace, ptrace, other syscalls, and SMP
+callbacks retain the existing dispatcher; device calls that suspend do not set
+the result-valid flag and resume through the ordinary managed completion path.
+Native writes the result register only when that flag is set, truncating to
+32 bits on i386. The legacy 0x80 native hook registration replaces the frame
+hook, and custom managed interrupt handlers retain the original behavior.
+
+For comparisons, set `FIBERISH_DISABLE_SYSCALL_FRAME=1` to avoid registering the
+frame hook (default is enabled in serial builds), or
+`FIBERISH_DISABLE_IMMEDIATE_SYSCALLS=1` to disable the managed immediate
+selection separately. Neither switch changes syscall semantics.
+
+Same-binary A/B with only the frame hook toggled, five alternating runs per
+configuration, .NET 12 Native managed JIT (tiered compilation disabled) and
+same 1.5m native guest-specific artifact. JIT columns use
+`JitMode=exact,JitHotThreshold=32`; off columns use the interpreter.
+
+| Workload | AArch64 off old → frame (ms) | AArch64 exact | i386 off | i386 exact |
+| --- | ---: | ---: | ---: | ---: |
+| getpid, 1M | 210.228 → 184.863 | 95.168 → 75.884 | 149.653 → 119.387 | 155.767 → 124.557 |
+| Pipe FIONREAD, 500K | 201.838 → 192.712 | 105.961 → 93.965 | 190.340 → 168.379 | 198.773 → 182.762 |
+| clock, 500K | 143.558 → 139.833 | 90.746 → 81.408 | 116.815 → 107.956 | 115.264 → 109.944 |
+| futex wake, 500K (control) | 163.082 → 158.058 | 99.705 → 101.554 | 135.092 → 137.646 | 136.731 → 131.278 |
+| mmap/touch/munmap, 100K (control) | 258.472 → 258.208 | 252.250 → 257.885 | 414.583 → 404.230 | 395.292 → 396.578 |
+
+Chromium CoreCLR R2R, AArch64 interpreter guest through NodeExports:
+
+| Workload | Old ms | Frame ms |
+| --- | ---: | ---: |
+| getpid, 500K | 301.210 | 294.260 |
+| FIONREAD, 200K | 282.935 | 279.200 |
+| clock, 200K | 175.240 | 168.755 |
+| futex wake, 200K | 170.655 | 165.845 |
+| mmap/touch/munmap, 50K | 414.970 | 411.355 |
+
+The same Native AArch64 artifact negotiated and checked version 1 on the actual
+Apple-rendered `/dev/podish-vulkan` endpoint 300,000 times, 62.873 → 55.671 ms
+(five alternating runs). These are syscall-level microbenchmarks, not Android
+frame rates or Vulkan command throughput. The control differences are small
+relative to run-to-run variation; no semantic changes or broad JIT speedup are
+implied.
 
 ### IOCTL forwarding architecture
 
