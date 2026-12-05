@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "defaults": {
+    "version": 1,
+    "name": "Pocket 13",
+    "imagePath": "/android/image.json",
+    "memoryMiB": 1536,
+    "orientation": "landscape",
+    "fps": 30
+  },
+  "browser": {
+    "memoryMiB": [1024, 1536, 2048],
+    "orientations": {
+      "landscape": { "width": 540, "height": 320 },
+      "portrait": { "width": 320, "height": 540 }
+    },
+    "fps": [15, 30],
+    "dpi": 120,
+    "vcpus": 1,
+    "cpuOptions": ["JitMode=exact", "BlockCacheSize=8m"],
+    "renderer": "software",
+    "androidVersion": 13,
+    "architecture": "arm64",
+    "storage": "temporary",
+    "network": "browser-host"
+  }
+}
