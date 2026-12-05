@@ -140,8 +140,18 @@ static int stock_native_draw(void* loader, VkDevice device, VkQueue queue, VkCom
         vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(cmd);
     CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+#ifdef PODISH_VK_STOCK_SYNC2_PRESENT
+    LOAD(vkGetDeviceProcAddr);
+    PFN_vkQueueSubmit2KHR submit2 = (PFN_vkQueueSubmit2KHR)vkGetDeviceProcAddr(device, "vkQueueSubmit2KHR");
+    CHECK(submit2);
+    VkCommandBufferSubmitInfo command = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd};
+    VkSubmitInfo2 submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &command};
+    CHECK(submit2(queue, 1, &submit, 0) == VK_SUCCESS);
+#else
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
     CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+#endif
     CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
     vkDestroyPipeline(device, pipeline, NULL);

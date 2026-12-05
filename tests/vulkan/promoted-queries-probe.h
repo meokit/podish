@@ -10,10 +10,12 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     QUERY(vkGetPhysicalDeviceFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceImageFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceSparseImageFormatProperties2KHR);
-    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceSynchronization2Features sync2 = {.sType =
+                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
     features.features.geometryShader = VK_TRUE;
     vkGetPhysicalDeviceFeatures2KHR(physical, &features);
-    CHECK(!features.features.geometryShader && !features.features.sparseBinding);
+    CHECK(!features.features.geometryShader && !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE);
     VkPhysicalDeviceMaintenance3Properties maintenance = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
     VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,

@@ -7,6 +7,10 @@ if [[ $# != 4 ]]; then
     exit 2
 fi
 cli=$1 android=$2 driver=$3 headers=$4
+if [[ ${PODISH_VK_STOCK_SYNC2_PRESENT:-0} == 1 && ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} != 1 ]]; then
+    echo 'Sync2 presentation needs the actual native buffer profile.' >&2
+    exit 2
+fi
 if [[ ${PODISH_VK_STOCK_PROMOTED:-0} == 1 && ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} == 1 ]]; then
     echo 'Run the promoted and native-buffer probes separately.' >&2
     exit 2
@@ -74,6 +78,7 @@ _start:
     svc #0
 ASM
 extra=()
+if [[ ${PODISH_VK_STOCK_SYNC2_PRESENT:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_SYNC2_PRESENT); fi
 if [[ ${PODISH_VK_STOCK_PROMOTED:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_PROMOTED); fi
 extra_sources=()
 extra_libs=()

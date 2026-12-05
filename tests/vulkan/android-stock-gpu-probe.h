@@ -3,6 +3,9 @@
 #ifdef PODISH_VK_STOCK_DRAW
 #include "android-stock-draw-probe.h"
 #endif
+#ifdef PODISH_VK_STOCK_PROMOTED
+#include "sync2-probe.h"
+#endif
 static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, uint32_t family, int instanceFd) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetDeviceProcAddr);
@@ -52,6 +55,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     EXT(vkCmdCopyImageToBuffer2KHR);
     EXT(vkCmdBlitImage2KHR);
     EXT(vkCmdResolveImage2KHR);
+    EXT(vkCmdPipelineBarrier2KHR);
     EXT(vkGetDescriptorSetLayoutSupportKHR);
     LOAD(vkCreateDescriptorSetLayout);
     LOAD(vkDestroyDescriptorSetLayout);
@@ -221,8 +225,20 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
                                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                  .image = image,
                                  .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
-                         &ibar);
+    VkImageMemoryBarrier2 imageBarrier2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                           .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+                                           .dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                                           .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                           .oldLayout = ibar.oldLayout,
+                                           .newLayout = ibar.newLayout,
+                                           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                           .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                           .image = image,
+                                           .subresourceRange = ibar.subresourceRange};
+    VkDependencyInfo dependency2 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                    .imageMemoryBarrierCount = 1,
+                                    .pImageMemoryBarriers = &imageBarrier2};
+    vkCmdPipelineBarrier2KHR(cmd, &dependency2);
     VkClearColorValue red = {.float32 = {1, 0, 0, 1}};
     vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1, &ibar.subresourceRange);
     ibar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -448,6 +464,9 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     vkFreeCommandBuffers(device, pool, 1, &cmd);
 #ifdef PODISH_VK_STOCK_DRAW
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1]) == 0);
+#endif
+#ifdef PODISH_VK_STOCK_PROMOTED
+    CHECK(sync2_probe(loader, device, queue, pool, buffers, memory[1], flags[1]) == 0);
 #endif
     vkDestroyCommandPool(device, pool, NULL);
     for (unsigned i = 0; i < 2; ++i) {

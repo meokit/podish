@@ -66,12 +66,13 @@ static int run_promoted(void) {
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &priority};
     const char* exts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",   "VK_KHR_map_memory2",
-                          "VK_KHR_driver_properties",        "VK_KHR_copy_commands2", "VK_KHR_maintenance3"};
+                          "VK_KHR_driver_properties",        "VK_KHR_copy_commands2", "VK_KHR_maintenance3",
+                          "VK_KHR_synchronization2"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 6,
+                              .enabledExtensionCount = 7,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
@@ -80,7 +81,27 @@ static int run_promoted(void) {
     features.features.geometryShader = VK_FALSE;
     features.pNext = &features;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    features.pNext = NULL;
+    VkPhysicalDeviceSynchronization2Features sync2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .synchronization2 = VK_TRUE};
+    features.pNext = &sync2;
+    dci.enabledExtensionCount = 6;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    dci.enabledExtensionCount = 7;
+    sync2.synchronization2 = 2;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    // An extension can be enabled without enabling its optional device bit.
+    // The thunk is resolvable, but no native sync2 call may run in that device.
+    sync2.synchronization2 = VK_FALSE;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
+    PFN_vkGetDeviceQueue getQueue = (PFN_vkGetDeviceQueue)vkGetDeviceProcAddr(device, "vkGetDeviceQueue");
+    PFN_vkQueueSubmit2KHR submit2 = (PFN_vkQueueSubmit2KHR)vkGetDeviceProcAddr(device, "vkQueueSubmit2KHR");
+    VkQueue disabledQueue = NULL;
+    CHECK(getQueue && submit2);
+    getQueue(device, 0, 0, &disabledQueue);
+    CHECK(disabledQueue && submit2(disabledQueue, 0, NULL, VK_NULL_HANDLE) == VK_ERROR_FEATURE_NOT_PRESENT);
+    vkDestroyDevice(device, NULL);
+    device = NULL;
+    sync2.synchronization2 = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
     CHECK(stock_gpu(loader, physical, device, 0, -1) == 0);

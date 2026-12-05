@@ -134,19 +134,54 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                     .image = image,
                                     .subresourceRange = range};
+#ifdef PODISH_VK_STOCK_SYNC2_PRESENT
+    PFN_vkCmdPipelineBarrier2KHR barrier2 = (PFN_vkCmdPipelineBarrier2KHR)get(device, "vkCmdPipelineBarrier2KHR");
+    PFN_vkQueueSubmit2KHR submit2 = (PFN_vkQueueSubmit2KHR)get(device, "vkQueueSubmit2KHR");
+    CHECK(barrier2 && submit2);
+    VkImageMemoryBarrier2 imageBarrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                          .dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                                          .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                          .oldLayout = barrier.oldLayout,
+                                          .newLayout = barrier.newLayout,
+                                          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                          .image = image,
+                                          .subresourceRange = range};
+    VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                   .imageMemoryBarrierCount = 1,
+                                   .pImageMemoryBarriers = &imageBarrier};
+    barrier2(cmd, &dependency);
+#else
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
                          &barrier);
+#endif
     VkClearColorValue color = {.float32 = {1, 0, 1, 1}};
     vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = 0;
+#ifdef PODISH_VK_STOCK_SYNC2_PRESENT
+    imageBarrier.oldLayout = barrier.oldLayout;
+    imageBarrier.newLayout = barrier.newLayout;
+    imageBarrier.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    imageBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    imageBarrier.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+    imageBarrier.dstAccessMask = 0;
+    barrier2(cmd, &dependency);
+    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    VkCommandBufferSubmitInfo command = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd};
+    VkSubmitInfo2 submission = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &command};
+    CHECK(submit2(queue, 1, &submission, VK_NULL_HANDLE) == VK_SUCCESS);
+    line("PASS: real gralloc sync2 explicit PRESENT transition and submit2");
+#else
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL,
                          1, &barrier);
     CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
     CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+#endif
     int fence = -1;
     CHECK(release(queue, 0, NULL, image, &fence) == VK_SUCCESS && fence >= 0);
     struct pollfd p = {.fd = fence, .events = POLLIN};

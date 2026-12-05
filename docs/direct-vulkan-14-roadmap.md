@@ -371,3 +371,55 @@ remains zero until the following implementation and acceptance gates.
   and stock actual three-frame GPU Wayland presentation/reacquire regressions
   pass. Original explicit opt-in and shared GPU resource epoch contract
   remain unchanged.
+
+## Third promoted slice — native Synchronization2
+
+The complete six-command VK_KHR_synchronization2 group is now available
+inside the existing **restricted 1.0 guest profile**, only with Properties2
+instance dependency and actual host support. Native capability is queried
+per physical device using a native Features2 + Synchronization2Features
+chain; admission requires the actual feature bit and either negotiated
+native core 1.3 or actual advertised native KHR extension. Native device
+creation enables only the explicitly requested bit. An enabled extension
+with the bit false may resolve the guest thunk but cannot dispatch it.
+A trusted host-only diagnostic `PODISH_KOSMICKRISP_API_CEILING=1.2` caps
+the native instance API, forcing real KHR advertisement/enablement and
+KHR native proc lookup on the same actual ICD; default negotiates up to
+1.3, not above the real native instance API. It cannot select a driver
+or fabricate capabilities. Seven synthetic policy cases verify lower
+instance/physical API, extension and feature combinations.
+
+All six commands have actual native semantics: PipelineBarrier2 accepts
+bounded nested memory/buffer/image barriers, typed bound buffer ranges,
+validated single-image layout transitions, ignored queue families and
+epoch validation. 64-bit CLEAR/COPY/BLIT/RESOLVE and sampled/storage
+access masks are explicitly checked for their supported stage/access
+domains rather than truncated. Single-image private Android PRESENT
+layouts are translated via the existing acquired backing path, never
+passed to the native ICD as WSI layouts. Event2 accepts one memory barrier
+per event (up to eight waits), exact matching earlier GPU set dependency
+or actual host-set provenance; unknown, mixed, mismatched and unsatisfied
+events are rejected without waiting for a future guest signal. Timestamp2
+uses actual native timestamp query with a verified single stage. QueueSubmit2
+validates typed nested commands, binary semaphores, native fence, device
+mask/index, stage flags and no unknown pNext. Legacy and Submit2 share
+the same resource/query/event/epoch validation, coherent mapping and
+actual completion/readback state machine. No pending wait on future
+guest signal is submitted. Unsupported broader barrier/resource/event
+domains remain outside the profile; Timeline is not exposed.
+
+Acceptance: actual stock Android loader on KosmicKrisp through both
+native core 1.3 and actual KHR (native API ceiling 1.2), Native and SMP,
+executes all six commands, high-bit stage barrier with image/buffer/memory
+dependencies, GPU set/host set/wait/reset, native timestamp availability,
+binary semaphore wait/signal and fence with 4096-byte exact GPU readback.
+Direct HAL and token SMP each four concurrent lifetimes; reject false
+feature dispatch, malformed feature bool, unknown high bits, mismatched
+event dependency and unsatisfied event/semaphore waits. Existing
+Copy2 1024 red + 1024 green pixel and maintenance3 path still pass.
+Native-buffer stock probe with `PODISH_VK_STOCK_SYNC2_PRESENT=1` uses
+actual QueueSubmit2 and sync2 PRESENT transition; three frames with
+real consumer retire/reacquire and legacy presentation regression pass.
+Generator 10/10, 38 structure layouts, native CLI build/publish, Wasm
+publish, Core 2471 PASS/1 existing skip, Wayland 49 PASS. Timeline and
+future GPU waits remain the next independent phase.
