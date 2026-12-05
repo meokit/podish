@@ -27,6 +27,10 @@ internal static class DirectVulkanTextureCopyLayout
         new(154, 4, 4, 8),  // EAC R11 SNORM
         new(155, 4, 4, 16), // EAC RG11 UNORM
         new(156, 4, 4, 16), // EAC RG11 SNORM
+        new(157, 4, 4, 16), // ASTC 4x4 UNORM
+        new(158, 4, 4, 16), // ASTC 4x4 sRGB
+        new(171, 8, 8, 16), // ASTC 8x8 UNORM
+        new(172, 8, 8, 16), // ASTC 8x8 sRGB
     ];
     internal static ReadOnlySpan<FormatLayout> ExtraFormats => ExtraLayouts;
     internal static bool TryLayout(uint format, out FormatLayout layout)

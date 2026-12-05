@@ -1293,3 +1293,38 @@ concurrent HAL lifetimes pass.
 The complete feature bit remains disabled: individual sampled formats
 are supported, but compressed blit-source and the whole standard
 textureCompressionETC2 requirement have not been implemented/verified.
+
+### ASTC LDR 4x4 and 8x8 individual formats
+
+The native driver inventory confirms separate support for
+VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+VK_FORMAT_ASTC_8x8_UNORM_BLOCK and VK_FORMAT_ASTC_8x8_SRGB_BLOCK
+(optimal features 0x1d401, sample/transfer image queries succeed,
+color-attachment queries fail). The explicit layout table adds these
+four formats with 16-byte blocks and their distinct 4x4 or 8x8 texel
+geometry. The checked footprint and existing resource-range validation
+therefore use the correct row/height divisibility, block-byte offset,
+slice stride and edge rounding. Nothing assumes adjacent ASTC formats
+are supported: other ASTC footprint sizes, HDR, compressed render
+attachments, compressed blit, cube and padded readback remain excluded.
+
+The test generator builds legal 2D LDR constant-color void-extent blocks
+according to chapter 23 of the
+[Khronos Data Format Specification](https://registry.khronos.org/DataFormat/specs/1.4/dataformat.1.4.html).
+The native GPU performs the actual ASTC decoding; the bridge never
+decodes or substitutes fixture data. For 4x4 the probe uses 7x5 / 3x2
+mips, for 8x8 15x9 / 7x4. Each base mip uses a three-block padded row and
+nonzero offset; the edge mip is uploaded/read using KHR Copy2. Five
+different intermediate RGB and alpha values check both UNORM and sRGB
+decoding and exact raw block roundtrip. All 288 foreground and 736
+background pixels are verified per format, with one-byte quantization
+tolerance. Token, stock Android SMP, four concurrent HAL lifetimes
+under a native 1.1 ceiling all pass. The pure tests also verify
+8x8-specific alignment and rejection of unreviewed ASTC enum values.
+
+The test-only fixture source is deterministic: run
+`python3 tests/vulkan/shaders/compressed-fixtures.py --check`.
+All 14 individual compressed formats are covered by the combined
+fixture. Neither the complete ETC2/EAC nor ASTC LDR family feature bit
+is advertised, and the guest core version, allocation budgets and
+PGR1 layout/epoch contract remain unchanged.

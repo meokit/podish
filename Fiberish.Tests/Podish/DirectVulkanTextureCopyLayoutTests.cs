@@ -43,6 +43,10 @@ public sealed class DirectVulkanTextureCopyLayoutTests
     [InlineData(154u, 4u, 8u)]
     [InlineData(155u, 4u, 16u)]
     [InlineData(156u, 4u, 16u)]
+    [InlineData(157u, 4u, 16u)]
+    [InlineData(158u, 4u, 16u)]
+    [InlineData(171u, 8u, 16u)]
+    [InlineData(172u, 8u, 16u)]
     public void ReviewedCompressedFormatExactBlockSizes(uint format, uint side, uint bytes)
     {
         Assert.True(DirectVulkanTextureCopyLayout.TryLayout(format, out var layout));
@@ -54,6 +58,17 @@ public sealed class DirectVulkanTextureCopyLayoutTests
         Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(format, side - 1, 1, 1, bytes, 0, 0, false, out var edge));
         Assert.Equal((ulong)bytes, edge);
         Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(format, side - 1, 1, 1, bytes / 2, 0, 0, true, out _));
+    }
+
+    [Fact]
+    public void AstcEightByEightUsesItsOwnTexelAlignment()
+    {
+        Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(171, 15, 9, 2, 16, 24, 24, true, out var bytes));
+        Assert.Equal(224ul, bytes); // 144-byte layer stride plus 80-byte last footprint
+        Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(171, 15, 9, 1, 16, 20, 16, true, out _));
+        Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(171, 15, 9, 1, 16, 24, 12, true, out _));
+        Assert.False(DirectVulkanTextureCopyLayout.TryLayout(159, out _)); // unreviewed 5x4
+        Assert.False(DirectVulkanTextureCopyLayout.TryLayout(170, out _)); // unreviewed 8x6
     }
 
     [Fact]

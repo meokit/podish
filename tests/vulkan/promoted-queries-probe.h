@@ -185,6 +185,17 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_ERROR_FORMAT_NOT_SUPPORTED);
         input.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
+    const VkFormat astcFormats[] = {VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+                                    VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_FORMAT_ASTC_8x8_SRGB_BLOCK};
+    for (unsigned i = 0; i < 4; i++) {
+        input.format = astcFormats[i];
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
+        CHECK(image.imageFormatProperties.maxMipLevels >= 2 &&
+              image.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        input.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+        input.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
     CHECK(!baseFeatures.textureCompressionETC2 && !baseFeatures.textureCompressionASTC_LDR &&
           !baseFeatures.textureCompressionBC);
     input.format = VK_FORMAT_R8G8B8A8_UNORM;
