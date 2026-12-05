@@ -22,11 +22,16 @@ internal sealed class GuestKmsgInode : Inode
 
     public override int WriteFromHost(FiberTask? task, LinuxFile file, ReadOnlySpan<byte> buffer, long offset)
     {
+#if PODISH_BOOT_PROFILE
+        if (!buffer.IsEmpty)
+            _logger.LogWarning("[guest kmsg] {Message}", Encoding.UTF8.GetString(buffer).TrimEnd('\r', '\n'));
+#else
         if (_logger.IsEnabled(LogLevel.Information) && !buffer.IsEmpty)
         {
             var message = Encoding.UTF8.GetString(buffer).TrimEnd('\r', '\n');
             _logger.LogInformationDeferred("[guest kmsg] {Message}", $"{message}");
         }
+#endif
         return buffer.Length;
     }
 }

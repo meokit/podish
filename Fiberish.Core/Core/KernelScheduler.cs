@@ -999,6 +999,9 @@ public partial class KernelScheduler : IDisposable
         SynchronizationContext.SetSynchronizationContext(_synchronizationContext);
         Logger.LogInformation("KernelScheduler started.");
         var exitReason = "running=false";
+#if PODISH_BOOT_PROFILE
+        var bootProfile = new BootProfile();
+#endif
 
         var startTick = _timerSystem.CurrentTick;
         _runStartTick = startTick;
@@ -1023,6 +1026,9 @@ public partial class KernelScheduler : IDisposable
             while (Running)
             {
                 _isInsideRunLoop = true;
+#if PODISH_BOOT_PROFILE
+                bootProfile.ReportIfDue(this);
+#endif
 
                 // Advance timer to current physical time (in ms)
                 var nowMs = startTick + _sw.ElapsedMilliseconds;
@@ -1079,7 +1085,13 @@ public partial class KernelScheduler : IDisposable
                     }
 
                     _isInsideRunLoop = false;
+#if PODISH_BOOT_PROFILE
+                    var waitStart = Stopwatch.GetTimestamp();
+#endif
                     WaitForEvent(waitTimeMs, infiniteWait);
+#if PODISH_BOOT_PROFILE
+                    bootProfile.RecordIdle(waitStart);
+#endif
                     continue;
                 }
 
@@ -1135,7 +1147,13 @@ public partial class KernelScheduler : IDisposable
                             : HasForegroundLatencyGrace
                                 ? LatencySensitiveInstructionLimit
                                 : DefaultInstructionLimit;
+#if PODISH_BOOT_PROFILE
+                        var sliceStart = Stopwatch.GetTimestamp();
+#endif
                         task.RunSlice(instructionLimit);
+#if PODISH_BOOT_PROFILE
+                        bootProfile.RecordSlice(process, sliceStart);
+#endif
                     }
                     finally
                     {
