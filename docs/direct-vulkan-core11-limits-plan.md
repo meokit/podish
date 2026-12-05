@@ -1350,3 +1350,38 @@ blocks exactly, including preservation of the untouched three blocks.
 The same command returns the sampled source to its prior layout before
 the existing pixel test. Direct token, stock SMP, 1.1 ceiling four
 concurrent HAL probes and deterministic region-alignment tests pass.
+
+### Native compressed source blit and family capability gate
+
+The standard [mandatory format tables](https://docs.vulkan.org/spec/latest/chapters/formats.html)
+and [base feature definitions](https://docs.vulkan.org/spec/latest/chapters/features.html)
+require sampled image, linear sampling and blit-source capabilities on
+every member of a reported ETC2/EAC or ASTC LDR family. Geometry and
+block byte sizes are from the fixed Vulkan-Headers format registry
+(revision 6802bb4733b63ed5efd3adb308a6c885ef180ea1). The actual native
+KosmicKrisp format flags include all three bits on the fourteen formats
+reviewed so far. Guest format properties now intersect BLIT_SRC with
+the actual native flags; the new command domain forwards genuine
+native blit from an owned optimal compressed image into an owned optimal
+RGBA8 UNORM target, with nearest or linear filter (linear requires the
+source format's actual linear bit). Full mip/layer selections, layout,
+definition and owner/alias validation are shared by legacy and KHR
+Copy2. No compressed destination or raw PGR1 path is added.
+
+For each reviewed format the GPU probe expands a nonuniform base mip
+horizontally into a three-layer RGBA8 image: native nearest, KHR linear
+(with actual across-block interpolation), and native linear from a
+smaller edge mip. Every output pixel is checked against a decoded and
+filtered color oracle, including signed EAC clamping and alpha/sRGB
+conversion. All fourteen formats pass in direct token, stock SMP and
+four concurrent 1.1-ceiling HAL paths.
+
+Even with all three bits in each ETC2/EAC format query, the complete
+family feature remains false: current operation profile still limits
+blit to full subresources and RGBA8 UNORM destination, buffer/image
+copies to reviewed one-region domains, padded download and partial
+definition tracking, cube-compatible compressed images and general
+shader stage sampling are not complete. The bridge does not request
+the native family bits on behalf of a guest, and direct device-creation
+requests for the unadvertised family bits fail with FEATURE_NOT_PRESENT.
+No conformance or core version upgrade is claimed.

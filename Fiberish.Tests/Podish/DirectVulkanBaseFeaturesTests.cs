@@ -40,6 +40,22 @@ public sealed class DirectVulkanBaseFeaturesTests
         Assert.False(requested.IndependentBlend);
     }
 
+    [Theory]
+    [InlineData(80)] // textureCompressionETC2
+    [InlineData(84)] // textureCompressionASTC_LDR
+    [InlineData(88)] // textureCompressionBC
+    public void IncompleteCompressionFamiliesAreNotNegotiated(int offset)
+    {
+        byte[] native = new byte[DirectVulkanBaseFeatures.Size];
+        BinaryPrimitives.WriteUInt32LittleEndian(native.AsSpan(offset), 1);
+        var available = DirectVulkanBaseFeatures.FromNative(native);
+        byte[] guest = new byte[DirectVulkanBaseFeatures.Size];
+        available.Write(guest);
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(guest.AsSpan(offset)));
+        BinaryPrimitives.WriteUInt32LittleEndian(guest.AsSpan(offset), 1);
+        Assert.False(DirectVulkanBaseFeatures.TryRequest(guest, available, out _));
+    }
+
     [Fact]
     public void UnknownOrNonBooleanBaseFeaturesAreRejected()
     {

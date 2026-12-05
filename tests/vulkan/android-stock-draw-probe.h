@@ -1,6 +1,7 @@
 // Legal public-loader triangle probe. Deliberate invalid arguments remain
 // in direct bridge fixtures because a stock loader may dereference invalid
 // dispatchable handles before reaching the HAL.
+#include "compressed-blit-probe.h"
 #include "compressed-copy-probe.h"
 #include "shaders/address-sample-spirv.h"
 #include "shaders/array-sample-spirv.h"
@@ -608,6 +609,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         if (compressedTexture)
             CHECK(compressed_copy_probe(loader, physical, device, queue, pool, texture, upload, readback, memory, flags,
+                                        compressed, baseExtent, edgeExtent) == 0);
+        if (compressedTexture)
+            CHECK(compressed_blit_probe(loader, physical, device, queue, pool, texture, readback, memory, flags,
                                         compressed, baseExtent, edgeExtent) == 0);
         if (mipmapped) {
             vkFreeCommandBuffers(device, pool, 1, &clearCmd);

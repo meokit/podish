@@ -173,7 +173,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (s.FormatProperties != 0 && TextureFormat(format))
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint optimal = U32(p, 4) & (OrdinaryColorFormat(format) ? 0xd181u : 0xd001u);
+            uint optimal = U32(p, 4) & (OrdinaryColorFormat(format) ? 0xd181u : 0xd401u);
             p.Clear(); Put32(p, 4, optimal);
         }
         else if (s.FormatProperties != 0 && format == DepthStencil)
@@ -718,7 +718,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanImageRecord(d, c) || f[2] == f[4] || (uint)f[3] != TransferSrcLayout ||
             (uint)f[5] != TransferDstLayout || (uint)f[6] != 1 ||
             !d.Images.TryGetValue(f[2], out var src) || !d.Images.TryGetValue(f[4], out var dst) ||
-            !src.Bound || !dst.Bound || !TextureFormat(src.Format) || src.Format != dst.Format || src.Samples != 1 || dst.Samples != 1 ||
+            !src.Bound || !dst.Bound || !TextureFormat(src.Format) || src.Samples != 1 || dst.Samples != 1 ||
             (src.Usage & TransferSource) == 0 || (dst.Usage & TransferDestination) == 0)
             return Poison(c);
 
@@ -726,16 +726,24 @@ internal sealed unsafe partial class DirectVulkanDevice
         bool wholeDestination = true;
         if (blit)
         {
-            // Nearest-neighbor, full selected subresources, no flips.
-            uint srcFeatures = src.Tiling == 0 ? d.OptimalFormatFeatures : d.LinearFormatFeatures;
-            uint dstFeatures = dst.Tiling == 0 ? d.OptimalFormatFeatures : d.LinearFormatFeatures;
-            if (src.Format != Rgba8 || (d.QueueFlags & 1) == 0 || (srcFeatures & 0x400u) == 0 || (dstFeatures & 0x800u) == 0 || (uint)f[9] != 0 ||
+            // Full selected subresources, no flips. In addition to the
+            // original RGBA8 nearest domain, native compressed formats may
+            // decode into an owned optimal RGBA8 UNORM target.
+            uint filter = (uint)f[9];
+            bool compressed = DirectVulkanTextureCopyLayout.IsCompressed(src.Format);
+            uint srcFeatures = src.Tiling == 0 ? d.OptimalFeatures(src.Format) : d.LinearFormatFeatures;
+            uint dstFeatures = dst.Tiling == 0 ? d.OptimalFeatures(dst.Format) : d.LinearFormatFeatures;
+            if (dst.Format != Rgba8 || (compressed
+                    ? src.Tiling != 0 || dst.Tiling != 0 || src.Imported != null || dst.Imported != null || filter > 1
+                    : src.Format != Rgba8 || filter != 0) ||
+                (d.QueueFlags & 1) == 0 || (srcFeatures & 0x400u) == 0 || (dstFeatures & 0x800u) == 0 ||
+                filter == 1 && (srcFeatures & 0x1000u) == 0 ||
                 !TransferSelection(b, src, out sourceSelection) || !ZeroOffset(b[16..]) || !MipExtent(b[28..], src, sourceSelection.Mip) ||
                 !TransferSelection(b[40..], dst, out destinationSelection) || !ZeroOffset(b[56..]) || !MipExtent(b[68..], dst, destinationSelection.Mip)) return Poison(c);
         }
         else
         {
-            if (!TransferSelection(b, src, out sourceSelection) || !TransferSelection(b[28..], dst, out destinationSelection)) return Poison(c);
+            if (src.Format != dst.Format || !TransferSelection(b, src, out sourceSelection) || !TransferSelection(b[28..], dst, out destinationSelection)) return Poison(c);
             if (DirectVulkanTextureCopyLayout.IsCompressed(src.Format))
             {
                 if (!CompressedCopyRegion(b[16..], b[56..], src, sourceSelection.Mip, out _) ||
@@ -754,7 +762,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             if (blit)
                 ((delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, void*, uint, void>)d.BlitImage)
-                    (c.Handle, src.Handle, TransferSrcLayout, dst.Handle, TransferDstLayout, 1, ptr, 0);
+                    (c.Handle, src.Handle, TransferSrcLayout, dst.Handle, TransferDstLayout, 1, ptr, (uint)f[9]);
             else
                 ((delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, void*, void>)d.CopyImageRegion)
                     (c.Handle, src.Handle, TransferSrcLayout, dst.Handle, TransferDstLayout, 1, ptr);

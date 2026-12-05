@@ -245,6 +245,14 @@ static int run_promoted(void) {
     features.features.geometryShader = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     features.features.geometryShader = VK_FALSE;
+    // The actual host supports these families, but the bridge still
+    // exposes a restricted individual-format operation domain.
+    features.features.textureCompressionETC2 = VK_TRUE;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    features.features.textureCompressionETC2 = VK_FALSE;
+    features.features.textureCompressionASTC_LDR = VK_TRUE;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    features.features.textureCompressionASTC_LDR = VK_FALSE;
     features.features.robustBufferAccess = 2;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     features.features.robustBufferAccess = VK_FALSE;
