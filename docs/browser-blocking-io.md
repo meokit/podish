@@ -121,7 +121,7 @@ reader pthread, unchanged. Do not use `nonblocking` for the fixed-path test.
 
 | Test | Baseline | Fixed |
 |---|---|---|
-| Native full guest I/O probe | PASS | Native path unchanged |
+| Native full guest I/O probe | PASS | PASS; same binary, native observer path unchanged |
 | Wasm socketpair poll/read | Timeout despite peer write | PASS |
 | Wasm epoll, poll timeout, nanosleep | Nanosleep-only PASS; full probe stalls at poll | All PASS; process exit 0 |
 | Native scheduler, async syscall observer, socket/wait/network tests | — | 160 passed, 0 failed (dual guest build) |
@@ -156,7 +156,8 @@ those files or modify them.
 
 ### Evidence
 
-- [Native baseline terminal output](browser-blocking-io-evidence/baseline-native.txt)
+- [Native baseline terminal output](browser-blocking-io-evidence/baseline-native.txt),
+  [fixed Native terminal output](browser-blocking-io-evidence/fixed-native.txt)
 - [Wasm baseline poll](browser-blocking-io-evidence/baseline-wasm-poll.txt),
   [read](browser-blocking-io-evidence/baseline-wasm-read.txt),
   [nanosleep](browser-blocking-io-evidence/baseline-wasm-sleep.txt),

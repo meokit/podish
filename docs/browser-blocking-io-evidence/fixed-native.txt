@@ -1,0 +1,14 @@
+waiting poll
+peer wrote
+PASS blocking poll
+waiting read
+peer wrote
+PASS blocking read
+waiting epoll
+peer wrote
+PASS blocking epoll
+waiting poll timeout
+PASS poll timeout
+waiting nanosleep
+PASS nanosleep
+PASS blocking I/O probe
