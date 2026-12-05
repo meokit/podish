@@ -41,7 +41,7 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
-    CHECK(count == 12 && props.limits.maxPerStageDescriptorUniformBuffers >= count &&
+    CHECK((count == 12 || count == 24 || count == 72) && props.limits.maxPerStageDescriptorUniformBuffers >= count &&
           props.limits.maxDescriptorSetUniformBuffers >= count);
     uint32_t perSet = count / 3;
     VkDeviceSize step = props.limits.minUniformBufferOffsetAlignment;
@@ -111,7 +111,7 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
         VkDescriptorSetLayout rejected = VK_NULL_HANDLE;
         CHECK(vkCreateDescriptorSetLayout(device, &li, NULL, &rejected) != VK_SUCCESS && !rejected);
         // Separate legal set layout, aggregate exceeds the advertised count.
-        bad.descriptorCount = perSet + 1;
+        bad.descriptorCount = props.limits.maxDescriptorSetUniformBuffers - count + 1;
         bad.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
         VkDescriptorSetLayout extra;
         CHECK(vkCreateDescriptorSetLayout(device, &li, NULL, &extra) == VK_SUCCESS);
@@ -134,7 +134,7 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
                                       .descriptorSetCount = 4,
                                       .pSetLayouts = layouts};
     CHECK(vkAllocateDescriptorSets(device, &si, sets) == VK_SUCCESS);
-    VkDescriptorBufferInfo infos[13];
+    VkDescriptorBufferInfo infos[73];
     CHECK(count + 1 <= sizeof(infos) / sizeof(infos[0]));
     for (unsigned i = 0; i < count; ++i)
         infos[i] = (VkDescriptorBufferInfo){buffers[0], (i + 1) * step, 16};
@@ -153,8 +153,12 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
     VkPipelineLayout layout;
     CHECK(vkCreatePipelineLayout(device, &pli, NULL, &layout) == VK_SUCCESS);
     VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                   .codeSize = sizeof(descriptor_uniform_12),
-                                   .pCode = descriptor_uniform_12};
+                                   .codeSize = count == 12   ? sizeof(descriptor_uniform_12)
+                                               : count == 24 ? sizeof(descriptor_uniform_24)
+                                                             : sizeof(descriptor_uniform_72),
+                                   .pCode = count == 12   ? descriptor_uniform_12
+                                            : count == 24 ? descriptor_uniform_24
+                                                          : descriptor_uniform_72};
     VkShaderModule shader;
     CHECK(vkCreateShaderModule(device, &mi, NULL, &shader) == VK_SUCCESS);
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -208,6 +212,11 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
         vkDestroyBuffer(device, buffers[i], NULL);
         vkFreeMemory(device, memory[i], NULL);
     }
-    line("PASS: 12 distinct native uniform descriptor ranges, three sets + output, weighted GPU readback and guards");
+    line(count == 12 ? "PASS: 12 distinct native uniform descriptor ranges, three sets + output, weighted GPU readback "
+                       "and guards"
+         : count == 24 ? "PASS: 24 distinct native uniform descriptor ranges, three sets + output, weighted GPU "
+                         "readback and guards"
+                       : "PASS: 72 distinct native uniform descriptor ranges, three sets + output, weighted GPU "
+                         "readback and guards");
     return 0;
 }

@@ -208,8 +208,8 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxImageArrayLayers | 256 | 2048 | 256 | PASS | PhysicalProfile.ArrayLayers |
 | limits.maxMemoryAllocationCount | 4096 | 4096 | 2048 | BLOCKER | PhysicalProfile.AllocationCount |
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
-| limits.maxPerStageDescriptorUniformBuffers | 12 | 1048576 | 12 | PASS | native compute consumes all 12 distinct typed ranges; graphics count tests pending |
-| limits.maxDescriptorSetUniformBuffers | 72 | 1048576 | 12 | BLOCKER | bounded union of declared static/dynamic UBOs across four sets |
+| limits.maxPerStageDescriptorUniformBuffers | 12 | 1048576 | 72 | PASS | native 12/24/72 compute, plus 36 vertex and 36 fragment ranges |
+| limits.maxDescriptorSetUniformBuffers | 72 | 1048576 | 72 | PASS | all 72 distinct ranges consumed in native compute and graphics |
 | limits.maxPerStageDescriptorSamplers | 16 | 1048576 | 8 | BLOCKER | bounded layout count; full shader consumption pending |
 | limits.maxDescriptorSetSamplers | 96 | 1048576 | 24 | BLOCKER | bounded aggregate layout count; full shader consumption pending |
 | limits.maxPerStageDescriptorSampledImages | 16 | 1048576 | 8 | BLOCKER | bounded layout count; full shader consumption pending |
@@ -261,14 +261,14 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | sparseAddressSpaceSize | 549755813888 | UNVERIFIED: native value is not evidence of guest support |
 | maxBoundDescriptorSets | 32 | minimum 4, implemented cap 4 |
 | maxPerStageDescriptorSamplers | 1048576 | minimum 16, implemented cap 8 |
-| maxPerStageDescriptorUniformBuffers | 1048576 | minimum 12, implemented cap 12 |
+| maxPerStageDescriptorUniformBuffers | 1048576 | minimum 12, implemented cap 72 |
 | maxPerStageDescriptorStorageBuffers | 1048576 | layout cap 1025 (verified sparse 1024 + output); full static consumption pending |
 | maxPerStageDescriptorSampledImages | 1048576 | minimum 16, implemented cap 8 |
 | maxPerStageDescriptorStorageImages | 1048576 | minimum 4, implemented cap 2 |
 | maxPerStageDescriptorInputAttachments | 1048576 | minimum 4, implemented cap 0 |
 | maxPerStageResources | 4294967295 | layout cap 1025 (verified sparse array + output); simultaneous full shader resource consumption pending |
 | maxDescriptorSetSamplers | 1048576 | minimum 96, implemented cap 24 |
-| maxDescriptorSetUniformBuffers | 1048576 | minimum 72, implemented cap 12 |
+| maxDescriptorSetUniformBuffers | 1048576 | minimum 72, implemented cap 72 |
 | maxDescriptorSetUniformBuffersDynamic | 32 | minimum 8, implemented cap 8 |
 | maxDescriptorSetStorageBuffers | 1048576 | layout aggregate cap 1025; full static consumption/minimum semantics pending |
 | maxDescriptorSetStorageBuffersDynamic | 32 | minimum 4, implemented cap 4 |

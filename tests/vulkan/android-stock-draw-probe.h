@@ -9,6 +9,7 @@
 #include "shaders/compressed-linear-edge-spirv.h"
 #include "shaders/compressed-signed-linear-edge-spirv.h"
 #include "shaders/cube-sample-spirv.h"
+#include "shaders/descriptor-uniform-minima-spirv.h"
 #include "shaders/eac-signed-edge-spirv.h"
 #include "shaders/etc2-edge-spirv.h"
 #include "shaders/instanced-mesh-spirv.h"
@@ -29,6 +30,12 @@
 #include "shaders/wide-vertex-spirv.h"
 #include "storage-image-probe.h"
 #include <string.h>
+static void wide_uniform_value(unsigned i, float* a) {
+    a[0] = (i + 1) / 4096.0f;
+    a[1] = (i % 7 + 1) / 512.0f;
+    a[2] = (i % 5 + 1) / 512.0f;
+    a[3] = (i % 11 + 1) / 1024.0f;
+}
 static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
                       VkBuffer readback, VkDeviceMemory memory, VkMemoryPropertyFlags flags, unsigned viewportMode,
                       unsigned side) {
@@ -119,7 +126,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int wideStride = viewportMode == vertexResourceBase + 14;
     const int sparseVertex = viewportMode == vertexResourceBase + 13 || wideStride;
     const int wideVaryings = viewportMode == vertexResourceBase + 15;
-    const int wideMesh = wideVertex || sparseVertex || wideVaryings;
+    const int wideUniforms = viewportMode == vertexResourceBase + 16;
+    const int uvStreams = wideVaryings || wideUniforms;
+    const int wideMesh = wideVertex || sparseVertex || uvStreams;
     // Column-major matrix: rotate 90 degrees, scale by .5, translate.
     const float matrixTransform[16] = {0, -.5f, 0, 0, .5f, 0, 0, 0, 0, 0, 1, 0, .25f, -.125f, 0, 1};
     const unsigned vertexBytes = matrixUniform ? 64 : 16;
@@ -835,18 +844,25 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         CHECK(vkCreateSampler(device, &sci, NULL, &sampler) == VK_SUCCESS);
         VkDeviceSize fragmentOffset = 0;
-        if (vertexUniform) {
+        if (vertexUniform || wideUniforms) {
             VkPhysicalDeviceProperties pp;
             vkGetPhysicalDeviceProperties(physical, &pp);
             VkDeviceSize alignment = pp.limits.minUniformBufferOffsetAlignment;
             CHECK(alignment && alignment <= 65536);
             if (dynamicArray)
                 CHECK(pp.limits.maxDescriptorSetUniformBuffersDynamic >= 8);
+            if (wideUniforms) {
+                CHECK(pp.limits.maxPerStageDescriptorUniformBuffers >= 36 &&
+                      pp.limits.maxDescriptorSetUniformBuffers >= 72);
+                dynamicStep = alignment < 32 ? 32 : (uint32_t)alignment;
+            }
             fragmentOffset = uniformShared ? 16 : alignment < vertexBytes ? vertexBytes : alignment;
             if (dynamicUniform)
                 dynamicStep = alignment < 32 ? 32 : (uint32_t)alignment;
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                     .size = dynamicUniform ? 5 * dynamicStep + 32 : fragmentOffset + 16,
+                                     .size = wideUniforms     ? 74 * dynamicStep
+                                             : dynamicUniform ? 5 * dynamicStep + 32
+                                                              : fragmentOffset + 16,
                                      .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
             CHECK(vkCreateBuffer(device, &bi, NULL, &uniformBuffer) == VK_SUCCESS);
             vkGetBufferMemoryRequirements(device, uniformBuffer, &req);
@@ -863,8 +879,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             void* mapped;
             CHECK(vkMapMemory(device, uniformMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
             const float transform[4] = {.5f, .5f, .25f, -.125f}, tint[4] = {.5f, .75f, 1, .625f};
-            memcpy(mapped, matrixUniform ? matrixTransform : transform, vertexBytes);
-            memcpy((uint8_t*)mapped + fragmentOffset, tint, 16);
+            if (wideUniforms) {
+                float* values = mapped;
+                for (unsigned j = 0; j < 74 * dynamicStep / 4; ++j)
+                    values[j] = -99;
+                for (unsigned j = 0; j < 72; ++j)
+                    wide_uniform_value(j, values + (j + 1) * dynamicStep / 4);
+            } else {
+                memcpy(mapped, matrixUniform ? matrixTransform : transform, vertexBytes);
+                memcpy((uint8_t*)mapped + fragmentOffset, tint, 16);
+            }
             if (dynamicUniform) {
                 const float left[4] = {.5f, .5f, dynamicArray ? -.5f : -.375f, dynamicArray ? -.25f : -.125f},
                             right[4] = {.5f, .5f, dynamicArray ? .25f : .375f, dynamicArray ? -.25f : -.125f};
@@ -907,6 +931,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 bindings[bindingCount++] = (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                                                                           VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         }
+        if (wideUniforms) {
+            bindings[bindingCount++] = (VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 36,
+                                                                      VK_SHADER_STAGE_VERTEX_BIT, NULL};
+            bindings[bindingCount++] = (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 36,
+                                                                      VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        }
         VkDescriptorSetLayoutCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                               .bindingCount = bindingCount,
                                               .pBindings = bindings};
@@ -919,6 +949,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         VkDescriptorPoolSize sizes[3] = {{bindings[0].descriptorType, 1}, {bindings[1].descriptorType, 1}};
         unsigned sizeCount = separate ? 2 : 1;
+        if (wideUniforms)
+            sizes[sizeCount++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 72};
         if (vertexUniform)
             sizes[sizeCount++] = (VkDescriptorPoolSize){uniformType, dynamicArray ? 8u : uniformShared ? 1u : 2u};
         VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -984,6 +1016,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                                           .descriptorCount = 1,
                                                           .descriptorType = uniformType,
                                                           .pBufferInfo = &extraUniform};
+        }
+        VkDescriptorBufferInfo wideInfos[72];
+        if (wideUniforms) {
+            for (unsigned i = 0; i < 72; ++i)
+                wideInfos[i] = (VkDescriptorBufferInfo){uniformBuffer, (i + 1) * dynamicStep, 16};
+            for (unsigned i = 0; i < 2; ++i)
+                writes[writeCount++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                              .dstSet = descriptorSet,
+                                                              .dstBinding = i,
+                                                              .descriptorCount = 36,
+                                                              .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                                              .pBufferInfo = &wideInfos[i * 36]};
         }
         vkUpdateDescriptorSets(device, writeCount, writes, 0, NULL);
         dynamicLayouts[0] = setLayout;
@@ -1139,7 +1183,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 unsigned binding = sparseVertex && i == 1 ? 15 : i;
                 meshBindings[i] = (VkVertexInputBindingDescription){binding, 32, VK_VERTEX_INPUT_RATE_VERTEX};
                 meshAttrs[i] = (VkVertexInputAttributeDescription){binding, binding,
-                                                                   i == 0 || ((wideVertex || wideVaryings) && i == 1)
+                                                                   i == 0 || ((wideVertex || uvStreams) && i == 1)
                                                                        ? VK_FORMAT_R32G32_SFLOAT
                                                                        : VK_FORMAT_R32G32B32A32_SFLOAT,
                                                                    4};
@@ -1305,8 +1349,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     float a[4] = {(binding + 1) / 256.0f + u / 32, (16 - binding) / 256.0f + v / 16,
                                   (binding % 5 + 1) / 128.0f, (binding % 7 + 1) / 128.0f};
                     memcpy((uint8_t*)meshMaps[binding] + meshOffsets[binding] + (2 + i) * 32 + 4,
-                           (wideVertex || wideVaryings) && j == 1 ? uv : a,
-                           (wideVertex || wideVaryings) && j == 1 ? 8 : 16);
+                           (wideVertex || uvStreams) && j == 1 ? uv : a, (wideVertex || uvStreams) && j == 1 ? 8 : 16);
                 }
             }
         } else if (instanced) {
@@ -1461,6 +1504,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = vertex_texture_lod_vert;
         sm.codeSize = sizeof(vertex_texture_lod_vert);
     }
+    if (wideUniforms) {
+        sm.pCode = descriptor_uniform_graphics_vert;
+        sm.codeSize = sizeof(descriptor_uniform_graphics_vert);
+    }
     if (wideVaryings) {
         sm.pCode = wide_varyings_vert;
         sm.codeSize = sizeof(wide_varyings_vert);
@@ -1545,6 +1592,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     if (wideMesh) {
         sm.pCode = wideVaryings ? wide_varyings_frag : wide_vertex_frag;
         sm.codeSize = wideVaryings ? sizeof(wide_varyings_frag) : sizeof(wide_vertex_frag);
+    }
+    if (wideUniforms) {
+        sm.pCode = descriptor_uniform_graphics_frag;
+        sm.codeSize = sizeof(descriptor_uniform_graphics_frag);
     }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
@@ -1862,7 +1913,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             // streams must survive the firstBinding update.
             if (wideVertex)
                 vkCmdBindVertexBuffers(cmd, 0, 16, meshBuffers, meshOffsets);
-            else if (wideVaryings)
+            else if (uvStreams)
                 vkCmdBindVertexBuffers(cmd, 0, 2, meshBuffers, meshOffsets);
             else if (sparseVertex) {
                 vkCmdBindVertexBuffers(cmd, 15, 1, &meshBuffers[15], &meshOffsets[15]);
@@ -2120,6 +2171,15 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                             color[2] += .125f * .125f;
                             color[3] += .25f * .125f;
                         }
+                        if (wideUniforms) {
+                            memset(color, 0, sizeof(color));
+                            for (unsigned j = 0; j < 72; ++j) {
+                                float a[4];
+                                wide_uniform_value(j, a);
+                                for (unsigned k = 0; k < 4; ++k)
+                                    color[k] += a[k] * ((j % 36 + 1) / 36.0f);
+                            }
+                        }
                         if (wideStride) {
                             float a = (32 + 64 * u + 32 * v) / 255;
                             color[0] = a;
@@ -2308,7 +2368,22 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkDestroyImage(device, texture, NULL);
         vkFreeMemory(device, textureMemory, NULL);
     }
-    if (vertexUniform) {
+    if (wideUniforms) {
+        float* data;
+        CHECK(vkMapMemory(device, uniformMemory, 0, VK_WHOLE_SIZE, 0, (void**)&data) == VK_SUCCESS);
+        for (unsigned j = 0; j < 74 * dynamicStep / 4; ++j) {
+            unsigned slot = j / (dynamicStep / 4), channel = j % (dynamicStep / 4);
+            float expected = -99;
+            if (slot >= 1 && slot <= 72 && channel < 4) {
+                float a[4];
+                wide_uniform_value(slot - 1, a);
+                expected = a[channel];
+            }
+            CHECK(data[j] == expected);
+        }
+        vkUnmapMemory(device, uniformMemory);
+    }
+    if (vertexUniform || wideUniforms) {
         vkDestroyBuffer(device, uniformBuffer, NULL);
         vkFreeMemory(device, uniformMemory, NULL);
     }
@@ -2380,6 +2455,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         line(uniformShared
                  ? "PASS: vertex+fragment shared uniform binding, texture/UV/color and transformed 144 pixels"
                  : "PASS: vertex+fragment distinct uniform bindings, texture/UV/color and transformed 144 pixels");
+    else if (wideUniforms)
+        line("PASS: native 36 vertex + 36 fragment uniform descriptor ranges simultaneously, textured 576 pixels");
     else if (wideVaryings)
         line("PASS: native 16 distinct vec4 varyings / 64 components, texture and 576 interpolated pixels");
     else if (wideMesh)

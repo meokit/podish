@@ -20,8 +20,10 @@ public sealed class DirectVulkanCommandBudgetTests
         Assert.True(DirectVulkanCommandBudget.CanAddTransfers(15, 32, 1));
         Assert.False(DirectVulkanCommandBudget.CanAddTransfers(16, 32, 1));
         Assert.False(DirectVulkanCommandBudget.CanAddTransfers(0, 128, 1));
-        Assert.True(DirectVulkanCommandBudget.CanAddCompute(90, 15, 1));
-        Assert.False(DirectVulkanCommandBudget.CanAddCompute(90, 16, 1));
+        Assert.True(DirectVulkanCommandBudget.CanAddCompute(0, 0, 73));
+        Assert.True(DirectVulkanCommandBudget.CanAddCompute(95, 95, 1));
+        Assert.False(DirectVulkanCommandBudget.CanAddCompute(96, 96, 1));
+        Assert.False(DirectVulkanCommandBudget.CanAddCompute(127, 73, 2));
         Assert.False(DirectVulkanCommandBudget.CanAddResources(-1, 1));
         Assert.False(DirectVulkanCommandBudget.CanAddResources(0, int.MaxValue));
     }

@@ -42,6 +42,7 @@
         <EmbeddedResource Include="../tests/vulkan/shaders/vertex-push-spirv.h" LogicalName="VertexPushShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/vertex-uniform-spirv.h" LogicalName="VertexUniformShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/varying-mesh-spirv.h" LogicalName="VaryingShaderFixtures" />
+        <EmbeddedResource Include="../tests/vulkan/shaders/descriptor-uniform-minima-spirv.h" LogicalName="UniformMinimaShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/wide-vertex-spirv.h" LogicalName="WideVertexShaderFixtures" />
         <EmbeddedResource Include="../tests/vulkan/shaders/multi-vertex-spirv.h" LogicalName="MultiVertexShaderFixture" />
         <EmbeddedResource Include="../tests/vulkan/shaders/mip-chain-spirv.h" LogicalName="MipChainShaderFixtures" />

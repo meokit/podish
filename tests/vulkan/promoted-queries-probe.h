@@ -124,8 +124,8 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
           properties.properties.limits.pointSizeRange[0] == 1 && properties.properties.limits.pointSizeRange[1] == 1 &&
           properties.properties.limits.lineWidthRange[0] == 1 && properties.properties.limits.lineWidthRange[1] == 1 &&
           properties.properties.limits.maxPushConstantsSize <= 128 && properties.properties.limits.maxViewports == 1);
-    CHECK(properties.properties.limits.maxPerStageDescriptorUniformBuffers == 12 &&
-          properties.properties.limits.maxDescriptorSetUniformBuffers == 12 &&
+    CHECK(properties.properties.limits.maxPerStageDescriptorUniformBuffers == 72 &&
+          properties.properties.limits.maxDescriptorSetUniformBuffers == 72 &&
           properties.properties.limits.maxPerStageDescriptorStorageBuffers == 1025 &&
           properties.properties.limits.maxDescriptorSetStorageBuffers == 1025 &&
           properties.properties.limits.maxPerStageResources == 1025);

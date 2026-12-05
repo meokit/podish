@@ -1937,3 +1937,15 @@ native compute and full input/output guard checking. Direct negative
 layout-support/create and aggregate pipeline tests reject excess counts.
 Per-stage UBO minimum is exercised in compute; graphics and 72 aggregate
 consumption remain subsequent verification targets.
+
+The next uniform slice consumes all 24, then all 72 aligned UBO
+ranges in native compute (three sets, each with static array
+elements, and separate output), with exact weighted values and
+unchanged input/output guards. Graphics also consumes 36 vertex
+plus 36 fragment UBOs in the same indexed textured draw (576
+pixel oracle plus input guards). The native per-stage and aggregate
+uniform caps are now 72; the independently bounded compute
+resource record ceiling is 96, overall record ceiling 128, and
+transfer/operation ceilings remain 16. The shader validator's
+uniform count is independent of the older eight non-uniform
+resources. Unrestricted descriptor addressing is not enabled.
