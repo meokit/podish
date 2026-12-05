@@ -633,3 +633,11 @@ limits. The real two-color/depth fixture repeats all three render-scope
 variants for 32 layers, including last-layer independent draw and full
 readback, with summed native allocation requirements no greater than
 2 MiB. Multiview and memory budgets remain unchanged.
+
+The subsequent 64-layer step repeats the same ordinary array and
+layered framebuffer GPU tests, for all 64 layers of the two color
+images and independent depth attachment. The fixture remains within
+2 MiB of actual native allocation requirements; the default device
+and session memory budgets remain unchanged. This is a numerical
+increase only, not support for arbitrary layered shader stages or
+the full 256-layer core minimum.
