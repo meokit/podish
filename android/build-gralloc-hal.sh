@@ -29,6 +29,6 @@ git -C "$source_dir" apply --include='gralloc-podish/*' \
     "$android_dir/patches/vendor/redroid/0003-add-podish-linear-gralloc.patch"
 "$cc" -O2 -shared -Wall -Wextra -Werror -Wl,--no-undefined \
     -Wl,-soname,gralloc.podish.so -isystem "$headers" \
-    "$source_dir/gralloc-podish/gralloc.c" -lvulkan -llog \
+    "$source_dir/gralloc-podish/gralloc.c" \
     -o "$build_dir/gralloc.podish.so"
-printf 'Android Vulkan gralloc HAL: %s\n' "$build_dir/gralloc.podish.so"
+printf 'Android shared linear gralloc HAL: %s\n' "$build_dir/gralloc.podish.so"

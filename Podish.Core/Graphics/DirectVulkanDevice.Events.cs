@@ -9,7 +9,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const uint EventGpuStages = TopStage | TransferStage | 0x2000u;
     private const uint EventHostAccess = 0x6000u; // HOST_READ | HOST_WRITE
     private enum EventActionKind : byte { Set, Reset, Wait }
-    private readonly record struct EventAction(EventActionKind Kind, ulong Token, uint Stage, ulong[]? WaitTokens = null);
+    private readonly record struct EventDependency2(ulong SrcStage, ulong SrcAccess, ulong DstStage, ulong DstAccess);
+    private readonly record struct EventAction(EventActionKind Kind, ulong Token, ulong Stage,
+        ulong[]? WaitTokens = null, EventDependency2? Dependency2 = null);
 
     private sealed partial class Device
     {
@@ -31,7 +33,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (operation == DirectVulkanOperation.ResetEvent)
         {
             int rc = ((delegate* unmanaged<nint, ulong, int>)d.ResetEvent)(d.Handle, ev.Handle);
-            if (rc == Success) ev.EventStage = 0;
+            if (rc == Success) { ev.EventStage = 0; ev.EventDependency = null; }
             return rc;
         }
         // A host set on a previously GPU-signaled event may have ambiguous
@@ -41,7 +43,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (before is not (EventSet or EventReset)) return before;
         int result = ((delegate* unmanaged<nint, ulong, int>)d.SetEvent)(d.Handle, ev.Handle);
         if (result == Success)
+        {
             ev.EventStage = before == EventReset || ev.EventStage == HostStage ? HostStage : 0;
+            ev.EventDependency = null;
+        }
         return result;
     }
 
@@ -54,7 +59,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Bound the supported event state machine to one transition
         // per event per command; waits may follow a set.
         foreach (var action in c.EventActions)
-            if (action.Token == token && action.Kind != EventActionKind.Wait) return Poison(c);
+            if (action.Token == token && action.Kind != EventActionKind.Wait ||
+                !set && action.Dependency2 != null && action.WaitTokens?.Contains(token) == true)
+                return Poison(c);
         ((delegate* unmanaged<nint, ulong, uint, void>)(set ? d.CmdSetEvent : d.CmdResetEvent))
             (c.Handle, ev.Handle, stage);
         c.EventActions.Add(new(set ? EventActionKind.Set : EventActionKind.Reset, token, stage));
@@ -83,6 +90,16 @@ internal sealed unsafe partial class DirectVulkanDevice
                 (destination & ~(TransferReadAccess | TransferWriteAccess)) != 0) return Poison(c);
             barrier = new MemoryBarrier { SType = 46, SourceAccess = source, DestinationAccess = destination };
         }
+        // A sync2 set must pair with sync2 wait; known same-recording
+        // provenance cannot be passed through the legacy native wait.
+        foreach (ulong token in tokens)
+            for (int j = c.EventActions.Count - 1; j >= 0; j--)
+            {
+                var previous = c.EventActions[j];
+                if (previous.Token != token || previous.Kind == EventActionKind.Wait) continue;
+                if (previous.Dependency2 != null) return Poison(c);
+                break;
+            }
         // Store a bounded immutable list for submit validation; the native
         // command only receives translated handles and stack-owned barrier.
         ulong[] snapshot = tokens.ToArray();
@@ -93,9 +110,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int EventBefore(Device d, CommandBuffer c, int before, ulong token, out bool signaled, out uint stage)
+    private static int EventBefore(Device d, CommandBuffer c, int before, ulong token, out bool signaled, out ulong stage, out EventDependency2? dependency)
     {
-        signaled = false; stage = 0;
+        signaled = false; stage = 0; dependency = null;
         if (!TrySync(d, token, SyncKind.Event, out var ev)) return InitializationFailed;
         for (int j = before - 1; j >= 0; j--)
         {
@@ -103,10 +120,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (action.Token != token || action.Kind == EventActionKind.Wait) continue;
             signaled = action.Kind == EventActionKind.Set;
             stage = signaled ? action.Stage : 0;
+            dependency = signaled ? action.Dependency2 : null;
             return Success;
         }
         int rc = ((delegate* unmanaged<nint, ulong, int>)d.GetEventStatus)(d.Handle, ev.Handle);
-        if (rc == EventSet) { signaled = true; stage = ev.EventStage; return Success; }
+        if (rc == EventSet) { signaled = true; stage = ev.EventStage; dependency = ev.EventDependency; return Success; }
         return rc == EventReset ? Success : rc;
     }
 
@@ -117,21 +135,27 @@ internal sealed unsafe partial class DirectVulkanDevice
             var action = c.EventActions[i];
             if (action.Kind == EventActionKind.Wait)
             {
-                uint stages = 0;
+                ulong stages = 0;
                 foreach (ulong token in action.WaitTokens!)
                 {
-                    int rc = EventBefore(d, c, i, token, out bool signaled, out uint stage);
+                    int rc = EventBefore(d, c, i, token, out bool signaled, out ulong stage, out EventDependency2? dependency);
                     if (rc != Success) return rc;
                     // Never wait for a future host call or later GPU set
                     // under the synchronous owner/queue lifetime gate.
                     if (!signaled || stage == 0) return InitializationFailed;
+                    if (action.Dependency2 is { } wait)
+                    {
+                        if (stage == HostStage ? dependency != null || wait.SrcStage != HostStage : dependency != wait)
+                            return InitializationFailed;
+                    }
+                    else if (dependency != null) return InitializationFailed;
                     stages |= stage;
                 }
                 if (stages != action.Stage) return InitializationFailed;
             }
             else
             {
-                int rc = EventBefore(d, c, i, action.Token, out bool signaled, out _);
+                int rc = EventBefore(d, c, i, action.Token, out bool signaled, out _, out _);
                 if (rc != Success) return rc;
                 // Avoid ambiguous provenance from multiple sets without
                 // reset. Legal repeated sets are outside this small slice.
@@ -145,7 +169,11 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         foreach (var action in c.EventActions)
             if (action.Kind != EventActionKind.Wait)
-                d.SyncObjects[action.Token].EventStage = action.Kind == EventActionKind.Set ? action.Stage : 0;
+            {
+                var ev = d.SyncObjects[action.Token];
+                ev.EventStage = action.Kind == EventActionKind.Set ? action.Stage : 0;
+                ev.EventDependency = action.Kind == EventActionKind.Set ? action.Dependency2 : null;
+            }
     }
 }
 #endif

@@ -91,7 +91,7 @@ struct shared_allocation {
 };
 #define FENCE_CREATE 0x8004b701UL
 #define FENCE_SIGNAL 0x4004b702UL
-enum { Width = 32, Height = 32 };
+enum { Width = 37, Height = 29 };
 static void line(const char* s) {
     size_t n = 0;
     while (s[n])
@@ -223,11 +223,18 @@ static int run_native_buffer(unsigned seed) {
     uint32_t n = 1;
     VkPhysicalDevice physical = NULL;
     CHECK(vkEnumeratePhysicalDevices(instance, &n, &physical) >= VK_SUCCESS && physical);
-    n = 1;
-    VkExtensionProperties extension = {0};
-    CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &n, &extension) == VK_SUCCESS && n == 1);
-    for (size_t i = 0; i < sizeof(NATIVE_EXT); ++i)
-        CHECK(extension.extensionName[i] == NATIVE_EXT[i]);
+    n = 16;
+    VkExtensionProperties extensions[16] = {0};
+    CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &n, extensions) == VK_SUCCESS && n <= 16);
+    int hasNative = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        size_t j = 0;
+        while (j < sizeof(NATIVE_EXT) && extensions[i].extensionName[j] == NATIVE_EXT[j])
+            ++j;
+        if (j == sizeof(NATIVE_EXT) && extensions[i].specVersion == 7)
+            hasNative = 1;
+    }
+    CHECK(hasNative);
     line("PASS: capability-gated Android native buffer extension");
     VkQueueFamilyProperties families[256];
     n = 256;
@@ -258,7 +265,6 @@ static int run_native_buffer(unsigned seed) {
     LOAD(vkCreateImage);
     LOAD(vkDestroyImage);
     LOAD(vkGetImageMemoryRequirements);
-    LOAD(vkGetImageSubresourceLayout);
     LOAD(vkAllocateMemory);
     LOAD(vkFreeMemory);
     LOAD(vkBindImageMemory);
@@ -301,15 +307,8 @@ static int run_native_buffer(unsigned seed) {
                                    .samples = VK_SAMPLE_COUNT_1_BIT,
                                    .tiling = VK_IMAGE_TILING_LINEAR,
                                    .usage = usage};
-    VkImage layoutImage = 0;
-    CHECK(vkCreateImage(device, &imageInfo, NULL, &layoutImage) == VK_SUCCESS);
-    VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
-    VkSubresourceLayout layout = {0};
-    vkGetImageSubresourceLayout(device, layoutImage, &sub, &layout);
+    VkSubresourceLayout layout = {.rowPitch = (Width * 4 + 255) & ~255u};
     VkMemoryRequirements req = {0};
-    vkGetImageMemoryRequirements(device, layoutImage, &req);
-    CHECK(layout.rowPitch >= Width * 4 && layout.offset == 0 && req.size > 0);
-    vkDestroyImage(device, layoutImage, NULL);
     CHECK(open("/dev/podish-vulkan", 0x80002) < 0 && open("/dev/dri/renderD129", 0x80002) < 0);
     int render = open("/dev/podish-gpu", 0x80002);
     CHECK(render >= 0);
@@ -318,7 +317,7 @@ static int run_native_buffer(unsigned seed) {
     CHECK(!ioctl(render, 0x8004b802UL, &alignment) && alignment && !(alignment & (alignment - 1)));
     if (seed == 0)
         CHECK(check_shared_lifetime(render, alignment) == 0);
-    uint64_t allocationSize = (req.size + alignment - 1) & ~((uint64_t)alignment - 1);
+    uint64_t allocationSize = (layout.rowPitch * Height + alignment - 1) & ~((uint64_t)alignment - 1);
     struct shared_allocation allocation = {allocationSize, 1, -1};
     CHECK(ioctl(render, 0xc010b801UL, &allocation) < 0);
     allocation.flags = 0;
@@ -350,7 +349,8 @@ static int run_native_buffer(unsigned seed) {
     handle.data[0] = realFd;
     CHECK(vkCreateImage(device, &imageInfo, NULL, &image) == VK_SUCCESS && image);
     CHECK(vkCreateImage(device, &imageInfo, NULL, &invalid) != VK_SUCCESS); // exclusive direct producer lease
-    line("PASS: actual PGR1 host-mapped linear image import; invalid layout/fd and duplicate producer rejected");
+    line("PASS: actual PGR1 host-mapped buffer import with private optimal image; invalid layout/fd and duplicate "
+         "producer rejected");
     VkImage images[2] = {image, 0};
     int primeFds[2] = {primeFd, -1};
 #ifdef PODISH_VK_NATIVE_BUFFER_PRESENT
@@ -593,8 +593,39 @@ static int run_native_buffer(unsigned seed) {
         if (retire[i] >= 0)
             close(retire[i]);
 #else
-    line("PASS: native GPU optimal-to-linear PRIME copy, two acquisitions, actual native semaphore/fence and ready "
-         "sync-file, shared 1024 pixels red then green");
+    line("PASS: native optimal-to-PGR1 buffer copy, 37x29, two acquisitions, actual semaphore/fence, 1073 red then "
+         "green pixels");
+    if (seed == 0) {
+        // Destroy the previous import, then reacquire the exact same
+        // already-published backing with a new private optimal image.
+        // Without a real buffer->image preservation copy, the final
+        // image->buffer publication cannot retain the previous green.
+        vkDestroyImage(device, images[0], NULL);
+        images[0] = VK_NULL_HANDLE;
+        handle.data[0] = primeFds[0];
+        imageInfo.pNext = &anb;
+        CHECK(vkCreateImage(device, &imageInfo, NULL, &images[0]) == VK_SUCCESS);
+        image = images[0];
+        CHECK(vkAcquireImageANDROID(device, image, -1, 0, 0) == VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        transition(vkCmdPipelineBarrier, cmd, image, PRESENT_LAYOUT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        transition(vkCmdPipelineBarrier, cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, PRESENT_LAYOUT);
+        CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VkSubmitInfo preserve = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        CHECK(vkQueueSubmit(queue, 1, &preserve, 0) == VK_SUCCESS);
+        CHECK(vkQueueSignalReleaseImageANDROID(queue, 0, NULL, image, &release) == VK_SUCCESS && release >= 0);
+        close(release);
+        void* map = mmap(NULL, allocationSize, 1, 1, primeFds[0], 0);
+        CHECK(map != (void*)-1);
+        for (unsigned y = 0; y < Height; ++y)
+            for (unsigned x = 0; x < Width; ++x)
+                CHECK(*(const uint32_t*)((const unsigned char*)map + y * layout.rowPitch + x * 4) == 0xff00ff00u);
+        CHECK(!munmap(map, allocationSize));
+        line("PASS: previously published PGR1 reimport GPU buffer-to-optimal and release-copy preserves 1073 green "
+             "pixels");
+    }
 #endif
 #ifdef PODISH_VK_SMP
     if (seed == 4) {

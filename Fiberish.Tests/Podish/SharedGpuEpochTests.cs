@@ -107,4 +107,29 @@ public sealed class SharedGpuEpochTests
         }
         Assert.Equal(3UL, backing.SnapshotPublished());
     }
+    [Fact]
+    public void PriorPublicationIsCapturedByReservationAndClearedAfterAbandonedActiveWrite()
+    {
+        using var scheduler = new KernelScheduler();
+        var backing = new SharedGpuEpochs();
+        using (var first = backing.ReserveWrite(scheduler)!)
+        {
+            Assert.Equal(0UL, first.PriorPublished);
+            Assert.True(first.TryBegin());
+            first.Publish();
+        }
+        ulong published = backing.SnapshotPublished()!.Value;
+        using (var canceled = backing.ReserveWrite(scheduler)!)
+        {
+            Assert.Equal(published, canceled.PriorPublished);
+            // Canceled before active GPU access must preserve publication.
+        }
+        using (var abandoned = backing.ReserveWrite(scheduler)!)
+        {
+            Assert.Equal(published, abandoned.PriorPublished);
+            Assert.True(abandoned.TryBegin());
+        }
+        using var next = backing.ReserveWrite(scheduler)!;
+        Assert.Equal(0UL, next.PriorPublished);
+    }
 }

@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
 
@@ -44,6 +45,7 @@ static void* gralloc_library;
 static unsigned frame_count;
 static bool use_webgpu;
 static bool direct_gpu_only;
+static uint32_t pgr1_alignment;
 
 static const gralloc_module_t* open_gralloc(void) {
     if (gralloc)
@@ -78,8 +80,17 @@ static bool target_info(const hwc_layer_1_t* layer, struct target* target) {
                               .format = HAL_PIXEL_FORMAT_RGBA_8888,
                               .fd = -1};
     if (handle->numFds == 1 && handle->numInts >= 8 && handle->data[1] == PGR1) {
-        if (handle->data[2] < width || handle->data[3] < height || handle->data[6] < width * 4 || handle->data[7] < 0 ||
-            handle->data[8] <= 0)
+        if (handle->version != sizeof(*handle) || handle->numInts != 8 || !pgr1_alignment || handle->data[2] < width ||
+            handle->data[3] < height || handle->data[2] > 4096 || handle->data[3] > 4096 ||
+            (handle->data[4] != HAL_PIXEL_FORMAT_RGBA_8888 && handle->data[4] != HAL_PIXEL_FORMAT_RGBX_8888 &&
+             handle->data[4] != HAL_PIXEL_FORMAT_BGRA_8888))
+            return false;
+        uint64_t pitch = ((uint64_t)handle->data[2] * 4 + 255) & ~255ULL;
+        uint64_t size = (pitch * handle->data[3] + pgr1_alignment - 1) & ~((uint64_t)pgr1_alignment - 1);
+        struct stat st;
+        if (!size || size > (32ULL << 20) || handle->data[5] != (int)(pitch / 4) || handle->data[6] != (int)pitch ||
+            handle->data[7] != 0 || handle->data[8] != (int)size || fstat(handle->data[0], &st) < 0 ||
+            st.st_size != (off_t)size)
             return false;
         target->format = (uint32_t)handle->data[4];
         target->stride = (uint32_t)handle->data[6];
@@ -260,7 +271,7 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
                     submitted = true;
                 }
             }
-            if (!submitted && !direct_gpu_only)
+            if (!submitted && !direct_gpu_only && !target.prime)
                 submitted = present_shm(target_layer, &target);
             if (submitted && (++frame_count == 1 || frame_count % 120 == 0))
                 __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Presented Android frame %u via %s %ux%u", frame_count,
@@ -271,7 +282,7 @@ static int present(hwc_composer_device_1_t* device, size_t count, hwc_display_co
     if (direct_gpu_only && display && display->numHwLayers && !submitted) {
         // The direct profile has no CPU presentation relay. Preserve the
         // stock HWC descriptor cleanup, but report the failed GPU path.
-        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "Direct Vulkan target was not submitted via GPU dma-buf");
+        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "Shared GPU target was not submitted via GPU dma-buf");
         if (!rc)
             rc = -EIO;
     }
@@ -329,9 +340,18 @@ static int device_open(const hw_module_t* module, const char* id, hw_device_t** 
     char gralloc_name[PROP_VALUE_MAX] = "";
     __system_property_get("ro.hardware.gralloc", gralloc_name);
     use_webgpu = strcmp(gralloc_name, "podish_webgpu") == 0;
-    char vulkan_name[PROP_VALUE_MAX] = "";
-    __system_property_get("ro.hardware.vulkan", vulkan_name);
-    direct_gpu_only = strcmp(vulkan_name, "podish-direct") == 0;
+    // PGR1 is backend-neutral: GL-only and Direct Vulkan use the exact
+    // same no-CPU-relay display path.
+    direct_gpu_only = strcmp(gralloc_name, "podish") == 0;
+    pgr1_alignment = 0;
+    if (direct_gpu_only) {
+        int gpu = open("/dev/podish-gpu", O_RDWR | O_CLOEXEC);
+        if (gpu >= 0) {
+            if (ioctl(gpu, 0x8004b802UL, &pgr1_alignment) < 0 || (pgr1_alignment & (pgr1_alignment - 1)))
+                pgr1_alignment = 0;
+            close(gpu);
+        }
+    }
     stock_prepare = stock_device->prepare;
     stock_set = stock_device->set;
     stock_close = stock_device->common.close;

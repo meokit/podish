@@ -51,6 +51,9 @@ static void result(const char* name, VkResult rc) {
     PFN_##name name = (PFN_##name)dlsym(loader, #name);                                                                \
     CHECK(name)
 #include "android-stock-gpu-probe.h"
+#ifdef PODISH_VK_STOCK_PROMOTED
+#include "promoted-queries-probe.h"
+#endif
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
 #include "android-stock-native-buffer-probe.h"
 #endif
@@ -118,12 +121,23 @@ int main(void) {
                              .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
-    const char* instanceExts[] = {"VK_KHR_surface", "VK_KHR_android_surface"};
-    ci.enabledExtensionCount = 2;
+    const char* instanceExts[] = {"VK_KHR_surface", "VK_KHR_android_surface"
+#ifdef PODISH_VK_STOCK_SYNC2_PRESENT
+                                  ,
+                                  "VK_KHR_get_physical_device_properties2"
+#endif
+    };
+    ci.enabledExtensionCount = sizeof(instanceExts) / sizeof(instanceExts[0]);
     ci.ppEnabledExtensionNames = instanceExts;
     LOAD(vkGetInstanceProcAddr);
     LOAD(vkEnumerateDeviceExtensionProperties);
     LOAD(vkGetDeviceProcAddr);
+#endif
+#ifdef PODISH_VK_STOCK_PROMOTED
+    const char* promotedInstance = "VK_KHR_get_physical_device_properties2";
+    ci.enabledExtensionCount = 1;
+    ci.ppEnabledExtensionNames = &promotedInstance;
+    LOAD(vkGetInstanceProcAddr);
 #endif
     VkInstance instance = NULL;
     rc = vkCreateInstance(&ci, NULL, &instance);
@@ -195,9 +209,31 @@ int main(void) {
           vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
     line("PASS: stock loader maps private native_buffer v7 to public VK_KHR_swapchain v68 and owns Android surface "
          "procedures");
-    const char* swapchainExt = "VK_KHR_swapchain";
-    dci.enabledExtensionCount = 1;
-    dci.ppEnabledExtensionNames = &swapchainExt;
+    const char* swapchainExt[] = {"VK_KHR_swapchain"
+#ifdef PODISH_VK_STOCK_SYNC2_PRESENT
+                                  ,
+                                  "VK_KHR_synchronization2"
+#endif
+    };
+    dci.enabledExtensionCount = sizeof(swapchainExt) / sizeof(swapchainExt[0]);
+    dci.ppEnabledExtensionNames = swapchainExt;
+#ifdef PODISH_VK_STOCK_SYNC2_PRESENT
+    VkPhysicalDeviceSynchronization2Features presentSync2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .synchronization2 = VK_TRUE};
+    dci.pNext = &presentSync2;
+#endif
+#endif
+#ifdef PODISH_VK_STOCK_PROMOTED
+    CHECK(promoted_queries(vkGetInstanceProcAddr, instance, physical) == 0);
+    const char* promotedExts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",   "VK_KHR_map_memory2",
+                                  "VK_KHR_driver_properties",        "VK_KHR_copy_commands2", "VK_KHR_maintenance3",
+                                  "VK_KHR_synchronization2"};
+    dci.enabledExtensionCount = 7;
+    dci.ppEnabledExtensionNames = promotedExts;
+    VkPhysicalDeviceSynchronization2Features sync2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .synchronization2 = VK_TRUE};
+    VkPhysicalDeviceFeatures2 requested = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
+    dci.pNext = &requested;
 #endif
     VkDevice device = NULL;
     rc = vkCreateDevice(physical, &dci, NULL, &device);

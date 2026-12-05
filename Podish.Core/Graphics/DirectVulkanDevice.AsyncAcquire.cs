@@ -130,7 +130,7 @@ internal sealed partial class DirectVulkanDevice
                             if (ReferenceEquals(image, pending.Image))
                             {
                                 pending.Write = null;
-                                rc = CompleteNativeAcquire(device, pending.Image, pending.SemaphoreToken, signal, fence, writeEpoch);
+                                rc = CompleteNativeAcquire(device, device.Images[pending.ImageToken], pending.Image, pending.SemaphoreToken, signal, fence, writeEpoch);
                             }
                             else rc = InitializationFailed;
                         }

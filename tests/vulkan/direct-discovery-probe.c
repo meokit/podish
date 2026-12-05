@@ -224,7 +224,11 @@ int main(void) {
     CHECK(version(&api) == VK_SUCCESS && api == VK_API_VERSION_1_0);
     LOAD(vkEnumerateInstanceExtensionProperties, extensions, NULL);
     uint32_t count = 100;
-    CHECK(extensions(NULL, &count, NULL) == VK_SUCCESS && count == 0);
+    CHECK(extensions(NULL, &count, NULL) == VK_SUCCESS && count == 1);
+    VkExtensionProperties ep = {0};
+    CHECK(extensions(NULL, &count, &ep) == VK_SUCCESS && count == 1 && ep.specVersion == 2);
+    count = 0;
+    CHECK(extensions(NULL, &count, &ep) == VK_INCOMPLETE && count == 0);
     LOAD(vkCreateInstance, create, NULL);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
@@ -320,6 +324,10 @@ int main(void) {
     PFN_vkDestroyDevice destroyDevice = (PFN_vkDestroyDevice)getDevice(device, "vkDestroyDevice");
     CHECK(createBuffer && destroyBuffer && requirements && destroyDevice);
     CHECK(!getDevice(device, "vkCreateInstance") && getDevice(device, "vkQueueSubmit"));
+    CHECK(!get(instance, "vkGetPhysicalDeviceFeatures2KHR") && !getDevice(device, "vkMapMemory2KHR"));
+    CHECK(!get(instance, "vkCmdCopyImage2KHR") && !get(instance, "vkGetDescriptorSetLayoutSupportKHR"));
+    CHECK(!get(instance, "vkQueueSubmit2KHR") && !getDevice(device, "vkQueueSubmit2KHR"));
+    CHECK(!getDevice(device, "vkCmdCopyBuffer2KHR") && !getDevice(device, "vkGetDescriptorSetLayoutSupportKHR"));
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                               .size = 4096,
                               .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,

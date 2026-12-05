@@ -1364,6 +1364,44 @@ internal class Program
             }
         });
 
+        // A device profile contains no raw command or host path. Native image
+        // selection is explicit; execute via the existing run parser/handler.
+        var androidRunCommand = new Command("android-run", "Run an Android device profile with a prepared native ARM64 image");
+        var deviceConfigOption = new Option<string>("--config", "Device v1 JSON file") { IsRequired = true };
+        var deviceImageOption = new Option<string>("--image", "Prepared Android ARM64 OCI image or store directory") { IsRequired = true };
+        var deviceDryRunOption = new Option<bool>("--dry-run", "Print the resolved native CLI argument array without launching");
+        androidRunCommand.AddOption(deviceConfigOption);
+        androidRunCommand.AddOption(deviceImageOption);
+        androidRunCommand.AddOption(deviceDryRunOption);
+        androidRunCommand.SetHandler(async context =>
+        {
+            try
+            {
+                var configPath = context.ParseResult.GetValueForOption(deviceConfigOption)!;
+                if (new FileInfo(configPath).Length > 16384)
+                    throw new ArgumentException("Device configuration is too large.");
+                var device = AndroidDeviceConfig.Parse(await File.ReadAllTextAsync(configPath));
+                var runArgs = device.NativeSoftwareRunArguments(context.ParseResult.GetValueForOption(deviceImageOption)!);
+                if (context.ParseResult.GetValueForOption(deviceDryRunOption))
+                {
+                    Console.WriteLine(JsonSerializer.Serialize(runArgs, PodishCliJsonContext.Default.StringArray));
+                    return;
+                }
+                var level = context.ParseResult.GetValueForOption(logLevelOption) ?? "warn";
+                var logFile = context.ParseResult.GetValueForOption(logFileOption);
+                string[] launchArgs = logFile is null
+                    ? ["--log-level", level, .. runArgs]
+                    : ["--log-level", level, "--log-file", logFile, .. runArgs];
+                context.ExitCode = await rootCommand.InvokeAsync(NormalizeContainerArgsForPodman(launchArgs));
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
+            {
+                Console.Error.WriteLine($"[Podish.Cli] Android device: {ex.Message}");
+                context.ExitCode = 125;
+            }
+        });
+        rootCommand.AddCommand(androidRunCommand);
+
         rootCommand.AddCommand(runCommand);
         rootCommand.AddCommand(startCommand);
         rootCommand.AddCommand(psCommand);

@@ -46,7 +46,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private sealed partial class Device
     {
-        internal nint CreateDescriptorLayout, DestroyDescriptorLayout, CreateDescriptorPool, DestroyDescriptorPool,
+        internal nint GetDescriptorLayoutSupport, CreateDescriptorLayout, DestroyDescriptorLayout, CreateDescriptorPool, DestroyDescriptorPool,
             ResetDescriptorPool, AllocateDescriptorSets, FreeDescriptorSets, UpdateDescriptorSets, BindDescriptorSets;
         internal ulong UniformAlignment, StorageAlignment;
         internal uint MaxUniformRange, MaxStorageRange;
@@ -153,24 +153,11 @@ internal sealed unsafe partial class DirectVulkanDevice
     private int CreateDescriptorLayout(Session s, Device d, FiberTask task, ulong address, ulong output)
     {
         if (d.DescriptorLayouts.Count >= MaxDescriptorLayouts) return InitializationFailed;
-        Span<byte> info = stackalloc byte[32]; Read(task, address, info);
+        Span<byte> info = stackalloc byte[32], storage = stackalloc byte[MaxBindings * 24];
+        if (!ReadDescriptorLayout(task, address, info, storage, out var layouts, out var totals, out int slots))
+            return InitializationFailed;
         uint count = U32(info, 20);
-        if (!CreateHeader(info, 32) || count > MaxBindings) return InitializationFailed;
-        Span<byte> native = stackalloc byte[(int)count * 24];
-        if (count != 0) Read(task, U64(info, 24), native);
-        var layouts = new DescriptorBinding[count]; var totals = new uint[DescriptorTypes];
-        int slots = 0;
-        for (int i = 0; i < count; i++)
-        {
-            var b = native.Slice(i * 24, 24);
-            uint binding = U32(b, 0), type = U32(b, 4), n = U32(b, 8), stages = U32(b, 12);
-            if (binding >= 32 || !DescriptorType(type) || n is 0 or > 4 || stages == 0 || (stages & ~0x31u) != 0 ||
-                U64(b, 16) != 0 || slots + n > MaxSlots) return InitializationFailed;
-            for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return InitializationFailed;
-            totals[type] += n;
-            if (totals[type] > 4) return InitializationFailed;
-            layouts[i] = new(binding, type, n, slots, stages); slots += (int)n;
-        }
+        var native = storage[..((int)count * 24)];
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token), handle = 0;
         InitHeader(info, 32); Put32(info, 20, count);
@@ -184,6 +171,51 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (handle == 0) return InitializationFailed;
         try { d.DescriptorLayouts.Add(token, new(handle, layouts, totals, slots)); WriteToken(task, output, token); }
         catch { d.DescriptorLayouts.Remove(token); DestroyDescriptorNative(d, d.DestroyDescriptorLayout, handle); throw; }
+        return Success;
+    }
+
+    private static bool ReadDescriptorLayout(FiberTask task, ulong address, Span<byte> info, Span<byte> native,
+        out DescriptorBinding[] layouts, out uint[] totals, out int slots)
+    {
+        layouts = []; totals = []; slots = 0;
+        Read(task, address, info);
+        uint count = U32(info, 20);
+        if (!CreateHeader(info, 32) || count > MaxBindings) return false;
+        native = native[..((int)count * 24)];
+        if (count != 0) Read(task, U64(info, 24), native);
+        layouts = new DescriptorBinding[count]; totals = new uint[DescriptorTypes];
+        for (int i = 0; i < count; i++)
+        {
+            var b = native.Slice(i * 24, 24);
+            uint binding = U32(b, 0), type = U32(b, 4), n = U32(b, 8), stages = U32(b, 12);
+            if (binding >= 32 || !DescriptorType(type) || n is 0 or > 4 || stages == 0 || (stages & ~0x31u) != 0 ||
+                U64(b, 16) != 0 || slots + n > MaxSlots) return false;
+            for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return false;
+            totals[type] += n;
+            if (totals[type] > 4) return false;
+            layouts[i] = new(binding, type, n, slots, stages); slots += (int)n;
+        }
+        return true;
+    }
+
+    private static int DescriptorLayoutSupport(Device d, FiberTask task, ulong address, ulong output)
+    {
+        if (d.GetDescriptorLayoutSupport == 0 ||
+            !PlainPromotedOutput(task, output, DirectVulkanStruct.DescriptorSetLayoutSupport)) return InitializationFailed;
+        Span<byte> info = stackalloc byte[32], storage = stackalloc byte[MaxBindings * 24];
+        Span<byte> support = stackalloc byte[24];
+        InitHeader(support, (uint)DirectVulkanStruct.DescriptorSetLayoutSupport);
+        if (ReadDescriptorLayout(task, address, info, storage, out _, out _, out _))
+        {
+            uint count = U32(info, 20);
+            InitHeader(info, 32); Put32(info, 20, count);
+            fixed (byte* p = info, b = storage, result = support)
+            {
+                if (count != 0) PutPointer(info, 24, b);
+                ((delegate* unmanaged<nint, void*, void*, void>)d.GetDescriptorLayoutSupport)(d.Handle, p, result);
+            }
+        }
+        Write(task, GuestOffset(output, 16), support.Slice(16, 4));
         return Success;
     }
 

@@ -8,24 +8,49 @@ import unittest
 from abi import VULKAN, VULKAN_ANDROID, VULKAN_HAL, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry, vulkan_argument_locations, vulkan_frame_words
 from generate import PAGE, SONAME, elf, thunks, write_if_changed, emit_vulkan_arguments
 from elf import Code
+from abi import VULKAN_INVENTORY, VULKAN_PROMOTED_POLICY, VULKAN_PROMOTED_STRUCTURES, vulkan_canonical_name
 
 
 class GeneratedElfTests(unittest.TestCase):
     def test_registry_signatures(self):
-        self.assertEqual(len(VULKAN_REGISTRY), 138)
+        self.assertGreater(len(VULKAN_REGISTRY), 234)
         self.assertEqual(len(VULKAN_ANDROID), 4)
         self.assertEqual(VULKAN_HAL, VULKAN + VULKAN_ANDROID)
         self.assertEqual(vulkan_argument_locations("vkAcquireImageANDROID"), [("x", i) for i in range(5)])
         self.assertEqual(vulkan_argument_locations("vkGetSwapchainGrallocUsage2ANDROID"), [("x", i) for i in range(6)])
         self.assertIn(b"vkAcquireImageANDROID\0", thunks(hal=True))
         self.assertNotIn(b"vkAcquireImageANDROID\0", thunks()[0])
-        self.assertEqual({e[0] for e in VULKAN} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}, set(VULKAN_REGISTRY))
+        self.assertTrue(({e[0] for e in VULKAN} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}).issubset(VULKAN_REGISTRY))
         self.assertEqual(VULKAN_REGISTRY["vkWaitForFences"][1][-1], ["uint64_t timeout", "uint64_t"])
         self.assertEqual(len(VULKAN_REGISTRY["vkCmdWaitEvents"][1]), 11)
         self.assertEqual(vulkan_argument_locations("vkCmdSetLineWidth"), [("x", 0), ("s", 0)])
         self.assertEqual(vulkan_argument_locations("vkCmdSetDepthBias"), [("x", 0), ("s", 0), ("s", 1), ("s", 2)])
         self.assertEqual(vulkan_argument_locations("vkCmdSetBlendConstants"), [("x", 0), ("x", 1)])
         self.assertEqual(vulkan_frame_words(vulkan_entry(("vkCmdWaitEvents", 1001, "borrow", "device"))[2]), 14)
+
+    def test_promoted_inventory(self):
+        self.assertEqual({k: len(v["commands"]) for k, v in VULKAN_INVENTORY["core"].items()},
+                         {"1.0": 137, "1.1": 28, "1.2": 13, "1.3": 37, "1.4": 19})
+        self.assertEqual(len(VULKAN_INVENTORY["aliases"]), 97)
+        self.assertEqual(len(VULKAN_INVENTORY["promoted"]), 92)
+        self.assertEqual(VULKAN_INVENTORY["promoted"]["VK_EXT_line_rasterization"]["promotionPath"],
+                         ["VK_KHR_line_rasterization", "VK_VERSION_1_4"])
+        self.assertTrue(any(f["name"] == "fullDrawIndexUint32"
+                            for req in VULKAN_INVENTORY["core"]["1.4"]["featureRequirements"]
+                            for f in req["features"]))
+        entries = {e[0]: e for e in VULKAN}
+        for name, op, bit, scope in VULKAN_PROMOTED_POLICY:
+            canonical = vulkan_canonical_name(name)
+            self.assertIn(name, entries)
+            self.assertNotIn(canonical, entries)  # no core 1.1+ exposure
+            self.assertEqual(entries[name][1], op)
+            self.assertEqual(vulkan_argument_locations(name), vulkan_argument_locations(canonical))
+            self.assertIn(bit, (1, 2, 4, 8, 64, 128, 256))
+            self.assertEqual(entries[name][-1], scope)
+        self.assertEqual(len({s for _, s, _ in VULKAN_PROMOTED_STRUCTURES}), len(VULKAN_PROMOTED_STRUCTURES))
+        for name, _, size in VULKAN_PROMOTED_STRUCTURES:
+            self.assertIn(name, VULKAN_INVENTORY["structures"])
+            self.assertEqual(size % 8, 0)
 
     def test_mixed_fp_and_long_frames(self):
         code = Code()

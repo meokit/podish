@@ -259,20 +259,27 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private int Bind(Device d, ulong bufferToken, ulong memoryToken, ulong offset)
+    private static bool ValidateBufferBinding(Device d, ulong bufferToken, ulong memoryToken, ulong offset,
+        out Buffer buffer, out Allocation memory)
     {
-        if (!d.Buffers.TryGetValue(bufferToken, out var buffer) || buffer.MemoryToken != 0 ||
-            !d.Allocations.TryGetValue(memoryToken, out var memory) || memory.ImageOnly) return InitializationFailed;
+        memory = null!;
+        if (!d.Buffers.TryGetValue(bufferToken, out buffer!) || buffer.MemoryToken != 0 ||
+            !d.Allocations.TryGetValue(memoryToken, out memory!) || memory.ImageOnly) return false;
         var requirements = buffer.Requirements;
         if ((requirements.TypeBits & (1u << (int)memory.Type)) == 0 ||
             (offset & (requirements.Alignment - 1)) != 0 || !Contains(memory.Size, offset, requirements.Size))
-            return InitializationFailed;
-        // No overlapping bindings or aliasing in this prototype. That makes
-        // ownership and coherent staging intervals unambiguous.
+            return false;
         foreach (var other in d.Buffers.Values)
             if (other.MemoryToken == memoryToken &&
                 Overlap(offset, requirements.Size, other.MemoryOffset, other.Requirements.Size))
-                return InitializationFailed;
+                return false;
+        return true;
+    }
+
+    private int Bind(Device d, ulong bufferToken, ulong memoryToken, ulong offset)
+    {
+        if (!ValidateBufferBinding(d, bufferToken, memoryToken, offset, out var buffer, out var memory))
+            return InitializationFailed;
         int rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindMemory)
             (d.Handle, buffer.Handle, memory.Handle, offset);
         if (rc == Success)

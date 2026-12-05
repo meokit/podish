@@ -96,6 +96,12 @@ struct PodishApp: App {
         .defaultSize(width: 1280, height: 800)
         .commands {
             CommandMenu("Desktop") {
+                Button("Android Device Library (Preview)") {
+                    NotificationCenter.default.post(name: .podishShowAndroidPreview, object: nil)
+                }
+
+                Divider()
+
                 Button("Show Launcher") {
                     desktopSession.focusLauncher()
                 }

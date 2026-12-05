@@ -1,0 +1,80 @@
+CONSOLE error Failed to load resource: the server responded with a status of 404 (File not found)
+CONSOLE error Failed to load resource: the server responded with a status of 404 (File not found)
+PASS create validation save reload mobile export and real missing-image error
+PASS actual Android session created, waiting for frames
+POLL 0 Session started · waiting for display
+POLL 1 Session started · waiting for display
+POLL 2 Session started · waiting for display
+POLL 3 Session started · waiting for display
+POLL 4 Session started · waiting for display
+POLL 5 Session started · waiting for display
+POLL 6 Session started · waiting for display
+POLL 7 Session started · waiting for display
+POLL 8 Session started · waiting for display
+POLL 9 Session started · waiting for display
+POLL 10 Session started · waiting for display
+POLL 11 Session started · waiting for display
+POLL 12 Session started · waiting for display
+POLL 13 Session started · waiting for display
+POLL 14 Session started · waiting for display
+POLL 15 Session started · waiting for display
+POLL 16 Session started · waiting for display
+POLL 17 Session started · waiting for display
+POLL 18 Session started · waiting for display
+POLL 19 Session started · waiting for display
+POLL 20 Session started · waiting for display
+POLL 21 Session started · waiting for display
+POLL 22 Session started · waiting for display
+POLL 23 Session started · waiting for display
+POLL 24 Session started · waiting for display
+POLL 25 Session started · waiting for display
+POLL 26 Session started · waiting for display
+POLL 27 Session started · waiting for display
+POLL 28 Session started · waiting for display
+POLL 29 Session started · waiting for display
+POLL 30 Session started · waiting for display
+POLL 31 Session started · waiting for display
+POLL 32 Session started · waiting for display
+POLL 33 Session started · waiting for display
+POLL 34 Session started · waiting for display
+POLL 35 Session started · waiting for display
+POLL 36 Session started · waiting for display
+POLL 37 Session started · waiting for display
+POLL 38 Session started · waiting for display
+POLL 39 Session started · waiting for display
+POLL 40 Session started · waiting for display
+POLL 41 Session started · waiting for display
+POLL 42 Session started · waiting for display
+POLL 43 Session started · waiting for display
+POLL 44 Session started · waiting for display
+POLL 45 Session started · waiting for display
+POLL 46 Session started · waiting for display
+POLL 47 Session started · waiting for display
+POLL 48 Session started · waiting for display
+POLL 49 Session started · waiting for display
+POLL 50 Session started · waiting for display
+POLL 51 Session started · waiting for display
+POLL 52 Session started · waiting for display
+POLL 53 Session started · waiting for display
+POLL 54 Session started · waiting for display
+POLL 55 Session started · waiting for display
+POLL 56 Session started · waiting for display
+POLL 57 Session started · waiting for display
+POLL 58 Session started · waiting for display
+POLL 59 Session started · waiting for display
+POLL 60 Session started · waiting for display
+POLL 61 Session started · waiting for display
+POLL 62 Session started · waiting for display
+POLL 63 Session started · waiting for display
+POLL 64 Session started · waiting for display
+POLL 65 Session started · waiting for display
+POLL 66 Session started · waiting for display
+POLL 67 Session started · waiting for display
+POLL 68 Session started · waiting for display
+POLL 69 Session started · waiting for display
+POLL 70 Session started · waiting for display
+POLL 71 Session started · waiting for display
+No first frame within 12-minute window
+CONSOLE error [15:53:07.882] [FAIL] Podish.Core.PodishContext: KernelScheduler returned but main task has not exited. status=Waiting mode=WaitingAsyncSyscall pendingSyscall=True continuation=False
+PASS stop and re-enabled config
+PASS cancel fresh worker

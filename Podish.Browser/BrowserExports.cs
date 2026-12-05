@@ -164,8 +164,26 @@ public static partial class BrowserExports
     public static Task<string> StartAndroidDesktopWithWebGpu(string imageJsonUrl, int rows, int cols) =>
         StartStoredImage(imageJsonUrl, rows, cols, android: true, hardwareDisplay: true);
 
+    [JSExport]
+    public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols)
+    {
+        try
+        {
+            var config = AndroidDeviceConfig.Parse(configJson);
+            var uri = new Uri(imageJsonUrl, UriKind.Absolute);
+            if (uri.Scheme is not ("http" or "https") || uri.AbsolutePath != config.ImagePath ||
+                uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0)
+                return Task.FromResult(Json(false, error: "Image URL does not match the device profile."));
+            return StartStoredImage(imageJsonUrl, rows, cols, android: true, config: config);
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
+        {
+            return Task.FromResult(Json(false, error: ex.Message));
+        }
+    }
+
     private static async Task<string> StartStoredImage(string imageJsonUrl, int rows, int cols, bool android,
-        bool angleWebGpuProbe = false, bool hardwareDisplay = false)
+        bool angleWebGpuProbe = false, bool hardwareDisplay = false, AndroidDeviceConfig? config = null)
     {
         if (string.IsNullOrWhiteSpace(imageJsonUrl))
             return Json(false, error: "imageJsonUrl is required");
@@ -193,43 +211,30 @@ public static partial class BrowserExports
 
         try
         {
-            var session = await context.StartWithRootFileSystemAsync(new PodishRunSpec
+            var device = android ? config ?? AndroidDeviceConfig.Default : null;
+            var spec = device is not null
+                ? device.CreateBrowserSpec(imageJsonUrl, (ushort)rows, (ushort)cols, (runtime, scheduler, uts, ownerPid) =>
                 {
-                    Name = android ? "browser-android" : "browser-layer-shell",
-                    Hostname = android ? "browser-android" : "browser-layer-shell",
+                    if (!hardwareDisplay)
+                        BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid, device.Width, device.Height);
+                    if (angleWebGpuProbe || hardwareDisplay)
+                        BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay);
+                    if (hardwareDisplay)
+                        BrowserAngleGles.Register(runtime);
+                }, hardwareDisplay)
+                : new PodishRunSpec
+                {
+                    Name = "browser-layer-shell",
+                    Hostname = "browser-layer-shell",
                     Rootfs = imageJsonUrl,
-                    Exe = android ? "/init" : "/bin/sh",
-                    ExeArgs = android ? [
-                        "androidboot.hardware=redroid", "androidboot.podish=1", "androidboot.podish_wasm=1",
-                        "androidboot.use_memfd=1",
-                        "androidboot.redroid_gpu_mode=guest", "androidboot.podish_wayland=1",
-                        $"androidboot.podish_webgpu={(hardwareDisplay ? 1 : 0)}",
-                        $"androidboot.redroid_width={BrowserAndroidDesktop.Width}",
-                        $"androidboot.redroid_height={BrowserAndroidDesktop.Height}",
-                        "androidboot.redroid_dpi=120", "androidboot.redroid_fps=30"
-                    ] : [],
-                    AndroidBinder = android,
-                    MemoryQuotaBytes = android ? 1536L * 1024 * 1024 : null,
-                    CpuOptions = android ? ["JitMode=exact", "BlockCacheSize=8m"] : [],
-                    WaylandServer = android,
-                    WaylandDesktopWidth = BrowserAndroidDesktop.Width,
-                    WaylandDesktopHeight = BrowserAndroidDesktop.Height,
-                    ConfigureVirtualDaemons = android ? (runtime, scheduler, uts, ownerPid) =>
-                    {
-                        if (!hardwareDisplay)
-                            BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid);
-                        if (angleWebGpuProbe || hardwareDisplay)
-                            BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay);
-                        if (hardwareDisplay)
-                            BrowserAngleGles.Register(runtime);
-                    } : null,
+                    Exe = "/bin/sh",
                     Interactive = true,
                     Tty = true,
                     TerminalRows = (ushort)rows,
                     TerminalCols = (ushort)cols,
-                    Strace = false,
                     NetworkMode = NetworkMode.Host
-                },
+                };
+            var session = await context.StartWithRootFileSystemAsync(spec,
                 BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl),
                 "browserwasm",
                 imageJsonUrl);

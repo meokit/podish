@@ -54,7 +54,9 @@ function resolveBootResource(type, name, defaultUri) {
         return defaultUri;
     if (type !== 'dotnetwasm' && !(typeof name === 'string' && name.endsWith('.wasm')))
         return defaultUri;
-    if (shouldUseRawWasm())
+    // The runtime may pass its previously resolved URL on a repeated load.
+    // This matters when the device library creates successive fresh workers.
+    if (shouldUseRawWasm() || /\.(?:br|gz)(?:[?#]|$)/.test(defaultUri))
         return defaultUri;
     return `${defaultUri}.br`;
 }
@@ -310,6 +312,8 @@ async function invoke(method, args) {
     const fn = browserExports[method];
     if (typeof fn !== 'function')
         throw new Error(`Unknown BrowserExports method: ${method}`);
+    if (method === 'StartAndroidDevice' && new URL(args[0]).origin !== self.location.origin)
+        throw new Error('Device image must be served from the same origin');
     if (method === 'StartAndroidDesktopWithWebGpu') {
         if (!desktopGpuCanvas || !await prepareAngleWebGpuProbe(desktopGpuCanvas))
             throw new Error('Android WebGPU display initialization failed');

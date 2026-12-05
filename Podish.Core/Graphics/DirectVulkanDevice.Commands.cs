@@ -375,6 +375,21 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdUpdateBuffer:
                 try { return RecordUpdate(d, command, task, f[2], f[3], f[4], f[5]); }
                 catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
+            case DirectVulkanOperation.CmdPipelineBarrier2:
+            case DirectVulkanOperation.CmdSetEvent2:
+            case DirectVulkanOperation.CmdResetEvent2:
+            case DirectVulkanOperation.CmdWaitEvents2:
+            case DirectVulkanOperation.CmdWriteTimestamp2:
+                try { return RecordSync2(d, command, task, f); }
+                catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
+            case DirectVulkanOperation.CmdCopyBuffer2:
+            case DirectVulkanOperation.CmdCopyImage2:
+            case DirectVulkanOperation.CmdCopyBufferToImage2:
+            case DirectVulkanOperation.CmdCopyImageToBuffer2:
+            case DirectVulkanOperation.CmdBlitImage2:
+            case DirectVulkanOperation.CmdResolveImage2:
+                try { return RecordCopy2(d, command, task, f); }
+                catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
             case DirectVulkanOperation.CmdCopyBuffer:
                 try { return RecordCopy(d, command, task, f[2], f[3], (uint)f[4], f[5]); }
                 catch (GuestTransferException)
@@ -561,6 +576,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanRecord(d, command) || count != 1) return Poison(command);
         Span<byte> bytes = stackalloc byte[24];
         Read(task, regions, bytes);
+        return RecordCopyRegion(d, command, source, destination, bytes);
+    }
+
+    private static int RecordCopyRegion(Device d, CommandBuffer command, ulong source, ulong destination, ReadOnlySpan<byte> bytes)
+    {
+        if (!CanRecord(d, command)) return Poison(command);
         ulong sourceOffset = U64(bytes, 0), destinationOffset = U64(bytes, 8), length = U64(bytes, 16);
         if (((sourceOffset | destinationOffset | length) & 3UL) != 0 ||
             !TryResourceRange(d, source, sourceOffset, length, TransferSource, out var src, out var read) ||
@@ -585,6 +606,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             // Reject before reading any nested bind arrays or passing handles.
             DirectVulkanOperation.QueueBindSparse => FeatureNotPresent,
             DirectVulkanOperation.QueueSignalReleaseImageANDROID => ReleaseNativeBuffer(d, task, f),
+            DirectVulkanOperation.QueueSubmit2 => d.Lost || d.Pending ? DeviceLost : Submit2(s, d, task, f),
             DirectVulkanOperation.QueueSubmit => d.Lost || d.Pending ? DeviceLost : Submit(s, d, task, (uint)f[2], f[3], f[4]),
             _ => InitializationFailed
         };
@@ -621,14 +643,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int Submit(Session s, Device d, FiberTask task, uint count, ulong address, ulong fence)
     {
         if (count != 1 || !SupportsTransfer(d)) return InitializationFailed;
-        ulong nativeFence = 0;
-        if (fence != 0)
-        {
-            if (!TrySync(d, fence, SyncKind.Fence, out var obj)) return InitializationFailed;
-            int status = ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, obj.Handle);
-            if (status != NotReady) return status == Success ? InitializationFailed : status;
-            nativeFence = obj.Handle;
-        }
+        int fenceResult = SubmitFence(d, fence, out ulong nativeFence);
+        if (fenceResult != Success) return fenceResult;
         Span<byte> bytes = stackalloc byte[72];
         Read(task, address, bytes);
         if (U32(bytes, 0) != 4 || U64(bytes, 8) != 0 || U32(bytes, 40) != 1)
@@ -657,7 +673,33 @@ internal sealed unsafe partial class DirectVulkanDevice
         Read(task, commands, bytes[..8]);
         if (!ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, U64(bytes, 0), out ulong token))
             return InitializationFailed;
-        if (!d.Commands.TryGetValue(token, out var command) || command.Level != 0 || command.State != CommandState.Executable ||
+        if (!d.Commands.TryGetValue(token, out var command)) return InitializationFailed;
+        nint native = command.Handle;
+        var submit = new SubmitInfo
+        {
+            SType = 4, Count = 1, Commands = &native,
+            WaitCount = waitCount, WaitSemaphores = waitHandles, WaitStages = waitStages,
+            SignalCount = signalCount, SignalSemaphores = signalHandles
+        };
+        return SubmitCommand(d, task, command, nativeFence, waitTokens[..(int)waitCount],
+            signalTokens[..(int)signalCount], &submit, false);
+    }
+
+    private static int SubmitFence(Device d, ulong fence, out ulong nativeFence)
+    {
+        nativeFence = 0;
+        if (fence == 0) return Success;
+        if (!TrySync(d, fence, SyncKind.Fence, out var obj)) return InitializationFailed;
+        int status = ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, obj.Handle);
+        if (status != NotReady) return status == Success ? InitializationFailed : status;
+        nativeFence = obj.Handle;
+        return Success;
+    }
+
+    private static int SubmitCommand(Device d, FiberTask task, CommandBuffer command, ulong nativeFence,
+        ReadOnlySpan<ulong> waitTokens, ReadOnlySpan<ulong> signalTokens, void* submit, bool sync2)
+    {
+        if (command.Level != 0 || command.State != CommandState.Executable ||
             command.NativeRecording || !ValidateSecondary(d, command)) return InitializationFailed;
 
         if (!ValidateQueryActions(d, command)) return Poison(command);
@@ -702,15 +744,8 @@ internal sealed unsafe partial class DirectVulkanDevice
 
         if (command.Indices is { } indices && command.Indirect is { } indirect && RangesOverlap(indices.Range, indirect.Range) ||
             !ValidateIndexSnapshot(d, command, task) || !ValidateIndirectSnapshot(d, command, task)) return Poison(command);
-        nint native = command.Handle;
-        var submit = new SubmitInfo
-        {
-            SType = 4, Count = 1, Commands = &native,
-            WaitCount = waitCount, WaitSemaphores = waitHandles, WaitStages = waitStages,
-            SignalCount = signalCount, SignalSemaphores = signalHandles
-        };
-        int rc = ((delegate* unmanaged<nint, uint, SubmitInfo*, ulong, int>)d.QueueSubmit)
-            (d.Queue, 1, &submit, nativeFence);
+        int rc = ((delegate* unmanaged<nint, uint, void*, ulong, int>)(sync2 ? d.QueueSubmit2 : d.QueueSubmit))
+            (d.Queue, 1, submit, nativeFence);
         if (rc != Success) return rc;
         // Synchronous subset: immediately wait on the real GPU queue.
         d.Pending = true;
@@ -723,8 +758,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             return rc;
         }
 
-        foreach (ulong semaphore in waitTokens[..(int)waitCount]) d.SyncObjects[semaphore].Signaled = false;
-        foreach (ulong semaphore in signalTokens[..(int)signalCount]) d.SyncObjects[semaphore].Signaled = true;
+        foreach (ulong semaphore in waitTokens) d.SyncObjects[semaphore].Signaled = false;
+        foreach (ulong semaphore in signalTokens) d.SyncObjects[semaphore].Signaled = true;
         CommitQueryActions(d, command);
         CommitEventActions(d, command);
         foreach (var use in command.UsedImages)

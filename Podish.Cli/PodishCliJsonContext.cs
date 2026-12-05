@@ -6,6 +6,7 @@ namespace Podish.Cli;
 [JsonSourceGenerationOptions(
     DefaultIgnoreCondition = JsonIgnoreCondition.Never,
     PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(string[]))]
 [JsonSerializable(typeof(ContainerLogEntry))]
 [JsonSerializable(typeof(ContainerEvent))]
 [JsonSerializable(typeof(OciStoredImage))]

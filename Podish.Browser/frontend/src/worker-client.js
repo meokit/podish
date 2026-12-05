@@ -61,7 +61,7 @@ function attachTimerControl(buffer) {
     }
 }
 
-function createPodishWorkerClient() {
+export function createPodishWorkerClient() {
     const workerUrl = new URL('/podish-worker.mjs', globalThis.location?.href ?? 'http://localhost/')
     const pageSearch = globalThis.location?.search
     if (pageSearch) {
@@ -94,13 +94,19 @@ function createPodishWorkerClient() {
     let desktop = null
     let desktopFrameInFlight = null
     let desktopHasFrame = false
+    let terminated = false
+    let onFrameCallback = null
+    let onErrorCallback = null
+    let onLogCallback = null
 
     function updateNetworkActivity(delta) {
         networkActivityCount = Math.max(0, networkActivityCount + delta)
         onNetworkActivityChange?.(networkActivityCount > 0)
     }
 
+    let rejectReady
     const ready = new Promise((resolve, reject) => {
+        rejectReady = reject
         const onMessage = event => {
             const message = event.data
             if (message?.type === 'ready') {
@@ -113,6 +119,14 @@ function createPodishWorkerClient() {
         }
         worker.addEventListener('message', onMessage)
         worker.addEventListener('error', event => reject(event.error ?? new Error(event.message)))
+    })
+
+    worker.addEventListener('error', event => {
+        if (terminated) return
+        const error = event.error ?? new Error(event.message || 'Worker failed.')
+        for (const entry of pending.values()) entry.reject(error)
+        pending.clear()
+        onErrorCallback?.(error)
     })
 
     worker.postMessage({
@@ -255,7 +269,7 @@ function createPodishWorkerClient() {
                 sabState.irq.signal(IRQ_HTTP_RPC)
                 return
             }
-            if (sabState.httpRpc.findSlotByRequestId(request.requestId) < 0) {
+            if (terminated || sabState.httpRpc.findSlotByRequestId(request.requestId) < 0) {
                 void response.body.cancel().catch(() => {})
                 return
             }
@@ -381,6 +395,7 @@ function createPodishWorkerClient() {
 
         const level = merged[0] | 0
         const text = merged.length > 1 ? decoder.decode(merged.subarray(1)) : ''
+        onLogCallback?.(level, text)
         switch (level) {
             case 0:
             case 1:
@@ -459,8 +474,9 @@ function createPodishWorkerClient() {
         runtimePumpStarted = true
         void (async () => {
             const runtimeMask = IRQ_OUTPUT_READY | IRQ_LOG_READY | IRQ_TIMER_CONTROL
-            while (true) {
+            while (!terminated) {
                 const flags = await sabState.irq.wait(runtimeMask)
+                if (terminated) break
                 if (!flags)
                     continue
                 if (flags & IRQ_OUTPUT_READY)
@@ -511,6 +527,7 @@ function createPodishWorkerClient() {
     }
 
     worker.addEventListener('message', event => {
+        if (terminated) return
         const message = event.data
         if (message?.type === 'http-rpc-kick') {
             processHttpRpcKick()
@@ -527,6 +544,7 @@ function createPodishWorkerClient() {
                 if (!desktopHasFrame) {
                     console.info(`[podish/android] first Wayland shm frame ${width}x${height}`)
                     desktopHasFrame = true
+                    onFrameCallback?.({width, height})
                 }
             } finally {
                 Atomics.store(desktopFrameInFlight, 0, 0)
@@ -557,6 +575,7 @@ function createPodishWorkerClient() {
         ready,
         invoke,
         attachDesktop(canvas, hardwareDisplay = false) {
+            desktopHasFrame = false
             if (hardwareDisplay) {
                 const target = canvas.transferControlToOffscreen()
                 worker.postMessage({type: 'attach-gpu-desktop', canvas: target}, [target])
@@ -576,7 +595,28 @@ function createPodishWorkerClient() {
         signalSchedulerWake,
         startRunLoop,
         terminate() {
+            if (terminated) return
+            terminated = true
             worker.terminate()
+            rejectReady(new Error('Session stopped.'))
+            if (activeTimerId !== null) globalThis.clearTimeout(activeTimerId)
+            for (const controller of openingHttpRequests.values()) controller.abort()
+            for (const requestId of activeHttpStreams.keys()) void disposeHttpStream(requestId)
+            for (const entry of pending.values()) entry.reject(new Error('Session stopped.'))
+            pending.clear()
+            // Wake the page-side async pump so it can release SAB references.
+            sabState.irq.signal(IRQ_OUTPUT_READY)
+            onOutputCallback = onControlCallback = onNetworkActivityChange = onFrameCallback = onErrorCallback = onLogCallback = null
+        },
+        onFrame(cb) {
+            onFrameCallback = cb
+        },
+        onError(cb) {
+            onErrorCallback = cb
+        },
+        onLog(cb) {
+            onLogCallback = cb
+            ensureRuntimePump()
         },
         onOutput(cb) {
             onOutputCallback = cb
@@ -593,38 +633,46 @@ function createPodishWorkerClient() {
     }
 }
 
-const podishWorker = createPodishWorkerClient()
+// The legacy console owns a single lazily constructed client. The device
+// library creates a fresh worker per session (including its temporary overlay).
+let legacyWorker
+const getLegacyWorker = () => legacyWorker ??= createPodishWorkerClient()
+const podishWorker = {
+    get ready() { return getLegacyWorker().ready },
+    onOutput: cb => getLegacyWorker().onOutput(cb),
+    onControl: cb => getLegacyWorker().onControl(cb),
+}
 
 export function attachDesktop(canvas, hardwareDisplay) {
-    podishWorker.attachDesktop(canvas, hardwareDisplay)
+    getLegacyWorker().attachDesktop(canvas, hardwareDisplay)
 }
 
 export async function callWorker(method, args = [], transfer = []) {
-    return podishWorker.invoke(method, args, transfer)
+    return getLegacyWorker().invoke(method, args, transfer)
 }
 
 export function writeSessionInput(bytes) {
-    return podishWorker.writeInput(bytes)
+    return getLegacyWorker().writeInput(bytes)
 }
 
 export function writeSessionResize(rows, cols) {
-    return podishWorker.writeResize(rows, cols)
+    return getLegacyWorker().writeResize(rows, cols)
 }
 
 export function onWorkerNetworkActivityChange(cb) {
-    podishWorker.onNetworkActivityChange(cb)
+    getLegacyWorker().onNetworkActivityChange(cb)
 }
 
 export function startSessionRunLoop() {
-    podishWorker.startRunLoop()
+    getLegacyWorker().startRunLoop()
 }
 
 export function wakeSessionRuntime() {
-    podishWorker.signalSchedulerWake()
+    getLegacyWorker().signalSchedulerWake()
 }
 
 export function stopSessionViaSab() {
-    return podishWorker.stopSession()
+    return getLegacyWorker().stopSession()
 }
 
 export {podishWorker, encoder, decoder}

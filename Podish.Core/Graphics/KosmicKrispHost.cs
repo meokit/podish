@@ -12,6 +12,15 @@ internal static unsafe class KosmicKrispHost
     // Validation creates only a temporary Vulkan instance, not a VkDevice or queue.
     internal static nint Load(string path, string environment, out nint resolver)
     {
+        nint library = Open(path, environment, out resolver);
+        try { Validate(resolver, (1u << 22) | (2u << 12)); return library; }
+        catch { NativeLibrary.Free(library); throw; }
+    }
+
+    // Vulkan needs to select its native API ceiling before the one identity
+    // probe. Open alone is never sufficient for exposing a driver to guests.
+    internal static nint Open(string path, string environment, out nint resolver)
+    {
         if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) ||
             RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
             throw new PlatformNotSupportedException("Native Vulkan requires KosmicKrisp on an Apple ARM64 host.");
@@ -23,7 +32,6 @@ internal static unsafe class KosmicKrispHost
         {
             // Bind the packaged ICD directly. A system loader is not supported.
             resolver = NativeLibrary.GetExport(library, "vk_icdGetInstanceProcAddr");
-            Validate(resolver);
             return library;
         }
         catch
@@ -67,19 +75,19 @@ internal static unsafe class KosmicKrispHost
     {
         [FieldOffset(0)] public uint SType;
         [FieldOffset(8)] public DriverProperties* Next;
+        [FieldOffset(16)] public uint ApiVersion;
     }
 
     // Query the real device identity; a file name, path or ICD resolver alone
     // does not identify the driver. The configured native driver is trusted.
-    private static void Validate(nint resolver)
+    internal static void Validate(nint resolver, uint apiVersion, Action<nint, nint, uint>? inspect = null)
     {
-        const uint version12 = (1u << 22) | (2u << 12);
         const uint kosmicKrispDriverId = 28; // VK_DRIVER_ID_MESA_KOSMICKRISP
         const uint maxPhysicalDevices = 64;
         var createInstance = (delegate* unmanaged<InstanceInfo*, void*, nint*, int>)Proc(resolver, 0, "vkCreateInstance\0"u8);
         if (createInstance == null) throw new EntryPointNotFoundException("Host Vulkan vkCreateInstance");
 
-        var application = new ApplicationInfo { SType = 0, ApiVersion = version12 };
+        var application = new ApplicationInfo { SType = 0, ApiVersion = apiVersion };
         var info = new InstanceInfo { SType = 1, Application = &application };
         nint instance = 0;
         if (createInstance(&info, null, &instance) != 0 || instance == 0)
@@ -106,6 +114,7 @@ internal static unsafe class KosmicKrispHost
                 properties(device, &props);
                 if (driver.DriverId != kosmicKrispDriverId)
                     throw new InvalidOperationException("Unsupported native Vulkan driver: only KosmicKrisp is supported.");
+                inspect?.Invoke(instance, device, props.ApiVersion);
             }
         }
         finally { destroy(instance, null); }
