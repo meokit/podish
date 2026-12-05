@@ -121,6 +121,19 @@ static int inflight_close(void* loader, VkPhysicalDevice physical, VkInstance in
     CHECK(vkAllocateMemory(device, &unrelated, NULL, &staging) == VK_SUCCESS);
     void* mapped = NULL;
     CHECK(vkMapMemory(device, staging, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+#ifdef PODISH_VK_CARDINALITY_CLOSE
+    // Keep the actual full guest allocation count alive at fd close; only
+    // three allocations are needed by the existing GPU/staging probe.
+    // Additional small native allocations total less than 4 MiB.
+    LOAD(vkGetPhysicalDeviceProperties);
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(physical, &props);
+    CHECK(props.limits.maxMemoryAllocationCount == 256);
+    for (uint32_t i = 3; i < props.limits.maxMemoryAllocationCount; i++) {
+        VkDeviceMemory small;
+        CHECK(vkAllocateMemory(device, &unrelated, NULL, &small) == VK_SUCCESS && small);
+    }
+#endif
     VkSemaphoreSignalInfo signalInfo = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = sem, .value = 1};
     CHECK(signalHost(device, &signalInfo) == VK_SUCCESS);
     extern int close(int);

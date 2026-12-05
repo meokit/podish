@@ -58,7 +58,7 @@ public sealed class DirectVulkanMemoryBudgetTests
         var budget = new DirectVulkanMemoryBudget(internalAllocationCap: 2);
         var account = budget.CreateDevice(DirectVulkanPhysicalProfileTests.Profile());
         var guest = new List<DirectVulkanMemoryBudget.DeviceAccount.Charge>();
-        for (int i = 0; i < 128; i++)
+        for (int i = 0; i < 256; i++)
         {
             Assert.Equal(Result.Success, account.TryReserve(0, 16 * 1024, Kind.Guest, out var charge));
             guest.Add(charge);
@@ -67,8 +67,8 @@ public sealed class DirectVulkanMemoryBudgetTests
         Assert.Equal(Result.Success, account.TryReserve(0, 4096, Kind.ImportedBacking, out var import));
         Assert.Equal(Result.Success, account.TryReserve(0, 4096, Kind.OptimalBacking, out var optimal));
         Assert.Equal(Result.ObjectQuota, account.TryReserve(0, 1, Kind.OptimalBacking, out _));
-        Assert.Equal(130u, account.Objects);
-        Assert.Equal(128u, account.GuestObjects);
+        Assert.Equal(258u, account.Objects);
+        Assert.Equal(256u, account.GuestObjects);
         foreach (var allocation in guest) allocation.Dispose();
         import.Dispose(); optimal.Dispose();
         Assert.Equal(0u, account.Objects);

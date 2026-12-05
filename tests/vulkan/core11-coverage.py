@@ -92,7 +92,7 @@ def canonical_type(name):
 LIMITS = [
     ('limits.maxImageDimension2D', 4096, 1024, 'PhysicalProfile.ImageSide / framebuffer extent'),
     ('limits.maxImageArrayLayers', 256, 6, 'PhysicalProfile.ArrayLayers'),
-    ('limits.maxMemoryAllocationCount', 4096, 128, 'PhysicalProfile.AllocationCount'),
+    ('limits.maxMemoryAllocationCount', 4096, 256, 'PhysicalProfile.AllocationCount'),
     ('limits.maxBoundDescriptorSets', 4, 1, 'Query + CreateLayout'),
     ('limits.maxFramebufferWidth', 4096, 1024, 'PhysicalProfile.ImageSide / framebuffer extent'),
     ('limits.maxFramebufferHeight', 4096, 1024, 'PhysicalProfile.ImageSide / framebuffer extent'),

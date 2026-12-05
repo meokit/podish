@@ -59,6 +59,7 @@ fi
 if [[ ${PODISH_VK_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_LIMITS_PROBE); fi
 if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_INFLIGHT_CLOSE)
+    if [[ ${PODISH_VK_CARDINALITY_CLOSE:-0} == 1 ]]; then extra+=(-DPODISH_VK_CARDINALITY_CLOSE); fi
     run_extra+=(--log-level info --log-file "$tmp/engine.log")
 fi
 if [[ ${PODISH_VK_HAL_WRAPPERS:-0} == 1 ]]; then
@@ -96,7 +97,9 @@ if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
     # Match every observed in-flight close to retirement of the same
     # opaque device token; do not infer success from an unrelated close.
     sed -n 's/.*owner closed with native fence NOT_READY.*(device \([0-9]*\)).*/\1/p' "$tmp/engine.log" | sort > "$tmp/closed"
-    sed -n 's/.*owner closed with native fence NOT_READY.*(device \([0-9]*\)); native memory objects=3 bytes=[1-9][0-9]*.*/\1/p' "$tmp/engine.log" | sort > "$tmp/charged"
+    charged_objects=3
+    if [[ ${PODISH_VK_CARDINALITY_CLOSE:-0} == 1 ]]; then charged_objects=256; fi
+    sed -n "s/.*owner closed with native fence NOT_READY.*(device \([0-9]*\)); native memory objects=$charged_objects bytes=[1-9][0-9]*.*/\1/p" "$tmp/engine.log" | sort > "$tmp/charged"
     diff -u "$tmp/closed" "$tmp/charged"
     sed -n 's/.*deferred native device retired and destroyed (device \([0-9]*\)); native memory objects=0 bytes=0.*/\1/p' "$tmp/engine.log" | sort > "$tmp/retired"
     diff -u "$tmp/closed" "$tmp/retired"

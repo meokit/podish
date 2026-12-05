@@ -278,3 +278,17 @@ and release all. They also exercise shared-allocation binding/transfer
 and the previous 32/64 MiB size/budget checks. Actual host memory
 count and global quota remain independently enforced; no byte budget,
 per-allocation size, image, descriptor or PGR1 limit is raised.
+
+The second cardinality step raises the cap to 256 with the byte
+budgets unchanged. Actual Bionic token and stock SMP loader probes
+allocate all 256 distinct 16 KiB native allocations (4 MiB),
+release/reallocate half, and release all. The separate 1024-object
+container quota, 16 internal backing slots and actual host count
+remain enforced. The opt-in `PODISH_VK_CARDINALITY_CLOSE=1` in-flight
+HAL fixture also abandons 256 live allocations per device after
+submitting actual GPU work. In the four-concurrent-device SMP run,
+each actual NOT_READY close reports exactly 256 native objects and
+37,715,968 bytes; the corresponding actual retirement reports zero
+objects/bytes. The original 16 MiB buffer, 32 MiB per-allocation,
+64/256 MiB byte budgets are unchanged. No large-host-pressure test
+or core version promotion was needed.
