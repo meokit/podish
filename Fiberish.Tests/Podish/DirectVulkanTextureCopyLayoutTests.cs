@@ -59,6 +59,18 @@ public sealed class DirectVulkanTextureCopyLayoutTests
     [InlineData(170u, 8u, 6u, 16u)]
     [InlineData(171u, 8u, 8u, 16u)]
     [InlineData(172u, 8u, 8u, 16u)]
+    [InlineData(173u, 10u, 5u, 16u)]
+    [InlineData(174u, 10u, 5u, 16u)]
+    [InlineData(175u, 10u, 6u, 16u)]
+    [InlineData(176u, 10u, 6u, 16u)]
+    [InlineData(177u, 10u, 8u, 16u)]
+    [InlineData(178u, 10u, 8u, 16u)]
+    [InlineData(179u, 10u, 10u, 16u)]
+    [InlineData(180u, 10u, 10u, 16u)]
+    [InlineData(181u, 12u, 10u, 16u)]
+    [InlineData(182u, 12u, 10u, 16u)]
+    [InlineData(183u, 12u, 12u, 16u)]
+    [InlineData(184u, 12u, 12u, 16u)]
     public void ReviewedCompressedFormatExactBlockSizes(uint format, uint width, uint height, uint bytes)
     {
         Assert.True(DirectVulkanTextureCopyLayout.TryLayout(format, out var layout));
@@ -79,8 +91,8 @@ public sealed class DirectVulkanTextureCopyLayoutTests
         Assert.Equal(224ul, bytes); // 144-byte layer stride plus 80-byte last footprint
         Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(171, 15, 9, 1, 16, 20, 16, true, out _));
         Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(171, 15, 9, 1, 16, 24, 12, true, out _));
-        Assert.False(DirectVulkanTextureCopyLayout.TryLayout(173, out _)); // unreviewed 10x5
-        Assert.False(DirectVulkanTextureCopyLayout.TryLayout(180, out _)); // unreviewed 10x10
+        Assert.False(DirectVulkanTextureCopyLayout.TryLayout(133, out _)); // unreviewed BC1
+        Assert.False(DirectVulkanTextureCopyLayout.TryLayout(1000066000, out _)); // optional ASTC HDR
     }
 
     [Theory]
@@ -110,6 +122,19 @@ public sealed class DirectVulkanTextureCopyLayoutTests
         Assert.True(DirectVulkanTextureCopyLayout.TryRegion(159, 9, 5, 5, 4, 4, 1, out var whole));
         Assert.False(whole);
         Assert.False(DirectVulkanTextureCopyLayout.TryRegion(159, 9, 5, 4, 4, 5, 1, out _));
+    }
+
+    [Fact]
+    public void LargeAstcRectangularAndSquareEdgesUseSeparateFootprints()
+    {
+        Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(181, 23, 11, 2, 16, 36, 30, true, out var bytes));
+        Assert.Equal(224ul, bytes);
+        Assert.True(DirectVulkanTextureCopyLayout.TryRegion(181, 23, 11, 12, 10, 11, 1, out var full));
+        Assert.False(full);
+        Assert.False(DirectVulkanTextureCopyLayout.TryRegion(181, 23, 11, 12, 8, 11, 3, out _));
+        Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(184, 11, 6, 1, 16, 0, 0, false, out var edge));
+        Assert.Equal(16ul, edge);
+        Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(184, 23, 13, 1, 16, 36, 30, true, out _));
     }
 
     [Fact]

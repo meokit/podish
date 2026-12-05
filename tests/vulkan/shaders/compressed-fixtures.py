@@ -89,7 +89,8 @@ for channels in (1,2):
 
 # DFD chapter 23: 2D LDR void extent constant block. All extent
 # coordinates are ones (ignored); 16-bit UNORM endpoint values.
-for width,height in ((4,4),(5,4),(5,5),(6,5),(6,6),(8,5),(8,6),(8,8)):
+for width,height in ((4,4),(5,4),(5,5),(6,5),(6,6),(8,5),(8,6),(8,8),
+                     (10,5),(10,6),(10,8),(10,10),(12,10),(12,12)):
     for is_srgb in (False,True):
         blocks, pixels = [], []
         for rgba in [(40,112,200,160),(112,200,40,96),(200,40,112,224),

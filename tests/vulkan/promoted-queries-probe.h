@@ -185,7 +185,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_ERROR_FORMAT_NOT_SUPPORTED);
         input.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
-    for (VkFormat astc = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; astc <= VK_FORMAT_ASTC_8x8_SRGB_BLOCK; astc++) {
+    for (VkFormat astc = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; astc <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; astc++) {
         input.format = astc;
         CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
         CHECK(image.imageFormatProperties.maxMipLevels >= 2 &&

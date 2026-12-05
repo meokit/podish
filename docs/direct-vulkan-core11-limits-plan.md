@@ -1407,3 +1407,20 @@ with partial terminal block overwrite, and nearest/linear native source
 blit into RGBA8 with interpolated boundary pixels. Actual token, stock SMP,
 four concurrent native 1.1-ceiling HAL and the pure rectangular layout
 tests pass. No family bit, limit, resource budget or PGR1 change.
+
+### Remaining ASTC LDR 10x5 through 12x12
+
+The twelve UNORM/sRGB formats for 10x5, 10x6, 10x8, 10x10, 12x10 and
+12x12 finish the 2D ASTC LDR format table. The pinned registry audit
+`verify-compression-layouts.py vk.xml --complete` confirms all 38
+ETC2/EAC plus ASTC LDR enum/geometry/byte tuples and matching test fixtures.
+Each actual native format has the required sampled, linear and
+blit-source bits and a real sampled/transfer image query.
+The GPU test covers rectangular and square edge extents up to 23x13,
+with actual padded upload, KHR edge mip, exact raw block roundtrip,
+partial and full native image copy across selected mips/layers,
+nearest/linear blit with real interpolation and native fragment samples.
+All 38 formats pass direct token, stock SMP and four concurrent 1.1
+ceiling HAL lifetimes. Large rectangular footprint and alignment tests
+also pass; the largest blit readback fits within the existing 4096-byte
+fixture buffer. No host resource pressure or budget increase.
