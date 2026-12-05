@@ -652,17 +652,26 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     for (unsigned mode = 11; mode <= 47; ++mode)
         CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], mode, 32) == 0);
     for (unsigned mode = 0; mode < 3; ++mode)
-        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 1, false) == 0);
+        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 1, false, VK_FORMAT_R8G8B8A8_UNORM) ==
+              0);
+    const VkFormat colorFormats[] = {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
+    for (unsigned f = 0; f < 3; f++)
+        for (unsigned mode = 0; mode < 3; ++mode)
+            CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 1, false, colorFormats[f]) == 0);
     for (unsigned mode = 0; mode < 3; ++mode)
-        CHECK(mrt_probe(loader, physical, device, queue, pool, 4, mode, false, 1, false) == 0);
+        CHECK(mrt_probe(loader, physical, device, queue, pool, 4, mode, false, 1, false, VK_FORMAT_R8G8B8A8_UNORM) ==
+              0);
     for (unsigned mode = 0; mode < 3; ++mode)
-        CHECK(mrt_probe(loader, physical, device, queue, pool, 8, mode, false, 1, false) == 0);
+        CHECK(mrt_probe(loader, physical, device, queue, pool, 8, mode, false, 1, false, VK_FORMAT_R8G8B8A8_UNORM) ==
+              0);
     for (unsigned mode = 0; mode < 3; ++mode)
-        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, true, 1, false) == 0);
+        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, true, 1, false, VK_FORMAT_R8G8B8A8_UNORM) == 0);
     for (unsigned mode = 0; mode < 3; ++mode)
-        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 256, false) == 0);
+        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 256, false, VK_FORMAT_R8G8B8A8_UNORM) ==
+              0);
     for (unsigned mode = 0; mode < 3; mode++)
-        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 16, true) == 0);
+        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 16, true, VK_FORMAT_R8G8B8A8_UNORM) ==
+              0);
 #endif
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED

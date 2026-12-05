@@ -1213,3 +1213,34 @@ quadrant and the small mip), 288 foreground/736 background pixels.
 Token, stock SMP and four concurrent HAL paths under a native 1.1
 ceiling pass. The format queries succeed while the three guest
 compression feature bits remain false. No budget or version increase.
+
+### Ordinary owned sRGB and BGRA color attachments
+
+The additional three ordinary color formats now also support optimal
+single-sample color attachments. The native image-format query and actual
+per-format COLOR_ATTACHMENT bit gate creation and render-pass/pipeline
+validation; blend state is checked using each slot's actual
+COLOR_ATTACHMENT_BLEND bit, not the RGBA8 UNORM property. Only the
+existing RGBA8/native-buffer presentation domain permits PRESENT layout.
+Compressed formats are excluded, and extra-format MSAA, blits, cube and
+linear tiling are not added.
+
+Legacy RenderPass and RenderPass2 share canonical attachment metadata
+that includes the exact format; framebuffer creation checks each typed
+image format against its slot before forwarding. A dynamic-rendering
+scope records actual format identity per slot from owned views, and
+graphics pipeline binding compares those identities to the validated
+pipeline's ordered format array. Layout/content ownership, per-cell
+tracking, same-image exclusion and retirement remain unchanged.
+
+The native GPU probe pairs RGBA8 UNORM with each additional format in
+all three render-scope ABIs. It exercises transfer clear, LOAD/STORE,
+fragment outputs with independent intermediate linear values and alpha,
+CmdClearAttachments and raw copy to buffer. Per attachment all 1024
+pixels match: 288 drawn, 16 rect-clear, 720 background, using independent
+linear-to-sRGB encoding and byte-channel order oracles with one-byte
+quantization tolerance as needed. Direct fixtures additionally reject
+swapped mixed-format framebuffer views before native creation. Legacy
+and promoted format queries confirm the new color attachment domain,
+while ETC2 color attachment remains rejected. Token, stock Android SMP
+and four concurrent native 1.1-ceiling HAL lifetimes pass.

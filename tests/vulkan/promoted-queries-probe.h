@@ -170,11 +170,18 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
         CHECK(image.imageFormatProperties.maxExtent.width >= 2 &&
               image.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        input.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
+        CHECK(image.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        input.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
     input.format = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
     CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
     CHECK(image.imageFormatProperties.maxMipLevels >= 2 &&
           image.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+    input.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    input.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     CHECK(!baseFeatures.textureCompressionETC2 && !baseFeatures.textureCompressionASTC_LDR &&
           !baseFeatures.textureCompressionBC);
     input.format = VK_FORMAT_R8G8B8A8_UNORM;

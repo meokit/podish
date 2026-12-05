@@ -297,7 +297,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, ti.format, ti.imageType, ti.tiling, ti.usage, 0,
                                                            &props) == VK_SUCCESS &&
                   props.maxExtent.width >= 2 && props.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
-            CHECK((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0);
+            CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
         }
         if (attachmentSample)
             ti.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;

@@ -1,12 +1,28 @@
 // Actual multiple color attachment graphics, per-slot LOAD/CLEAR and
 // batch CmdClearAttachments; all three native render-scope ABIs.
 #include "shaders/layer3-spirv.h"
+#include "shaders/mrt-format-spirv.h"
 #include "shaders/mrt-spirv.h"
 #include <stdbool.h>
+static uint32_t mrt_swap_rb(uint32_t pixel) {
+    return (pixel & 0xff00ff00u) | ((pixel & 0x000000ffu) << 16) | ((pixel & 0x00ff0000u) >> 16);
+}
+static bool mrt_pixel_eq(uint32_t actual, uint32_t expected, bool allowRounding) {
+    if (!allowRounding)
+        return actual == expected;
+    for (unsigned ch = 0; ch < 4; ch++) {
+        int diff = (int)((actual >> (ch * 8)) & 255) - (int)((expected >> (ch * 8)) & 255);
+        if (diff < -1 || diff > 1)
+            return false;
+    }
+    return true;
+}
 static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
-                     unsigned count, unsigned mode, bool independent, unsigned layers, bool layerOutput) {
+                     unsigned count, unsigned mode, bool independent, unsigned layers, bool layerOutput,
+                     VkFormat extraFormat) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetPhysicalDeviceProperties);
+    LOAD(vkGetPhysicalDeviceFormatProperties);
     LOAD(vkGetDeviceProcAddr);
     LOAD(vkCreateImage);
     LOAD(vkDestroyImage);
@@ -59,6 +75,15 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     CHECK(create2 && begin2 && end2 && beginDynamic && endDynamic);
     CHECK((count == 2 || count == 4 || count == 8) && mode <= 2 &&
           (layers == 1 || layers >= 16 && count == 2 && !independent));
+    const bool extraAttachment = extraFormat != VK_FORMAT_R8G8B8A8_UNORM;
+    const bool extraSrgb = extraFormat == VK_FORMAT_R8G8B8A8_SRGB || extraFormat == VK_FORMAT_B8G8R8A8_SRGB;
+    const bool extraBgra = extraFormat == VK_FORMAT_B8G8R8A8_UNORM || extraFormat == VK_FORMAT_B8G8R8A8_SRGB;
+    if (extraAttachment) {
+        CHECK(count == 2 && layers == 1 && !independent && !layerOutput);
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(physical, extraFormat, &fp);
+        CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    }
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
     CHECK(props.limits.maxColorAttachments >= count && props.limits.maxFragmentOutputAttachments >= count &&
@@ -82,7 +107,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
         VkImageCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType = VK_IMAGE_TYPE_2D,
-            .format = i < count ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_D32_SFLOAT_S8_UINT,
+            .format = i < count ? (i == 1 ? extraFormat : VK_FORMAT_R8G8B8A8_UNORM) : VK_FORMAT_D32_SFLOAT_S8_UINT,
             .extent = {Side, Side, 1},
             .mipLevels = 1,
             .arrayLayers = layers,
@@ -127,6 +152,19 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
                                     .colorAttachment = i,
                                     .clearValue.color.float32 = {(128 + i) / 255.0f, 64 / 255.0f, 32 / 255.0f, 1}};
             drawn[i] = 0xff000000u | ((i & 1) ? 255u : 0) | ((i & 2) ? 0xff00u : 0) | ((i & 4) ? 0xff0000u : 0);
+            if (i == 1 && extraAttachment)
+                drawn[i] = extraSrgb ? 0x9fe1bc89u : 0x9fbf8040u;
+            if (i == 1 && extraSrgb) {
+                // Independently calculated linear-to-sRGB conversion of
+                // background RGB=(23,33,48), patch RGB=(129,64,32).
+                background[i] = 0xff786555u;
+                patch[i] = 0xff6389bdu;
+            }
+            if (i == 1 && extraBgra) {
+                background[i] = mrt_swap_rb(background[i]);
+                patch[i] = mrt_swap_rb(patch[i]);
+                drawn[i] = mrt_swap_rb(drawn[i]);
+            }
         }
     }
     VkBuffer buffer;
@@ -233,6 +271,17 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
                                       .width = Side,
                                       .height = Side,
                                       .layers = layers};
+#ifdef PODISH_VK_DIRECT_PROMOTED
+        // Same extents and usage are not enough: attachment format identity
+        // must match the corresponding render-pass slot before native create.
+        if (extraAttachment) {
+            VkImageView wrong[3] = {views[1], views[0], views[2]};
+            fi.pAttachments = wrong;
+            VkFramebuffer rejected = VK_NULL_HANDLE;
+            CHECK(vkCreateFramebuffer(device, &fi, NULL, &rejected) != VK_SUCCESS && rejected == VK_NULL_HANDLE);
+            fi.pAttachments = views;
+        }
+#endif
         CHECK(vkCreateFramebuffer(device, &fi, NULL, &frame) == VK_SUCCESS);
         if (layers > 1 && !layerOutput) {
             fi.layers = 1;
@@ -255,6 +304,10 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.pCode = count == 2 ? mrt_2_frag : count == 4 ? mrt_4_frag : mrt_8_frag;
     sm.codeSize = count == 2 ? sizeof(mrt_2_frag) : count == 4 ? sizeof(mrt_4_frag) : sizeof(mrt_8_frag);
+    if (extraAttachment) {
+        sm.pCode = mrt_format_frag;
+        sm.codeSize = sizeof(mrt_format_frag);
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -516,18 +569,19 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
             unsigned covered = 0, cleared = 0, unchanged = 0;
             for (unsigned j = 0; j < Pixels; j++) {
                 if (patchLayer && j / Side < 4 && j % Side < 4) {
-                    CHECK(pixels[j] == patch[i]);
+                    CHECK(mrt_pixel_eq(pixels[j], patch[i], i == 1 && extraSrgb));
                     ++cleared;
-                } else if (drawLayer && pixels[j] == drawn[i])
+                } else if (drawLayer && mrt_pixel_eq(pixels[j], drawn[i], i == 1 && extraAttachment))
                     ++covered;
                 else {
-                    CHECK(pixels[j] == background[i]);
+                    CHECK(mrt_pixel_eq(pixels[j], background[i], i == 1 && extraSrgb));
                     ++unchanged;
                 }
             }
-            CHECK(covered == (drawLayer ? 288u : 0u) && cleared == (patchLayer ? 16u : 0u) &&
-                  unchanged == Pixels - covered - cleared &&
-                  pixels[16 * Side + 16] == (drawLayer ? drawn[i] : background[i]));
+            CHECK(
+                covered == (drawLayer ? 288u : 0u) && cleared == (patchLayer ? 16u : 0u) &&
+                unchanged == Pixels - covered - cleared &&
+                mrt_pixel_eq(pixels[16 * Side + 16], drawLayer ? drawn[i] : background[i], i == 1 && extraAttachment));
         }
     }
     vkUnmapMemory(device, memory);
@@ -548,7 +602,15 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     }
     vkDestroyBuffer(device, buffer, NULL);
     vkFreeMemory(device, memory, NULL);
-    if (layerOutput)
+    if (extraAttachment) {
+        line(extraFormat == VK_FORMAT_R8G8B8A8_SRGB ? "PASS: RGBA8 sRGB native attachment transfer/clear/draw encoding"
+             : extraFormat == VK_FORMAT_B8G8R8A8_SRGB
+                 ? "PASS: BGRA8 sRGB native attachment transfer/clear/draw encoding"
+                 : "PASS: BGRA8 UNORM native attachment transfer/clear/draw byte order");
+        line(mode == 0   ? "PASS: mixed-format RenderPass GPU output and raw pixel oracle"
+             : mode == 1 ? "PASS: mixed-format RenderPass2 GPU output and raw pixel oracle"
+                         : "PASS: mixed-format dynamic rendering GPU output and raw pixel oracle");
+    } else if (layerOutput)
         line(mode == 0   ? "PASS: EXT vertex Layer=3/ViewportIndex=0 native RenderPass, all layers"
              : mode == 1 ? "PASS: EXT vertex Layer=3/ViewportIndex=0 native RenderPass2, all layers"
                          : "PASS: EXT vertex Layer=3/ViewportIndex=0 native dynamic rendering, all layers");

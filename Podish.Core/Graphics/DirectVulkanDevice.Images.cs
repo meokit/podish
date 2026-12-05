@@ -83,12 +83,14 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static bool Header(ReadOnlySpan<byte> b, uint type) => U32(b, 0) == type && U64(b, 8) == 0;
     private static bool TextureFormat(uint format) => DirectVulkanTextureCopyLayout.IsTexture(format);
+    private static bool OrdinaryColorFormat(uint format) => TextureFormat(format) && !DirectVulkanTextureCopyLayout.IsCompressed(format);
     private static bool ImageUsage(uint usage, uint format) => format switch
     {
         Rgba8 => usage == (ColorAttachment | TransientAttachment) ||
             usage != 0 && (usage & ~(TransferSource | TransferDestination | ColorAttachment | SampledImage)) == 0,
         DepthStencil => usage != 0 && (usage & ~(DepthAttachment | TransferDestination)) == 0,
-        _ => TextureFormat(format) && usage != 0 && (usage & ~(TransferSource | TransferDestination | SampledImage)) == 0
+        _ => TextureFormat(format) && usage != 0 && (usage & ~(TransferSource | TransferDestination | SampledImage |
+            (OrdinaryColorFormat(format) ? ColorAttachment : 0u))) == 0
     };
     private static bool TextureDomain(uint format, uint tiling, uint usage) =>
         TextureFormat(format) && tiling == 0 && (usage & SampledImage) != 0 &&
@@ -171,7 +173,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (s.FormatProperties != 0 && TextureFormat(format))
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint optimal = U32(p, 4) & 0xd001u;
+            uint optimal = U32(p, 4) & (OrdinaryColorFormat(format) ? 0xd181u : 0xd001u);
             p.Clear(); Put32(p, 4, optimal);
         }
         else if (s.FormatProperties != 0 && format == DepthStencil)
@@ -207,7 +209,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint side = flags == CubeCompatible ? profile.CubeSide : profile.ImageSide;
         if (flags == CubeCompatible && U32(p, 16) < 6) return FormatNotSupported;
         Put32(p, 0, Math.Min(U32(p, 0), side)); Put32(p, 4, Math.Min(U32(p, 4), side));
-        Put32(p, 8, 1); Put32(p, 12, TextureDomain(format, tiling, usage) ? Math.Min(U32(p, 12), TextureMipCap) : 1u); Put32(p, 16, Math.Min(U32(p, 16), tiling == 1 ? 1u : profile.ArrayLayers)); Put32(p, 20, U32(p, 20) & (tiling == 0 && ((usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 || format == DepthStencil && (usage & DepthAttachment) != 0) ? 5u : 1u));
+        Put32(p, 8, 1); Put32(p, 12, TextureDomain(format, tiling, usage) ? Math.Min(U32(p, 12), TextureMipCap) : 1u); Put32(p, 16, Math.Min(U32(p, 16), tiling == 1 ? 1u : profile.ArrayLayers)); Put32(p, 20, U32(p, 20) & (tiling == 0 && (format == Rgba8 && (usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 || format == DepthStencil && (usage & DepthAttachment) != 0) ? 5u : 1u));
         Put64(p, 24, Math.Min(U64(p, 24), profile.AllocationBytes));
         return Success;
     }
@@ -320,7 +322,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             mips == 0 || mips > TextureMipCap || mips > 1 && (!TextureDomain(format, tiling, usage) || samples != 1) || layers == 0 || layers > d.Profile.ArrayLayers || samples is not (1 or 4) || tiling > 1 ||
             !ImageUsage(usage, format) || U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined)
             return FormatNotSupported;
-        if ((usage & SampledImage) != 0 && TextureFormat(format) && (d.OptimalFeatures(format) & 1u) == 0) return FormatNotSupported;
+        if ((usage & SampledImage) != 0 && TextureFormat(format) && (d.OptimalFeatures(format) & 1u) == 0 ||
+            (usage & ColorAttachment) != 0 && (d.OptimalFeatures(format) & 0x80u) == 0) return FormatNotSupported;
         if (flags == CubeCompatible && (width != height || layers < 6 || samples != 1)) return FormatNotSupported;
         Span<byte> props = stackalloc byte[32];
         int rc = ImageFormat(d.Profile, d.ImageFormatQuery, d.Physical, usage, tiling, props, format, flags);

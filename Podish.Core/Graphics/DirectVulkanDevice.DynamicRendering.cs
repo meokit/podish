@@ -62,7 +62,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     // No synthetic guest/native render-pass or framebuffer handles.
-    private sealed record DynamicScope(uint Width, uint Height, uint Samples, uint ViewMask, bool HasDepth, uint Layers);
+    private sealed record DynamicScope(uint Width, uint Height, uint Samples, uint ViewMask, bool HasDepth, uint Layers, uint[] Formats);
 
     private static bool ReadDynamicPipeline(Device d, FiberTask task, ulong address, Span<byte> node, Span<uint> formats,
         out uint viewMask, out bool hasDepth, out uint colorCount)
@@ -75,7 +75,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         colorCount = U32(node, 20);
         if (colorCount > 1 && viewMask != 0) return false;
         Read(task, U64(node, 24), System.Runtime.InteropServices.MemoryMarshal.AsBytes(formats[..(int)colorCount]));
-        foreach (uint format in formats[..(int)colorCount]) if (format != Rgba8) return false;
+        foreach (uint format in formats[..(int)colorCount]) if (!OrdinaryColorFormat(format)) return false;
         return ValidRenderPassViews(d, [viewMask], [], [], out _);
     }
 
@@ -94,9 +94,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!ReadPromotedInput(task, address, DirectVulkanStruct.RenderingAttachmentInfo, attachment) ||
             !GetGraphics(d, U64(attachment, 16), GraphicsKind.View, out var found) ||
             found.Width != width || found.Height != height ||
-            !d.Images.TryGetValue(found.ParentA, out var actual) || actual.Format != format ||
+            !d.Images.TryGetValue(found.ParentA, out var actual) || (format == 0 ? !OrdinaryColorFormat(actual.Format) : actual.Format != format) ||
             !actual.Bound || !AttachmentViewCompatible(actual, found, layers, viewMask) || actual.Tiling != 0 ||
-            (found.ViewUsage & (format == Rgba8 ? ColorAttachment : DepthAttachment)) == 0 ||
+            (found.ViewUsage & (format == 0 ? ColorAttachment : DepthAttachment)) == 0 ||
             (actual.Usage & TransientAttachment) != 0 || actual.Imported != null) return false;
         view = found; image = actual; return true;
     }
@@ -119,7 +119,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             !d.Images.TryGetValue(view.ParentA, out var image) || image.Format != source.Format || image.Samples != 1 ||
             !image.Bound || image.Tiling != 0 || image.Imported != null || image.Layers != source.Layers ||
             !AttachmentViewCompatible(image, view, layers, mask) || (image.Usage & TransientAttachment) != 0 ||
-            (view.ViewUsage & (source.Format == Rgba8 ? ColorAttachment : DepthAttachment)) == 0) return false;
+            (view.ViewUsage & (source.Format == DepthStencil ? DepthAttachment : ColorAttachment)) == 0) return false;
         bool depth = source.Format == DepthStencil;
         uses = StartAttachmentUses(d, c, image, view.ParentA, view, layers, mask, layout, layout,
             depth, depthReady: depth, markRendered: false);
@@ -144,14 +144,16 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (hasGroup && !ReadGroupRenderBegin(d, task, U64(root, 8), group, groupRect, width, height)) return Poison(c);
         if (!ValidRenderPassViews(d, [mask], [], [], out _)) return Poison(c);
         uint samples = 0;
+        var formats = new uint[colorCount];
         for (int i = 0; i < colorCount; i++)
         {
             var color = colors.Slice(i * 72, 72);
-            if (!ReadRenderingView(d, task, GuestOffset(U64(root, 48), (ulong)i * 72), color, width, height, layers, mask, Rgba8,
+            if (!ReadRenderingView(d, task, GuestOffset(U64(root, 48), (ulong)i * 72), color, width, height, layers, mask, 0,
                     out var colorView, out var colorImage) ||
                 U32(color, 24) != ColorLayout || U32(color, 44) > 1 || U32(color, 48) > 1 ||
                 U32(color, 44) == 1 && !ColorValue(color[52..68]) ||
                 (colorCount > 1 || layers > 1) && (colorImage.Samples != 1 || U32(color, 28) != 0)) return Poison(c);
+            formats[i] = colorImage.Format;
             if (i == 0) samples = colorImage.Samples;
             else if (samples != colorImage.Samples) return Poison(c);
             bool load = U32(color, 44) == 0, stored = U32(color, 48) == 0;
@@ -203,7 +205,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             PutPointer(root, 48, col); PutPointer(root, 56, hasDepth ? ds : null); PutPointer(root, 64, hasDepth ? st : null);
             ((delegate* unmanaged<nint, void*, void>)d.BeginRendering)(c.Handle, r);
         }
-        c.Rendering = new(width, height, samples, mask, hasDepth, layers);
+        c.Rendering = new(width, height, samples, mask, hasDepth, layers, formats);
         c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }
