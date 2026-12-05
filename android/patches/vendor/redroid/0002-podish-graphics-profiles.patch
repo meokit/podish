@@ -2,10 +2,37 @@ diff --git a/gpu_config.sh b/gpu_config.sh
 index f43e935..6078179 100755
 --- a/gpu_config.sh
 +++ b/gpu_config.sh
-@@ -75,6 +75,36 @@ gpu_setup_host() {
+@@ -75,6 +75,63 @@ gpu_setup_host() {
  gpu_setup_guest() {
      echo "use GPU guest mode"
 
++    # Explicit native Host GL profile (the host selects ANGLE or Host Zink).
++    # It shares PGR1 gralloc and the independent GPU compositor with Vulkan.
++    if [ "$(getprop ro.boot.podish_host_gl 0)" = "1" ]; then
++        if [ ! -c /dev/podish-gles ] || [ ! -c /dev/podish-gpu ] ||
++           [ ! -f /vendor/lib64/egl/libGLES_podish_host.so ] ||
++           [ ! -f /vendor/lib64/egl/libGLES_podish_thunks.so ] ||
++           [ ! -f /vendor/lib64/hw/gralloc.podish.so ] ||
++           [ "$(getprop ro.hardware.hwcomposer)" != "podish" ] ||
++           [ ! -S /run/wayland-0 ]; then
++            echo "ERROR: incomplete Podish Host GL profile" >&2
++            return 1
++        fi
++        if [ "$(getprop ro.boot.podish_direct_vulkan 0)" = "1" ]; then
++            if [ ! -c /dev/podish-vulkan-direct ] || [ ! -f /vendor/lib64/hw/vulkan.podish-direct.so ]; then
++                echo "ERROR: incomplete Podish direct Vulkan HAL" >&2
++                return 1
++            fi
++            setprop ro.hardware.vulkan podish-direct || return 1
++        else
++            setprop ro.hardware.vulkan pastel || return 1
++        fi
++        setprop ro.hardware.egl podish_host &&
++        setprop ro.hardware.gralloc podish &&
++        setprop debug.renderengine.backend gles
++        return
++    fi
++
 +    # Explicit direct Vulkan profile; never silently choose another renderer.
 +    if [ "$(getprop ro.boot.podish_direct_vulkan 0)" = "1" ]; then
 +        if [ ! -c /dev/podish-vulkan-direct ] || [ ! -c /dev/podish-gpu ] ||
@@ -39,7 +66,7 @@ index f43e935..6078179 100755
      VENDOR_EGL_DIR=/vendor/lib64/egl
      SYSTEM_EGL_DIR=/system/lib64
      EGL_ANGLE=libEGL_angle.so
-@@ -116,4 +146,12 @@ gpu_setup() {
+@@ -116,4 +173,12 @@ gpu_setup() {
      fi
  }
 

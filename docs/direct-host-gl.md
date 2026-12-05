@@ -631,7 +631,8 @@ Logs: `/tmp/host-gl-a64-{angle,zink,zink-glthread}-final.log`,
 
 With shared GPU enabled and the independent Wayland compositor selected,
 the native AArch64 EGL adapter negotiates a separate producer-window bit
-and actual native visual ID (BGRA8888 = 5). Older native libraries retain
+and actual native visual ID (BGRA8888 = 5 in this slice; see slice 7 for preferred
+RGBA). Older native libraries retain
 their previous Wayland-only or pbuffer profile. The Browser ANGLE/WebGPU
 Android profile is unchanged. The window capability does **not** imply
 native-buffer EGLImage import, no-config contexts, or native fence
@@ -737,7 +738,7 @@ and the stock Android RenderEngine are separate acceptance gates.
 Set `PODISH_HOST_GL_ANDROID_READER=1` on the host for the explicit
 reader experiment. It requires the rebuilt native capability entry
 points, the shared presentation profile, and an AArch64 GLES2
-context. The default native producer profile still does not advertise
+context (slice 7 also supports ESSL1 external shaders in ANGLE GLES3). The default native producer profile still does not advertise
 image extensions. The reader experiment supports the restricted
 external-image shader lowering already used by the managed GLES bridge;
 it is not a full EGLImage/renderbuffer or external ESSL3 implementation.
@@ -762,8 +763,8 @@ after the existing native queue has completed the transfer. Additional
 texture siblings and draws reuse the same optimal storage. RGBA/RGBX/BGRA
 reader formats are checked against actual native capability and exact
 native image format; RGBX uses opaque alpha, not the fourth input byte.
-Host-only RGBA/RGBX format fixtures sample real native pixels; the
-end-to-end guest probe uses GPU-produced BGRA.
+Host-only RGBA/RGBX format fixtures sample real native pixels; slice 7
+extends the end-to-end guest probe to actual GPU-produced RGBA.
 
 Run the slice 5 command with host `PODISH_TEST_READER=1`. The test
 creates actual gralloc buffers, real Bionic EGLImage handles and
@@ -789,3 +790,86 @@ producer support and the real RenderEngine output/image requirements
 remain required before full stock Android acceptance. See private
 diagnostic logs `/tmp/host-gl-stock-boot-dir` and
 `/tmp/host-gl-stock-trace-dir` (directory paths).
+
+## Slice 7: real RGBA producer and stock Android BufferQueue
+
+The independent EGL configuration now prefers native visual RGBA8888
+when verified. ANGLE writes RGBA in the same Metal compute pass.
+KosmicKrisp/Zink's actual non-MSAA RGBA8 EGL pbuffer config stores BGRA;
+the native capability query checks actual Vulkan blit/format support.
+Zink records a format-converting GPU blit to **one cached optimal
+conversion image per context/size**, then the same batched
+image-to-shared-buffer copy. There is no per-slot conversion image,
+new render context, or CPU pixel relay. BGRA output remains supported
+and the Wayland XRGB fast path is unchanged. The native reader
+format diagnostics now use actual GPU-produced BGRA/RGBA/RGBX data,
+including forcing RGBX opaque alpha.
+
+The native producer no longer dequeues and waits for the *next*
+Android buffer after queueing a frame. That would block an actual
+same-thread AImageReader consumer before it can commit the next
+frame and retire the preceding display. The next acquire is at
+make-current or presentation, before reserving the backing epoch.
+Browser managed default framebuffer binding keeps its previous
+acquire behavior.
+
+The experimental reader also supports ESSL 1.00 external-image
+shaders in actual ANGLE GLES3 contexts. It does not claim the ESSL3
+external-image extension or a complete native renderbuffer
+implementation. The EGL config recognizes, but returns false for,
+`EGL_RECORDABLE_ANDROID` and `EGL_FRAMEBUFFER_TARGET_ANDROID`.
+Stock RenderEngine's actual RGBA config fallback succeeds; neither
+unimplemented capability is advertised.
+
+### Stock Android service graph acceptance
+
+The explicit `androidboot.podish_host_gl=1 androidboot.podish_wayland=1`
+profile selects `ro.hardware.egl=podish_host`, common gralloc and
+HWC `podish`, legacy GLES RenderEngine, with no guest VirGL/Venus.
+The independent `androidboot.podish_direct_vulkan=1` option can select
+the actual generated Vulkan HAL in the same profile; the combined
+stock Vulkan WSI boot remains a separate gate. Use the built split
+HAL in `/vendor/lib64/egl` (the core placeholder is overmounted by
+the embedded ELF). For the diagnostic runner, the EGL directory
+is a private read-only mounted directory rather than a mount of
+the individual placeholder.
+
+```sh
+PODISH_HOST_GL_BACKEND=angle PODISH_ANGLE_DIR="$angle" \
+  tests/gles/run-android-stock-window.sh "$base_boot_fixture" "$new_scratch" \
+    "$cli" "$ndk" /tmp/a64-glue /tmp/pgr1-gralloc/gralloc.podish.so "$hwc" "$compositor"
+# Or PODISH_HOST_GL_BACKEND=zink with PODISH_HOST_ZINK_LIBRARY and
+# PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY as in slice 5.
+```
+
+The runner turns on the experimental reader, uses a private copy of an
+existing prepared Android 13 service graph and the **stock** Android
+EGL/GLES loader, AImageReader/BufferQueue, actual HIDL allocation/mapper,
+and production HWC Wayland protocol client. It waits for the actual
+SurfaceFlinger service (not a fabricated readiness property). In both
+backends:
+
+- stock SurfaceFlinger registered; 64 legacy RenderEngine shaders
+  actually compiled, without compile/link errors;
+- six 97x63 RGBA GPU publications, six exact pixel samples through the
+  actual `eglGetNativeClientBufferANDROID` / EGLImage API, and six real
+  Wayland GPU compositions;
+- two reused AHardwareBuffer IDs, two cached native producer imports
+  and two cached reader imports, both readers retired; Zink six native
+  refresh copies, ANGLE zero;
+- the AImageReader consumer retains its current displayed image until
+  the next image commitment, then returns the real retire fence to
+  BufferQueue via `AImage_deleteAsync`. Host GPU epochs independently
+  arbitrate actual backing lifetime.
+
+The stock probe uses the HWC Wayland client in its test process; it
+does not prove SurfaceFlinger itself composed a full Android desktop
+frame. The remaining gate is real **writable native EGLImage/FBO**
+output into PGR1 via the same producer epochs. No claim is made for
+native protected, recordable or renderbuffer attachments yet.
+
+Logs are the directories recorded by
+`/tmp/host-gl-real-window-{angle,zink}-final-dir`. The stock Vulkan
+loader and HWC regression also passed real magenta pixels, three
+Wayland frames, late commit ordering, cancel/retirement, SPIR-V
+triangle, and GPU fill/copy (`/tmp/host-gl-vulkan-regression.log`).
