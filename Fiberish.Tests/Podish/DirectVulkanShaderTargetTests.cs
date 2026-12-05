@@ -10,6 +10,39 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsAndMatchesTypedSmoothVaryingInterfaces()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("VaryingShaderFixtures")!);
+        var modules = Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};");
+        Assert.Equal(4, modules.Count);
+        var shaders = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match module in modules)
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
+            shaders.Add(module.Groups[1].Value, shader!);
+        }
+        var vertex = shaders["varying_mesh_vert"];
+        var color = shaders["varying_color_frag"];
+        var texture = shaders["varying_texture_frag"];
+        var mismatch = shaders["varying_mismatch_frag"];
+        Assert.Equal(new[] { new DirectVulkanShaderValidator.InterfaceVariable(0, 1), new DirectVulkanShaderValidator.InterfaceVariable(1, 3), new DirectVulkanShaderValidator.InterfaceVariable(2, 2), new DirectVulkanShaderValidator.InterfaceVariable(3, 4) },
+            vertex.Outputs.OrderBy(i => i.Location));
+        Assert.True(DirectVulkanShaderValidator.VaryingsCompatible(vertex.Outputs, color.Inputs));
+        Assert.True(DirectVulkanShaderValidator.VaryingsCompatible(vertex.Outputs, texture.Inputs)); // extra producer legal
+        Assert.False(DirectVulkanShaderValidator.VaryingsCompatible(vertex.Outputs, mismatch.Inputs));
+        Assert.False(DirectVulkanShaderValidator.VaryingsCompatible(vertex.Outputs.Where(i => i.Location != 2).ToArray(), texture.Inputs));
+        Assert.True(DirectVulkanShaderValidator.InterfaceFits(vertex.Outputs, 16));
+        Assert.False(DirectVulkanShaderValidator.InterfaceFits(vertex.Outputs, 15));
+        Assert.Single(texture.Samples);
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsFourTypedVertexInputs()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

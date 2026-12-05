@@ -24,7 +24,21 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler);
     internal readonly record struct InterfaceVariable(uint Location, uint Components);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false);
+
+    internal static bool VaryingsCompatible(ReadOnlySpan<InterfaceVariable> vertex, ReadOnlySpan<InterfaceVariable> fragment)
+    {
+        foreach (var input in fragment)
+            if (!vertex.Contains(input)) return false;
+        return true; // unused vertex outputs are legal
+    }
+
+    internal static bool InterfaceFits(ReadOnlySpan<InterfaceVariable> values, uint limit)
+    {
+        foreach (var value in values)
+            if ((ulong)value.Location * 4 + value.Components > limit) return false;
+        return true;
+    }
 
     private readonly nint _library, _context10, _context11, _relaxedLayoutOptions;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic, _destroyOptions;
@@ -227,6 +241,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly Dictionary<uint, uint> _constants = [];
         private readonly Dictionary<uint, float> _floatConstants = [];
         private readonly Dictionary<uint, Decoration> _decorations = [];
+        private readonly HashSet<uint> _flatDecorations = [];
+        private readonly Dictionary<uint, (uint Root, uint Type, uint Component, bool Writable)> _interfacePointers = [];
+        private readonly Dictionary<uint, uint> _varyingWrites = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _memberBuiltIns = [];
         private readonly HashSet<uint> _blocks = [], _bufferBlocks = [];
         private readonly HashSet<(uint Type, uint Member)> _nonWritableMembers = [];
@@ -286,6 +303,53 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             return true;
         }
 
+        // Ordinary user interfaces are scalar/vector float32 values. A
+        // constant component access is fine; pointer aliases, array/matrix
+        // interfaces, dynamic component addressing and pointer escapes are not.
+        private bool UserInterfaceAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w,
+            ReadOnlySpan<ParsedOperand> operands)
+        {
+            foreach (var operand in operands)
+            {
+                if (operand.Kind != 1 || operand.WordCount != 1) continue;
+                uint id = w[operand.Offset];
+                var variable = _variables[id];
+                if (variable.TypeId != 0 && (variable.Storage == Input || variable.Storage == Output && _model == Vertex) &&
+                    _decorations.TryGetValue(id, out var location) && location.Kind == Location)
+                {
+                    bool writable = variable.Storage == Output;
+                    uint value = _types[variable.TypeId].A, components = FloatInterfaceComponents(value);
+                    if (components == 0) return false;
+                    if (!writable && op == Op.Load && w.Length == 4 && w[3] == id && typeId == value) continue;
+                    if (writable && op == Op.Store && w.Length == 3 && w[1] == id && _valueTypes[w[2]] == value)
+                    {
+                        _varyingWrites[id] = (1u << (int)components) - 1;
+                        continue;
+                    }
+                    if (components > 1 && (op is Op.AccessChain or Op.InBoundsAccessChain) &&
+                        w.Length == 5 && w[3] == id && _constants.TryGetValue(w[4], out uint component) && component < components &&
+                        _types[typeId].Kind == Op.TypePointer && _types[typeId].B == variable.Storage &&
+                        _types[typeId].A == _types[value].A)
+                    {
+                        _interfacePointers.Add(resultId, (id, _types[value].A, component, writable));
+                        continue;
+                    }
+                    return false;
+                }
+                if (_interfacePointers.TryGetValue(id, out var pointer))
+                {
+                    if (!pointer.Writable && op == Op.Load && w.Length == 4 && w[3] == id && typeId == pointer.Type) continue;
+                    if (pointer.Writable && op == Op.Store && w.Length == 3 && w[1] == id && _valueTypes[w[2]] == pointer.Type)
+                    {
+                        _varyingWrites[pointer.Root] = _varyingWrites.GetValueOrDefault(pointer.Root) | (1u << (int)pointer.Component);
+                        continue;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private bool UniformAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w,
             ReadOnlySpan<ParsedOperand> operands)
         {
@@ -320,13 +384,6 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         _types[typeId].B != _variables[id].Storage ||
                         _types[typeId].A != block.Members[member]) return false;
                     chain = (id, element, blockId, member, writable, block.Members[member]);
-                }
-                else if (_variables[id].TypeId != 0 && _variables[id].Storage == Input &&
-                    _decorations.TryGetValue(id, out var input) && input.Kind == Location)
-                {
-                    // Each vertex attribute is a plain float vector value, never an
-                    // addressable/aliased input aggregate.
-                    if (op != Op.Load || w.Length != 4 || w[3] != id || FloatVertexComponents(typeId) == 0) return false;
                 }
                 else if (_resourcePointers.TryGetValue(id, out var pointer))
                 {
@@ -470,7 +527,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         internal bool Visit(ushort opcode, uint typeId, uint resultId, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
         {
             if (++_instructions > 4096 || (_insideFunction && (!PositionOnlyBlockAccess((Op)opcode, w, operands) ||
-                !UniformAccess((Op)opcode, typeId, resultId, w, operands) || !SampleAccess((Op)opcode, typeId, resultId, w, operands) || !BoundedAggregateAccess((Op)opcode, w)))) return false;
+                !UserInterfaceAccess((Op)opcode, typeId, resultId, w, operands) || !UniformAccess((Op)opcode, typeId, resultId, w, operands) || !SampleAccess((Op)opcode, typeId, resultId, w, operands) || !BoundedAggregateAccess((Op)opcode, w)))) return false;
             if (resultId != 0 && typeId != 0) _valueTypes[resultId] = typeId;
             if ((Op)opcode == Op.Load && w.Length == 4 && Int32(typeId) &&
                 _variables[w[3]].Storage == Input && _decorations.TryGetValue(w[3], out var builtin) && builtin.Kind == BuiltIn)
@@ -583,7 +640,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         case 3: _bufferBlocks.Add(w[1]); return true; // Vulkan 1.0 BufferBlock
                         case 33: return _bindings.TryAdd(w[1], w[3]); // Binding
                         case 34: return _descriptorSets.TryAdd(w[1], w[3]); // DescriptorSet
-                        case 14: return multiview || deviceGroup; // Flat on integer ViewIndex input (official validator checks interface)
+                        case 14: return (multiview || deviceGroup) && _flatDecorations.Add(w[1]); // only reviewed builtins, checked in Finish
                         case 0: case 18: case 42: return true; // precision/invariant/no contraction
                         default: return false;
                     }
@@ -626,6 +683,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private bool Float32(uint id) => _types[id].Kind == Op.TypeFloat && _types[id].A == 32;
         private uint FloatVertexComponents(uint id) => _types[id].Kind == Op.TypeVector &&
             _types[id].B is >= 2 and <= 4 && Float32(_types[id].A) ? _types[id].B : 0;
+        private uint FloatInterfaceComponents(uint id) => Float32(id) ? 1u : FloatVertexComponents(id);
         private bool Float2(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 2 && Float32(_types[id].A);
         private bool Vector4_32(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 4 &&
             (Float32(_types[id].A) || Int32(_types[id].A));
@@ -758,6 +816,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             foreach (var decoration in _decorations)
                 if (decoration.Value.Kind == BuiltIn && decoration.Value.Value == WorkgroupSize &&
                     decoration.Key != _workgroupSizeId) return null;
+            foreach (uint flat in _flatDecorations)
+                if (!_decorations.TryGetValue(flat, out var builtin) || builtin.Kind != BuiltIn ||
+                    !(multiview && builtin.Value == ViewIndex || deviceGroup && builtin.Value == DeviceIndex)) return null;
             // Bound even unused aggregate types; no arbitrarily-sized private or
             // local arrays can reach the driver compiler. Total declared storage
             // is a conservative scalar-byte estimate, not a GPU allocation ABI.
@@ -768,6 +829,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             }
             int storage = 0, positions = 0, vertexBuiltins = 0;
             var inputs = new List<InterfaceVariable>();
+            var outputs = new List<InterfaceVariable>();
             uint fragmentOutputs = 0;
             var uniforms = new List<UniformRequirement>();
             var storages = new List<StorageRequirement>();
@@ -884,7 +946,15 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (_model == Compute) return null;
                 if (_model == Vertex && variable.Storage == Output)
                 {
-                    if (!VertexOutput(id, pointer.A, ref positions)) return null;
+                    if (_decorations.TryGetValue(id, out var location) && location.Kind == Location)
+                    {
+                        uint components = FloatInterfaceComponents(pointer.A);
+                        if (location.Value >= DirectVulkanPhysicalProfile.VaryingLocationCap || components == 0 ||
+                            outputs.Any(output => output.Location == location.Value) ||
+                            _varyingWrites.GetValueOrDefault(id) != (1u << (int)components) - 1) return null;
+                        outputs.Add(new(location.Value, components));
+                    }
+                    else if (!VertexOutput(id, pointer.A, ref positions)) return null;
                     continue;
                 }
                 if (!_decorations.TryGetValue(id, out var decoration)) return null;
@@ -902,6 +972,14 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 }
                 else if (variable.Storage == Input)
                 {
+                    if (decoration.Kind == Location)
+                    {
+                        uint components = FloatInterfaceComponents(pointer.A);
+                        if (decoration.Value >= DirectVulkanPhysicalProfile.VaryingLocationCap || components == 0 ||
+                            inputs.Any(input => input.Location == decoration.Value)) return null;
+                        inputs.Add(new(decoration.Value, components));
+                        continue;
+                    }
                     if (decoration.Kind != BuiltIn || !(decoration.Value == FragCoord && Float4(pointer.A) ||
                         decoration.Value == FrontFacing && _types[pointer.A].Kind == Op.TypeBool ||
                         multiview && decoration.Value == ViewIndex && Int32(pointer.A))) return null;
@@ -929,13 +1007,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 samples.Add(new SampleRequirement(image, sampler));
             }
             if (usedOpaque.Count != opaqueAddresses.Count) return null;
-            // Bounded plain float vector user vertex inputs, no varyings or
+            // Bounded plain float user inputs and smooth varying outputs, no
             // fragment depth/sample output. The attribute profile
             // has no builtin vertex/instance index (separate procedural profile).
             if (inputs.Count != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs != 0 && (fragmentOutputs & (fragmentOutputs + 1)) == 0 ||
                 _model == Compute && storageWrites
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex) : null;
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), outputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex) : null;
         }
     }
 }

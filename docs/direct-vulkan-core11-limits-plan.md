@@ -838,3 +838,41 @@ under token, stock SMP and 1.1-ceiling KHR/HAL. The previous uint16,
 uint32, indirect and conditional invalid-domain direct probes still
 pass. Pure range tests cover signed base, sparse/reordered indices
 and per-stream/truncated-range rejection.
+
+### Smooth typed varying interfaces and textured indexed mesh
+
+The officially validated shader metadata now reflects standalone
+ordinary float32 scalar/vec2/vec3/vec4 user interfaces by location.
+Vertex outputs and fragment inputs are limited to four locations
+and the lesser of the native 16-component profile / actual host
+component limits. Pipeline creation checks exact type/location for
+every consumed fragment input; unused vertex outputs are legal.
+Default smooth interpolation is performed by the actual Vulkan
+rasterizer. Flat, no-perspective, centroid/sample, component-packed,
+integer/matrix/array and interface block varyings are not exposed.
+The previously reviewed Flat decorations on multiview/device-index
+builtins remain separate and cannot activate user flat varyings.
+
+The shader policy permits direct typed loads/stores and validated
+constant scalar-component access chains on these user interfaces,
+with no pointer alias/escape. Each declared vertex varying must have
+all components written in the module. The normal checked shader
+and resource profile still applies; no vertex-stage descriptor or
+additional unbounded memory-access domain is added.
+
+An actual indexed mesh uses four vertices in two independent sparse
+interleaved bindings at nonzero offsets, six uint16 indices and
+negative base vertex. Its vertex shader emits four smooth varying
+locations (scalar, vec3, vec2, vec4); the color fragment consumes all
+four and every covered pixel is compared against its analytic
+interpolated RGB value (576 pixels, UNORM rounding tolerance).
+A separate fragment samples the uploaded nonuniform native 2×2
+texture from interpolated mirrored UV, verifying four distinct
+144-pixel quadrants, not a FragCoord-generated texture coordinate.
+Both fixtures verify every other pixel remains the 448-pixel
+background. Token, stock Android SMP and native 1.1-ceiling HAL
+all pass with real KosmicKrisp GPU rendering. An individually
+valid incompatible fragment vec3/vertex vec2 interface is rejected
+at graphics pipeline creation before native pipeline dispatch;
+the reflection tests also check missing/extra locations and host
+component limits. The guest core version and PGR1 stay unchanged.

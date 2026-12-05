@@ -211,6 +211,8 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxVertexInputBindings | 16 | 32 | 4 | BLOCKER | per-binding owner and range validation |
 | limits.maxVertexInputAttributeOffset | 2047 | 2047 | 248 | BLOCKER | bounded aligned native attribute offset |
 | limits.maxVertexInputBindingStride | 2048 | 2048 | 256 | BLOCKER | bounded per-vertex stride |
+| limits.maxVertexOutputComponents | 64 | 128 | 16 | BLOCKER | smooth float varying interface |
+| limits.maxFragmentInputComponents | 64 | 128 | 16 | BLOCKER | smooth float varying interface |
 | limits.maxDrawIndexedIndexValue | 16777215 | 4294967295 | 1023 | BLOCKER | validated coherent index snapshot and per-stream range |
 | limits.maxFramebufferWidth | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferHeight | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
@@ -262,7 +264,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxVertexInputBindings | 32 | minimum 16, implemented cap 4 |
 | maxVertexInputAttributeOffset | 2047 | minimum 2047, implemented cap 248 |
 | maxVertexInputBindingStride | 2048 | minimum 2048, implemented cap 256 |
-| maxVertexOutputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxVertexOutputComponents | 128 | minimum 64, implemented cap 16 |
 | maxTessellationGenerationLevel | 64 | UNVERIFIED: native value is not evidence of guest support |
 | maxTessellationPatchSize | 32 | UNVERIFIED: native value is not evidence of guest support |
 | maxTessellationControlPerVertexInputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
@@ -276,7 +278,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxGeometryOutputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
 | maxGeometryOutputVertices | 1024 | UNVERIFIED: native value is not evidence of guest support |
 | maxGeometryTotalOutputComponents | 1024 | UNVERIFIED: native value is not evidence of guest support |
-| maxFragmentInputComponents | 128 | UNVERIFIED: native value is not evidence of guest support |
+| maxFragmentInputComponents | 128 | minimum 64, implemented cap 16 |
 | maxFragmentOutputAttachments | 8 | minimum 4, implemented cap 8 |
 | maxFragmentDualSrcAttachments | 1 | UNVERIFIED: native value is not evidence of guest support |
 | maxFragmentCombinedOutputResources | 1048576 | UNVERIFIED: native value is not evidence of guest support |

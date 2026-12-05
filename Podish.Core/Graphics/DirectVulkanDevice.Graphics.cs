@@ -267,6 +267,10 @@ internal sealed unsafe partial class DirectVulkanDevice
                 shaderViewportIndexLayer: (d.Extensions & GuestExtension.ShaderViewportIndexLayer) != 0);
             if (rc != Success || shader == null) return rc == Success ? FeatureNotPresent : rc;
             if (shader.LayerIndex is uint layer && layer >= d.Profile.FramebufferLayers) return FeatureNotPresent;
+            if (shader.Stage == 1 && (!DirectVulkanShaderValidator.InterfaceFits(shader.Outputs, d.Profile.VertexOutputComponents) ||
+                    shader.Inputs.Any(input => input.Location >= d.Profile.VertexAttributes)) ||
+                shader.Stage == 16 && !DirectVulkanShaderValidator.InterfaceFits(shader.Inputs, d.Profile.FragmentInputComponents))
+                return FeatureNotPresent;
             if (shader.Stage == 16 && shader.FragmentOutputMask >> (int)d.Profile.ColorAttachments != 0)
                 return FeatureNotPresent;
             InitHeader(b, 16); Put64(b, 24, size);
@@ -602,6 +606,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> vertexBinding = stackalloc byte[12 * (int)DirectVulkanPhysicalProfile.VertexBindingCap], vertexAttribute = stackalloc byte[16 * (int)DirectVulkanPhysicalProfile.VertexAttributeCap];
         if (passViewMask == 0 && (vertexShader!.Multiview || fragmentShader!.Multiview)) return FeatureNotPresent;
         if (vertexShader!.LayerIndex != null && (passViewMask != 0 || passSamples != 1)) return FeatureNotPresent;
+        if (!DirectVulkanShaderValidator.VaryingsCompatible(vertexShader.Outputs, fragmentShader!.Inputs)) return FeatureNotPresent;
         if (!ReadVertexLayout(d, task, vertex, vertexShader.Inputs, vertexBinding, vertexAttribute, out var vertexLayout))
             return InitializationFailed;
         if (!CompatiblePush(layout, fragmentShader!.PushBytes, 16) ||
