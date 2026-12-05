@@ -18,6 +18,7 @@ struct consumer_blocked_acquire {
     VkResult (*acquire)(VkDevice, VkImage, int, VkSemaphore, VkFence);
     VkDevice device;
     VkImage image;
+    int fd;
     int done;
     VkResult result;
 };
@@ -26,9 +27,9 @@ static void ignore_consumer_signal(int sig) {
 }
 static void* consumer_acquire_worker(void* opaque) {
     struct consumer_blocked_acquire* p = opaque;
-    // No guest retire fence: the emulator itself must wait for the real
-    // display read retirement, not trust the caller's claim of readiness.
-    p->result = p->acquire(p->device, p->image, -1, 0, 0);
+    // A pending guest dependency must not block a late prior commit.
+    // Omitting it or signaling it early must not replace GPU retirement.
+    p->result = p->acquire(p->device, p->image, p->fd, 0, 0);
     __atomic_store_n(&p->done, 1, __ATOMIC_RELEASE);
     return NULL;
 }
@@ -177,7 +178,7 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
     CHECK(podish_wayland_ready() && podish_wayland_has_dmabuf());
     pthread_t consumer_waiter;
     CHECK(signal(SIGUSR1, ignore_consumer_signal) != SIG_ERR);
-    struct consumer_blocked_acquire early = {acquire, device, colorImages[0], 0, VK_ERROR_UNKNOWN};
+    struct consumer_blocked_acquire early = {acquire, device, colorImages[0], -1, 0, VK_ERROR_UNKNOWN};
 #endif
     for (unsigned frame = 0; frame < 3; ++frame) {
         unsigned k = frame % 2;
@@ -203,10 +204,18 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
         // A managed backing already has a real published GPU epoch. Test
         // the independent virtual acquire wait without presenting uninitialized bytes.
         int pending = -1;
-        int syncDevice = -1;
+        int syncDevice = -1, writerSignal = -1;
         if (frame == 0) {
             syncDevice = open("/dev/podish-gpu", 2);
             CHECK(syncDevice >= 0 && !ioctl(syncDevice, 0x8004b701UL, &pending));
+            CHECK(!ioctl(syncDevice, 0x8004b701UL, &early.fd));
+            writerSignal = dup(early.fd);
+            CHECK(writerSignal >= 0 && !pthread_create(&consumer_waiter, NULL, consumer_acquire_worker, &early));
+            // Ensure the ioctl consumed the exact pending writer dependency
+            // before the preceding frame even reaches Wayland.
+            for (unsigned attempt = 0; attempt < 500 && fcntl(early.fd, 1) >= 0; ++attempt)
+                usleep(10000);
+            CHECK(fcntl(early.fd, 1) < 0 && !__atomic_load_n(&early.done, __ATOMIC_ACQUIRE));
         }
         retire[k] = podish_wayland_present_dmabuf(colorHandles[k]->data[0], 32, 32, strides[k] * 4, 0, 0x34324241,
                                                   pending >= 0 ? pending : releaseFd);
@@ -216,16 +225,18 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
             usleep(50000);
             CHECK(!ioctl(syncDevice, 0x4004b702UL, &pending));
             close(pending);
-            close(syncDevice);
         }
         CHECK(podish_wayland_test_roundtrip());
         if (frame == 0) {
-            line("PASS: published GPU backing accepted after pending virtual acquire fence signaled");
-            CHECK(!pthread_create(&consumer_waiter, NULL, consumer_acquire_worker, &early));
+            line("PASS: published GPU backing accepted by late Wayland commit while writer waits on guest dependency");
+            CHECK(!ioctl(syncDevice, 0x4004b702UL, &writerSignal));
+            close(writerSignal);
+            close(syncDevice);
             usleep(50000);
             CHECK(!__atomic_load_n(&early.done, __ATOMIC_ACQUIRE));
             CHECK(!pthread_kill(consumer_waiter, SIGUSR1));
             CHECK(!pthread_join(consumer_waiter, NULL) && early.result != VK_SUCCESS);
+            early.fd = -1;
             early.done = 0;
             early.result = VK_ERROR_UNKNOWN;
             CHECK(!pthread_create(&consumer_waiter, NULL, consumer_acquire_worker, &early));

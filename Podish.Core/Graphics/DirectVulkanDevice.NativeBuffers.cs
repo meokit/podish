@@ -389,18 +389,26 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         int rc = ValidateNativeAcquire(d, f[2], f[4], f[5], out var imported, out ulong signal, out ulong fence);
         if (rc != Success) return rc;
-        var write = imported!.Lease.ReserveWrite(task.CommonKernel);
-        if (write == null) return InitializationFailed;
-        ready = ready?.Merge(write.Ready) ?? write.Ready;
+        // A pending genuine HWC retire fence can refer to a commit which
+        // has not reached the Wayland server yet. Do not close publication
+        // admission until that guest dependency signals. The device-level
+        // pending reservation still prevents duplicate image/fence use.
+        SharedGpuEpochs.WriteEpoch? write = null;
+        if (ready is not { Signaled: false })
+        {
+            write = imported!.Lease.ReserveWrite(task.CommonKernel);
+            if (write == null) return InitializationFailed;
+            ready = write.Ready;
+        }
         if (ready is { Signaled: false })
         {
             if (!allowPending || session == null) { write?.Dispose(); return FeatureNotPresent; }
-            pending = new PendingAcquire(this, task.CommonKernel, session, deviceToken, d, f[2], imported,
+            pending = new PendingAcquire(this, task.CommonKernel, session, deviceToken, d, f[2], imported!,
                 f[4], f[5], ready, write);
-            imported.PendingAcquire = pending;
+            imported!.PendingAcquire = pending;
             return Success;
         }
-        return CompleteNativeAcquire(d, imported, f[4], signal, fence, write);
+        return CompleteNativeAcquire(d, imported!, f[4], signal, fence, write!);
     }
 
     private static int ValidateNativeAcquire(Device d, ulong imageToken, ulong semaphoreToken, ulong fenceToken,
@@ -432,9 +440,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int CompleteNativeAcquire(Device d, ImportedImage imported, ulong semaphoreToken, ulong signal, ulong fence, SharedGpuEpochs.WriteEpoch? write)
+    private static int CompleteNativeAcquire(Device d, ImportedImage imported, ulong semaphoreToken, ulong signal, ulong fence, SharedGpuEpochs.WriteEpoch write)
     {
-        if (write != null && !write.TryBegin()) { write.Dispose(); return InitializationFailed; }
+        if (!write.TryBegin()) { write.Dispose(); return InitializationFailed; }
         imported.WriteEpoch = write;
         var submit = new SubmitInfo { SType = 4, SignalCount = signal == 0 ? 0u : 1u, SignalSemaphores = &signal };
         int rc = CompleteNativeBufferSubmit(d, &submit, fence);
@@ -442,7 +450,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             // No buffer commands were submitted by acquire itself. If the
             // device is still pending, destruction must first establish retirement.
-            if (!d.Pending) { write?.Dispose(); imported.WriteEpoch = null; }
+            if (!d.Pending) { write.Dispose(); imported.WriteEpoch = null; }
             return rc;
         }
         if (semaphoreToken != 0) d.SyncObjects[semaphoreToken].Signaled = true;

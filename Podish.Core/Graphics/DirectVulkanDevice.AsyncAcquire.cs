@@ -50,6 +50,29 @@ internal sealed partial class DirectVulkanDevice
         CancelNativeAcquires(device);
     }
 
+    // Only called with the owner gate held. A native handle is never
+    // captured across either wait.
+    private bool CanResumeNativeAcquireLocked(PendingAcquire pending, FiberTask task) =>
+        ReferenceEquals(pending.Image.PendingAcquire, pending) &&
+        !_disposed && !task.IsRetiring && !pending.Device.Lost && !pending.Device.Pending &&
+        _sessions.Contains(pending.Session) && ReferenceEquals(pending.Session.Owner, task.Process) &&
+        pending.Session.Arena?.Valid == true &&
+        pending.Session.Devices.TryGetValue(pending.DeviceToken, out var device) &&
+        ReferenceEquals(device, pending.Device) &&
+        device.Images.TryGetValue(pending.ImageToken, out var image) &&
+        ReferenceEquals(image.Imported, pending.Image) && pending.Image.Epoch == pending.Epoch;
+
+    private static async ValueTask<AwaitResult> WaitNativeAcquireDependency(PendingAcquire pending,
+        FiberTask task, VirtualGpuFence ready)
+    {
+        if (ready.Signaled) return AwaitResult.Completed;
+        // A guest may never signal its fence, or may keep its last displayed
+        // buffer forever. Bound each stage without blocking the scheduler.
+        var timer = task.CommonKernel.ScheduleTimer(10_000, pending.Cancel);
+        try { return await SchedulerUtils.WaitAny(task, ready.Ready, pending.Canceled); }
+        finally { timer.Cancel(); }
+    }
+
     private async ValueTask<int> FinishPendingAcquireAsync(PendingAcquire pending, FiberTask task, ulong address)
     {
         TaskAsyncOperationHandle? cleanup = null;
@@ -61,17 +84,29 @@ internal sealed partial class DirectVulkanDevice
             if (task.TryEnterAsyncOperation(null, out cleanup) && cleanup != null &&
                 cleanup.TryAddRegistration(pending))
             {
-                // A client may retain the last displayed buffer forever. Bound
-                // the wait for a reserved backing rather than deadlocking an
-                // acquire that must be followed by a different surface commit.
-                var timer = pending.Write is { Ready.Signaled: false }
-                    ? task.CommonKernel.ScheduleTimer(10_000, pending.Cancel) : null;
-                try
+                if (pending.Write == null)
                 {
-                    waited = pending.Ready.Signaled ? AwaitResult.Completed :
-                        await SchedulerUtils.WaitAny(task, pending.Ready.Ready, pending.Canceled);
+                    // Wait for the guest dependency first, without preventing
+                    // an earlier legitimate surface commit from acquiring its
+                    // consumer lease. Guest readiness is not write authority.
+                    waited = await WaitNativeAcquireDependency(pending, task, pending.Ready);
+                    if (waited == AwaitResult.Completed && pending.Ready.Signaled)
+                    {
+                        lock (_gate)
+                        {
+                            if (CanResumeNativeAcquireLocked(pending, task))
+                                pending.Write = pending.Image.Lease.ReserveWrite(task.CommonKernel);
+                        }
+                    }
                 }
-                finally { timer?.Cancel(); }
+
+                // Only after guest readiness is the backing reservation
+                // installed. Wait for actual GUI/GPU retirement separately.
+                VirtualGpuFence? retirement;
+                lock (_gate) retirement = pending.Write?.Ready;
+                waited = retirement != null
+                    ? await WaitNativeAcquireDependency(pending, task, retirement)
+                    : AwaitResult.Interrupted;
             }
 
             lock (_gate)
@@ -79,23 +114,21 @@ internal sealed partial class DirectVulkanDevice
                 int rc = pending.Device.Lost ? DeviceLost : InitializationFailed;
                 if (ReferenceEquals(pending.Image.PendingAcquire, pending))
                 {
+                    bool valid = CanResumeNativeAcquireLocked(pending, task);
                     pending.Image.PendingAcquire = null;
                     // Resolve the exact original session, device, image
                     // identity and epoch again. All native handles are
                     // looked up only now; no guest frame re-read.
-                    if (waited == AwaitResult.Completed && pending.Ready.Signaled &&
-                        !_disposed && !task.IsRetiring && _sessions.Contains(pending.Session) &&
-                        ReferenceEquals(pending.Session.Owner, task.Process) && pending.Session.Arena?.Valid == true &&
-                        pending.Session.Devices.TryGetValue(pending.DeviceToken, out var device) &&
-                        ReferenceEquals(device, pending.Device) && pending.Image.Epoch == pending.Epoch)
+                    if (waited == AwaitResult.Completed && pending.Ready.Signaled && valid &&
+                        pending.Write is { Ready.Signaled: true } writeEpoch)
                     {
+                        var device = pending.Device;
                         rc = ValidateNativeAcquire(device, pending.ImageToken, pending.SemaphoreToken, pending.FenceToken,
                             out var image, out ulong signal, out ulong fence);
                         if (rc == Success)
                         {
                             if (ReferenceEquals(image, pending.Image))
                             {
-                                var writeEpoch = pending.Write;
                                 pending.Write = null;
                                 rc = CompleteNativeAcquire(device, pending.Image, pending.SemaphoreToken, signal, fence, writeEpoch);
                             }
