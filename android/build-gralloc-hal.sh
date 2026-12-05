@@ -27,6 +27,7 @@ build_dir="$(cd -- "$3" && pwd -P)"
 source_dir="$(mktemp -d "$build_dir/gralloc-android.XXXXXX")"
 git -C "$source_dir" apply --include='gralloc-podish/*' \
     "$android_dir/patches/vendor/redroid/0003-add-podish-linear-gralloc.patch"
+git -C "$source_dir" apply "$android_dir/patches/vendor/redroid/0008-direct-vulkan-gralloc-transfer-profile.patch"
 "$cc" -O2 -shared -Wall -Wextra -Werror -Wl,--no-undefined \
     -Wl,-soname,gralloc.podish.so -isystem "$headers" \
     "$source_dir/gralloc-podish/gralloc.c" -lvulkan -llog \

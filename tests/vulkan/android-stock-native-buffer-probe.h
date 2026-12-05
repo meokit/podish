@@ -1,0 +1,135 @@
+// Actual gralloc.podish HAL using the stock loader for its layout device;
+// import its allocated PGR1 handle on the stock-created app device.
+#include <hardware/gralloc.h>
+#include <poll.h>
+#include <sys/mman.h>
+static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) {
+    void* grallocLib = dlopen("/vendor/lib64/hw/gralloc.podish.so", 2);
+    CHECK(grallocLib);
+    gralloc_module_t* gralloc = dlsym(grallocLib, "HMI");
+    alloc_device_t* allocator = NULL;
+    CHECK(gralloc && gralloc->common.methods &&
+          gralloc->common.methods->open(&gralloc->common, GRALLOC_HARDWARE_GPU0, (hw_device_t**)&allocator) == 0 &&
+          allocator);
+    buffer_handle_t handle = NULL;
+    int stride = 0;
+    CHECK(allocator->alloc(allocator, 32, 32, HAL_PIXEL_FORMAT_RGBA_8888, GRALLOC_USAGE_HW_RENDER, &handle, &stride) ==
+              0 &&
+          handle && stride >= 32);
+    CHECK(handle->numFds == 1 && handle->numInts == 8 && handle->data[1] == 0x50475231 && handle->data[2] == 32 &&
+          handle->data[3] == 32 && handle->data[5] == stride && handle->data[6] == stride * 4 &&
+          fcntl(handle->data[0], 1) >= 0);
+    line("PASS: actual direct-profile gralloc HAL allocated PGR1 using stock libvulkan layout device");
+
+    // The public stock loader's WSI implementation makes these private
+    // driver calls itself. This fixture invokes the same generated veneers
+    // on the stock-created device, with the real gralloc handle; it does not
+    // fabricate an ANativeWindow or claim vkCreateSwapchainKHR has executed.
+    void* halLib = dlopen("/vendor/lib64/hw/vulkan.podish-direct.so", 2);
+    CHECK(halLib);
+    struct hal_module* module = dlsym(halLib, "HMI");
+    struct hal_device* hal = NULL;
+    CHECK(module && module->methods->open(module, "vk0", (struct hal_device_common**)&hal) == 0);
+    PFN_vkGetDeviceProcAddr get = (PFN_vkGetDeviceProcAddr)hal->get((VkInstance)device, "vkGetDeviceProcAddr");
+    CHECK(get);
+    PFN_vkCreateImage create = (PFN_vkCreateImage)get(device, "vkCreateImage");
+    PFN_vkDestroyImage destroy = (PFN_vkDestroyImage)get(device, "vkDestroyImage");
+    CHECK(create && destroy);
+    struct {
+        VkStructureType sType;
+        const void* pNext;
+        uint32_t usage;
+    } swap = {.sType = (VkStructureType)1000010001};
+    struct {
+        VkStructureType sType;
+        const void* pNext;
+        const void* handle;
+        int stride, format, usage;
+        uint64_t consumer, producer;
+    } native = {.sType = (VkStructureType)1000010000,
+                .pNext = &swap,
+                .handle = handle,
+                .stride = stride,
+                .format = HAL_PIXEL_FORMAT_RGBA_8888,
+                .usage = GRALLOC_USAGE_HW_RENDER,
+                .producer = 0x200};
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .pNext = &native,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VK_FORMAT_R8G8B8A8_UNORM,
+                            .extent = {32, 32, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    VkImage image = 0;
+    CHECK(create(device, &ci, NULL, &image) == VK_SUCCESS && image);
+    typedef VkResult (*Acquire)(VkDevice, VkImage, int, VkSemaphore, VkFence);
+    typedef VkResult (*Release)(VkQueue, uint32_t, const VkSemaphore*, VkImage, int*);
+    Acquire acquire = (Acquire)get(device, "vkAcquireImageANDROID");
+    Release release = (Release)get(device, "vkQueueSignalReleaseImageANDROID");
+    CHECK(acquire && release && acquire(device, image, -1, 0, 0) == VK_SUCCESS);
+    LOAD(vkGetDeviceQueue);
+    LOAD(vkCreateCommandPool);
+    LOAD(vkDestroyCommandPool);
+    LOAD(vkAllocateCommandBuffers);
+    LOAD(vkBeginCommandBuffer);
+    LOAD(vkEndCommandBuffer);
+    LOAD(vkCmdPipelineBarrier);
+    LOAD(vkCmdClearColorImage);
+    LOAD(vkQueueSubmit);
+    VkQueue queue = NULL;
+    vkGetDeviceQueue(device, family, 0, &queue);
+    CHECK(queue);
+    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
+    VkCommandPool pool = 0;
+    CHECK(vkCreateCommandPool(device, &pci, NULL, &pool) == VK_SUCCESS);
+    VkCommandBufferAllocateInfo cai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+    VkCommandBuffer cmd = NULL;
+    CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = image,
+                                    .subresourceRange = range};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &barrier);
+    VkClearColorValue color = {.float32 = {1, 0, 1, 1}};
+    vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = 0;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL,
+                         1, &barrier);
+    CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+    int fence = -1;
+    CHECK(release(queue, 0, NULL, image, &fence) == VK_SUCCESS && fence >= 0);
+    struct pollfd p = {.fd = fence, .events = POLLIN};
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+    close(fence);
+    // Test-only final readback of actual gralloc allocation. No CPU relay.
+    void* mapped = mmap(NULL, (size_t)handle->data[8], PROT_READ, MAP_SHARED, handle->data[0], 0);
+    CHECK(mapped != MAP_FAILED);
+    for (unsigned y = 0; y < 32; ++y)
+        for (unsigned x = 0; x < 32; ++x)
+            CHECK(*(const uint32_t*)((const unsigned char*)mapped + y * stride * 4 + x * 4) == 0xffff00ffu);
+    CHECK(munmap(mapped, (size_t)handle->data[8]) == 0);
+    vkDestroyCommandPool(device, pool, NULL);
+    destroy(device, image, NULL);
+    CHECK(allocator->free(allocator, handle) == 0);
+    CHECK(allocator->common.close(&allocator->common) == 0);
+    CHECK(hal->common.close(&hal->common) == 0);
+    line("PASS: actual allocator native_handle imported on stock-created device; public stock GPU clear, private "
+         "release fence and 1024 magenta pixels");
+    return 0;
+}

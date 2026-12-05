@@ -48,6 +48,9 @@ static void result(const char* name, VkResult rc) {
     PFN_##name name = (PFN_##name)dlsym(loader, #name);                                                                \
     CHECK(name)
 #include "android-stock-gpu-probe.h"
+#ifdef PODISH_VK_STOCK_NATIVE_BUFFER
+#include "android-stock-native-buffer-probe.h"
+#endif
 // Stock loader selects only ro.hardware.vulkan / ro.board.platform; the
 // isolated rootfs has no init/property service. Use real Bionic's property
 // area APIs to create a test-only property, not an interposed loader API.
@@ -108,6 +111,14 @@ int main(void) {
                              .pApplicationName = "podish stock loader probe",
                              .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+#ifdef PODISH_VK_STOCK_NATIVE_BUFFER
+    const char* instanceExts[] = {"VK_KHR_surface", "VK_KHR_android_surface"};
+    ci.enabledExtensionCount = 2;
+    ci.ppEnabledExtensionNames = instanceExts;
+    LOAD(vkGetInstanceProcAddr);
+    LOAD(vkEnumerateDeviceExtensionProperties);
+    LOAD(vkGetDeviceProcAddr);
+#endif
     VkInstance instance = NULL;
     rc = vkCreateInstance(&ci, NULL, &instance);
     result("stock vkCreateInstance", rc);
@@ -161,6 +172,27 @@ int main(void) {
                                    .pQueuePriorities = &priority};
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci};
+#ifdef PODISH_VK_STOCK_NATIVE_BUFFER
+    VkExtensionProperties exts[64];
+    count = 64;
+    CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &count, exts) == VK_SUCCESS);
+    int hasSwapchain = 0;
+    extern int strcmp(const char*, const char*);
+    for (uint32_t i = 0; i < count; ++i) {
+        CHECK(strcmp(exts[i].extensionName, "VK_ANDROID_native_buffer") != 0);
+        if (strcmp(exts[i].extensionName, "VK_KHR_swapchain") == 0) {
+            CHECK(exts[i].specVersion == 68);
+            hasSwapchain = 1;
+        }
+    }
+    CHECK(hasSwapchain && vkGetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR") &&
+          vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    line("PASS: stock loader maps private native_buffer v7 to public VK_KHR_swapchain v68 and owns Android surface "
+         "procedures");
+    const char* swapchainExt = "VK_KHR_swapchain";
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = &swapchainExt;
+#endif
     VkDevice device = NULL;
     rc = vkCreateDevice(physical, &dci, NULL, &device);
     result("stock vkCreateDevice", rc);
@@ -173,6 +205,11 @@ int main(void) {
     }
     line("PASS: stock logical device creation");
     CHECK(HAL_WRAPPER_WORDS(device)[0] && HAL_WRAPPER_WORDS(device)[0] != PODISH_HAL_MAGIC);
+#ifdef PODISH_VK_STOCK_NATIVE_BUFFER
+    CHECK(vkGetDeviceProcAddr(device, "vkCreateSwapchainKHR") && vkGetDeviceProcAddr(device, "vkAcquireNextImageKHR") &&
+          vkGetDeviceProcAddr(device, "vkQueuePresentKHR"));
+    CHECK(stock_native_gralloc(loader, device, family) == 0);
+#endif
     int gpuResult = stock_gpu(loader, physical, device, family, instanceFd);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);

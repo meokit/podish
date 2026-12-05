@@ -59,6 +59,11 @@ _start:
     svc #0
 ASM
 extra=()
+if [[ ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} == 1 ]]; then
+    extra+=(-DPODISH_VK_STOCK_NATIVE_BUFFER -isystem "${PODISH_VK_ANDROID_STUB_HEADERS:?required Android HAL headers}")
+    cp "${PODISH_VK_GRALLOC_LIBRARY:?required built gralloc module}" "$root/vendor/lib64/hw/gralloc.podish.so"
+    export PODISH_DIRECT_VULKAN_NATIVE_BUFFER=1
+fi
 if [[ ${PODISH_VK_STOCK_DRAW:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_STOCK_DRAW)
 fi
@@ -68,5 +73,8 @@ fi
 run_extra=()
 if [[ ${PODISH_VK_SMP:-0} == 1 ]]; then
     run_extra=(--vcpus 4)
+fi
+if [[ ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} == 1 ]]; then
+    run_extra+=(--venus-renderer "${PODISH_VK_VENUS_RENDERER:?required Venus renderer for PRIME backing}")
 fi
 PODISH_DIRECT_VULKAN_HAL=1 PODISH_DIRECT_VULKAN_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private "${run_extra[@]}" --env LD_LIBRARY_PATH=/vendor/lib64/hw --rootfs "$root" -- /probe
