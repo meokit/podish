@@ -48,7 +48,7 @@ class GeneratedElfTests(unittest.TestCase):
         code, symbols = thunks()
         offsets = {name: offset for name, offset, _ in symbols}
         for name, _, argc, *_ in VULKAN:
-            if argc <= 6:
+            if not 6 < argc <= 10:
                 continue
             at = offsets[name]
             words = struct.unpack_from("<" + "I" * 13, code, at)

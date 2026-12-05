@@ -5,7 +5,6 @@
 #include <vulkan/vulkan.h>
 #ifdef PODISH_VK_HAL_WRAPPERS
 #include "direct-hal-abi.h"
-extern int ioctl(int, unsigned long, ...);
 extern int mincore(void*, size_t, unsigned char*);
 #endif
 
@@ -13,6 +12,7 @@ extern void* dlopen(const char*, int);
 extern void* dlsym(void*, const char*);
 extern const char* dlerror(void);
 extern int dlclose(void*);
+extern int ioctl(int, unsigned long, ...);
 extern long write(int, const void*, unsigned long);
 extern int close(int);
 extern int fork(void);
@@ -229,6 +229,18 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     CHECK(!queue);
     vkGetDeviceQueue(device, family, 0, &queue);
     CHECK(queue);
+    // The new long request is recognized but may not masquerade as a
+    // compact operation. Validate actual guest ioctl size/descriptor gate.
+#ifdef PODISH_VK_HAL_WRAPPERS
+    int longFd = HAL_WRAPPER_FD(queue);
+    unsigned long longRequest = 0xc0705057UL;
+#else
+    int longFd = (int)(uintptr_t)queue;
+    unsigned long longRequest = 0xc0705056UL;
+#endif
+    uint64_t wrongFrame[14] = {25, (uintptr_t)queue, 0, 0, 0, 0, 0, (uint64_t)longFd};
+    CHECK(ioctl(longFd, longRequest, wrongFrame) != 0 && wrongFrame[0] == 25);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
 #ifdef PODISH_VK_HAL_WRAPPERS
     CHECK(HAL_WRAPPER_WORDS(queue)[0] == PODISH_HAL_MAGIC);
     VkQueue again = NULL;
