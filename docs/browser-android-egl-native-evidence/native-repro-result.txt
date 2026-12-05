@@ -1,0 +1,11 @@
+[18:28:16.052] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: START stock software EGL fixture
+[18:28:17.563] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: renderer=ANGLE (Google, Vulkan 1.2.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver-5.0.0)
+[18:28:18.617] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 draw_ms=72.64 before=0x30f3 wait=0x30f6 elapsed_ms=967.83 after=0x30f2
+[18:28:18.641] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=1 pixel=255,0,0,255
+[18:28:18.703] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=4 draw_ms=0.24 before=0x30f3 wait=0x30f6 elapsed_ms=61.47 after=0x30f2
+[18:28:18.732] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=4 pixel=255,0,0,255
+[18:28:18.859] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=16 draw_ms=0.06 before=0x30f3 wait=0x30f6 elapsed_ms=126.69 after=0x30f2
+[18:28:18.892] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: passes=16 pixel=255,0,0,255
+[18:28:19.178] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>PodishEglFence: PASS stock software EGL fence and pixel probe
+[18:28:19.185] [WARN] Fiberish.Syscalls.SyscallManager: [guest kmsg] <6>init: Service 'podish-egl-fence-probe' (pid 99) exited with status 0 oneshot service took 3.576000 seconds in background
+fixture_status=0 emulator_status=-2 pass=True

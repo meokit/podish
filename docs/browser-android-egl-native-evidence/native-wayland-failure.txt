@@ -1,0 +1,5 @@
+Captured initial Native CLI setup failures (before starting guest):
+[18:16:50.997] [FAIL] Podish.Cli.Program: Built-in Wayland compositor initialization failed. Set PODISH_ANGLE_DIR to the host ANGLE EGL/GLES library directory.
+[18:17:24.781] [FAIL] Podish.Cli.Program: Built-in Wayland compositor initialization failed. ANGLE eglInitialize failed (0x3004).
+Both CLI attempts exited 125. Second attempt used existing local host ANGLE artifact directory, unchanged.
+Headless Native control then ran the identical guest image and boot args without --wayland-server.
