@@ -502,14 +502,14 @@ image acquisition epoch, mapped staging, query/event and readback state
 remain shared. Actual queue completion precedes notification; the
 resuming guest caller reacquires the owner gate after coherent readback.
 
-**Future GPU queue waits are still outside this restricted synchronous
-submit domain.** Only already-satisfied waits are submitted. Valid in full
-Vulkan wait-before-signal queue streams require a separate asynchronous
-submission/retirement scheduler (queue ordering, resource/fence pending
-state and deferred teardown) before we can claim general Timeline
-conformance; this slice rejects them rather than deadlocking the owner
-gate or returning a pretend queued submission. The guest still reports
-restricted Vulkan 1.0, not a complete conformant promoted feature set.
+**Future GPU queue waits, first asynchronous slice.** The separate
+[retirement contract](direct-vulkan-async-retirement.md) now admits bounded
+FIFO timeline-only legacy/Submit2 submissions with commandless or unmapped
+buffer-transfer work. The actual native fence drives retirement; future waits
+remain in the managed queue until the real native counter satisfies them.
+General mixed binary, graphics, mapped staging, and independent queue streams
+are not yet supported asynchronously. The guest still reports restricted
+Vulkan 1.0, not a complete conformant promoted feature set.
 
 ### Acceptance
 
@@ -521,7 +521,7 @@ restricted Vulkan 1.0, not a complete conformant promoted feature set.
   (including same timeline wait/signal), and real semaphore-only native
   queue signals all pass.
 - Direct token/HAL Native and four concurrent SMP instance/device
-  lifetimes pass; unsupported/unsatisfied future queue waits, invalid
+  lifetimes pass; future queue waits outside the asynchronous domain, invalid
   feature and counter type, non-increasing signal and malformed legacy
   counts rejected. Real suspended finite wait cancels on semaphore
   destroy, device destroy, instance descriptor close and guest signal;

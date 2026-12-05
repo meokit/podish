@@ -54,6 +54,9 @@ internal sealed partial class DirectVulkanDevice
     private static void MarkDeviceLost(Device device)
     {
         device.Lost = true;
+        CancelUnsubmitted(device);
+        if (!device.ExtensionQueueBusy) StopRetirementTimer(device);
+        CancelDeferredWaits(device, DeviceLost);
         CancelNativeAcquires(device);
         CancelTimelineWaits(device, DeviceLost);
     }

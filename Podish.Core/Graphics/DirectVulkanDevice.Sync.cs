@@ -269,7 +269,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.WaitForFences: return FenceBatch(d, task, true, (uint)f[2], f[3], (uint)f[4], f[5]);
             case DirectVulkanOperation.GetFenceStatus:
                 if (!TrySync(d, f[2], SyncKind.Fence, out var fence)) return InitializationFailed;
-                return ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, fence.Handle);
+                return DeferredFenceStatus(d, f[2], fence);
             case DirectVulkanOperation.GetEventStatus:
             case DirectVulkanOperation.SetEvent:
             case DirectVulkanOperation.ResetEvent:

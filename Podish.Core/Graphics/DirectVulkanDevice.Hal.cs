@@ -199,9 +199,11 @@ internal sealed unsafe partial class DirectVulkanDevice
                 // Only the host snapshot is rewritten; guest frame still
                 // contains a guest address, never the native object address.
                 f[1] = token;
+                if (TryPrepareDeferredWait(s, task, f, allowPending, out int deferredResult, out pending)) return deferredResult;
                 if (allowPending && f[0] == (ulong)DirectVulkanOperation.AcquireImageANDROID &&
                     s.Devices.TryGetValue(token, out var acquiredDevice))
                 {
+                    if (acquiredDevice.ExtensionQueueBusy) return FeatureNotPresent;
                     int result = Track(acquiredDevice, PrepareNativeAcquire(s, token, acquiredDevice, task, f, true, out var acquire));
                     pending = acquire;
                     return result;

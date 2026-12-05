@@ -1,0 +1,251 @@
+#if PODISH_NATIVE_VULKAN
+using Fiberish.Core;
+
+namespace Podish.Core.Graphics;
+
+internal sealed unsafe partial class DirectVulkanDevice
+{
+    private const int MaxDeferredSubmits = 16;
+    private sealed record DeferredSubmit(CommandBuffer? Command, ulong Fence,
+        ulong[] WaitTokens, ulong[] WaitValues, ulong[] WaitStages,
+        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2)
+    {
+        internal ulong NativeFence;
+        internal bool Submitted;
+    }
+
+    private sealed partial class Device
+    {
+        internal readonly Queue<DeferredSubmit> DeferredSubmits = new();
+        internal System.Threading.Timer? RetirementTimer;
+        internal bool DeferredClosing;
+        internal Session? DeferredCloseSession;
+        internal long RetirementGeneration;
+        internal bool DeferredUnknown;
+        internal bool ExtensionQueueBusy => DeferredSubmits.Count != 0;
+    }
+
+    private static bool AsyncDeviceOperationAllowed(ulong operation) =>
+        (DirectVulkanOperation)operation is DirectVulkanOperation.DestroyDevice or
+        DirectVulkanOperation.GetSemaphoreCounterValue or DirectVulkanOperation.SignalSemaphore or
+        DirectVulkanOperation.WaitSemaphores or DirectVulkanOperation.GetFenceStatus or
+        DirectVulkanOperation.WaitForFences or DirectVulkanOperation.DeviceWaitIdle or
+        DirectVulkanOperation.GetDeviceQueue;
+
+    private static bool AsyncQueueOperationAllowed(ulong operation) =>
+        (DirectVulkanOperation)operation is DirectVulkanOperation.QueueSubmit or
+        DirectVulkanOperation.QueueSubmit2 or DirectVulkanOperation.QueueWaitIdle;
+
+    private static int FutureWait(Device d, ReadOnlySpan<ulong> tokens, ReadOnlySpan<ulong> values, out bool future)
+    {
+        future = false;
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            var sem = d.SyncObjects[tokens[i]];
+            if (sem.Kind != SyncKind.TimelineSemaphore) continue;
+            int rc = TimelineCounter(d, sem, out ulong current);
+            if (rc != Success) return rc;
+            future |= current < values[i];
+        }
+        return Success;
+    }
+
+    private static bool ValidDeferredCommand(Device d, CommandBuffer? c)
+    {
+        if (c == null) return true;
+        // No guest mapping, image, shader, query, event or secondary
+        // state can be retained by the first asynchronous transfer domain.
+        if (!c.DeferredTransferOnly || c.Level != 0 || c.State != CommandState.Executable || c.NativeRecording ||
+            c.ExecutedSecondary != null || c.QueryActions.Count != 0 || c.EventActions.Count != 0 ||
+            c.UsedImages.Count != 0 || c.ImageOperations != 0 || c.UsedGraphics.Count != 0 ||
+            c.UsedDescriptorSets.Count != 0 || c.ShaderReads.Count != 0 || c.ComputeCount != 0 ||
+            c.Indices != null || c.Indirect != null || c.UsedBoundBuffers.Count != 0)
+            return false;
+        foreach (var transfer in c.Transfers)
+        {
+            if (transfer.Read is { } read && (!ValidResource(d, read) || d.Allocations[read.MemoryToken].Map != null) ||
+                transfer.Write is { } write && (!ValidResource(d, write) || d.Allocations[write.MemoryToken].Map != null))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool ValidateDeferredValue(Device d, ulong token, ulong value, bool signal, bool hostSignal)
+    {
+        foreach (var item in d.DeferredSubmits)
+        {
+            int w = Array.IndexOf(item.WaitTokens, token), s = Array.IndexOf(item.SignalTokens, token);
+            if (w >= 0 && ValueDifference(item.WaitValues[w], value) > d.MaxTimelineDifference ||
+                s >= 0 && (ValueDifference(item.SignalValues[s], value) > d.MaxTimelineDifference ||
+                    signal && (hostSignal ? value >= item.SignalValues[s] : value <= item.SignalValues[s])))
+                return false;
+        }
+        return true;
+    }
+
+    private int AdmitDeferred(Device d, CommandBuffer? command, ulong fence,
+        ReadOnlySpan<ulong> waitTokens, ReadOnlySpan<ulong> waitValues, ReadOnlySpan<ulong> waitStages,
+        ReadOnlySpan<ulong> signalTokens, ReadOnlySpan<ulong> signalValues, ReadOnlySpan<ulong> signalStages, bool sync2)
+    {
+        if (d.DeferredSubmits.Count >= MaxDeferredSubmits || !ValidDeferredCommand(d, command) ||
+            d.Allocations.Values.Any(memory => memory.Map != null) ||
+            d.Images.Values.Any(image => image.Imported != null))
+            return FeatureNotPresent;
+        foreach (ulong token in waitTokens)
+            if (d.SyncObjects[token].Kind != SyncKind.TimelineSemaphore) return FeatureNotPresent;
+        foreach (ulong token in signalTokens)
+            if (d.SyncObjects[token].Kind != SyncKind.TimelineSemaphore) return FeatureNotPresent;
+        foreach (var item in d.DeferredSubmits)
+            if (fence != 0 && item.Fence == fence) return InitializationFailed;
+        var record = new DeferredSubmit(command, fence, waitTokens.ToArray(), waitValues.ToArray(), waitStages.ToArray(),
+            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2);
+        // Allocate the retirement capability before admitting native work.
+        // A timer allocation failure cannot strand an already-submitted
+        // native command. Future-only queues keep this timer disarmed.
+        if (d.RetirementTimer == null)
+        {
+            d.DeferredSubmits.EnsureCapacity(MaxDeferredSubmits);
+            CreateRetirementTimer(d);
+        }
+        d.DeferredSubmits.Enqueue(record);
+        if (command != null) command.State = CommandState.Pending;
+        PumpDeferred(d);
+        return d.Lost ? DeviceLost : Success;
+    }
+
+    private static int NativeDeferredSubmit(Device d, DeferredSubmit item)
+    {
+        ulong fence = 0;
+        if (item.Fence == 0)
+        {
+            var ci = new SyncCreateInfo { SType = 8 };
+            int rc = ((delegate* unmanaged<nint, SyncCreateInfo*, void*, ulong*, int>)d.CreateFence)(d.Handle, &ci, null, &fence);
+            if (rc != Success) return rc;
+            if (fence == 0) return InitializationFailed;
+        }
+        else fence = d.SyncObjects[item.Fence].Handle;
+        item.NativeFence = fence;
+        int wc = item.WaitTokens.Length, sc = item.SignalTokens.Length;
+        nint cmd = item.Command?.Handle ?? 0;
+        int result;
+        if (!item.Sync2)
+        {
+            ulong* wh = stackalloc ulong[wc], sh = stackalloc ulong[sc];
+            uint* ws = stackalloc uint[wc];
+            for (int i = 0; i < wc; i++) { wh[i] = d.SyncObjects[item.WaitTokens[i]].Handle; ws[i] = (uint)item.WaitStages[i]; }
+            for (int i = 0; i < sc; i++) sh[i] = d.SyncObjects[item.SignalTokens[i]].Handle;
+            Span<byte> extension = stackalloc byte[48];
+            InitHeader(extension, (uint)DirectVulkanStruct.TimelineSemaphoreSubmitInfo);
+            fixed (byte* e = extension)
+            fixed (ulong* w = item.WaitValues, s = item.SignalValues)
+            {
+                Put32(extension, 16, (uint)wc); Put32(extension, 32, (uint)sc);
+                PutPointer(extension, 24, w); PutPointer(extension, 40, s);
+                var info = new SubmitInfo { SType = 4, Next = e, Count = cmd == 0 ? 0u : 1u,
+                    Commands = cmd == 0 ? null : &cmd, WaitCount = (uint)wc, WaitSemaphores = wh, WaitStages = ws,
+                    SignalCount = (uint)sc, SignalSemaphores = sh };
+                result = ((delegate* unmanaged<nint, uint, void*, ulong, int>)d.QueueSubmit)(d.Queue, 1, &info, fence);
+            }
+        }
+        else
+        {
+            Span<byte> info = stackalloc byte[64], command = stackalloc byte[32],
+                waits = stackalloc byte[wc * 48], signals = stackalloc byte[sc * 48];
+            InitHeader(info, (uint)DirectVulkanStruct.SubmitInfo2);
+            InitHeader(command, (uint)DirectVulkanStruct.CommandBufferSubmitInfo);
+            Put64(command, 16, (ulong)cmd); Put32(command, 24, 1);
+            for (int i = 0; i < wc; i++)
+                WriteDeferredSemaphore(waits.Slice(i * 48, 48), d.SyncObjects[item.WaitTokens[i]].Handle, item.WaitValues[i], item.WaitStages[i]);
+            for (int i = 0; i < sc; i++)
+                WriteDeferredSemaphore(signals.Slice(i * 48, 48), d.SyncObjects[item.SignalTokens[i]].Handle, item.SignalValues[i], item.SignalStages[i]);
+            fixed (byte* p = info, c = command, w = waits, s = signals)
+            {
+                Put32(info, 20, (uint)wc); PutPointer(info, 24, wc == 0 ? null : w);
+                Put32(info, 32, cmd == 0 ? 0u : 1u); PutPointer(info, 40, cmd == 0 ? null : c);
+                Put32(info, 48, (uint)sc); PutPointer(info, 56, sc == 0 ? null : s);
+                result = ((delegate* unmanaged<nint, uint, void*, ulong, int>)d.QueueSubmit2)(d.Queue, 1, p, fence);
+            }
+        }
+        if (result == Success) item.Submitted = true;
+        else if (item.Fence == 0) DestroyNativeSync(d, SyncKind.Fence, fence);
+        return result;
+    }
+
+    private static void WriteDeferredSemaphore(Span<byte> bytes, ulong handle, ulong value, ulong stage)
+    {
+        InitHeader(bytes, (uint)DirectVulkanStruct.SemaphoreSubmitInfo);
+        Put64(bytes, 16, handle); Put64(bytes, 24, value); Put64(bytes, 32, stage);
+    }
+
+    private static void StopRetirementTimer(Device d)
+    {
+        d.RetirementGeneration++;
+        d.RetirementTimer?.Dispose();
+        d.RetirementTimer = null;
+    }
+
+    private void CreateRetirementTimer(Device d)
+    {
+        long generation = ++d.RetirementGeneration;
+        d.RetirementTimer = new System.Threading.Timer(_ =>
+        {
+            lock (_gate)
+            {
+                if (d.RetirementTimer == null || d.RetirementGeneration != generation) return;
+                PumpDeferred(d);
+            }
+        }, null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
+    }
+
+    private static void ScheduleRetirement(Device d)
+    {
+        // Created before admission, and disposed only after the FIFO drains.
+        d.RetirementTimer!.Change(d.DeferredClosing ? 16 : 1, System.Threading.Timeout.Infinite);
+    }
+
+    private static void CancelUnsubmitted(Device d)
+    {
+        DeferredSubmit? running = d.DeferredSubmits.TryPeek(out var first) && first.Submitted ? first : null;
+        foreach (var entry in d.DeferredSubmits)
+            if (!entry.Submitted && entry.Command != null) entry.Command.State = CommandState.Invalid;
+        d.DeferredSubmits.Clear();
+        if (running != null) d.DeferredSubmits.Enqueue(running);
+    }
+
+    private void PumpDeferred(Device d)
+    {
+        while (d.DeferredSubmits.TryPeek(out var item))
+        {
+            if (!item.Submitted)
+            {
+                if (d.Lost || d.DeferredClosing) { CancelUnsubmitted(d); break; }
+                int ready = FutureWait(d, item.WaitTokens, item.WaitValues, out bool future);
+                if (ready != Success) { MarkDeviceLost(d); CancelUnsubmitted(d); break; }
+                if (future) break;
+                int result = NativeDeferredSubmit(d, item);
+                if (result != Success) { MarkDeviceLost(d); CancelUnsubmitted(d); break; }
+            }
+            int status = ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, item.NativeFence);
+            if (status == NotReady) { ScheduleRetirement(d); break; }
+            if (status != Success)
+            {
+                // Only a native DEVICE_LOST proves no later GPU accesses.
+                if (status != DeviceLost) { d.DeferredUnknown = true; MarkDeviceLost(d); CancelUnsubmitted(d); break; }
+                MarkDeviceLost(d);
+            }
+            if (item.Fence == 0) DestroyNativeSync(d, SyncKind.Fence, item.NativeFence);
+            d.DeferredSubmits.Dequeue();
+            if (item.Command != null)
+                item.Command.State = item.Command.OneTime || status != Success ? CommandState.Invalid : CommandState.Executable;
+            NotifyTimelineWaits(d);
+        }
+        NotifyDeferredWaits(d);
+        if (!d.ExtensionQueueBusy || d.DeferredUnknown) StopRetirementTimer(d);
+        if (d.DeferredCloseSession is { } session && (!d.ExtensionQueueBusy || d.DeferredUnknown))
+        {
+            d.DeferredCloseSession = null;
+            FinishDeferredClose(session, d);
+        }
+    }
+}
+#endif

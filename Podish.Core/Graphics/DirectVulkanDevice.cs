@@ -33,6 +33,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private uint _nextToken = 1;
     private int _liveInstances;
     private bool _disposed, _retainLibrary;
+    private readonly HashSet<Session> _deferredCloseSessions = [];
 
     internal DirectVulkanDevice(string path, ILogger logger, bool nativeBufferBackingAvailable = false)
     {
@@ -223,6 +224,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     {
         CancelNativeAcquires(device);
         CancelTimelineWaits(device, InitializationFailed);
+        CancelDeferredWaits(device, InitializationFailed);
+        if (device.ExtensionQueueBusy || device.DeferredUnknown) return false;
+        StopRetirementTimer(device);
         // A wait failure other than DEVICE_LOST does not prove completion.
         // Never destroy a command pool or free memory that may still be in use.
         if (device.Pending)
@@ -261,31 +265,56 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
     private void CloseLocked(Session session)
     {
-        if (!_sessions.Remove(session)) return;
-        if (session.Instance != 0)
+        if (!_sessions.Remove(session) || session.Instance == 0) return;
+        foreach (var (token, device) in session.Devices.ToArray())
         {
-            bool allClosed = true;
-            foreach (var device in session.Devices.Values)
+            device.DeferredClosing = true;
+            CancelNativeAcquires(device);
+            CancelTimelineWaits(device, InitializationFailed);
+            CancelDeferredWaits(device, InitializationFailed);
+            CancelUnsubmitted(device);
+            if (device.ExtensionQueueBusy && !device.DeferredUnknown)
             {
-                if (CloseDevice(device)) continue;
-                allClosed = false;
-                // Staging is independent guest memory; detach it without
-                // touching a potentially busy native allocation. Retain the
-                // driver/instance, and keep the native allocation quota charged.
-                foreach (var allocation in device.Allocations.Values)
-                    allocation.Map?.Release();
+                // No future dependency was forwarded. Poll actual native
+                // retirement without waiting while holding the owner gate.
+                device.DeferredCloseSession = session;
+                _deferredCloseSessions.Add(session);
+                ScheduleRetirement(device);
+                continue;
             }
-            session.Devices.Clear();
-            if (!allClosed)
-            {
-                _retainLibrary = true;
-                return;
-            }
-            if (session.Destroy != 0)
-                ((delegate* unmanaged<nint, void*, void>)session.Destroy)(session.Instance, null);
-            session.Instance = 0;
-            _liveInstances--;
+            if (CloseDevice(device)) session.Devices.Remove(token);
+            else Quarantine(device);
         }
+        if (session.Devices.Count == 0) CloseInstance(session);
+    }
+
+    private void Quarantine(Device device)
+    {
+        _retainLibrary = true;
+        foreach (var allocation in device.Allocations.Values) allocation.Map?.Release();
+    }
+
+    private void CloseInstance(Session session)
+    {
+        if (session.Destroy != 0)
+            ((delegate* unmanaged<nint, void*, void>)session.Destroy)(session.Instance, null);
+        session.Instance = 0;
+        _liveInstances--;
+    }
+
+    private void FinishDeferredClose(Session session, Device device)
+    {
+        if (CloseDevice(device))
+        {
+            ulong token = session.Devices.First(pair => ReferenceEquals(pair.Value, device)).Key;
+            session.Devices.Remove(token);
+        }
+        else Quarantine(device);
+        if (session.Devices.Values.Any(d => d.DeferredCloseSession != null)) return;
+        _deferredCloseSessions.Remove(session);
+        if (session.Devices.Count == 0) CloseInstance(session);
+        if (_disposed && !_retainLibrary && _deferredCloseSessions.Count == 0)
+            NativeLibrary.Free(_library);
     }
 
     public void Dispose()
@@ -297,7 +326,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             foreach (var session in _sessions.ToArray()) CloseLocked(session);
             CloseHalArenas();
             _shaderValidator?.Dispose();
-            if (!_retainLibrary) NativeLibrary.Free(_library);
+            if (!_retainLibrary && _deferredCloseSessions.Count == 0) NativeLibrary.Free(_library);
         }
     }
 
@@ -372,6 +401,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             try
             {
                 if (hal) result = DispatchHal(session, task, frame, allowPending, out pending);
+                else if (TryPrepareDeferredWait(session, task, frame, allowPending, out result, out pending)) { }
                 else if (allowPending && frame[0] == (ulong)DirectVulkanOperation.WaitSemaphores &&
                     session.Devices.TryGetValue(frame[1], out var device))
                 {
@@ -422,6 +452,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
         if (s.Devices.TryGetValue(f[1], out var device))
         {
+            if (device.ExtensionQueueBusy && !AsyncDeviceOperationAllowed(f[0])) return FeatureNotPresent;
             if (device.BindStateUnknown && f[0] != (ulong)DirectVulkanOperation.DestroyDevice &&
                 f[0] != (ulong)DirectVulkanOperation.DeviceWaitIdle) return DeviceLost;
             if (device.Pending && f[0] != (ulong)DirectVulkanOperation.DestroyDevice &&
@@ -432,7 +463,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             switch ((DirectVulkanOperation)f[0])
             {
                 case DirectVulkanOperation.DestroyDevice:
-                    if (f[2] != 0) return InitializationFailed;
+                    if (f[2] != 0 || device.ExtensionQueueBusy) return InitializationFailed;
                     if (!CloseDevice(device)) return DeviceLost;
                     s.Devices.Remove(f[1]);
                     return Success;
@@ -471,9 +502,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         foreach (var candidate in s.Devices.Values)
         {
             if (candidate.QueueToken == f[1])
-                return candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchQueue(s, candidate, task, f));
+                return candidate.ExtensionQueueBusy && !AsyncQueueOperationAllowed(f[0]) ? FeatureNotPresent : candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchQueue(s, candidate, task, f));
             if (candidate.Commands.TryGetValue(f[1], out var command))
-                return candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchCommand(s, candidate, command, task, f));
+                return candidate.ExtensionQueueBusy ? FeatureNotPresent : candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchCommand(s, candidate, command, task, f));
         }
 
         // Resolve opaque tokens only within the session that owns them.

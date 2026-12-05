@@ -32,14 +32,31 @@ owner gate would prevent the host signal itself.
 * First admission domain: timeline-only commandless or simple unmapped buffer
   transfer command buffers. Snapshot validated stage masks and typed resource
   identities; never retain guest pointers. Freeze resource-changing operations
-  while this domain has queued work. Ordinary ready submissions retain the
-  previous path. Graphics, imported-image epochs, mapped staging, binary
+  while this domain has queued work (including mapping, reset, destroy,
+  recording and unrelated resource creation). Admission requires no active
+  staging mapping or imported PGR1 image anywhere on that device, so deferred
+  owner close never performs guest VMA or shared image epoch cleanup from
+  its native timer thread. Max 16 submissions per
+  device; max 8 typed waits/signals per submission. Command buffers become
+  Pending at admission and may not be reused until native fence retirement.
+  An explicit guest fence is reserved for the same interval. Ordinary
+  ready submissions on an otherwise idle device retain the previous path. Graphics, imported-image epochs, mapped staging, binary
   semaphore projections and independent queues require a separate retirement
   policy before admission.
 * Fence/idle waits suspend the guest scheduler outside the owner gate. Task
   cancellation cancels only the waiter, not accepted GPU work. Owner close
   discards not-yet-dispatched work; submitted native work must retire before
-  native objects are destroyed (quarantine if completion is unprovable).
+  native objects are destroyed. An owner-close with a native fence in flight
+  retains the device, session, instance and driver until the actual fence
+  retires (or quarantines if completion is unprovable). The explicit
+  DestroyDevice API requires idle, as before. A bounded native-only one-shot
+  timer, allocated before admission, polls the actual fence every millisecond
+  only while submitted work is outstanding. Timer generation and the owner
+  gate prevent stale callbacks from touching retired objects. No polling
+  timer runs for an unsatisfied future dependency; host signal pumps it.
+  Zero timeout returns timeout while reserved; wait-any/all applies to
+  already-signaled or reserved fences (unsignaled unrelated fences are not
+  supported in this restricted pending-wait domain).
 * The eventual broader design replaces the conservative device freeze with
   per-resource pending references, projected layout/query/event/binary state,
   staging leases, and epoch retirement tied to GPU completion.
@@ -55,3 +72,34 @@ render pass), and command begin/end state/epoch tracking. Neither extension
 should be advertised until its supported domain and actual GPU regression
 are established. Other promoted groups remain independent of the guest core
 version.
+
+
+## Actual acceptance
+
+* Native KosmicKrisp probe: submit returned before host signal, real fence
+  VK_NOT_READY, GPU buffer fill and counter/fence retirement passed.
+* Bionic token, direct HAL, and stock Android libvulkan: future wait 12,
+  actual legacy fill signals 13; queued Submit2 copy waits 13 and signals 14.
+  Before host signal both fences are not ready, zero/finite waits time out,
+  and the cross-thread fence wait remains suspended. After signal 12,
+  both native fences retire, counter is 14 and all 4096 bytes match the fill.
+  Separate commandless submissions with private fences validate suspended
+  queue/device idle calls, then actual counters 16 and 18. Direct path also interrupts
+  a pending fence waiter without removing GPU work and validates pending
+  fence/reset, mapping and monotonic signal checks.
+* Native SMP: four concurrent independent token/HAL device and GPU lifetimes;
+  stock SMP loader; actual lower native API ceiling 1.1 KHR negotiation.
+  Actual HAL descriptor close cancels not-dispatched future work and wakes
+  both timeline and queue-idle waits. A close with genuinely still-running
+  native work is protected by the retained-session timer path; a deterministic
+  long-running native fence close test remains outstanding.
+* Native Core 2518 passed, 1 skipped; Wayland 49 passed; generator 10/10.
+  Native/SMP CLI built. Existing HAL full draw/compute/event/query/transfer
+  and the stock PGR1 Sync2 three-frame compositor/reacquire regression passed.
+
+This is a restricted async domain, not arbitrary Vulkan command-buffer
+submission. In particular, waiting a completed fence while other FIFO work is
+pending does not release the conservative device-wide mutation freeze. Next
+stage: per-resource pending references and projected state at admission,
+then graphics/staging/epoch and binary/multiple queue domains. No guest
+version or extension additions in this batch.

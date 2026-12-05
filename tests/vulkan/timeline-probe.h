@@ -46,6 +46,37 @@ static void ignore_timeline_signal(int sig) {
 }
 #endif
 
+struct deferred_fence_probe {
+    PFN_vkWaitForFences wait;
+    VkDevice device;
+    VkFence fence;
+    int started, done;
+    VkResult result;
+};
+static void* deferred_fence_worker(void* data) {
+    struct deferred_fence_probe* p = data;
+    __atomic_store_n(&p->started, 1, __ATOMIC_RELEASE);
+    p->result = p->wait(p->device, 1, &p->fence, VK_TRUE, UINT64_C(5000000000));
+    __atomic_store_n(&p->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+struct deferred_idle_probe {
+    PFN_vkQueueWaitIdle queueWait;
+    PFN_vkDeviceWaitIdle deviceWait;
+    VkQueue queue;
+    VkDevice device;
+    int started, done;
+    VkResult result;
+};
+static void* deferred_idle_worker(void* data) {
+    struct deferred_idle_probe* p = data;
+    __atomic_store_n(&p->started, 1, __ATOMIC_RELEASE);
+    p->result = p->queueWait ? p->queueWait(p->queue) : p->deviceWait(p->device);
+    __atomic_store_n(&p->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
 static int timeline_probe(void* loader, VkDevice device, VkQueue queue, VkCommandPool pool, VkBuffer buffers[2],
                           VkDeviceMemory readback, VkMemoryPropertyFlags flags) {
     LOAD(vkGetDeviceProcAddr);
@@ -61,7 +92,13 @@ static int timeline_probe(void* loader, VkDevice device, VkQueue queue, VkComman
     LOAD(vkDestroySemaphore);
     LOAD(vkCreateFence);
     LOAD(vkWaitForFences);
+    LOAD(vkGetFenceStatus);
+    LOAD(vkQueueWaitIdle);
+    LOAD(vkDeviceWaitIdle);
     LOAD(vkDestroyFence);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    LOAD(vkResetFences);
+#endif
     LOAD(vkAllocateCommandBuffers);
     LOAD(vkFreeCommandBuffers);
     LOAD(vkBeginCommandBuffer);
@@ -164,7 +201,7 @@ static int timeline_probe(void* loader, VkDevice device, VkQueue queue, VkComman
     CHECK(vkQueueSubmit(queue, 1, &legacy, VK_NULL_HANDLE) != VK_SUCCESS);
     timelineSubmit.waitSemaphoreValueCount = 1;
     waitValue = 99;
-    CHECK(vkQueueSubmit(queue, 1, &legacy, VK_NULL_HANDLE) != VK_SUCCESS); // future queue wait rejected, no deadlock
+    CHECK(vkQueueSubmit(queue, 1, &legacy, VK_NULL_HANDLE) != VK_SUCCESS); // same-semaphore signal must exceed wait
     waitValue = 7;
 #endif
     worker.flags = 0;
@@ -256,6 +293,118 @@ static int timeline_probe(void* loader, VkDevice device, VkQueue queue, VkComman
     CHECK(!pthread_join(thread, NULL) && worker.result == VK_SUCCESS);
     CHECK(vkGetSemaphoreCounterValueKHR(device, timelines[0], &value) == VK_SUCCESS && value == 11);
     line("PASS: real commandless legacy and Submit2 timeline queue signals");
+
+    // Two FIFO submissions admitted before the host signal. Actual native
+    // transfer retirement, not just timeline counters, proves ordering.
+    VkCommandBuffer deferred[2];
+    CHECK(vkAllocateCommandBuffers(device, &ai, &deferred[0]) == VK_SUCCESS);
+    CHECK(vkAllocateCommandBuffers(device, &ai, &deferred[1]) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(deferred[0], &begin) == VK_SUCCESS);
+    vkCmdFillBuffer(deferred[0], buffers[0], 0, 4096, 0xb5827da4);
+    CHECK(vkEndCommandBuffer(deferred[0]) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(deferred[1], &begin) == VK_SUCCESS);
+    vkCmdCopyBuffer(deferred[1], buffers[0], buffers[1], 1, &region);
+    CHECK(vkEndCommandBuffer(deferred[1]) == VK_SUCCESS);
+    VkFence fences[2];
+    CHECK(vkCreateFence(device, &fi, NULL, &fences[0]) == VK_SUCCESS);
+    CHECK(vkCreateFence(device, &fi, NULL, &fences[1]) == VK_SUCCESS);
+    waitValue = 12;
+    signalValues[0] = 13;
+    timelineSubmit.waitSemaphoreValueCount = 1;
+    timelineSubmit.pWaitSemaphoreValues = &waitValue;
+    legacy.waitSemaphoreCount = 1;
+    legacy.pWaitSemaphores = timelines;
+    legacy.pWaitDstStageMask = &stage;
+    legacy.commandBufferCount = 1;
+    legacy.pCommandBuffers = &deferred[0];
+    CHECK(vkQueueSubmit(queue, 1, &legacy, fences[0]) == VK_SUCCESS);
+    waits[0].value = 13;
+    signal2.value = 14;
+    command.commandBuffer = deferred[1];
+    command.deviceMask = 1;
+    submit2.waitSemaphoreInfoCount = 1;
+    submit2.pWaitSemaphoreInfos = waits;
+    submit2.commandBufferInfoCount = 1;
+    submit2.pCommandBufferInfos = &command;
+    CHECK(vkQueueSubmit2KHR(queue, 1, &submit2, fences[1]) == VK_SUCCESS);
+    CHECK(vkGetFenceStatus(device, fences[0]) == VK_NOT_READY);
+    CHECK(vkGetFenceStatus(device, fences[1]) == VK_NOT_READY);
+    CHECK(vkWaitForFences(device, 2, fences, VK_FALSE, 0) == VK_TIMEOUT);
+    CHECK(vkWaitForFences(device, 2, fences, VK_TRUE, UINT64_C(25000000)) == VK_TIMEOUT);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    CHECK(vkQueueSubmit(queue, 1, &legacy, fences[0]) != VK_SUCCESS);
+    CHECK(vkResetFences(device, 1, &fences[0]) != VK_SUCCESS);
+    mapped = NULL;
+    CHECK(vkMapMemory(device, readback, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS && !mapped);
+    signalInfo.semaphore = timelines[0];
+    signalInfo.value = 13;
+    CHECK(vkSignalSemaphoreKHR(device, &signalInfo) != VK_SUCCESS); // must not overtake pending GPU signal
+#endif
+    struct deferred_fence_probe fenceWorker = {.wait = vkWaitForFences, .device = device, .fence = fences[1]};
+    CHECK(!pthread_create(&thread, NULL, deferred_fence_worker, &fenceWorker));
+    while (!__atomic_load_n(&fenceWorker.started, __ATOMIC_ACQUIRE))
+        sched_yield();
+    usleep(20000);
+    CHECK(!__atomic_load_n(&fenceWorker.done, __ATOMIC_ACQUIRE));
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    CHECK(signal(10, ignore_timeline_signal) != (void (*)(int))-1);
+    CHECK(!pthread_kill(thread, 10));
+    CHECK(!pthread_join(thread, NULL) && fenceWorker.result != VK_SUCCESS);
+    CHECK(vkGetFenceStatus(device, fences[1]) == VK_NOT_READY);
+    fenceWorker.started = fenceWorker.done = 0;
+    CHECK(!pthread_create(&thread, NULL, deferred_fence_worker, &fenceWorker));
+    while (!__atomic_load_n(&fenceWorker.started, __ATOMIC_ACQUIRE))
+        sched_yield();
+    usleep(20000);
+    CHECK(!__atomic_load_n(&fenceWorker.done, __ATOMIC_ACQUIRE));
+#endif
+    signalInfo.semaphore = timelines[0];
+    signalInfo.value = 12;
+    CHECK(vkSignalSemaphoreKHR(device, &signalInfo) == VK_SUCCESS);
+    CHECK(!pthread_join(thread, NULL) && fenceWorker.result == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    CHECK(vkDeviceWaitIdle(device) == VK_SUCCESS);
+    CHECK(vkGetFenceStatus(device, fences[0]) == VK_SUCCESS);
+    CHECK(vkGetFenceStatus(device, fences[1]) == VK_SUCCESS);
+    CHECK(vkGetSemaphoreCounterValueKHR(device, timelines[0], &value) == VK_SUCCESS && value == 14);
+    mapped = NULL;
+    CHECK(vkMapMemory(device, readback, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = readback, .size = VK_WHOLE_SIZE};
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &range) == VK_SUCCESS);
+    }
+    for (unsigned i = 0; i < 1024; ++i)
+        CHECK(((const uint32_t*)mapped)[i] == 0xb5827da4);
+    vkUnmapMemory(device, readback);
+    vkDestroyFence(device, fences[0], NULL);
+    vkDestroyFence(device, fences[1], NULL);
+    vkFreeCommandBuffers(device, pool, 1, &deferred[0]);
+    vkFreeCommandBuffers(device, pool, 1, &deferred[1]);
+    line("PASS: future host signal, FIFO legacy+Submit2 asynchronous native GPU fence retirement, 4096-byte readback");
+    // Private native fence, separately exercising queue and device idle.
+    // Do not overlap externally-synchronized queue/device waits.
+    legacy.commandBufferCount = 0;
+    legacy.pCommandBuffers = NULL;
+    for (unsigned i = 0; i < 2; ++i) {
+        waitValue = 15 + 2 * i;
+        signalValues[0] = waitValue + 1;
+        CHECK(vkQueueSubmit(queue, 1, &legacy, VK_NULL_HANDLE) == VK_SUCCESS);
+        struct deferred_idle_probe idle = {.queueWait = i == 0 ? vkQueueWaitIdle : NULL,
+                                           .deviceWait = vkDeviceWaitIdle,
+                                           .queue = queue,
+                                           .device = device};
+        CHECK(!pthread_create(&thread, NULL, deferred_idle_worker, &idle));
+        while (!__atomic_load_n(&idle.started, __ATOMIC_ACQUIRE))
+            sched_yield();
+        usleep(20000);
+        CHECK(!__atomic_load_n(&idle.done, __ATOMIC_ACQUIRE));
+        signalInfo.value = waitValue;
+        CHECK(vkSignalSemaphoreKHR(device, &signalInfo) == VK_SUCCESS);
+        CHECK(!pthread_join(thread, NULL) && idle.result == VK_SUCCESS);
+        CHECK(vkGetSemaphoreCounterValueKHR(device, timelines[0], &value) == VK_SUCCESS && value == waitValue + 1);
+    }
+    line("PASS: private native fence, pending queue/device idle, host signal and actual retirement");
 
 #ifdef PODISH_VK_DIRECT_PROMOTED
     // Deliberate invalid concurrent lifetime exercise of the host bridge,

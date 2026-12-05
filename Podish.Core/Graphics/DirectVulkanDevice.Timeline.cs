@@ -83,16 +83,17 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static ulong ValueDifference(ulong first, ulong second) => first >= second ? first - second : second - first;
 
-    private static int ValidateTimelineValue(Device d, ulong token, SyncObject semaphore, ulong value, bool signal, bool satisfiedWait)
+    private static int ValidateTimelineValue(Device d, ulong token, SyncObject semaphore, ulong value, bool signal)
     {
         int rc = TimelineCounter(d, semaphore, out ulong current);
         if (rc != Success) return rc;
-        if (signal && value <= current || satisfiedWait && value > current ||
+        if (signal && value <= current ||
             ValueDifference(current, value) > d.MaxTimelineDifference) return InitializationFailed;
         ExpireTimelineWaits(d);
+        if (!signal && !ValidateDeferredValue(d, token, value, false, false)) return InitializationFailed;
         // The driver limit also applies relative to outstanding host waits.
-        // Queue work is synchronous in this profile, so there are no other
-        // outstanding native queue values; waiter records are authoritative.
+        // Admitted FIFO values are checked separately; host waiter records
+        // are authoritative for pending host waits.
         foreach (var pending in d.TimelineWaits)
             for (int i = 0; i < pending.Tokens.Length; i++)
                 if (pending.Tokens[i] == token &&
@@ -100,7 +101,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int DispatchTimeline(Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    private int DispatchTimeline(Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (!d.TimelineEnabled) return FeatureNotPresent;
         if (f[0] == (ulong)DirectVulkanOperation.GetSemaphoreCounterValue)
@@ -113,12 +114,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> info = stackalloc byte[32];
         if (!ReadPromotedInput(task, f[2], DirectVulkanStruct.SemaphoreSignalInfo, info) ||
             !TrySync(d, U64(info, 16), SyncKind.TimelineSemaphore, out var semaphore)) return InitializationFailed;
-        int result = ValidateTimelineValue(d, U64(info, 16), semaphore, U64(info, 24), true, false);
+        int result = ValidateTimelineValue(d, U64(info, 16), semaphore, U64(info, 24), true);
         if (result != Success) return result;
+        if (!ValidateDeferredValue(d, U64(info, 16), U64(info, 24), true, true)) return InitializationFailed;
         Put64(info, 16, semaphore.Handle);
         fixed (byte* p = info)
             result = ((delegate* unmanaged<nint, void*, int>)d.SignalSemaphore)(d.Handle, p);
-        if (result == Success) NotifyTimelineWaits(d);
+        if (result == Success) { NotifyTimelineWaits(d); PumpDeferred(d); }
         return d.Lost ? DeviceLost : result;
     }
 
@@ -160,7 +162,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             if (tokens[..i].Contains(tokens[i]) ||
                 !TrySync(d, tokens[i], SyncKind.TimelineSemaphore, out var semaphore)) return InitializationFailed;
-            int valid = ValidateTimelineValue(d, tokens[i], semaphore, values[i], false, false);
+            int valid = ValidateTimelineValue(d, tokens[i], semaphore, values[i], false);
             if (valid != Success) return valid;
         }
         int result = PollTimelineWait(d, tokens, values, flags);
@@ -186,8 +188,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             if (!hasValue || !d.TimelineEnabled || !TrySync(d, token, SyncKind.TimelineSemaphore, out semaphore))
                 return InitializationFailed;
-            int rc = ValidateTimelineValue(d, token, semaphore, value, !wait, wait);
+            int rc = ValidateTimelineValue(d, token, semaphore, value, !wait);
             if (rc != Success) return rc;
+            if (!ValidateDeferredValue(d, token, value, !wait, false)) return InitializationFailed;
         }
         handle = semaphore.Handle;
         return Success;

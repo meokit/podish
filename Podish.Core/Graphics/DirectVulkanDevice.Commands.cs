@@ -76,7 +76,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly uint Flags = flags;
     }
 
-    private enum CommandState : byte { Initial, Recording, Executable, Invalid }
+    private enum CommandState : byte { Initial, Recording, Executable, Invalid, Pending }
 
     // The recording captures only validated allocation intervals and opaque
     // tokens, not guest pointers or arbitrary native addresses.
@@ -116,7 +116,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal CommandBuffer? ExecutedSecondary;
         internal ImageUse? ActiveImage;
         internal CommandState State;
-        internal bool NativeRecording, OneTime;
+        internal bool NativeRecording, OneTime, DeferredTransferOnly;
     }
 
     private sealed partial class Device
@@ -336,6 +336,10 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (d.Lost || d.Pending) return DeviceLost;
         var op = (DirectVulkanOperation)f[0];
+        if (op is not (DirectVulkanOperation.BeginCommandBuffer or DirectVulkanOperation.EndCommandBuffer or
+            DirectVulkanOperation.ResetCommandBuffer or DirectVulkanOperation.CmdFillBuffer or
+            DirectVulkanOperation.CmdCopyBuffer or DirectVulkanOperation.CmdCopyBuffer2 or DirectVulkanOperation.CmdUpdateBuffer))
+            command.DeferredTransferOnly = false;
         // Secondary profile is a genuine inherited render pass draw,
         // intentionally excluding resource/descriptor/compute/event/query
         // or state commands. No nested secondary or implicit inheritance.
@@ -349,7 +353,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         switch (op)
         {
             case DirectVulkanOperation.BeginCommandBuffer:
-                return Begin(d, command, task, f[2]);
+                int beginResult = Begin(d, command, task, f[2]);
+                if (beginResult == Success) command.DeferredTransferOnly = true;
+                return beginResult;
             case DirectVulkanOperation.EndCommandBuffer:
                 return End(d, command);
             case DirectVulkanOperation.ResetCommandBuffer:
@@ -597,7 +603,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int DispatchQueue(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    private int DispatchQueue(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
         return (DirectVulkanOperation)f[0] switch
         {
@@ -641,7 +647,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return true;
     }
 
-    private static int Submit(Session s, Device d, FiberTask task, uint count, ulong address, ulong fence)
+    private int Submit(Session s, Device d, FiberTask task, uint count, ulong address, ulong fence)
     {
         if (count != 1 || !SupportsTransfer(d)) return InitializationFailed;
         int fenceResult = SubmitFence(d, fence, out ulong nativeFence);
@@ -684,6 +690,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, U64(bytes, 0), out ulong token) ||
                 !d.Commands.TryGetValue(token, out command)) return InitializationFailed;
             native = command.Handle;
+        }
+        int futureResult = FutureWait(d, waitTokens, waitValues, out bool future);
+        if (futureResult != Success) return futureResult;
+        if (future || d.ExtensionQueueBusy)
+        {
+            Span<ulong> stages = stackalloc ulong[(int)waitCount];
+            for (int i = 0; i < waitCount; i++) stages[i] = waitStages[i];
+            return AdmitDeferred(d, command, fence, waitTokens, waitValues, stages, signalTokens, signalValues, [], false);
         }
         var submit = new SubmitInfo
         {

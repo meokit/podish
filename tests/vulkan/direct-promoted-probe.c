@@ -132,8 +132,35 @@ static int run_promoted(void) {
     long waiter;
     CHECK(!start_timeline_wait(&abandoned, &waiter));
 #ifdef PODISH_VK_HAL_WRAPPERS
+    // The actual descriptor close cancels unsubmitted future work; the
+    // native driver never receives the unsatisfied dependency.
+    PFN_vkQueueSubmit queueSubmit = (PFN_vkQueueSubmit)vkGetDeviceProcAddr(device, "vkQueueSubmit");
+    PFN_vkQueueWaitIdle queueWait = (PFN_vkQueueWaitIdle)vkGetDeviceProcAddr(device, "vkQueueWaitIdle");
+    VkQueue retireQueue = NULL;
+    getQueue(device, 0, 0, &retireQueue);
+    uint64_t futureValue = 999;
+    VkTimelineSemaphoreSubmitInfo ti = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                        .waitSemaphoreValueCount = 1,
+                                        .pWaitSemaphoreValues = &futureValue};
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                           .pNext = &ti,
+                           .waitSemaphoreCount = 1,
+                           .pWaitSemaphores = &abandoning,
+                           .pWaitDstStageMask = &stage};
+    CHECK(queueSubmit(retireQueue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    struct deferred_idle_probe idle = {.queueWait = queueWait, .queue = retireQueue};
+    long idleThread;
+    CHECK(!pthread_create(&idleThread, NULL, deferred_idle_worker, &idle));
+    while (!__atomic_load_n(&idle.started, __ATOMIC_ACQUIRE))
+        sched_yield();
+    usleep(20000);
+    CHECK(!__atomic_load_n(&idle.done, __ATOMIC_ACQUIRE));
     extern int close(int);
     CHECK(close(HAL_WRAPPER_FD(instance)) == 0);
+    CHECK(!pthread_join(idleThread, NULL) && idle.result != VK_SUCCESS);
+    line("PASS: descriptor close cancels unsubmitted future wait and pending queue idle");
+
     CHECK(!pthread_join(waiter, NULL) && abandoned.result != VK_SUCCESS);
     line("PASS: pending timeline wait canceled on actual instance descriptor close");
 #else

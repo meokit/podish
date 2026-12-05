@@ -180,7 +180,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int Submit2(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    private int Submit2(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (!d.Sync2Enabled || (uint)f[2] != 1 || !SupportsTransfer(d)) return FeatureNotPresent;
         int result = SubmitFence(d, f[4], out ulong nativeFence);
@@ -207,6 +207,16 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         if (!ValidateSubmitOverlap(d, waitTokens[..(int)wc], signalTokens[..(int)sc],
             waitValues[..(int)wc], signalValues[..(int)sc])) return InitializationFailed;
+        int futureResult = FutureWait(d, waitTokens[..(int)wc], waitValues[..(int)wc], out bool future);
+        if (futureResult != Success) return futureResult;
+        if (future || d.ExtensionQueueBusy)
+        {
+            Span<ulong> ws = stackalloc ulong[(int)wc], ss = stackalloc ulong[(int)sc];
+            for (int i = 0; i < wc; i++) ws[i] = U64(waits, i * 48 + 32);
+            for (int i = 0; i < sc; i++) ss[i] = U64(signals, i * 48 + 32);
+            return AdmitDeferred(d, command, f[4], waitTokens[..(int)wc], waitValues[..(int)wc], ws,
+                signalTokens[..(int)sc], signalValues[..(int)sc], ss, true);
+        }
         fixed (byte* p = info, cmd = commandInfo, w = waits, sig = signals)
         {
             PutPointer(info, 24, wc == 0 ? null : w);
