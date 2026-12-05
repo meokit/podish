@@ -134,3 +134,28 @@ uint32_t podish_mesa_linear_read_formats(EGLDisplay dpy);
 uint32_t podish_zink_linear_read_formats(void) {
     return direct_owner && display != EGL_NO_DISPLAY ? podish_mesa_linear_read_formats(display) : 0;
 }
+
+void* podish_mesa_capture_write_texture(uint32_t texture, uint32_t width, uint32_t height);
+void podish_mesa_destroy_write_texture(void* opaque);
+int podish_mesa_copy_write_linear(void* import, void* source, uint32_t width, uint32_t height, uint32_t pitch,
+                                  uint32_t* format);
+
+void* podish_zink_capture_write_texture(uint32_t texture, uint32_t width, uint32_t height) {
+    return direct_owner && eglGetCurrentContext() != EGL_NO_CONTEXT
+               ? podish_mesa_capture_write_texture(texture, width, height)
+               : NULL;
+}
+void podish_zink_destroy_write_texture(void* source) {
+    podish_mesa_destroy_write_texture(source);
+}
+int podish_zink_copy_write_linear(void* import, void* source, uint32_t width, uint32_t height, uint32_t pitch,
+                                  uint32_t* format) {
+    return direct_owner && eglGetCurrentContext() != EGL_NO_CONTEXT
+               ? podish_mesa_copy_write_linear(import, source, width, height, pitch, format)
+               : -1;
+}
+
+int podish_mesa_finish_linear(void);
+int podish_zink_finish_read_linear(void) {
+    return direct_owner && eglGetCurrentContext() != EGL_NO_CONTEXT ? podish_mesa_finish_linear() : -1;
+}

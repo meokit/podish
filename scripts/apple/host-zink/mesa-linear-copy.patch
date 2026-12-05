@@ -7,7 +7,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +#endif
     pipe_resource_reference(&ctx->dummy_vertex_buffer, NULL);
     pipe_resource_reference(&ctx->dummy_xfb_buffer, NULL);
-@@ -5801,3 +5801,418 @@
+@@ -5801,3 +5801,439 @@
     if (emitted)
        VKCTX(CmdEndDebugUtilsLabelEXT)(cmdbuf);
  }
@@ -35,7 +35,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +int podish_zink_destroy_linear(void *opaque);
 +int podish_zink_copy_linear(struct pipe_context *pipe, struct pipe_resource *resource,
 +                           void *opaque, uint32_t width, uint32_t height,
-+                           uint32_t pitch, uint32_t *format);
++                           uint32_t pitch, uint32_t *format, bool flip);
 +
 +static uint64_t
 +podish_zink_screen_linear_alignment_for(struct pipe_screen *pipe, VkBufferUsageFlags usage)
@@ -211,6 +211,25 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   return waited == VK_SUCCESS || waited == VK_ERROR_DEVICE_LOST;
 +}
 +
++int podish_zink_finish_context_pipe(struct pipe_context *pipe);
++int
++podish_zink_finish_context_pipe(struct pipe_context *pipe)
++{
++   if (!pipe)
++      return -1;
++   pipe = threaded_context_unwrap_sync(pipe);
++   if (pipe->flush != zink_flush)
++      return -1;
++   struct zink_screen *screen = zink_screen(pipe->screen);
++   struct pipe_fence_handle *fence = NULL;
++   pipe->flush(pipe, &fence, 0);
++   bool completed = fence && pipe->screen->fence_finish(pipe->screen, pipe, fence, UINT64_MAX);
++   pipe->screen->fence_reference(pipe->screen, &fence, NULL);
++   if (!completed)
++      completed = podish_zink_wait_linear(screen);
++   return completed && !screen->device_lost ? 0 : -1;
++}
++
 +int
 +podish_zink_destroy_linear(void *opaque)
 +{
@@ -260,7 +279,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +int
 +podish_zink_copy_linear(struct pipe_context *pipe, struct pipe_resource *resource,
 +                        void *opaque, uint32_t width, uint32_t height,
-+                        uint32_t pitch, uint32_t *format)
++                        uint32_t pitch, uint32_t *format, bool flip)
 +{
 +   if (!pipe || !resource)
 +      return -1;
@@ -287,7 +306,9 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   }
 +
 +   struct zink_resource *conversion = NULL;
-+   if (*format == 0x34324241 && fourcc == 0x34325258) {
++   if (flip && *format != 0x34324241)
++      return -2;
++   if (*format == 0x34324241 && (fourcc == 0x34325258 || flip)) {
 +      if (!podish_zink_screen_linear_rgba(pipe->screen) ||
 +          !(conversion = podish_zink_conversion_image(ctx, width, height)))
 +         return -2;
@@ -312,7 +333,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +      VkImageBlit region = {
 +         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
 +         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-+         .srcOffsets = {{0, 0, 0}, {width, height, 1}},
++         .srcOffsets = {{0, flip ? height : 0, 0}, {width, flip ? 0 : height, 1}},
 +         .dstOffsets = {{0, 0, 0}, {width, height, 1}},
 +      };
 +      VKCTX(CmdBlitImage)(blit, src->obj->image, src->layout, conversion->obj->image,
@@ -441,7 +462,7 @@ diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zi
 diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 --- a/src/mesa/main/texobj.c
 +++ b/src/mesa/main/texobj.c
-@@ -2502,3 +2502,67 @@
+@@ -2502,3 +2502,119 @@
     return object ? object->pt : NULL;
  }
  #endif
@@ -456,7 +477,7 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +int podish_mesa_copy_linear_to_texture(void *opaque, uint32_t texture, uint32_t width,
 +                                      uint32_t height, uint32_t pitch, uint32_t format);
 +int podish_zink_copy_linear(struct pipe_context *, struct pipe_resource *, void *,
-+                            uint32_t, uint32_t, uint32_t, uint32_t *);
++                            uint32_t, uint32_t, uint32_t, uint32_t *, bool);
 +void *podish_mesa_import_linear(void *pointer, uint64_t size);
 +int podish_mesa_copy_draw_linear(void *opaque, uint32_t width,
 +                                 uint32_t height, uint32_t pitch, uint32_t *format);
@@ -484,7 +505,7 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +   if (!rb || !rb->texture || rb->Width != width || rb->Height != height)
 +      return -1;
 +   return podish_zink_copy_linear(st_context(ctx)->pipe, rb->texture, opaque,
-+                                  width, height, pitch, format);
++                                  width, height, pitch, format, false);
 +}
 +
 +void *
@@ -507,6 +528,58 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +   if (!st_finalize_texture(ctx, pipe, object, 0) || !object->pt)
 +      return -1;
 +   return podish_zink_copy_linear_to_texture_pipe(pipe, object->pt, opaque, width, height, pitch, format);
++}
++
++void *podish_mesa_capture_write_texture(uint32_t texture, uint32_t width, uint32_t height);
++void podish_mesa_destroy_write_texture(void *opaque);
++int podish_mesa_copy_write_linear(void *import, void *source, uint32_t width, uint32_t height,
++                                  uint32_t pitch, uint32_t *format);
++
++void *
++podish_mesa_capture_write_texture(uint32_t texture, uint32_t width, uint32_t height)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   struct gl_texture_object *object = ctx && texture ? _mesa_lookup_texture(ctx, texture) : NULL;
++   if (!object)
++      return NULL;
++   struct pipe_context *pipe = st_context(ctx)->pipe;
++   if (!st_finalize_texture(ctx, pipe, object, 0) || !object->pt ||
++       object->pt->target != PIPE_TEXTURE_2D || object->pt->width0 != width || object->pt->height0 != height ||
++       object->pt->nr_samples > 1)
++      return NULL;
++   struct pipe_resource *retained = NULL;
++   pipe_resource_reference(&retained, object->pt);
++   return retained;
++}
++
++void
++podish_mesa_destroy_write_texture(void *opaque)
++{
++   struct pipe_resource *resource = opaque;
++   pipe_resource_reference(&resource, NULL);
++}
++
++int
++podish_mesa_copy_write_linear(void *import, void *source, uint32_t width, uint32_t height,
++                              uint32_t pitch, uint32_t *format)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   if (!ctx || !source || ((struct pipe_resource *)source)->screen != st_context(ctx)->pipe->screen)
++      return -1;
++   _mesa_flush(ctx);
++   return podish_zink_copy_linear(st_context(ctx)->pipe, source, import, width, height, pitch, format, true);
++}
++
++int podish_zink_finish_context_pipe(struct pipe_context *pipe);
++int podish_mesa_finish_linear(void);
++int
++podish_mesa_finish_linear(void)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   if (!ctx)
++      return -1;
++   _mesa_flush(ctx);
++   return podish_zink_finish_context_pipe(st_context(ctx)->pipe);
 +}
 +#endif
 diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/platform_surfaceless.c

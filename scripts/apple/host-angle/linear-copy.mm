@@ -8,6 +8,9 @@
 #include "common/apple/ObjCPtr.h"
 #include "libANGLE/Config.h"
 #include "libANGLE/Surface.h"
+#include "libANGLE/Texture.h"
+#include "libANGLE/renderer/metal/TextureMtl.h"
+#include "libANGLE/renderer/metal/RenderTargetMtl.h"
 #include "libANGLE/renderer/metal/ContextMtl.h"
 #include "libANGLE/renderer/metal/DisplayMtl.h"
 #include "libANGLE/renderer/metal/SurfaceMtl.h"
@@ -144,13 +147,11 @@ PODISH_EXPORT int podish_angle_destroy_draw_linear(void *opaque)
     return 0;
 }
 
-PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, uint32_t height,
-                                                uint32_t pitch, uint32_t *format)
+static int copyTextureLinear(Import *import, gl::Context *context, const rx::mtl::TextureRef &source,
+                             uint32_t width, uint32_t height, uint32_t pitch, uint32_t *format)
 {
     @autoreleasepool
     {
-        auto *import = static_cast<Import *>(opaque);
-        auto *context = currentMetal();
         if (!import || import->uncertain || !context || !format || !width || !height ||
             pitch % 4 || uint64_t(pitch) < uint64_t(width) * 4 ||
             uint64_t(pitch) * height > import->buffer.get().length)
@@ -158,15 +159,10 @@ PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, ui
         uint32_t requested = *format ? *format : 0x34325258;
         if (requested != 0x34325258 && requested != 0x34325241 && requested != 0x34324241)
             return -2;
-        auto *surface = context->getCurrentDrawSurface();
-        if (!surface || surface->getType() != EGL_PBUFFER_BIT || surface->getConfig()->samples != 0)
-            return -1;
         auto *metal = rx::mtl::GetImpl(context);
         auto *display = metal->getDisplay();
         if (import->pipeline->device.get() != display->getMetalDevice())
             return -1;
-        auto *surfaceMtl = static_cast<rx::SurfaceMtl *>(surface->getImplementation());
-        auto source = surfaceMtl->getColorTexture();
         if (!source || source->widthAt0() != width || source->heightAt0() != height ||
             source->samples() != 1)
             return -1;
@@ -206,6 +202,70 @@ PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, ui
         *format = requested;
         return 0;
     }
+}
+
+PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, uint32_t height,
+                                                uint32_t pitch, uint32_t *format)
+{
+    auto *context = currentMetal();
+    if (!context)
+        return -1;
+    auto *surface = context->getCurrentDrawSurface();
+    if (!surface || surface->getType() != EGL_PBUFFER_BIT || surface->getConfig()->samples != 0)
+        return -1;
+    auto *surfaceMtl = static_cast<rx::SurfaceMtl *>(surface->getImplementation());
+    return copyTextureLinear(static_cast<Import *>(opaque), context, surfaceMtl->getColorTexture(),
+                             width, height, pitch, format);
+}
+
+// Retain the actual optimal texture storage, not a guest GLuint token.
+// EGLImage siblings and pending FBO publication can outlive the source
+// texture name. The native ref is independent of guest object names.
+struct WriteSource
+{
+    rx::mtl::TextureRef texture;
+};
+
+PODISH_EXPORT void *podish_angle_capture_write_texture(uint32_t name, uint32_t width, uint32_t height)
+{
+    @autoreleasepool
+    {
+        auto *context = currentMetal();
+        if (!context || !name)
+            return nullptr;
+        auto *texture = context->getTexture(gl::TextureID{name});
+        if (!texture || texture->getType() != gl::TextureType::_2D)
+            return nullptr;
+        auto *impl = static_cast<rx::TextureMtl *>(texture->getImplementation());
+        rx::FramebufferAttachmentRenderTarget *attachment = nullptr;
+        if (impl->getAttachmentRenderTarget(context, GL_COLOR_ATTACHMENT0, gl::ImageIndex::Make2D(0),
+                                             0, &attachment) != angle::Result::Continue || !attachment)
+            return nullptr;
+        auto source = static_cast<rx::RenderTargetMtl *>(attachment)->getTexture();
+        if (!source || source->widthAt0() != width || source->heightAt0() != height || source->samples() != 1)
+            return nullptr;
+        return new WriteSource{std::move(source)};
+    }
+}
+
+PODISH_EXPORT void *podish_angle_write_texture_client_buffer(void *opaque)
+{
+    auto *source = static_cast<WriteSource *>(opaque);
+    return source ? (__bridge void *)source->texture->get() : nullptr;
+}
+
+PODISH_EXPORT void podish_angle_destroy_write_texture(void *opaque)
+{
+    delete static_cast<WriteSource *>(opaque);
+}
+
+PODISH_EXPORT int podish_angle_copy_write_linear(void *import, void *source, uint32_t width, uint32_t height,
+                                                 uint32_t pitch, uint32_t *format)
+{
+    if (!source)
+        return -1;
+    return copyTextureLinear(static_cast<Import *>(import), currentMetal(),
+                             static_cast<WriteSource *>(source)->texture, width, height, pitch, format);
 }
 
 // Read-only native import. Lifetime is independent from publication reads:
