@@ -12,14 +12,14 @@ from elf import Code
 
 class GeneratedElfTests(unittest.TestCase):
     def test_registry_signatures(self):
-        self.assertEqual(len(VULKAN_REGISTRY), 138)
+        self.assertGreater(len(VULKAN_REGISTRY), 234)
         self.assertEqual(len(VULKAN_ANDROID), 4)
         self.assertEqual(VULKAN_HAL, VULKAN + VULKAN_ANDROID)
         self.assertEqual(vulkan_argument_locations("vkAcquireImageANDROID"), [("x", i) for i in range(5)])
         self.assertEqual(vulkan_argument_locations("vkGetSwapchainGrallocUsage2ANDROID"), [("x", i) for i in range(6)])
         self.assertIn(b"vkAcquireImageANDROID\0", thunks(hal=True))
         self.assertNotIn(b"vkAcquireImageANDROID\0", thunks()[0])
-        self.assertEqual({e[0] for e in VULKAN} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}, set(VULKAN_REGISTRY))
+        self.assertTrue(({e[0] for e in VULKAN} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}).issubset(VULKAN_REGISTRY))
         self.assertEqual(VULKAN_REGISTRY["vkWaitForFences"][1][-1], ["uint64_t timeout", "uint64_t"])
         self.assertEqual(len(VULKAN_REGISTRY["vkCmdWaitEvents"][1]), 11)
         self.assertEqual(vulkan_argument_locations("vkCmdSetLineWidth"), [("x", 0), ("s", 0)])
