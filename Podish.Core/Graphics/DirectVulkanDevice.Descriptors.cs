@@ -626,12 +626,12 @@ internal sealed unsafe partial class DirectVulkanDevice
                 !GetGraphics(d, imageRef.A, GraphicsKind.View, out var view) || view.ViewType != 1 ||
                 (view.ViewUsage & SampledImage) == 0 || !d.Images.TryGetValue(view.ParentA, out var image) ||
                 image.MemoryToken == 0 || image.Imported != null || image.Format != Rgba8 || image.Tiling != 0 ||
-                image.Samples != 1 || image.Layers != 1 || (d.OptimalFormatFeatures & 1u) == 0)
+                image.Samples != 1 || (d.OptimalFormatFeatures & 1u) == 0)
                 return false;
             // ImageUse shares the same tracked whole-image layout/content
             // as uploads and attachment writes. A current attachment is in
             // Color/Depth layout, so it cannot be sampled through this path.
-            var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout);
+            var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout, view.ViewSubresource);
             if (use == null || !use.Defined || ReferenceEquals(c.ActiveImage, use) ||
                 ReferenceEquals(c.Rendering?.ColorResolve, use)) return false;
             UseGraphics(c, imageRef.A); UseGraphics(c, samplerToken);

@@ -14,7 +14,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal bool Submitted;
     }
 
-    private readonly record struct DeferredImageUse(ulong Token, ulong MemoryToken, Image Image, uint Layout, bool Defined);
+    private readonly record struct DeferredImageUse(ulong Token, ulong MemoryToken, Image Image, int Subresource, uint Layout, bool Defined);
 
     private sealed partial class Device
     {
@@ -106,16 +106,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         return false;
     }
 
-    private static (uint Layout, bool Defined) ProjectImage(Device d, Image image, ulong token)
+    private static (uint Layout, bool Defined) ProjectImage(Device d, Image image, ulong token, int subresource = -1)
     {
-        uint layout = image.Layout;
-        bool defined = image.Defined;
+        var state = image.State(subresource);
+        uint layout = state.Layout;
+        bool defined = state.Defined;
         // Project only admitted work. Retired entries have already
         // committed actual state to the image; subsequent snapshots are
         // replayed in FIFO order, including commands not yet dispatched.
         foreach (var item in d.DeferredSubmits)
             foreach (var use in item.Images)
-                if (use.Token == token)
+                if (use.Token == token && use.Subresource == subresource)
                 {
                     layout = use.Layout;
                     defined = use.Defined;
@@ -131,7 +132,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             var use = command.UsedImages[i];
             var image = d.Images[use.Token];
-            result[i] = new(use.Token, image.MemoryToken, image, use.Layout, use.Defined);
+            result[i] = new(use.Token, image.MemoryToken, image, use.Subresource, use.Layout, use.Defined);
         }
         return result;
     }
@@ -218,7 +219,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!d.Images.TryGetValue(use.Token, out var image) || image.Imported != null ||
                 !d.Allocations.TryGetValue(image.MemoryToken, out var memory) || memory.Map != null ||
                 use.Rendered) return false;
-            var projected = ProjectImage(d, image, use.Token);
+            var projected = ProjectImage(d, image, use.Token, use.Subresource);
             if (use.InitialLayout != Undefined &&
                 (use.InitialLayout != projected.Layout || use.InitialDefined != projected.Defined)) return false;
         }
@@ -400,8 +401,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (status == Success)
                 foreach (var use in item.Images)
                 {
-                    use.Image.Layout = use.Layout;
-                    use.Image.Defined = use.Defined;
+                    use.Image.SetState(use.Subresource, use.Layout, use.Defined);
                 }
             if (item.Command != null)
                 item.Command.State = item.Command.OneTime || status != Success ? CommandState.Invalid : CommandState.Executable;

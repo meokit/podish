@@ -102,16 +102,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             c.BarrierRanges.Add(new(U64(b, 56), buffer.MemoryToken, buffer.MemoryOffset + U64(b, 64), length));
             Put64(b, 56, buffer.Handle); Put64(b, 72, length);
         }
-        ImageUse? use = null;
-        uint next = 0;
         if (ic == 1)
         {
             var b = imageBytes;
             if (!ReadPromotedInput(task, U64(info, 56), DirectVulkanStruct.ImageMemoryBarrier2, b) ||
                 !ValidBarrier2(d, b) || U32(b, 56) != IgnoredFamily || U32(b, 60) != IgnoredFamily ||
-                !d.Images.TryGetValue(U64(b, 64), out var image) || !image.Bound || !WholeRange(b[72..], image.Aspect, image.Layers))
+                !d.Images.TryGetValue(U64(b, 64), out var image) || !image.Bound || !ReadImageSelection(b[72..], image, out var selected))
                 return Poison(c);
-            uint old = U32(b, 48); next = U32(b, 52);
+            uint old = U32(b, 48), next = U32(b, 52);
             // Present is a private Android layout translated by the existing
             // acquired-image semantic helper, never a native WSI layout.
             if (old == PresentLayout || next == PresentLayout)
@@ -138,13 +136,12 @@ internal sealed unsafe partial class DirectVulkanDevice
                 !LayoutStage2(U64(b, 16), U64(b, 24), ss, sa) && !ExtendedAttachmentScope(d, old, U64(b, 16), U64(b, 24)) ||
                 !LayoutStage2(U64(b, 32), U64(b, 40), ds, da) && !ExtendedAttachmentScope(d, next, U64(b, 32), U64(b, 40)) ||
                 (image.Usage & (su | du)) != (su | du)) return Poison(c);
-            use = UseImage(d, c, image, U64(b, 64), old);
-            if (use == null) return Poison(c);
+            if (!TrackImageSelection(d, c, image, U64(b, 64), old, selected, next: next)) return Poison(c);
             if (old == ColorLayout) Put64(b, 24, 0x180u);
             if (next == ColorLayout) Put64(b, 40, 0x180u);
             if (ResolveDepthBarrier(d, old)) { Put64(b, 16, ResolveDepthStage); Put64(b, 24, ResolveDepthAccess); }
             if (ResolveDepthBarrier(d, next)) { Put64(b, 32, ResolveDepthStage); Put64(b, 40, ResolveDepthAccess); }
-            Put64(b, 64, image.Handle); ImageRange(b[72..], image.Aspect, image.Layers);
+            Put64(b, 64, image.Handle); WriteImageSelection(b[72..], image, selected);
         }
         fixed (byte* p = info, m = memories, b = buffers, i = imageBytes)
         {
@@ -153,7 +150,6 @@ internal sealed unsafe partial class DirectVulkanDevice
             PutPointer(info, 56, ic == 0 ? null : i);
             ((delegate* unmanaged<nint, void*, void>)d.Barrier2)(c.Handle, p);
         }
-        if (use != null) { use.Layout = next; use.DepthReady = AttachmentDepthLayout(next); }
         c.ImageOperations++;
         return Success;
     }

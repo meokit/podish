@@ -10,6 +10,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                       unsigned side) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetPhysicalDeviceFormatProperties);
+    LOAD(vkGetPhysicalDeviceImageFormatProperties);
     LOAD(vkCreateImage);
     LOAD(vkDestroyImage);
     LOAD(vkGetImageMemoryRequirements);
@@ -34,6 +35,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkEndCommandBuffer);
     LOAD(vkCmdPipelineBarrier);
     LOAD(vkCmdClearDepthStencilImage);
+    LOAD(vkCmdClearColorImage);
+    LOAD(vkCreateSemaphore);
+    LOAD(vkDestroySemaphore);
     LOAD(vkGetDeviceProcAddr);
     LOAD(vkCmdBeginRenderPass);
     LOAD(vkCmdEndRenderPass);
@@ -42,6 +46,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdSetViewport);
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkCmdCopyBufferToImage);
+    LOAD(vkCmdCopyImage);
+    LOAD(vkCmdBlitImage);
     LOAD(vkCmdUpdateBuffer);
     LOAD(vkCreateSampler);
     LOAD(vkDestroySampler);
@@ -66,9 +72,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
-    const int sampled = viewportMode == 6 || viewportMode == 7 || viewportMode == 8;
+    const int sampled = viewportMode == 6 || viewportMode == 7 || viewportMode == 8 || viewportMode == 9;
     const int separate = viewportMode == 7;
     const int linear = viewportMode == 8;
+    const int mipmapped = viewportMode == 9;
     const int negativeViewport = viewportMode == 1 || viewportMode == 2;
     VkImageLayout depthLayout = viewportMode == 3 ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
                                                   : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
@@ -218,6 +225,22 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                 .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        if (mipmapped) {
+            ti.extent.width = ti.extent.height = 16;
+            ti.mipLevels = 4;
+            ti.arrayLayers = 16;
+            ti.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            VkImageFormatProperties props;
+            CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, ti.format, ti.imageType, ti.tiling, ti.usage, 0,
+                                                           &props) == VK_SUCCESS);
+            CHECK(props.maxMipLevels == 4 && props.maxArrayLayers >= 16);
+            VkImageFormatProperties linearProps;
+            CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, ti.format, ti.imageType, VK_IMAGE_TILING_LINEAR,
+                                                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                                               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                                           0, &linearProps) == VK_SUCCESS);
+            CHECK(linearProps.maxMipLevels == 1 && linearProps.maxArrayLayers == 1);
+        }
         CHECK(vkCreateImage(device, &ti, NULL, &texture) == VK_SUCCESS);
         vkGetImageMemoryRequirements(device, texture, &req);
         for (type = 0; type < mp.memoryTypeCount &&
@@ -234,6 +257,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                     .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                     .format = ti.format,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (mipmapped) {
+            tv.subresourceRange.baseMipLevel = 3;
+            tv.subresourceRange.baseArrayLayer = 15;
+        }
         CHECK(vkCreateImageView(device, &tv, NULL, &textureView) == VK_SUCCESS);
 
         VkBuffer upload;
@@ -258,6 +285,46 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         VkCommandBuffer uc;
         CHECK(vkAllocateCommandBuffers(device, &ucai, &uc) == VK_SUCCESS);
         CHECK(vkBeginCommandBuffer(uc, &ub) == VK_SUCCESS);
+        VkCommandBuffer clearCmd = VK_NULL_HANDLE;
+        VkSemaphore timeline = VK_NULL_HANDLE;
+        if (mipmapped) {
+            clearCmd = uc;
+            VkImageMemoryBarrier full = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .image = texture,
+                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0,
+                                                              VK_REMAINING_ARRAY_LAYERS}};
+            vkCmdPipelineBarrier(clearCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 NULL, 0, NULL, 1, &full);
+            VkClearColorValue white = {.float32 = {1, 1, 1, 1}};
+            vkCmdClearColorImage(clearCmd, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1,
+                                 &full.subresourceRange);
+            CHECK(vkEndCommandBuffer(clearCmd) == VK_SUCCESS);
+            VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+            VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
+            CHECK(vkCreateSemaphore(device, &si, NULL, &timeline) == VK_SUCCESS);
+            uint64_t value = 1;
+            VkTimelineSemaphoreSubmitInfo tsi = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                                 .waitSemaphoreValueCount = 1,
+                                                 .pWaitSemaphoreValues = &value};
+            VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkSubmitInfo submitClear = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                        .pNext = &tsi,
+                                        .waitSemaphoreCount = 1,
+                                        .pWaitSemaphores = &timeline,
+                                        .pWaitDstStageMask = &waitStage,
+                                        .commandBufferCount = 1,
+                                        .pCommandBuffers = &clearCmd};
+            CHECK(vkQueueSubmit(queue, 1, &submitClear, VK_NULL_HANDLE) == VK_SUCCESS);
+            // Record the selected cell while the predecessor is deferred.
+            CHECK(vkAllocateCommandBuffers(device, &ucai, &uc) == VK_SUCCESS);
+            CHECK(vkBeginCommandBuffer(uc, &ub) == VK_SUCCESS);
+        }
         vkCmdUpdateBuffer(uc, upload, 0, sizeof(texels), texels);
         VkMemoryBarrier uploadBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -272,9 +339,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                    .image = texture,
                                    .subresourceRange = tv.subresourceRange};
-        vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL,
-                             1, &ib);
+        if (!mipmapped)
+            vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                                 NULL, 1, &ib);
         VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {2, 2, 1}};
+        if (mipmapped) {
+            region.imageSubresource.mipLevel = 3;
+            region.imageSubresource.baseArrayLayer = 15;
+        }
         vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -285,8 +357,142 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         CHECK(vkEndCommandBuffer(uc) == VK_SUCCESS);
         VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &uc};
         CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+        if (mipmapped) {
+            PFN_vkSignalSemaphoreKHR signal =
+                (PFN_vkSignalSemaphoreKHR)vkGetDeviceProcAddr(device, "vkSignalSemaphoreKHR");
+            CHECK(signal);
+            VkSemaphoreSignalInfo si = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = timeline, .value = 1};
+            CHECK(signal(device, &si) == VK_SUCCESS);
+        }
         CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
         vkFreeCommandBuffers(device, pool, 1, &uc);
+        if (mipmapped) {
+            vkFreeCommandBuffers(device, pool, 1, &clearCmd);
+            vkDestroySemaphore(device, timeline, NULL);
+            VkImage clone;
+            VkDeviceMemory cloneMemory;
+            CHECK(vkCreateImage(device, &ti, NULL, &clone) == VK_SUCCESS);
+            vkGetImageMemoryRequirements(device, clone, &req);
+            for (type = 0; type < mp.memoryTypeCount &&
+                           (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu));
+                 ++type) {
+            }
+            CHECK(type < mp.memoryTypeCount);
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = type;
+            CHECK(vkAllocateMemory(device, &ai, NULL, &cloneMemory) == VK_SUCCESS);
+            CHECK(vkBindImageMemory(device, clone, cloneMemory, 0) == VK_SUCCESS);
+            // Unrelated selected cells retain their prior transfer layout
+            // and definition even after the uploaded cell is shader-readable.
+            CHECK(vkAllocateCommandBuffers(device, &ucai, &uc) == VK_SUCCESS);
+            CHECK(vkBeginCommandBuffer(uc, &ub) == VK_SUCCESS);
+            ib.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                                 NULL, 1, &ib);
+            region = (VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                         .imageExtent = {16, 16, 1}};
+            vkCmdCopyImageToBuffer(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+            VkImageSubresourceRange other = {VK_IMAGE_ASPECT_COLOR_BIT, 2, 1, 14, 1};
+            VkClearColorValue magenta = {.float32 = {1, 0, 1, 1}};
+            vkCmdClearColorImage(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &magenta, 1, &other);
+            PFN_vkCmdPipelineBarrier2KHR barrier2 =
+                (PFN_vkCmdPipelineBarrier2KHR)vkGetDeviceProcAddr(device, "vkCmdPipelineBarrier2KHR");
+            CHECK(barrier2);
+            VkImageMemoryBarrier2 b2 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                        .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                        .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                        .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                                        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = texture,
+                                        .subresourceRange = other};
+            VkDependencyInfo dep = {
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b2};
+            barrier2(uc, &dep);
+            region = (VkBufferImageCopy){.bufferOffset = 1024,
+                                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 2, 14, 1},
+                                         .imageExtent = {4, 4, 1}};
+            vkCmdCopyImageToBuffer(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+            // Real nonzero-mip/layer image copy and nearest blit.
+            ib.subresourceRange = tv.subresourceRange;
+            ib.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ib.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL,
+                                 0, NULL, 1, &ib);
+            VkImageMemoryBarrier cloneBarrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                                 .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                                 .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                 .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                                 .image = clone,
+                                                 .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 2, 2, 13, 2}};
+            vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                                 NULL, 1, &cloneBarrier);
+            VkImageCopy copyRegion = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 3, 15, 1},
+                                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 3, 14, 1},
+                                      .extent = {2, 2, 1}};
+            vkCmdCopyImage(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, clone,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+            VkImageBlit blitRegion = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 3, 15, 1},
+                                      .srcOffsets = {{0, 0, 0}, {2, 2, 1}},
+                                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 2, 13, 1},
+                                      .dstOffsets = {{0, 0, 0}, {4, 4, 1}}};
+            vkCmdBlitImage(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, clone,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blitRegion, VK_FILTER_NEAREST);
+            cloneBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            cloneBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            cloneBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            cloneBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+                                 NULL, 1, &cloneBarrier);
+            region = (VkBufferImageCopy){.bufferOffset = 1088,
+                                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 3, 14, 1},
+                                         .imageExtent = {2, 2, 1}};
+            vkCmdCopyImageToBuffer(uc, clone, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+            region = (VkBufferImageCopy){.bufferOffset = 1104,
+                                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 2, 13, 1},
+                                         .imageExtent = {4, 4, 1}};
+            vkCmdCopyImageToBuffer(uc, clone, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+            ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL,
+                                 0, NULL, 1, &ib);
+            CHECK(vkEndCommandBuffer(uc) == VK_SUCCESS);
+            CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+            CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+            vkFreeCommandBuffers(device, pool, 1, &uc);
+            void* map;
+            CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS);
+            if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                VkMappedMemoryRange r = {
+                    .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory, .size = VK_WHOLE_SIZE};
+                CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+            }
+            for (unsigned i = 0; i < 256; i++)
+                CHECK(((uint32_t*)map)[i] == 0xffffffffu);
+            for (unsigned i = 256; i < 272; i++)
+                CHECK(((uint32_t*)map)[i] == 0xffff00ffu);
+            for (unsigned i = 0; i < 4; i++)
+                CHECK(((uint32_t*)map)[272 + i] == texels[i]);
+            for (unsigned i = 0; i < 16; i++)
+                CHECK(((uint32_t*)map)[276 + i] == texels[(i / 4 >= 2 ? 2 : 0) + (i % 4 >= 2 ? 1 : 0)]);
+            vkUnmapMemory(device, memory);
+            vkDestroyImage(device, clone, NULL);
+            vkFreeMemory(device, cloneMemory, NULL);
+        }
         vkDestroyBuffer(device, upload, NULL);
         vkFreeMemory(device, uploadMemory, NULL);
 
@@ -698,6 +904,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (mipmapped)
+        line("PASS: native 4 mips x 16 layers, deferred whole-range clear, distinct subresource "
+             "transfer/copy/blit/sync2/readback and level3 layer15 sample");
     else if (linear)
         line("PASS: native RGBA8 linear filtering, 288 bilinear sampled pixels including >100 interpolated colors");
     else if (sampled)

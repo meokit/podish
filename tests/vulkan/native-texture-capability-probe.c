@@ -1,0 +1,49 @@
+// Independent diagnostic against the trusted native KosmicKrisp ICD.
+// clang -I/path/to/Vulkan-Headers/include native-texture-capability-probe.c -o capability
+#include <dlfcn.h>
+#include <stdio.h>
+#include <vulkan/vulkan.h>
+int main(int argc, char** argv) {
+    if (argc != 2)
+        return 1;
+    void* lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!lib)
+        return 2;
+    PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
+    if (!get)
+        return 3;
+    PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(0, "vkCreateInstance");
+    VkApplicationInfo a = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
+    VkInstanceCreateInfo c = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &a};
+    VkInstance instance;
+    if (create(&c, 0, &instance) != VK_SUCCESS)
+        return 4;
+    PFN_vkEnumeratePhysicalDevices enumPhysical =
+        (PFN_vkEnumeratePhysicalDevices)get(instance, "vkEnumeratePhysicalDevices");
+    PFN_vkGetPhysicalDeviceImageFormatProperties query =
+        (PFN_vkGetPhysicalDeviceImageFormatProperties)get(instance, "vkGetPhysicalDeviceImageFormatProperties");
+    PFN_vkGetPhysicalDeviceProperties2 props =
+        (PFN_vkGetPhysicalDeviceProperties2)get(instance, "vkGetPhysicalDeviceProperties2");
+    VkPhysicalDevice p;
+    uint32_t n = 1;
+    VkResult r = enumPhysical(instance, &n, &p);
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || n != 1)
+        return 5;
+    VkPhysicalDeviceDriverProperties d = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 pp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &d};
+    props(p, &pp);
+    printf("driver=%u\n", d.driverID);
+    if (d.driverID != VK_DRIVER_ID_MESA_KOSMICKRISP)
+        return 6;
+    for (unsigned t = 0; t < 2; t++)
+        for (unsigned u = 0; u < 2; u++) {
+            VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                      (u ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
+            VkImageFormatProperties f = {0};
+            r = query(p, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, t, usage, 0, &f);
+            printf("tiling=%u usage=%u result=%d mipLevels=%u arrayLayers=%u maxExtent=%ux%u\n", t, usage, r,
+                   f.maxMipLevels, f.maxArrayLayers, f.maxExtent.width, f.maxExtent.height);
+        }
+    ((PFN_vkDestroyInstance)get(instance, "vkDestroyInstance"))(instance, 0);
+    return 0;
+}

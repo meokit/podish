@@ -768,7 +768,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             foreach (var use in command.UsedImages)
                 if (!d.Images.TryGetValue(use.Token, out var image) || !image.Bound ||
                     image.Imported is { } imported && (!imported.Acquired || imported.Epoch != use.Epoch) ||
-                    (use.InitialLayout != Undefined && (image.Layout != use.InitialLayout || image.Defined != use.InitialDefined)))
+                    (use.InitialLayout != Undefined && (image.State(use.Subresource) != new ImageState(use.InitialLayout, use.InitialDefined))))
                     return Poison(command);
 
             foreach (var read in command.ShaderReads)
@@ -830,8 +830,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             foreach (var use in command.UsedImages)
             {
                 var image = d.Images[use.Token];
-                image.Layout = use.Layout;
-                image.Defined = use.Defined;
+                image.SetState(use.Subresource, use.Layout, use.Defined);
             }
         }
         // Latch actual completed timeline signals before staging readback.

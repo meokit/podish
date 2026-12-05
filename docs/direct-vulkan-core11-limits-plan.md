@@ -448,3 +448,39 @@ native intersection. The same four-texel image is sampled with
 linear filtering and every covered pixel is compared against
 the clamp-to-edge bilinear reference (UNORM rounding tolerance);
 over 100 covered pixels must differ from every input texel.
+
+### Bounded texture mip and layer subresource state
+
+Independent native capability query (`native-texture-capability-probe.c`)
+on driver ID 28 reports RGBA8 optimal maxMipLevels=16, maxArrayLayers=2048;
+linear (transfer-only) reports maxMipLevels=1, maxArrayLayers=1. The
+guest raises only ordinary sampled-only optimal RGBA8 texture images
+to four mips (and the existing sixteen layers), intersected with
+the native image-format query, actual extent and allocation bounds.
+Linear, attachments and PGR1 retain their previous single-mip
+domain; native linear subresource layout is still level0/layer0 only.
+
+Each multi-subresource texture owns bounded (mip,layer) layout and
+definition cells. All previous attachment/linear/PGR1 objects retain
+the whole-image identity; the two domains cannot be mixed on one image.
+Both barrier ABIs normalize checked ranges including REMAINING counts;
+full-subresource clear, buffer/image transfer, copy and nearest blit
+validate exact mip dimensions, layer ranges and buffer byte lengths.
+ImageUse identities and FIFO projected/retired state include each cell;
+native allocation and pending destruction still protect the whole
+owned resource. A 2D single-level/layer view carries its exact cell
+identity and dimensions. The shader accesses that view only, without
+adding explicit LOD, texture arrays, partial uploads or mip-chain
+views. Same-image copy/blit remains unsupported.
+
+Actual stock/token fixture creates 16×16, four mips × sixteen layers
+(64 cells). A whole-range GPU clear is deferred on a future timeline;
+a second command uses the projected cell at mip3/layer15, uploads
+four distinct texels and transitions only that cell to shader read.
+After actual retirement, mip0/layer0 remains white; mip2/layer14 is
+cleared separately and sync2-transferred to verify sixteen magenta
+texels. Nonzero mip/layer GPU copy and nearest blit into a distinct
+owned texture verify 2×2 and expanded 4×4 pixels. The selected source
+cell returns to shader layout and its view is actually sampled,
+checking 288 correct pixels and 736 background pixels. No resource,
+memory, command quota or PGR1 layout is enlarged.
