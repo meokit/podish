@@ -95,6 +95,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal ulong BoundSet, BoundSetLayout;
         internal ulong BoundVertex, VertexOffset, BoundIndex, IndexOffset;
         internal uint IndexType;
+        internal uint DynamicSet;
+        internal uint ViewportRight, ViewportBottom, ScissorRight, ScissorBottom;
         internal IndexRead? Indices;
         internal readonly List<ulong> UsedBoundBuffers = new(MaxBuffers);
         internal ulong ActiveFramebuffer, BoundPipeline;
@@ -225,6 +227,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.BoundSet = command.BoundSetLayout = 0;
         command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
         command.IndexType = 0; command.Indices = null; command.UsedBoundBuffers.Clear();
+        command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveImage = null;
         command.State = CommandState.Initial;
@@ -350,6 +353,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.BoundSet = command.BoundSetLayout = 0;
         command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
         command.IndexType = 0; command.Indices = null; command.UsedBoundBuffers.Clear();
+        command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveImage = null;
         command.State = rc == Success ? CommandState.Recording : CommandState.Invalid;

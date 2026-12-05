@@ -95,7 +95,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.BoundPipeline == 0 ||
             indices != 3 || instances != 1 || vertexOffset != 0 || firstInstance != 0 || c.Indices != null ||
-            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || pipeline.Vertex == null)
+            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || pipeline.Vertex == null || !DynamicDrawReady(d, c, pipeline))
             return Poison(c);
         ulong width = c.IndexType == 0 ? 2UL : 4UL;
         if (!TryResourceRange(d, c.BoundIndex, c.IndexOffset + (ulong)firstIndex * width, 3 * width,

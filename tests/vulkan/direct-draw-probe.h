@@ -26,7 +26,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                     VkDevice foreignDevice, int mode, const struct api* api, const VkPhysicalDeviceMemoryProperties* mp,
                     VkDeviceSize atom) {
     int alternative = mode & 1, uniform = mode == 2 || mode == 3 || mode == 6;
-    int vertexInput = mode >= 4, indexed = mode >= 5;
+    int vertexInput = mode >= 4 && mode <= 6, indexed = mode >= 5 && mode <= 6, dynamic = mode == 7;
     unsigned channel = uniform ? (alternative ? 0 : 1) : (alternative ? 1 : 0);
     LOAD(vkCreateImageView);
     LOAD(vkDestroyImageView);
@@ -59,6 +59,9 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     LOAD(vkCmdBindVertexBuffers);
     LOAD(vkCmdBindIndexBuffer);
     LOAD(vkCmdDrawIndexed);
+    LOAD(vkCmdSetViewport);
+    LOAD(vkCmdSetScissor);
+    LOAD(vkCmdSetLineWidth);
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkInvalidateMappedMemoryRanges);
@@ -308,6 +311,17 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                                              .pViewports = &viewport,
                                              .scissorCount = 1,
                                              .pScissors = &scissor};
+    VkDynamicState dynamicStates[3] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                       VK_DYNAMIC_STATE_LINE_WIDTH};
+    VkPipelineDynamicStateCreateInfo dsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                            .dynamicStateCount = 3,
+                                            .pDynamicStates = dynamicStates};
+    VkViewport dynamicViewport = {.x = 8, .y = 8, .width = 16, .height = 16, .maxDepth = 1};
+    VkRect2D dynamicScissor = {.extent = {16, 32}};
+    if (dynamic) {
+        vpi.pViewports = NULL;
+        vpi.pScissors = NULL;
+    }
     VkPipelineRasterizationStateCreateInfo rsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
                                                   .polygonMode = VK_POLYGON_MODE_FILL,
                                                   .cullMode = VK_CULL_MODE_NONE,
@@ -330,7 +344,14 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                                         .layout = layout,
                                         .renderPass = pass,
                                         .basePipelineIndex = -1};
+    if (dynamic)
+        gpi.pDynamicState = &dsi;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    if (dynamic) {
+        dynamicStates[2] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
+        dynamicStates[2] = VK_DYNAMIC_STATE_LINE_WIDTH;
+    }
     if (uniform) {
         VkPipelineLayoutCreateInfo empty = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         VkPipelineLayout incompatible = 0;
@@ -516,7 +537,30 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         else
             ((uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[1] = 2;
     }
+    if (dynamic) {
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdSetLineWidth(command, 2.0f);
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdSetViewport(command, 0, 1, (const VkViewport*)(uintptr_t)1);
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdDraw(command, 3, 1, 0, 0); // dynamic state absent
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    }
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    if (dynamic) {
+        vkCmdSetViewport(command, 0, 1, &dynamicViewport);
+        vkCmdSetScissor(command, 0, 1, &dynamicScissor);
+        vkCmdSetLineWidth(command, 1.0f);
+    }
     if (vertexInput)
         vkCmdBindVertexBuffers(command, 0, 1, &vertexBuffer.buffer, &vertexOffset);
     if (indexed)
@@ -551,7 +595,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     const unsigned char* pixels = (const unsigned char*)map + readback->bindOffset;
     unsigned colored = 0, blue = 0;
     unsigned other = 1 - channel;
-    int low = alternative ? 8 : 4, high = (int)side - low;
+    int low = dynamic ? 12 : alternative ? 8 : 4, high = (int)side - low;
     for (unsigned i = 0; i < side * side; ++i) {
         const unsigned char* px = pixels + i * 4;
         CHECK(px[other] == 0 && px[3] == 255);
@@ -560,6 +604,10 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(isColored || isBlue);
         colored += (unsigned)isColored;
         blue += (unsigned)isBlue;
+        if (dynamic && i % side >= 16) {
+            CHECK(isBlue);
+            continue;
+        }
         int x2 = (int)(2 * (i % side) + 1), y2 = (int)(2 * (i / side) + 1);
         int left = y2 + 2 * low, right = 4 * high + 2 * low - y2;
         if (y2 >= 2 * low + 2 && y2 <= 2 * high - 2 && 2 * x2 > left + 4 && 2 * x2 < right - 4)
@@ -567,10 +615,15 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         if (y2 < 2 * low - 2 || y2 > 2 * high + 2 || 2 * x2 < left - 4 || 2 * x2 > right + 4)
             CHECK(isBlue);
     }
-    CHECK(colored == (alternative ? 128u : 288u) && colored + blue == side * side);
+    CHECK(colored == (dynamic ? 16u : alternative ? 128u : 288u) && colored + blue == side * side);
     CHECK(pixels[channel] == 0 && pixels[2] == 255);
     const unsigned char* center = pixels + 4 * ((side / 2) * side + side / 2);
-    CHECK(center[channel] == 255 && center[2] == 0);
+    if (dynamic) {
+        CHECK(center[channel] == 0 && center[2] == 255);
+        const unsigned char* inside = pixels + 4 * (15 * side + 15);
+        CHECK(inside[channel] == 255 && inside[2] == 0);
+    } else
+        CHECK(center[channel] == 255 && center[2] == 0);
     if (uniform) {
         // Coherent mapped bytes may change between submissions without
         // descriptor update or re-recording. Real shader must see new color.
@@ -601,12 +654,14 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
         line(alternative ? "PASS: real uniform shader binding 3, two vec4 members, 128 red then green pixels"
                          : "PASS: real uniform shader binding 0, mapped data, 288 green then red pixels");
-    } else if (!vertexInput && seed == 0) {
+    } else if (!vertexInput && !dynamic && seed == 0) {
         if (alternative)
             line("PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)");
         else
             line("PASS: original SPIR-V main/main draw; 288 red, 736 blue pixels (geometry checked)");
     }
+    if (dynamic)
+        line("PASS: real dynamic viewport/scissor, clipping to 16 green pixels, FP line width 1");
     if (vertexInput) {
         if (!indexed)
             line("PASS: real vertex-buffer draw, nonzero binding offset and stride, 288 red pixels");

@@ -148,6 +148,9 @@ _VULKAN_POLICY = (
     ("vkCmdBindVertexBuffers", 106, "borrow", "device"),
     ("vkCmdBindIndexBuffer", 107, "borrow", "device"),
     ("vkCmdDrawIndexed", 108, "borrow", "device"),
+    ("vkCmdSetViewport", 109, "borrow", "device"),
+    ("vkCmdSetScissor", 110, "borrow", "device"),
+    ("vkCmdSetLineWidth", 111, "borrow", "device"),
 )
 
 def vulkan_argument_locations(name):
