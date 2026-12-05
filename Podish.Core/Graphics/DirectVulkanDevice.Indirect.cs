@@ -27,7 +27,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         buffer = null!;
         uint length = kind == IndirectKind.Dispatch ? 12u : kind == IndirectKind.Indexed ? 20u : 16u;
-        if (c.Indirect != null || c.Transfers.Count >= MaxTransfers || (offset & 3) != 0 ||
+        if (c.Indirect != null || !DirectVulkanCommandBudget.CanAddResources(c.Transfers.Count, 1) || (offset & 3) != 0 ||
             !TryResourceRange(d, token, offset, length, IndirectUsage, out buffer, out var read)) return false;
         c.Indirect = new(read, kind);
         c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));

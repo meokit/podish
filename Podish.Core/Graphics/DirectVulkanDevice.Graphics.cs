@@ -785,7 +785,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool CanGraphicsRecord(Device d, CommandBuffer c) => (d.QueueFlags & 1) != 0 &&
-        c.State == CommandState.Recording && c.NativeRecording && c.ImageOperations < MaxTransfers;
+        c.State == CommandState.Recording && c.NativeRecording && c.ImageOperations < MaxCommandOperations;
 
     private static void UseGraphics(CommandBuffer c, ulong token)
     {

@@ -446,7 +446,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.Images.Clear();
     }
 
-    private static bool CanImageRecord(Device d, CommandBuffer c) => CanRecord(d, c) && c.ImageOperations < MaxTransfers;
+    private static bool CanImageRecord(Device d, CommandBuffer c) => CanRecord(d, c) && c.ImageOperations < MaxCommandOperations;
 
     private static ImageUse? UseImage(Device d, CommandBuffer command, Image image, ulong token, uint layout, int subresource = -1)
     {
@@ -654,7 +654,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, ulong, uint, ulong, uint, void*, void>)d.CopyImageToBuffer)
                 (c.Handle, image.Handle, TransferSrcLayout, buffer.Handle, 1, ptr);
         TransferBarrier(d, c);
-        c.Transfers.Add(new Transfer(null, write));
+        c.Transfers.Add(new Transfer(null, write)); c.TransferRows++;
         c.ImageOperations++;
         return Success;
     }
@@ -704,7 +704,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, ulong, ulong, uint, uint, void*, void>)d.CopyBufferToImage)
                 (c.Handle, buffer.Handle, image.Handle, TransferDstLayout, 1, ptr);
         TransferBarrier(d, c);
-        c.Transfers.Add(new Transfer(read, null));
+        c.Transfers.Add(new Transfer(read, null)); c.TransferRows++;
         c.ImageOperations++;
         return Success;
     }

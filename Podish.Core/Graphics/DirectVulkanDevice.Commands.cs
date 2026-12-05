@@ -9,7 +9,8 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int DeviceLost = -4;
-    private const int MaxPools = 8, MaxCommands = 32, MaxTransfers = 16;
+    private const int MaxPools = 8, MaxCommands = 32;
+    private const int MaxCommandOperations = DirectVulkanCommandBudget.OperationCap;
     private const uint TransferSource = 1, TransferDestination = 2;
     private const uint ResetCommandBufferBit = 2, OneTimeSubmitBit = 1;
     private const uint TransferStage = 0x1000, HostStage = 0x4000;
@@ -93,13 +94,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal ulong ActiveQuery;
         internal uint ActiveQueryIndex;
         internal readonly List<EventAction> EventActions = new(MaxEventActions);
-        internal readonly List<Transfer> Transfers = new(MaxTransfers);
+        internal readonly List<Transfer> Transfers = new(DirectVulkanCommandBudget.TransferRowCap);
         internal readonly List<ResourceRange> BarrierRanges = [];
         internal readonly List<ImageUse> UsedImages = new(MaxImages);
-        internal int ImageOperations;
+        internal int ImageOperations, TransferRows;
         internal readonly List<ulong> UsedGraphics = new(MaxGraphicsObjects);
         internal readonly List<DescriptorSet> UsedDescriptorSets = new(MaxDescriptorSets);
-        internal readonly List<ResourceRange> ShaderReads = new(MaxTransfers);
+        internal readonly List<ResourceRange> ShaderReads = new(DirectVulkanCommandBudget.TransferRowCap);
         internal readonly ulong[] BoundSets = new ulong[DirectVulkanPhysicalProfile.DescriptorSetsCap],
             BoundComputeSets = new ulong[DirectVulkanPhysicalProfile.DescriptorSetsCap];
         internal readonly uint[]?[] BoundDynamicOffsets = new uint[DirectVulkanPhysicalProfile.DescriptorSetsCap][],
@@ -252,7 +253,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.ActiveQuery = 0; command.ActiveQueryIndex = 0;
         command.EventActions.Clear();
         command.UsedImages.Clear();
-        command.ImageOperations = 0;
+        command.ImageOperations = command.TransferRows = 0;
         command.UsedGraphics.Clear();
         command.UsedDescriptorSets.Clear(); command.ShaderReads.Clear();
         Array.Clear(command.BoundSets); Array.Clear(command.BoundComputeSets);
@@ -536,7 +537,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static bool CanRecord(Device d, CommandBuffer command) =>
         SupportsTransfer(d) && command.State == CommandState.Recording && command.NativeRecording &&
-        command.Transfers.Count < MaxTransfers && !command.InRenderScope;
+        DirectVulkanCommandBudget.CanAddTransfers(command.TransferRows, command.Transfers.Count, 1) && !command.InRenderScope;
 
     private static int Poison(CommandBuffer command)
     {
@@ -572,7 +573,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ((delegate* unmanaged<nint, ulong, ulong, ulong, uint, void>)d.FillBuffer)
             (command.Handle, buffer.Handle, offset, length, data);
         TransferBarrier(d, command);
-        command.Transfers.Add(new Transfer(null, write));
+        command.Transfers.Add(new Transfer(null, write)); command.TransferRows++;
         return Success;
     }
 
@@ -595,7 +596,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         finally { ArrayPool<byte>.Shared.Return(storage, clearArray: true); }
         TransferBarrier(d, command);
-        command.Transfers.Add(new Transfer(null, write));
+        command.Transfers.Add(new Transfer(null, write)); command.TransferRows++;
         return Success;
     }
 
@@ -621,7 +622,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ((delegate* unmanaged<nint, ulong, ulong, uint, BufferCopy*, void>)d.CopyBuffer)
             (command.Handle, src.Handle, dst.Handle, 1, &copy);
         TransferBarrier(d, command);
-        command.Transfers.Add(new Transfer(read, write));
+        command.Transfers.Add(new Transfer(read, write)); command.TransferRows++;
         return Success;
     }
 

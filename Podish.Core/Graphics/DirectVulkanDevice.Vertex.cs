@@ -151,7 +151,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (pipeline.Vertex is not { } vertex) return first == 0 && count == 3;
         if (count == 0 || first >= DirectVulkanPhysicalProfile.VertexElementsCap ||
             count > DirectVulkanPhysicalProfile.VertexElementsCap - first ||
-            c.Transfers.Count + vertex.Bindings.Length > MaxTransfers) return false;
+            !DirectVulkanCommandBudget.CanAddResources(c.Transfers.Count, vertex.Bindings.Length)) return false;
         foreach (var binding in vertex.Bindings)
             if (!RecordVertexBindingRead(d, c, binding, binding.Rate == 1 ? firstInstance : first,
                     binding.Rate == 1 ? instances : count)) return false;
@@ -176,7 +176,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint firstIndex, uint count = 3, int vertexOffset = 0, uint firstInstance = 0, uint instances = 1)
     {
         if (c.IndexReads.Count >= MaxIndexedDraws || pipeline.Vertex is not { } vertex || count == 0 || count > DirectVulkanPhysicalProfile.IndexElementsCap ||
-            c.Transfers.Count + vertex.Bindings.Length + 1 > MaxTransfers) return false;
+            !DirectVulkanCommandBudget.CanAddResources(c.Transfers.Count, vertex.Bindings.Length + 1)) return false;
         ulong width = c.IndexType == 0 ? 2UL : 4UL;
         if (!TryResourceRange(d, c.BoundIndex, c.IndexOffset + (ulong)firstIndex * width, count * width,
                 IndexUsage, out _, out var index)) return false;

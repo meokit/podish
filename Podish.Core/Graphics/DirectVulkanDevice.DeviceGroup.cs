@@ -149,7 +149,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int RecordDeviceMask(Device d, CommandBuffer c, uint mask)
     {
         if (!d.DeviceGroupEnabled || mask != 1 || c.State != CommandState.Recording ||
-            !c.NativeRecording || c.ImageOperations >= MaxTransfers) return Poison(c);
+            !c.NativeRecording || c.ImageOperations >= MaxCommandOperations) return Poison(c);
         ((delegate* unmanaged<nint, uint, void>)d.SetDeviceMask)(c.Handle, 1);
         c.ImageOperations++;
         return Success;

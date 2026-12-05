@@ -39,7 +39,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong token = f[2], bufferToken = f[5], offset = f[6], stride = f[8];
         uint first = (uint)f[3], count = (uint)f[4], flags = (uint)f[9];
         if (!CanRecord(d, c) || c.QueryActions.Count >= MaxQueryActions || count is 0 or > MaxSyncBatch ||
-            count > MaxTransfers - c.Transfers.Count ||
+            !DirectVulkanCommandBudget.CanAddTransfers(c.TransferRows, c.Transfers.Count, (int)count) ||
             !TrySync(d, token, SyncKind.QueryPool, out var pool) || !QueryRange(pool, first, count) || (flags & ~7u) != 0)
             return Poison(c);
         ulong width = (flags & 1) != 0 ? 8UL : 4UL;
@@ -55,7 +55,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             // The supported query rows are known available at execution.
             // Refresh only each native value/availability row, not its
             // stride padding or unrelated guest staging bytes.
-            c.Transfers.Add(new Transfer(null, range));
+            c.Transfers.Add(new Transfer(null, range)); c.TransferRows++;
         }
         ((delegate* unmanaged<nint, ulong, uint, uint, ulong, ulong, ulong, uint, void>)d.CmdCopyQueryPoolResults)
             (c.Handle, pool.Handle, first, count, buffer.Handle, offset, stride, flags);

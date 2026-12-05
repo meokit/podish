@@ -666,7 +666,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static bool RecordGraphicsDescriptorReads(Device d, CommandBuffer c, GraphicsObject pipeline)
     {
-        if (c.Transfers.Count + pipeline.Uniforms.Length > MaxTransfers) return false;
+        if (!DirectVulkanCommandBudget.CanAddResources(c.Transfers.Count, pipeline.Uniforms.Length)) return false;
         foreach (var requirement in pipeline.Uniforms)
         {
             if (!UniformRange(d, c, pipeline, false, requirement, out var read)) return false;

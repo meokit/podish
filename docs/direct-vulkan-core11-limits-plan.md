@@ -1894,3 +1894,7 @@ host, not the complete core compute requirements. Only the reviewed
 shapes are supported; maxComputeWorkGroupSize/Count, shared memory,
 general control flow, descriptors and other mandatory semantics
 remain blockers. Core version and PGR1 ABI remain unchanged.
+
+### Bounded command metadata
+
+The 16-operation and 16 transfer-row ceilings remain separate from the 128 resource interval records per command buffer. A single indexed draw with 16 streams already needs 17 records before descriptors. Interval records are bounded host metadata (not GPU allocation bytes); compute retains its separate 16 resources per dispatch. Reset/retirement clears the corresponding accounting.

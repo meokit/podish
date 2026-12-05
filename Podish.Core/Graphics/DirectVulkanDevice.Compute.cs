@@ -60,7 +60,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool CanComputeRecord(Device d, CommandBuffer c) => (d.QueueFlags & 2) != 0 &&
-        c.State == CommandState.Recording && c.NativeRecording && !c.InRenderScope && c.ImageOperations < MaxTransfers;
+        c.State == CommandState.Recording && c.NativeRecording && !c.InRenderScope && c.ImageOperations < MaxCommandOperations;
 
     private static int BindComputePipeline(Device d, CommandBuffer c, ulong token)
     {
@@ -78,13 +78,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         c.ComputeStart = c.Transfers.Count;
         foreach (var uniform in pipeline.Uniforms)
         {
-            if (c.Transfers.Count >= MaxTransfers || !UniformRange(d, c, pipeline, true, uniform, out var read)) return false;
+            if (!DirectVulkanCommandBudget.CanAddCompute(c.Transfers.Count, c.Transfers.Count - c.ComputeStart, 1) || !UniformRange(d, c, pipeline, true, uniform, out var read)) return false;
             c.Transfers.Add(new Transfer(read, null));
         }
         foreach (var storage in pipeline.Storages)
         {
             if (!TryBoundDescriptor(d, c, pipeline, true, storage.Address, storage.DeclaredCount, 7, 32, out var reference) ||
-                c.Transfers.Count + storage.Accesses.Length > MaxTransfers) return false;
+                !DirectVulkanCommandBudget.CanAddCompute(c.Transfers.Count, c.Transfers.Count - c.ComputeStart, storage.Accesses.Length)) return false;
             if (storage.MinimumBytes > reference.Range)
             {
                 if (!storage.RobustEligible || !TryRobustRange(d, reference.A, reference.Offset, reference.Range,

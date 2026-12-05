@@ -22,7 +22,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int RecordPushConstants(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
         ulong token = f[2]; uint stages = (uint)f[3], offset = (uint)f[4], size = (uint)f[5];
-        if (c.State != CommandState.Recording || !c.NativeRecording || c.ImageOperations >= MaxTransfers ||
+        if (c.State != CommandState.Recording || !c.NativeRecording || c.ImageOperations >= MaxCommandOperations ||
             !GetGraphics(d, token, GraphicsKind.Layout, out var layout) ||
             (stages & 0x11u) != 0 && (d.QueueFlags & 1) == 0 ||
             (stages & 32u) != 0 && ((d.QueueFlags & 2) == 0 || c.InRenderScope) ||
