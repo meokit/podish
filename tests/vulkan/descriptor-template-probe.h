@@ -166,10 +166,11 @@ static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, Vk
                                    .pCode = storage_class_compute};
     VkShaderModule shader;
 #ifdef PODISH_VK_DIRECT_PROMOTED
-    const uint32_t* futureShaders[] = {spirv11_compute, spirv12_compute, spirv13_compute, subgroup_elect_compute};
+    const uint32_t* futureShaders[] = {spirv11_compute, spirv12_compute, spirv13_compute, subgroup_elect_compute,
+                                       subgroup_basic_compute};
     size_t futureSizes[] = {sizeof(spirv11_compute), sizeof(spirv12_compute), sizeof(spirv13_compute),
-                            sizeof(subgroup_elect_compute)};
-    for (unsigned i = 0; i < 4; i++) {
+                            sizeof(subgroup_elect_compute), sizeof(subgroup_basic_compute)};
+    for (unsigned i = 0; i < 5; i++) {
         VkShaderModuleCreateInfo future = sm;
         future.codeSize = futureSizes[i];
         future.pCode = futureShaders[i];

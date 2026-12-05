@@ -923,3 +923,29 @@ on six layers. The old ViewIndex/InstanceIndex shader remains in the
 test alongside this new shader; disabled extension rejection is checked
 with the pinned validator. No artificial draw parameter constants are
 substituted.
+
+### Core1.1 native subgroup basic follow-up
+
+The core1.1-only shader policy now accepts scalar compute inputs
+SubgroupSize, SubgroupLocalInvocationId, NumSubgroups and SubgroupId,
+and a bounded subset of the standard subgroup barrier encodings:
+constant subgroup execution/memory scopes, AcquireRelease buffer or
+complete subgroup memory semantics. No dynamic scope, arbitrary
+workgroup/device synchronization or unproved index is allowed. As
+before, the shader must prove LocalSize 1,1,1 and the command domain
+is one invocation. The native-only Vulkan1.1 GPU probe writes the actual
+four builtins to an owned buffer, executes subgroup memory/control
+barriers, then loads and copies that data to another member of the
+same buffer. KosmicKrisp returns 32,0,1,0 (matching actual queried
+subgroup size 32), with both members identical. This tests actual
+execution in the single-invocation domain, not cross-invocation
+barrier conformance.
+
+The exact same SPIR-V1.3 module passes the pinned core1.1 validator and
+reflects the 16-byte read/write intervals. It is rejected without the
+subgroup capability or on the 1.0 guest. Full subgroup basic compute
+and supported-stage semantics, multi-invocation memory ordering and
+actual standard guest exposure remain blocked. No private API is added.
+
+Next resource-limit work is ordered in
+[direct-vulkan-core11-limits-plan.md](direct-vulkan-core11-limits-plan.md).

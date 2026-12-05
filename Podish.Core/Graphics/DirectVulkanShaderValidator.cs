@@ -193,7 +193,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61, StorageBuffer16BitCapability = 4433, DrawParametersCapability = 4427;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
-            FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26, BaseVertex = 4424, BaseInstance = 4425, DrawIndex = 4426;
+            FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26, BaseVertex = 4424, BaseInstance = 4425, DrawIndex = 4426,
+            SubgroupSize = 36, NumSubgroups = 38, SubgroupId = 40, SubgroupLocalInvocationId = 41;
         private const uint BuiltIn = 11, Location = 30, None = uint.MaxValue;
         // Core opcodes from SPIRV-Headers; parsed instructions, not raw stream offsets.
         private enum Op : ushort
@@ -487,7 +488,21 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         _constants.TryGetValue(w[3], out uint scope) && scope == 3;
                 case Op.DecorationGroup: case Op.GroupDecorate: case Op.GroupMemberDecorate:
                 case Op.SpecConstantTrue: case Op.SpecConstantFalse: case Op.SpecConstant: case Op.SpecConstantComposite: case Op.SpecConstantOp:
-                case Op.FunctionCall: case Op.ControlBarrier: case Op.MemoryBarrier: case Op.LoopMerge:
+                case Op.ControlBarrier:
+                    // Core1.1 compute-only, one invocation. The standard
+                    // subgroupBarrier() encoding uses constant subgroup scopes
+                    // and AcquireRelease with all GLSL subgroup memory classes.
+                    return subgroupBasic && _model == Compute && w.Length == 4 &&
+                        _constants.TryGetValue(w[1], out uint execScope) && execScope == 3 &&
+                        _constants.TryGetValue(w[2], out uint memoryScope) && memoryScope == 3 &&
+                        _constants.TryGetValue(w[3], out uint semantics) && semantics == 0xd48;
+                case Op.MemoryBarrier:
+                    // Only the buffer or complete subgroup memory barrier
+                    // encodings. No workgroup/device-wide or unbounded waits.
+                    return subgroupBasic && _model == Compute && w.Length == 3 &&
+                        _constants.TryGetValue(w[1], out uint barrierScope) && barrierScope == 3 &&
+                        _constants.TryGetValue(w[2], out uint memorySemantics) && memorySemantics is 0x48 or 0xd48;
+                case Op.FunctionCall: case Op.LoopMerge:
                 case Op.PtrAccessChain: case Op.InBoundsPtrAccessChain:
                     return false;
                 default: return true;
@@ -683,6 +698,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         _types[pointer.A].Kind == Op.TypeVector && _types[pointer.A].B == 3 &&
                         Int32(_types[pointer.A].A)) continue;
                 }
+                if (_model == Compute && subgroupBasic && variable.Storage == Input &&
+                    _decorations.TryGetValue(id, out var subgroupBuiltin) && subgroupBuiltin.Kind == BuiltIn &&
+                    subgroupBuiltin.Value is SubgroupSize or NumSubgroups or SubgroupId or SubgroupLocalInvocationId &&
+                    Int32(pointer.A)) continue;
                 if (_model == Compute) return null;
                 if (_model == Vertex && variable.Storage == Output)
                 {

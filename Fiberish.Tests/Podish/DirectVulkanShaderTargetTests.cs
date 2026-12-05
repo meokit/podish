@@ -94,18 +94,22 @@ public sealed class DirectVulkanShaderTargetTests
         using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("Core11ShaderFixtures")!);
         string fixtures = source.ReadToEnd();
         var modules = Regex.Matches(fixtures, @"static const uint32_t (\w+)\[\] = \{([^}]+)\};");
-        Assert.Equal(4, modules.Count);
+        Assert.Equal(5, modules.Count);
         foreach (Match module in modules)
         {
             var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u")
                 .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
             var bytes = MemoryMarshal.AsBytes(words.AsSpan());
-            bool subgroup = module.Groups[1].Value == "subgroup_elect_compute";
+            bool subgroup = module.Groups[1].Value.StartsWith("subgroup_", StringComparison.Ordinal);
             Assert.Equal(-8, validator!.Check(bytes, false, false, true, ShaderTarget.Vulkan10, true, out _));
             Assert.Equal(subgroup ? -8 : 0, validator.Check(bytes, false, false, false, ShaderTarget.Vulkan11, false, out _));
             Assert.Equal(0, validator.Check(bytes, false, false, false, ShaderTarget.Vulkan11, true, out var shader));
             Assert.NotNull(shader?.Storage);
             Assert.Equal(2u, shader!.Storage!.Binding);
+            if (module.Groups[1].Value == "subgroup_basic_compute")
+                Assert.Equal(new DirectVulkanShaderValidator.StorageAccess[] {
+                    new(0, 16, true, true), new(16, 16, false, true)
+                }, shader.Storage.Accesses);
         }
     }
 }

@@ -168,10 +168,11 @@ int main(int argc, char** argv) {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
     VkCommandBuffer cmd;
     CHECK(vkAllocateCommandBuffers(d, &ca, &cmd) == VK_SUCCESS);
-    const uint32_t* shaders[] = {spirv11_compute, spirv12_compute, spirv13_compute, subgroup_elect_compute};
+    const uint32_t* shaders[] = {spirv11_compute, spirv12_compute, spirv13_compute, subgroup_elect_compute,
+                                 subgroup_basic_compute};
     size_t sizes[] = {sizeof(spirv11_compute), sizeof(spirv12_compute), sizeof(spirv13_compute),
-                      sizeof(subgroup_elect_compute)};
-    for (unsigned i = 0; i < 4; i++) {
+                      sizeof(subgroup_elect_compute), sizeof(subgroup_basic_compute)};
+    for (unsigned i = 0; i < 5; i++) {
         memset(map, 0, 64);
         if (i < 3)
             for (unsigned j = 0; j < 4; j++)
@@ -209,14 +210,22 @@ int main(int argc, char** argv) {
         if (i < 3)
             for (unsigned j = 0; j < 4; j++)
                 CHECK(((float*)map)[4 + j] == (float)((j + 2) * (j + 2) + 1));
-        else {
+        else if (i == 3) {
             const uint32_t expected[] = {17, 22, 25, 30};
             CHECK(!memcmp((uint32_t*)map + 4, expected, sizeof(expected)));
+        } else {
+            const uint32_t* values = (uint32_t*)map + 4;
+            CHECK(values[0] == subgroup.subgroupSize && values[1] < values[0] && values[2] == 1 && values[3] == 0);
+            CHECK(!memcmp(map, values, 16));
+            printf("Native subgroup builtins: %u,%u,%u,%u\n", values[0], values[1], values[2], values[3]);
         }
         CHECK(vkResetCommandPool(d, pool, 0) == VK_SUCCESS);
         vkDestroyPipeline(d, p, NULL);
         vkDestroyShaderModule(d, shader, NULL);
-        printf("PASS: native SPIR-V 1.%u%s compute GPU readback\n", i < 3 ? i + 1 : 3, i == 3 ? " subgroupElect" : "");
+        printf("PASS: native SPIR-V 1.%u%s compute GPU readback\n", i < 3 ? i + 1 : 3,
+               i == 3   ? " subgroupElect"
+               : i == 4 ? " subgroup builtins + barriers"
+                        : "");
     }
     vkDestroyCommandPool(d, pool, NULL);
     vkDestroyPipelineLayout(d, pl, NULL);

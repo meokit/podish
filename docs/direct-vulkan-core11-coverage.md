@@ -153,7 +153,7 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkPhysicalDeviceShaderDrawParameterFeatures | — | alias; core query remains gated |
 | VkPhysicalDeviceShaderDrawParametersFeatures | — | KHR extension implemented; core feature query remains gated |
 | VkPhysicalDeviceSparseImageFormatInfo2 | yes | VK_KHR_get_physical_device_properties2 |
-| VkPhysicalDeviceSubgroupProperties | — | mandatory subgroup basic/compute query and execution missing |
+| VkPhysicalDeviceSubgroupProperties | — | native subgroup query and single-invocation compute verified; guest core query gated |
 | VkPhysicalDeviceVariablePointerFeatures | — | VK_KHR_variable_pointers, VK_KHR_variable_pointers |
 | VkPhysicalDeviceVariablePointersFeatures | — | VK_KHR_variable_pointers, VK_KHR_variable_pointers |
 | VkPipelineTessellationDomainOriginStateCreateInfo | — | VK_KHR_maintenance2 |
@@ -172,15 +172,15 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkSemaphoreImportFlags | — | VK_KHR_external_semaphore |
 | VkSparseImageFormatProperties2 | — | VK_KHR_get_physical_device_properties2 |
 | VkSparseImageMemoryRequirements2 | — | VK_KHR_get_memory_requirements2 |
-| VkSubgroupFeatureFlagBits | — | subgroups missing |
-| VkSubgroupFeatureFlags | — | subgroups missing |
+| VkSubgroupFeatureFlagBits | — | native basic compute subset; full guest domain missing |
+| VkSubgroupFeatureFlags | — | native basic compute subset; full guest domain missing |
 | VkTessellationDomainOrigin | — | VK_KHR_maintenance2 |
 
 ## Feature requirements
 
 All features below are optional unless the pinned registry specifies an unconditional or conditional requirement.
 Inherited mandatory robustBufferAccess is now host-gated, genuinely enabled on request and GPU-tested in the bounded dedicated-buffer shader domain; general dynamic and vertex access remain restricted.
-SPIR-V 1.1–1.3 validator target and native compute subgroupElect are GPU/validator-tested; guest target remains SPIR-V 1.0 until core version promotion. Full subgroup basic stage/barrier/builtin and broader shader semantics remain blockers.
+SPIR-V 1.1–1.3 validator target and native compute subgroupElect, scalar subgroup builtins and bounded subgroup barriers are GPU/validator-tested; guest target remains SPIR-V 1.0 until core version promotion. Full subgroup basic stage/barrier/builtin and broader shader semantics remain blockers.
 Protected memory and YCbCr are optional; return explicit false and implement legal query/command domains before core promotion.
 
 | Field | Measured host | Guest policy | Registry requirement |
