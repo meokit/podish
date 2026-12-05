@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Fiberish.Core;
 using Fiberish.Core.Net;
 
@@ -54,8 +53,7 @@ public sealed class AndroidDeviceConfig
         if (name.Length is < 1 or > 60 || name != name.Trim() || name.Any(char.IsControl))
             throw new ArgumentException("Device name must be 1–60 trimmed printable characters.");
         var path = root.GetProperty("imagePath").GetString() ?? "";
-        if (path.Length > 512 || !Regex.IsMatch(path, @"\A/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*image\.json\z",
-                RegexOptions.CultureInvariant))
+        if (!IsPreparedImagePath(path))
             throw new ArgumentException("Use a same-origin prepared image.json path (e.g. /android/image.json).");
         var memory = root.GetProperty("memoryMiB").GetInt32();
         if (!Policy.GetProperty("memoryMiB").EnumerateArray().Any(x => x.GetInt32() == memory))
@@ -68,6 +66,27 @@ public sealed class AndroidDeviceConfig
             throw new ArgumentException("Unsupported requested frame rate.");
         return new AndroidDeviceConfig(name, path, memory, orientation, fps);
     }
+
+    // The browser's trimmed CoreCLR build need not carry the regex engine
+    // just for this deliberately small, same-origin path grammar.
+    private static bool IsPreparedImagePath(string path)
+    {
+        if (path.Length is < 1 or > 512 || path[0] != '/') return false;
+        var rest = path.AsSpan(1);
+        while (true)
+        {
+            int slash = rest.IndexOf('/');
+            if (slash < 0) return rest.SequenceEqual("image.json");
+            var part = rest[..slash];
+            if (part.IsEmpty || !IsPathCharacter(part[0])) return false;
+            foreach (char c in part)
+                if (!IsPathCharacter(c) && c != '.') return false;
+            rest = rest[(slash + 1)..];
+        }
+    }
+
+    private static bool IsPathCharacter(char c) =>
+        char.IsAsciiLetterOrDigit(c) || c is '_' or '-';
 
     private static JsonElement LoadContract()
     {
