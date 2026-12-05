@@ -273,7 +273,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             SampledImage = 86, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
-            ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246, Label = 248, Return = 253, Unreachable = 255, GroupNonUniformElect = 333
+            ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246, SelectionMerge = 247, Label = 248, Branch = 249, BranchConditional = 250, Switch = 251, Return = 253, Unreachable = 255, GroupNonUniformElect = 333
         }
         private readonly record struct Type(Op Kind, uint A, uint B, uint[]? Members = null);
         private readonly record struct Variable(uint TypeId, uint Storage);
@@ -317,7 +317,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private byte[]? _entry;
         private uint[]? _interface;
         private uint _modeTarget, _workgroupSizeId;
-        private bool _originUpperLeft, _hasLocalSize, _insideFunction, _multiReturned;
+        private readonly DirectVulkanComputeFlow _computeFlow = new();
+        private bool _originUpperLeft, _hasLocalSize, _insideFunction;
         private DirectVulkanComputeWorkgroup _localSize;
         private bool MultiCompute => _model == Compute && _hasLocalSize && _localSize.Multi;
         private int _instructions, _functionCount, _labelCount;
@@ -479,7 +480,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 }
                 // An unoptimized GLSL shader often stores the ID into a
                 // function scalar. Only direct loads/stores of these locals
-                // are accepted, and Finish requires a single basic block.
+                // are accepted. Forward control-flow joins intersect their
+                // index facts; no branch-local assignment can prove a
+                // different path's resource index.
                 if (variable.TypeId != 0 && variable.Storage == Function && (Int32(_types[variable.TypeId].A) || Int2(_types[variable.TypeId].A)))
                 {
                     if (op == Op.Load && w.Length == 4 && w[3] == id && (Int32(typeId) || Int2(typeId)))
@@ -936,8 +939,18 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (Float32(typeId)) _floatConstants[resultId] = 0;
                     return true;
                 case Op.Function: _functionCount++; _insideFunction = true; return true;
-                case Op.Label: _labelCount++; return true;
-                case Op.Return: if (MultiCompute) _multiReturned = true; return true;
+                case Op.Label:
+                    _labelCount++;
+                    return !MultiCompute || _computeFlow.Label(resultId, _indexLocals, _coordLocals);
+                case Op.SelectionMerge:
+                    return !MultiCompute || w.Length == 3 && _computeFlow.SelectionMerge(w[1], w[2]);
+                case Op.Branch:
+                    return !MultiCompute || w.Length == 2 && _computeFlow.Branch(w[1], _indexLocals, _coordLocals);
+                case Op.BranchConditional:
+                    return !MultiCompute || w.Length is 4 or 6 && _computeFlow.Conditional(w[2], w[3], _indexLocals, _coordLocals);
+                case Op.Switch:
+                    return !MultiCompute;
+                case Op.Return: return !MultiCompute || _computeFlow.Return();
                 case Op.Unreachable: return !MultiCompute;
                 case Op.FunctionEnd: _insideFunction = false; return true;
                 case Op.Variable:
@@ -1157,7 +1170,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (_entry == null || _interface == null || _model == None ||
                 (_model == Fragment ? !_originUpperLeft || _modeTarget != _entryId :
                  _model == Compute ? !_hasLocalSize || _modeTarget != _entryId : _originUpperLeft || _hasLocalSize)) return null;
-            if (MultiCompute && (_functionCount != 1 || _labelCount != 1 || !_multiReturned || _usesSubgroup || _usesMultiview)) return null;
+            if (MultiCompute && (_functionCount != 1 || !_computeFlow.Complete || _usesSubgroup || _usesMultiview)) return null;
+            // Image definition and shared memory phase proof still require
+            // every operation to execute in one straight-line block. A
+            // conditional buffer store preserves its prior bytes instead.
+            if (MultiCompute && _labelCount != 1 && (_sharedArrays.Count != 0 || _storageImageAccesses.Count != 0)) return null;
             if (_sharedArrays.Count != 0 && (_sharedBarriers == 0 || _sharedArrays.Values.Any(state => !state.Used))) return null;
             foreach (uint array in _arrayStrides.Keys)
                 if (!ComputeArray(array, out _)) return null;

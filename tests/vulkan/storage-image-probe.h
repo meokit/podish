@@ -228,6 +228,9 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
     unsafe.codeSize = sizeof(storage_image_unsafe_coordinate);
     unsafe.pCode = storage_image_unsafe_coordinate;
     CHECK(vkCreateShaderModule(device, &unsafe, NULL, &shader) == VK_ERROR_FEATURE_NOT_PRESENT && !shader);
+    unsafe.codeSize = sizeof(storage_image_unsafe_conditional);
+    unsafe.pCode = storage_image_unsafe_conditional;
+    CHECK(vkCreateShaderModule(device, &unsafe, NULL, &shader) == VK_ERROR_FEATURE_NOT_PRESENT && !shader);
 #endif
     CHECK(vkCreateShaderModule(device, &mi, NULL, &shader) == VK_SUCCESS);
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,

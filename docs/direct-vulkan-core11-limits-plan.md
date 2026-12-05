@@ -1808,3 +1808,29 @@ dynamic partner indexing, arbitrary workgroup shapes and larger shared
 memory remain future work; this is a branch-free all-lane reduction
 slice rather than full compute conformance. No allocation budget or
 PGR1 contract is changed.
+
+### Reviewed multi-invocation structured selection
+
+Multi-invocation buffer shaders now accept a bounded forward-only
+structured CFG (up to 24 reachable labels, eight selections, exactly
+one return), building on the official SPIRV-Tools structure and
+dominance validation. Each forward edge snapshots local invocation
+index facts; each join retains only the identical facts established on
+all predecessors. An SSA or mutable local whose index cannot be
+proved on every incoming edge cannot form a resource pointer.
+Resource reflection still requires the same injective array index
+for every access to a given member across all paths, and actual
+dispatch extent/descriptor validation is unchanged. Per-draw buffer
+snapshots preserve previous values even for conditional writes.
+Loops, switches and backward edges are not covered by this slice.
+Image definition and shared-memory barriers remain restricted to a
+single straight-line block, so conditional image writes or potentially
+divergent barriers cannot be admitted as full definitions or phases.
+
+The genuine 8x1, three-workgroup shader joins identical index
+assignments across branches, executes nested if/else, conditionally
+updates existing array values and leaves other lanes unchanged. It
+checks all 64 output words (24 potential invocation writes), unchanged
+input and outer guards. Direct fixtures reject differing global/local
+index facts after a join, different resource write indices along
+branches, conditional image writes and conditional shared barriers.

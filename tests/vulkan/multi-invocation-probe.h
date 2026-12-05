@@ -1,5 +1,6 @@
 // Genuine GPU multi-invocation compute. Both the reflected array range
 // and the actual dispatch grid are bounded by the reviewed host policy.
+#include "shaders/compute-selection-spirv.h"
 #include "shaders/multi-invocation-spirv.h"
 #include "shaders/workgroup-reduction-spirv.h"
 static int multi_invocation_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
@@ -111,7 +112,8 @@ static int multi_invocation_probe(void* loader, VkPhysicalDevice physical, VkDev
                  {compute_local_xy, sizeof(compute_local_xy), 1, 1, 16},
                  {compute_global_xy, sizeof(compute_global_xy), 2, 2, 64},
                  {workgroup_reduction, sizeof(workgroup_reduction), 3, 1, 24},
-                 {workgroup_pingpong, sizeof(workgroup_pingpong), 2, 2, 64}};
+                 {workgroup_pingpong, sizeof(workgroup_pingpong), 2, 2, 64},
+                 {compute_selection, sizeof(compute_selection), 3, 1, 24}};
 #ifdef PODISH_VK_DIRECT_PROMOTED
     const struct {
         const uint32_t* code;
@@ -123,7 +125,9 @@ static int multi_invocation_probe(void* loader, VkPhysicalDevice physical, VkDev
                     {workgroup_reduction_race, sizeof(workgroup_reduction_race)},
                     {workgroup_reduction_constant_store, sizeof(workgroup_reduction_constant_store)},
                     {workgroup_reduction_memory_only, sizeof(workgroup_reduction_memory_only)},
-                    {workgroup_reduction_conditional_barrier, sizeof(workgroup_reduction_conditional_barrier)}};
+                    {workgroup_reduction_conditional_barrier, sizeof(workgroup_reduction_conditional_barrier)},
+                    {compute_selection_unsafe_join, sizeof(compute_selection_unsafe_join)},
+                    {compute_selection_unsafe_write, sizeof(compute_selection_unsafe_write)}};
     for (unsigned i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
         VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                                        .codeSize = rejected[i].size,
@@ -140,6 +144,9 @@ static int multi_invocation_probe(void* loader, VkPhysicalDevice physical, VkDev
             if (b == 0)
                 for (unsigned j = 0; j < 64; ++j)
                     maps[b][offset / 4 + j] = 11 * j + 3 + mode;
+            if (b == 1 && mode == 5)
+                for (unsigned j = 0; j < 64; ++j)
+                    maps[b][offset / 4 + j] = 1000 + j;
             if (!(flags[b] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
                 VkMappedMemoryRange range = {
                     .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[b], .size = VK_WHOLE_SIZE};
@@ -182,9 +189,9 @@ static int multi_invocation_probe(void* loader, VkPhysicalDevice physical, VkDev
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
             vkCmdDispatch(cmd,
-                          invalid == 0 ? (mode == 0 || mode == 3 ? 9
-                                          : mode == 1            ? 2
-                                                                 : 3)
+                          invalid == 0 ? (mode == 0 || mode == 3 || mode == 5 ? 9
+                                          : mode == 1                         ? 2
+                                                                              : 3)
                                        : cases[mode].x,
                           invalid == 0 ? 1 : cases[mode].y, 1);
             CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
@@ -215,7 +222,16 @@ static int multi_invocation_probe(void* loader, VkPhysicalDevice physical, VkDev
                     unsigned k = j - offset / 4;
                     if (b == 0 && k < 64)
                         expected = 11 * k + 3 + mode;
-                    else if (b == 1 && k < cases[mode].used) {
+                    else if (b == 1 && mode == 5 && k < 64) {
+                        expected = 1000 + k;
+                        uint32_t v = 11 * k + 3 + mode;
+                        if (k < cases[mode].used) {
+                            if ((k & 1) == 0)
+                                expected = v % 3 == 0 ? v * 2 + 3 : v + 7;
+                            else if ((k & 3) == 1)
+                                expected += v * 3;
+                        }
+                    } else if (b == 1 && k < cases[mode].used) {
                         if (mode < 3)
                             expected = (11 * k + 3 + mode) * 3 + k * 7 + 5;
                         else if (mode == 3) {
@@ -243,7 +259,10 @@ static int multi_invocation_probe(void* loader, VkPhysicalDevice physical, VkDev
              : mode == 2 ? "PASS: native 4x4 four workgroups, 64 flattened GlobalInvocationID elements, all guards"
              : mode == 3
                  ? "PASS: native workgroup shared reduction 8x1 three independent groups, barrier and 24 broadcast sums"
-                 : "PASS: native 4x4 two shared arrays, two barriers, four independent workgroup sums and 64 elements");
+             : mode == 4
+                 ? "PASS: native 4x4 two shared arrays, two barriers, four independent workgroup sums and 64 elements"
+                 : "PASS: native structured nested selection, local index joins, conditional per-element updates and "
+                   "preserved words");
     }
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyDescriptorPool(device, descriptors, NULL);
