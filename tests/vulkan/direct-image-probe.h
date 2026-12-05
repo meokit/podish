@@ -198,30 +198,50 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
                               format.optimalTilingFeatures) == 0);
 #ifdef PODISH_VK_DRAW
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 0, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
 #ifndef PODISH_VK_SHADER_DISABLED
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 1, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 2, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 3, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 4, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 5, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 6, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 7, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 8, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 9, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 10, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
     CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 12, api, mp,
-                   atom) == 0);
+                   atom, 0) == 0);
+    const VkImageUsageFlags msUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageFormatProperties msProps = {0};
+    if (vkGetPhysicalDeviceImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                                                 VK_IMAGE_TILING_OPTIMAL, msUsage, 0, &msProps) == VK_SUCCESS &&
+        (msProps.sampleCounts & VK_SAMPLE_COUNT_4_BIT)) {
+        VkImage msImage = 0;
+        VkDeviceMemory msMemory = 0;
+        CHECK(make_image_resource(deviceGet, device, api, mp, Side, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
+                                  msUsage, &msImage, &msMemory) == 0);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        transfer_transition(vkCmdPipelineBarrier, command, msImage, VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+        CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+        CHECK(run_draw(deviceGet, device, queue, command, msImage, Side, &readback, map, seed, foreignDevice, 14, api,
+                       mp, atom, image) == 0);
+        vkDestroyImage(device, msImage, NULL);
+        api->freeMemory(device, msMemory, NULL);
+    } else
+        line("SKIP: host does not support 4x RGBA8 multisample resolve domain");
     CHECK(run_subpass(deviceGet, device, queue, command, image, Side, &readback, map, seed, family, 0) == 0);
     CHECK(run_subpass(deviceGet, device, queue, command, image, Side, &readback, map, seed, family, 1) == 0);
 #endif

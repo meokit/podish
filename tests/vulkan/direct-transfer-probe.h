@@ -2,21 +2,22 @@
 _Static_assert(sizeof(VkImageCopy) == 68, "LP64 image copy");
 _Static_assert(sizeof(VkImageBlit) == 80, "LP64 image blit");
 
-static int make_transfer_image(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, const struct api* api,
-                               const VkPhysicalDeviceMemoryProperties* mp, uint32_t side, VkImage* image,
+static int make_image_resource(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, const struct api* api,
+                               const VkPhysicalDeviceMemoryProperties* mp, uint32_t side, VkFormat format,
+                               VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImage* image,
                                VkDeviceMemory* memory) {
     LOAD(vkCreateImage);
     LOAD(vkGetImageMemoryRequirements);
     LOAD(vkBindImageMemory);
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                             .imageType = VK_IMAGE_TYPE_2D,
-                            .format = VK_FORMAT_R8G8B8A8_UNORM,
+                            .format = format,
                             .extent = {side, side, 1},
                             .mipLevels = 1,
                             .arrayLayers = 1,
-                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .samples = samples,
                             .tiling = VK_IMAGE_TILING_OPTIMAL,
-                            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+                            .usage = usage};
     CHECK(vkCreateImage(device, &ci, NULL, image) == VK_SUCCESS);
     VkMemoryRequirements req = {0};
     vkGetImageMemoryRequirements(device, *image, &req);
@@ -30,6 +31,13 @@ static int make_transfer_image(PFN_vkGetDeviceProcAddr deviceGet, VkDevice devic
     CHECK(api->allocate(device, &ai, NULL, memory) == VK_SUCCESS);
     CHECK(vkBindImageMemory(device, *image, *memory, 0) == VK_SUCCESS);
     return 0;
+}
+
+static int make_transfer_image(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, const struct api* api,
+                               const VkPhysicalDeviceMemoryProperties* mp, uint32_t side, VkImage* image,
+                               VkDeviceMemory* memory) {
+    return make_image_resource(deviceGet, device, api, mp, side, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, image, memory);
 }
 
 static void transfer_transition(PFN_vkCmdPipelineBarrier barrier, VkCommandBuffer command, VkImage image,

@@ -167,6 +167,7 @@ _VULKAN_POLICY = (
     ("vkCmdExecuteCommands", 125, "borrow", "device"),
     ("vkCmdSetBlendConstants", 126, "borrow", "device"),
     ("vkCmdClearAttachments", 127, "borrow", "device"),
+    ("vkCmdResolveImage", 128, "borrow", "device"),
 )
 
 def vulkan_argument_locations(name):

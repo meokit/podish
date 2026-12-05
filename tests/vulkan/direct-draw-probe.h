@@ -24,7 +24,7 @@ _Static_assert(sizeof(VkRenderPassBeginInfo) == 64, "LP64 render begin");
 static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue queue, VkCommandBuffer command,
                     VkImage image, uint32_t side, struct resource* readback, void* map, unsigned seed,
                     VkDevice foreignDevice, int mode, const struct api* api, const VkPhysicalDeviceMemoryProperties* mp,
-                    VkDeviceSize atom) {
+                    VkDeviceSize atom, VkImage resolveTarget) {
     int alternative = mode & 1, uniform = mode == 2 || mode == 3 || mode == 6;
     int vertexInput = (mode >= 4 && mode <= 6) || mode == 9, indexed = (mode >= 5 && mode <= 6) || mode == 9;
     int blendMode = mode == 12;
@@ -68,6 +68,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     LOAD(vkCmdSetLineWidth);
     LOAD(vkCmdSetBlendConstants);
     LOAD(vkCmdClearAttachments);
+    LOAD(vkCmdResolveImage);
     LOAD(vkCmdPushConstants);
     LOAD(vkCreateQueryPool);
     LOAD(vkDestroyQueryPool);
@@ -172,7 +173,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     CHECK(vkCreateShaderModule(device, &sm, NULL, &fragment) == VK_SUCCESS && fragment);
 
     VkAttachmentDescription att = {.format = VK_FORMAT_R8G8B8A8_UNORM,
-                                   .samples = VK_SAMPLE_COUNT_1_BIT,
+                                   .samples = resolveTarget ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT,
                                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                                    .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -367,7 +368,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                                                   .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
                                                   .lineWidth = 1.0f};
     VkPipelineMultisampleStateCreateInfo msi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-                                                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+                                                .rasterizationSamples = att.samples};
     VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xf};
     VkPipelineColorBlendStateCreateInfo cbi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba};
@@ -783,8 +784,20 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                          NULL, 0, NULL, 1, &barrier);
+    if (resolveTarget) {
+        transfer_transition(vkCmdPipelineBarrier, command, resolveTarget, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageResolve region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                 .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                 .extent = {side, side, 1}};
+        vkCmdResolveImage(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, resolveTarget,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        transfer_transition(vkCmdPipelineBarrier, command, resolveTarget, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    }
     VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {side, side, 1}};
-    vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback->buffer, 1, &copy);
+    vkCmdCopyImageToBuffer(command, resolveTarget ? resolveTarget : image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           readback->buffer, 1, &copy);
     CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
     VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
@@ -844,7 +857,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkInvalidateMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
     }
     const unsigned char* pixels = (const unsigned char*)map + readback->bindOffset;
-    unsigned colored = 0, blue = 0;
+    unsigned colored = 0, blue = 0, partial = 0;
     unsigned other = 1 - channel;
     int low = dynamic ? 12 : alternative ? 8 : 4, high = (int)side - low;
     for (unsigned i = 0; i < side * side; ++i) {
@@ -856,6 +869,16 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(px[other] == 0 && px[3] == 255);
         int isColored = px[channel] == 255 && px[2] == (blendMode ? 255 : 0);
         int isBlue = px[channel] == 0 && px[2] == 255;
+        if (resolveTarget && !isColored && !isBlue) {
+            CHECK(px[channel] > 0 && px[channel] < 255 && px[2] > 0 && px[2] < 255 &&
+                  (unsigned)px[channel] + px[2] >= 254 && (unsigned)px[channel] + px[2] <= 256);
+            int x2 = (int)(2 * (i % side) + 1), y2 = (int)(2 * (i / side) + 1);
+            int left = y2 + 2 * low, right = 4 * high + 2 * low - y2;
+            CHECK(y2 >= 2 * low - 2 && y2 <= 2 * high + 2 && 2 * x2 >= left - 4 && 2 * x2 <= right + 4);
+            CHECK(y2 < 2 * low + 2 || y2 > 2 * high - 2 || 2 * x2 <= left + 4 || 2 * x2 >= right - 4);
+            ++partial;
+            continue;
+        }
         CHECK(isColored || isBlue);
         colored += (unsigned)isColored;
         blue += (unsigned)isBlue;
@@ -870,10 +893,14 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         if (y2 < 2 * low - 2 || y2 > 2 * high + 2 || 2 * x2 < left - 4 || 2 * x2 > right + 4)
             CHECK(isBlue);
     }
-    CHECK(colored == (dynamic       ? 16u
-                      : alternative ? 128u
-                                    : 288u) &&
-          colored + blue + (blendMode ? 16u : 0u) == side * side);
+    if (resolveTarget) {
+        CHECK(colored > 200 && colored < 288 && partial > 0 && blue > 600 && colored + blue + partial == side * side);
+        line("PASS: native 4x MSAA triangle and vkCmdResolveImage with real partially covered edge pixels");
+    } else
+        CHECK(colored == (dynamic       ? 16u
+                          : alternative ? 128u
+                                        : 288u) &&
+              colored + blue + (blendMode ? 16u : 0u) == side * side);
     CHECK(pixels[channel] == 0 && pixels[2] == (blendMode ? 0 : 255));
     const unsigned char* center = pixels + 4 * ((side / 2) * side + side / 2);
     if (dynamic) {
@@ -912,7 +939,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
         line(alternative ? "PASS: real uniform shader binding 3, two vec4 members, 128 red then green pixels"
                          : "PASS: real uniform shader binding 0, mapped data, 288 green then red pixels");
-    } else if (!vertexInput && !dynamic && !indirect && !push && !blendMode && seed == 0) {
+    } else if (!vertexInput && !dynamic && !indirect && !push && !blendMode && !resolveTarget && seed == 0) {
         if (alternative)
             line("PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)");
         else

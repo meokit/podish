@@ -13,10 +13,10 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const uint IgnoredFamily = uint.MaxValue;
     private const int MaxImages = 8, MaxImageSide = 1024, FormatNotSupported = -11;
 
-    private sealed class Image(ulong handle, uint width, uint height, uint usage, uint tiling, MemoryRequirements requirements)
+    private sealed class Image(ulong handle, uint width, uint height, uint usage, uint tiling, MemoryRequirements requirements, uint samples)
     {
         internal readonly ulong Handle = handle;
-        internal readonly uint Width = width, Height = height, Usage = usage, Tiling = tiling;
+        internal readonly uint Width = width, Height = height, Usage = usage, Tiling = tiling, Samples = samples;
         internal readonly MemoryRequirements Requirements = requirements;
         internal ulong MemoryToken;
         internal uint Layout;
@@ -36,7 +36,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         internal nint CreateImage, DestroyImage, ImageRequirements, BindImage, ClearImage, CopyImageToBuffer;
         internal nint ImageFormatQuery, Physical;
-        internal nint CopyBufferToImage, CopyImageRegion, BlitImage, ImageSubresourceLayout;
+        internal nint CopyBufferToImage, CopyImageRegion, BlitImage, ImageSubresourceLayout, ResolveImage;
         internal uint OptimalFormatFeatures, LinearFormatFeatures, BufferFormatFeatures, VertexFormatFeatures;
         internal readonly Dictionary<ulong, Image> Images = [];
     }
@@ -95,7 +95,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (U32(p, 0) == 0 || U32(p, 4) == 0 || U32(p, 8) == 0 || U32(p, 12) == 0 ||
             U32(p, 16) == 0 || (U32(p, 20) & 1) == 0) return FormatNotSupported;
         Put32(p, 0, Math.Min(U32(p, 0), MaxImageSide)); Put32(p, 4, Math.Min(U32(p, 4), MaxImageSide));
-        Put32(p, 8, 1); Put32(p, 12, 1); Put32(p, 16, 1); Put32(p, 20, 1);
+        Put32(p, 8, 1); Put32(p, 12, 1); Put32(p, 16, 1); Put32(p, 20, U32(p, 20) & (tiling == 0 && (usage & ColorAttachment) != 0 && (usage & SampledImage) == 0 ? 5u : 1u));
         Put64(p, 24, Math.Min(U64(p, 24), MaxAllocationBytes));
         return Success;
     }
@@ -123,6 +123,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.CopyBufferToImage = DeviceProc(s, d.Handle, "vkCmdCopyBufferToImage\0"u8);
         d.CopyImageRegion = DeviceProc(s, d.Handle, "vkCmdCopyImage\0"u8);
         d.BlitImage = DeviceProc(s, d.Handle, "vkCmdBlitImage\0"u8);
+        d.ResolveImage = DeviceProc(s, d.Handle, "vkCmdResolveImage\0"u8);
         d.ImageSubresourceLayout = DeviceProc(s, d.Handle, "vkGetImageSubresourceLayout\0"u8);
         Span<byte> features = stackalloc byte[12]; features.Clear();
         if (s.FormatProperties == 0) return false;
@@ -137,7 +138,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.VertexFormatFeatures = U32(features, 8);
         return d.ImageFormatQuery != 0 && d.CreateImage != 0 && d.DestroyImage != 0 && d.ImageRequirements != 0 &&
             d.BindImage != 0 && d.ClearImage != 0 && d.CopyImageToBuffer != 0 &&
-            d.CopyBufferToImage != 0 && d.CopyImageRegion != 0 && d.BlitImage != 0 && d.ImageSubresourceLayout != 0;
+            d.CopyBufferToImage != 0 && d.CopyImageRegion != 0 && d.BlitImage != 0 && d.ImageSubresourceLayout != 0 && d.ResolveImage != 0;
     }
 
     private int DispatchImages(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
@@ -180,21 +181,21 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (allocator != 0 || d.Images.Count >= MaxImages) return InitializationFailed;
         Span<byte> b = stackalloc byte[88];
         Read(task, address, b);
-        uint width = U32(b, 28), height = U32(b, 32), usage = U32(b, 56), tiling = U32(b, 52);
+        uint width = U32(b, 28), height = U32(b, 32), samples = U32(b, 48), usage = U32(b, 56), tiling = U32(b, 52);
         if (!Header(b, 14) || U32(b, 16) != 0 || U32(b, 20) != Image2D || U32(b, 24) != Rgba8 ||
             width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(b, 36) != 1 ||
-            U32(b, 40) != 1 || U32(b, 44) != 1 || U32(b, 48) != 1 || tiling > 1 ||
+            U32(b, 40) != 1 || U32(b, 44) != 1 || samples is not (1 or 4) || tiling > 1 ||
             !ImageUsage(usage) || U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined)
             return FormatNotSupported;
         Span<byte> props = stackalloc byte[32];
         int rc = ImageFormat(d.ImageFormatQuery, d.Physical, usage, tiling, props);
         if (rc != Success) return rc;
-        if (width > U32(props, 0) || height > U32(props, 4)) return FormatNotSupported;
+        if (width > U32(props, 0) || height > U32(props, 4) || (U32(props, 20) & samples) == 0) return FormatNotSupported;
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token);
         b.Clear(); Put32(b, 0, 14); Put32(b, 20, Image2D); Put32(b, 24, Rgba8);
         Put32(b, 28, width); Put32(b, 32, height); Put32(b, 36, 1);
-        Put32(b, 40, 1); Put32(b, 44, 1); Put32(b, 48, 1); Put32(b, 52, tiling); Put32(b, 56, usage);
+        Put32(b, 40, 1); Put32(b, 44, 1); Put32(b, 48, samples); Put32(b, 52, tiling); Put32(b, 56, usage);
         ulong native = 0;
         fixed (byte* ptr = b)
             rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.CreateImage)(d.Handle, ptr, null, &native);
@@ -210,7 +211,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             req.TypeBits &= types;
             if (req.Size == 0 || req.Size > MaxAllocationBytes || !IsPowerOfTwo(req.Alignment) || req.TypeBits == 0)
                 return FormatNotSupported;
-            d.Images.Add(token, new Image(native, width, height, usage, tiling, req));
+            d.Images.Add(token, new Image(native, width, height, usage, tiling, req, samples));
             WriteToken(task, output, token);
             native = 0;
             return Success;
@@ -305,6 +306,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdCopyBufferToImage: return CopyBufferImage(d, c, task, f);
             case DirectVulkanOperation.CmdCopyImage: return CopyImagePair(d, c, task, f, false);
             case DirectVulkanOperation.CmdBlitImage: return CopyImagePair(d, c, task, f, true);
+            case DirectVulkanOperation.CmdResolveImage: return ResolveColorImage(d, c, task, f);
             default: return DispatchGraphicsCommand(d, c, task, f);
         }
     }
@@ -364,7 +366,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return Poison(c);
         Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
         ulong offset = U64(b, 0), length = (ulong)image.Width * image.Height * 4;
-        if (!WholeBufferImageRegion(b, image) ||
+        if (image.Samples != 1 || !WholeBufferImageRegion(b, image) ||
             !TryResourceRange(d, f[4], offset, length, TransferDestination, out var buffer, out var write)) return Poison(c);
         var use = UseImage(c, image, f[2], TransferSrcLayout);
         if (use == null || !use.Defined) return Poison(c);
@@ -391,7 +393,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             !d.Images.TryGetValue(f[3], out var image) || image.MemoryToken == 0 || (image.Usage & TransferDestination) == 0)
             return Poison(c);
         Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
-        if (!WholeBufferImageRegion(b, image) ||
+        if (image.Samples != 1 || !WholeBufferImageRegion(b, image) ||
             !TryResourceRange(d, f[2], U64(b, 0), (ulong)image.Width * image.Height * 4,
                 TransferSource, out var buffer, out var read)) return Poison(c);
         var use = UseImage(c, image, f[3], TransferDstLayout);
@@ -411,7 +413,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanImageRecord(d, c) || f[2] == f[4] || (uint)f[3] != TransferSrcLayout ||
             (uint)f[5] != TransferDstLayout || (uint)f[6] != 1 ||
             !d.Images.TryGetValue(f[2], out var src) || !d.Images.TryGetValue(f[4], out var dst) ||
-            src.MemoryToken == 0 || dst.MemoryToken == 0 ||
+            src.MemoryToken == 0 || dst.MemoryToken == 0 || src.Samples != 1 || dst.Samples != 1 ||
             (src.Usage & TransferSource) == 0 || (dst.Usage & TransferDestination) == 0)
             return Poison(c);
         Span<byte> b = stackalloc byte[blit ? 80 : 68]; Read(task, f[8], b);
@@ -445,5 +447,27 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
+    private static int ResolveColorImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (!CanImageRecord(d, c) || (d.QueueFlags & 1) == 0 || f[2] == f[4] ||
+            (uint)f[3] != TransferSrcLayout || (uint)f[5] != TransferDstLayout || (uint)f[6] != 1 ||
+            !d.Images.TryGetValue(f[2], out var src) || !d.Images.TryGetValue(f[4], out var dst) ||
+            src.MemoryToken == 0 || dst.MemoryToken == 0 ||
+            src.Samples != 4 || dst.Samples != 1 || dst.Tiling != 0 || (d.OptimalFormatFeatures & 0x80u) == 0 ||
+            (src.Usage & TransferSource) == 0 || (dst.Usage & TransferDestination) == 0 ||
+            src.Width != dst.Width || src.Height != dst.Height) return Poison(c);
+        Span<byte> b = stackalloc byte[68]; Read(task, f[8], b);
+        if (!ColorLayers(b) || !ZeroOffset(b[16..]) || !ColorLayers(b[28..]) ||
+            !ZeroOffset(b[44..]) || !FullExtent(b[56..], src)) return Poison(c);
+        var source = UseImage(c, src, f[2], TransferSrcLayout);
+        var destination = UseImage(c, dst, f[4], TransferDstLayout);
+        if (source == null || !source.Defined || destination == null) return Poison(c);
+        fixed (byte* ptr = b)
+            ((delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, void*, void>)d.ResolveImage)
+                (c.Handle, src.Handle, TransferSrcLayout, dst.Handle, TransferDstLayout, 1, ptr);
+        TransferBarrier(d, c);
+        destination.Defined = true; c.ImageOperations++;
+        return Success;
+    }
 }
 #endif
