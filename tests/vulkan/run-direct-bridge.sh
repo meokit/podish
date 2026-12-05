@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Android 13 Bionic linker + real host Vulkan driver. A compiler is used only
+# for this independent guest test, never for the generated bridge itself.
+set -euo pipefail
+if [[ $# != 4 ]]; then
+    echo "Usage: $0 PODISH_CLI_DLL ANDROID13_ROOTFS HOST_VULKAN_LIBRARY VULKAN_HEADERS_INCLUDE_DIR" >&2
+    exit 2
+fi
+cli=$1
+android=$2
+driver=$3
+headers=$4
+here="$(cd "$(dirname "$0")" && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+root="$tmp/root"
+runtime=apex/com.android.runtime
+mkdir -p "$root/$runtime/bin" "$root/$runtime/lib64/bionic" "$root/system/bin" "$root/system/lib64"
+cp "$android/$runtime/bin/linker64" "$root/$runtime/bin/"
+cp "$android/$runtime/lib64/bionic/"*.so "$root/$runtime/lib64/bionic/"
+ln -s "/$runtime/bin/linker64" "$root/system/bin/linker64"
+for lib in libc libdl libm libdl_android; do
+    ln -s "/$runtime/lib64/bionic/$lib.so" "$root/system/lib64/$lib.so"
+done
+cat > "$tmp/start.S" <<'ASM'
+.text
+.globl _start
+.type _start,%function
+_start:
+    bl main
+    mov x8,#93
+    svc #0
+ASM
+"${CLANG:-clang}" --target=aarch64-linux-android33 -ffreestanding -fPIE -O2 -Wall -Wextra -Werror \
+    -nostdlib -fuse-ld=lld -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 \
+    -Wl,-e,_start -pie "$tmp/start.S" "$here/direct-discovery-probe.c" \
+    "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" -o "$root/probe"
+PODISH_DIRECT_VULKAN_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
+    --rootfs "$root" -- /probe

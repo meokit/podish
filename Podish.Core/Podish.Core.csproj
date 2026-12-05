@@ -20,4 +20,23 @@
 
     </PropertyGroup>
 
+    <!-- The guest bridge is generated independently of the host/guest C toolchain. -->
+    <PropertyGroup>
+        <DefineConstants Condition="'$(IsBrowserWasm)' != 'true' And '$(FiberGuestAArch64)' == 'true'">$(DefineConstants);PODISH_NATIVE_VULKAN</DefineConstants>
+        <GraphicsBridgePython Condition="'$(GraphicsBridgePython)' == '' And $([MSBuild]::IsOsPlatform('Windows'))">python</GraphicsBridgePython>
+        <GraphicsBridgePython Condition="'$(GraphicsBridgePython)' == ''">python3</GraphicsBridgePython>
+    </PropertyGroup>
+    <Target Name="GenerateGraphicsBridge" BeforeTargets="AssignTargetPaths"
+            Condition="'$(IsBrowserWasm)' != 'true' And '$(FiberGuestAArch64)' == 'true' And '$(DesignTimeBuild)' != 'true'">
+        <PropertyGroup>
+            <_VulkanGuest>$(IntermediateOutputPath)graphics/libvulkan-podish.so</_VulkanGuest>
+            <_VulkanHost>$(IntermediateOutputPath)graphics/DirectVulkanOperation.g.cs</_VulkanHost>
+        </PropertyGroup>
+        <Exec Command="&quot;$(GraphicsBridgePython)&quot; &quot;$(MSBuildProjectDirectory)/../graphics/bridge/generate.py&quot; &quot;$(_VulkanGuest)&quot; --host &quot;$(_VulkanHost)&quot;"/>
+        <ItemGroup>
+            <EmbeddedResource Include="$(_VulkanGuest)" LogicalName="Podish.Graphics.libvulkan-podish.so"/>
+            <Compile Include="$(_VulkanHost)"/>
+            <FileWrites Include="$(_VulkanGuest);$(_VulkanHost)"/>
+        </ItemGroup>
+    </Target>
 </Project>

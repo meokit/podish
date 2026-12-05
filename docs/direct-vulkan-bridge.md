@@ -1,0 +1,239 @@
+# Generated native Vulkan bridge (experimental)
+
+This is an opt-in AArch64 guest resource/discovery prototype. It calls ordinary
+host Vulkan entry points, without translating them into Venus commands. It
+**is not** a complete Vulkan implementation, an Android hardware module, a
+Vulkan loader/ICD, or a rendering replacement for Venus.
+
+## Build and select
+
+On a native host build that includes AArch64 guests, `Podish.Core.csproj`
+runs `graphics/bridge/generate.py` at build time. It creates
+`libvulkan-podish.so` and matching C# operation constants in the intermediate
+directory, embeds the ELF as a managed assembly resource, and does not rewrite
+unchanged generated outputs. The generator requires only Python 3's standard
+library; override the executable with `-p:GraphicsBridgePython=/path/to/python3`.
+There is no guest compiler, assembler, linker, Android NDK, or bundled prebuilt
+guest ELF involved in this generation step. Podish's normal native host build
+requirements are unchanged.
+
+```sh
+dotnet build Podish.Cli -c Release
+export PODISH_DIRECT_VULKAN_LIBRARY=/absolute/path/to/host/libvulkan.so.1
+dotnet Podish.Cli/bin/Release/net12.0/Podish.Cli.dll run --rm \
+    --rootfs "$rootfs" -- /path/to/explicit-bridge-client
+```
+
+The host environment variable selects a trusted **host** library, not a guest
+file. For macOS testing, a native MoltenVK dylib or the
+`PodishKosmicKrisp.framework/PodishKosmicKrisp` binary produced by
+`scripts/apple/prepare-venus.sh` works. The adapter resolves either the public
+Vulkan loader resolver or the latter driver's ICD resolver. No host driver
+is downloaded or chosen by guest code.
+
+When enabled, Podish mounts the embedded ELF read-only at
+`/run/podish-vulkan-direct/libvulkan-podish.so` and registers
+`/dev/podish-vulkan-direct` (240:2). An AArch64 client explicitly loads it
+with `dlopen` and obtains `vkGetInstanceProcAddr` with `dlsym`, or links
+directly against its exported functions. Podish does not set
+`LD_LIBRARY_PATH`, replace Android's `libvulkan.so`/HAL, install an ICD
+manifest, or change the existing graphics HAL selection.
+
+Unset the host variable to disable it. When `--venus-renderer` is configured,
+the original Venus render node and `/dev/podish-vulkan` remain available;
+a host-library load/symbol failure in this opt-in bridge leaves that renderer
+available. There is no automatic per-Vulkan-call fallback, and existing
+Android applications should keep using Venus. The bridge and its resource
+are compiled out of browser and i386-only builds; WebGPU ANGLE continues
+using its current browser transport without a host Vulkan driver.
+
+## Wire ABI and ownership
+
+The [symbol inventory](../graphics/bridge/abi.py) describes each supported
+entry's opcode, AAPCS64 argument count, descriptor lifetime and resolver
+scope. The ELF writer emits PIC AArch64 instructions, a dynamic symbol
+table/SysV hash, RX and RW PT_LOAD segments aligned to 16 KiB, and a
+non-executable stack. It uses no dynamic imports or relocations. The
+two proc-address entry points return only the address of a matching
+**guest** function within the generated ELF.
+
+A call uses one synchronous Linux ioctl on a guest-owned file descriptor.
+The request `0xc0405056` uses a 64-byte little-endian frame:
+
+| Word | Input | Output |
+|---|---|---|
+| 0 | Operation | Signed Vulkan result |
+| 1–6 | Up to six integer-register arguments (including guest pointers); unused words zero | unchanged |
+| 7 | Guest descriptor selected by the thunk | unchanged |
+
+A nonzero syscall status maps to `VK_ERROR_INITIALIZATION_FAILED`; the
+native Vulkan result travels separately in word 0. Global discovery queries
+open and close a temporary descriptor. Instance creation opens a CLOEXEC
+descriptor; if creation succeeds, its lifetime is tied to the instance.
+All subsequent operations derive the descriptor from the low 32 bits of
+a bridge-owned opaque token and use one ioctl, with no open/close per call.
+Instance destruction closes that descriptor only after host-side success.
+
+The high bits of a token are a never-reused ID within the container.
+Tokens are not Vulkan driver pointers. The file description owns one
+instance, a stable physical-device enumeration, a table of logical devices
+and per-device buffer tables. The first ioctl binds the session to its
+guest process; inherited descriptors cannot dispatch from a different
+process. Close or container teardown destroys buffers, then devices, then
+the instance. Explicit instance destruction refuses to destroy an instance
+with live devices. Bounds are 32 live instances per container, 64 physical
+devices per instance, 256 queue families, 8 logical devices per instance,
+64 buffer objects per device, and 16 MiB per buffer object.
+
+The C# adapter snapshots the frame and reads guest structures through
+`CopyFromUser`, checking null/range limits, structure type, flags, counts,
+queue family/priority and relevant enum masks. It rejects pNext chains,
+allocation callbacks, layers, extensions, and unsupported enabled features.
+Every native object passed to a driver was obtained from the corresponding
+host call and resolved through the owning session and object type. Native
+input structs are reconstructed from checked scalars and host-owned pointers.
+Fixed-size outputs use zero-initialized, bounded host stack buffers and
+`CopyToUser`, never pass a guest virtual address as a host address, and
+creation failures roll back host handles where possible. Guest app/engine
+names are ignored, not dereferenced. There is no arbitrary host function
+address or unrestricted native symbol lookup on the wire.
+
+This prototype has no GPU command or memory-sharing interface: Vulkan
+structure data is copied through the existing synchronous guest-memory
+path. In particular it does not map driver-owned memory into a guest or
+accept a guest synchronization object. Do not advertise it to arbitrary
+applications as a supported driver.
+
+## Coverage
+
+The ELF exports the following 18 entry points:
+
+- Global: `vkGetInstanceProcAddr`, `vkEnumerateInstanceVersion` (reports
+  1.0), `vkEnumerateInstanceLayerProperties`,
+  `vkEnumerateInstanceExtensionProperties`, `vkCreateInstance`.
+  No layers or instance extensions are advertised.
+- Instance/physical device: `vkDestroyInstance`,
+  `vkEnumeratePhysicalDevices`, `vkGetPhysicalDeviceProperties`,
+  `vkGetPhysicalDeviceFeatures`, `vkGetPhysicalDeviceMemoryProperties`,
+  `vkGetPhysicalDeviceQueueFamilyProperties`,
+  `vkEnumerateDeviceExtensionProperties` (empty),
+  `vkCreateDevice` (one existing queue, no optional features/extensions).
+  Physical devices and query values come from the real driver; the reported
+  API version is capped at 1.0.
+- Device: `vkGetDeviceProcAddr`, `vkDestroyDevice`, `vkCreateBuffer`,
+  `vkGetBufferMemoryRequirements`, `vkDestroyBuffer`. Only ordinary
+  exclusive-sharing core Vulkan 1.0 buffers are supported, with no sparse
+  memory, allocator callback or extension chain.
+
+Unsupported procedure names resolve to NULL. The bridge cannot run a
+Vulkan 1.0-conformant application. In particular, memory allocation,
+binding/mapping, queues, command pools/buffers, images, shaders, pipeline
+and descriptor objects, submits, synchronization, Android native buffers,
+surface/swapchain/presentation, Vulkan extensions and HAL negotiation
+remain unimplemented.
+
+## ANGLE generation path
+
+The existing native IA-32 path uses `graphics/build-guest.sh` (Zig,
+`libEGL.so.1`, `libGLESv2.so.2`, `libgbm.so.1`), and the AArch64 Android
+WebGPU path uses `android/build-webgpu-guest.sh` (NDK,
+`libGLES_podish_webgpu.so` and gralloc). They share
+`graphics/guest/gles.generated.c` and the source ABI: 246 core GLES
+operations starting at 64; the native wire has 12 32-bit words, Android
+has 12 64-bit words. Browser WebGPU has a whitelist and pointer-marshalling
+layer in addition to that inventory.
+
+This change moves the common ordered GLES declarations and Vulkan inventory
+into `graphics/bridge/abi.py`. Both existing native GLES code generation
+and the browser ANGLE export generator now use the same parsing/order
+function. Generated GLES C, C# and WebGPU manifest outputs are unchanged
+at the baseline. Only the Vulkan guest library currently uses the
+compiler-free ELF emitter. The ANGLE C helpers (EGL configuration, TLS
+string cache, Android native-window/Wayland callbacks, GBM and gralloc)
+still require the current guest builds. They were intentionally not
+replaced by partial ABI-incompatible stubs.
+
+The next generation stage should express the GLES scalar, float-register
+and wide-integer mappings and guest-required return adapters in this same
+inventory, add ELF32/i386 emission, and move data validation/marshalling
+to the corresponding host implementations. Keep explicit guest-side
+native-window/Wayland operations that cannot be treated as host calls;
+verify those adapters and the existing exported symbols before replacing
+either legacy build or embedding its replacement. A later Vulkan stage
+must validate and implement memory ownership, mapping and queue submission
+before advertising any rendering path; Android HAL and presentation come
+after that. Use Venus for real applications until these gates pass.
+
+## Tests and acceptance
+
+Structural tests and ANGLE ABI regression:
+
+```sh
+python3 -m unittest discover -s graphics/bridge -p 'test_*.py' -v
+python3 graphics/generate.py --check
+python3 android/angle-webgpu/gles-exports.py \
+    graphics/guest/include/GLES3/gl3.h /tmp/gles-commands.mjs
+node graphics/bridge/test_angle_manifest.mjs /tmp/gles-commands.mjs
+python3 graphics/bridge/generate.py /tmp/libvulkan-podish.so
+llvm-readelf -h -l -d -s /tmp/libvulkan-podish.so
+```
+
+For a real Android linker and host-driver call (test-only Clang+LLD and
+Vulkan public headers needed; the bridge build itself does not need them):
+
+```sh
+tests/vulkan/run-direct-bridge.sh \
+    "$PWD/Podish.Cli/bin/Release/net12.0/Podish.Cli.dll" \
+    /path/to/extracted-android13-rootfs /path/to/host/vulkan/library \
+    /path/to/Vulkan-Headers/include
+```
+
+The script copies only the Bionic loader and runtime libraries into a
+temporary guest rootfs. Its probe uses the ordinary AAPCS64 Vulkan
+declarations (with compile-time struct layout checks), explicitly dlopens
+the embedded bridge, verifies global/instance/device proc scope, and
+creates real instance, logical device and buffer objects. It checks
+invalid create input, allocator and pNext rejection, queue family bounds,
+zero buffer size, wrong-kind tokens, cross-device token isolation,
+capacity/INCOMPLETE handling, stale tokens and cleanup.
+
+### 2026-12-05 acceptance on Apple M5 Max
+
+Base: `9bbf9dc0`. The root worktree's in-progress graphics/input changes
+were not applied. The native and browser builds reused the corresponding
+already-built baseline fibercpu libraries (managed code rebuilt in the
+independent worktree with `FiberishSkipNativeBuild=true`); these results
+are not a clean native-emulator recompilation test.
+
+| Test | Result |
+|---|---|
+| Python structural tests | 2/2 passed |
+| ELF repeat generation, PATH limited to Python; also MSBuild generation target with only Python + sh on PATH | Binary and generated C# identical; target exited 0 |
+| ELF inspection | ELF64 AArch64 ET_DYN, 18 exported functions, 16 KiB RX/RW PT_LOAD, SysV hash, no relocations or dependencies |
+| Native CLI Release managed build | Passed, 0 errors |
+| Android 13 Bionic linker + host MoltenVK | Passed, actual Apple M5 Max |
+| Android 13 Bionic linker + packaged KosmicKrisp ICD | Passed, actual Apple M5 Max |
+| Native IA-32 ANGLE ES3 | Existing ES3 guest regression passed with direct Vulkan enabled, VS Code Electron Metal ANGLE; C guest fixtures built for glibc 2.34 due to available rootfs |
+| Venus UAPI with direct Vulkan enabled | `podish-venus-uapi-ready` |
+| Venus UAPI with deliberately missing direct driver | `podish-venus-uapi-ready` |
+| Browser AArch64 WebAssembly Debug build (1.5m preset) | Passed through CoreCLR Wasm link; no direct host driver or embedded Vulkan resource |
+| Native and browser GLES code/manifest | Existing native generation check clean; WebGPU JS + native host exports byte-identical before/after refactoring |
+| Browser GLES generated table dispatch | Mock ANGLE scalar/float and staged pointer regression passed |
+
+Representative output:
+
+```text
+SHA256 3d3e19ab1969b9c59aa31e9d3562a3e3533537238a76c069078bd0743ae5c14c
+Apple M5 Max
+PASS: generated Vulkan instance/device/buffer bridge
+Apple M5 Max
+PASS: generated Vulkan instance/device/buffer bridge
+GLES 3.0 probe passed
+podish-venus-uapi-ready
+PASS: Wasm ANGLE generated manifest scalar/float and staged pointer dispatch
+```
+
+Both Bionic runs used the real Android 13 loader and host GPU driver, but
+not a full Android boot or the standard Android Vulkan HAL. No frame,
+GPU submission, Vulkan performance or full browser WebGPU rendering
+acceptance is claimed by these results.

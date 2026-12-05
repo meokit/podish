@@ -36,6 +36,14 @@ dotnet Podish.Cli/bin/Debug/net12.0/Podish.Cli.dll run --rm --rootfs "$rootfs" \
 
 The raw transport probe negotiates the ABI, creates a Venus context, verifies shared blob mappings, and waits for a renderer fence. It works with an AArch64 Linux build and an Android API 33 Bionic build of the same probe. An Android Vulkan loader probe also selected Apple M5 Max through the rebuilt HAL, cleared two 17 × 13 image layers on the GPU, waited on a Vulkan fence, and verified all 1,768 RGBA bytes. [Build and select the Android HAL](../android/README.md#opt-in-to-host-vulkan)
 
+### Experimental ordinary Vulkan bridge
+
+The [generated Vulkan discovery/resource bridge](direct-vulkan-bridge.md)
+provides an opt-in AArch64 shared library built without a guest cross
+compiler. It forwards a reviewed subset of Vulkan operations directly to a
+native host driver and has an Android 13 Bionic linker smoke test. It is
+not an Android Vulkan HAL or rendering driver; keep Venus for applications.
+
 ### Wayland presentation
 
 On macOS, `--wayland-server --venus-renderer` opens the Apple Vulkan compositor in the CLI window. Android's Podish gralloc allocates a linear Venus buffer with a PRIME descriptor. SurfaceFlinger renders the primary display into a client target. ReDroid's HWC2 service calls the Podish HWC1 bridge, which commits the target to Wayland as DMA-BUF. The host compositor waits for the acquire fence and samples the same allocation on the GPU. The HWC bridge signals Android's retire fence when Wayland releases that buffer. The startup profile uses one fixed display and supports packed RGBA, RGBX, and BGRA targets. [Build and launch the Wayland profile](../android/README.md#present-android-in-the-cli-window)

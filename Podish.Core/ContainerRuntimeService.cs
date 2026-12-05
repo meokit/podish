@@ -243,6 +243,9 @@ public sealed class ContainerRuntimeService
         var initProcessStarted = false;
         var startupPhase = "bootstrap";
         AngleDevice? gles = null;
+#if PODISH_NATIVE_VULKAN
+        DirectVulkanDevice? directVulkan = null;
+#endif
         try
         {
             var hasRootFileSystemFactory = request.RuntimeRootFileSystemFactory != null || request.RootFileSystemFactory != null;
@@ -441,6 +444,24 @@ public sealed class ContainerRuntimeService
                     request.CompositorTextures, _logger, request.AngleLibraryDirectory, request.GlesGuestLibraryDirectory,
                     venus, request.UseGuestKmsLibraries);
             }
+
+#if PODISH_NATIVE_VULKAN
+            // Explicit native-host opt-in; leave Venus and browser WebGPU selection unchanged.
+            if (!OperatingSystem.IsBrowser() &&
+                Environment.GetEnvironmentVariable(DirectVulkanDevice.LibraryEnvironment) is { Length: > 0 } directLibrary)
+            {
+                try
+                {
+                    directVulkan = new DirectVulkanDevice(directLibrary);
+                }
+                catch (Exception ex) when (venus != null &&
+                                           ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+                {
+                    _logger.LogWarning(ex, "Direct Vulkan unavailable; retaining configured Venus renderer.");
+                }
+                directVulkan?.Mount(runtime.Syscalls);
+            }
+#endif
 
             try
             {
@@ -727,6 +748,9 @@ public sealed class ContainerRuntimeService
             }
 
             gles?.Dispose();
+#if PODISH_NATIVE_VULKAN
+            directVulkan?.Dispose();
+#endif
 
             if (processExitHandler != null)
                 AppDomain.CurrentDomain.ProcessExit -= processExitHandler;

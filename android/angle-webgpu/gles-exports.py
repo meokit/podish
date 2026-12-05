@@ -4,6 +4,9 @@ from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "graphics"))
+from bridge.abi import GLES_FIRST, gles_declarations
+
 
 POINTER_CALLS = {
     "glBindAttribLocation", "glBufferData", "glBufferSubData", "glDeleteBuffers", "glDeleteFramebuffers",
@@ -18,11 +21,9 @@ POINTER_CALLS = {
 
 
 header, output = map(Path, sys.argv[1:])
-declarations = re.findall(r"^GL_APICALL (.+?)\s*GL_APIENTRY (gl\w+) \(([^\n]*)\);",
-                          header.read_text(), re.M)
-assert len(declarations) == 246
+declarations = gles_declarations(header)
 commands = {}
-for code, (result, name, arguments) in enumerate(declarations, 64):
+for code, (result, name, arguments) in enumerate(declarations, GLES_FIRST):
     arguments = [] if arguments == "void" else arguments.split(", ")
     scalar = all("*" not in arg and "GLsync" not in arg and "GLuint64" not in arg for arg in arguments)
     uniform_array = re.fullmatch(r"glUniform(?:[1-4][fiu]+|Matrix[2-4](?:x[2-4])?f)v", name)
