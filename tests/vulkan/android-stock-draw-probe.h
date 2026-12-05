@@ -72,10 +72,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
-    const int sampled = viewportMode == 6 || viewportMode == 7 || viewportMode == 8 || viewportMode == 9;
+    const int sampled =
+        viewportMode == 6 || viewportMode == 7 || viewportMode == 8 || viewportMode == 9 || viewportMode == 10;
     const int separate = viewportMode == 7;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
+    const int attachmentSample = viewportMode == 10;
     const int negativeViewport = viewportMode == 1 || viewportMode == 2;
     VkImageLayout depthLayout = viewportMode == 3 ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
                                                   : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
@@ -210,6 +212,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkDeviceMemory textureMemory = VK_NULL_HANDLE;
     VkImageView textureView = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
+    VkFramebuffer textureFrame = VK_NULL_HANDLE;
     const uint32_t texels[4] = {0xff0000ff, 0xff00ff00, 0xff00ffff, 0xffff00ff};
     if (sampled) {
         VkFormatProperties fp;
@@ -225,6 +228,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                 .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        if (attachmentSample)
+            ti.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if (mipmapped) {
             ti.extent.width = ti.extent.height = 16;
             ti.mipLevels = 4;
@@ -262,6 +267,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             tv.subresourceRange.baseArrayLayer = 15;
         }
         CHECK(vkCreateImageView(device, &tv, NULL, &textureView) == VK_SUCCESS);
+        if (attachmentSample) {
+            VkFramebufferCreateInfo tf = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                          .renderPass = pass,
+                                          .attachmentCount = 1,
+                                          .pAttachments = &textureView,
+                                          .width = 2,
+                                          .height = 2,
+                                          .layers = 1};
+            CHECK(vkCreateFramebuffer(device, &tf, NULL, &textureFrame) == VK_SUCCESS);
+        }
 
         VkBuffer upload;
         VkDeviceMemory uploadMemory;
@@ -714,6 +729,36 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        if (attachmentSample) {
+            // A real earlier attachment scope writes the texture. It must
+            // become shader-readable before a later, distinct scope samples.
+            VkImageMemoryBarrier tb = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                       .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                       .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                       .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                                       .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .image = texture,
+                                       .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &tb);
+            VkClearValue tc = {.color = {.float32 = {1, 0, 1, 1}}};
+            VkRenderPassBeginInfo tr = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                        .renderPass = pass,
+                                        .framebuffer = textureFrame,
+                                        .renderArea = {.extent = {2, 2}},
+                                        .clearValueCount = 1,
+                                        .pClearValues = &tc};
+            vkCmdBeginRenderPass(cmd, &tr, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdEndRenderPass(cmd);
+            tb.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            tb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            tb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            tb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &tb);
+        }
         if (mixed) {
             const VkPipelineStageFlags depthStage =
                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -842,7 +887,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                         CHECK(error >= -1.1f && error <= 1.1f);
                     }
                 } else
-                    CHECK(pixels[i] == texels[quadrant]);
+                    CHECK(pixels[i] == (attachmentSample ? 0xffff00ffu : texels[quadrant]));
                 counts[quadrant]++;
                 red++;
             }
@@ -874,6 +919,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkDestroyDescriptorPool(device, descriptorPool, NULL);
         vkDestroyDescriptorSetLayout(device, setLayout, NULL);
         vkDestroySampler(device, sampler, NULL);
+        if (textureFrame)
+            vkDestroyFramebuffer(device, textureFrame, NULL);
         vkDestroyImageView(device, textureView, NULL);
         vkDestroyImage(device, texture, NULL);
         vkFreeMemory(device, textureMemory, NULL);
@@ -904,6 +951,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (attachmentSample)
+        line("PASS: native color attachment clear -> shader-read barrier -> separate render scope samples 288 magenta "
+             "pixels");
     else if (mipmapped)
         line("PASS: native 4 mips x 16 layers, deferred whole-range clear, distinct subresource "
              "transfer/copy/blit/sync2/readback and level3 layer15 sample");

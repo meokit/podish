@@ -484,3 +484,12 @@ owned texture verify 2×2 and expanded 4×4 pixels. The selected source
 cell returns to shader layout and its view is actually sampled,
 checking 288 correct pixels and 736 background pixels. No resource,
 memory, command quota or PGR1 layout is enlarged.
+
+A further actual graphics regression uploads an ordinary sampleable
+color-attachment image, transitions it from shader-read to attachment
+layout, clears it magenta in a render pass, ends that scope, and
+transitions it back to shader-read. A different framebuffer in the
+same native command samples the earlier attachment, verifying 288
+magenta pixels and 736 blue background pixels. This tests the valid
+attachment-to-sampling dependency without permitting simultaneous
+attachment feedback.
