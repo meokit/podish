@@ -635,7 +635,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> color = stackalloc byte[16]; color.Clear();
         if (clearCount != 0) Read(task, U64(b, 56), color);
         if (!pass.ColorLoad && !ColorValue(color)) return Poison(c);
-        var use = UseImage(c, image, view.ParentA, pass.ColorInitial);
+        var use = UseImage(d, c, image, view.ParentA, pass.ColorInitial);
         if (use == null || use.Rendered || pass.ColorLoad && !use.Defined) return Poison(c);
         use.Rendered = true; use.Layout = ColorLayout;
         if (pass.HasDepth)
@@ -643,7 +643,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!GetGraphics(d, frame.ParentC, GraphicsKind.View, out var depthView) ||
                 !d.Images.TryGetValue(depthView.ParentA, out var depthImage) || depthImage.MemoryToken == 0)
                 return Poison(c);
-            var depthUse = UseImage(c, depthImage, depthView.ParentA, DepthLayout);
+            var depthUse = UseImage(d, c, depthImage, depthView.ParentA, DepthLayout);
             if (depthUse == null || !depthUse.Defined || !depthUse.DepthReady || depthUse.Rendered) return Poison(c);
             depthUse.Rendered = true;
             UseGraphics(c, frame.ParentC);

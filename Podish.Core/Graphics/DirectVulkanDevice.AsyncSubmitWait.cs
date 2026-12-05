@@ -70,8 +70,9 @@ internal sealed partial class DirectVulkanDevice
 
     private static void NotifyDeferredWaits(Device d)
     {
-        foreach (var pending in d.DeferredWaits.ToArray())
+        for (int i = d.DeferredWaits.Count - 1; i >= 0; i--)
         {
+            var pending = d.DeferredWaits[i];
             int result = TimelineRemainingMs(pending.Started, pending.TimeoutNs) == 0
                 ? Timeout : PollDeferredWait(d, pending.Fences, pending.All);
             if (result != NotReady) pending.CompleteLocked(result);
@@ -80,7 +81,7 @@ internal sealed partial class DirectVulkanDevice
 
     private static void CancelDeferredWaits(Device d, int result)
     {
-        foreach (var wait in d.DeferredWaits.ToArray()) wait.CompleteLocked(result);
+        while (d.DeferredWaits.Count != 0) d.DeferredWaits[^1].CompleteLocked(result);
     }
 
     private bool TryPrepareDeferredWait(Session s, FiberTask task, ReadOnlySpan<ulong> f, bool allowPending,

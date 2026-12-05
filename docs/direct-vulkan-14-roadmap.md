@@ -502,10 +502,11 @@ image acquisition epoch, mapped staging, query/event and readback state
 remain shared. Actual queue completion precedes notification; the
 resuming guest caller reacquires the owner gate after coherent readback.
 
-**Future GPU queue waits, first asynchronous slice.** The separate
+**Future GPU queue waits, asynchronous transfer slice.** The separate
 [retirement contract](direct-vulkan-async-retirement.md) now admits bounded
 FIFO timeline-only legacy/Submit2 submissions with commandless or unmapped
-buffer-transfer work. The actual native fence drives retirement; future waits
+owned buffer/image transfer work, per-resource pending references, and
+projected image layout/definition. The actual native fence drives retirement; future waits
 remain in the managed queue until the real native counter satisfies them.
 General mixed binary, graphics, mapped staging, and independent queue streams
 are not yet supported asynchronously. The guest still reports restricted

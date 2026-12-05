@@ -68,16 +68,20 @@ internal sealed partial class DirectVulkanDevice
 
     private static void CancelTimelineWaits(Device device, int result, ulong token = 0)
     {
-        foreach (var pending in device.TimelineWaits.ToArray())
-            if (token == 0 || pending.Tokens.Contains(token))
-                pending.CompleteLocked(result);
+        for (int i = device.TimelineWaits.Count - 1; i >= 0; i--)
+        {
+            var pending = device.TimelineWaits[i];
+            if (token == 0 || pending.Tokens.Contains(token)) pending.CompleteLocked(result);
+        }
     }
 
     private static void ExpireTimelineWaits(Device device)
     {
-        foreach (var pending in device.TimelineWaits.ToArray())
-            if (TimelineRemainingMs(pending.Started, pending.TimeoutNs) == 0)
-                pending.CompleteLocked(Timeout);
+        for (int i = device.TimelineWaits.Count - 1; i >= 0; i--)
+        {
+            var pending = device.TimelineWaits[i];
+            if (TimelineRemainingMs(pending.Started, pending.TimeoutNs) == 0) pending.CompleteLocked(Timeout);
+        }
     }
 
     // Called only after a real native host signal or completed native
@@ -85,8 +89,9 @@ internal sealed partial class DirectVulkanDevice
     // cannot turn earlier actual completion into a timeout.
     private static void NotifyTimelineWaits(Device device)
     {
-        foreach (var pending in device.TimelineWaits.ToArray())
+        for (int i = device.TimelineWaits.Count - 1; i >= 0; i--)
         {
+            var pending = device.TimelineWaits[i];
             if (TimelineRemainingMs(pending.Started, pending.TimeoutNs) == 0)
             {
                 pending.CompleteLocked(Timeout);

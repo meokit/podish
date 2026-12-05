@@ -82,8 +82,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!ReadPromotedInput(task, address, DirectVulkanStruct.DependencyInfo, info) || U32(info, 16) != 0)
             return Poison(c);
         uint mc = U32(info, 20), bc = U32(info, 32), ic = U32(info, 48);
-        if (mc > MaxSyncBatch || bc > MaxSyncBatch || ic > 1 ||
-            d.ExtensionQueueBusy && ic != 0) return Poison(c);
+        if (mc > MaxSyncBatch || bc > MaxSyncBatch || ic > 1) return Poison(c);
         for (int i = 0; i < mc; i++)
         {
             var b = memories.Slice(i * 48, 48);
@@ -139,7 +138,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 !LayoutStage2(U64(b, 16), U64(b, 24), ss, sa) ||
                 !LayoutStage2(U64(b, 32), U64(b, 40), ds, da) ||
                 (image.Usage & (su | du)) != (su | du)) return Poison(c);
-            use = UseImage(c, image, U64(b, 64), old);
+            use = UseImage(d, c, image, U64(b, 64), old);
             if (use == null) return Poison(c);
             Put64(b, 64, image.Handle);
         }

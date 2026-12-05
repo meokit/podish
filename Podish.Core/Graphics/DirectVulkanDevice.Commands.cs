@@ -339,10 +339,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.Lost || d.Pending) return DeviceLost;
         if (command.State == CommandState.Pending) return InitializationFailed;
         var op = (DirectVulkanOperation)f[0];
-        if (op is not (DirectVulkanOperation.BeginCommandBuffer or DirectVulkanOperation.EndCommandBuffer or
-            DirectVulkanOperation.ResetCommandBuffer or DirectVulkanOperation.CmdFillBuffer or
-            DirectVulkanOperation.CmdCopyBuffer or DirectVulkanOperation.CmdCopyBuffer2 or DirectVulkanOperation.CmdUpdateBuffer or
-            DirectVulkanOperation.CmdPipelineBarrier or DirectVulkanOperation.CmdPipelineBarrier2))
+        if (!AsyncCommandOperationAllowed(f[0]))
             command.DeferredTransferOnly = false;
         // Secondary profile is a genuine inherited render pass draw,
         // intentionally excluding resource/descriptor/compute/event/query

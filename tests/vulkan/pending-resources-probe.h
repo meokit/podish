@@ -95,6 +95,12 @@ static int pending_resources_probe(void* loader, VkPhysicalDevice physical, VkDe
     VkDeviceMemory scratchMemory;
     CHECK(vkAllocateMemory(device, &mi, NULL, &scratchMemory) == VK_SUCCESS);
     CHECK(vkBindBufferMemory(device, scratch, scratchMemory, 0) == VK_SUCCESS);
+    // Barrier-only object, not referenced by any transfer range.
+    VkBuffer barrierOnly;
+    VkDeviceMemory barrierOnlyMemory;
+    CHECK(vkCreateBuffer(device, &bi, NULL, &barrierOnly) == VK_SUCCESS);
+    CHECK(vkAllocateMemory(device, &mi, NULL, &barrierOnlyMemory) == VK_SUCCESS);
+    CHECK(vkBindBufferMemory(device, barrierOnly, barrierOnlyMemory, 0) == VK_SUCCESS);
     void* mapped = NULL;
     CHECK(vkMapMemory(device, scratchMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
     vkUnmapMemory(device, scratchMemory);
@@ -124,8 +130,10 @@ static int pending_resources_probe(void* loader, VkPhysicalDevice physical, VkDe
                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                     .buffer = scratch,
                                     .size = VK_WHOLE_SIZE};
-    vkCmdPipelineBarrier(second, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &legacy,
-                         0, NULL);
+    VkBufferMemoryBarrier bothBarriers[2] = {legacy, legacy};
+    bothBarriers[1].buffer = barrierOnly;
+    vkCmdPipelineBarrier(second, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 2,
+                         bothBarriers, 0, NULL);
     uint32_t firstWord = 0x31415926;
     vkCmdUpdateBuffer(second, scratch, 0, sizeof(firstWord), &firstWord);
     VkBufferMemoryBarrier2 b2 = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
@@ -157,6 +165,7 @@ static int pending_resources_probe(void* loader, VkPhysicalDevice physical, VkDe
     CHECK(vkResetCommandPool(device, otherPool, 0) != VK_SUCCESS);
     mapped = NULL;
     CHECK(vkMapMemory(device, scratchMemory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS);
+    CHECK(vkMapMemory(device, barrierOnlyMemory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS);
 #endif
     VkSemaphoreSignalInfo signalInfo = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = timeline, .value = 1};
@@ -195,6 +204,11 @@ static int pending_resources_probe(void* loader, VkPhysicalDevice physical, VkDe
     vkUnmapMemory(device, allocations[1]);
     CHECK(vkResetCommandPool(device, otherPool, 0) == VK_SUCCESS);
     vkDestroyCommandPool(device, otherPool, NULL);
+    mapped = NULL;
+    CHECK(vkMapMemory(device, barrierOnlyMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
+    vkUnmapMemory(device, barrierOnlyMemory);
+    vkDestroyBuffer(device, barrierOnly, NULL);
+    vkFreeMemory(device, barrierOnlyMemory, NULL);
     vkDestroyBuffer(device, scratch, NULL);
     vkFreeMemory(device, scratchMemory, NULL);
     vkDestroyFence(device, fences[1], NULL);

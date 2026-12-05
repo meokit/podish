@@ -1,4 +1,4 @@
-# Direct Vulkan asynchronous retirement (first slice)
+# Direct Vulkan asynchronous retirement
 
 The restricted guest Vulkan profile currently exposes one native queue. It is
 not a Vulkan 1.4 conformance claim. All ordinary ready submissions have historically
@@ -29,20 +29,20 @@ owner gate would prevent the host signal itself.
 * Native dispatch uses a real fence (private fence if the guest did not supply
   one); completion means actual fence success, not submit return or a timer.
   Never call a blocking native idle/wait on a future dependency.
-* First admission domain: timeline-only commandless or simple unmapped buffer
-  transfer command buffers. Snapshot validated stage masks and typed resource
-  identities; never retain guest pointers. Freeze resource-changing operations
-  while this domain has queued work (including mapping, reset, destroy,
-  recording and unrelated resource creation). Admission requires no active
-  staging mapping or imported PGR1 image anywhere on that device, so deferred
-  owner close never performs guest VMA or shared image epoch cleanup from
-  its native timer thread. Max 16 submissions per
-  device; max 8 typed waits/signals per submission. Command buffers become
-  Pending at admission and may not be reused until native fence retirement.
-  An explicit guest fence is reserved for the same interval. Ordinary
-  ready submissions on an otherwise idle device retain the previous path. Graphics, imported-image epochs, mapped staging, binary
-  semaphore projections and independent queues require a separate retirement
-  policy before admission.
+* Current admission domain: timeline-only commandless or ordinary owned
+  buffer/image transfer command buffers, including supported legacy/Sync2
+  barriers. Snapshot validated ranges, typed stage/handle identities and
+  projected image state; never retain guest pointers. Reservation is per
+  referenced buffer/image/allocation, command/pool, and sync object; map and
+  management of unrelated allocations may proceed. Max 16 submissions per
+  device; max 8 typed waits/signals per submission. Pending commands are
+  immutable. An explicit guest fence is reserved until native retirement.
+  Referenced allocations must be unmapped; admission still excludes any
+  imported PGR1 image on that device. Ordinary ready submissions on an
+  otherwise idle device retain the synchronous path. Graphics, shader,
+  descriptor, event/query, imported-image epochs, referenced mapped staging,
+  binary semaphore projections and independent queues remain outside this
+  async domain.
 * Fence/idle waits suspend the guest scheduler outside the owner gate. Task
   cancellation cancels only the waiter, not accepted GPU work. Owner close
   discards not-yet-dispatched work; submitted native work must retire before
@@ -50,16 +50,16 @@ owner gate would prevent the host signal itself.
   retains the device, session, instance and driver until the actual fence
   retires (or quarantines if completion is unprovable). The explicit
   DestroyDevice API requires idle, as before. A bounded native-only one-shot
-  timer, allocated before admission, polls the actual fence every millisecond
+  timer, allocated before admission, polls the actual fence every millisecond (16ms after close)
   only while submitted work is outstanding. Timer generation and the owner
   gate prevent stale callbacks from touching retired objects. No polling
   timer runs for an unsatisfied future dependency; host signal pumps it.
   Zero timeout returns timeout while reserved; wait-any/all applies to
   already-signaled or reserved fences (unsignaled unrelated fences are not
   supported in this restricted pending-wait domain).
-* The eventual broader design replaces the conservative device freeze with
-  per-resource pending references, projected layout/query/event/binary state,
-  staging leases, and epoch retirement tied to GPU completion.
+* Further expansion requires projected query/event/binary state, staging
+  leases and epoch retirement tied to GPU completion before graphics/compute
+  or mixed binary work is admitted.
 
 ## Next capability gates
 
@@ -90,19 +90,14 @@ version.
 * Native SMP: four concurrent independent token/HAL device and GPU lifetimes;
   stock SMP loader; actual lower native API ceiling 1.1 KHR negotiation.
   Actual HAL descriptor close cancels not-dispatched future work and wakes
-  both timeline and queue-idle waits. A close with genuinely still-running
-  native work is protected by the retained-session timer path; a deterministic
-  long-running native fence close test remains outstanding.
+  both timeline and queue-idle waits. Real in-flight native close is tested
+  separately below.
 * Native Core 2518 passed, 1 skipped; Wayland 49 passed; generator 10/10.
   Native/SMP CLI built. Existing HAL full draw/compute/event/query/transfer
   and the stock PGR1 Sync2 three-frame compositor/reacquire regression passed.
 
 This is a restricted async domain, not arbitrary Vulkan command-buffer
-submission. In particular, waiting a completed fence while other FIFO work is
-pending does not release the conservative device-wide mutation freeze. Next
-stage: per-resource pending references and projected state at admission,
-then graphics/staging/epoch and binary/multiple queue domains. No guest
-version or extension additions in this batch.
+submission. No guest version or extension additions in this batch.
 
 ### Owner close with actually running GPU work
 
@@ -155,3 +150,38 @@ teardown to the timer.
 
 Imported images, graphics/compute/descriptor state and binary projected
 semaphores retain their prior conservative async boundary.
+
+
+### Projected ordinary image transfer
+
+A queued command records each whole-image initial and final layout and defined
+state. Recording consults the last admitted FIFO state (or the last actually
+retired state if no such entry). Admission checks that each non-UNDEFINED
+initial layout and definition still agrees with that projection. An UNDEFINED
+initial layout discards contents as before. Immutable image snapshots retain
+the typed image and allocation identity; at native fence success their final
+state becomes actual state, before waking guest waiters. Cancellation of
+unsubmitted work drops only its projections; no state is falsely committed.
+The current profile has single whole-image subresources, so no per-mip/layer
+projection is implied. Commands recorded for an as-yet unadmitted predecessor
+may still be rejected by the deliberate recording-time layout restriction.
+
+The real probe records two separate future submissions: first transitions
+and clears an optimal image red, second (recorded while the first is still
+unsubmitted) transitions its projected DST layout to SRC, copies to a
+new unrelated image, transitions and copies into a buffer. A stale recording
+with an older initial layout is rejected before native dispatch. Actual
+first fence retires while second remains NOT_READY; after the second host
+signal native GPU readback verifies 1024 red pixels. A later ordinary ready
+submission transitions the now-actual layout, clears green and verifies
+1024 green pixels. All existing Copy2 buffer/image upload/copy/blit and 4x
+MSAA resolve2 tests also run through the actual future native admission
+path, verifying the complete currently implemented promoted transfer group.
+
+The timer teardown audit removes allocating pending-wait list snapshots
+and reserves session-retirement capacity before submission. Close takes a
+bounded stack snapshot of device tokens; retirement callbacks use the
+retained opaque device token. Pending resource scans do not allocate
+closures on ordinary synchronous API calls. Native/SMP token and HAL,
+stock SMP, actual host API ceiling 1.1 KHR, old graphics/data plane and
+stock three-frame PGR1 Sync2 Wayland release/retire/reacquire all passed.

@@ -498,7 +498,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             (toPresent ? (uint)f[2] != stage || (uint)f[3] != 0x2000 || U32(b, 16) != access || U32(b, 20) != 0 :
                 (uint)f[2] != TopStage || (uint)f[3] != stage || U32(b, 16) != 0 || U32(b, 20) != access))
             return Poison(c);
-        var use = UseImage(c, image, token, old);
+        var use = UseImage(d, c, image, token, old);
         if (use == null || toPresent && !use.Defined) return Poison(c);
         // Guest PRESENT is represented by the stable layout of our own
         // optimal image: color attachment or transfer destination.

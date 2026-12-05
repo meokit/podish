@@ -171,7 +171,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.DestroyImage:
                 if (f[3] != 0) return InitializationFailed;
                 if (f[2] == 0) return Success;
-                if (ReferencedByGraphics(d, f[2]) || !d.Images.Remove(f[2], out var removed)) return InitializationFailed;
+                if (PendingImage(d, f[2]) || ReferencedByGraphics(d, f[2]) || !d.Images.Remove(f[2], out var removed)) return InitializationFailed;
                 foreach (var command in d.Commands.Values)
                     foreach (var use in command.UsedImages)
                         if (use.Token == f[2]) command.State = CommandState.Invalid;
@@ -200,7 +200,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (allocator != 0 || d.Images.Count >= MaxImages) return InitializationFailed;
         Span<byte> b = stackalloc byte[88];
         Read(task, address, b);
-        if (U64(b, 8) != 0) return CreateNativeBufferImage(s, d, task, b, output);
+        if (U64(b, 8) != 0)
+            return d.ExtensionQueueBusy ? FeatureNotPresent : CreateNativeBufferImage(s, d, task, b, output);
         uint width = U32(b, 28), height = U32(b, 32), samples = U32(b, 48), format = U32(b, 24), usage = U32(b, 56), tiling = U32(b, 52);
         if (!Header(b, 14) || U32(b, 16) != 0 || U32(b, 20) != Image2D || format is not (Rgba8 or DepthStencil) ||
             width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(b, 36) != 1 ||
@@ -270,7 +271,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Images use exclusive allocation to avoid bufferImageGranularity
         // aliasing and raw tiled CPU access.
         image = null!; memory = null!;
-        if (offset != 0 || !d.Images.TryGetValue(token, out image!) || image.Bound ||
+        if (offset != 0 || PendingMemory(d, memoryToken) || !d.Images.TryGetValue(token, out image!) || image.Bound ||
             !d.Allocations.TryGetValue(memoryToken, out memory!) || memory.Map != null ||
             (image.Requirements.TypeBits & (1u << (int)memory.Type)) == 0 || image.Requirements.Size > memory.Size)
             return false;
@@ -315,7 +316,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static bool CanImageRecord(Device d, CommandBuffer c) => CanRecord(d, c) && c.ImageOperations < MaxTransfers;
 
-    private static ImageUse? UseImage(CommandBuffer command, Image image, ulong token, uint layout)
+    private static ImageUse? UseImage(Device d, CommandBuffer command, Image image, ulong token, uint layout)
     {
         if (image.Imported is { Acquired: false }) return null;
         foreach (var use in command.UsedImages)
@@ -324,8 +325,9 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (layout == Undefined) return null;
                 return use.Layout == layout ? use : null;
             }
-        if (layout != Undefined && image.Layout != layout) return null;
-        var created = new ImageUse(token, layout, layout != Undefined && image.Defined, image.Imported?.Epoch ?? 0);
+        var projected = ProjectImage(d, image, token);
+        if (layout != Undefined && projected.Layout != layout) return null;
+        var created = new ImageUse(token, layout, layout != Undefined && projected.Defined, image.Imported?.Epoch ?? 0);
         command.UsedImages.Add(created);
         return created;
     }
@@ -409,7 +411,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int ImageBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
-        if (d.ExtensionQueueBusy || !CanImageRecord(d, c) || (uint)f[4] != 0 || (uint)f[5] != 0 || (uint)f[8] != 0 || (uint)f[10] != 1)
+        if (!CanImageRecord(d, c) || (uint)f[4] != 0 || (uint)f[5] != 0 || (uint)f[8] != 0 || (uint)f[10] != 1)
             return Poison(c);
         Span<byte> b = stackalloc byte[72];
         Read(task, f[11], b);
@@ -423,7 +425,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily || !d.Images.TryGetValue(token, out var image) || !image.Bound || !WholeRange(b[48..], image.Aspect) ||
             (image.Usage & (srcUsage | dstUsage)) != (srcUsage | dstUsage) ||
             ((old is ColorLayout or ShaderReadLayout or DepthLayout || next is ColorLayout or ShaderReadLayout or DepthLayout) && (d.QueueFlags & 1) == 0)) return Poison(c);
-        var use = UseImage(c, image, token, old);
+        var use = UseImage(d, c, image, token, old);
         if (use == null) return Poison(c);
         b.Clear(); Put32(b, 0, 45); Put32(b, 16, srcAccess); Put32(b, 20, dstAccess);
         Put32(b, 24, old); Put32(b, 28, next); Put32(b, 32, IgnoredFamily); Put32(b, 36, IgnoredFamily);
@@ -449,7 +451,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> value = stackalloc byte[8], range = stackalloc byte[20];
         Read(task, f[4], value); Read(task, f[6], range);
         if (!DepthStencilValue(value, 6) || !WholeRange(range, 6)) return Poison(c);
-        var use = UseImage(c, image, f[2], TransferDstLayout);
+        var use = UseImage(d, c, image, f[2], TransferDstLayout);
         if (use == null) return Poison(c);
         ImageRange(range, 6);
         fixed (byte* clr = value, sub = range)
@@ -468,7 +470,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> color = stackalloc byte[16]; Span<byte> range = stackalloc byte[20];
         Read(task, f[4], color); Read(task, f[6], range);
         if (!ColorValue(color) || !WholeColorRange(range)) return Poison(c);
-        var use = UseImage(c, image, f[2], TransferDstLayout);
+        var use = UseImage(d, c, image, f[2], TransferDstLayout);
         if (use == null) return Poison(c);
         ColorRange(range);
         fixed (byte* clr = color, sub = range)
@@ -496,7 +498,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong offset = U64(b, 0), length = (ulong)image.Width * image.Height * 4;
         if (image.Samples != 1 || !WholeBufferImageRegion(b, image) ||
             !TryResourceRange(d, f[4], offset, length, TransferDestination, out var buffer, out var write)) return Poison(c);
-        var use = UseImage(c, image, f[2], TransferSrcLayout);
+        var use = UseImage(d, c, image, f[2], TransferSrcLayout);
         if (use == null || !use.Defined) return Poison(c);
         fixed (byte* ptr = b)
             ((delegate* unmanaged<nint, ulong, uint, ulong, uint, void*, void>)d.CopyImageToBuffer)
@@ -531,7 +533,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (image.Samples != 1 || !WholeBufferImageRegion(b, image) ||
             !TryResourceRange(d, f[2], U64(b, 0), (ulong)image.Width * image.Height * 4,
                 TransferSource, out var buffer, out var read)) return Poison(c);
-        var use = UseImage(c, image, f[3], TransferDstLayout);
+        var use = UseImage(d, c, image, f[3], TransferDstLayout);
         if (use == null) return Poison(c);
         fixed (byte* ptr = b)
             ((delegate* unmanaged<nint, ulong, ulong, uint, uint, void*, void>)d.CopyBufferToImage)
@@ -571,8 +573,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (src.Width != dst.Width || src.Height != dst.Height || !ColorLayers(b) ||
             !ZeroOffset(b[16..]) || !ColorLayers(b[28..]) || !ZeroOffset(b[44..]) ||
             !FullExtent(b[56..], src)) return Poison(c);
-        var source = UseImage(c, src, f[2], TransferSrcLayout);
-        var destination = UseImage(c, dst, f[4], TransferDstLayout);
+        var source = UseImage(d, c, src, f[2], TransferSrcLayout);
+        var destination = UseImage(d, c, dst, f[4], TransferDstLayout);
         if (source == null || !source.Defined || destination == null) return Poison(c);
         fixed (byte* ptr = b)
         {
@@ -608,8 +610,8 @@ internal sealed unsafe partial class DirectVulkanDevice
 
         if (!ColorLayers(b) || !ZeroOffset(b[16..]) || !ColorLayers(b[28..]) ||
             !ZeroOffset(b[44..]) || !FullExtent(b[56..], src)) return Poison(c);
-        var source = UseImage(c, src, f[2], TransferSrcLayout);
-        var destination = UseImage(c, dst, f[4], TransferDstLayout);
+        var source = UseImage(d, c, src, f[2], TransferSrcLayout);
+        var destination = UseImage(d, c, dst, f[4], TransferDstLayout);
         if (source == null || !source.Defined || destination == null) return Poison(c);
         fixed (byte* ptr = b)
             ((delegate* unmanaged<nint, ulong, uint, ulong, uint, uint, void*, void>)d.ResolveImage)

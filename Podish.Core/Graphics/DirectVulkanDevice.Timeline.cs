@@ -21,7 +21,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal nint GetSemaphoreCounterValue, SignalSemaphore, WaitSemaphores;
         internal ulong MaxTimelineDifference;
         internal bool TimelineEnabled => WaitSemaphores != 0;
-        internal readonly HashSet<PendingTimelineWait> TimelineWaits = [];
+        internal readonly List<PendingTimelineWait> TimelineWaits = [];
     }
 
     private TimelineCapability QueryNativeTimeline(nint instance, uint instanceApi, nint physical, uint physicalApi)

@@ -8,11 +8,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxDeferredSubmits = 16;
     private sealed record DeferredSubmit(CommandBuffer? Command, ulong Fence,
         ulong[] WaitTokens, ulong[] WaitValues, ulong[] WaitStages,
-        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources)
+        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources, DeferredImageUse[] Images)
     {
         internal ulong NativeFence;
         internal bool Submitted;
     }
+
+    private readonly record struct DeferredImageUse(ulong Token, ulong MemoryToken, Image Image, uint Layout, bool Defined);
 
     private sealed partial class Device
     {
@@ -20,6 +22,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal System.Threading.Timer? RetirementTimer;
         internal bool DeferredClosing;
         internal Session? DeferredCloseSession;
+        internal ulong DeferredCloseToken;
         internal long RetirementGeneration;
         internal bool DeferredUnknown;
         internal bool ExtensionQueueBusy => DeferredSubmits.Count != 0;
@@ -34,7 +37,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         DirectVulkanOperation.GetSemaphoreCounterValue or DirectVulkanOperation.SignalSemaphore or
         DirectVulkanOperation.WaitSemaphores or DirectVulkanOperation.GetFenceStatus or
         DirectVulkanOperation.WaitForFences or DirectVulkanOperation.DeviceWaitIdle or
-        DirectVulkanOperation.GetDeviceQueue or DirectVulkanOperation.CreateBuffer or
+        DirectVulkanOperation.GetDeviceQueue or DirectVulkanOperation.CreateImage or
+        DirectVulkanOperation.DestroyImage or DirectVulkanOperation.GetImageMemoryRequirements or
+        DirectVulkanOperation.GetImageMemoryRequirements2 or DirectVulkanOperation.GetImageSparseMemoryRequirements or
+        DirectVulkanOperation.GetImageSparseMemoryRequirements2 or DirectVulkanOperation.GetImageSubresourceLayout or
+        DirectVulkanOperation.BindImageMemory or DirectVulkanOperation.BindImageMemory2 or DirectVulkanOperation.CreateBuffer or
         DirectVulkanOperation.DestroyBuffer or DirectVulkanOperation.GetBufferMemoryRequirements or
         DirectVulkanOperation.GetBufferMemoryRequirements2 or DirectVulkanOperation.AllocateMemory or
         DirectVulkanOperation.FreeMemory or DirectVulkanOperation.BindBufferMemory or
@@ -52,7 +59,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer or
         DirectVulkanOperation.CmdFillBuffer or DirectVulkanOperation.CmdUpdateBuffer or
         DirectVulkanOperation.CmdCopyBuffer or DirectVulkanOperation.CmdCopyBuffer2 or
-        DirectVulkanOperation.CmdPipelineBarrier or DirectVulkanOperation.CmdPipelineBarrier2;
+        DirectVulkanOperation.CmdPipelineBarrier or DirectVulkanOperation.CmdPipelineBarrier2 or
+        DirectVulkanOperation.CmdClearColorImage or DirectVulkanOperation.CmdClearDepthStencilImage or
+        DirectVulkanOperation.CmdCopyImageToBuffer or DirectVulkanOperation.CmdCopyBufferToImage or
+        DirectVulkanOperation.CmdCopyImage or DirectVulkanOperation.CmdBlitImage or DirectVulkanOperation.CmdResolveImage or
+        DirectVulkanOperation.CmdCopyImageToBuffer2 or DirectVulkanOperation.CmdCopyBufferToImage2 or
+        DirectVulkanOperation.CmdCopyImage2 or DirectVulkanOperation.CmdBlitImage2 or DirectVulkanOperation.CmdResolveImage2;
 
     private static int RejectDeferredCommand(CommandBuffer command)
     {
@@ -66,29 +78,100 @@ internal sealed unsafe partial class DirectVulkanDevice
     // Pending refs are immutable snapshots of validated native recording
     // identities. All accesses occur under the existing owner gate; FIFO
     // length and command ranges are bounded, so no refcount can underflow.
-    private static bool PendingBuffer(Device d, ulong token) =>
-        d.DeferredSubmits.Any(item => item.Resources.Any(range => range.BufferToken == token));
-    private static bool PendingMemory(Device d, ulong token) =>
-        d.DeferredSubmits.Any(item => item.Resources.Any(range => range.MemoryToken == token));
-    private static bool PendingPool(Device d, ulong token) =>
-        d.DeferredSubmits.Any(item => item.Command?.PoolToken == token);
-    private static bool PendingSync(Device d, ulong token) =>
-        d.DeferredSubmits.Any(item => item.Fence == token ||
-            item.WaitTokens.Contains(token) || item.SignalTokens.Contains(token));
-    private static bool PendingFenceWait(Device d, ulong token) =>
-        d.DeferredWaits.Any(wait => wait.Fences.Contains(token));
+    private static bool PendingBuffer(Device d, ulong token)
+    {
+        foreach (var item in d.DeferredSubmits)
+            foreach (var range in item.Resources)
+                if (range.BufferToken == token) return true;
+        return false;
+    }
+
+    private static bool PendingMemory(Device d, ulong token)
+    {
+        foreach (var item in d.DeferredSubmits)
+        {
+            foreach (var range in item.Resources)
+                if (range.MemoryToken == token) return true;
+            foreach (var use in item.Images)
+                if (use.MemoryToken == token) return true;
+        }
+        return false;
+    }
+
+    private static bool PendingImage(Device d, ulong token)
+    {
+        foreach (var item in d.DeferredSubmits)
+            foreach (var use in item.Images)
+                if (use.Token == token) return true;
+        return false;
+    }
+
+    private static (uint Layout, bool Defined) ProjectImage(Device d, Image image, ulong token)
+    {
+        uint layout = image.Layout;
+        bool defined = image.Defined;
+        // Project only admitted work. Retired entries have already
+        // committed actual state to the image; subsequent snapshots are
+        // replayed in FIFO order, including commands not yet dispatched.
+        foreach (var item in d.DeferredSubmits)
+            foreach (var use in item.Images)
+                if (use.Token == token)
+                {
+                    layout = use.Layout;
+                    defined = use.Defined;
+                }
+        return (layout, defined);
+    }
+
+    private static DeferredImageUse[] DeferredImages(Device d, CommandBuffer? command)
+    {
+        if (command == null) return [];
+        var result = new DeferredImageUse[command.UsedImages.Count];
+        for (int i = 0; i < result.Length; i++)
+        {
+            var use = command.UsedImages[i];
+            var image = d.Images[use.Token];
+            result[i] = new(use.Token, image.MemoryToken, image, use.Layout, use.Defined);
+        }
+        return result;
+    }
+    private static bool PendingPool(Device d, ulong token)
+    {
+        foreach (var item in d.DeferredSubmits)
+            if (item.Command?.PoolToken == token) return true;
+        return false;
+    }
+
+    private static bool PendingSync(Device d, ulong token)
+    {
+        foreach (var item in d.DeferredSubmits)
+            if (item.Fence == token || Array.IndexOf(item.WaitTokens, token) >= 0 ||
+                Array.IndexOf(item.SignalTokens, token) >= 0) return true;
+        return false;
+    }
+
+    private static bool PendingFenceWait(Device d, ulong token)
+    {
+        foreach (var wait in d.DeferredWaits)
+            if (Array.IndexOf(wait.Fences, token) >= 0) return true;
+        return false;
+    }
 
     private static ResourceRange[] DeferredResources(CommandBuffer? command)
     {
         if (command == null) return [];
-        var refs = new List<ResourceRange>(command.Transfers.Count * 2 + command.BarrierRanges.Count);
+        int count = command.BarrierRanges.Count;
+        foreach (var transfer in command.Transfers)
+            count += (transfer.Read != null ? 1 : 0) + (transfer.Write != null ? 1 : 0);
+        var refs = new ResourceRange[count];
+        int i = 0;
         foreach (var transfer in command.Transfers)
         {
-            if (transfer.Read is { } read) refs.Add(read);
-            if (transfer.Write is { } write) refs.Add(write);
+            if (transfer.Read is { } read) refs[i++] = read;
+            if (transfer.Write is { } write) refs[i++] = write;
         }
-        refs.AddRange(command.BarrierRanges);
-        return refs.ToArray();
+        command.BarrierRanges.CopyTo(refs, i);
+        return refs;
     }
 
     private static bool AsyncQueueOperationAllowed(ulong operation) =>
@@ -112,11 +195,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool ValidDeferredCommand(Device d, CommandBuffer? c)
     {
         if (c == null) return true;
-        // No guest mapping, image, shader, query, event or secondary
-        // state can be retained by the first asynchronous transfer domain.
+        // Only ordinary owned transfers and their barriers, without
+        // guest mapping, imported backing, shader, query, event or
+        // secondary state. Image layouts are projected at admission.
         if (!c.DeferredTransferOnly || c.Level != 0 || c.State != CommandState.Executable || c.NativeRecording ||
             c.ExecutedSecondary != null || c.QueryActions.Count != 0 || c.EventActions.Count != 0 ||
-            c.UsedImages.Count != 0 || c.UsedGraphics.Count != 0 ||
+            c.UsedGraphics.Count != 0 ||
             c.UsedDescriptorSets.Count != 0 || c.ShaderReads.Count != 0 || c.ComputeCount != 0 ||
             c.Indices != null || c.Indirect != null ||
             c.UsedBoundBuffers.Any(token => !c.BarrierRanges.Any(range => range.BufferToken == token)))
@@ -129,6 +213,15 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         foreach (var range in c.BarrierRanges)
             if (!ValidResource(d, range) || d.Allocations[range.MemoryToken].Map != null) return false;
+        foreach (var use in c.UsedImages)
+        {
+            if (!d.Images.TryGetValue(use.Token, out var image) || image.Imported != null ||
+                !d.Allocations.TryGetValue(image.MemoryToken, out var memory) || memory.Map != null ||
+                use.Rendered) return false;
+            var projected = ProjectImage(d, image, use.Token);
+            if (use.InitialLayout != Undefined &&
+                (use.InitialLayout != projected.Layout || use.InitialDefined != projected.Defined)) return false;
+        }
         return true;
     }
 
@@ -159,7 +252,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var item in d.DeferredSubmits)
             if (fence != 0 && item.Fence == fence) return InitializationFailed;
         var record = new DeferredSubmit(command, fence, waitTokens.ToArray(), waitValues.ToArray(), waitStages.ToArray(),
-            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(command));
+            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(command), DeferredImages(d, command));
         // Allocate the retirement capability before admitting native work.
         // A timer allocation failure cannot strand an already-submitted
         // native command. Future-only queues keep this timer disarmed.
@@ -296,6 +389,12 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             if (item.Fence == 0) DestroyNativeSync(d, SyncKind.Fence, item.NativeFence);
             d.DeferredSubmits.Dequeue();
+            if (status == Success)
+                foreach (var use in item.Images)
+                {
+                    use.Image.Layout = use.Layout;
+                    use.Image.Defined = use.Defined;
+                }
             if (item.Command != null)
                 item.Command.State = item.Command.OneTime || status != Success ? CommandState.Invalid : CommandState.Executable;
             NotifyTimelineWaits(d);
@@ -305,7 +404,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.DeferredCloseSession is { } session && (!d.ExtensionQueueBusy || d.DeferredUnknown))
         {
             d.DeferredCloseSession = null;
-            FinishDeferredClose(session, d);
+            FinishDeferredClose(session, d.DeferredCloseToken, d);
         }
     }
 }

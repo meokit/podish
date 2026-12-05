@@ -34,7 +34,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private uint _nextToken = 1;
     private int _liveInstances;
     private bool _disposed, _retainLibrary;
-    private readonly HashSet<Session> _deferredCloseSessions = [];
+    private readonly HashSet<Session> _deferredCloseSessions = new(MaxInstances);
 
     internal DirectVulkanDevice(string path, ILogger logger, bool nativeBufferBackingAvailable = false)
     {
@@ -268,8 +268,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private void CloseLocked(Session session)
     {
         if (!_sessions.Remove(session) || session.Instance == 0) return;
-        foreach (var (token, device) in session.Devices.ToArray())
+        Span<ulong> deviceTokens = stackalloc ulong[MaxDevices];
+        int count = 0;
+        foreach (ulong token in session.Devices.Keys) deviceTokens[count++] = token;
+        foreach (ulong token in deviceTokens[..count])
         {
+            var device = session.Devices[token];
             device.DeferredClosing = true;
             CancelNativeAcquires(device);
             CancelTimelineWaits(device, InitializationFailed);
@@ -294,6 +298,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                     catch (Exception ex) { _logger.LogWarning(ex, "Direct Vulkan closing unrelated staging mapping"); }
                 }
                 device.DeferredCloseSession = session;
+                device.DeferredCloseToken = token;
                 _deferredCloseSessions.Add(session);
                 // PumpDeferred has just observed the actual native fence
                 // as VK_NOT_READY under this same lifetime gate.
@@ -321,11 +326,10 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         _liveInstances--;
     }
 
-    private void FinishDeferredClose(Session session, Device device)
+    private void FinishDeferredClose(Session session, ulong token, Device device)
     {
         if (CloseDevice(device))
         {
-            ulong token = session.Devices.First(pair => ReferenceEquals(pair.Value, device)).Key;
             session.Devices.Remove(token);
             _logger.LogInformation("Direct Vulkan deferred native device retired and destroyed (device {DeviceToken})", token);
         }

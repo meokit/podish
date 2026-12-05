@@ -4,6 +4,7 @@
 #include "android-stock-draw-probe.h"
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
+#include "pending-images-probe.h"
 #include "pending-resources-probe.h"
 #include "sync2-probe.h"
 #include "timeline-probe.h"
@@ -58,6 +59,9 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     EXT(vkCmdBlitImage2KHR);
     EXT(vkCmdResolveImage2KHR);
     EXT(vkCmdPipelineBarrier2KHR);
+    EXT(vkSignalSemaphoreKHR);
+    LOAD(vkCreateSemaphore);
+    LOAD(vkDestroySemaphore);
     EXT(vkGetDescriptorSetLayoutSupportKHR);
     LOAD(vkCreateDescriptorSetLayout);
     LOAD(vkDestroyDescriptorSetLayout);
@@ -359,7 +363,31 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
                          NULL);
     CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+#ifdef PODISH_VK_STOCK_PROMOTED
+    // Exercise the entire existing promoted transfer domain through future
+    // native admission, not only the short buffer/image projection probes.
+    VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                    .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
+    VkSemaphore transferTimeline;
+    CHECK(vkCreateSemaphore(device, &si, NULL, &transferTimeline) == VK_SUCCESS);
+    uint64_t transferWait = 1;
+    VkTimelineSemaphoreSubmitInfo timelineInfo = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                                                  .waitSemaphoreValueCount = 1,
+                                                  .pWaitSemaphoreValues = &transferWait};
+    VkPipelineStageFlags transferStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    submit.pNext = &timelineInfo;
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &transferTimeline;
+    submit.pWaitDstStageMask = &transferStage;
+#endif
     CHECK(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
+#ifdef PODISH_VK_STOCK_PROMOTED
+    CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 0) == VK_TIMEOUT);
+    VkSemaphoreSignalInfo transferSignal = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = transferTimeline, .value = transferWait};
+    CHECK(vkSignalSemaphoreKHR(device, &transferSignal) == VK_SUCCESS);
+#endif
     CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
     void* map = NULL;
@@ -383,7 +411,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
 #ifdef PODISH_VK_STOCK_PROMOTED
     VkMemoryUnmapInfo unmapInfo = {.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO, .memory = memory[1]};
     CHECK(vkUnmapMemory2KHR(device, &unmapInfo) == VK_SUCCESS);
-    line("PASS: actual copy_commands2 buffer/image upload/copy/blit/readback");
+    line("PASS: actual deferred copy_commands2 buffer/image upload/copy/blit/readback");
     vkFreeCommandBuffers(device, pool, 1, &cmd);
     CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
     CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
@@ -431,8 +459,12 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     readImage.dstBuffer = buffers[1];
     vkCmdCopyImageToBuffer2KHR(cmd, &readImage);
     CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+    transferWait = 2;
     CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
+    transferSignal.value = transferWait;
+    CHECK(vkSignalSemaphoreKHR(device, &transferSignal) == VK_SUCCESS);
     CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    vkDestroySemaphore(device, transferTimeline, NULL);
     CHECK(vkMapMemory2KHR(device, &mapInfo, &map) == VK_SUCCESS && map);
     if (!(flags[1] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
         VkMappedMemoryRange range = {
@@ -442,7 +474,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     for (unsigned i = 0; i < Bytes / 4; ++i)
         CHECK(((const uint32_t*)map)[i] == 0xff00ff00u);
     CHECK(vkUnmapMemory2KHR(device, &unmapInfo) == VK_SUCCESS);
-    line("PASS: actual 4x MSAA resolve2 green pixels");
+    line("PASS: actual deferred 4x MSAA resolve2 green pixels");
 #ifdef PODISH_VK_DIRECT_PROMOTED
     vkFreeCommandBuffers(device, pool, 1, &cmd);
     CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
@@ -471,6 +503,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(sync2_probe(loader, device, queue, pool, buffers, memory[1], flags[1]) == 0);
     CHECK(timeline_probe(loader, device, queue, pool, buffers, memory[1], flags[1]) == 0);
     CHECK(pending_resources_probe(loader, physical, device, queue, pool, buffers, memory, flags) == 0);
+    CHECK(pending_images_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1]) == 0);
 #endif
     vkDestroyCommandPool(device, pool, NULL);
     for (unsigned i = 0; i < 2; ++i) {
