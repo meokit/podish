@@ -14,6 +14,8 @@
 		A00000000000000000000035 /* Sources/Podish/DesktopRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000025 /* Sources/Podish/DesktopRootView.swift */; };
 		A0000000000000000000003D /* Sources/Podish/PodishLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000002E /* Sources/Podish/PodishLog.swift */; };
 		A0000000000000000000003E /* PodishApp/Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000002F /* PodishApp/Assets.xcassets */; };
+		A00000000000000000000061 /* Sources/Podish/AndroidDevicePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000051 /* Sources/Podish/AndroidDevicePreview.swift */; };
+		A00000000000000000000062 /* Sources/Podish/AndroidDeviceContract.generated.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000052 /* Sources/Podish/AndroidDeviceContract.generated.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -27,6 +29,8 @@
 		A0000000000000000000002D /* PodishApp/MacInfo.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PodishApp/MacInfo.plist; sourceTree = SOURCE_ROOT; };
 		A0000000000000000000002E /* Sources/Podish/PodishLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/Podish/PodishLog.swift; sourceTree = SOURCE_ROOT; };
 		A0000000000000000000002F /* PodishApp/Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = PodishApp/Assets.xcassets; sourceTree = SOURCE_ROOT; };
+		A00000000000000000000051 /* Sources/Podish/AndroidDevicePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/Podish/AndroidDevicePreview.swift; sourceTree = SOURCE_ROOT; };
+		A00000000000000000000052 /* Sources/Podish/AndroidDeviceContract.generated.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/Podish/AndroidDeviceContract.generated.swift; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -56,6 +60,8 @@
 				A00000000000000000000023 /* Sources/Podish/PodishDesktopSession.swift */,
 				A00000000000000000000024 /* Sources/Podish/MetalDesktopView.swift */,
 				A00000000000000000000025 /* Sources/Podish/DesktopRootView.swift */,
+				A00000000000000000000052 /* Sources/Podish/AndroidDeviceContract.generated.swift */,
+				A00000000000000000000051 /* Sources/Podish/AndroidDevicePreview.swift */,
 				A0000000000000000000002E /* Sources/Podish/PodishLog.swift */,
 				A0000000000000000000002C /* PodishApp/Info.plist */,
 				A0000000000000000000002D /* PodishApp/MacInfo.plist */,
@@ -165,6 +171,8 @@
 				A00000000000000000000033 /* Sources/Podish/PodishDesktopSession.swift in Sources */,
 				A00000000000000000000034 /* Sources/Podish/MetalDesktopView.swift in Sources */,
 				A00000000000000000000035 /* Sources/Podish/DesktopRootView.swift in Sources */,
+				A00000000000000000000062 /* Sources/Podish/AndroidDeviceContract.generated.swift in Sources */,
+				A00000000000000000000061 /* Sources/Podish/AndroidDevicePreview.swift in Sources */,
 				A0000000000000000000003D /* Sources/Podish/PodishLog.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

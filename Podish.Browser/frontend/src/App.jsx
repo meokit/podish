@@ -491,6 +491,9 @@ export default function App() {
                         </span>
                     )}
                     <StatusBadge status={status} networkActive={networkActive}/>
+                    <a href="?devices=android" className="import-link text-sm font-medium underline underline-offset-4 transition">
+                        Android devices
+                    </a>
                     <button
                         type="button"
                         onClick={openImportTab}

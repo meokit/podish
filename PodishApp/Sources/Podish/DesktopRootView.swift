@@ -4,6 +4,7 @@ struct DesktopRootView: View {
     @ObservedObject var session: PodishDesktopSession
     @State private var toolbarExpanded = false
     @State private var showResetConfirm = false
+    @State private var showAndroidPreview = false
 
     var body: some View {
         ZStack {
@@ -24,6 +25,15 @@ struct DesktopRootView: View {
             #endif
         }
         .background(Color(red: 0.046, green: 0.056, blue: 0.089))
+        .sheet(isPresented: $showAndroidPreview) {
+            AndroidDevicePreview()
+                #if os(macOS)
+                .frame(minWidth: 700, minHeight: 580)
+                #endif
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .podishShowAndroidPreview)) { _ in
+            showAndroidPreview = true
+        }
         .confirmationDialog(
             "Reset Debian user overlay?",
             isPresented: $showResetConfirm,
@@ -140,6 +150,9 @@ struct DesktopRootView: View {
                             helperButton(icon: "control", label: "Ctrl", active: session.ctrlSticky) {
                                 session.ctrlSticky.toggle()
                             }
+                            helperButton(icon: "rectangle.inset.filled", label: "Android") {
+                                showAndroidPreview = true
+                            }
                             helperButton(icon: "arrow.counterclockwise", label: "Reset") {
                                 showResetConfirm = true
                             }
@@ -213,4 +226,8 @@ struct DesktopRootView: View {
         }
     }
     #endif
+}
+
+extension Notification.Name {
+    static let podishShowAndroidPreview = Notification.Name("podish.showAndroidDevicePreview")
 }
