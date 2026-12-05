@@ -29,7 +29,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private readonly HostGlLibrary _angle;
     private readonly FramebufferDevice? _fb;
     private readonly bool _linearWayland;
-    private bool LinearAndroid => _linearWayland && _angle.LinearAndroidFormat == 5;
+    private bool LinearAndroid => _linearWayland && _angle.LinearAndroidFormat == Pgr1Layout.Bgra8888;
     private readonly ILogger _logger;
     private readonly KmsEglOutput? _kms;
     private nint Config => _kms?.Config ?? _angle.Config;
@@ -312,7 +312,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             case EglOperation.CreateAndroidWindow when LinearAndroid && guest.Wide:
                 return CreateSurface(session, (int)a[0], (int)a[1], AndroidWindow);
             case EglOperation.BindAndroidBuffer when LinearAndroid && guest.Wide:
-                return AcquireAndroidBuffer(session, task, a);
+                return AcquireAndroidBuffer(session, task, a, guest);
             case EglOperation.PresentWaylandGpu: return PresentWaylandGpu(session, task, a[0], (int)a[1], a[2]);
             default: return -(int)Errno.ENOTTY;
         }

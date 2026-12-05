@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Test-only native window callbacks; real Bionic, GPU producer and HWC consumer.
 set -euo pipefail
-if [[ $# != 7 ]]; then
-    echo "Usage: $0 CLI_DLL ANDROID_ROOTFS NDK_CLANG MESA_SOURCE GLUE_DIR COMPOSITOR LOG" >&2
+if [[ $# != 8 ]]; then
+    echo "Usage: $0 CLI_DLL ANDROID_ROOTFS NDK_CLANG MESA_SOURCE GLUE_DIR COMPOSITOR LOG GRALLOC_HAL" >&2
     exit 2
 fi
-cli=$1; android=$2; cc=$3; mesa=$4; glue=$5/egl; compositor=$6; log=$7
+cli=$1; android=$2; cc=$3; mesa=$4; glue=$5/egl; compositor=$6; log=$7; gralloc=$8
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 root="$tmp/root"
 runtime=apex/com.android.runtime
-mkdir -p "$root/$runtime/bin" "$root/$runtime/lib64/bionic" "$root/system/bin" "$root/system/lib64" "$root/vendor/lib64/egl" "$root/run"
+mkdir -p "$root/$runtime/bin" "$root/$runtime/lib64/bionic" "$root/system/bin" "$root/system/lib64" "$root/vendor/lib64/egl" "$root/vendor/lib64/hw" "$root/run"
 cp "$android/$runtime/bin/linker64" "$root/$runtime/bin/"
 cp "$android/$runtime/lib64/bionic/"*.so "$root/$runtime/lib64/bionic/"
 ln -s "/$runtime/bin/linker64" "$root/system/bin/linker64"
@@ -20,6 +20,7 @@ for lib in libc libdl libm libdl_android; do
     ln -s "/$runtime/lib64/bionic/$lib.so" "$root/system/lib64/$lib.so"
 done
 cp "$android/system/lib64/liblog.so" "$android/system/lib64/libc++.so" "$root/system/lib64/"
+cp "$gralloc" "$root/vendor/lib64/hw/gralloc.podish.so"
 cp "$glue/libGLES_podish_host.so" "$root/vendor/lib64/egl/"
 touch "$root/vendor/lib64/egl/libGLES_podish_thunks.so"
 "$cc" -O2 -Wall -Wextra -Werror -DPODISH_VK_STOCK_PRESENT \

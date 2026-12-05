@@ -87,18 +87,15 @@ int pg_android_window_acquire(struct pg_android_window* window, uint32_t surface
             close(fence);
 
         if (window->linear_format) {
-            // PGR1 native_handle_t; the host validates the canonical layout
-            // and pins the exact typed open-file description.
+            // Forward only guest metadata and a handle address. The shared
+            // C# PGR1 parser snapshots it through the guest MMU.
             const native_handle_t* h = buffer ? buffer->handle : NULL;
             if (!buffer || buffer->common.magic != ANDROID_NATIVE_BUFFER_MAGIC || !h || h->version != sizeof(*h) ||
-                h->numFds != 1 || h->numInts != 8 || h->data[0] < 0 || h->data[1] != 0x50475231 ||
-                h->data[2] != buffer->width || h->data[3] != buffer->height || h->data[4] != window->linear_format ||
-                buffer->format != window->linear_format || h->data[5] != buffer->stride || h->data[5] <= 0 ||
-                (int64_t)h->data[5] * 4 != h->data[6] || h->data[7] != 0 || h->data[8] <= 0)
+                h->numFds != 1 || h->numInts != 8 || buffer->format != window->linear_format)
                 result = -EINVAL;
             else
-                result = pg_gl(PG_BIND_ANDROID_BUFFER, surface, h->data[0], h->data[2], h->data[3], h->data[6],
-                               h->data[4], h->data[8]);
+                result = pg_gl(PG_BIND_ANDROID_BUFFER, surface, pg_ptr(h), buffer->width, buffer->height,
+                               buffer->stride, buffer->format);
         } else {
             const int fd = pg_android_image_fd(buffer);
             result = fd < 0 ? fd : pg_gl(PG_BIND_ANDROID_BUFFER, surface, fd);

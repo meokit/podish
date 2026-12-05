@@ -1,12 +1,14 @@
 // Real Bionic generated EGL/GLES producer + the production HWC Wayland
-// consumer. The test supplies ANativeWindow callbacks and PGR1 allocations;
-// it does not pretend to be Android's actual BufferQueue or gralloc HAL.
+// consumer and actual backend-neutral gralloc HAL. The test supplies
+// ANativeWindow callbacks, not Android's actual BufferQueue.
 #include "wayland.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <hardware/gralloc.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -26,17 +28,9 @@
     } while (0)
 enum { WIDTH = 97, HEIGHT = 63, PITCH = 512, SLOTS = 3, FRAMES = 8 };
 enum { BGRA = 5, ARGB = 0x34325241 };
-struct allocation {
-    uint64_t size;
-    uint32_t flags;
-    int fd;
-};
-struct pgr1 {
-    int version, numFds, numInts, data[9];
-};
 struct slot {
     struct ANativeWindowBuffer buffer;
-    struct pgr1 handle;
+    native_handle_t* handle;
     int retire;
 };
 static struct slot slots[SLOTS];
@@ -100,15 +94,15 @@ static int dequeue(struct ANativeWindow* w, struct ANativeWindowBuffer** b, int*
     struct slot* s = &slots[next % SLOTS];
     ++next;
     if (fail_once == 1)
-        s->handle.data[6] -= 4;
+        s->handle->data[6] -= 4;
     if (fail_once == 2) {
-        s->handle.data[6] -= 4;
-        s->handle.data[5]--;
+        s->handle->data[6] -= 4;
+        s->handle->data[5]--;
         s->buffer.stride--;
     }
     if (fail_once == 3) {
-        original_fd = s->handle.data[0];
-        s->handle.data[0] = invalid_fd;
+        original_fd = s->handle->data[0];
+        s->handle->data[0] = invalid_fd;
     }
     *b = acquired = &s->buffer;
     *fence = s->retire;
@@ -123,9 +117,9 @@ static int cancel(struct ANativeWindow* w, struct ANativeWindowBuffer* b, int fe
     s->retire = fence;
     if (fail_once) {
         if (fail_once == 3)
-            s->handle.data[0] = original_fd;
-        s->handle.data[6] = PITCH;
-        s->handle.data[5] = s->buffer.stride = PITCH / 4;
+            s->handle->data[0] = original_fd;
+        s->handle->data[6] = PITCH;
+        s->handle->data[5] = s->buffer.stride = PITCH / 4;
         fail_once = 0;
     }
     ++canceled;
@@ -139,7 +133,7 @@ static int queue(struct ANativeWindow* w, struct ANativeWindowBuffer* b, int fen
     CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
     struct slot* s = find(b);
     CHECK(s->retire == -1);
-    s->retire = podish_wayland_present_dmabuf(s->handle.data[0], WIDTH, HEIGHT, PITCH, 0, ARGB, fence);
+    s->retire = podish_wayland_present_dmabuf(s->handle->data[0], WIDTH, HEIGHT, PITCH, 0, ARGB, fence);
     close(fence);
     CHECK(s->retire >= 0 && podish_wayland_test_roundtrip());
     ++queued;
@@ -162,22 +156,35 @@ int main(void) {
     uint32_t page = 0;
     CHECK(gpu >= 0 && ioctl(gpu, 0x8004b802u, &page) == 0 && page && !(page & (page - 1)));
     uint32_t size = (PITCH * HEIGHT + page - 1) & ~(page - 1);
+    CHECK(close(gpu) == 0);
+    CHECK(open("/dev/podish-vulkan-direct", O_RDWR) < 0 && !dlopen("libvulkan.so", RTLD_NOW));
+    void* gralloc = dlopen("/vendor/lib64/hw/gralloc.podish.so", RTLD_NOW);
+    CHECK(gralloc);
+    gralloc_module_t* module = dlsym(gralloc, "HMI");
+    alloc_device_t* allocator = NULL;
+    CHECK(module &&
+          module->common.methods->open(&module->common, GRALLOC_HARDWARE_GPU0, (hw_device_t**)&allocator) == 0 &&
+          allocator);
     for (int i = 0; i < SLOTS; ++i) {
-        struct allocation a = {size, 0, -1};
-        CHECK(ioctl(gpu, 0xc010b801u, &a) == 0 && a.fd >= 0);
+        buffer_handle_t h = NULL;
+        int stride = 0;
+        CHECK(!allocator->alloc(allocator, WIDTH, HEIGHT, BGRA, GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE, &h,
+                                &stride));
+        CHECK(h && h->version == sizeof(*h) && h->numFds == 1 && h->numInts == 8 && h->data[1] == 0x50475231 &&
+              h->data[2] == WIDTH && h->data[3] == HEIGHT && h->data[4] == BGRA && stride == PITCH / 4 &&
+              h->data[5] == stride && h->data[6] == PITCH && h->data[7] == 0 && h->data[8] == (int)size);
         struct slot* s = &slots[i];
         s->retire = -1;
-        s->handle = (struct pgr1){12, 1, 8, {a.fd, 0x50475231, WIDTH, HEIGHT, BGRA, PITCH / 4, PITCH, 0, (int)size}};
+        s->handle = (native_handle_t*)h; // malformed-metadata negative tests only
         s->buffer = (struct ANativeWindowBuffer){
             .common = {.magic = ANDROID_NATIVE_BUFFER_MAGIC, .version = sizeof(s->buffer)},
             .width = WIDTH,
             .height = HEIGHT,
-            .stride = PITCH / 4,
+            .stride = stride,
             .format = BGRA,
-            .handle = (const native_handle_t*)&s->handle,
+            .handle = h,
         };
     }
-    CHECK(close(gpu) == 0);
     for (int i = 0; i < 300 && !podish_wayland_ready(); ++i)
         usleep(10000);
     CHECK(podish_wayland_ready() && podish_wayland_has_dmabuf());
@@ -221,9 +228,12 @@ int main(void) {
     for (int i = 0; i < SLOTS; ++i) {
         if (slots[i].retire >= 0)
             close(slots[i].retire);
-        close(slots[i].handle.data[0]);
+        CHECK(!allocator->free(allocator, slots[i].handle));
     }
-    printf("PASS: real Bionic EGL ANativeWindow PGR1 producer, %d GPU frames, three reused slots, invalid layout/fd "
+    CHECK(!allocator->common.close(&allocator->common));
+    dlclose(gralloc);
+    printf("PASS: real no-Vulkan gralloc + Bionic EGL ANativeWindow PGR1 producer, %d GPU frames, three reused slots, "
+           "invalid layout/fd "
            "and cancel\n",
            queued);
     return 0;

@@ -14,29 +14,25 @@ internal sealed partial class AngleDevice
         acquisition?.File.Close();
     }
 
-    private int AcquireAndroidBuffer(Session session, FiberTask task, GlesArgs a)
+    private int AcquireAndroidBuffer(Session session, FiberTask task, GlesArgs a, GuestMemory guest)
     {
         if (!session.Surfaces.TryGetValue(a[0], out var surface) || surface.Kind != AndroidWindow || surface.Deleted)
             return -0x300D;
         if (surface.AndroidBuffer != null || surface.PendingPresent != null) return -0x3002;
-        uint width = a[2], height = a[3], pitch = a[4], format = a[5], size = a[6];
-        // PGR1: fixed 256-byte rows, zero offset and host-page allocation.
-        // No guest pointers or guest host-fd values reach the driver.
-        if (width is 0 or > 4096 || height is 0 or > 4096 ||
-            format != _angle.LinearAndroidFormat || pitch != ((width * 4 + 255) & ~255u))
+        Span<byte> handle = stackalloc byte[Pgr1Layout.NativeHandleSize];
+        guest.Read(a.Pointer(1), handle);
+        if (!Pgr1Layout.TryParse(handle, out var metadata) || metadata.Format != _angle.LinearAndroidFormat ||
+            metadata.Width != a[2] || metadata.Height != a[3] || metadata.PixelStride != a[4] || metadata.Format != a[5])
             return -0x300C;
-        ulong page = (uint)Environment.SystemPageSize;
-        if (size == 0 || size > 32u << 20 || size != (((ulong)pitch * height + page - 1) & ~(page - 1)))
-            return -0x300C;
-        var file = task.Process.Syscalls.PinFD((int)a[1], task);
+        var file = task.Process.Syscalls.PinFD(metadata.Fd, task);
         if (file == null) return -0x300C;
         try
         {
             if ((file.Flags & FileFlags.O_ACCMODE) != FileFlags.O_RDWR || !SharedGpuPrime.IsLinearPrimeFile(file) ||
-                file.OpenedInode?.Size != size) return -0x300C;
-            int resized = ResizeSurface(session, task, a[0], (int)width, (int)height);
+                file.OpenedInode?.Size != metadata.Size) return -0x300C;
+            int resized = ResizeSurface(session, task, a[0], (int)metadata.Width, (int)metadata.Height);
             if (resized < 0) return resized;
-            surface.AndroidBuffer = new AndroidAcquisition(file, pitch, DrmScanoutBuffer.Argb8888);
+            surface.AndroidBuffer = new AndroidAcquisition(file, metadata.Pitch, DrmScanoutBuffer.Argb8888);
             file = null;
             return 0;
         }

@@ -640,7 +640,7 @@ extensions. Those remain unadvertised in this profile.
 The guest-only ANativeWindow adapter invokes the actual guest callbacks,
 requests HW_RENDER/HW_TEXTURE and its negotiated format, dequeues and
 waits the real guest retire fence before binding. The host pins the
-typed PGR1 descriptor, checks the canonical 256-byte row pitch, zero
+typed PGR1 descriptor using the shared Pgr1Layout parser, checks the canonical 256-byte row pitch, zero
 offset, 4Bpp native visual, exact host-page allocation and bounds, and
 resizes the same native EGL pbuffer when needed. The swap shares the
 existing Wayland GPU import/write epoch/retirement implementation;
@@ -661,22 +661,24 @@ producer format support is implied by the shared PGR1 allocator's support.
 
 ```sh
 graphics/build-android-generated-glue.sh "$ndk" "$mesa_source" /tmp/a64-glue
+android/build-gralloc-hal.sh "$ndk" "$mesa_source" /tmp/pgr1-gralloc
 PODISH_HOST_GL_BACKEND=angle PODISH_ANGLE_DIR="$angle" \
   tests/gles/run-android-window.sh "$cli" "$android_root" "$ndk_clang" \
-    "$mesa_source" /tmp/a64-glue "$compositor" /tmp/angle-window.log
+    "$mesa_source" /tmp/a64-glue "$compositor" /tmp/angle-window.log /tmp/pgr1-gralloc/gralloc.podish.so
 PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" \
   PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY="$kosmickrisp" \
   tests/gles/run-android-window.sh "$cli" "$android_root" "$ndk_clang" \
-    "$mesa_source" /tmp/a64-glue "$compositor" /tmp/zink-window.log
+    "$mesa_source" /tmp/a64-glue "$compositor" /tmp/zink-window.log /tmp/pgr1-gralloc/gralloc.podish.so
 ```
 
-Test-only callbacks construct PGR1 handles via the real shared allocation
-ioctl (97x63, 512-byte pitch, 32768-byte size on M5 Max). The same
+Test-only callbacks use the real backend-neutral gralloc HAL to allocate
+PGR1 handles (97x63, 512-byte pitch, 32768-byte size on M5 Max). The fixture
+confirms there is no guest Vulkan device or loader. The same
 production HWC Wayland client submits those allocations and fences;
 the independent native GPU compositor consumes them. The fixture uses
 the real Bionic loader and embedded generated GLES core with an empty
-vendor placeholder. It is **not** stock Android BufferQueue or gralloc
-HAL, and does not prove SurfaceFlinger composing imported EGLImages.
+vendor placeholder. It is **not** stock Android BufferQueue and does not prove
+SurfaceFlinger composing imported EGLImages.
 
 | Gate | Apple M5 Max result |
 |---|---|
@@ -690,8 +692,8 @@ Logs: `/tmp/host-gl-{angle,zink}-android-{window,probe,headless}.log`,
 `/tmp/host-gl-android-regression-{angle,zink}/`,
 `/tmp/host-gl-android-browser-smoke.log`.
 
-Next: adopt the common PGR1 metadata parser from the independent
-gralloc/Vulkan migration, validate real allocator+BufferQueue, and
-implement a shared EGLImage consumer lifecycle. A producer must not
+After merging the common gralloc/Vulkan migration, both backends pass
+again with the real gralloc HAL and shared C# metadata parser. Next:
+validate stock BufferQueue and implement a shared EGLImage consumer lifecycle. A producer must not
 be blocked for the full lifetime of a cached Android EGLImage;
 reader admission and real GPU retirement must be per publication/use.
