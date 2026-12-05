@@ -41,12 +41,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         return true;
     }
 
-    private static bool ReadDedicatedAllocation(Device d, FiberTask task, ulong address, ulong size, uint type,
+    private static bool TranslateDedicatedAllocation(Device d, ulong size, uint type,
         Span<byte> native, out ulong token, out bool imageOnly)
     {
         token = 0; imageOnly = false;
-        if ((d.Extensions & GuestExtension.DedicatedAllocation) == 0 ||
-            !ReadPromotedInput(task, address, DirectVulkanStruct.MemoryDedicatedAllocateInfo, native)) return false;
+        if ((d.Extensions & GuestExtension.DedicatedAllocation) == 0) return false;
         ulong image = U64(native, 16), buffer = U64(native, 24);
         if (image != 0 && buffer != 0) return false;
         if (image == 0 && buffer == 0) return true; // chain has no dedicated resource

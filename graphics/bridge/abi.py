@@ -238,6 +238,9 @@ VULKAN_PROMOTED_POLICY = (
     ("vkDestroyDescriptorUpdateTemplateKHR", 179, 131072, "device"),
     ("vkUpdateDescriptorSetWithTemplateKHR", 180, 131072, "device"),
     ("vkEnumeratePhysicalDeviceGroupsKHR", 181, 262144, "instance"),
+    ("vkCmdSetDeviceMaskKHR", 182, 524288, "device"),
+    ("vkCmdDispatchBaseKHR", 183, 524288, "device"),
+    ("vkGetDeviceGroupPeerMemoryFeaturesKHR", 184, 524288, "device"),
 )
 VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_POLICY}
 
@@ -259,6 +262,12 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkDescriptorUpdateTemplateCreateInfo", 1000085000, 72),
     ("VkPhysicalDeviceGroupProperties", 1000070000, 288),
     ("VkDeviceGroupDeviceCreateInfo", 1000070001, 32),
+    ("VkMemoryAllocateFlagsInfo", 1000060000, 24),
+    ("VkDeviceGroupRenderPassBeginInfo", 1000060003, 32),
+    ("VkDeviceGroupCommandBufferBeginInfo", 1000060004, 24),
+    ("VkDeviceGroupSubmitInfo", 1000060005, 64),
+    ("VkBindBufferMemoryDeviceGroupInfo", 1000060013, 32),
+    ("VkBindImageMemoryDeviceGroupInfo", 1000060014, 48),
     ("VkBufferMemoryRequirementsInfo2", 1000146000, 24),
     ("VkImageMemoryRequirementsInfo2", 1000146001, 24),
     ("VkImageSparseMemoryRequirementsInfo2", 1000146002, 24),

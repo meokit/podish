@@ -124,7 +124,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         if (cc != 0) Read(task, U64(info, 72), MemoryMarshal.AsBytes(correlations));
         if (!ValidRenderPassViews(d, masks, offsets, correlations, out uint viewMask) ||
-            dc != 0 && !ValidateRenderPassDependency(dependency.Slice(16, 28), sc, viewMask))
+            dc != 0 && !ValidateRenderPassDependency(d, dependency.Slice(16, 28), sc, viewMask))
             return InitializationFailed;
         int validated = ValidateRenderPassAttachments(d, canonical, ac, sc, viewMask, out var metadata);
         if (validated != Success) return validated;

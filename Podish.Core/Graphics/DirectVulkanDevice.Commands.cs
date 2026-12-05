@@ -36,6 +36,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private struct CommandBeginInfo
     {
         [FieldOffset(0)] public uint SType;
+        [FieldOffset(8)] public void* Next;
         [FieldOffset(16)] public uint Flags;
         [FieldOffset(24)] public void* Inheritance;
     }
@@ -349,13 +350,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         // or state commands. No nested secondary or implicit inheritance.
         if (command.Level == 1 && op is not (DirectVulkanOperation.BeginCommandBuffer or
             DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer or
-            DirectVulkanOperation.CmdBindPipeline or DirectVulkanOperation.CmdDraw)) return Poison(command);
+            DirectVulkanOperation.CmdBindPipeline or DirectVulkanOperation.CmdDraw or DirectVulkanOperation.CmdSetDeviceMask)) return Poison(command);
         if (command.Level == 0 && command.ActiveFramebuffer != 0 && command.SubpassContents == 1 &&
             op is not (DirectVulkanOperation.CmdExecuteCommands or DirectVulkanOperation.CmdNextSubpass or DirectVulkanOperation.CmdNextSubpass2 or
             DirectVulkanOperation.CmdEndRenderPass or DirectVulkanOperation.CmdEndRenderPass2 or DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer))
             return Poison(command);
         switch (op)
         {
+            case DirectVulkanOperation.CmdSetDeviceMask:
+                return RecordDeviceMask(d, command, (uint)f[2]);
+            case DirectVulkanOperation.CmdDispatchBase:
+                return RecordDispatchBase(d, command, (uint)f[2], (uint)f[3], (uint)f[4],
+                    (uint)f[5], (uint)f[6], (uint)f[8]);
             case DirectVulkanOperation.BeginCommandBuffer:
                 int beginResult = Begin(d, command, task, f[2]);
                 if (beginResult == Success) command.DeferredTransferOnly = true;
@@ -422,7 +428,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> bytes = stackalloc byte[32], inheritance = stackalloc byte[56];
         Read(task, address, bytes);
         uint flags = U32(bytes, 16);
-        if (!Header(bytes, 42)) return InitializationFailed;
+        if (U32(bytes, 0) != 42) return InitializationFailed;
+        Span<byte> group = stackalloc byte[24];
+        bool explicitGroup = U64(bytes, 8) != 0;
+        if (explicitGroup && (!d.DeviceGroupEnabled ||
+            !ReadPromotedInput(task, U64(bytes, 8), DirectVulkanStruct.DeviceGroupCommandBufferBeginInfo, group) ||
+            U32(group, 16) != 1)) return InitializationFailed;
         ulong frameToken = 0, passToken = 0, viewToken = 0; uint subpass = 0;
         if (command.Level == 0)
         {
@@ -445,9 +456,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             Put32(inheritance, 24, subpass); Put64(inheritance, 32, frame.Handle);
         }
         int rc;
-        fixed (byte* ptr = inheritance)
+        fixed (byte* ptr = inheritance, g = group)
         {
-            var ci = new CommandBeginInfo { SType = 42, Flags = flags, Inheritance = command.Level == 1 ? ptr : null };
+            var ci = new CommandBeginInfo { SType = 42, Next = explicitGroup ? g : null, Flags = flags, Inheritance = command.Level == 1 ? ptr : null };
             rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(command.Handle, &ci);
         }
         // Native begin can implicitly reset the old executable secondary.
@@ -666,13 +677,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<ulong> waitTokens = stackalloc ulong[(int)waitCount], signalTokens = stackalloc ulong[(int)signalCount];
         Span<ulong> waitValues = stackalloc ulong[(int)waitCount], signalValues = stackalloc ulong[(int)signalCount];
         waitValues.Clear(); signalValues.Clear();
-        Span<byte> timeline = stackalloc byte[48]; timeline.Clear();
-        bool hasTimeline = U64(bytes, 8) != 0;
-        if (hasTimeline)
-        {
-            if (!d.TimelineEnabled || !ReadPromotedInput(task, U64(bytes, 8), DirectVulkanStruct.TimelineSemaphoreSubmitInfo, timeline))
-                return InitializationFailed;
-        }
+        Span<byte> timeline = stackalloc byte[48], group = stackalloc byte[64];
+        if (!ReadSubmitChain(d, task, U64(bytes, 8), waitCount, U32(bytes, 40), signalCount,
+            timeline, group, out bool hasTimeline, out bool hasGroup)) return InitializationFailed;
         int validation = ReadSubmitSemaphores(d, task, U64(bytes, 24), waitTokens,
             new Span<ulong>(waitHandles, (int)waitCount), waitValues, hasTimeline, U32(timeline, 16), U64(timeline, 24), true);
         if (validation != Success) return validation;
@@ -701,7 +708,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             Span<ulong> stages = stackalloc ulong[(int)waitCount];
             for (int i = 0; i < waitCount; i++) stages[i] = waitStages[i];
-            return AdmitDeferred(d, command, fence, waitTokens, waitValues, stages, signalTokens, signalValues, [], false);
+            return AdmitDeferred(d, command, fence, waitTokens, waitValues, stages, signalTokens, signalValues, [], false, hasGroup);
         }
         var submit = new SubmitInfo
         {
@@ -709,7 +716,10 @@ internal sealed unsafe partial class DirectVulkanDevice
             WaitCount = waitCount, WaitSemaphores = waitHandles, WaitStages = waitStages,
             SignalCount = signalCount, SignalSemaphores = signalHandles
         };
-        fixed (byte* extension = timeline)
+        uint* waitIndices = stackalloc uint[(int)waitCount], signalIndices = stackalloc uint[(int)signalCount];
+        new Span<uint>(waitIndices, (int)waitCount).Clear(); new Span<uint>(signalIndices, (int)signalCount).Clear();
+        uint commandMask = 1;
+        fixed (byte* extension = timeline, g = group)
         fixed (ulong* w = waitValues, sig = signalValues)
         {
             if (hasTimeline)
@@ -718,6 +728,11 @@ internal sealed unsafe partial class DirectVulkanDevice
                 PutPointer(timeline, 24, waitCount == 0 ? null : w);
                 PutPointer(timeline, 40, signalCount == 0 ? null : sig);
                 submit.Next = extension;
+            }
+            if (hasGroup)
+            {
+                NativeGroupSubmit(group, waitCount, submit.Count, signalCount, waitIndices, &commandMask, signalIndices, submit.Next);
+                submit.Next = g;
             }
             return SubmitCommand(d, task, command, nativeFence, waitTokens, signalTokens, &submit, false);
         }

@@ -657,3 +657,46 @@ descriptor template shader consumption).
 Device-group command/bind/submit/allocation flags, peer capabilities,
 DispatchBase and WSI group modes remain a separate device-extension
 slice. Do not advertise that device extension yet.
+
+### Singleton device-group device extension
+
+`VK_KHR_device_group` v4 now has genuine headless singleton semantics,
+with `VK_KHR_device_group_creation` enabled, native singleton identity
+validated, official shader validator present and native core 1.1 commands
+available. The Android native-buffer/WSI profile does **not** advertise
+this device extension, even when group creation is enabled: group present
+capabilities, surface rectangles, swapchain group modes and acquire2 are
+not implemented. The existing non-group PGR1 path remains unchanged.
+
+Actual native `vkCmdSetDeviceMask` accepts only mask 1; command-buffer
+begin and render-pass/dynamic rendering begin accept corresponding
+singleton pNext nodes, full reviewed render area only. `vkCmdDispatchBase`
+accepts one proven workgroup, including nonzero base up to actual native
+limits with the native DISPATCH_BASE pipeline flag. The validator permits
+the official SPV_KHR_device_group DeviceIndex builtin (singleton bound 0)
+and compute WorkgroupId in the existing bounded shader profile. Direct
+probe dispatches base (3,5,7) and verifies the native shader reads those
+IDs plus DeviceIndex=0. No CPU implementation.
+
+Memory flags and dedicated allocation chains can coexist. Group bind2
+device-index arrays are checked (one index 0 or implicit default; no
+split-instance images). Legacy submit supports group and timeline chains
+together, validating exact counts, wait/signal index 0 and command mask 1;
+immutable group semantics are retained in deferred submissions and actual
+native pNext is recreated at native submit. Submit2 already supports
+singleton index 0 and masks 0 or 1. Legacy and sync2 group dependency
+flags are validated and forwarded; reviewed subpass dependencies may
+also carry the group flag. Sparse binding remains disabled. No legal
+singleton peer query exists: local and remote indices must differ, yet
+only index 0 is valid. The standard peer symbol is present but invalid
+calls leave caller output untouched and do not enter the driver.
+See [Vulkan memory valid usage](https://docs.vulkan.org/spec/latest/chapters/memory.html)
+and [device group extension interactions](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_device_group.html).
+
+Real Bionic token, four concurrent Native SMP HAL, native effective 1.1
+and stock loader probes exercise group allocation/bind, render scopes,
+group timeline deferred retirement, native sync2 and nonzero dispatch
+base with actual GPU readback. Invalid group masks, device indices,
+submit counts, unflagged nonzero dispatch and shader without the enabled
+extension are rejected. Existing PGR1 profile validates group device
+extension absence and passes three-frame presentation.

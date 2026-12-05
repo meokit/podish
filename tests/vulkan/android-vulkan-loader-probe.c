@@ -121,7 +121,7 @@ int main(void) {
                              .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
-    const char* instanceExts[] = {"VK_KHR_surface", "VK_KHR_android_surface"
+    const char* instanceExts[] = {"VK_KHR_surface", "VK_KHR_android_surface", "VK_KHR_device_group_creation"
 #ifdef PODISH_VK_STOCK_SYNC2_PRESENT
                                   ,
                                   "VK_KHR_get_physical_device_properties2"
@@ -200,6 +200,7 @@ int main(void) {
     extern int strcmp(const char*, const char*);
     for (uint32_t i = 0; i < count; ++i) {
         CHECK(strcmp(exts[i].extensionName, "VK_ANDROID_native_buffer") != 0);
+        CHECK(strcmp(exts[i].extensionName, "VK_KHR_device_group") != 0);
         if (strcmp(exts[i].extensionName, "VK_KHR_swapchain") == 0) {
             CHECK(exts[i].specVersion == 68);
             hasSwapchain = 1;
@@ -240,8 +241,9 @@ int main(void) {
                                   "VK_KHR_depth_stencil_resolve",
                                   "VK_KHR_dynamic_rendering",
                                   "VK_KHR_dedicated_allocation",
-                                  "VK_KHR_descriptor_update_template"};
-    dci.enabledExtensionCount = 16;
+                                  "VK_KHR_descriptor_update_template",
+                                  "VK_KHR_device_group"};
+    dci.enabledExtensionCount = 17;
     dci.ppEnabledExtensionNames = promotedExts;
     VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = VK_TRUE};

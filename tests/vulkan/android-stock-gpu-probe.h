@@ -160,11 +160,17 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
         VkMemoryAllocateInfo ai = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = best};
 #ifdef PODISH_VK_STOCK_PROMOTED
-        VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-                                                   .buffer = buffers[i]};
+        VkMemoryAllocateFlagsInfo groupAlloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                                .flags = VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT,
+                                                .deviceMask = 1};
+        VkMemoryDedicatedAllocateInfo dedicated = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .pNext = &groupAlloc, .buffer = buffers[i]};
         ai.pNext = &dedicated;
 #ifdef PODISH_VK_DIRECT_PROMOTED
         VkDeviceMemory rejected = VK_NULL_HANDLE;
+        groupAlloc.deviceMask = 2;
+        CHECK(vkAllocateMemory(device, &ai, NULL, &rejected) != VK_SUCCESS && !rejected);
+        groupAlloc.deviceMask = 1;
         ai.allocationSize += req.alignment;
         CHECK(vkAllocateMemory(device, &ai, NULL, &rejected) != VK_SUCCESS && !rejected);
         ai.allocationSize = req.size;
@@ -189,6 +195,16 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     wrong.memory = bindings[1].memory;
     CHECK(vkBindBufferMemory2KHR(device, 1, &wrong) != VK_SUCCESS);
     CHECK(vkBindBufferMemory(device, wrong.buffer, wrong.memory, 0) != VK_SUCCESS);
+#endif
+    uint32_t singleDevice = 0;
+    VkBindBufferMemoryDeviceGroupInfo groupBind = {.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO,
+                                                   .deviceIndexCount = 1,
+                                                   .pDeviceIndices = &singleDevice};
+    bindings[0].pNext = bindings[1].pNext = &groupBind;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    singleDevice = 1;
+    CHECK(vkBindBufferMemory2KHR(device, 2, bindings) != VK_SUCCESS);
+    singleDevice = 0;
 #endif
     CHECK(vkBindBufferMemory2KHR(device, 2, bindings) == VK_SUCCESS);
     VkImage image = VK_NULL_HANDLE;
@@ -223,7 +239,11 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = old.size, .memoryTypeIndex = index};
     VkMemoryDedicatedAllocateInfo dedicatedImage = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
                                                     .image = image};
-    ia.pNext = &dedicatedImage;
+    VkMemoryAllocateFlagsInfo imageAlloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                            .pNext = &dedicatedImage,
+                                            .flags = VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT,
+                                            .deviceMask = 1};
+    ia.pNext = &imageAlloc;
     CHECK(vkAllocateMemory(device, &ia, NULL, &imageMemory) == VK_SUCCESS);
     ia.pNext = NULL; // following ordinary images preserve legacy allocation coverage
 #ifdef PODISH_VK_DIRECT_PROMOTED
@@ -232,6 +252,15 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
 #endif
     VkBindImageMemoryInfo ib = {
         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = image, .memory = imageMemory};
+    VkBindImageMemoryDeviceGroupInfo imageGroup = {.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO,
+                                                   .deviceIndexCount = 1,
+                                                   .pDeviceIndices = &singleDevice};
+    ib.pNext = &imageGroup;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    imageGroup.splitInstanceBindRegionCount = 1;
+    CHECK(vkBindImageMemory2KHR(device, 1, &ib) != VK_SUCCESS);
+    imageGroup.splitInstanceBindRegionCount = 0;
+#endif
     CHECK(vkBindImageMemory2KHR(device, 1, &ib) == VK_SUCCESS);
     VkImage other[4] = {0};
     VkDeviceMemory otherMemory[4] = {0};
@@ -307,8 +336,8 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     ibar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     ibar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     ibar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
-                         &ibar);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_DEPENDENCY_DEVICE_GROUP_BIT, 0, NULL, 0, NULL, 1, &ibar);
     VkBufferImageCopy2 region = {.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
                                  .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                  .imageExtent = {32, 32, 1}};

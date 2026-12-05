@@ -24,6 +24,17 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 lines.append('_Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");')
 for name, member, offset in [
+    ("VkMemoryAllocateFlagsInfo", "flags", 16), ("VkMemoryAllocateFlagsInfo", "deviceMask", 20),
+    ("VkDeviceGroupCommandBufferBeginInfo", "deviceMask", 16),
+    ("VkDeviceGroupRenderPassBeginInfo", "deviceMask", 16), ("VkDeviceGroupRenderPassBeginInfo", "deviceRenderAreaCount", 20),
+    ("VkDeviceGroupRenderPassBeginInfo", "pDeviceRenderAreas", 24),
+    ("VkDeviceGroupSubmitInfo", "waitSemaphoreCount", 16), ("VkDeviceGroupSubmitInfo", "pWaitSemaphoreDeviceIndices", 24),
+    ("VkDeviceGroupSubmitInfo", "commandBufferCount", 32), ("VkDeviceGroupSubmitInfo", "pCommandBufferDeviceMasks", 40),
+    ("VkDeviceGroupSubmitInfo", "signalSemaphoreCount", 48), ("VkDeviceGroupSubmitInfo", "pSignalSemaphoreDeviceIndices", 56),
+    ("VkBindBufferMemoryDeviceGroupInfo", "deviceIndexCount", 16), ("VkBindBufferMemoryDeviceGroupInfo", "pDeviceIndices", 24),
+    ("VkBindImageMemoryDeviceGroupInfo", "deviceIndexCount", 16), ("VkBindImageMemoryDeviceGroupInfo", "pDeviceIndices", 24),
+    ("VkBindImageMemoryDeviceGroupInfo", "splitInstanceBindRegionCount", 32), ("VkBindImageMemoryDeviceGroupInfo", "pSplitInstanceBindRegions", 40),
+    ("VkPhysicalDeviceProperties", "limits.maxComputeWorkGroupCount", 516),
     ("VkPhysicalDeviceGroupProperties", "physicalDeviceCount", 16),
     ("VkPhysicalDeviceGroupProperties", "physicalDevices", 24),
     ("VkPhysicalDeviceGroupProperties", "subsetAllocation", 280),

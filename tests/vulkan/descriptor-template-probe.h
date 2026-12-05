@@ -1,6 +1,7 @@
 // Real native template update with nontrivial guest offsets/stride, followed by
 // actual descriptor copies and storage shader dispatch that verify both array entries.
 #include "shaders/compute-spirv.h"
+#include "shaders/device-group-compute-spirv.h"
 #include <string.h>
 _Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");
 static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
@@ -207,6 +208,101 @@ static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, Vk
 #endif
         vkFreeCommandBuffers(device, pool, 1, &cmd);
     }
+    // Native nonzero DispatchBase, with the actual shader observing both
+    // WorkgroupId and DeviceIndex from the singleton device group.
+    PFN_vkCmdDispatchBaseKHR dispatchBase =
+        (PFN_vkCmdDispatchBaseKHR)vkGetDeviceProcAddr(device, "vkCmdDispatchBaseKHR");
+    PFN_vkCmdSetDeviceMaskKHR setMask = (PFN_vkCmdSetDeviceMaskKHR)vkGetDeviceProcAddr(device, "vkCmdSetDeviceMaskKHR");
+    PFN_vkGetDeviceGroupPeerMemoryFeaturesKHR peer =
+        (PFN_vkGetDeviceGroupPeerMemoryFeaturesKHR)vkGetDeviceProcAddr(device, "vkGetDeviceGroupPeerMemoryFeaturesKHR");
+    CHECK(dispatchBase && setMask && peer);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    VkPeerMemoryFeatureFlags untouchedPeer = 0xdeadbeef;
+    peer(device, 0, 0, 0, &untouchedPeer);
+    CHECK(untouchedPeer == 0xdeadbeef); // equal local/remote illegal
+    peer(device, 0, 0, 1, &untouchedPeer);
+    CHECK(untouchedPeer == 0xdeadbeef); // invalid remote index
+#endif
+    update(device, set, templ, payload);
+    sm.codeSize = sizeof(device_group_compute);
+    sm.pCode = device_group_compute;
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_SUCCESS);
+    ci.stage.module = shader;
+    ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    VkPipeline ordinaryPipeline;
+    ci.flags = 0;
+    CHECK(vkCreateComputePipelines(device, 0, 1, &ci, NULL, &ordinaryPipeline) == VK_SUCCESS);
+    VkCommandBuffer ordinary;
+    CHECK(vkAllocateCommandBuffers(device, &ca, &ordinary) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(ordinary, &begin) == VK_SUCCESS);
+    vkCmdBindPipeline(ordinary, VK_PIPELINE_BIND_POINT_COMPUTE, ordinaryPipeline);
+    vkCmdBindDescriptorSets(ordinary, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, NULL);
+    dispatchBase(ordinary, 3, 5, 7, 1, 1, 1);
+    CHECK(vkEndCommandBuffer(ordinary) != VK_SUCCESS);
+    vkFreeCommandBuffers(device, pool, 1, &ordinary);
+    vkDestroyPipeline(device, ordinaryPipeline, NULL);
+    ci.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+#endif
+    VkPipeline groupPipeline;
+    CHECK(vkCreateComputePipelines(device, 0, 1, &ci, NULL, &groupPipeline) == VK_SUCCESS);
+    vkDestroyShaderModule(device, shader, NULL);
+    uint32_t* groupData = maps[0];
+    for (unsigned j = 0; j < 16; j++)
+        groupData[j] = j < 4 ? 100 + j : 0xa9b80000u + j;
+    if (!(flags[0] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[0], .size = VK_WHOLE_SIZE};
+        CHECK(vkFlushMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    }
+    VkDeviceGroupCommandBufferBeginInfo maskInfo = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_COMMAND_BUFFER_BEGIN_INFO,
+                                                    .deviceMask = 1};
+    begin.pNext = &maskInfo;
+    VkCommandBuffer groupCmd;
+    CHECK(vkAllocateCommandBuffers(device, &ca, &groupCmd) == VK_SUCCESS);
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    maskInfo.deviceMask = 2;
+    CHECK(vkBeginCommandBuffer(groupCmd, &begin) != VK_SUCCESS);
+    maskInfo.deviceMask = 1;
+    CHECK(vkBeginCommandBuffer(groupCmd, &begin) == VK_SUCCESS);
+    setMask(groupCmd, 2);
+    CHECK(vkEndCommandBuffer(groupCmd) != VK_SUCCESS);
+    vkFreeCommandBuffers(device, pool, 1, &groupCmd);
+    CHECK(vkAllocateCommandBuffers(device, &ca, &groupCmd) == VK_SUCCESS);
+#endif
+    CHECK(vkBeginCommandBuffer(groupCmd, &begin) == VK_SUCCESS);
+    setMask(groupCmd, 1);
+    vkCmdBindPipeline(groupCmd, VK_PIPELINE_BIND_POINT_COMPUTE, groupPipeline);
+    vkCmdBindDescriptorSets(groupCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, NULL);
+    dispatchBase(groupCmd, 3, 5, 7, 1, 1, 1);
+    CHECK(vkEndCommandBuffer(groupCmd) == VK_SUCCESS);
+    uint32_t mask = 1;
+    VkDeviceGroupSubmitInfo groupSubmit = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+                                           .commandBufferCount = 1,
+                                           .pCommandBufferDeviceMasks = &mask};
+    VkSubmitInfo groupSi = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            .pNext = &groupSubmit,
+                            .commandBufferCount = 1,
+                            .pCommandBuffers = &groupCmd};
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    mask = 0;
+    CHECK(vkQueueSubmit(queue, 1, &groupSi, 0) != VK_SUCCESS);
+    mask = 1;
+#endif
+    CHECK(vkQueueSubmit(queue, 1, &groupSi, 0) == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    if (!(flags[0] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[0], .size = VK_WHOLE_SIZE};
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    }
+    CHECK(groupData[4] == 103 && groupData[5] == 106 && groupData[6] == 109 && groupData[7] == 103);
+    for (unsigned j = 8; j < 16; j++)
+        CHECK(groupData[j] == 0xa9b80000u + j);
+    vkFreeCommandBuffers(device, pool, 1, &groupCmd);
+    vkDestroyPipeline(device, groupPipeline, NULL);
+    line("PASS: real singleton CMD device mask, native nonzero DispatchBase(3,5,7) and SPV_KHR_device_group "
+         "DeviceIndex=0, GPU readback");
     destroy(device, templ, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, pipelineLayout, NULL);

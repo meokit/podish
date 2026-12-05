@@ -10,8 +10,8 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 |---|---|---|---|
 | vkBindBufferMemory2 | no | vkBindBufferMemory2KHR | KHR native requirements / bind / trim |
 | vkBindImageMemory2 | no | vkBindImageMemory2KHR | KHR native requirements / bind / trim |
-| vkCmdDispatchBase | no | — | missing device group |
-| vkCmdSetDeviceMask | no | — | missing device group |
+| vkCmdDispatchBase | no | vkCmdDispatchBaseKHR | KHR actual singleton mask/DispatchBase; peer query has no legal singleton indices |
+| vkCmdSetDeviceMask | no | vkCmdSetDeviceMaskKHR | KHR actual singleton mask/DispatchBase; peer query has no legal singleton indices |
 | vkCreateDescriptorUpdateTemplate | no | vkCreateDescriptorUpdateTemplateKHR | KHR native descriptor template; bounded entries and typed snapshot |
 | vkCreateSamplerYcbcrConversion | no | — | optional YCbCr feature disabled; core commands missing |
 | vkDestroyDescriptorUpdateTemplate | no | vkDestroyDescriptorUpdateTemplateKHR | KHR native descriptor template; bounded entries and typed snapshot |
@@ -20,7 +20,7 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | vkEnumeratePhysicalDeviceGroups | no | vkEnumeratePhysicalDeviceGroupsKHR | KHR actual singleton group enumeration |
 | vkGetBufferMemoryRequirements2 | no | vkGetBufferMemoryRequirements2KHR | KHR native requirements / bind / trim |
 | vkGetDescriptorSetLayoutSupport | no | vkGetDescriptorSetLayoutSupportKHR | KHR native requirements / bind / trim |
-| vkGetDeviceGroupPeerMemoryFeatures | no | — | missing device group |
+| vkGetDeviceGroupPeerMemoryFeatures | no | vkGetDeviceGroupPeerMemoryFeaturesKHR | KHR actual singleton mask/DispatchBase; peer query has no legal singleton indices |
 | vkGetDeviceQueue2 | no | — | missing queue2 (unprotected valid domain) |
 | vkGetImageMemoryRequirements2 | no | vkGetImageMemoryRequirements2KHR | KHR native requirements / bind / trim |
 | vkGetImageSparseMemoryRequirements2 | no | vkGetImageSparseMemoryRequirements2KHR | KHR native requirements / bind / trim |
@@ -45,7 +45,7 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | VK_KHR_bind_memory2 | bounded batches; device-group/plane pNext absent | — | — |
 | VK_KHR_dedicated_allocation | native dedicated requirements and typed dedicated binding; ordinary owned resources | VK_KHR_get_memory_requirements2,VK_VERSION_1_1 | — |
 | VK_KHR_descriptor_update_template | native template, typed snapshot and lifetime; no push descriptors | — | vkCmdPushDescriptorSetWithTemplateKHR |
-| VK_KHR_device_group | missing single-device mask, submit/bind chains, DispatchBase; WSI separate | VK_KHR_device_group_creation | vkAcquireNextImage2KHR, vkGetDeviceGroupPresentCapabilitiesKHR, vkGetDeviceGroupSurfacePresentModesKHR, vkGetPhysicalDevicePresentRectanglesKHR |
+| VK_KHR_device_group | native singleton mask, allocation/bind/submit/render chains, DispatchBase + DeviceIndex shader; no WSI/peer domain | VK_KHR_device_group_creation | vkAcquireNextImage2KHR, vkGetDeviceGroupPresentCapabilitiesKHR, vkGetDeviceGroupSurfacePresentModesKHR, vkGetPhysicalDevicePresentRectanglesKHR |
 | VK_KHR_device_group_creation | actual native singleton groups and group device-create chain; multi-device absent | — | — |
 | VK_KHR_external_fence | disabled: no guest native external handles | VK_KHR_external_fence_capabilities | — |
 | VK_KHR_external_fence_capabilities | missing zero-support query / ID properties | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
@@ -72,9 +72,9 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | Type | LP64 audit | Group / disposition |
 |---|---|---|
 | VK_API_VERSION_1_1 | — | not advertised |
-| VkBindBufferMemoryDeviceGroupInfo | — | VK_KHR_device_group |
+| VkBindBufferMemoryDeviceGroupInfo | yes | VK_KHR_device_group |
 | VkBindBufferMemoryInfo | yes | VK_KHR_bind_memory2 |
-| VkBindImageMemoryDeviceGroupInfo | — | VK_KHR_device_group |
+| VkBindImageMemoryDeviceGroupInfo | yes | VK_KHR_device_group |
 | VkBindImageMemoryInfo | yes | VK_KHR_bind_memory2 |
 | VkBindImagePlaneMemoryInfo | — | VK_KHR_sampler_ycbcr_conversion |
 | VkBufferMemoryRequirementsInfo2 | yes | VK_KHR_get_memory_requirements2 |
@@ -87,10 +87,10 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkDescriptorUpdateTemplateEntry | yes | VK_KHR_descriptor_update_template |
 | VkDescriptorUpdateTemplateType | — | VK_KHR_descriptor_update_template |
 | VkDeviceGroupBindSparseInfo | — | VK_KHR_device_group |
-| VkDeviceGroupCommandBufferBeginInfo | — | VK_KHR_device_group |
+| VkDeviceGroupCommandBufferBeginInfo | yes | VK_KHR_device_group |
 | VkDeviceGroupDeviceCreateInfo | yes | VK_KHR_device_group_creation |
-| VkDeviceGroupRenderPassBeginInfo | — | VK_KHR_device_group |
-| VkDeviceGroupSubmitInfo | — | VK_KHR_device_group |
+| VkDeviceGroupRenderPassBeginInfo | yes | VK_KHR_device_group |
+| VkDeviceGroupSubmitInfo | yes | VK_KHR_device_group |
 | VkDeviceQueueCreateFlagBits | — | protected memory disabled |
 | VkDeviceQueueInfo2 | — | missing queue2 |
 | VkExportFenceCreateInfo | — | VK_KHR_external_fence |
@@ -126,7 +126,7 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkInputAttachmentAspectReference | — | VK_KHR_maintenance2 |
 | VkMemoryAllocateFlagBits | — | VK_KHR_device_group |
 | VkMemoryAllocateFlags | — | VK_KHR_device_group |
-| VkMemoryAllocateFlagsInfo | — | VK_KHR_device_group |
+| VkMemoryAllocateFlagsInfo | yes | VK_KHR_device_group |
 | VkMemoryDedicatedAllocateInfo | yes | VK_KHR_dedicated_allocation |
 | VkMemoryDedicatedRequirements | yes | VK_KHR_dedicated_allocation |
 | VkMemoryRequirements2 | yes | VK_KHR_get_memory_requirements2 |

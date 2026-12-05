@@ -193,12 +193,13 @@ static int run_promoted(void) {
                           "VK_KHR_depth_stencil_resolve",
                           "VK_KHR_dynamic_rendering",
                           "VK_KHR_dedicated_allocation",
-                          "VK_KHR_descriptor_update_template"};
+                          "VK_KHR_descriptor_update_template",
+                          "VK_KHR_device_group"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 16,
+                              .enabledExtensionCount = 17,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
@@ -235,10 +236,10 @@ static int run_promoted(void) {
     features.pNext = &sync2;
     dci.enabledExtensionCount = 6;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 16;
+    dci.enabledExtensionCount = 17;
     dci.enabledExtensionCount = 13;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 16;
+    dci.enabledExtensionCount = 17;
     dynamicRendering.dynamicRendering = 2;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     dynamicRendering.dynamicRendering = VK_TRUE;
@@ -260,6 +261,14 @@ static int run_promoted(void) {
     CHECK(!vkGetDeviceProcAddr(device, "vkCreateRenderPass2KHR"));
     CHECK(!vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
     CHECK(!vkGetDeviceProcAddr(device, "vkCreateDescriptorUpdateTemplateKHR"));
+    CHECK(!vkGetDeviceProcAddr(device, "vkCmdDispatchBaseKHR"));
+    PFN_vkCreateShaderModule groupShader =
+        (PFN_vkCreateShaderModule)vkGetDeviceProcAddr(device, "vkCreateShaderModule");
+    VkShaderModuleCreateInfo groupSm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                        .codeSize = sizeof(device_group_compute),
+                                        .pCode = device_group_compute};
+    VkShaderModule noGroup = VK_NULL_HANDLE;
+    CHECK(groupShader && groupShader(device, &groupSm, NULL, &noGroup) == VK_ERROR_FEATURE_NOT_PRESENT && !noGroup);
     VkQueue disabledQueue = NULL;
     CHECK(getQueue && submit2);
     getQueue(device, 0, 0, &disabledQueue);
@@ -272,7 +281,7 @@ static int run_promoted(void) {
     CHECK(createSem && createSem(device, &semInfo, NULL, &disabledSemaphore) == VK_ERROR_FEATURE_NOT_PRESENT);
     vkDestroyDevice(device, NULL);
     device = NULL;
-    dci.enabledExtensionCount = 16;
+    dci.enabledExtensionCount = 17;
     timeline.pNext = &multiview;
     multiview.multiview = VK_FALSE;
     dynamicRendering.dynamicRendering = VK_FALSE;
@@ -315,7 +324,7 @@ static int run_promoted(void) {
     sync2.synchronization2 = VK_TRUE;
     timeline.timelineSemaphore = VK_TRUE;
     timeline.pNext = &multiview;
-    dci.enabledExtensionCount = 16;
+    dci.enabledExtensionCount = 17;
     VkPhysicalDevice wrongPhysical[2] = {(VkPhysicalDevice)(uintptr_t)0x1234, physical};
     VkDeviceGroupDeviceCreateInfo groupCreate = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO,
                                                  .pNext = &features,

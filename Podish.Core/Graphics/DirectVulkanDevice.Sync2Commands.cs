@@ -79,7 +79,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanImageRecord(d, c)) return Poison(c);
         Span<byte> info = stackalloc byte[64], memories = stackalloc byte[MaxSyncBatch * 48],
             buffers = stackalloc byte[MaxSyncBatch * 80], imageBytes = stackalloc byte[96];
-        if (!ReadPromotedInput(task, address, DirectVulkanStruct.DependencyInfo, info) || U32(info, 16) != 0)
+        if (!ReadPromotedInput(task, address, DirectVulkanStruct.DependencyInfo, info) || !GroupDependencyFlags(d, U32(info, 16)))
             return Poison(c);
         uint mc = U32(info, 20), bc = U32(info, 32), ic = U32(info, 48);
         if (mc > MaxSyncBatch || bc > MaxSyncBatch || ic > 1) return Poison(c);

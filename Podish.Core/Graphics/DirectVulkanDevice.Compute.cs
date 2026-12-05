@@ -29,7 +29,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         Span<byte> info = stackalloc byte[96]; Read(task, f[4], info);
         ulong layoutToken = U64(info, 72);
-        if (!CreateHeader(info, 29) || U64(info, 80) != 0 || unchecked((int)U32(info, 88)) != -1 ||
+        uint flags = U32(info, 16);
+        if (!Header(info, 29) || (flags != 0 && (flags != DispatchBaseFlag || !d.DeviceGroupEnabled)) || U64(info, 80) != 0 || unchecked((int)U32(info, 88)) != -1 ||
             !GetGraphics(d, layoutToken, GraphicsKind.Layout, out var layout) ||
             !ReadStage(d, task, info.Slice(24, 48), 32, out var name, out var shader) || shader!.Storage is not { } storage ||
             !d.DescriptorLayouts.TryGetValue(layout.ParentA, out var descriptorLayout) ||
@@ -52,7 +53,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return rc;
         }
         return SaveGraphics(d, task, token, f[6], GraphicsKind.ComputePipeline, handle, layoutToken, 0,
-            0, 0, null, storage: storage, pushBytes: shader.PushBytes, pushStages: 32);
+            0, 0, null, storage: storage, pushBytes: shader.PushBytes, pushStages: 32, dispatchBase: flags == DispatchBaseFlag);
     }
 
     private static bool CanComputeRecord(Device d, CommandBuffer c) => (d.QueueFlags & 2) != 0 &&

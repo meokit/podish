@@ -381,7 +381,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int BufferMemoryBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
         uint src = (uint)f[2], dst = (uint)f[3];
-        if (!CanImageRecord(d, c) || (uint)f[4] != 0 || src != TransferStage ||
+        if (!CanImageRecord(d, c) || !GroupDependencyFlags(d, (uint)f[4]) || src != TransferStage ||
             dst is not (TransferStage or HostStage)) return Poison(c);
         uint mc = (uint)f[5], bc = (uint)f[8];
         if (mc > MaxSyncBatch || bc > MaxSyncBatch || mc + bc == 0) return Poison(c);
@@ -414,7 +414,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         fixed (byte* m = memories, b = buffers)
             ((delegate* unmanaged<nint, uint, uint, uint, uint, void*, uint, void*, uint, void*, void>)d.Barrier)
-                (c.Handle, src, dst, 0, mc, mc == 0 ? null : m, bc, bc == 0 ? null : b, 0, null);
+                (c.Handle, src, dst, (uint)f[4], mc, mc == 0 ? null : m, bc, bc == 0 ? null : b, 0, null);
         c.ImageOperations++;
         return Success;
     }
@@ -432,7 +432,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int ImageBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
-        if (!CanImageRecord(d, c) || (uint)f[4] != 0 || (uint)f[5] != 0 || (uint)f[8] != 0 || (uint)f[10] != 1)
+        if (!CanImageRecord(d, c) || !GroupDependencyFlags(d, (uint)f[4]) || (uint)f[5] != 0 || (uint)f[8] != 0 || (uint)f[10] != 1)
             return Poison(c);
         Span<byte> b = stackalloc byte[72];
         Read(task, f[11], b);
@@ -458,7 +458,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Put64(b, 40, image.Handle); ImageRange(b[48..], image.Aspect, image.Layers);
         fixed (byte* ptr = b)
             ((delegate* unmanaged<nint, uint, uint, uint, uint, void*, uint, void*, uint, void*, void>)d.Barrier)
-                (c.Handle, srcStage, dstStage, 0, 0, null, 0, null, 1, ptr);
+                (c.Handle, srcStage, dstStage, (uint)f[4], 0, null, 0, null, 1, ptr);
         use.Layout = next;
         use.DepthReady = AttachmentDepthLayout(next);
         c.ImageOperations++;

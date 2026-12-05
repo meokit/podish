@@ -186,9 +186,18 @@ static int timeline_probe(void* loader, VkDevice device, VkQueue queue, VkComman
                                                     .pWaitSemaphoreValues = &waitValue,
                                                     .signalSemaphoreValueCount = 2,
                                                     .pSignalSemaphoreValues = signalValues};
+    uint32_t groupWait = 0, groupSignals[2] = {0, 0}, groupMask = 1;
+    VkDeviceGroupSubmitInfo groupSubmit = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO,
+                                           .pNext = &timelineSubmit,
+                                           .waitSemaphoreCount = 1,
+                                           .pWaitSemaphoreDeviceIndices = &groupWait,
+                                           .commandBufferCount = 1,
+                                           .pCommandBufferDeviceMasks = &groupMask,
+                                           .signalSemaphoreCount = 2,
+                                           .pSignalSemaphoreDeviceIndices = groupSignals};
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo legacy = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                           .pNext = &timelineSubmit,
+                           .pNext = &groupSubmit,
                            .waitSemaphoreCount = 1,
                            .pWaitSemaphores = timelines,
                            .pWaitDstStageMask = &stage,
@@ -197,6 +206,12 @@ static int timeline_probe(void* loader, VkDevice device, VkQueue queue, VkComman
                            .signalSemaphoreCount = 2,
                            .pSignalSemaphores = signalSemaphores};
 #ifdef PODISH_VK_DIRECT_PROMOTED
+    groupWait = 1;
+    CHECK(vkQueueSubmit(queue, 1, &legacy, VK_NULL_HANDLE) != VK_SUCCESS);
+    groupWait = 0;
+    groupSubmit.signalSemaphoreCount = 1;
+    CHECK(vkQueueSubmit(queue, 1, &legacy, VK_NULL_HANDLE) != VK_SUCCESS);
+    groupSubmit.signalSemaphoreCount = 2;
     timelineSubmit.waitSemaphoreValueCount = 0;
     CHECK(vkQueueSubmit(queue, 1, &legacy, VK_NULL_HANDLE) != VK_SUCCESS);
     timelineSubmit.waitSemaphoreValueCount = 1;
@@ -211,6 +226,7 @@ static int timeline_probe(void* loader, VkDevice device, VkQueue queue, VkComman
     CHECK(vkQueueSubmit(queue, 1, &legacy, VK_NULL_HANDLE) == VK_SUCCESS);
     CHECK(!pthread_join(thread, NULL) && worker.result == VK_SUCCESS);
     CHECK(vkGetSemaphoreCounterValueKHR(device, timelines[0], &value) == VK_SUCCESS && value == 8);
+    legacy.pNext = &timelineSubmit;
     vkFreeCommandBuffers(device, pool, 1, &cmd);
 
     CHECK(vkAllocateCommandBuffers(device, &ai, &cmd) == VK_SUCCESS);
@@ -317,6 +333,8 @@ static int timeline_probe(void* loader, VkDevice device, VkQueue queue, VkComman
     legacy.pWaitDstStageMask = &stage;
     legacy.commandBufferCount = 1;
     legacy.pCommandBuffers = &deferred[0];
+    groupSubmit.signalSemaphoreCount = 1;
+    legacy.pNext = &groupSubmit;
     CHECK(vkQueueSubmit(queue, 1, &legacy, fences[0]) == VK_SUCCESS);
     waits[0].value = 13;
     signal2.value = 14;
@@ -381,7 +399,9 @@ static int timeline_probe(void* loader, VkDevice device, VkQueue queue, VkComman
     vkDestroyFence(device, fences[1], NULL);
     vkFreeCommandBuffers(device, pool, 1, &deferred[0]);
     vkFreeCommandBuffers(device, pool, 1, &deferred[1]);
-    line("PASS: future host signal, FIFO legacy+Submit2 asynchronous native GPU fence retirement, 4096-byte readback");
+    legacy.pNext = &timelineSubmit;
+    line("PASS: future host signal, FIFO group-chain legacy+Submit2 asynchronous native GPU fence retirement, "
+         "4096-byte readback");
     // Private native fence, separately exercising queue and device idle.
     // Do not overlap externally-synchronized queue/device waits.
     legacy.commandBufferCount = 0;

@@ -253,15 +253,15 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
                                               .viewMask = 0x10,
                                               .colorAttachmentCount = 1,
                                               .pColorAttachments = &color2}};
-            VkSubpassDependency2 dep2 = {.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
-                                         .srcSubpass = 0,
-                                         .dstSubpass = 1,
-                                         .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                         .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                         .dstAccessMask =
-                                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                                         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT};
+            VkSubpassDependency2 dep2 = {
+                .sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+                .srcSubpass = 0,
+                .dstSubpass = 1,
+                .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT};
             VkRenderPassCreateInfo2 r2 = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
                                           .attachmentCount = twoSubpasses ? 1 : 2,
                                           .pAttachments = att,
@@ -342,7 +342,12 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
         vkCmdPipelineBarrier(cmd, passNo ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
         VkClearValue clear = {.color.float32 = {1, 1, 1, 1}};
+        VkDeviceGroupRenderPassBeginInfo groupRender = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO,
+                                                        .deviceMask = 1,
+                                                        .deviceRenderAreaCount = 1,
+                                                        .pDeviceRenderAreas = &rect};
         VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                     .pNext = &groupRender,
                                      .renderPass = pass,
                                      .framebuffer = frame,
                                      .renderArea = rect,
@@ -361,6 +366,7 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
                                              .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                                              .clearValue = clear};
             VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                  .pNext = &groupRender,
                                   .renderArea = rect,
                                   .layerCount = 1,
                                   .viewMask = mask,

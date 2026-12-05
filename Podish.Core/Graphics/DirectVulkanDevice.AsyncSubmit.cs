@@ -8,7 +8,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxDeferredSubmits = 16;
     private sealed record DeferredSubmit(CommandBuffer? Command, ulong Fence,
         ulong[] WaitTokens, ulong[] WaitValues, ulong[] WaitStages,
-        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources, DeferredImageUse[] Images)
+        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources, DeferredImageUse[] Images, bool ExplicitGroup)
     {
         internal ulong NativeFence;
         internal bool Submitted;
@@ -56,7 +56,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static bool AsyncCommandOperationAllowed(ulong operation) =>
         (DirectVulkanOperation)operation is DirectVulkanOperation.BeginCommandBuffer or
-        DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer or
+        DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer or DirectVulkanOperation.CmdSetDeviceMask or
         DirectVulkanOperation.CmdFillBuffer or DirectVulkanOperation.CmdUpdateBuffer or
         DirectVulkanOperation.CmdCopyBuffer or DirectVulkanOperation.CmdCopyBuffer2 or
         DirectVulkanOperation.CmdPipelineBarrier or DirectVulkanOperation.CmdPipelineBarrier2 or
@@ -240,7 +240,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int AdmitDeferred(Device d, CommandBuffer? command, ulong fence,
         ReadOnlySpan<ulong> waitTokens, ReadOnlySpan<ulong> waitValues, ReadOnlySpan<ulong> waitStages,
-        ReadOnlySpan<ulong> signalTokens, ReadOnlySpan<ulong> signalValues, ReadOnlySpan<ulong> signalStages, bool sync2)
+        ReadOnlySpan<ulong> signalTokens, ReadOnlySpan<ulong> signalValues, ReadOnlySpan<ulong> signalStages, bool sync2, bool explicitGroup = false)
     {
         if (d.DeferredSubmits.Count >= MaxDeferredSubmits || !ValidDeferredCommand(d, command) ||
             d.Images.Values.Any(image => image.Imported != null))
@@ -252,7 +252,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var item in d.DeferredSubmits)
             if (fence != 0 && item.Fence == fence) return InitializationFailed;
         var record = new DeferredSubmit(command, fence, waitTokens.ToArray(), waitValues.ToArray(), waitStages.ToArray(),
-            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(command), DeferredImages(d, command));
+            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(command), DeferredImages(d, command), explicitGroup);
         // Allocate the retirement capability before admitting native work.
         // A timer allocation failure cannot strand an already-submitted
         // native command. Future-only queues keep this timer disarmed.
@@ -288,9 +288,12 @@ internal sealed unsafe partial class DirectVulkanDevice
             uint* ws = stackalloc uint[wc];
             for (int i = 0; i < wc; i++) { wh[i] = d.SyncObjects[item.WaitTokens[i]].Handle; ws[i] = (uint)item.WaitStages[i]; }
             for (int i = 0; i < sc; i++) sh[i] = d.SyncObjects[item.SignalTokens[i]].Handle;
-            Span<byte> extension = stackalloc byte[48];
+            Span<byte> extension = stackalloc byte[48], group = stackalloc byte[64];
+            uint* wi = stackalloc uint[wc], si = stackalloc uint[sc];
+            new Span<uint>(wi, wc).Clear(); new Span<uint>(si, sc).Clear();
+            uint mask = 1;
             InitHeader(extension, (uint)DirectVulkanStruct.TimelineSemaphoreSubmitInfo);
-            fixed (byte* e = extension)
+            fixed (byte* e = extension, g = group)
             fixed (ulong* w = item.WaitValues, s = item.SignalValues)
             {
                 Put32(extension, 16, (uint)wc); Put32(extension, 32, (uint)sc);
@@ -298,6 +301,11 @@ internal sealed unsafe partial class DirectVulkanDevice
                 var info = new SubmitInfo { SType = 4, Next = e, Count = cmd == 0 ? 0u : 1u,
                     Commands = cmd == 0 ? null : &cmd, WaitCount = (uint)wc, WaitSemaphores = wh, WaitStages = ws,
                     SignalCount = (uint)sc, SignalSemaphores = sh };
+                if (item.ExplicitGroup)
+                {
+                    NativeGroupSubmit(group, (uint)wc, info.Count, (uint)sc, wi, &mask, si, info.Next);
+                    info.Next = g;
+                }
                 result = ((delegate* unmanaged<nint, uint, void*, ulong, int>)d.QueueSubmit)(d.Queue, 1, &info, fence);
             }
         }

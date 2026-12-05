@@ -134,10 +134,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!d.DynamicRenderingEnabled || !CanGraphicsRecord(d, c) || c.Level != 0 || c.InRenderScope) return Poison(c);
         Span<byte> root = stackalloc byte[72], color = stackalloc byte[72], depth = stackalloc byte[72], stencil = stackalloc byte[72];
-        if (!ReadPromotedInput(task, address, DirectVulkanStruct.RenderingInfo, root) ||
+        if (!ReadChainedInput(task, address, DirectVulkanStruct.RenderingInfo, root) ||
             U32(root, 16) != 0 || U32(root, 20) != 0 || U32(root, 24) != 0 || U32(root, 36) != 1 ||
             U32(root, 44) != 1 || (U64(root, 56) == 0) != (U64(root, 64) == 0)) return Poison(c);
         uint width = U32(root, 28), height = U32(root, 32), mask = U32(root, 40);
+        Span<byte> group = stackalloc byte[32], groupRect = stackalloc byte[16];
+        bool hasGroup = U64(root, 8) != 0;
+        if (hasGroup && !ReadGroupRenderBegin(d, task, U64(root, 8), group, groupRect, width, height)) return Poison(c);
         if (!ValidRenderPassViews(d, [mask], [], [], out _) ||
             !ReadRenderingView(d, task, U64(root, 48), color, width, height, mask, Rgba8, out var colorView, out var colorImage) ||
             U32(color, 24) != ColorLayout || U32(color, 44) > 1 || U32(color, 48) > 1 ||
@@ -177,8 +180,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         Put64(color, 16, colorView.Handle);
         if (colorLoad) color[52..].Clear();
-        fixed (byte* r = root, col = color, ds = depth, st = stencil)
+        fixed (byte* r = root, col = color, ds = depth, st = stencil, g = group, rect = groupRect)
         {
+            Put64(root, 8, 0);
+            if (hasGroup) { PutPointer(group, 24, U32(group, 20) == 0 ? null : rect); PutPointer(root, 8, g); }
             PutPointer(root, 48, col); PutPointer(root, 56, hasDepth ? ds : null); PutPointer(root, 64, hasDepth ? st : null);
             ((delegate* unmanaged<nint, void*, void>)d.BeginRendering)(c.Handle, r);
         }

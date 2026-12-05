@@ -133,6 +133,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         fixed (byte* p = properties)
             ((delegate* unmanaged<nint, void*, void>)s.Properties)(physical, p);
         d.MapAlignment = U64(properties, 600);
+        d.MaxDispatchX = U32(properties, 516); d.MaxDispatchY = U32(properties, 520); d.MaxDispatchZ = U32(properties, 524);
         d.TexelAlignment = U64(properties, 608);
         d.MaxTexelElements = U32(properties, 316);
         d.UniformAlignment = U64(properties, 616);
@@ -233,19 +234,18 @@ internal sealed unsafe partial class DirectVulkanDevice
             size > MaxDeviceMemoryBytes - d.MemoryBytes || size > MaxContainerMemoryBytes - _liveMemoryBytes)
             return OutOfDeviceMemory;
 
-        Span<byte> dedicated = stackalloc byte[32];
-        ulong dedicatedToken = 0;
-        bool imageOnly = false;
-        if (U64(bytes, 8) != 0 && !ReadDedicatedAllocation(d, task, U64(bytes, 8), size, type, dedicated, out dedicatedToken, out imageOnly))
-            return InitializationFailed;
+        Span<byte> dedicated = stackalloc byte[32], group = stackalloc byte[24];
+        if (!ReadAllocationChain(d, task, U64(bytes, 8), size, type, dedicated, group,
+            out ulong dedicatedToken, out bool imageOnly, out bool hasGroup)) return InitializationFailed;
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token);
         var ci = new MemoryAllocateInfo { SType = 5, Size = size, TypeIndex = type };
         ulong handle = 0;
         int rc;
-        fixed (byte* node = dedicated)
+        fixed (byte* node = dedicated, g = group)
         {
-            ci.Next = dedicatedToken != 0 ? node : null;
+            if (hasGroup) ci.Next = g;
+            if (dedicatedToken != 0) { PutPointer(dedicated, 8, ci.Next); ci.Next = node; }
             rc = ((delegate* unmanaged<nint, MemoryAllocateInfo*, void*, ulong*, int>)d.AllocateMemory)
                 (d.Handle, &ci, null, &handle);
         }

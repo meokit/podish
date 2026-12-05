@@ -9,6 +9,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private sealed record ExtensionDefinition(GuestExtension Bit, byte[] Name, uint Version);
     private static readonly ExtensionDefinition[] GuestExtensions =
     [
+        new(GuestExtension.DeviceGroup, "VK_KHR_device_group\0"u8.ToArray(), 4),
         new(GuestExtension.DeviceGroupCreation, "VK_KHR_device_group_creation\0"u8.ToArray(), 1),
         new(GuestExtension.Properties2, "VK_KHR_get_physical_device_properties2\0"u8.ToArray(), 2),
         new(GuestExtension.DescriptorUpdateTemplate, "VK_KHR_descriptor_update_template\0"u8.ToArray(), 1),
@@ -35,6 +36,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) |
+        (NativeDeviceGroup(s, physical) ? GuestExtension.DeviceGroup : GuestExtension.None) |
         (NativeDynamicRendering(s, physical) != NativeDynamicRenderingPath.None ? GuestExtension.DynamicRendering : GuestExtension.None) |
         (NativeDepthResolve(s, physical).Path != NativeDepthResolvePath.None ? GuestExtension.DepthStencilResolve : GuestExtension.None) |
         (NativeRenderPass2(s, physical) != NativeRenderPass2Path.None ? GuestExtension.RenderPass2 : GuestExtension.None) |
@@ -115,6 +117,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (f[1] != s.Token) return InitializationFailed;
         var available = CommonDeviceExtensions(s);
         if (_hostAnyMaintenance1) available |= GuestExtension.Maintenance1;
+        if (bit == GuestExtension.DeviceGroup && AnyNativeDeviceGroup(s)) available |= bit;
         if (bit == GuestExtension.RenderPass2 && AnyRenderPass2(s)) available |= bit;
         if (bit == GuestExtension.DynamicRendering && AnyDynamicRendering(s)) available |= bit;
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnySync2) available |= GuestExtension.Synchronization2;
@@ -133,6 +136,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (size == 0 || bytes.Length != size || (address & 7) != 0) return false;
         Read(task, address, bytes);
         return Header(bytes, (uint)type);
+    }
+
+    private static bool ReadChainedInput(FiberTask task, ulong address, DirectVulkanStruct type, Span<byte> bytes)
+    {
+        if (address == 0 || (address & 7) != 0 || bytes.Length != DirectVulkanAbi.StructureSize(type)) return false;
+        Read(task, address, bytes);
+        return U32(bytes, 0) == (uint)type;
     }
 
     private static bool ReadPromotedOutput(FiberTask task, ulong address, DirectVulkanStruct type, out ulong next)
@@ -307,6 +317,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.Lost) return DeviceLost;
         switch ((DirectVulkanOperation)f[0])
         {
+            case DirectVulkanOperation.GetDeviceGroupPeerMemoryFeatures:
+                // Singleton has no pair of distinct valid indices. Leave
+                // the void API's output untouched; never forward invalid peer queries.
+                return InitializationFailed;
             case DirectVulkanOperation.CreateRenderPass2:
                 return CreateRenderPass2(s, d, task, f[2], f[3], f[4]);
             case DirectVulkanOperation.TrimCommandPool:
@@ -401,14 +415,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         var type = images ? DirectVulkanStruct.BindImageMemoryInfo : DirectVulkanStruct.BindBufferMemoryInfo;
         int stride = DirectVulkanAbi.StructureSize(type);
         if ((f[3] & 7) != 0) return InitializationFailed;
-        Span<byte> input = stackalloc byte[(int)count * stride], native = stackalloc byte[input.Length];
+        Span<byte> input = stackalloc byte[(int)count * stride], native = stackalloc byte[input.Length],
+            group = stackalloc byte[(int)count * 48];
+        uint singleIndex = 0;
         Read(task, f[3], input);
         // Validate the entire snapshot before a single host batch call. This
         // includes overlapping new bindings, not only already-live ones.
         for (int i = 0; i < count; i++)
         {
             var b = input.Slice(i * stride, stride);
-            if (!Header(b, (uint)type)) return InitializationFailed;
+            if (U32(b, 0) != (uint)type) return InitializationFailed;
+            if (U64(b, 8) != 0 && !ReadGroupBind(d, task, U64(b, 8), images,
+                group.Slice(i * 48, images ? 48 : 32))) return InitializationFailed;
             ulong token = U64(b, 16), memoryToken = U64(b, 24), offset = U64(b, 32);
             ulong handle, nativeMemory, size;
             if (images)
@@ -439,8 +457,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         nint proc = images ? d.BindImage2 : d.BindBuffer2;
         if (proc == 0) return FeatureNotPresent;
         int rc;
-        fixed (byte* p = native)
+        fixed (byte* p = native, g = group)
+        {
+            for (int i = 0; i < count; i++)
+                if (U64(input.Slice(i * stride, stride), 8) != 0)
+                {
+                    var node = group.Slice(i * 48, images ? 48 : 32);
+                    PutPointer(node, 24, U32(node, 16) == 0 ? null : &singleIndex);
+                    PutPointer(native.Slice(i * stride, stride), 8, g + i * 48);
+                }
             rc = ((delegate* unmanaged<nint, uint, void*, int>)proc)(d.Handle, count, p);
+        }
         if (rc != Success)
         {
             // Native failure need not leave all members unbound. Quarantine
