@@ -1,7 +1,6 @@
 // Run inside a booted Android 13 service environment. Real BufferQueue from
 // AImageReader; public stock libvulkan only, no HAL/ANativeWindow substitution.
 #define VK_USE_PLATFORM_ANDROID_KHR
-#include "shaders/triangle-spirv.h"
 #include <android/hardware_buffer.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -12,6 +11,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+
+#include "shaders/triangle-spirv.h"
 
 static void line(const char* s) {
     puts(s);

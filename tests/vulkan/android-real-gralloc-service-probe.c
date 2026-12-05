@@ -3,7 +3,6 @@
 // only for this diagnostic, not a replacement for stock swapchain ownership.
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include "direct-hal-abi.h"
-#include "shaders/triangle-spirv.h"
 #include "wayland.h"
 #include <android/hardware_buffer.h>
 #include <dlfcn.h>
@@ -13,6 +12,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+
+#include "shaders/triangle-spirv.h"
 static void line(const char* s) {
     puts(s);
     fflush(stdout);
