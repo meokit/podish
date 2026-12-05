@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    private const uint Rgba8 = 37, Rgba8Srgb = 43, Bgra8 = 44, Bgra8Srgb = 50, Image2D = 1, ColorAttachment = 16, SampledImage = 4, DepthStencil = 130, DepthAttachment = 32, TransientAttachment = 64;
+    private const uint Rgba8 = DirectVulkanTextureCopyLayout.Rgba8, Image2D = 1, ColorAttachment = 16, SampledImage = 4, DepthStencil = 130, DepthAttachment = 32, TransientAttachment = 64;
     private const uint Undefined = 0, ColorLayout = 2, DepthLayout = 3, ShaderReadLayout = 5, TransferSrcLayout = 6, TransferDstLayout = 7;
     private const uint ColorStage = 0x400, ColorWrite = 0x100, TopStage = 1, DepthStage = 0x300, DepthAccess = 0x600;
     private const uint IgnoredFamily = uint.MaxValue;
@@ -82,8 +82,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool Header(ReadOnlySpan<byte> b, uint type) => U32(b, 0) == type && U64(b, 8) == 0;
-    private static ReadOnlySpan<uint> ExtraTextureFormats => [Rgba8Srgb, Bgra8, Bgra8Srgb];
-    private static bool TextureFormat(uint format) => format == Rgba8 || ExtraTextureFormats.Contains(format);
+    private static bool TextureFormat(uint format) => DirectVulkanTextureCopyLayout.IsTexture(format);
     private static bool ImageUsage(uint usage, uint format) => format switch
     {
         Rgba8 => usage == (ColorAttachment | TransientAttachment) ||
@@ -246,7 +245,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.OptimalFormatFeatures = U32(features, 4);
         d.LinearFormatFeatures = U32(features, 0);
         d.BufferFormatFeatures = U32(features, 8);
-        foreach (uint format in ExtraTextureFormats)
+        foreach (uint format in DirectVulkanTextureCopyLayout.ExtraFormats)
         {
             features.Clear();
             fixed (byte* p = features)
@@ -604,7 +603,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static int ClearColor(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
         if (!CanImageRecord(d, c) || (uint)f[3] != TransferDstLayout || (uint)f[5] != 1 ||
-            !d.Images.TryGetValue(f[2], out var image) || !image.Bound || !TextureFormat(image.Format) || (image.Usage & TransferDestination) == 0)
+            !d.Images.TryGetValue(f[2], out var image) || !image.Bound || !TextureFormat(image.Format) || DirectVulkanTextureCopyLayout.IsCompressed(image.Format) || (image.Usage & TransferDestination) == 0)
             return Poison(c);
         Span<byte> color = stackalloc byte[16]; Span<byte> range = stackalloc byte[20];
         Read(task, f[4], color); Read(task, f[6], range);
@@ -632,7 +631,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             !d.Images.TryGetValue(f[2], out var image) || !image.Bound || !TextureFormat(image.Format) || (image.Usage & TransferSource) == 0)
             return Poison(c);
 
-        if (image.Samples != 1 || !BufferImageRegion(b, image, out var selected, out ulong length) ||
+        if (image.Samples != 1 || !BufferImageRegion(b, image, false, out var selected, out ulong length) ||
             !TryResourceRange(d, f[4], U64(b, 0), length, TransferDestination, out var buffer, out var write) ||
             !TrackImageSelection(d, c, image, f[2], TransferSrcLayout, selected, requireDefined: true)) return Poison(c);
         fixed (byte* ptr = b)
@@ -660,14 +659,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
     private static bool MipExtent(ReadOnlySpan<byte> b, Image image, uint mip) =>
         U32(b, 0) == image.MipWidth(mip) && U32(b, 4) == image.MipHeight(mip) && U32(b, 8) == 1;
-    private static bool BufferImageRegion(ReadOnlySpan<byte> b, Image image, out ImageSelection selected, out ulong length)
+    private static bool BufferImageRegion(ReadOnlySpan<byte> b, Image image, bool upload, out ImageSelection selected, out ulong length)
     {
         selected = default; length = 0;
-        if ((U64(b, 0) & 3) != 0 || U32(b, 8) != 0 || U32(b, 12) != 0 ||
-            !TransferSelection(b[16..], image, out selected) || !ZeroOffset(b[32..]) ||
+        if (!TransferSelection(b[16..], image, out selected) || !ZeroOffset(b[32..]) ||
             !MipExtent(b[44..], image, selected.Mip)) return false;
-        length = (ulong)image.MipWidth(selected.Mip) * image.MipHeight(selected.Mip) * selected.Layers * 4;
-        return true;
+        return DirectVulkanTextureCopyLayout.TryFootprint(image.Format, image.MipWidth(selected.Mip), image.MipHeight(selected.Mip),
+            selected.Layers, U64(b, 0), U32(b, 8), U32(b, 12), upload, out length);
     }
 
     private static int CopyBufferImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
@@ -683,7 +681,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             !d.Images.TryGetValue(f[3], out var image) || !image.Bound || !TextureFormat(image.Format) || (image.Usage & TransferDestination) == 0)
             return Poison(c);
 
-        if (image.Samples != 1 || !BufferImageRegion(b, image, out var selected, out ulong length) ||
+        if (image.Samples != 1 || !BufferImageRegion(b, image, true, out var selected, out ulong length) ||
             !TryResourceRange(d, f[2], U64(b, 0), length, TransferSource, out var buffer, out var read) ||
             !TrackImageSelection(d, c, image, f[3], TransferDstLayout, selected, define: true)) return Poison(c);
         fixed (byte* ptr = b)

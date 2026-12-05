@@ -171,6 +171,12 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         CHECK(image.imageFormatProperties.maxExtent.width >= 2 &&
               image.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
     }
+    input.format = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+    CHECK(vkGetPhysicalDeviceImageFormatProperties2KHR(physical, &input, &image) == VK_SUCCESS);
+    CHECK(image.imageFormatProperties.maxMipLevels >= 2 &&
+          image.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+    CHECK(!baseFeatures.textureCompressionETC2 && !baseFeatures.textureCompressionASTC_LDR &&
+          !baseFeatures.textureCompressionBC);
     input.format = VK_FORMAT_R8G8B8A8_UNORM;
     input.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     input.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;

@@ -4,6 +4,7 @@
 #include "shaders/address-sample-spirv.h"
 #include "shaders/array-sample-spirv.h"
 #include "shaders/cube-sample-spirv.h"
+#include "shaders/etc2-edge-spirv.h"
 #include "shaders/instanced-mesh-spirv.h"
 #include "shaders/interpolation-spirv.h"
 #include "shaders/mip-chain-spirv.h"
@@ -83,11 +84,13 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdPushConstants);
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
+    const int compressedTexture = viewportMode == 47;
     const int extraTexture = viewportMode >= 44 && viewportMode <= 46;
     const int srgbTexture = viewportMode == 44 || viewportMode == 46;
     const int bgraTexture = viewportMode == 45 || viewportMode == 46;
-    const VkFormat textureFormat = bgraTexture ? (srgbTexture ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM)
-                                               : (srgbTexture ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
+    const VkFormat textureFormat = compressedTexture ? VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
+                                   : bgraTexture ? (srgbTexture ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM)
+                                                 : (srgbTexture ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
     const int cubeSample = viewportMode == 39;
     const int addressSample = viewportMode >= 40 && viewportMode <= 43;
     const int arraySample = viewportMode == 37 || viewportMode == 38;
@@ -111,8 +114,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int chain = (viewportMode >= 11 && viewportMode <= 15) || arraySample || cubeSample;
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
-    const int sampled =
-        (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample || extraTexture;
+    const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample ||
+                        extraTexture || compressedTexture;
     const int separate = viewportMode == 7 || viewportMode == 38;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
@@ -257,6 +260,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const uint32_t srgbDecoded[4] = {0xa0860d37, 0x6037860d, 0xe00d3786, 0xc0be5a04};
     if (extraTexture)
         memcpy(texels, srgbEncoded, sizeof(texels));
+    // ETC2 RGB8 individual-mode constant blocks: repeated 4-bit RGB
+    // endpoints and zero selectors (+2 modifier); unused padding distinct.
+    const uint64_t etc2Words[8] = {0xdeadbeefdeadbeefULL, 0xff,    0xff00, 0x1234567812345678ULL, 0xffff, 0xff00ff,
+                                   0xcafebabecafebabeULL, 0xffff00};
+    const uint64_t etc2Tight[5] = {0xff, 0xff00, 0xffff, 0xff00ff, 0xffff00};
     if (sampled) {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(physical, textureFormat, &fp);
@@ -271,6 +279,17 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                 .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        if (compressedTexture) {
+            ti.format = textureFormat;
+            ti.extent = (VkExtent3D){7, 5, 1};
+            ti.mipLevels = 2;
+            ti.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            VkImageFormatProperties props;
+            CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, ti.format, ti.imageType, ti.tiling, ti.usage, 0,
+                                                           &props) == VK_SUCCESS);
+            CHECK(props.maxExtent.width >= 7 && props.maxMipLevels >= 2 && props.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+            CHECK(!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT));
+        }
         if (extraTexture) {
             ti.format = textureFormat;
             ti.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -338,6 +357,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             tv.subresourceRange.baseMipLevel = mipImplicit ? 1 : 0;
             tv.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
         }
+        if (compressedTexture)
+            tv.subresourceRange.levelCount = 2;
         if (arraySample) {
             tv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
             tv.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 1, 2};
@@ -362,7 +383,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         VkDeviceMemory uploadMemory = VK_NULL_HANDLE;
         if (!chain) {
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                     .size = sizeof(texels),
+                                     .size = compressedTexture ? sizeof(etc2Words) : sizeof(texels),
                                      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
             CHECK(vkCreateBuffer(device, &bi, NULL, &upload) == VK_SUCCESS);
             vkGetBufferMemoryRequirements(device, upload, &req);
@@ -423,7 +444,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             CHECK(vkBeginCommandBuffer(uc, &ub) == VK_SUCCESS);
         }
         if (!chain) {
-            vkCmdUpdateBuffer(uc, upload, 0, sizeof(texels), texels);
+            vkCmdUpdateBuffer(uc, upload, 0, compressedTexture ? sizeof(etc2Words) : sizeof(texels),
+                              compressedTexture ? (const void*)etc2Words : (const void*)texels);
             VkMemoryBarrier uploadBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                              .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
@@ -451,7 +473,17 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             region.imageSubresource.mipLevel = 3;
             region.imageSubresource.baseArrayLayer = 15;
         }
-        if (cubeSample) {
+        if (compressedTexture) {
+            region = (VkBufferImageCopy){.bufferOffset = 8,
+                                         .bufferRowLength = 12,
+                                         .bufferImageHeight = 8,
+                                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                         .imageExtent = {7, 5, 1}};
+            vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            region = (VkBufferImageCopy){
+                .bufferOffset = 56, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1}, .imageExtent = {3, 2, 1}};
+            vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        } else if (cubeSample) {
             for (unsigned face = 0; face < 6; ++face)
                 for (unsigned mip = 0; mip < 2; ++mip) {
                     VkClearColorValue value = {
@@ -483,18 +515,28 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             }
         } else
             vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        if (extraTexture) {
+        if (extraTexture || compressedTexture) {
             ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
                                  NULL, 1, &ib);
+            if (compressedTexture) {
+                region = (VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                             .imageExtent = {7, 5, 1}};
+                vkCmdCopyImageToBuffer(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+                region = (VkBufferImageCopy){.bufferOffset = 32,
+                                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1},
+                                             .imageExtent = {3, 2, 1}};
+            }
             vkCmdCopyImageToBuffer(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
         }
-        ib.oldLayout = extraTexture ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        ib.oldLayout = (extraTexture || compressedTexture) ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                                           : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        ib.srcAccessMask = extraTexture ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.srcAccessMask =
+            (extraTexture || compressedTexture) ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
         ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0,
                              NULL, 1, &ib);
@@ -511,7 +553,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
         vkFreeCommandBuffers(device, pool, 1, &uc);
-        if (extraTexture) {
+        if (extraTexture || compressedTexture) {
             void* map;
             CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS);
             if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
@@ -519,8 +561,13 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory, .size = VK_WHOLE_SIZE};
                 CHECK(vkInvalidateMappedMemoryRanges(device, 1, &inv) == VK_SUCCESS);
             }
-            for (unsigned i = 0; i < 4; i++)
-                CHECK(((const uint32_t*)map)[i] == texels[i]);
+            if (compressedTexture) {
+                for (unsigned i = 0; i < 5; i++)
+                    CHECK(((const uint64_t*)map)[i] == etc2Tight[i]);
+            } else {
+                for (unsigned i = 0; i < 4; i++)
+                    CHECK(((const uint32_t*)map)[i] == texels[i]);
+            }
             vkUnmapMemory(device, memory);
         }
         if (mipmapped) {
@@ -663,9 +710,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                    .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                    .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                    .minLod = mipLinear ? 0.5f : 0.0f,
-                                   .maxLod = mipImplicit ? 1.0f
-                                             : chain     ? 3.0f
-                                                         : 0.0f};
+                                   .maxLod = compressedTexture ? 1.0f
+                                             : mipImplicit     ? 1.0f
+                                             : chain           ? 3.0f
+                                                               : 0.0f};
         if (addressSample) {
             sci.addressModeU = sci.addressModeV = (VkSamplerAddressMode)(viewportMode - 40);
             sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
@@ -1114,6 +1162,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.codeSize = sizeof(address_sample_frag);
         sm.pCode = address_sample_frag;
     }
+    if (compressedTexture) {
+        sm.codeSize = sizeof(etc2_edge_frag);
+        sm.pCode = etc2_edge_frag;
+    }
     if (varying) {
         sm.codeSize = uvTexture ? sizeof(varying_texture_frag) : sizeof(varying_color_frag);
         sm.pCode = uvTexture ? varying_texture_frag : varying_color_frag;
@@ -1560,12 +1612,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 for (unsigned mip = 0; mip < 2; ++mip)
                     CHECK(faceMip[face][mip] > 0);
         } else if (sampled) {
-            unsigned counts[4] = {0}, interpolated = 0;
+            unsigned counts[4] = {0}, interpolated = 0, etc2Counts[5] = {0};
             for (unsigned i = 0; i < side * side; ++i) {
                 if (pixels[i] == 0xffff0000u)
                     continue;
                 unsigned quadrant = (i / side >= side / 2 ? 2 : 0) + (i % side >= side / 2 ? 1 : 0);
-                if (extraTexture) {
+                if (compressedTexture) {
+                    const uint32_t decoded[5] = {0xff0202ffu, 0xff02ff02u, 0xff02ffffu, 0xffff02ffu, 0xffffff02u};
+                    unsigned cell = (i % side) & 1 ? 4 : quadrant;
+                    uint32_t expected = decoded[cell];
+                    etc2Counts[cell]++;
+                    CHECK(pixels[i] == expected);
+                } else if (extraTexture) {
                     for (unsigned ch = 0; ch < 4; ch++) {
                         unsigned sourceChannel = bgraTexture && (ch == 0 || ch == 2) ? 2 - ch : ch;
                         uint32_t expected = srgbTexture ? srgbDecoded[quadrant] : srgbEncoded[quadrant];
@@ -1620,6 +1678,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 red++;
             }
             CHECK(red == 288 && counts[0] && counts[1] && counts[2] && counts[3] && pixels[0] == 0xffff0000u);
+            if (compressedTexture)
+                for (unsigned cell = 0; cell < 5; cell++)
+                    CHECK(etc2Counts[cell] > 0);
             if (linear)
                 CHECK(interpolated > 100);
         } else {
@@ -1728,6 +1789,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (compressedTexture)
+        line("PASS: real native ETC2 RGB8 padded block upload, tight raw readback and 7x5/3x2 edge mip GPU decode");
     else if (extraTexture)
         line(bgraTexture
                  ? (srgbTexture

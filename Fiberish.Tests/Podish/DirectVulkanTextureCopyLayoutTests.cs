@@ -1,0 +1,42 @@
+using Podish.Core.Graphics;
+using Xunit;
+
+namespace Fiberish.Tests.Podish;
+
+public sealed class DirectVulkanTextureCopyLayoutTests
+{
+    [Theory]
+    [InlineData(7u, 5u, 1u, 8ul, 12u, 8u, true, 40ul)]
+    [InlineData(7u, 5u, 2u, 8ul, 12u, 12u, true, 112ul)]
+    [InlineData(7u, 5u, 1u, 0ul, 0u, 0u, false, 32ul)]
+    [InlineData(3u, 2u, 1u, 56ul, 0u, 0u, true, 8ul)]
+    [InlineData(1u, 1u, 3u, 0ul, 0u, 0u, false, 24ul)]
+    public void Etc2EdgesAndPaddedRows(uint width, uint height, uint layers, ulong offset,
+        uint row, uint imageHeight, bool upload, ulong expected)
+    {
+        Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(147, width, height, layers, offset, row, imageHeight, upload, out var bytes));
+        Assert.Equal(expected, bytes);
+    }
+
+    [Theory]
+    [InlineData(4ul, 0u, 0u, true)]
+    [InlineData(0ul, 6u, 0u, true)]
+    [InlineData(0ul, 9u, 0u, true)]
+    [InlineData(0ul, 8u, 4u, true)]
+    [InlineData(0ul, 8u, 9u, true)]
+    [InlineData(0ul, 12u, 8u, false)]
+    [InlineData(0ul, 4294967292u, 0u, true)]
+    [InlineData(18446744073709551608ul, 0u, 0u, true)]
+    public void RejectsMisalignedOrUnrepresentableEtc2Footprints(ulong offset, uint row, uint imageHeight, bool upload)
+    {
+        Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(147, 7, 5, 1, offset, row, imageHeight, upload, out _));
+    }
+
+    [Fact]
+    public void OrdinaryFormatsStayTightlyPacked()
+    {
+        Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(50, 7, 5, 2, 4, 0, 0, false, out var bytes));
+        Assert.Equal(280ul, bytes);
+        Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(50, 7, 5, 2, 4, 8, 8, true, out _));
+    }
+}

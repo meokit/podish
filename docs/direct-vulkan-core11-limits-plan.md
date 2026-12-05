@@ -1181,3 +1181,35 @@ order (unequal B/R values) and sRGB conversion / unchanged alpha with
 288 foreground pixels and byte-exact raw roundtrip for each additional
 format. Both legacy/promoted queries, stock SMP and the concurrent
 native 1.1-ceiling HAL fixture pass.
+
+### First individual compressed sampled format: ETC2 RGB8 UNORM
+
+The real driver supports all three compression family feature queries, but
+the guest still reports all three bits false and rejects a request to
+enable them. Vulkan explicitly permits querying individual format
+properties even without enabling the corresponding family feature
+([VkPhysicalDeviceFeatures](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html)).
+The bridge exposes only VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK in the compressed
+domain, and only to the extent supported by the actual native format and
+image-format queries. No ASTC, BC, ETC2 alpha/EAC family coverage, render
+attachments, clears, blits, linear tiling or cube-compatible compressed
+images are claimed.
+
+Copy footprint validation shares one reviewed format table. ETC2 RGB8 uses
+4x4 blocks of 8 bytes; full mip edge extents round up to a block. Offsets
+must be block-byte aligned; nonzero upload row length/image height are
+checked against extent and block alignment. Checked row/slice/last-byte
+arithmetic rejects overflow and row-byte pitch above INT32_MAX, followed
+by existing buffer/allocation range validation. Upload staging covers the
+exact enclosing footprint; readback stays tight so untouched padding is
+not overwritten by staging. Both legacy and Copy2 use the same helper.
+Image definition, layouts, and retirement remain per mip/layer cell.
+
+The Bionic probe uploads native ETC2 constant-color blocks to a 7x5 base
+mip using byte offset 8 and a 12-texel padded row, and to its 3x2 edge mip
+at offset 56. It copies both mips back tight, checks all five original
+compressed words, and samples five distinct decoded colors (every base
+quadrant and the small mip), 288 foreground/736 background pixels.
+Token, stock SMP and four concurrent HAL paths under a native 1.1
+ceiling pass. The format queries succeed while the three guest
+compression feature bits remain false. No budget or version increase.
