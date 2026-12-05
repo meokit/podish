@@ -385,3 +385,9 @@ unsupported. Actual 16-slot native layout support, allocation, bulk
 write+copy in one call, two-entry sparse template update and separate
 GPU dispatches read first/middle/last elements (47/54/61/68 then
 87/94/101/108); all input and guard values remain unchanged.
+
+The first larger-slot step raises 16 → 64. Actual native layout
+support and create/allocate, full 64-entry write, copy and sparse
+template (crossing slot 32) plus first/middle/last shader GPU
+readback passed on KosmicKrisp. Existing 16-entry and four-set
+tests remain in the promoted probe.

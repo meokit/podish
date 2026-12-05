@@ -104,7 +104,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     vkDestroyDescriptorPool(device, descriptorPool, NULL);
     vkDestroyDescriptorSetLayout(device, layout, NULL);
     line("PASS: maintenance1 descriptor pool exhaustion real OUT_OF_POOL_MEMORY");
-    binding.descriptorCount = 17; // Exceeds the current per-set cap.
+    binding.descriptorCount = 65; // Exceeds the current per-set cap.
     vkGetDescriptorSetLayoutSupportKHR(device, &layoutInfo, &support);
     CHECK(!support.supported);
     line("PASS: native maintenance3 properties/descriptor layout support and actual creation");
@@ -656,6 +656,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(descriptor_template_probe(loader, physical, device, queue, pool) == 0);
     CHECK(four_sets_probe(loader, physical, device, queue, pool) == 0);
     CHECK(descriptor_array_probe(loader, physical, device, queue, pool, 16) == 0);
+    CHECK(descriptor_array_probe(loader, physical, device, queue, pool, 64) == 0);
 #endif
     vkDestroyCommandPool(device, pool, NULL);
     for (unsigned i = 0; i < 2; ++i) {

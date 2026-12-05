@@ -99,7 +99,7 @@ LIMITS = [
     ('limits.maxFramebufferLayers', 256, 1, 'whole-array framebuffer profile'),
     ('limits.maxColorAttachments', 4, 1, 'attachment profile'),
     ('limits.maxPushConstantsSize', 128, 128, 'PhysicalProfile.PushBytes'),
-    ('core11Properties.maxPerSetDescriptors', 1024, 16, 'PhysicalProfile.DescriptorSlots'),
+    ('core11Properties.maxPerSetDescriptors', 1024, 64, 'PhysicalProfile.DescriptorSlots'),
     ('core11Properties.maxMemoryAllocationSize', 1 << 30, 32 << 20, 'PhysicalProfile.AllocationBytes'),
     ('core11Properties.maxMultiviewViewCount', 6, 6, 'multiview negotiated'),
     ('core11Properties.maxMultiviewInstanceIndex', (1 << 27)-1, (1 << 27)-1, 'multiview negotiated'),
@@ -186,7 +186,7 @@ def render():
         'subgroupQuadOperationsInAllStages': 'subgroup execution absent',
         'pointClippingBehavior': 'actual maintenance2 property', 'maxMultiviewViewCount': '6, native gated',
         'maxMultiviewInstanceIndex': '2^27-1, native gated', 'protectedNoFault': 'protected memory disabled; query absent',
-        'maxPerSetDescriptors': '16: mandatory minimum blocker', 'maxMemoryAllocationSize': '32 MiB: mandatory minimum blocker',
+        'maxPerSetDescriptors': '64: mandatory minimum blocker', 'maxMemoryAllocationSize': '32 MiB: mandatory minimum blocker',
     }
     fields = [m['name'] for m in VULKAN_INVENTORY['structures']['VkPhysicalDeviceVulkan11Properties']['members']
               if m['name'] not in ('sType', 'pNext')]
