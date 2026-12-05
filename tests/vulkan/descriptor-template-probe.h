@@ -3,6 +3,7 @@
 #include "shaders/compute-spirv.h"
 #include "shaders/core11-compute-spirv.h"
 #include "shaders/device-group-compute-spirv.h"
+#include "shaders/relaxed-block-spirv.h"
 #include "shaders/robust-buffer-spirv.h"
 #include "shaders/storage-class-compute-spirv.h"
 #include "shaders/storage16-compute-spirv.h"
@@ -412,6 +413,51 @@ static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, Vk
     vkDestroyPipeline(device, halfPipeline, NULL);
     line("PASS: native 16-bit storage feature, exact 18-byte descriptor, vector and scalar GPU write/readback, padding "
          "unchanged");
+    float* relaxed = maps[0];
+    for (unsigned j = 0; j < 16; j++)
+        relaxed[j] = -99.0f;
+    relaxed[0] = 1;
+    relaxed[1] = 2;
+    relaxed[2] = 3;
+    relaxed[3] = 4;
+    relaxed[4] = 77;
+    if (!(flags[0] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[0], .size = VK_WHOLE_SIZE};
+        CHECK(vkFlushMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    }
+    shortRange.range = 32;
+    vkUpdateDescriptorSets(device, 1, &shortWrite, 0, NULL);
+    sm.codeSize = sizeof(relaxed_compute);
+    sm.pCode = relaxed_compute;
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_SUCCESS);
+    ci.stage.module = shader;
+    VkPipeline relaxedPipeline;
+    CHECK(vkCreateComputePipelines(device, 0, 1, &ci, NULL, &relaxedPipeline) == VK_SUCCESS);
+    vkDestroyShaderModule(device, shader, NULL);
+    VkCommandBuffer relaxedCmd;
+    CHECK(vkAllocateCommandBuffers(device, &ca, &relaxedCmd) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(relaxedCmd, &begin) == VK_SUCCESS);
+    vkCmdBindPipeline(relaxedCmd, VK_PIPELINE_BIND_POINT_COMPUTE, relaxedPipeline);
+    vkCmdBindDescriptorSets(relaxedCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, NULL);
+    vkCmdDispatch(relaxedCmd, 1, 1, 1);
+    CHECK(vkEndCommandBuffer(relaxedCmd) == VK_SUCCESS);
+    VkSubmitInfo relaxedSubmit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &relaxedCmd};
+    CHECK(vkQueueSubmit(queue, 1, &relaxedSubmit, 0) == VK_SUCCESS);
+    CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+    if (!(flags[0] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        VkMappedMemoryRange r = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[0], .size = VK_WHOLE_SIZE};
+        CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    }
+    CHECK(relaxed[0] == 1 && relaxed[1] == 2 && relaxed[2] == 3 && relaxed[3] == 4 && relaxed[4] == 77);
+    CHECK(relaxed[5] == 5 && relaxed[6] == 10 && relaxed[7] == 17);
+    for (unsigned j = 8; j < 16; j++)
+        CHECK(relaxed[j] == -99);
+    vkFreeCommandBuffers(device, pool, 1, &relaxedCmd);
+    vkDestroyPipeline(device, relaxedPipeline, NULL);
+    line("PASS: real relaxed block layout, vec3 offsets 4 and 20, exact GPU storage readback and untouched guards");
     destroy(device, templ, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, pipelineLayout, NULL);

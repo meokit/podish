@@ -493,7 +493,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ResourceRange read;
         if (requirement.MinimumBytes > reference.Range)
         {
-            if (!TryRobustRange(d, reference.A, reference.Offset, reference.Range, requirement.MinimumBytes, 16, out read))
+            if (!requirement.RobustEligible || !TryRobustRange(d, reference.A, reference.Offset, reference.Range, requirement.MinimumBytes, 16, out read))
                 return false;
         }
         else if (!TryResourceRange(d, reference.A, reference.Offset, requirement.MinimumBytes, 16, out _, out read))

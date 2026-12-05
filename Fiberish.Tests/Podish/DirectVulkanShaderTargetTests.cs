@@ -30,6 +30,41 @@ public sealed class DirectVulkanShaderTargetTests
         }, shader.Storage.Accesses);
     }
 
+    [Fact]
+    public void PinnedValidatorNegotiatesRelaxedLayoutAndReflectsMembers()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("RelaxedLayoutShaderFixtures")!);
+        var modules = Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};");
+        Assert.Equal(2, modules.Count);
+        foreach (Match module in modules)
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            var bytes = MemoryMarshal.AsBytes(words.AsSpan());
+            Assert.Equal(-3, validator!.Check(bytes, false, false, true, ShaderTarget.Vulkan10, false, out _));
+            Assert.Equal(0, validator.Check(bytes, false, false, true, ShaderTarget.Vulkan10, false, out var shader, relaxedLayout: true));
+            Assert.Equal(0, validator.Check(bytes, false, false, true, ShaderTarget.Vulkan11, false, out _));
+            if (module.Groups[1].Value == "relaxed_compute")
+            {
+                Assert.Equal(32u, shader!.Storage!.MinimumBytes);
+                Assert.False(shader.Storage.RobustEligible);
+                Assert.Equal(new DirectVulkanShaderValidator.StorageAccess[] {
+                    new(0, 4, true, false), new(4, 12, true, false), new(20, 12, false, true)
+                }, shader.Storage.Accesses);
+            }
+            else
+            {
+                Assert.Equal(16u, shader!.Uniform!.Value.MinimumBytes);
+                Assert.False(shader.Uniform.Value.RobustEligible);
+                Assert.Equal(16u, shader.PushBytes);
+            }
+        }
+    }
+
     // Explicitly opt in to the pinned trusted host validator, just like
     // production. The standard registry/policy tests need no host dependency.
     [Fact]

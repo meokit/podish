@@ -871,3 +871,33 @@ padding. The pinned validator test independently checks intervals
 token, SMP HAL (native API ceiling 1.1), and stock Android loader pass.
 Broader member/array layouts and other shader-stage domains remain
 restricted; no claim of full feature CTS coverage or core 1.1 promotion.
+
+### Relaxed block layout
+
+`VK_KHR_relaxed_block_layout` has no feature bit or Vulkan command. It
+is available with a trusted validator and native 1.1+ session/device,
+and must be enabled for the Vulkan 1.0 guest. The pinned SPIRV-Tools
+library supplies immutable options via spvValidatorOptionsCreate,
+spvValidatorOptionsSetRelaxBlockLayout and spvValidateWithOptions; the
+Vulkan 1.1 target uses its default relaxed layout rules. The options and
+binary descriptors are host-owned, and no guest-supplied option or
+native pointer is accepted. The ordinary Vulkan 1.0 environment
+continues to reject the relaxed-only fixture.
+
+The bounded static block profile supports 32-bit scalar and vector
+members with actual widths (4/8/12/16 bytes), and scalar-aligned offsets.
+The official validator determines legal layout, including vector
+straddling, before the resource reflection checks. The existing 256-byte
+block bound, 128-byte push bound, descriptor ranges and ownership
+checks remain. Storage read/write staging uses exact intervals, uniform
+blocks are read-only, and push data uses the existing checked command
+snapshot. The robustness exception is confined to the old 16-byte
+aligned member layout. Nested structures, dynamic/runtime array
+resource indexing and arbitrary descriptor interfaces are still absent.
+
+Native compute GPU readback verifies relaxed vec3 offsets 4 and 20 with
+a 32-byte descriptor (results 5,10,17; sentinel and padding unchanged).
+The actual stock Android loader also renders a triangle with vec3 at
+offset 4 in both a uniform block and a push-constant block, obtaining
+288 red/736 blue pixels. The same fixture is rejected without relaxed
+layout and passes the official Vulkan 1.1 validator environment.

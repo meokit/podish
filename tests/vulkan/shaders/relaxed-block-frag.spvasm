@@ -1,0 +1,65 @@
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 34
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %outColor
+               OpExecutionMode %main OriginUpperLeft
+               OpSource GLSL 450
+               OpName %main "main"
+               OpName %outColor "outColor"
+               OpName %Params "Params"
+               OpMemberName %Params 0 "unused"
+               OpMemberName %Params 1 "color"
+               OpName %data "data"
+               OpName %Tint "Tint"
+               OpMemberName %Tint 0 "alpha"
+               OpMemberName %Tint 1 "tint"
+               OpName %pc "pc"
+               OpDecorate %outColor Location 0
+               OpMemberDecorate %Params 0 Offset 0
+               OpMemberDecorate %Params 1 Offset 4
+               OpDecorate %Params Block
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 0
+               OpMemberDecorate %Tint 0 Offset 0
+               OpMemberDecorate %Tint 1 Offset 4
+               OpDecorate %Tint Block
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+   %outColor = OpVariable %_ptr_Output_v4float Output
+    %v3float = OpTypeVector %float 3
+     %Params = OpTypeStruct %float %v3float
+%_ptr_Uniform_Params = OpTypePointer Uniform %Params
+       %data = OpVariable %_ptr_Uniform_Params Uniform
+        %int = OpTypeInt 32 1
+      %int_1 = OpConstant %int 1
+%_ptr_Uniform_v3float = OpTypePointer Uniform %v3float
+       %Tint = OpTypeStruct %float %v3float
+%_ptr_PushConstant_Tint = OpTypePointer PushConstant %Tint
+         %pc = OpVariable %_ptr_PushConstant_Tint PushConstant
+%_ptr_PushConstant_v3float = OpTypePointer PushConstant %v3float
+      %int_0 = OpConstant %int 0
+%_ptr_PushConstant_float = OpTypePointer PushConstant %float
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+         %17 = OpAccessChain %_ptr_Uniform_v3float %data %int_1
+         %18 = OpLoad %v3float %17
+         %23 = OpAccessChain %_ptr_PushConstant_v3float %pc %int_1
+         %24 = OpLoad %v3float %23
+         %25 = OpFMul %v3float %18 %24
+         %28 = OpAccessChain %_ptr_PushConstant_float %pc %int_0
+         %29 = OpLoad %float %28
+         %30 = OpCompositeExtract %float %25 0
+         %31 = OpCompositeExtract %float %25 1
+         %32 = OpCompositeExtract %float %25 2
+         %33 = OpCompositeConstruct %v4float %30 %31 %32 %29
+               OpStore %outColor %33
+               OpReturn
+               OpFunctionEnd

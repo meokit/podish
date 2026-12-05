@@ -18,14 +18,22 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal const int MaxModuleBytes = 64 * 1024;
     private const uint MaxIds = 4096;
     private const int Valid = 0, Unsupported = 1, Invalid = -4, NativeOutOfMemory = -2;
-    internal readonly record struct UniformRequirement(uint Binding, uint MinimumBytes);
+    internal readonly record struct UniformRequirement(uint Binding, uint MinimumBytes, bool RobustEligible);
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(uint Binding, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement? Uniform, bool VertexInput, StorageRequirement? Storage, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
 
-    private readonly nint _library, _context10, _context11;
-    private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic;
+    private readonly nint _library, _context10, _context11, _relaxedLayoutOptions;
+    private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic, _destroyOptions;
     private readonly delegate* unmanaged[Cdecl]<nint, uint*, nuint, nint*, int> _validate;
+    private readonly delegate* unmanaged[Cdecl]<nint, nint, ConstBinary*, nint*, int> _validateOptions;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ConstBinary
+    {
+        internal uint* Code;
+        internal nuint WordCount;
+    }
     private readonly delegate* unmanaged[Cdecl]<nint, void*, uint*, nuint,
         delegate* unmanaged[Cdecl]<void*, int, uint, uint, uint, uint, uint, int>,
         delegate* unmanaged[Cdecl]<void*, ParsedInstruction*, int>, nint*, int> _parse;
@@ -82,6 +90,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             _destroyContext = (delegate* unmanaged[Cdecl]<nint, void>)Export("spvContextDestroy");
             _destroyDiagnostic = (delegate* unmanaged[Cdecl]<nint, void>)Export("spvDiagnosticDestroy");
             _validate = (delegate* unmanaged[Cdecl]<nint, uint*, nuint, nint*, int>)Export("spvValidateBinary");
+            _validateOptions = (delegate* unmanaged[Cdecl]<nint, nint, ConstBinary*, nint*, int>)Export("spvValidateWithOptions");
+            var createOptions = (delegate* unmanaged[Cdecl]<nint>)Export("spvValidatorOptionsCreate");
+            _destroyOptions = (delegate* unmanaged[Cdecl]<nint, void>)Export("spvValidatorOptionsDestroy");
+            var setRelaxLayout = (delegate* unmanaged[Cdecl]<nint, byte, void>)Export("spvValidatorOptionsSetRelaxBlockLayout");
+            _relaxedLayoutOptions = createOptions();
+            if (_relaxedLayoutOptions == 0) throw new InvalidOperationException("SPIRV-Tools validator options initialization failed.");
+            setRelaxLayout(_relaxedLayoutOptions, 1);
             _parse = (delegate* unmanaged[Cdecl]<nint, void*, uint*, nuint,
                 delegate* unmanaged[Cdecl]<void*, int, uint, uint, uint, uint, uint, int>,
                 delegate* unmanaged[Cdecl]<void*, ParsedInstruction*, int>, nint*, int>)Export("spvBinaryParse");
@@ -100,6 +115,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
     public void Dispose()
     {
+        if (_relaxedLayoutOptions != 0) _destroyOptions(_relaxedLayoutOptions);
         if (_context10 != 0) _destroyContext(_context10);
         if (_context11 != 0) _destroyContext(_context11);
         NativeLibrary.Free(_library);
@@ -107,7 +123,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
     // Called only with a single bounded guest snapshot under the device gate.
     // Exact same snapshot is passed to the real driver after both checks.
-    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, ShaderTarget target, bool subgroupBasic, out Shader? shader, bool storage16 = false)
+    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, ShaderTarget target, bool subgroupBasic, out Shader? shader, bool storage16 = false, bool relaxedLayout = false)
     {
         shader = null;
         if (bytes.Length < 20 || (bytes.Length & 3) != 0) return -3;
@@ -123,12 +139,17 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             int result;
             try
             {
-                result = _validate(context, code, (nuint)words.Length, &diagnostic);
+                if (relaxedLayout && !core11)
+                {
+                    var binary = new ConstBinary { Code = code, WordCount = (nuint)words.Length };
+                    result = _validateOptions(context, _relaxedLayoutOptions, &binary, &diagnostic);
+                }
+                else result = _validate(context, code, (nuint)words.Length, &diagnostic);
             }
             finally { if (diagnostic != 0) _destroyDiagnostic(diagnostic); }
             if (result != Valid) return result == NativeOutOfMemory ? -1 : -3;
 
-            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass || core11, core11 && subgroupBasic, storage16);
+            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass || core11, core11 && subgroupBasic, storage16, relaxedLayout || core11);
             var handle = GCHandle.Alloc(policy);
             diagnostic = 0;
             try
@@ -166,7 +187,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     // capability/storage class, and input/output declarations. SPIRV-Tools
     // owns binary decoding, instruction grammar, ID/type/control-flow rules,
     // and Vulkan environment validation. Unknown features fail closed.
-    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic, bool storage16)
+    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic, bool storage16, bool relaxedLayout)
     {
         private const uint Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12;
         private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61, StorageBuffer16BitCapability = 4433;
@@ -487,11 +508,29 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private uint MemberBytes(uint id, bool writable, bool push)
         {
             if (writable || push ? Vector4_32(id) : Float4(id)) return 16;
+            var t = _types[id];
+            if (relaxedLayout)
+            {
+                bool typed = writable || push;
+                bool Valid32(uint scalar) => Float32(scalar) || typed && Int32(scalar);
+                if (Valid32(id)) return 4;
+                if (t.Kind == Op.TypeVector && t.B is >= 2 and <= 4 && Valid32(t.A)) return t.B * 4;
+            }
             if (!writable || !storage16) return 0;
             if (Scalar16(id)) return 2;
-            var t = _types[id];
             return t.Kind == Op.TypeVector && t.B is >= 2 and <= 4 && Scalar16(t.A) ? t.B * 2 : 0;
         }
+        private bool MemberOffset(uint memberType, uint offset, uint length, uint limit)
+        {
+            if (length == 0 || length > limit || offset > limit - length) return false;
+            var type = _types[memberType];
+            bool narrow = Scalar16(memberType) || type.Kind == Op.TypeVector && Scalar16(type.A);
+            uint alignment = narrow ? 2u : relaxedLayout ? 4u : 16u;
+            // Full block layout rules (including vector straddling) were
+            // checked by the official validator before this byte reflection.
+            return (offset & (alignment - 1)) == 0;
+        }
+
         private bool ArrayLength(Type t, out uint count) => _constants.TryGetValue(t.B, out count) && count is > 0 and <= 64;
         // Bound aggregate storage without implementing arbitrary recursive type
         // analysis: simple vectors/matrices, one-dimensional arrays of scalars
@@ -591,10 +630,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         !_blocks.Contains(pointer.A) || block.Members!.Length is < 1 or > 8) return null;
                     for (uint member = 0; member < block.Members.Length; member++)
                     {
-                        if (!Vector4_32(block.Members[member]) ||
-                            !_offsets.TryGetValue((pointer.A, member), out uint offset) ||
-                            offset > 112 || (offset & 15) != 0) return null;
-                        pushBytes = Math.Max(pushBytes, offset + 16);
+                        uint length = MemberBytes(block.Members[member], false, true);
+                        if (!_offsets.TryGetValue((pointer.A, member), out uint offset) ||
+                            !MemberOffset(block.Members[member], offset, length, 128)) return null;
+                        pushBytes = Math.Max(pushBytes, offset + length);
                     }
                     continue;
                 }
@@ -614,8 +653,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     for (uint member = 0; member < block.Members.Length; member++)
                     {
                         uint length = MemberBytes(block.Members[member], writable, false);
-                        if (length == 0 || !_offsets.TryGetValue((pointer.A, member), out uint offset) ||
-                            offset > 256 - length || (offset & (length == 16 ? 15u : 1u)) != 0) return null;
+                        if (!_offsets.TryGetValue((pointer.A, member), out uint offset) ||
+                            !MemberOffset(block.Members[member], offset, length, 256)) return null;
                         robustEligible &= length == 16 && (offset & 15) == 0;
                         required = Math.Max(required, offset + length);
                         uint access = _storageAccesses.GetValueOrDefault((id, member));
@@ -630,7 +669,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         if (!writes) return null;
                         storageBuffer = new StorageRequirement(binding, required, accesses.ToArray(), robustEligible);
                     }
-                    else uniform = new UniformRequirement(binding, required);
+                    else uniform = new UniformRequirement(binding, required, robustEligible);
                     continue;
                 }
                 if (variable.Storage is not (Input or Output)) continue;

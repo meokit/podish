@@ -273,8 +273,9 @@ int main(void) {
                                   "VK_KHR_descriptor_update_template",
                                   "VK_KHR_device_group",
                                   "VK_KHR_storage_buffer_storage_class",
-                                  "VK_KHR_16bit_storage"};
-    dci.enabledExtensionCount = 19;
+                                  "VK_KHR_16bit_storage",
+                                  "VK_KHR_relaxed_block_layout"};
+    dci.enabledExtensionCount = 20;
     dci.ppEnabledExtensionNames = promotedExts;
     VkPhysicalDevice16BitStorageFeatures storage16 = {.sType =
                                                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};

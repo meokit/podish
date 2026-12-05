@@ -1,7 +1,9 @@
 // Legal public-loader triangle probe. Deliberate invalid arguments remain
 // in direct bridge fixtures because a stock loader may dereference invalid
 // dispatchable handles before reaching the HAL.
+#include "shaders/relaxed-block-spirv.h"
 #include "shaders/triangle-spirv.h"
+#include <string.h>
 static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
                       VkBuffer readback, VkDeviceMemory memory, VkMemoryPropertyFlags flags, unsigned viewportMode) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
@@ -41,8 +43,22 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkMapMemory);
     LOAD(vkUnmapMemory);
     LOAD(vkInvalidateMappedMemoryRanges);
+    LOAD(vkFlushMappedMemoryRanges);
+    LOAD(vkCreateBuffer);
+    LOAD(vkDestroyBuffer);
+    LOAD(vkGetBufferMemoryRequirements);
+    LOAD(vkBindBufferMemory);
+    LOAD(vkCreateDescriptorSetLayout);
+    LOAD(vkDestroyDescriptorSetLayout);
+    LOAD(vkCreateDescriptorPool);
+    LOAD(vkDestroyDescriptorPool);
+    LOAD(vkAllocateDescriptorSets);
+    LOAD(vkUpdateDescriptorSets);
+    LOAD(vkCmdBindDescriptorSets);
+    LOAD(vkCmdPushConstants);
     enum { Side = 32 };
-    const int mixed = viewportMode >= 3;
+    const int mixed = viewportMode == 3 || viewportMode == 4;
+    const int relaxed = viewportMode == 5;
     const int negativeViewport = viewportMode == 1 || viewportMode == 2;
     VkImageLayout depthLayout = viewportMode == 3 ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
                                                   : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
@@ -167,6 +183,68 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
 #endif
     CHECK(vkCreateFramebuffer(device, &fci, NULL, &frame) == VK_SUCCESS);
     VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkBuffer uniformBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory uniformMemory = VK_NULL_HANDLE;
+    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+    VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
+    VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+    VkPushConstantRange pushRange = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    if (relaxed) {
+        VkBufferCreateInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 16, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+        CHECK(vkCreateBuffer(device, &bi, NULL, &uniformBuffer) == VK_SUCCESS);
+        vkGetBufferMemoryRequirements(device, uniformBuffer, &req);
+        type = 0;
+        while (type < mp.memoryTypeCount &&
+               (!(req.memoryTypeBits & (1u << type)) ||
+                !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
+            type++;
+        CHECK(type < mp.memoryTypeCount);
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        CHECK(vkAllocateMemory(device, &ai, NULL, &uniformMemory) == VK_SUCCESS);
+        CHECK(vkBindBufferMemory(device, uniformBuffer, uniformMemory, 0) == VK_SUCCESS);
+        void* mapped;
+        CHECK(vkMapMemory(device, uniformMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+        const float color[4] = {99, 1, 0, 0}; // vec3 begins at byte 4
+        memcpy(mapped, color, sizeof(color));
+        if (!(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange r = {
+                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = uniformMemory, .size = VK_WHOLE_SIZE};
+            CHECK(vkFlushMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+        }
+        vkUnmapMemory(device, uniformMemory);
+        VkDescriptorSetLayoutBinding binding = {.binding = 0,
+                                                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                                .descriptorCount = 1,
+                                                .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
+        VkDescriptorSetLayoutCreateInfo di = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding};
+        CHECK(vkCreateDescriptorSetLayout(device, &di, NULL, &setLayout) == VK_SUCCESS);
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+        VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                          .maxSets = 1,
+                                          .poolSizeCount = 1,
+                                          .pPoolSizes = &ps};
+        CHECK(vkCreateDescriptorPool(device, &dpi, NULL, &descriptorPool) == VK_SUCCESS);
+        VkDescriptorSetAllocateInfo dai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                           .descriptorPool = descriptorPool,
+                                           .descriptorSetCount = 1,
+                                           .pSetLayouts = &setLayout};
+        CHECK(vkAllocateDescriptorSets(device, &dai, &descriptorSet) == VK_SUCCESS);
+        VkDescriptorBufferInfo dbi = {uniformBuffer, 0, 16};
+        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                      .dstSet = descriptorSet,
+                                      .dstBinding = 0,
+                                      .descriptorCount = 1,
+                                      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                      .pBufferInfo = &dbi};
+        vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+        lci.setLayoutCount = 1;
+        lci.pSetLayouts = &setLayout;
+        lci.pushConstantRangeCount = 1;
+        lci.pPushConstantRanges = &pushRange;
+    }
     VkPipelineLayout layout = 0;
     CHECK(vkCreatePipelineLayout(device, &lci, NULL, &layout) == VK_SUCCESS);
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -206,8 +284,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                    .codeSize = sizeof(triangle_vert),
                                    .pCode = triangle_vert};
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
-    sm.codeSize = sizeof(triangle_frag);
-    sm.pCode = triangle_frag;
+    sm.codeSize = relaxed ? sizeof(relaxed_frag) : sizeof(triangle_frag);
+    sm.pCode = relaxed ? relaxed_frag : triangle_frag;
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
                                 .depthFailOp = VK_STENCIL_OP_KEEP,
@@ -339,6 +417,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, passNumber ? checkPipeline : pipeline);
         if (viewportMode == 2)
             vkCmdSetViewport(cmd, 0, 1, &viewport);
+        if (relaxed) {
+            const float tint[4] = {1, 1, 1, 1}; // alpha at 0, vec3 at 4
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(tint), tint);
+        }
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);
         barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -388,6 +471,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkDestroyPipeline(device, checkPipeline, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
+    if (relaxed) {
+        vkDestroyDescriptorPool(device, descriptorPool, NULL);
+        vkDestroyDescriptorSetLayout(device, setLayout, NULL);
+        vkDestroyBuffer(device, uniformBuffer, NULL);
+        vkFreeMemory(device, uniformMemory, NULL);
+    }
     vkDestroyFramebuffer(device, frame, NULL);
     vkDestroyRenderPass(device, pass, NULL);
     if (mixed) {
@@ -408,6 +497,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (relaxed)
+        line("PASS: relaxed native uniform and push constant vec3 at byte 4, 288 red pixels");
     else
         line("PASS: standard stock-loader real SPIR-V triangle GPU draw, 288 red + 736 blue pixels");
     return 0;
