@@ -1,6 +1,6 @@
 # Direct Vulkan: core device dispatch, stage 6a
 
-Latest update: [stage 6b](#stage-6b-transfer-resource-views-descriptor-objects-15-more-operations) adds 15 operations; 32 required device procs remain.
+Latest update: stage 6c (below) adds 7 operations; 25 required device procs remain.
 
 Status: experimental opt-in token and Android HAL personalities, **not a
 complete Vulkan 1.0 implementation or a working stock Android device dispatch**.
@@ -403,3 +403,233 @@ Raw logs on the local test host: `/tmp/stage6b-matrix-*.log`,
 `/tmp/stage6b-stock-*.log`, `/tmp/stage6b-native-core.log`,
 `/tmp/stage6b-native-build.log`, `/tmp/stage6b-smp-build.log`,
 `/tmp/stage6b-gles-*.log`, `/tmp/stage6b-venus*.log`.
+
+# Stage 6c: shader resources, vertex/index draw and dynamic state (7 more operations)
+
+The latest stock Android 13 loader logs contain **25 missing mandatory
+device procedures** (71 at stage 5, 47 at 6a, 32 at 6b). Seven more
+operations have genuine native semantics. This is still an experimental
+opt-in bridge; standard loader logical device creation remains blocked.
+
+## Reusable validated uniform profile
+
+All shaders still pass the exact bounded guest snapshot through the
+pinned official SPIRV-Tools Vulkan 1.0 validator and its grammar-aware
+binary parser. No test hashes, exact code lengths or source-specific
+signatures in production. The host's separate narrow compatibility
+policy additionally accepts:
+
+- At most one fragment uniform block in descriptor set 0, binding
+  0..31, 1..4 flat vec4 float32 members, aligned explicit offsets
+  within 256 bytes. No arrays, storage buffer, sampler/texture,
+  descriptor arrays, writable resource or extension capabilities.
+  Reflect required binding and minimum byte range from the actual
+  declarations. The official validated instruction metadata checks
+  that only a direct constant-member access chain and plain vec4
+  load access this storage; no pointer escape, alias, nested dynamic
+  indexing, or arbitrary native address.
+- Resource interface checks are not a complete proof of arbitrary
+  SPIR-V program semantics. The storage policy also bounds all
+  aggregate pointer-chain indices and dynamic vector indices using
+  the official parser's type and ID metadata. Only constant indices,
+  or direct loads of the host's bounded vertex/instance builtins
+  (0..2 and 0 respectively), can prove a dynamic index. Arbitrary
+  shader-computed or uniform/attribute-derived array indices fail
+  closed even when the module is legal Vulkan. Existing procedural
+  triangle fixtures remain supported. This is not a custom binary
+  decoder or a general-purpose SPIR-V dataflow verifier.
+- Pipeline layout permits either zero or exactly one translated
+  descriptor set layout and no push constants. At pipeline creation
+  the reflected uniform binding must match a single uniform-buffer
+  descriptor visible to the fragment stage. Store the reflected
+  requirement with the native pipeline, independent of shader-module
+  lifetime.
+- Actual `vkCmdBindDescriptorSets`: graphics point, first set 0,
+  one translated set, zero dynamic offsets, exact layout-token
+  compatibility. Binding can occur before or inside a render pass.
+  Draw requires initialized uniform slot, sufficient descriptor
+  byte range and valid bound buffer interval. The resource interval
+  is added to submit's GPU-read/staging bookkeeping; coherent mapped
+  writes are uploaded each submit, explicit noncoherent flush still
+  applies. GPU writes overlapping a graphics-read interval in the
+  same command are rejected; transfer barrier destination stages
+  now include appropriate uniform/index/vertex-attribute reads.
+- Descriptor mutation/free/pool reset/destroy invalidates recording
+  or executable commands that bound the affected set. Destroying a
+  pipeline layout or set layout respects the conservative graphics
+  object dependency graph. Owner teardown destroys native command
+  pools, then descriptor pools, graphics objects, descriptor layouts,
+  and subsequently referenced allocations. No outstanding GPU use
+  survives an accepted synchronous submit.
+
+Actual Bionic draw uses two different legally validated uniform
+programs (binding 0 single vec4 and binding 3 two members), then changes
+mapped buffer data and submits the *same* native recorded draw again.
+All changed color pixels are verified, not just one sample; zero
+descriptor layout, missing bind, too-short descriptor range, mutation
+of bound descriptor after recording, malformed modules and unsupported
+uniform arrays are rejected before native GPU execution. The bounded
+metadata profile is reusable, not specific to the shader fixtures.
+
+## Vertex and index binding, draw
+
+The shader profile also accepts one plain vec2 float32 vertex input,
+location 0, direct load only, no user varying outputs, no builtin
+vertex/instance index in this vertex-attribute profile. Arbitrary
+vertex input values are accepted, but arbitrary attribute-derived
+memory indices are not. Native format features for R32G32_SFLOAT
+are queried and the buffer feature bit exposed if supported.
+One per-vertex binding 0, one attribute 0 of that format, aligned
+stride 8..256 and nonoverlapping attribute interval inside stride.
+Existing procedural vertex profile remains separate.
+
+- `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer` pass only actual
+  device-owned bound buffer handles and validated offsets, usage
+  and index type (uint16/uint32). Binding-only commands retain
+  resource identities and are invalidated upon buffer destruction.
+- Nonindexed draws still cover exactly three vertices, one instance,
+  zero firstVertex/firstInstance. Vertex input draw requires a valid
+  full three-attribute interval, even with a nonzero binding offset
+  and padded stride. The interval participates in coherent staging
+  and lifetime checks.
+- `vkCmdDrawIndexed` supports one three-index triangle per command,
+  one instance, zero signed vertexOffset and firstInstance,
+  bounded firstIndex. The index buffer must have a live coherent
+  guest staging mapping covering the exact selected index interval
+  at submit time. After all other uploads, snapshot those 6/12
+  guest bytes, check every value in [0,2], and upload **that exact
+  validated snapshot** to the allocation's own existing native map.
+  Does not trust guest addresses as host pointers or race a second
+  read of mutable guest memory against index validation. Earlier
+  validation only at record time would be insufficient: the probe
+  deliberately changes the mapped index after EndCommandBuffer and
+  the invalid submit is rejected before native execution. No GPU
+  writer may overlap any graphics-read interval in the command.
+  Noncoherent/unmapped or GPU-produced indices, arbitrary base
+  vertex, restart, multi-instance and indirect commands are deferred.
+  No claim that all spec-valid index buffers are accepted.
+
+Bionic checks native nonindexed, uint16 indexed and uint32 indexed
+draws, actual 288/128 triangle pixels, nonzero allocation/buffer/
+firstIndex offsets and stride, combined uniform + indexed draw,
+invalid index snapshot, and invalidation of recording with only a
+bound resource. The original two procedural GPU programs still
+produce exactly their original pixels.
+
+## Registry-driven AAPCS64 FP and long-frame plumbing
+
+The pinned registry supplies the C parameter declarations and types.
+The generator now assigns integer and FP argument register banks
+independently (x0..x7 and s0..s7/d0..d7), treating C array parameters
+as decayed pointers and spilling subsequent scalar slots to the
+caller's stack. FP values are copied as bits with FMOV, not converted.
+The actual native `vkCmdSetLineWidth` call exercises a dispatchable
+handle in x0 and float width in s0 through both guest personalities.
+Structural checks cover the real registry signatures of SetDepthBias
+(three FP registers), SetBlendConstants (pointer, not FP) and
+WaitEvents (11 arguments, now representable).
+
+Compact (64B) and extended (96B) frames retain identical bytes,
+including fixed descriptor word 7. New long 112B frame (14 words,
+args 7..12 after the descriptor, aligned 128B thunk stack) uses
+0xc0705056/57. Exact frame size per operation and request matching
+is generated for C#; token/HAL descriptor and owner validation
+unchanged. Bionic actually tests rejection of a long request
+masquerading as the compact QueueWaitIdle operation; the legal
+compact call still works. **WaitEvents itself is not exported**:
+the long ABI is tested structurally and the real ioctl size gate,
+not yet via an accepted long-argument native operation. No artificial
+production endpoint for testing the frame.
+
+The ABI-only commit reproduced every previous token and HAL ELF byte
+exactly (SHA256 token
+`f50fcbebc07a43c64c00226dbe186146fcc40aac4d5dcb7f86d8acac964b9137`,
+HAL `e5444ed1e0680e832229bc41ce33161f0c823e81efa73f8cd29c895be6a11530`).
+Compiler-free generation remains intact; test-only glslangValidator
+and Clang/LLD generate independent fixtures, never production libraries.
+
+## Actual dynamic state
+
+`vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdSetLineWidth`: native
+commands, not guest emulation. Native pipeline dynamic-state structs
+accept unique viewport/scissor/line-width enums, 1..3 states. Static
+viewport/scissor pointers are not read when the corresponding state
+is dynamic; their counts still equal one. Setters allow first 0,
+count one, finite integer-valued positive viewport and bounded
+nonnegative scissor, normal depth range 0..1. Draw checks required
+states set and bounds inside active framebuffer; binding a static
+pipeline conservatively invalidates corresponding dynamic state.
+Core line width 1.0 really forwards the FP argument; wide lines
+remain disabled, a width of 2 is rejected and poisons recording.
+The test renders filled triangles, not line polygons, so pixel
+observability comes from viewport/scissor, not a line-width visual
+change. Native viewport offset (8,8), extent 16x16, and half-screen
+scissor crop the original alternative triangle to exactly 16 green
+pixels (1008 blue), both driver backends. Missing dynamic state
+and invalid pointers are rejected.
+
+Depth bias, blend constants, depth bounds and stencil state not yet
+implemented: existing pipeline has no depth/stencil attachment,
+no depth bias or blending. A genuine corresponding resource and
+pipeline domain is needed before adding the rest, not resolver-only
+setters. Indirect draw likewise still needs a validated GPU-visible
+argument/index data strategy.
+
+## Remaining stock loader mandatory device functions (25)
+
+- Allocation/sparse (2): `vkGetDeviceMemoryCommitment`, `vkQueueBindSparse`.
+- Other dynamic state (6): `vkCmdSetDepthBias`, `vkCmdSetBlendConstants`,
+  `vkCmdSetDepthBounds`, `vkCmdSetStencilCompareMask`,
+  `vkCmdSetStencilWriteMask`, `vkCmdSetStencilReference`.
+- Indirect graphics (2): `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`.
+- Compute (3): `vkCreateComputePipelines`, `vkCmdDispatch`, `vkCmdDispatchIndirect`.
+- Attachment/resolve (3): `vkCmdClearDepthStencilImage`,
+  `vkCmdClearAttachments`, `vkCmdResolveImage`.
+- GPU synchronization/query (6): `vkCmdSetEvent`, `vkCmdResetEvent`,
+  `vkCmdWaitEvents`, `vkCmdBeginQuery`, `vkCmdEndQuery`,
+  `vkCmdCopyQueryPoolResults`.
+- Push constants, subpasses, secondary buffer (3): `vkCmdPushConstants`,
+  `vkCmdNextSubpass`, `vkCmdExecuteCommands`.
+
+Actual loader instance, physical discovery and failed device cleanup
+still pass. The 25 remaining entry points must be addressed in real
+spec-aware implementation slices before claiming the stock logical
+device dispatch gate. Shader sampled texture read, general descriptors,
+broader vertex/index/indirect data and synchronization remain further
+work even beyond resolver completion. WSI/native buffers/HWC/full
+Vulkan conformance and asynchronous execution are separate.
+
+## Stage 6c actual verification (Apple M5 Max, 2026-12-05)
+
+Representative real Bionic GPU output (both MoltenVK and KosmicKrisp):
+
+```text
+PASS: real GPU update/upload/copy/nearest blit and nonuniform readback
+PASS: original SPIR-V main/main draw; 288 red, 736 blue pixels (geometry checked)
+PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)
+PASS: real uniform shader binding 0, mapped data, 288 green then red pixels
+PASS: real uniform shader binding 3, two vec4 members, 128 red then green pixels
+PASS: real vertex-buffer draw, nonzero binding offset and stride, 288 red pixels
+PASS: real uint16 indexed draw, validated submit snapshot, 128 green pixels
+PASS: real uint32 indexed draw and uniform descriptor, 288 pixels, checked index snapshot
+PASS: real dynamic viewport/scissor, clipping to 16 green pixels, FP line width 1
+PASS: real GPU timestamp reset/write/availability/stride and blocking-wait rejection
+PASS: fenced GPU fill and semaphore-ordered readback (4096 bytes)
+```
+
+| Regression | Result |
+|---|---|
+| Native and AArch64 SMP Release CLI builds | Pass, 0 errors (existing native artifacts reused) |
+| Native Core | 2452 pass, 1 existing skip, 0 fail |
+| Generator | 9/9 pass, including mixed FP and long frame encodings |
+| Compiler-free MSBuild generation | Pass; PATH restricted to python3 and sh |
+| Actual Bionic GPU draw/transfer/sync matrix | 8/8 pass, both drivers × token/HAL × native/SMP |
+| SMP lifecycle | Existing 32 shared-device sync and 32 descriptor lifetimes; 4 concurrent full GPU lifetimes including abandon of live graphics, descriptor, vertex/index and mapped resources |
+| Missing trusted validator | Real Bionic fail-closed, image/transfer still usable |
+| Native generated/legacy i386 GLES and Venus UAPI/fallback | Both GLES 3.0 probes and both Venus probes pass |
+| Stock Android loader | Both drivers: 25 missing procedures, vkCreateDevice -3, fd cleanup pass; expected exit 7 |
+
+Raw logs: `/tmp/stage6c-matrix-*.log`, `/tmp/stage6c-stock-*.log`,
+`/tmp/stage6c-validator-missing.log`, `/tmp/stage6c-native-core.log`,
+`/tmp/stage6c-native-build.log`, `/tmp/stage6c-smp-build.log`,
+`/tmp/stage6c-gles-*.log`, `/tmp/stage6c-venus*.log`.

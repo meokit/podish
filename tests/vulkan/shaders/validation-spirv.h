@@ -1,5 +1,5 @@
 // Additional legal SPIR-V 1.0 modules (test fixtures only).
-// Generated from adjacent GLSL sources with glslangValidator -V -Os,
+// Generated from adjacent GLSL sources with glslangValidator -V (original fixtures -Os),
 // --target-env vulkan1.0, and alternate entry names for triangle-alt.
 // Each binary validated by spirv-val --target-env vulkan1.0.
 static const uint32_t triangle_alt_vert[] = {
