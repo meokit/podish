@@ -7,7 +7,7 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192,
+    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384,
 }
 
 internal enum NativeSync2Path { None, Core, Khr }
@@ -15,6 +15,14 @@ internal enum NativeTimelinePath { None, Core, Khr }
 internal enum NativeMaintenance1Path { None, Core, Khr }
 internal enum NativeMaintenance2Path { None, Core, Khr }
 internal enum NativeMultiviewPath { None, Core, Khr }
+internal enum NativeDepthResolvePath { None, Core, Khr }
+internal readonly record struct NativeDepthResolveCapability(NativeDepthResolvePath Path, uint DepthModes, uint StencilModes, bool IndependentNone, bool Independent)
+{
+    internal bool Supports(uint depth, uint stencil) => Path != NativeDepthResolvePath.None &&
+        (depth != 0 || stencil != 0) && Valid(depth, DepthModes) && Valid(stencil, StencilModes) &&
+        (depth == stencil || (depth == 0 || stencil == 0 ? IndependentNone : Independent));
+    private static bool Valid(uint mode, uint modes) => mode == 0 || (mode & (mode - 1)) == 0 && (mode & modes) != 0;
+}
 internal enum NativeRenderPass2Path { None, Core, Khr }
 internal readonly record struct NativeMultiviewCapability(NativeMultiviewPath Path, uint ViewCount, uint InstanceIndex);
 
@@ -36,6 +44,15 @@ internal static class DirectVulkanCapabilityPolicy
     {
         if (Math.Min(instanceApi, physicalApi) >= ((1u << 22) | (2u << 12))) return NativeRenderPass2Path.Core;
         return extension ? NativeRenderPass2Path.Khr : NativeRenderPass2Path.None;
+    }
+
+    internal static NativeDepthResolveCapability DepthResolve(uint instanceApi, uint physicalApi, bool extension,
+        uint depthModes, uint stencilModes, bool independentNone, bool independent, bool multisample)
+    {
+        if (!multisample || (depthModes & stencilModes & 1) == 0) return default;
+        var path = Math.Min(instanceApi, physicalApi) >= ((1u << 22) | (2u << 12))
+            ? NativeDepthResolvePath.Core : extension ? NativeDepthResolvePath.Khr : NativeDepthResolvePath.None;
+        return path == NativeDepthResolvePath.None ? default : new(path, depthModes & 15, stencilModes & 13, independentNone, independent);
     }
 
     internal static bool RenderPass2Dependencies(GuestExtension enabled) =>

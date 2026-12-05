@@ -23,6 +23,13 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
                   f'_Static_assert({constant} == {stype}, "{name} sType");',
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 for name, member, offset in [
+    ("VkPhysicalDeviceDepthStencilResolveProperties", "supportedDepthResolveModes", 16),
+    ("VkPhysicalDeviceDepthStencilResolveProperties", "supportedStencilResolveModes", 20),
+    ("VkPhysicalDeviceDepthStencilResolveProperties", "independentResolveNone", 24),
+    ("VkPhysicalDeviceDepthStencilResolveProperties", "independentResolve", 28),
+    ("VkSubpassDescriptionDepthStencilResolve", "depthResolveMode", 16),
+    ("VkSubpassDescriptionDepthStencilResolve", "stencilResolveMode", 20),
+    ("VkSubpassDescriptionDepthStencilResolve", "pDepthStencilResolveAttachment", 24),
     ("VkPhysicalDevicePointClippingProperties", "pointClippingBehavior", 16),
     ("VkImageViewUsageCreateInfo", "usage", 16),
     ("VkAttachmentDescription2", "flags", 16), ("VkAttachmentDescription2", "finalLayout", 48),

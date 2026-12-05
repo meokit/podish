@@ -256,3 +256,40 @@ All four KHR commands execute; direct missing dependencies, disabled
 resolver and malformed nested pNext are rejected. Native token, SMP HAL
 four concurrent lifetimes, actual API ceiling1.1 native KHR path and stock
 SMP all pass. Depth/stencil resolve is a separate next gate.
+
+## Standard depth/stencil resolve prerequisite
+
+The standard `VK_KHR_depth_stencil_resolve` is offered only when RenderPass2
+is actually available, with guest enablement contingent on RenderPass2
+(and transitively maintenance2/multiview). On the host, core 1.2 or the actual
+KHR extension is required. PhysicalProperties2 is queried on the real
+driver. The restricted profile intersects resolve modes with the standard
+depth (SAMPLE_ZERO/AVERAGE/MIN/MAX) and stencil (SAMPLE_ZERO/MIN/MAX)
+domain, checks SAMPLE_ZERO on both aspects, and checks native 4x
+RGBA8 and D32S8 attachment support. Independence flags are actual native
+values. The native KHR dependency is enabled on the native 1.1 path.
+
+Supported domain: one inline subpass, one 4x RGBA8 color attachment,
+one 4x D32_SFLOAT_S8_UINT depth/stencil attachment and one single-sample
+D32S8 resolve attachment, both depth/stencil images pre-cleared and
+explicitly transitioned to DEPTH_STENCIL_ATTACHMENT_OPTIMAL, LOAD/STORE.
+Only one-bit supported resolve modes, not both NONE; differing modes
+must satisfy native independence properties. Whole-array multiview resolve,
+depth-only formats, arbitrary layouts, and other sample counts remain
+outside this slice. The target is independently typed, retained by the
+framebuffer and command's used-image/view lists, and must not alias the
+source. Both source and target state commit only after native completion.
+No software resolve and no guest pointer passed to native.
+
+Real Bionic test uses the generated token, HAL wrapper (four concurrent
+SMP owners), host native 1.1 KHR path and stock Android loader. A 4x
+source is precleared depth .5/stencil 3, the different single-sample
+target .1/stencil 7. Native RenderPass2 performs depth/stencil resolve,
+then another pass renders a triangle with fixed-function depth EQUAL .5
+and stencil EQUAL. Readback shows 288 red and 736 blue pixels for
+SAMPLE_ZERO both, SAMPLE_ZERO depth + NONE stencil (reference 7),
+and MIN depth/MAX stencil (uniform source samples). This verifies both
+aspects and NONE preservation, not differences between individual samples
+for MIN/MAX. Direct probes reject unsupported stencil AVERAGE and wrong
+attachment reference. The 58 generated LP64 structure ABI checks and
+10 Python generation tests pass. No version number change.

@@ -17,6 +17,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         new(GuestExtension.CopyCommands2, "VK_KHR_copy_commands2\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance3, "VK_KHR_maintenance3\0"u8.ToArray(), 1),
         new(GuestExtension.Synchronization2, "VK_KHR_synchronization2\0"u8.ToArray(), 1),
+        new(GuestExtension.DepthStencilResolve, "VK_KHR_depth_stencil_resolve\0"u8.ToArray(), 1),
         new(GuestExtension.RenderPass2, "VK_KHR_create_renderpass2\0"u8.ToArray(), 1),
         new(GuestExtension.Multiview, "VK_KHR_multiview\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance2, "VK_KHR_maintenance2\0"u8.ToArray(), 1),
@@ -30,6 +31,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) |
+        (NativeDepthResolve(s, physical).Path != NativeDepthResolvePath.None ? GuestExtension.DepthStencilResolve : GuestExtension.None) |
         (NativeRenderPass2(s, physical) != NativeRenderPass2Path.None ? GuestExtension.RenderPass2 : GuestExtension.None) |
         (NativeMultiview(s, physical).Path != NativeMultiviewPath.None ? GuestExtension.Multiview : GuestExtension.None) |
         (NativeMaintenance2(s, physical) != NativeMaintenance2Path.None ? GuestExtension.Maintenance2 : GuestExtension.None) |
@@ -191,8 +193,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!ReadPromotedOutput(task, output, DirectVulkanStruct.PhysicalDeviceProperties2, out ulong next))
             return InitializationFailed;
-        Span<ulong> nodes = stackalloc ulong[5];
-        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[5];
+        Span<ulong> nodes = stackalloc ulong[6];
+        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[6];
         Span<byte> header = stackalloc byte[16];
         int count = 0;
         while (next != 0)
@@ -207,6 +209,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreProperties => GuestExtension.TimelineSemaphore,
                 DirectVulkanStruct.PhysicalDevicePointClippingProperties => GuestExtension.Maintenance2,
                 DirectVulkanStruct.PhysicalDeviceMultiviewProperties => GuestExtension.Multiview,
+                DirectVulkanStruct.PhysicalDeviceDepthStencilResolveProperties => GuestExtension.DepthStencilResolve,
                 _ => GuestExtension.None
             };
             if (required == GuestExtension.None || (AvailableDeviceExtensions(s, physical) & required) == 0 ||
@@ -244,6 +247,12 @@ internal sealed unsafe partial class DirectVulkanDevice
             {
                 var capability = NativeMultiview(s, physical);
                 Put32(native, 16, capability.ViewCount); Put32(native, 20, capability.InstanceIndex);
+            }
+            else if (type == DirectVulkanStruct.PhysicalDeviceDepthStencilResolveProperties)
+            {
+                var capability = NativeDepthResolve(s, physical);
+                Put32(native, 16, capability.DepthModes); Put32(native, 20, capability.StencilModes);
+                Put32(native, 24, capability.IndependentNone ? 1u : 0u); Put32(native, 28, capability.Independent ? 1u : 0u);
             }
             else if (type == DirectVulkanStruct.PhysicalDevicePointClippingProperties && U32(native, 16) > 1)
                 return InitializationFailed;

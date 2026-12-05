@@ -820,6 +820,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             return ExtensionNotPresent;
         if ((enabled & GuestExtension.RenderPass2) != 0 && !DirectVulkanCapabilityPolicy.RenderPass2Dependencies(enabled))
             return ExtensionNotPresent;
+        if ((enabled & GuestExtension.DepthStencilResolve) != 0 && (enabled & GuestExtension.RenderPass2) == 0) return ExtensionNotPresent;
+        var depthResolveCapability = (enabled & GuestExtension.DepthStencilResolve) != 0 ? NativeDepthResolve(s, physical) : default;
         var renderPass2Path = (enabled & GuestExtension.RenderPass2) != 0 ? NativeRenderPass2(s, physical) : NativeRenderPass2Path.None;
         var maintenance2Path = (enabled & GuestExtension.Maintenance2) != 0 ? NativeMaintenance2(s, physical) : NativeMaintenance2Path.None;
         var maintenance1Path = (enabled & GuestExtension.Maintenance1) != 0 ? NativeMaintenance1(s, physical) : NativeMaintenance1Path.None;
@@ -866,10 +868,11 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         Put32(nativeTimeline, 16, timeline ? 1u : 0u);
         InitHeader(nativeMultiview, (uint)DirectVulkanStruct.PhysicalDeviceMultiviewFeatures);
         Put32(nativeMultiview, 16, multiview ? 1u : 0u);
-        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name,
+        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name, depthResolveExt = DepthResolveName,
             feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview)
         {
-            byte** nativeExtensions = stackalloc byte*[7];
+            byte** nativeExtensions = stackalloc byte*[8];
+            if (depthResolveCapability.Path == NativeDepthResolvePath.Khr) nativeExtensions[ci.ExtensionCount++] = depthResolveExt;
             if (renderPass2Path == NativeRenderPass2Path.Khr) nativeExtensions[ci.ExtensionCount++] = renderPass2Ext;
             if (multiviewCapability.Path == NativeMultiviewPath.Khr) nativeExtensions[ci.ExtensionCount++] = multiviewExt;
             if (maintenance2Path == NativeMaintenance2Path.Khr) nativeExtensions[ci.ExtensionCount++] = maintenance2Ext;
@@ -891,7 +894,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
         if (destroy == 0) return InitializationFailed;
         Device device;
-        try { device = new Device(handle, destroy) { Extensions = enabled, MultiviewCapability = multiview ? multiviewCapability : default }; }
+        try { device = new Device(handle, destroy) { Extensions = enabled, DepthResolveCapability = depthResolveCapability, MultiviewCapability = multiview ? multiviewCapability : default }; }
         catch
         {
             ((delegate* unmanaged<nint, void*, void>)destroy)(handle, null);

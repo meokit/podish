@@ -175,12 +175,13 @@ static int run_promoted(void) {
                           "VK_KHR_maintenance1",
                           "VK_KHR_maintenance2",
                           "VK_KHR_multiview",
-                          "VK_KHR_create_renderpass2"};
+                          "VK_KHR_create_renderpass2",
+                          "VK_KHR_depth_stencil_resolve"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 12,
+                              .enabledExtensionCount = 13,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
@@ -208,7 +209,7 @@ static int run_promoted(void) {
     features.pNext = &sync2;
     dci.enabledExtensionCount = 6;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 12;
+    dci.enabledExtensionCount = 13;
     multiview.multiviewGeometryShader = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     multiview.multiviewGeometryShader = VK_FALSE;
@@ -237,7 +238,7 @@ static int run_promoted(void) {
     CHECK(createSem && createSem(device, &semInfo, NULL, &disabledSemaphore) == VK_ERROR_FEATURE_NOT_PRESENT);
     vkDestroyDevice(device, NULL);
     device = NULL;
-    dci.enabledExtensionCount = 12;
+    dci.enabledExtensionCount = 13;
     timeline.pNext = &multiview;
     multiview.multiview = VK_FALSE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
@@ -255,7 +256,7 @@ static int run_promoted(void) {
     sync2.synchronization2 = VK_TRUE;
     timeline.timelineSemaphore = VK_TRUE;
     timeline.pNext = &multiview;
-    dci.enabledExtensionCount = 12;
+    dci.enabledExtensionCount = 13;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
     CHECK(!vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));

@@ -14,9 +14,10 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_maintenance2") ? 2 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_multiview") ? 4 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_create_renderpass2") ? 8 : 0;
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_depth_stencil_resolve") ? 16 : 0;
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_dynamic_rendering"));
     }
-    CHECK(maintenanceBits == 15);
+    CHECK(maintenanceBits == 31);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);
@@ -37,7 +38,10 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     CHECK(!features.features.geometryShader && !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
           timeline.timelineSemaphore == VK_TRUE && mv.multiview == VK_TRUE && !mv.multiviewGeometryShader &&
           !mv.multiviewTessellationShader);
-    VkPhysicalDeviceMultiviewProperties mp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES};
+    VkPhysicalDeviceDepthStencilResolveProperties ds = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
+    VkPhysicalDeviceMultiviewProperties mp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES,
+                                              .pNext = &ds};
     VkPhysicalDevicePointClippingProperties clipping = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES, .pNext = &mp};
     VkPhysicalDeviceTimelineSemaphoreProperties timelineProps = {
@@ -50,6 +54,8 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
                                               .pNext = &driver};
     vkGetPhysicalDeviceProperties2KHR(physical, &properties);
     CHECK(timelineProps.maxTimelineSemaphoreValueDifference >= UINT32_MAX);
+    CHECK((ds.supportedDepthResolveModes & ds.supportedStencilResolveModes & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) != 0);
+    CHECK(!(ds.supportedStencilResolveModes & VK_RESOLVE_MODE_AVERAGE_BIT));
     CHECK(mp.maxMultiviewViewCount == 6 && mp.maxMultiviewInstanceIndex >= ((1u << 27) - 1));
     CHECK(clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY);
     CHECK(maintenance.maxPerSetDescriptors == 16 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);

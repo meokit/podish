@@ -120,7 +120,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (U32(p, 0) == 0 || U32(p, 4) == 0 || U32(p, 8) == 0 || U32(p, 12) == 0 ||
             U32(p, 16) == 0 || (U32(p, 20) & 1) == 0) return FormatNotSupported;
         Put32(p, 0, Math.Min(U32(p, 0), MaxImageSide)); Put32(p, 4, Math.Min(U32(p, 4), MaxImageSide));
-        Put32(p, 8, 1); Put32(p, 12, 1); Put32(p, 16, Math.Min(U32(p, 16), tiling == 1 ? 1u : MaxImageArrayLayers)); Put32(p, 20, U32(p, 20) & (tiling == 0 && (usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 ? 5u : 1u));
+        Put32(p, 8, 1); Put32(p, 12, 1); Put32(p, 16, Math.Min(U32(p, 16), tiling == 1 ? 1u : MaxImageArrayLayers)); Put32(p, 20, U32(p, 20) & (tiling == 0 && ((usage & ColorAttachment) != 0 && (usage & (SampledImage | TransientAttachment)) == 0 || format == DepthStencil && (usage & DepthAttachment) != 0) ? 5u : 1u));
         Put64(p, 24, Math.Min(U64(p, 24), MaxAllocationBytes));
         return Success;
     }

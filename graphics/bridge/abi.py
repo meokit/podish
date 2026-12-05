@@ -295,6 +295,8 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkRenderPassCreateInfo2", 1000109004, 80),
     ("VkSubpassBeginInfo", 1000109005, 24),
     ("VkSubpassEndInfo", 1000109006, 16),
+    ("VkPhysicalDeviceDepthStencilResolveProperties", 1000199000, 32),
+    ("VkSubpassDescriptionDepthStencilResolve", 1000199001, 32),
 )
 
 def vulkan_canonical_name(name):

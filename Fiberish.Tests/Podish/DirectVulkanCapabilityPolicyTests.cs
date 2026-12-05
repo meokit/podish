@@ -6,6 +6,29 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanCapabilityPolicyTests
 {
     private static uint Api(int minor) => (1u << 22) | ((uint)minor << 12);
+    [Fact]
+    public void DepthResolveRequiresActualPathAndSampleZero()
+    {
+        var native = DirectVulkanCapabilityPolicy.DepthResolve(Api(3), Api(4), false, 47, 45, true, true, true);
+        Assert.Equal(NativeDepthResolvePath.Core, native.Path);
+        Assert.Equal(15u, native.DepthModes);
+        Assert.Equal(13u, native.StencilModes);
+        Assert.True(native.Supports(1, 1));
+        Assert.True(native.Supports(1, 0));
+        Assert.True(native.Supports(4, 8));
+        Assert.False(native.Supports(0, 0));
+        Assert.False(native.Supports(3, 1));
+        Assert.False(native.Supports(1, 2));
+        Assert.Equal(NativeDepthResolvePath.None, DirectVulkanCapabilityPolicy.DepthResolve(Api(1), Api(4), false, 15, 13, true, true, true).Path);
+        var khr = DirectVulkanCapabilityPolicy.DepthResolve(Api(1), Api(4), true, 15, 13, false, false, true);
+        Assert.Equal(NativeDepthResolvePath.Khr, khr.Path);
+        Assert.True(khr.Supports(1, 1));
+        Assert.False(khr.Supports(1, 0));
+        Assert.False(khr.Supports(4, 8));
+        Assert.Equal(NativeDepthResolvePath.None, DirectVulkanCapabilityPolicy.DepthResolve(Api(3), Api(4), false, 15, 12, true, true, true).Path);
+        Assert.Equal(NativeDepthResolvePath.None, DirectVulkanCapabilityPolicy.DepthResolve(Api(3), Api(4), false, 15, 13, true, true, false).Path);
+    }
+
     [Theory]
     [InlineData(0, 4, true, 74)] // Lowered requirements/map/copy only.
     [InlineData(4, 0, true, 74)]
