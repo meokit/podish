@@ -105,9 +105,9 @@ commands alone does not prove 1.1: required multiview and relevant shader
 draw parameters, storage/capability/limit semantics are not present.
 Vulkan 1.2 would add significantly more. Keep the core at 1.0.
 
-Multiview gate: implement real bounded array-layer images/views and
-whole-array transfer/layout tracking; current maxImageArrayLayers=1 and
-whole-image definition rules cannot support multiview. Enable actual
+Multiview gate (implemented below): real bounded array-layer images/views
+and whole-array transfer/layout tracking are required; the original
+maxImageArrayLayers=1 profile could not support multiview. Enable actual
 host multiview feature only when requested; verify the Vulkan minimum
 view-count domain, native properties, render-pass view masks, layered
 attachments, actual shader ViewIndex and two distinct layer color patterns
@@ -162,3 +162,66 @@ distinct colors) through whole-array Copy2 upload/copy/blit/readback on the
 future timeline FIFO. Actual 4x multi-layer clear/resolve returned all
 6144 green pixels. The direct probe rejects a partial array barrier. No
 multiview extension/feature is advertised by this prerequisite alone.
+
+## Genuine standard VK_KHR_multiview
+
+The guest enables the actual standard extension only with Properties2
+available, trusted shader validator loaded, real native core 1.1 or KHR
+extension and native multiview feature, native view-count/instance-index
+and owned color/depth array capacity meeting the required minimum.
+The pinned registry LP64 feature/property/render-pass structures are
+validated. The guest advertises the implemented six views and
+maxMultiviewInstanceIndex = 134217727 (the standard minimum), not the host's
+32 / UINT32_MAX. Geometry and tessellation optional features remain false.
+Guest feature request pNext is typed and bounded; only requested supported
+multiview is enabled in the actual native device create chain. Enabling
+the extension without the feature does not permit ViewIndex modules or
+multiview rendering.
+
+Actual legacy RenderPassMultiviewCreateInfo view masks, dependency offsets
+and correlation arrays are copied into bounded host memory. Masks are
+limited to bits 0..5; noncontiguous masks are legal; correlation masks are
+disjoint subsets of the actual view union. Current supported one/two
+subpass profile uses zero view offset and native same-view dependencies.
+Framebuffer layers remain 1 with native array attachment views covering
+the highest view bit. Depth/stencil is precleared for the whole array and
+uses existing load/store and synchronization rules. Imported PGR1 cannot
+be multiview. If color initial layout is UNDEFINED, full layer coverage
+is required so the whole-image layout remains authoritative. Partial
+masks with explicit uniform initial/final layout preserve unselected
+layers; the whole image is marked defined only if already defined or all
+layers were rendered and stored. No partial-layer transfer or mip layout
+projection, asynchronous graphics, or multiview secondary recording.
+
+Official pinned SPIRV-Tools still validates the original Vulkan 1.0
+module. The reviewed metadata policy accepts only actual SPV_KHR_multiview
+extension + MultiView capability and ViewIndex builtin in vertex/fragment
+on a feature-enabled device. Direct ViewIndex loads have proven bound
+0..5 for aggregate indexing. There are no fixture hashes or shader rewriting.
+The supported direct nonindexed/indexed draw domain admits up to 16
+instances and firstInstance+count-1 <= the advertised minimum index on
+actual multiview pipelines. An InstanceIndex direct-access bound of zero
+is tracked in shader/pipeline metadata and requires a one-instance,
+firstInstance-zero draw; other arithmetic uses can receive the actual
+large index. Existing vertex-buffer and indirect snapshot restrictions
+remain, and ordinary nonmultiview draws keep their original constraints.
+
+Real guest probe: one native draw (not six host repeated draws) into six
+RGBA and six depth/stencil layers, with standard view mask 0x3f and
+correlation mask. Actual vertex shader checks InstanceIndex equality at
+134217727 and uses ViewIndex to shift geometry; fragment shader produces
+six distinct colors from native ViewIndex. Each layer has 288 colored
+and 736 background pixels, and centroid verifies the corresponding
+geometry shift. A second pass with noncontiguous mask 0x21 and a different
+legal fragment shader using bounded ViewIndex table indexing changes only
+layers 0 and 5; all other layers retain their original color and geometry.
+Actual depth/stencil clear and testing across all views are included.
+Direct tests reject mask bit 6, disabled-feature shader module, unsupported
+geometry multiview feature and partial-array barrier before native use.
+Native Bionic token, SMP HAL four independent instances, native API
+ceiling 1.1 (actual core multiview; other promoted KHR paths), stock SMP
+Android libvulkan, old graphics/data plane and stock PGR1 three-frame
+Wayland presentation all pass. This is an actual restricted multiview
+extension domain, not a claim of full Vulkan 1.1 conformance.
+Next prerequisite is real RenderPass2, then depth/stencil resolve and
+dynamic rendering. No private extension or guest version change.

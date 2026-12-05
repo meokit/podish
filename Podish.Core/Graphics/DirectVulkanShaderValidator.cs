@@ -22,7 +22,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal readonly record struct UniformRequirement(uint Binding, uint MinimumBytes);
     internal readonly record struct StorageAccess(uint Offset, bool Read, bool Write);
     internal sealed record StorageRequirement(uint Binding, uint MinimumBytes, StorageAccess[] Accesses);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement? Uniform, bool VertexInput, StorageRequirement? Storage, uint PushBytes);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement? Uniform, bool VertexInput, StorageRequirement? Storage, uint PushBytes, bool Multiview, bool RequiresInstanceZero);
 
     private readonly nint _library, _context;
     private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic;
@@ -106,7 +106,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
     // Called only with a single bounded guest snapshot under the device gate.
     // Exact same snapshot is passed to the real driver after both checks.
-    internal int Check(ReadOnlySpan<byte> bytes, out Shader? shader)
+    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, out Shader? shader)
     {
         shader = null;
         if (bytes.Length < 20 || (bytes.Length & 3) != 0) return -3;
@@ -125,7 +125,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             finally { if (diagnostic != 0) _destroyDiagnostic(diagnostic); }
             if (result != Valid) return result == NativeOutOfMemory ? -1 : -3;
 
-            var policy = new PipelinePolicy((int)words[3]);
+            var policy = new PipelinePolicy((int)words[3], multiview);
             var handle = GCHandle.Alloc(policy);
             diagnostic = 0;
             try
@@ -163,13 +163,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     // capability/storage class, and input/output declarations. SPIRV-Tools
     // owns binary decoding, instruction grammar, ID/type/control-flow rules,
     // and Vulkan environment validation. Unknown features fail closed.
-    private sealed class PipelinePolicy(int bound)
+    private sealed class PipelinePolicy(int bound, bool multiview)
     {
         private const uint Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9;
-        private const uint ShaderCapability = 1, MatrixCapability = 0;
+        private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
-            FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43;
+            FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440;
         private const uint BuiltIn = 11, Location = 30, None = uint.MaxValue;
         // Core opcodes from SPIRV-Headers; parsed instructions, not raw stream offsets.
         private enum Op : ushort
@@ -192,6 +192,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly Type[] _types = new Type[bound];
         private readonly uint[] _valueTypes = new uint[bound];
         private readonly Dictionary<uint, uint> _boundedIndices = [];
+        private readonly HashSet<uint> _instanceIndexValues = [];
+        private bool _requiresInstanceZero, _usesMultiview;
         private readonly Variable[] _variables = new Variable[bound];
         private readonly Dictionary<uint, uint> _constants = [];
         private readonly Dictionary<uint, Decoration> _decorations = [];
@@ -294,15 +296,23 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             return true;
         }
 
-        private bool BoundedIndex(uint id, uint length) =>
-            (_constants.TryGetValue(id, out uint value) || _boundedIndices.TryGetValue(id, out value)) && value < length;
+        private bool BoundedIndex(uint id, uint length)
+        {
+            if (_constants.TryGetValue(id, out uint value)) return value < length;
+            if (!_boundedIndices.TryGetValue(id, out value) || value >= length) return false;
+            // An assumed InstanceIndex=0 bound is part of the pipeline
+            // draw contract, not an unchecked shader assumption.
+            if (_instanceIndexValues.Contains(id)) _requiresInstanceZero = true;
+            return true;
+        }
 
         private bool BoundedAggregateAccess(Op op, ReadOnlySpan<uint> w)
         {
             // This is a bound check on already validated/decoded type and ID
             // metadata, not a new SPIR-V grammar parser. The only nonconstant
             // index proof is a direct load of a builtin whose draw domain is
-            // fixed by the host (VertexIndex 0..2, InstanceIndex 0).
+            // fixed by the host (VertexIndex 0..2, ViewIndex 0..5, and a
+            // pipeline-recorded InstanceIndex=0 constraint when needed).
             if (op is Op.AccessChain or Op.InBoundsAccessChain)
             {
                 uint baseType = _valueTypes[w[3]];
@@ -339,17 +349,26 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (++_instructions > 4096 || (_insideFunction && (!PositionOnlyBlockAccess((Op)opcode, w, operands) ||
                 !UniformAccess((Op)opcode, typeId, resultId, w, operands) || !BoundedAggregateAccess((Op)opcode, w)))) return false;
             if (resultId != 0 && typeId != 0) _valueTypes[resultId] = typeId;
-            if ((Op)opcode == Op.Load && w.Length == 4 && _model == Vertex && Int32(typeId) &&
-                _variables[w[3]].Storage == Input && _decorations.TryGetValue(w[3], out var builtin) &&
-                builtin.Kind == BuiltIn && builtin.Value is VertexIndex or InstanceIndex)
-                _boundedIndices[resultId] = builtin.Value == VertexIndex ? 2u : 0u;
+            if ((Op)opcode == Op.Load && w.Length == 4 && Int32(typeId) &&
+                _variables[w[3]].Storage == Input && _decorations.TryGetValue(w[3], out var builtin) && builtin.Kind == BuiltIn)
+            {
+                if (_model == Vertex && builtin.Value is VertexIndex or InstanceIndex)
+                {
+                    _boundedIndices[resultId] = builtin.Value == VertexIndex ? 2u : 0u;
+                    if (builtin.Value == InstanceIndex) _instanceIndexValues.Add(resultId);
+                }
+                else if (multiview && builtin.Value == ViewIndex && _model is Vertex or Fragment)
+                    _boundedIndices[resultId] = DirectVulkanCapabilityPolicy.MultiviewMinimumViews - 1;
+            }
             // This subset intentionally cannot contain loops, indirect calls,
             // specialization, addressing extensions, or resource-binding groups.
             // Validator verifies any remaining core instruction's legality.
             switch ((Op)opcode)
             {
-                case Op.Capability: return w[1] is ShaderCapability or MatrixCapability;
-                case Op.Extension: return false;
+                case Op.Capability:
+                    if (multiview && w[1] == MultiViewCapability) { _usesMultiview = true; return true; }
+                    return w[1] is ShaderCapability or MatrixCapability;
+                case Op.Extension: return multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8);
                 case Op.ExtInstImport: return Literal(w[2..], "GLSL.std.450\0"u8);
                 case Op.MemoryModel: return w[1] == 0 && w[2] == 1; // Logical / GLSL450
                 case Op.EntryPoint:
@@ -422,6 +441,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         case 3: _bufferBlocks.Add(w[1]); return true; // Vulkan 1.0 BufferBlock
                         case 33: return _bindings.TryAdd(w[1], w[3]); // Binding
                         case 34: return _descriptorSets.TryAdd(w[1], w[3]); // DescriptorSet
+                        case 14: return multiview; // Flat on integer ViewIndex input (official validator checks interface)
                         case 0: case 18: case 42: return true; // precision/invariant/no contraction
                         default: return false;
                     }
@@ -599,12 +619,15 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 {
                     if (decoration.Kind == Location && decoration.Value == 0 && Float2(pointer.A)) vertexInputs++;
                     else if (decoration.Kind == BuiltIn && decoration.Value is VertexIndex or InstanceIndex && Int32(pointer.A)) vertexBuiltins++;
+                    else if (multiview && decoration.Kind == BuiltIn && decoration.Value == ViewIndex && Int32(pointer.A)) _usesMultiview = true;
                     else return null;
                 }
                 else if (variable.Storage == Input)
                 {
                     if (decoration.Kind != BuiltIn || !(decoration.Value == FragCoord && Float4(pointer.A) ||
-                        decoration.Value == FrontFacing && _types[pointer.A].Kind == Op.TypeBool)) return null;
+                        decoration.Value == FrontFacing && _types[pointer.A].Kind == Op.TypeBool ||
+                        multiview && decoration.Value == ViewIndex && Int32(pointer.A))) return null;
+                    if (decoration.Value == ViewIndex) _usesMultiview = true;
                 }
                 else
                 {
@@ -615,10 +638,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             // At most one plain vec2 user vertex input at location zero, no
             // varyings or fragment depth/sample output. The attribute profile
             // has no builtin vertex/instance index (separate procedural profile).
-            if (vertexInputs > 1 || vertexInputs != 0 && vertexBuiltins != 0) return null;
+            if (vertexInputs > 1 || vertexInputs != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs == 1 ||
                 _model == Compute && storageBuffer != null
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniform, vertexInputs == 1, storageBuffer, pushBytes) : null;
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniform, vertexInputs == 1, storageBuffer, pushBytes, _usesMultiview, _requiresInstanceZero) : null;
         }
     }
 }

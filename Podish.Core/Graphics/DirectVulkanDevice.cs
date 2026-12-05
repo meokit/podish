@@ -821,10 +821,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var maintenance2Path = (enabled & GuestExtension.Maintenance2) != 0 ? NativeMaintenance2(s, physical) : NativeMaintenance2Path.None;
         var maintenance1Path = (enabled & GuestExtension.Maintenance1) != 0 ? NativeMaintenance1(s, physical) : NativeMaintenance1Path.None;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
-        if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline))
+        if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline, out bool multiview))
             return FeatureNotPresent;
         NativeSync2Path sync2Path = sync2 ? NativeSync2(s, physical) : NativeSync2Path.None;
         if (sync2 && sync2Path == NativeSync2Path.None) return FeatureNotPresent;
+        var multiviewCapability = (enabled & GuestExtension.Multiview) != 0 ? NativeMultiview(s, physical) : default;
+        if (multiview && multiviewCapability.Path == NativeMultiviewPath.None) return FeatureNotPresent;
         var timelineCapability = timeline ? NativeTimeline(s, physical) : default;
         if (timeline && timelineCapability.Path == NativeTimelinePath.None) return FeatureNotPresent;
         ulong queueAddress = U64(bytes, 24);
@@ -854,15 +856,18 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var ci = new DeviceCreateInfo { SType = 3, QueueCount = 1, Queues = &queue };
         nint handle = 0;
         int rc;
-        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24];
+        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32];
         InitHeader(nativeFeature, (uint)DirectVulkanStruct.PhysicalDeviceSynchronization2Features);
         Put32(nativeFeature, 16, sync2 ? 1u : 0u);
         InitHeader(nativeTimeline, (uint)DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures);
         Put32(nativeTimeline, 16, timeline ? 1u : 0u);
-        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name,
-            feature = nativeFeature, timelineFeature = nativeTimeline)
+        InitHeader(nativeMultiview, (uint)DirectVulkanStruct.PhysicalDeviceMultiviewFeatures);
+        Put32(nativeMultiview, 16, multiview ? 1u : 0u);
+        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName,
+            feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview)
         {
-            byte** nativeExtensions = stackalloc byte*[5];
+            byte** nativeExtensions = stackalloc byte*[6];
+            if (multiviewCapability.Path == NativeMultiviewPath.Khr) nativeExtensions[ci.ExtensionCount++] = multiviewExt;
             if (maintenance2Path == NativeMaintenance2Path.Khr) nativeExtensions[ci.ExtensionCount++] = maintenance2Ext;
             if (maintenance1Path == NativeMaintenance1Path.Khr) nativeExtensions[ci.ExtensionCount++] = maintenance1Ext;
             if (nativeBufferAlignment != 0) nativeExtensions[ci.ExtensionCount++] = extension;
@@ -871,6 +876,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (ci.ExtensionCount != 0) ci.Extensions = nativeExtensions;
             if (sync2) ci.Next = feature;
             if (timeline) { PutPointer(nativeTimeline, 8, ci.Next); ci.Next = timelineFeature; }
+            if (multiview) { PutPointer(nativeMultiview, 8, ci.Next); ci.Next = multiviewFeature; }
             rc = ((delegate* unmanaged<nint, void*, void*, nint*, int>)s.CreateDevice)(physical, &ci, null, &handle);
         }
         if (rc != Success) return rc;
@@ -881,7 +887,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
         if (destroy == 0) return InitializationFailed;
         Device device;
-        try { device = new Device(handle, destroy) { Extensions = enabled }; }
+        try { device = new Device(handle, destroy) { Extensions = enabled, MultiviewCapability = multiview ? multiviewCapability : default }; }
         catch
         {
             ((delegate* unmanaged<nint, void*, void>)destroy)(handle, null);

@@ -1,0 +1,114 @@
+#if PODISH_NATIVE_VULKAN
+using Fiberish.Core;
+using System.Numerics;
+
+namespace Podish.Core.Graphics;
+
+internal sealed unsafe partial class DirectVulkanDevice
+{
+    private static readonly byte[] MultiviewName = "VK_KHR_multiview\0"u8.ToArray();
+
+    private sealed partial class Session
+    {
+        internal Dictionary<nint, NativeMultiviewCapability>? MultiviewCapabilities;
+    }
+
+    private sealed partial class Device
+    {
+        internal NativeMultiviewCapability MultiviewCapability;
+        internal bool MultiviewEnabled => MultiviewCapability.Path != NativeMultiviewPath.None;
+    }
+
+    private NativeMultiviewCapability NativeMultiview(Session s, nint physical)
+    {
+        // Shader module validation is indispensable for the actual supported
+        // ViewIndex domain. A host feature alone never enables the guest.
+        if (_shaderValidator == null || (s.InstanceExtensions & GuestExtension.Properties2) == 0) return default;
+        s.MultiviewCapabilities ??= [];
+        if (s.MultiviewCapabilities.TryGetValue(physical, out var capability)) return capability;
+        Span<byte> properties = stackalloc byte[824]; properties.Clear();
+        fixed (byte* p = properties) ((delegate* unmanaged<nint, void*, void>)s.Properties)(physical, p);
+        uint physicalApi = U32(properties, 0);
+        nint features = Proc(s.Instance, "vkGetPhysicalDeviceFeatures2\0"u8);
+        if (features == 0 || s.Properties2 == 0) return default;
+        bool extension = Math.Min(s.NativeApi, physicalApi) < Version11 &&
+            HasNativeDeviceExtension(s.Instance, physical, MultiviewName);
+        if (Math.Min(s.NativeApi, physicalApi) < Version11 && !extension) return default;
+
+        Span<byte> featureRoot = stackalloc byte[240], feature = stackalloc byte[32];
+        InitHeader(featureRoot, 1000059000); InitHeader(feature, 1000053001);
+        fixed (byte* r = featureRoot, n = feature)
+        {
+            PutPointer(featureRoot, 8, n);
+            ((delegate* unmanaged<nint, void*, void>)features)(physical, r);
+        }
+        Span<byte> propertyRoot = stackalloc byte[840], node = stackalloc byte[24];
+        InitHeader(propertyRoot, 1000059001); InitHeader(node, 1000053002);
+        fixed (byte* r = propertyRoot, n = node)
+        {
+            PutPointer(propertyRoot, 8, n);
+            ((delegate* unmanaged<nint, void*, void>)s.Properties2)(physical, r);
+        }
+        // Verify real color and depth/stencil array attachment capacity in
+        // the supported native formats and profile, not just maxViewCount.
+        Span<byte> format = stackalloc byte[32];
+        uint layers = ImageFormat(s.ImageFormatProperties, physical,
+            ColorAttachment | TransferSource | TransferDestination, 0, format) == Success ? U32(format, 16) : 0;
+        uint depthLayers = ImageFormat(s.ImageFormatProperties, physical, DepthAttachment | TransferDestination, 0, format, DepthStencil)
+            == Success ? U32(format, 16) : 0;
+        capability = DirectVulkanCapabilityPolicy.Multiview(s.NativeApi, physicalApi, extension,
+            U32(feature, 16) == 1, U32(node, 16), U32(node, 20),
+            Math.Min(Math.Min(layers, depthLayers), U32(properties, 312)));
+        s.MultiviewCapabilities.Add(physical, capability);
+        return capability;
+    }
+
+    // VkRenderPassMultiviewCreateInfo has no dispatchable handles.
+    // Snapshot the reviewed bounded arrays into host stack storage.
+    private static bool ReadMultiviewPass(Device d, FiberTask task, ulong address, uint subpassCount,
+        uint dependencyCount, Span<byte> node, Span<uint> masks, Span<int> offsets, Span<uint> correlations,
+        out uint union)
+    {
+        union = 0;
+        if (!d.MultiviewEnabled ||
+            !ReadPromotedInput(task, address, DirectVulkanStruct.RenderPassMultiviewCreateInfo, node)) return false;
+        uint sc = U32(node, 16), dc = U32(node, 32), cc = U32(node, 48);
+        if ((sc != 0 && sc != subpassCount) || (dc != 0 && dc != dependencyCount) || cc > correlations.Length) return false;
+        if (sc != 0) Read(task, U64(node, 24), System.Runtime.InteropServices.MemoryMarshal.AsBytes(masks[..(int)sc]));
+        if (dc != 0) Read(task, U64(node, 40), System.Runtime.InteropServices.MemoryMarshal.AsBytes(offsets[..(int)dc]));
+        if (cc != 0) Read(task, U64(node, 56), System.Runtime.InteropServices.MemoryMarshal.AsBytes(correlations[..(int)cc]));
+        uint allowed = (1u << (int)d.MultiviewCapability.ViewCount) - 1;
+        for (int i = 0; i < sc; i++)
+        {
+            if ((masks[i] & ~allowed) != 0 || (masks[i] == 0) != (masks[0] == 0)) return false;
+            union |= masks[i];
+        }
+        // The existing dependency domain supports same-view ordering only.
+        for (int i = 0; i < dc; i++) if (offsets[i] != 0) return false;
+        uint correlated = 0;
+        for (int i = 0; i < cc; i++)
+        {
+            uint mask = correlations[i];
+            if (mask == 0 || (mask & ~union) != 0 || (mask & correlated) != 0) return false;
+            correlated |= mask;
+        }
+        return true;
+    }
+
+    private static bool MultiviewAttachment(Image image, uint mask)
+    {
+        if (mask == 0) return image.Layers == 1;
+        return image.Imported == null && image.Tiling == 0 &&
+            (32 - BitOperations.LeadingZeroCount(mask)) <= image.Layers;
+    }
+
+    private const uint MaxMultiviewDrawInstances = 16;
+    private static bool ValidDrawInstances(Device d, GraphicsObject pipeline, uint instances, uint first)
+    {
+        if (pipeline.ViewMask == 0) return instances == 1 && first == 0;
+        return d.MultiviewEnabled && instances is > 0 and <= MaxMultiviewDrawInstances &&
+            (ulong)first + instances - 1 <= d.MultiviewCapability.InstanceIndex &&
+            (!pipeline.RequiresInstanceZero || instances == 1 && first == 0);
+    }
+}
+#endif

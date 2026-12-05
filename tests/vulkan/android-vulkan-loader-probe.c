@@ -234,11 +234,16 @@ int main(void) {
                                   "VK_KHR_synchronization2",
                                   "VK_KHR_timeline_semaphore",
                                   "VK_KHR_maintenance1",
-                                  "VK_KHR_maintenance2"};
-    dci.enabledExtensionCount = 10;
+                                  "VK_KHR_maintenance2",
+                                  "VK_KHR_multiview"};
+    dci.enabledExtensionCount = 11;
     dci.ppEnabledExtensionNames = promotedExts;
+    VkPhysicalDeviceMultiviewFeatures multiview = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+                                                   .multiview = VK_TRUE};
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .pNext = &multiview,
+        .timelineSemaphore = VK_TRUE};
     VkPhysicalDeviceSynchronization2Features sync2 = {.sType =
                                                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
                                                       .pNext = &timeline,

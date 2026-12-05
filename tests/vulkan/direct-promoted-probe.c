@@ -173,12 +173,13 @@ static int run_promoted(void) {
                           "VK_KHR_synchronization2",
                           "VK_KHR_timeline_semaphore",
                           "VK_KHR_maintenance1",
-                          "VK_KHR_maintenance2"};
+                          "VK_KHR_maintenance2",
+                          "VK_KHR_multiview"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 10,
+                              .enabledExtensionCount = 11,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
@@ -187,8 +188,12 @@ static int run_promoted(void) {
     features.features.geometryShader = VK_FALSE;
     features.pNext = &features;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    VkPhysicalDeviceMultiviewFeatures multiview = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+                                                   .multiview = VK_TRUE};
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .pNext = &multiview,
+        .timelineSemaphore = VK_TRUE};
     VkPhysicalDeviceSynchronization2Features sync2 = {.sType =
                                                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
                                                       .pNext = &timeline,
@@ -196,13 +201,17 @@ static int run_promoted(void) {
     features.pNext = &sync2;
     dci.enabledExtensionCount = 6;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 10;
+    dci.enabledExtensionCount = 11;
+    multiview.multiviewGeometryShader = VK_TRUE;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    multiview.multiviewGeometryShader = VK_FALSE;
     sync2.synchronization2 = 2;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     // An extension can be enabled without enabling its optional device bit.
     // The thunk is resolvable, but no native sync2 call may run in that device.
     sync2.synchronization2 = VK_FALSE;
     timeline.timelineSemaphore = VK_FALSE;
+    timeline.pNext = NULL;
     dci.enabledExtensionCount = 8; // maintenance1 not enabled
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     PFN_vkGetDeviceQueue getQueue = (PFN_vkGetDeviceQueue)vkGetDeviceProcAddr(device, "vkGetDeviceQueue");
@@ -220,9 +229,25 @@ static int run_promoted(void) {
     CHECK(createSem && createSem(device, &semInfo, NULL, &disabledSemaphore) == VK_ERROR_FEATURE_NOT_PRESENT);
     vkDestroyDevice(device, NULL);
     device = NULL;
+    dci.enabledExtensionCount = 11;
+    timeline.pNext = &multiview;
+    multiview.multiview = VK_FALSE;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
+    PFN_vkCreateShaderModule disabledShader =
+        (PFN_vkCreateShaderModule)vkGetDeviceProcAddr(device, "vkCreateShaderModule");
+    VkShaderModuleCreateInfo disabledInfo = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                             .codeSize = sizeof(multiview_vert),
+                                             .pCode = multiview_vert};
+    VkShaderModule rejectedShader = VK_NULL_HANDLE;
+    CHECK(disabledShader &&
+          disabledShader(device, &disabledInfo, NULL, &rejectedShader) == VK_ERROR_FEATURE_NOT_PRESENT);
+    vkDestroyDevice(device, NULL);
+    device = NULL;
+    multiview.multiview = VK_TRUE;
     sync2.synchronization2 = VK_TRUE;
     timeline.timelineSemaphore = VK_TRUE;
-    dci.enabledExtensionCount = 10;
+    timeline.pNext = &multiview;
+    dci.enabledExtensionCount = 11;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
     CHECK(!vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));

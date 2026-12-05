@@ -7,16 +7,30 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048,
+    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096,
 }
 
 internal enum NativeSync2Path { None, Core, Khr }
 internal enum NativeTimelinePath { None, Core, Khr }
 internal enum NativeMaintenance1Path { None, Core, Khr }
 internal enum NativeMaintenance2Path { None, Core, Khr }
+internal enum NativeMultiviewPath { None, Core, Khr }
+internal readonly record struct NativeMultiviewCapability(NativeMultiviewPath Path, uint ViewCount, uint InstanceIndex);
 
 internal static class DirectVulkanCapabilityPolicy
 {
+    internal const uint MultiviewMinimumViews = 6, MultiviewMinimumInstanceIndex = (1u << 27) - 1;
+    internal static NativeMultiviewCapability Multiview(uint instanceApi, uint physicalApi, bool extension,
+        bool feature, uint views, uint instanceIndex, uint arrayLayers)
+    {
+        if (!feature || views < MultiviewMinimumViews || instanceIndex < MultiviewMinimumInstanceIndex ||
+            arrayLayers < MultiviewMinimumViews) return default;
+        var path = Math.Min(instanceApi, physicalApi) >= ((1u << 22) | (1u << 12))
+            ? NativeMultiviewPath.Core : extension ? NativeMultiviewPath.Khr : NativeMultiviewPath.None;
+        return path == NativeMultiviewPath.None ? default :
+            new(path, MultiviewMinimumViews, MultiviewMinimumInstanceIndex);
+    }
+
     internal static NativeMaintenance2Path Maintenance2(uint hostInstance, uint hostPhysical, bool extension)
     {
         uint api = Math.Min(hostInstance, hostPhysical);

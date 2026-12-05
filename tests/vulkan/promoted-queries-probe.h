@@ -12,9 +12,10 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     for (uint32_t i = 0; i < extensionCount; i++) {
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_maintenance1") ? 1 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_maintenance2") ? 2 : 0;
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_multiview") ? 4 : 0;
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_dynamic_rendering"));
     }
-    CHECK(maintenanceBits == 3);
+    CHECK(maintenanceBits == 7);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);
@@ -22,17 +23,22 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     QUERY(vkGetPhysicalDeviceFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceImageFormatProperties2KHR);
     QUERY(vkGetPhysicalDeviceSparseImageFormatProperties2KHR);
+    VkPhysicalDeviceMultiviewFeatures mv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+                                            .multiviewGeometryShader = VK_TRUE,
+                                            .multiviewTessellationShader = VK_TRUE};
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .pNext = &mv};
     VkPhysicalDeviceSynchronization2Features sync2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .pNext = &timeline};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
     features.features.geometryShader = VK_TRUE;
     vkGetPhysicalDeviceFeatures2KHR(physical, &features);
     CHECK(!features.features.geometryShader && !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
-          timeline.timelineSemaphore == VK_TRUE);
+          timeline.timelineSemaphore == VK_TRUE && mv.multiview == VK_TRUE && !mv.multiviewGeometryShader &&
+          !mv.multiviewTessellationShader);
+    VkPhysicalDeviceMultiviewProperties mp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES};
     VkPhysicalDevicePointClippingProperties clipping = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES, .pNext = &mp};
     VkPhysicalDeviceTimelineSemaphoreProperties timelineProps = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES, .pNext = &clipping};
     VkPhysicalDeviceMaintenance3Properties maintenance = {
@@ -43,6 +49,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
                                               .pNext = &driver};
     vkGetPhysicalDeviceProperties2KHR(physical, &properties);
     CHECK(timelineProps.maxTimelineSemaphoreValueDifference >= UINT32_MAX);
+    CHECK(mp.maxMultiviewViewCount == 6 && mp.maxMultiviewInstanceIndex >= ((1u << 27) - 1));
     CHECK(clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY);
     CHECK(maintenance.maxPerSetDescriptors == 16 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);
     CHECK(properties.properties.apiVersion == VK_API_VERSION_1_0 && driver.driverID == 28 && driver.driverName[0]);

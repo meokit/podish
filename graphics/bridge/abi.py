@@ -281,6 +281,9 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkSemaphoreSignalInfo", 1000207005, 32),
     ("VkPhysicalDevicePointClippingProperties", 1000117000, 24),
     ("VkImageViewUsageCreateInfo", 1000117002, 24),
+    ("VkRenderPassMultiviewCreateInfo", 1000053000, 64),
+    ("VkPhysicalDeviceMultiviewFeatures", 1000053001, 32),
+    ("VkPhysicalDeviceMultiviewProperties", 1000053002, 24),
 )
 
 def vulkan_canonical_name(name):

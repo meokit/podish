@@ -23,6 +23,26 @@ public sealed class DirectVulkanCapabilityPolicyTests
     }
 
     [Theory]
+    [InlineData(1, 4, false, true, 6, 134217727u, 6, 1)]
+    [InlineData(0, 4, true, true, 32, uint.MaxValue, 8, 2)]
+    [InlineData(0, 4, false, true, 32, uint.MaxValue, 8, 0)]
+    [InlineData(4, 4, true, false, 32, uint.MaxValue, 8, 0)]
+    [InlineData(4, 4, true, true, 5, uint.MaxValue, 8, 0)]
+    [InlineData(4, 4, true, true, 32, 134217726u, 8, 0)]
+    [InlineData(4, 4, true, true, 32, uint.MaxValue, 5, 0)]
+    public void MultiviewRequiresRealFeaturePathAndMinimumCapacities(int instance, int physical,
+        bool extension, bool feature, uint views, uint index, uint layers, int expected)
+    {
+        var result = DirectVulkanCapabilityPolicy.Multiview(Api(instance), Api(physical), extension, feature, views, index, layers);
+        Assert.Equal(expected, (int)result.Path);
+        if (expected != 0)
+        {
+            Assert.Equal(6u, result.ViewCount);
+            Assert.Equal(134217727u, result.InstanceIndex);
+        }
+    }
+
+    [Theory]
     [InlineData(1, 4, false, 1)]
     [InlineData(4, 0, true, 2)]
     [InlineData(0, 4, false, 0)]

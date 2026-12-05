@@ -546,3 +546,14 @@ restricted 1.0 profile. See [maintenance and rendering gates](direct-vulkan-main
 for measured GPU results and pinned-registry dependency topology. Dynamic
 rendering is not advertised: real multiview, RenderPass2 and depth/stencil
 resolve remain required prerequisites while guest core is 1.0.
+
+### Multiview and array resource gate
+
+Native negotiated `VK_KHR_multiview` now implements the six-view minimum
+and minimum instance index with actual whole-array resources, typed
+render-pass masks and official validated ViewIndex shaders. Six actual
+layer colors/geometry and noncontiguous-mask preservation passed through
+stock Android loader. See [maintenance/rendering gates](direct-vulkan-maintenance-rendering.md).
+The remaining standard dynamic-rendering dependencies are RenderPass2
+and depth/stencil resolve. The guest remains a restricted Vulkan 1.0
+profile; dynamic rendering remains unadvertised.

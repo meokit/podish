@@ -26,7 +26,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         bool extension = Math.Min(instanceApi, physicalApi) < Version13 &&
             HasNativeDeviceExtension(instance, physical, Synchronization2Name);
         if (Math.Min(instanceApi, physicalApi) < Version13 && !extension) return NativeSync2Path.None;
-        Span<byte> root = stackalloc byte[240], node = stackalloc byte[24];
+        Span<byte> root = stackalloc byte[240], node = stackalloc byte[32];
         InitHeader(root, 1000059000); InitHeader(node, 1000314007);
         fixed (byte* r = root, n = node)
         {
@@ -66,16 +66,16 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!ReadPromotedOutput(task, output, DirectVulkanStruct.PhysicalDeviceFeatures2, out ulong next))
             return InitializationFailed;
-        Span<ulong> nodes = stackalloc ulong[2];
-        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[2];
-        Span<byte> header = stackalloc byte[16], flag = stackalloc byte[4];
+        Span<ulong> nodes = stackalloc ulong[3];
+        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[3];
+        Span<byte> header = stackalloc byte[16], flag = stackalloc byte[12];
         int count = 0;
         while (next != 0)
         {
             if (count == nodes.Length || next == output || (next & 7) != 0) return InitializationFailed;
             Read(task, next, header);
             var type = (DirectVulkanStruct)U32(header, 0);
-            if (type is not (DirectVulkanStruct.PhysicalDeviceSynchronization2Features or DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures) ||
+            if (type is not (DirectVulkanStruct.PhysicalDeviceSynchronization2Features or DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures or DirectVulkanStruct.PhysicalDeviceMultiviewFeatures) ||
                 !ReadPromotedOutput(task, next, type, out ulong following)) return InitializationFailed;
             for (int i = 0; i < count; i++)
                 if (types[i] == type || nodes[i] == next) return InitializationFailed;
@@ -83,11 +83,14 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         for (int i = 0; i < count; i++)
         {
-            bool supported = types[i] == DirectVulkanStruct.PhysicalDeviceSynchronization2Features
-                ? NativeSync2(s, physical) != NativeSync2Path.None
-                : NativeTimeline(s, physical).Path != NativeTimelinePath.None;
-            Put32(flag, 0, supported ? 1u : 0u);
-            Write(task, GuestOffset(nodes[i], 16), flag);
+            bool supported = types[i] switch
+            {
+                DirectVulkanStruct.PhysicalDeviceSynchronization2Features => NativeSync2(s, physical) != NativeSync2Path.None,
+                DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures => NativeTimeline(s, physical).Path != NativeTimelinePath.None,
+                _ => NativeMultiview(s, physical).Path != NativeMultiviewPath.None
+            };
+            flag.Clear(); Put32(flag, 0, supported ? 1u : 0u);
+            Write(task, GuestOffset(nodes[i], 16), flag[..(types[i] == DirectVulkanStruct.PhysicalDeviceMultiviewFeatures ? 12 : 4)]);
         }
         Span<byte> features = stackalloc byte[220]; features.Clear();
         Write(task, GuestOffset(output, 16), features);
@@ -95,9 +98,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool ReadGuestFeatureRequest(Session s, FiberTask task, GuestExtension enabled,
-        ulong baseFeatures, ulong chain, out bool sync2, out bool timeline)
+        ulong baseFeatures, ulong chain, out bool sync2, out bool timeline, out bool multiview)
     {
-        sync2 = timeline = false;
+        sync2 = timeline = multiview = false;
         if (baseFeatures != 0)
         {
             Span<byte> baseBytes = stackalloc byte[220];
@@ -106,7 +109,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         if (chain == 0) return true;
         if ((s.InstanceExtensions & GuestExtension.Properties2) == 0) return false;
-        Span<byte> header = stackalloc byte[16], root = stackalloc byte[240], node = stackalloc byte[24];
+        Span<byte> header = stackalloc byte[16], root = stackalloc byte[240], node = stackalloc byte[32];
         Read(task, chain, header);
         if (U32(header, 0) == (uint)DirectVulkanStruct.PhysicalDeviceFeatures2)
         {
@@ -120,19 +123,30 @@ internal sealed unsafe partial class DirectVulkanDevice
         GuestExtension seen = GuestExtension.None;
         for (int i = 0; chain != 0; i++)
         {
-            if (i == 2 || (chain & 7) != 0) return false;
-            Read(task, chain, node);
-            var bit = (DirectVulkanStruct)U32(node, 0) switch
+            if (i == 3 || (chain & 7) != 0) return false;
+            Read(task, chain, header);
+            var type = (DirectVulkanStruct)U32(header, 0);
+            int size = DirectVulkanAbi.StructureSize(type);
+            if (size is not (24 or 32)) return false;
+            Read(task, chain, node[..size]);
+            if (U32(node, 0) != (uint)type) return false;
+            var bit = type switch
             {
                 DirectVulkanStruct.PhysicalDeviceSynchronization2Features => GuestExtension.Synchronization2,
                 DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures => GuestExtension.TimelineSemaphore,
+                DirectVulkanStruct.PhysicalDeviceMultiviewFeatures => GuestExtension.Multiview,
                 _ => GuestExtension.None
             };
             if (bit == GuestExtension.None || (enabled & bit) == 0 || (seen & bit) != 0 || U32(node, 16) > 1)
                 return false;
             seen |= bit;
             if (bit == GuestExtension.Synchronization2) sync2 = U32(node, 16) != 0;
-            else timeline = U32(node, 16) != 0;
+            else if (bit == GuestExtension.TimelineSemaphore) timeline = U32(node, 16) != 0;
+            else
+            {
+                if (U32(node, 20) != 0 || U32(node, 24) != 0) return false;
+                multiview = U32(node, 16) != 0;
+            }
             chain = U64(node, 8);
         }
         return true;

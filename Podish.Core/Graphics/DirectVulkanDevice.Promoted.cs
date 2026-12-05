@@ -17,6 +17,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         new(GuestExtension.CopyCommands2, "VK_KHR_copy_commands2\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance3, "VK_KHR_maintenance3\0"u8.ToArray(), 1),
         new(GuestExtension.Synchronization2, "VK_KHR_synchronization2\0"u8.ToArray(), 1),
+        new(GuestExtension.Multiview, "VK_KHR_multiview\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance2, "VK_KHR_maintenance2\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance1, "VK_KHR_maintenance1\0"u8.ToArray(), 2),
         new(GuestExtension.TimelineSemaphore, "VK_KHR_timeline_semaphore\0"u8.ToArray(), 2),
@@ -28,6 +29,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) |
+        (NativeMultiview(s, physical).Path != NativeMultiviewPath.None ? GuestExtension.Multiview : GuestExtension.None) |
         (NativeMaintenance2(s, physical) != NativeMaintenance2Path.None ? GuestExtension.Maintenance2 : GuestExtension.None) |
         (NativeMaintenance1(s, physical) != NativeMaintenance1Path.None ? GuestExtension.Maintenance1 : GuestExtension.None) |
         ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && NativeSync2(s, physical) != NativeSync2Path.None
@@ -186,8 +188,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!ReadPromotedOutput(task, output, DirectVulkanStruct.PhysicalDeviceProperties2, out ulong next))
             return InitializationFailed;
-        Span<ulong> nodes = stackalloc ulong[4];
-        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[4];
+        Span<ulong> nodes = stackalloc ulong[5];
+        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[5];
         Span<byte> header = stackalloc byte[16];
         int count = 0;
         while (next != 0)
@@ -201,6 +203,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 DirectVulkanStruct.PhysicalDeviceMaintenance3Properties => GuestExtension.Maintenance3,
                 DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreProperties => GuestExtension.TimelineSemaphore,
                 DirectVulkanStruct.PhysicalDevicePointClippingProperties => GuestExtension.Maintenance2,
+                DirectVulkanStruct.PhysicalDeviceMultiviewProperties => GuestExtension.Multiview,
                 _ => GuestExtension.None
             };
             if (required == GuestExtension.None || (AvailableDeviceExtensions(s, physical) & required) == 0 ||
@@ -234,6 +237,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             else if (type == DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreProperties)
                 Put64(native, 16, NativeTimeline(s, physical).MaxDifference);
+            else if (type == DirectVulkanStruct.PhysicalDeviceMultiviewProperties)
+            {
+                var capability = NativeMultiview(s, physical);
+                Put32(native, 16, capability.ViewCount); Put32(native, 20, capability.InstanceIndex);
+            }
             else if (type == DirectVulkanStruct.PhysicalDevicePointClippingProperties && U32(native, 16) > 1)
                 return InitializationFailed;
             Write(task, GuestOffset(nodes[i], 16), native.Slice(16, DirectVulkanAbi.StructureSize(type) - 16));
