@@ -7,13 +7,18 @@ namespace Podish.Core.Graphics;
 
 internal sealed partial class DirectVulkanDevice
 {
+    private interface IPendingVulkanIoctl
+    {
+        ValueTask<int> FinishAsync(FiberTask task, ulong address);
+    }
+
     // Only managed state survives the suspension. The consumed sync-file
     // retains its completion object, not a guest fd or native pointer.
     // Vulkan owner gate protects the reservation and revalidation, but
     // is never held across the scheduler wait.
     private sealed class PendingAcquire(DirectVulkanDevice owner, KernelScheduler scheduler,
         Session session, ulong deviceToken, Device device, ulong imageToken, ImportedImage image,
-        ulong semaphoreToken, ulong fenceToken, VirtualGpuFence ready, SharedGpuEpochs.WriteEpoch? write) : ITaskAsyncRegistration
+        ulong semaphoreToken, ulong fenceToken, VirtualGpuFence ready, SharedGpuEpochs.WriteEpoch? write) : ITaskAsyncRegistration, IPendingVulkanIoctl
     {
         internal readonly Session Session = session;
         internal readonly Device Device = device;
@@ -23,6 +28,8 @@ internal sealed partial class DirectVulkanDevice
         internal readonly VirtualGpuFence Ready = ready;
         internal SharedGpuEpochs.WriteEpoch? Write = write;
         internal readonly AsyncWaitQueue Canceled = new(scheduler);
+
+        public ValueTask<int> FinishAsync(FiberTask task, ulong address) => owner.FinishPendingAcquireAsync(this, task, address);
 
         public bool IsActive { get { lock (owner._gate) return ReferenceEquals(Image.PendingAcquire, this); } }
         public void Cancel() { lock (owner._gate) CancelLocked(); }
@@ -48,6 +55,7 @@ internal sealed partial class DirectVulkanDevice
     {
         device.Lost = true;
         CancelNativeAcquires(device);
+        CancelTimelineWaits(device, DeviceLost);
     }
 
     // Only called with the owner gate held. A native handle is never

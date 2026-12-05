@@ -143,7 +143,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static void WriteDispatchable(Session s, FiberTask task, ulong output, DirectVulkanDispatchKind kind, ulong token) =>
         WriteToken(task, output, DispatchableOutput(s, task, kind, token));
 
-    private int DispatchHal(Session s, FiberTask task, Span<ulong> f, bool allowPending, out PendingAcquire? pending)
+    private int DispatchHal(Session s, FiberTask task, Span<ulong> f, bool allowPending, out IPendingVulkanIoctl? pending)
     {
         pending = null;
         if (!_halEnabled || s.Mode == SessionMode.Token) return -(int)Errno.ENOTTY;
@@ -201,7 +201,18 @@ internal sealed unsafe partial class DirectVulkanDevice
                 f[1] = token;
                 if (allowPending && f[0] == (ulong)DirectVulkanOperation.AcquireImageANDROID &&
                     s.Devices.TryGetValue(token, out var acquiredDevice))
-                    return Track(acquiredDevice, PrepareNativeAcquire(s, token, acquiredDevice, task, f, true, out pending));
+                {
+                    int result = Track(acquiredDevice, PrepareNativeAcquire(s, token, acquiredDevice, task, f, true, out var acquire));
+                    pending = acquire;
+                    return result;
+                }
+                if (allowPending && f[0] == (ulong)DirectVulkanOperation.WaitSemaphores &&
+                    s.Devices.TryGetValue(token, out var waitingDevice))
+                {
+                    int result = Track(waitingDevice, PrepareTimelineWait(s, token, waitingDevice, task, f, true, out var wait));
+                    pending = wait;
+                    return result;
+                }
                 return Dispatch(s, task, f);
         }
     }

@@ -80,7 +80,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         {
             null or "" or "1.3" => Version13,
             "1.2" => Version12,
-            _ => throw new ArgumentException("PODISH_KOSMICKRISP_API_CEILING must be 1.2 or 1.3.")
+            "1.1" => Version11,
+            _ => throw new ArgumentException("PODISH_KOSMICKRISP_API_CEILING must be 1.1, 1.2 or 1.3.")
         };
         _nativeSessionApi = Math.Min(hostVersion, ceiling);
         _hostMinimumPhysicalVersion = uint.MaxValue;
@@ -123,6 +124,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 if (U32(driver, 16) != kosmicKrispDriverId)
                     throw new InvalidOperationException("Unsupported native Vulkan driver: only KosmicKrisp is supported.");
                 _hostAnySync2 |= QueryNativeSync2(instance, application.ApiVersion, device, U32(props, 16)) != NativeSync2Path.None;
+                _hostAnyTimeline |= QueryNativeTimeline(instance, application.ApiVersion, device, U32(props, 16)).Path != NativeTimelinePath.None;
             }
         }
         finally { destroy(instance, null); }
@@ -220,6 +222,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private bool CloseDevice(Device device)
     {
         CancelNativeAcquires(device);
+        CancelTimelineWaits(device, InitializationFailed);
         // A wait failure other than DEVICE_LOST does not prove completion.
         // Never destroy a command pool or free memory that may still be in use.
         if (device.Pending)
@@ -333,14 +336,14 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
     private ValueTask<int> InvokeIoctlAsync(Session session, LinuxFile file, FiberTask task, uint request, ulong address)
     {
-        PendingAcquire? pending;
+        IPendingVulkanIoctl? pending;
         int result;
         lock (_gate) result = InvokeLocked(session, file, task, request, address, true, out pending);
-        return pending == null ? ValueTask.FromResult(result) : FinishPendingAcquireAsync(pending, task, address);
+        return pending == null ? ValueTask.FromResult(result) : pending.FinishAsync(task, address);
     }
 
     private int InvokeLocked(Session session, LinuxFile file, FiberTask task, uint request, ulong address,
-        bool allowPending, out PendingAcquire? pending)
+        bool allowPending, out IPendingVulkanIoctl? pending)
     {
         pending = null;
         if (_disposed || !_sessions.Contains(session)) return -(int)Errno.ENODEV;
@@ -366,7 +369,17 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 session.Mode = SessionMode.Token;
             }
             int result;
-            try { result = hal ? DispatchHal(session, task, frame, allowPending, out pending) : Dispatch(session, task, frame); }
+            try
+            {
+                if (hal) result = DispatchHal(session, task, frame, allowPending, out pending);
+                else if (allowPending && frame[0] == (ulong)DirectVulkanOperation.WaitSemaphores &&
+                    session.Devices.TryGetValue(frame[1], out var device))
+                {
+                    result = Track(device, PrepareTimelineWait(session, frame[1], device, task, frame, true, out var wait));
+                    pending = wait;
+                }
+                else result = Dispatch(session, task, frame);
+            }
             catch (OutOfMemoryException)
             {
                 result = hal && frame[0] == DirectVulkanAbi.HalOpen ? -(int)Errno.ENOMEM : OutOfHostMemory;
@@ -750,10 +763,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (!TryExtensions(task, extensionCount, U64(bytes, 56), AvailableDeviceExtensions(s, physical), out var enabled))
             return ExtensionNotPresent;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
-        if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2))
+        if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline))
             return FeatureNotPresent;
         NativeSync2Path sync2Path = sync2 ? NativeSync2(s, physical) : NativeSync2Path.None;
         if (sync2 && sync2Path == NativeSync2Path.None) return FeatureNotPresent;
+        var timelineCapability = timeline ? NativeTimeline(s, physical) : default;
+        if (timeline && timelineCapability.Path == NativeTimelinePath.None) return FeatureNotPresent;
         ulong queueAddress = U64(bytes, 24);
         Read(task, queueAddress, bytes[..40]);
         if (U32(bytes, 0) != 2 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 || U32(bytes, 24) != 1)
@@ -781,16 +796,21 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var ci = new DeviceCreateInfo { SType = 3, QueueCount = 1, Queues = &queue };
         nint handle = 0;
         int rc;
-        Span<byte> nativeFeature = stackalloc byte[24];
+        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24];
         InitHeader(nativeFeature, (uint)DirectVulkanStruct.PhysicalDeviceSynchronization2Features);
         Put32(nativeFeature, 16, sync2 ? 1u : 0u);
-        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, feature = nativeFeature)
+        InitHeader(nativeTimeline, (uint)DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures);
+        Put32(nativeTimeline, 16, timeline ? 1u : 0u);
+        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName,
+            feature = nativeFeature, timelineFeature = nativeTimeline)
         {
-            byte** nativeExtensions = stackalloc byte*[2];
+            byte** nativeExtensions = stackalloc byte*[3];
             if (nativeBufferAlignment != 0) nativeExtensions[ci.ExtensionCount++] = extension;
             if (sync2Path == NativeSync2Path.Khr) nativeExtensions[ci.ExtensionCount++] = syncExt;
+            if (timelineCapability.Path == NativeTimelinePath.Khr) nativeExtensions[ci.ExtensionCount++] = timelineExt;
             if (ci.ExtensionCount != 0) ci.Extensions = nativeExtensions;
             if (sync2) ci.Next = feature;
+            if (timeline) { PutPointer(nativeTimeline, 8, ci.Next); ci.Next = timelineFeature; }
             rc = ((delegate* unmanaged<nint, void*, void*, nint*, int>)s.CreateDevice)(physical, &ci, null, &handle);
         }
         if (rc != Success) return rc;
@@ -828,6 +848,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 initialized = device.GetDescriptorLayoutSupport != 0;
             }
             if (initialized && sync2) initialized = InitializeSync2(s, device, sync2Path);
+            if (initialized && timeline) initialized = InitializeTimeline(s, device, timelineCapability);
             if (initialized && nativeBufferAlignment != 0)
             {
                 device.GetHostPointerProperties = DeviceProc(s, handle, "vkGetMemoryHostPointerPropertiesEXT\0"u8);

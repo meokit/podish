@@ -9,7 +9,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxSyncObjects = 64, MaxSyncBatch = 8, MaxQueries = 64, MaxQueryActions = 64;
     private const int NotReady = 1;
 
-    private enum SyncKind : byte { Fence, Semaphore, Event, QueryPool }
+    private enum SyncKind : byte { Fence, Semaphore, Event, QueryPool, TimelineSemaphore }
     private enum QueryState : byte { Uninitialized, Reset, Active, Available }
     private enum QueryActionKind : byte { Reset, Timestamp, Begin, End, Copy }
 
@@ -85,6 +85,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private struct SyncCreateInfo
     {
         [FieldOffset(0)] internal uint SType;
+        [FieldOffset(8)] internal void* Next;
         [FieldOffset(16)] internal uint Flags;
         [FieldOffset(20)] internal uint QueryType;
         [FieldOffset(24)] internal uint QueryCount;
@@ -102,8 +103,21 @@ internal sealed unsafe partial class DirectVulkanDevice
             SyncKind.Fence => 8, SyncKind.Semaphore => 9, SyncKind.Event => 10, _ => 11
         };
         uint flags = U32(bytes, 16);
-        if (U32(bytes, 0) != type || U64(bytes, 8) != 0 ||
-            (flags & ~(kind == SyncKind.Fence ? 1u : 0u)) != 0) return InitializationFailed;
+        if (U32(bytes, 0) != type || (flags & ~(kind == SyncKind.Fence ? 1u : 0u)) != 0)
+            return InitializationFailed;
+        Span<byte> semaphoreType = stackalloc byte[32];
+        if (U64(bytes, 8) != 0)
+        {
+            if (kind != SyncKind.Semaphore || (d.Extensions & GuestExtension.TimelineSemaphore) == 0 ||
+                !ReadPromotedInput(task, U64(bytes, 8), DirectVulkanStruct.SemaphoreTypeCreateInfo, semaphoreType) ||
+                U32(semaphoreType, 16) > 1) return FeatureNotPresent;
+            if (U32(semaphoreType, 16) == 1)
+            {
+                if (!d.TimelineEnabled) return FeatureNotPresent;
+                kind = SyncKind.TimelineSemaphore;
+            }
+            else if (U64(semaphoreType, 24) != 0) return InitializationFailed;
+        }
         var ci = new SyncCreateInfo { SType = type, Flags = flags };
         if (kind == SyncKind.QueryPool)
         {
@@ -119,12 +133,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong token = Token((uint)s.Token);
         nint create = kind switch
         {
-            SyncKind.Fence => d.CreateFence, SyncKind.Semaphore => d.CreateSemaphore,
+            SyncKind.Fence => d.CreateFence, SyncKind.Semaphore or SyncKind.TimelineSemaphore => d.CreateSemaphore,
             SyncKind.Event => d.CreateEvent, _ => d.CreateQueryPool
         };
         ulong handle = 0;
-        int rc = ((delegate* unmanaged<nint, SyncCreateInfo*, void*, ulong*, int>)create)
-            (d.Handle, &ci, null, &handle);
+        int rc;
+        fixed (byte* node = semaphoreType)
+        {
+            if (kind == SyncKind.TimelineSemaphore) ci.Next = node;
+            rc = ((delegate* unmanaged<nint, SyncCreateInfo*, void*, ulong*, int>)create)
+                (d.Handle, &ci, null, &handle);
+        }
         if (rc != Success) return rc;
         if (handle == 0) return InitializationFailed;
         try
@@ -145,7 +164,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         nint destroy = kind switch
         {
-            SyncKind.Fence => d.DestroyFence, SyncKind.Semaphore => d.DestroySemaphore,
+            SyncKind.Fence => d.DestroyFence, SyncKind.Semaphore or SyncKind.TimelineSemaphore => d.DestroySemaphore,
             SyncKind.Event => d.DestroyEvent, _ => d.DestroyQueryPool
         };
         ((delegate* unmanaged<nint, ulong, void*, void>)destroy)(d.Handle, handle, null);
@@ -155,7 +174,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (allocator != 0) return InitializationFailed;
         if (token == 0) return Success;
-        if (!TrySync(d, token, kind, out var obj)) return InitializationFailed;
+        if (!TrySync(d, token, kind, out var obj))
+        {
+            if (kind != SyncKind.Semaphore || !TrySync(d, token, SyncKind.TimelineSemaphore, out obj)) return InitializationFailed;
+            kind = SyncKind.TimelineSemaphore;
+        }
+        if (kind == SyncKind.TimelineSemaphore) CancelTimelineWaits(d, InitializationFailed, token);
         if (kind is SyncKind.Fence or SyncKind.Semaphore)
             foreach (var image in d.Images.Values)
                 if (image.Imported?.PendingAcquire is { } acquire &&

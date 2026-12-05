@@ -23,22 +23,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         nint features = Proc(instance, "vkGetPhysicalDeviceFeatures2\0"u8);
         if (features == 0) return NativeSync2Path.None;
-        bool extension = false;
-        if (Math.Min(instanceApi, physicalApi) < Version13)
-        {
-            var enumerate = (delegate* unmanaged<nint, byte*, uint*, void*, int>)Proc(instance, "vkEnumerateDeviceExtensionProperties\0"u8);
-            uint count = 0;
-            if (enumerate == null || enumerate(physical, null, &count, null) != Success || count is 0 or > 512)
-                return NativeSync2Path.None;
-            byte[] list = new byte[count * 260];
-            uint capacity = count;
-            fixed (byte* p = list)
-                if (enumerate(physical, null, &count, p) != Success || count > capacity) return NativeSync2Path.None;
-            for (int i = 0; i < count; i++)
-                if (list.AsSpan(i * 260, Synchronization2Name.Length).SequenceEqual(Synchronization2Name))
-                { extension = true; break; }
-            if (!extension) return NativeSync2Path.None;
-        }
+        bool extension = Math.Min(instanceApi, physicalApi) < Version13 &&
+            HasNativeDeviceExtension(instance, physical, Synchronization2Name);
+        if (Math.Min(instanceApi, physicalApi) < Version13 && !extension) return NativeSync2Path.None;
         Span<byte> root = stackalloc byte[240], node = stackalloc byte[24];
         InitHeader(root, 1000059000); InitHeader(node, 1000314007);
         fixed (byte* r = root, n = node)
@@ -60,17 +47,47 @@ internal sealed unsafe partial class DirectVulkanDevice
         return path;
     }
 
+    private bool HasNativeDeviceExtension(nint instance, nint physical, ReadOnlySpan<byte> name)
+    {
+        var enumerate = (delegate* unmanaged<nint, byte*, uint*, void*, int>)Proc(instance, "vkEnumerateDeviceExtensionProperties\0"u8);
+        uint count = 0;
+        if (enumerate == null || enumerate(physical, null, &count, null) != Success || count is 0 or > 512)
+            return false;
+        byte[] list = new byte[count * 260];
+        uint capacity = count;
+        fixed (byte* p = list)
+            if (enumerate(physical, null, &count, p) != Success || count > capacity) return false;
+        for (int i = 0; i < count; i++)
+            if (list.AsSpan(i * 260, name.Length).SequenceEqual(name)) return true;
+        return false;
+    }
+
     private int FeaturesPromoted(Session s, FiberTask task, nint physical, ulong output)
     {
         if (!ReadPromotedOutput(task, output, DirectVulkanStruct.PhysicalDeviceFeatures2, out ulong next))
             return InitializationFailed;
-        if (next != 0)
+        Span<ulong> nodes = stackalloc ulong[2];
+        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[2];
+        Span<byte> header = stackalloc byte[16], flag = stackalloc byte[4];
+        int count = 0;
+        while (next != 0)
         {
-            if (!PlainPromotedOutput(task, next, DirectVulkanStruct.PhysicalDeviceSynchronization2Features))
-                return InitializationFailed;
-            Span<byte> flag = stackalloc byte[4];
-            Put32(flag, 0, NativeSync2(s, physical) == NativeSync2Path.None ? 0u : 1u);
-            Write(task, GuestOffset(next, 16), flag);
+            if (count == nodes.Length || next == output || (next & 7) != 0) return InitializationFailed;
+            Read(task, next, header);
+            var type = (DirectVulkanStruct)U32(header, 0);
+            if (type is not (DirectVulkanStruct.PhysicalDeviceSynchronization2Features or DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures) ||
+                !ReadPromotedOutput(task, next, type, out ulong following)) return InitializationFailed;
+            for (int i = 0; i < count; i++)
+                if (types[i] == type || nodes[i] == next) return InitializationFailed;
+            nodes[count] = next; types[count++] = type; next = following;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            bool supported = types[i] == DirectVulkanStruct.PhysicalDeviceSynchronization2Features
+                ? NativeSync2(s, physical) != NativeSync2Path.None
+                : NativeTimeline(s, physical).Path != NativeTimelinePath.None;
+            Put32(flag, 0, supported ? 1u : 0u);
+            Write(task, GuestOffset(nodes[i], 16), flag);
         }
         Span<byte> features = stackalloc byte[220]; features.Clear();
         Write(task, GuestOffset(output, 16), features);
@@ -78,9 +95,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private static bool ReadGuestFeatureRequest(Session s, FiberTask task, GuestExtension enabled,
-        ulong baseFeatures, ulong chain, out bool sync2)
+        ulong baseFeatures, ulong chain, out bool sync2, out bool timeline)
     {
-        sync2 = false;
+        sync2 = timeline = false;
         if (baseFeatures != 0)
         {
             Span<byte> baseBytes = stackalloc byte[220];
@@ -100,11 +117,24 @@ internal sealed unsafe partial class DirectVulkanDevice
                 root.Slice(16, 220).IndexOfAnyExcept((byte)0) >= 0) return false;
             chain = next;
         }
-        if (chain == 0) return true;
-        if ((enabled & GuestExtension.Synchronization2) == 0 ||
-            !ReadPromotedInput(task, chain, DirectVulkanStruct.PhysicalDeviceSynchronization2Features, node) ||
-            U32(node, 16) > 1) return false;
-        sync2 = U32(node, 16) != 0;
+        GuestExtension seen = GuestExtension.None;
+        for (int i = 0; chain != 0; i++)
+        {
+            if (i == 2 || (chain & 7) != 0) return false;
+            Read(task, chain, node);
+            var bit = (DirectVulkanStruct)U32(node, 0) switch
+            {
+                DirectVulkanStruct.PhysicalDeviceSynchronization2Features => GuestExtension.Synchronization2,
+                DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures => GuestExtension.TimelineSemaphore,
+                _ => GuestExtension.None
+            };
+            if (bit == GuestExtension.None || (enabled & bit) == 0 || (seen & bit) != 0 || U32(node, 16) > 1)
+                return false;
+            seen |= bit;
+            if (bit == GuestExtension.Synchronization2) sync2 = U32(node, 16) != 0;
+            else timeline = U32(node, 16) != 0;
+            chain = U64(node, 8);
+        }
         return true;
     }
 
@@ -126,26 +156,28 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const ulong TransferStages2 = TransferStage | CopyStage2 | ResolveStage2 | BlitStage2 | ClearStage2;
     private const ulong AllCommands2 = 0x10000;
 
-    private static bool ReadSemaphoreSubmit2(Device d, FiberTask task, ulong address, uint count,
-        Span<byte> native, Span<ulong> tokens, bool wait)
+    private static int ReadSemaphoreSubmit2(Device d, FiberTask task, ulong address, uint count,
+        Span<byte> native, Span<ulong> tokens, Span<ulong> values, bool wait)
     {
-        if (count > MaxSyncBatch) return false;
+        if (count > MaxSyncBatch) return InitializationFailed;
         for (int i = 0; i < count; i++)
         {
             var b = native.Slice(i * 48, 48);
             if (!ReadPromotedInput(task, GuestOffset(address, (ulong)i * 48), DirectVulkanStruct.SemaphoreSubmitInfo, b))
-                return false;
+                return InitializationFailed;
             ulong token = U64(b, 16), stage = U64(b, 32);
-            if (!TrySync(d, token, SyncKind.Semaphore, out var semaphore) ||
-                tokens[..i].Contains(token) || semaphore.Signaled != wait ||
-                U64(b, 24) != 0 || U32(b, 40) != 0 || stage == 0 ||
+            if (tokens[..i].Contains(token) || U32(b, 40) != 0 || stage == 0 ||
                 (stage & ~(TopStage | TransferStages2 | AllCommands2 | 0x2000UL)) != 0 ||
                 ((stage & (BlitStage2 | ResolveStage2)) != 0 && (d.QueueFlags & 1) == 0))
-                return false;
-            tokens[i] = token;
-            Put64(b, 16, semaphore.Handle);
+                return InitializationFailed;
+            ulong value = U64(b, 24);
+            int valid = ValidateSubmitSemaphore(d, token, value, true, wait, out ulong handle);
+            if (valid != Success) return valid;
+            if (d.SyncObjects[token].Kind == SyncKind.Semaphore) value = 0;
+            tokens[i] = token; values[i] = value;
+            Put64(b, 16, handle); Put64(b, 24, value);
         }
-        return true;
+        return Success;
     }
 
     private static int Submit2(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
@@ -156,23 +188,29 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> info = stackalloc byte[64], commandInfo = stackalloc byte[32],
             waits = stackalloc byte[MaxSyncBatch * 48], signals = stackalloc byte[MaxSyncBatch * 48];
         Span<ulong> waitTokens = stackalloc ulong[MaxSyncBatch], signalTokens = stackalloc ulong[MaxSyncBatch];
+        Span<ulong> waitValues = stackalloc ulong[MaxSyncBatch], signalValues = stackalloc ulong[MaxSyncBatch];
         if (!ReadPromotedInput(task, f[3], DirectVulkanStruct.SubmitInfo2, info) ||
-            U32(info, 16) != 0 || U32(info, 32) != 1) return InitializationFailed;
+            U32(info, 16) != 0 || U32(info, 32) > 1) return InitializationFailed;
         uint wc = U32(info, 20), sc = U32(info, 48);
-        if (!ReadSemaphoreSubmit2(d, task, U64(info, 24), wc, waits, waitTokens, true) ||
-            !ReadSemaphoreSubmit2(d, task, U64(info, 56), sc, signals, signalTokens, false) ||
-            !ReadPromotedInput(task, U64(info, 40), DirectVulkanStruct.CommandBufferSubmitInfo, commandInfo) ||
-            U32(commandInfo, 24) > 1 ||
-            !ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, U64(commandInfo, 16), out ulong token) ||
-            !d.Commands.TryGetValue(token, out var command))
-            return InitializationFailed;
-        foreach (ulong signal in signalTokens[..(int)sc])
-            if (waitTokens[..(int)wc].Contains(signal)) return InitializationFailed;
-        Put64(commandInfo, 16, (ulong)command.Handle);
+        int valid = ReadSemaphoreSubmit2(d, task, U64(info, 24), wc, waits, waitTokens, waitValues, true);
+        if (valid != Success) return valid;
+        valid = ReadSemaphoreSubmit2(d, task, U64(info, 56), sc, signals, signalTokens, signalValues, false);
+        if (valid != Success) return valid;
+        CommandBuffer? command = null;
+        if (U32(info, 32) != 0)
+        {
+            if (!ReadPromotedInput(task, U64(info, 40), DirectVulkanStruct.CommandBufferSubmitInfo, commandInfo) ||
+                U32(commandInfo, 24) > 1 ||
+                !ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, U64(commandInfo, 16), out ulong token) ||
+                !d.Commands.TryGetValue(token, out command)) return InitializationFailed;
+            Put64(commandInfo, 16, (ulong)command.Handle);
+        }
+        if (!ValidateSubmitOverlap(d, waitTokens[..(int)wc], signalTokens[..(int)sc],
+            waitValues[..(int)wc], signalValues[..(int)sc])) return InitializationFailed;
         fixed (byte* p = info, cmd = commandInfo, w = waits, sig = signals)
         {
             PutPointer(info, 24, wc == 0 ? null : w);
-            PutPointer(info, 40, cmd);
+            PutPointer(info, 40, command == null ? null : cmd);
             PutPointer(info, 56, sc == 0 ? null : sig);
             return SubmitCommand(d, task, command, nativeFence, waitTokens[..(int)wc], signalTokens[..(int)sc], p, true);
         }

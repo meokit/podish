@@ -23,6 +23,14 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
                   f'_Static_assert({constant} == {stype}, "{name} sType");',
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 for name, member, offset in [
+    ("VkPhysicalDeviceTimelineSemaphoreFeatures", "timelineSemaphore", 16),
+    ("VkPhysicalDeviceTimelineSemaphoreProperties", "maxTimelineSemaphoreValueDifference", 16),
+    ("VkSemaphoreTypeCreateInfo", "semaphoreType", 16), ("VkSemaphoreTypeCreateInfo", "initialValue", 24),
+    ("VkTimelineSemaphoreSubmitInfo", "waitSemaphoreValueCount", 16), ("VkTimelineSemaphoreSubmitInfo", "pWaitSemaphoreValues", 24),
+    ("VkTimelineSemaphoreSubmitInfo", "signalSemaphoreValueCount", 32), ("VkTimelineSemaphoreSubmitInfo", "pSignalSemaphoreValues", 40),
+    ("VkSemaphoreWaitInfo", "flags", 16), ("VkSemaphoreWaitInfo", "semaphoreCount", 20),
+    ("VkSemaphoreWaitInfo", "pSemaphores", 24), ("VkSemaphoreWaitInfo", "pValues", 32),
+    ("VkSemaphoreSignalInfo", "semaphore", 16), ("VkSemaphoreSignalInfo", "value", 24),
     ("VkPhysicalDeviceSynchronization2Features", "synchronization2", 16),
     ("VkDependencyInfo", "dependencyFlags", 16), ("VkDependencyInfo", "memoryBarrierCount", 20),
     ("VkDependencyInfo", "pMemoryBarriers", 24), ("VkDependencyInfo", "bufferMemoryBarrierCount", 32),

@@ -224,6 +224,9 @@ VULKAN_PROMOTED_POLICY = (
     ("vkCmdWaitEvents2KHR", 165, 256, "device"),
     ("vkCmdWriteTimestamp2KHR", 166, 256, "device"),
     ("vkQueueSubmit2KHR", 167, 256, "device"),
+    ("vkGetSemaphoreCounterValueKHR", 168, 512, "device"),
+    ("vkSignalSemaphoreKHR", 169, 512, "device"),
+    ("vkWaitSemaphoresKHR", 170, 512, "device"),
 )
 VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_POLICY}
 
@@ -269,6 +272,12 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkSubmitInfo2", 1000314004, 64),
     ("VkSemaphoreSubmitInfo", 1000314005, 48),
     ("VkCommandBufferSubmitInfo", 1000314006, 32),
+    ("VkPhysicalDeviceTimelineSemaphoreFeatures", 1000207000, 24),
+    ("VkPhysicalDeviceTimelineSemaphoreProperties", 1000207001, 24),
+    ("VkSemaphoreTypeCreateInfo", 1000207002, 32),
+    ("VkTimelineSemaphoreSubmitInfo", 1000207003, 48),
+    ("VkSemaphoreWaitInfo", 1000207004, 40),
+    ("VkSemaphoreSignalInfo", 1000207005, 32),
 )
 
 def vulkan_canonical_name(name):

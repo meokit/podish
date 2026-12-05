@@ -17,6 +17,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         new(GuestExtension.CopyCommands2, "VK_KHR_copy_commands2\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance3, "VK_KHR_maintenance3\0"u8.ToArray(), 1),
         new(GuestExtension.Synchronization2, "VK_KHR_synchronization2\0"u8.ToArray(), 1),
+        new(GuestExtension.TimelineSemaphore, "VK_KHR_timeline_semaphore\0"u8.ToArray(), 2),
         new(GuestExtension.NativeBuffer, "VK_ANDROID_native_buffer\0"u8.ToArray(), 7),
     ];
 
@@ -26,7 +27,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) |
         ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && NativeSync2(s, physical) != NativeSync2Path.None
-            ? GuestExtension.Synchronization2 : GuestExtension.None) | (NativeBufferCapability(s, physical) != 0 ? GuestExtension.NativeBuffer : GuestExtension.None);
+            ? GuestExtension.Synchronization2 : GuestExtension.None) |
+        ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && NativeTimeline(s, physical).Path != NativeTimelinePath.None
+            ? GuestExtension.TimelineSemaphore : GuestExtension.None) | (NativeBufferCapability(s, physical) != 0 ? GuestExtension.NativeBuffer : GuestExtension.None);
 
     private static int EnumerateExtensions(FiberTask task, GuestExtension available, ulong countAddress, ulong output)
     {
@@ -97,6 +100,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (f[1] != s.Token) return InitializationFailed;
         var available = CommonDeviceExtensions(s);
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnySync2) available |= GuestExtension.Synchronization2;
+        if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnyTimeline) available |= GuestExtension.TimelineSemaphore;
         return ((bit == GuestExtension.Properties2 ? s.InstanceExtensions : available) & bit) != 0
             ? Success : ExtensionNotPresent;
     }
@@ -177,8 +181,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!ReadPromotedOutput(task, output, DirectVulkanStruct.PhysicalDeviceProperties2, out ulong next))
             return InitializationFailed;
-        Span<ulong> nodes = stackalloc ulong[2];
-        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[2];
+        Span<ulong> nodes = stackalloc ulong[3];
+        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[3];
         Span<byte> header = stackalloc byte[16];
         int count = 0;
         while (next != 0)
@@ -190,9 +194,10 @@ internal sealed unsafe partial class DirectVulkanDevice
             {
                 DirectVulkanStruct.PhysicalDeviceDriverProperties => GuestExtension.DriverProperties,
                 DirectVulkanStruct.PhysicalDeviceMaintenance3Properties => GuestExtension.Maintenance3,
+                DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreProperties => GuestExtension.TimelineSemaphore,
                 _ => GuestExtension.None
             };
-            if (required == GuestExtension.None || (CommonDeviceExtensions(s) & required) == 0 ||
+            if (required == GuestExtension.None || (AvailableDeviceExtensions(s, physical) & required) == 0 ||
                 !ReadPromotedOutput(task, next, type, out ulong following)) return InitializationFailed;
             for (int i = 0; i < count; i++)
                 if (types[i] == type || nodes[i] == next) return InitializationFailed;
@@ -216,11 +221,12 @@ internal sealed unsafe partial class DirectVulkanDevice
                 "Podish Direct Vulkan (KosmicKrisp)\0"u8.CopyTo(native[20..]);
                 "Restricted Vulkan 1.0 guest profile; promoted KHR extensions\0"u8.CopyTo(native[276..]);
             }
-            else
+            else if (type == DirectVulkanStruct.PhysicalDeviceMaintenance3Properties)
             {
                 Put32(native, 16, Math.Min(U32(native, 16), MaxSlots));
                 Put64(native, 24, Math.Min(U64(native, 24), MaxAllocationBytes));
             }
+            else Put64(native, 16, NativeTimeline(s, physical).MaxDifference);
             Write(task, GuestOffset(nodes[i], 16), native.Slice(16, DirectVulkanAbi.StructureSize(type) - 16));
         }
         Query(task, s.Properties, physical, GuestOffset(output, 16), 824);
@@ -266,6 +272,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.Lost) return DeviceLost;
         switch ((DirectVulkanOperation)f[0])
         {
+            case DirectVulkanOperation.GetSemaphoreCounterValue:
+            case DirectVulkanOperation.SignalSemaphore:
+                return DispatchTimeline(d, task, f);
+            case DirectVulkanOperation.WaitSemaphores:
+                return PrepareTimelineWait(null, 0, d, task, f, false, out _);
             case DirectVulkanOperation.GetDescriptorSetLayoutSupport:
                 return DescriptorLayoutSupport(d, task, f[2], f[3]);
             case DirectVulkanOperation.GetBufferMemoryRequirements2:

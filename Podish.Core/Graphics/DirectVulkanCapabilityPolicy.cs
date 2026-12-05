@@ -7,10 +7,11 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128, Synchronization2 = 256,
+    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512,
 }
 
 internal enum NativeSync2Path { None, Core, Khr }
+internal enum NativeTimelinePath { None, Core, Khr }
 
 internal static class DirectVulkanCapabilityPolicy
 {
@@ -20,6 +21,23 @@ internal static class DirectVulkanCapabilityPolicy
         const uint v13 = (1u << 22) | (3u << 12);
         if (Math.Min(hostInstance, hostPhysical) >= v13) return NativeSync2Path.Core;
         return extension ? NativeSync2Path.Khr : NativeSync2Path.None;
+    }
+
+    internal static NativeTimelinePath Timeline(uint hostInstance, uint hostPhysical, bool extension, bool feature, ulong maxDifference)
+    {
+        if (!feature || maxDifference < int.MaxValue) return NativeTimelinePath.None;
+        const uint v12 = (1u << 22) | (2u << 12);
+        if (Math.Min(hostInstance, hostPhysical) >= v12) return NativeTimelinePath.Core;
+        return extension ? NativeTimelinePath.Khr : NativeTimelinePath.None;
+    }
+
+    internal static long TimelineDelayMilliseconds(ulong elapsedTicks, ulong frequency, ulong timeoutNs)
+    {
+        if (timeoutNs == ulong.MaxValue) return -1;
+        UInt128 elapsed = (UInt128)elapsedTicks * 1_000_000_000 / frequency;
+        if (elapsed >= timeoutNs) return 0;
+        UInt128 ms = ((UInt128)timeoutNs - elapsed + 999_999) / 1_000_000;
+        return (long)UInt128.Min(ms, 60_000);
     }
 
     // The production ICD has its own stronger identity/version floor.

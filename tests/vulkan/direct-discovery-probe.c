@@ -327,6 +327,7 @@ int main(void) {
     CHECK(!get(instance, "vkGetPhysicalDeviceFeatures2KHR") && !getDevice(device, "vkMapMemory2KHR"));
     CHECK(!get(instance, "vkCmdCopyImage2KHR") && !get(instance, "vkGetDescriptorSetLayoutSupportKHR"));
     CHECK(!get(instance, "vkQueueSubmit2KHR") && !getDevice(device, "vkQueueSubmit2KHR"));
+    CHECK(!get(instance, "vkWaitSemaphoresKHR") && !getDevice(device, "vkWaitSemaphoresKHR"));
     CHECK(!getDevice(device, "vkCmdCopyBuffer2KHR") && !getDevice(device, "vkGetDescriptorSetLayoutSupportKHR"));
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                               .size = 4096,

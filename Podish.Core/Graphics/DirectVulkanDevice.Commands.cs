@@ -60,6 +60,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private struct SubmitInfo
     {
         [FieldOffset(0)] public uint SType;
+        [FieldOffset(8)] public void* Next;
         [FieldOffset(16)] public uint WaitCount;
         [FieldOffset(24)] public ulong* WaitSemaphores;
         [FieldOffset(32)] public uint* WaitStages;
@@ -647,42 +648,61 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (fenceResult != Success) return fenceResult;
         Span<byte> bytes = stackalloc byte[72];
         Read(task, address, bytes);
-        if (U32(bytes, 0) != 4 || U64(bytes, 8) != 0 || U32(bytes, 40) != 1)
-            return InitializationFailed;
+        if (U32(bytes, 0) != 4 || U32(bytes, 40) > 1) return InitializationFailed;
         uint waitCount = U32(bytes, 16), signalCount = U32(bytes, 56);
+        if (waitCount > MaxSyncBatch || signalCount > MaxSyncBatch) return InitializationFailed;
         ulong* waitHandles = stackalloc ulong[MaxSyncBatch], signalHandles = stackalloc ulong[MaxSyncBatch];
         uint* waitStages = stackalloc uint[MaxSyncBatch];
-        Span<ulong> waitTokens = stackalloc ulong[MaxSyncBatch], signalTokens = stackalloc ulong[MaxSyncBatch];
-        if (!TranslateSyncArray(d, task, U64(bytes, 24), waitCount, SyncKind.Semaphore,
-                waitTokens, new Span<ulong>(waitHandles, MaxSyncBatch)) ||
-            !TranslateSyncArray(d, task, U64(bytes, 64), signalCount, SyncKind.Semaphore,
-                signalTokens, new Span<ulong>(signalHandles, MaxSyncBatch)))
-            return InitializationFailed;
+        Span<ulong> waitTokens = stackalloc ulong[(int)waitCount], signalTokens = stackalloc ulong[(int)signalCount];
+        Span<ulong> waitValues = stackalloc ulong[(int)waitCount], signalValues = stackalloc ulong[(int)signalCount];
+        waitValues.Clear(); signalValues.Clear();
+        Span<byte> timeline = stackalloc byte[48]; timeline.Clear();
+        bool hasTimeline = U64(bytes, 8) != 0;
+        if (hasTimeline)
+        {
+            if (!d.TimelineEnabled || !ReadPromotedInput(task, U64(bytes, 8), DirectVulkanStruct.TimelineSemaphoreSubmitInfo, timeline))
+                return InitializationFailed;
+        }
+        int validation = ReadSubmitSemaphores(d, task, U64(bytes, 24), waitTokens,
+            new Span<ulong>(waitHandles, (int)waitCount), waitValues, hasTimeline, U32(timeline, 16), U64(timeline, 24), true);
+        if (validation != Success) return validation;
+        validation = ReadSubmitSemaphores(d, task, U64(bytes, 64), signalTokens,
+            new Span<ulong>(signalHandles, (int)signalCount), signalValues, hasTimeline, U32(timeline, 32), U64(timeline, 40), false);
+        if (validation != Success) return validation;
         if (waitCount != 0)
             Read(task, U64(bytes, 32), MemoryMarshal.AsBytes(new Span<uint>(waitStages, (int)waitCount)));
-        // Only completed earlier signals can be consumed. Otherwise a host
-        // queue wait would deadlock under the single synchronous owner gate.
         for (int i = 0; i < waitCount; i++)
-            if (!d.SyncObjects[waitTokens[i]].Signaled || waitStages[i] == 0 ||
-                (waitStages[i] & ~(1u | TransferStage | 0x10000u)) != 0)
+            if (waitStages[i] == 0 || (waitStages[i] & ~(1u | TransferStage | 0x10000u)) != 0)
                 return InitializationFailed;
-        for (int i = 0; i < signalCount; i++)
-            if (d.SyncObjects[signalTokens[i]].Signaled || waitTokens[..(int)waitCount].Contains(signalTokens[i]))
-                return InitializationFailed;
-        ulong commands = U64(bytes, 48);
-        Read(task, commands, bytes[..8]);
-        if (!ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, U64(bytes, 0), out ulong token))
-            return InitializationFailed;
-        if (!d.Commands.TryGetValue(token, out var command)) return InitializationFailed;
-        nint native = command.Handle;
+        if (!ValidateSubmitOverlap(d, waitTokens, signalTokens, waitValues, signalValues)) return InitializationFailed;
+        CommandBuffer? command = null;
+        nint native = 0;
+        if (U32(bytes, 40) != 0)
+        {
+            ulong commands = U64(bytes, 48);
+            Read(task, commands, bytes[..8]);
+            if (!ResolveDispatchable(s, task, DirectVulkanDispatchKind.CommandBuffer, U64(bytes, 0), out ulong token) ||
+                !d.Commands.TryGetValue(token, out command)) return InitializationFailed;
+            native = command.Handle;
+        }
         var submit = new SubmitInfo
         {
-            SType = 4, Count = 1, Commands = &native,
+            SType = 4, Count = command == null ? 0u : 1u, Commands = command == null ? null : &native,
             WaitCount = waitCount, WaitSemaphores = waitHandles, WaitStages = waitStages,
             SignalCount = signalCount, SignalSemaphores = signalHandles
         };
-        return SubmitCommand(d, task, command, nativeFence, waitTokens[..(int)waitCount],
-            signalTokens[..(int)signalCount], &submit, false);
+        fixed (byte* extension = timeline)
+        fixed (ulong* w = waitValues, sig = signalValues)
+        {
+            if (hasTimeline)
+            {
+                Put32(timeline, 16, waitCount); Put32(timeline, 32, signalCount);
+                PutPointer(timeline, 24, waitCount == 0 ? null : w);
+                PutPointer(timeline, 40, signalCount == 0 ? null : sig);
+                submit.Next = extension;
+            }
+            return SubmitCommand(d, task, command, nativeFence, waitTokens, signalTokens, &submit, false);
+        }
     }
 
     private static int SubmitFence(Device d, ulong fence, out ulong nativeFence)
@@ -696,54 +716,57 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static int SubmitCommand(Device d, FiberTask task, CommandBuffer command, ulong nativeFence,
+    private static int SubmitCommand(Device d, FiberTask task, CommandBuffer? command, ulong nativeFence,
         ReadOnlySpan<ulong> waitTokens, ReadOnlySpan<ulong> signalTokens, void* submit, bool sync2)
     {
-        if (command.Level != 0 || command.State != CommandState.Executable ||
-            command.NativeRecording || !ValidateSecondary(d, command)) return InitializationFailed;
-
-        if (!ValidateQueryActions(d, command)) return Poison(command);
-        int eventResult = ValidateEventActions(d, command);
-        if (eventResult != Success) { command.State = CommandState.Invalid; return eventResult; }
-        foreach (ulong graphicsToken in command.UsedGraphics)
-            if (!d.Graphics.ContainsKey(graphicsToken)) return Poison(command);
-        foreach (var use in command.UsedImages)
-            if (!d.Images.TryGetValue(use.Token, out var image) || !image.Bound ||
-                image.Imported is { } imported && (!imported.Acquired || imported.Epoch != use.Epoch) ||
-                (use.InitialLayout != Undefined && (image.Layout != use.InitialLayout || image.Defined != use.InitialDefined)))
-                return Poison(command);
-
-        foreach (var read in command.ShaderReads)
-            foreach (var transfer in command.Transfers)
-                if (transfer.Write is { } write && read.MemoryToken == write.MemoryToken &&
-                    Overlap(read.Offset, read.Length, write.Offset, write.Length)) return Poison(command);
-
-        if (!ValidateComputeRanges(command)) return Poison(command);
-
-        // Validate all recorded resources and guest mapping identities before
-        // calling the driver. No command can remain pending beyond this gate.
-        foreach (var transfer in command.Transfers)
+        if (command != null)
         {
-            if ((transfer.Write is { } write && !ValidResource(d, write)) ||
-                (transfer.Read is { } read && !ValidResource(d, read)))
-                return Poison(command);
-            if (transfer.Write is { } destination &&
-                TryMappedIntersection(d, destination, out var mapping, out ulong offset, out ulong length))
-                CheckMapping(task, mapping, offset, length);
-            if (transfer.Read is { } source &&
-                TryMappedIntersection(d, source, out mapping, out offset, out length))
-                CheckMapping(task, mapping, offset, length);
+            if (command.Level != 0 || command.State != CommandState.Executable ||
+                command.NativeRecording || !ValidateSecondary(d, command)) return InitializationFailed;
+
+            if (!ValidateQueryActions(d, command)) return Poison(command);
+            int eventResult = ValidateEventActions(d, command);
+            if (eventResult != Success) { command.State = CommandState.Invalid; return eventResult; }
+            foreach (ulong graphicsToken in command.UsedGraphics)
+                if (!d.Graphics.ContainsKey(graphicsToken)) return Poison(command);
+            foreach (var use in command.UsedImages)
+                if (!d.Images.TryGetValue(use.Token, out var image) || !image.Bound ||
+                    image.Imported is { } imported && (!imported.Acquired || imported.Epoch != use.Epoch) ||
+                    (use.InitialLayout != Undefined && (image.Layout != use.InitialLayout || image.Defined != use.InitialDefined)))
+                    return Poison(command);
+
+            foreach (var read in command.ShaderReads)
+                foreach (var transfer in command.Transfers)
+                    if (transfer.Write is { } write && read.MemoryToken == write.MemoryToken &&
+                        Overlap(read.Offset, read.Length, write.Offset, write.Length)) return Poison(command);
+
+            if (!ValidateComputeRanges(command)) return Poison(command);
+
+            // Validate all recorded resources and guest mapping identities before
+            // calling the driver. No command can remain pending beyond this gate.
+            foreach (var transfer in command.Transfers)
+            {
+                if ((transfer.Write is { } write && !ValidResource(d, write)) ||
+                    (transfer.Read is { } read && !ValidResource(d, read)))
+                    return Poison(command);
+                if (transfer.Write is { } destination &&
+                    TryMappedIntersection(d, destination, out var mapping, out ulong offset, out ulong length))
+                    CheckMapping(task, mapping, offset, length);
+                if (transfer.Read is { } source &&
+                    TryMappedIntersection(d, source, out mapping, out offset, out length))
+                    CheckMapping(task, mapping, offset, length);
+            }
+
+            // Coherent CPU writes required by GPU reads become available before
+            // submit. Noncoherent allocations require explicit guest flush.
+            foreach (var transfer in command.Transfers)
+                if (transfer.Read is { } read && command.Indices?.Range != read && command.Indirect?.Range != read &&
+                    TryMappedIntersection(d, read, out var mapping, out ulong offset, out ulong length))
+                    Upload(task, mapping, offset, length);
+
+            if (command.Indices is { } indices && command.Indirect is { } indirect && RangesOverlap(indices.Range, indirect.Range) ||
+                !ValidateIndexSnapshot(d, command, task) || !ValidateIndirectSnapshot(d, command, task)) return Poison(command);
         }
-
-        // Coherent CPU writes required by GPU reads become available before
-        // submit. Noncoherent allocations require explicit guest flush.
-        foreach (var transfer in command.Transfers)
-            if (transfer.Read is { } read && command.Indices?.Range != read && command.Indirect?.Range != read &&
-                TryMappedIntersection(d, read, out var mapping, out ulong offset, out ulong length))
-                Upload(task, mapping, offset, length);
-
-        if (command.Indices is { } indices && command.Indirect is { } indirect && RangesOverlap(indices.Range, indirect.Range) ||
-            !ValidateIndexSnapshot(d, command, task) || !ValidateIndirectSnapshot(d, command, task)) return Poison(command);
         int rc = ((delegate* unmanaged<nint, uint, void*, ulong, int>)(sync2 ? d.QueueSubmit2 : d.QueueSubmit))
             (d.Queue, 1, submit, nativeFence);
         if (rc != Success) return rc;
@@ -751,31 +774,40 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.Pending = true;
         rc = WaitQueue(d);
         if (d.Pending) rc = WaitDevice(d);
-        if (command.OneTime || rc != Success) command.State = CommandState.Invalid;
+        if (command != null && (command.OneTime || rc != Success)) command.State = CommandState.Invalid;
         if (rc != Success)
         {
             MarkDeviceLost(d);
             return rc;
         }
 
-        foreach (ulong semaphore in waitTokens) d.SyncObjects[semaphore].Signaled = false;
-        foreach (ulong semaphore in signalTokens) d.SyncObjects[semaphore].Signaled = true;
-        CommitQueryActions(d, command);
-        CommitEventActions(d, command);
-        foreach (var use in command.UsedImages)
+        foreach (ulong semaphore in waitTokens)
+            if (d.SyncObjects[semaphore].Kind == SyncKind.Semaphore) d.SyncObjects[semaphore].Signaled = false;
+        foreach (ulong semaphore in signalTokens)
+            if (d.SyncObjects[semaphore].Kind == SyncKind.Semaphore) d.SyncObjects[semaphore].Signaled = true;
+        if (command != null)
         {
-            var image = d.Images[use.Token];
-            image.Layout = use.Layout;
-            image.Defined = use.Defined;
+            CommitQueryActions(d, command);
+            CommitEventActions(d, command);
+            foreach (var use in command.UsedImages)
+            {
+                var image = d.Images[use.Token];
+                image.Layout = use.Layout;
+                image.Defined = use.Defined;
+            }
         }
-
+        // Latch actual completed timeline signals before staging readback.
+        // Woken guest callers must reacquire the owner gate before replying.
+        NotifyTimelineWaits(d);
+        if (d.Lost) return DeviceLost;
         // Only transfer destinations are refreshed, never unrelated bytes.
         // This preserves newer CPU writes in disjoint coherent intervals.
         // Noncoherent memory remains unchanged until explicit invalidate.
-        foreach (var transfer in command.Transfers)
-            if (transfer.Write is { } write &&
-                TryMappedIntersection(d, write, out var mapping, out ulong offset, out ulong length))
-                Download(task, mapping, offset, length);
+        if (command != null)
+            foreach (var transfer in command.Transfers)
+                if (transfer.Write is { } write &&
+                    TryMappedIntersection(d, write, out var mapping, out ulong offset, out ulong length))
+                    Download(task, mapping, offset, length);
         return Success;
     }
 }

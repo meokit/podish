@@ -35,4 +35,30 @@ public sealed class DirectVulkanCapabilityPolicyTests
     {
         Assert.Equal(expected, (int)DirectVulkanCapabilityPolicy.Sync2(Api(instance), Api(physical), extension, feature));
     }
+
+    [Theory]
+    [InlineData(2, 4, false, true, 1)]
+    [InlineData(4, 2, false, true, 1)]
+    [InlineData(1, 4, true, true, 2)]
+    [InlineData(4, 1, true, true, 2)]
+    [InlineData(1, 4, false, true, 0)]
+    [InlineData(3, 4, true, false, 0)]
+    public void TimelineRequiresActualNativeFeatureAndCoreOrExtension(int instance, int physical,
+        bool extension, bool feature, int expected) =>
+        Assert.Equal(expected, (int)DirectVulkanCapabilityPolicy.Timeline(Api(instance), Api(physical), extension, feature, ulong.MaxValue));
+
+    [Fact]
+    public void TimelineRequiresNativeMinimumValueDifference() =>
+        Assert.Equal(NativeTimelinePath.None, DirectVulkanCapabilityPolicy.Timeline(Api(3), Api(4), true, true, 12));
+
+    [Theory]
+    [InlineData(0UL, 0UL, 0L)]
+    [InlineData(0UL, 1UL, 1L)]
+    [InlineData(999999UL, 1000000UL, 1L)]
+    [InlineData(1000000UL, 1000000UL, 0L)]
+    [InlineData(0UL, 60000000001UL, 60000L)]
+    [InlineData(0UL, ulong.MaxValue - 1, 60000L)]
+    [InlineData(ulong.MaxValue, ulong.MaxValue, -1L)]
+    public void TimelineTimeoutNeverRoundsDownOrOverflows(ulong elapsedTicks, ulong timeout, long delay) =>
+        Assert.Equal(delay, DirectVulkanCapabilityPolicy.TimelineDelayMilliseconds(elapsedTicks, 1_000_000_000, timeout));
 }
