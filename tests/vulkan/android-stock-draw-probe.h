@@ -2,6 +2,7 @@
 // in direct bridge fixtures because a stock loader may dereference invalid
 // dispatchable handles before reaching the HAL.
 #include "shaders/instanced-mesh-spirv.h"
+#include "shaders/interpolation-spirv.h"
 #include "shaders/mip-chain-spirv.h"
 #include "shaders/multi-vertex-spirv.h"
 #include "shaders/packed-mesh-spirv.h"
@@ -89,8 +90,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
               triangleTopology = strip || fan;
     const int lineList = viewportMode == 28, lineStrip = viewportMode == 29 || restartLine, point = viewportMode == 30,
               smallPrimitive = lineList || lineStrip || point;
-    const int mesh = viewportMode >= 16,
-              meshIndexed = viewportMode >= 17 && viewportMode != 25 && (!strip || restart) && !lineList && !point;
+    const int interpolation = viewportMode == 35 || viewportMode == 36, decoratedProducer = viewportMode == 36;
+    const int mesh = viewportMode >= 16, meshIndexed = viewportMode >= 17 && viewportMode != 25 && viewportMode != 35 &&
+                                                       (!strip || restart) && !lineList && !point;
     const unsigned restartCount = restartEmpty ? 4 : restartLine ? 7 : 14;
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
@@ -694,8 +696,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     if (mesh) {
         // Unordered/sparse binding descriptions and interleaved attributes
         // for indexed mode, four distinct buffers for non-indexed.
-        unsigned bindingCount = meshIndexed || instanced || triangleTopology ? 2 : 4;
-        if (meshIndexed || triangleTopology) {
+        unsigned bindingCount = meshIndexed || instanced || triangleTopology || interpolation ? 2 : 4;
+        if (meshIndexed || triangleTopology || interpolation) {
             meshBindings[0] = (VkVertexInputBindingDescription){2, 40, VK_VERTEX_INPUT_RATE_VERTEX};
             meshBindings[1] = (VkVertexInputBindingDescription){0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
             meshAttrs[1].binding = 0;
@@ -722,6 +724,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             meshBindings[1] = (VkVertexInputBindingDescription){0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
             meshAttrs[1] = (VkVertexInputAttributeDescription){1, 2, VK_FORMAT_R32G32_SFLOAT, 0};
             meshAttrs[2] = (VkVertexInputAttributeDescription){2, 2, VK_FORMAT_R8G8B8A8_UNORM, 8};
+        }
+        if (interpolation) {
+            attrCount = 2;
+            meshAttrs[0] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 4};
+            meshAttrs[1] = (VkVertexInputAttributeDescription){1, 2, VK_FORMAT_R32G32B32_SFLOAT, 4};
         }
         if (smallPrimitive) {
             bindingCount = 1;
@@ -831,7 +838,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         const uint16_t normalizedUV[2] = {32768, 16384};
         const uint8_t normalizedColor[4] = {64, 128, 192, 224};
         const int8_t normalizedNormal[4] = {-64, 127, 127, 127};
-        if (smallPrimitive) {
+        if (interpolation) {
+            // Unequal positive clip W; projected geometry is the usual
+            // 288-pixel triangle, but perspective and affine values differ.
+            const float clip[3][4] = {{-.75f, -.75f, 0, 1}, {1.5f, -1.5f, 0, 2}, {0, 3, 0, 4}};
+            const float attrs[3][3] = {{.25f, 0, 0}, {.75f, 1, 1}, {1, 0, 0}};
+            for (unsigned i = 0; i < 3; i++) {
+                memcpy((uint8_t*)meshMaps[0] + meshOffsets[0] + (2 + i) * 32 + 4, clip[i], 16);
+                memcpy((uint8_t*)meshMaps[2] + meshOffsets[2] + (2 + i) * 40 + 4, attrs[i], 12);
+            }
+        } else if (smallPrimitive) {
             const float linePixels[4][2] = {{4.5f, 8.5f}, {27.5f, 8.5f}, {4.5f, 23.5f}, {27.5f, 23.5f}};
             const float stripPixels[3][2] = {{8.5f, 8.5f}, {23.5f, 8.5f}, {23.5f, 23.5f}};
             const float pointPixels[4][2] = {{5.5f, 5.5f}, {26.5f, 5.5f}, {5.5f, 26.5f}, {26.5f, 26.5f}};
@@ -970,6 +986,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = point ? primitive_point_vert : primitive_line_vert;
         sm.codeSize = point ? sizeof(primitive_point_vert) : sizeof(primitive_line_vert);
     }
+    if (interpolation) {
+        sm.pCode = decoratedProducer ? interpolation_decorated_vert : interpolation_plain_vert;
+        sm.codeSize = decoratedProducer ? sizeof(interpolation_decorated_vert) : sizeof(interpolation_plain_vert);
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.codeSize = relaxed ? sizeof(relaxed_frag) : sizeof(triangle_frag);
     sm.pCode = relaxed ? relaxed_frag : triangle_frag;
@@ -1000,6 +1020,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     if (smallPrimitive) {
         sm.pCode = triangle_frag;
         sm.codeSize = sizeof(triangle_frag);
+    }
+    if (interpolation) {
+        sm.pCode = interpolation_frag;
+        sm.codeSize = sizeof(interpolation_frag);
     }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
@@ -1035,7 +1059,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) == VK_SUCCESS);
     VkPipeline checkPipeline = pipeline;
 #ifdef PODISH_VK_DIRECT_PROMOTED
-    if (varying && !uvTexture && !packed && !instanced && !smallPrimitive) {
+    if (varying && !uvTexture && !packed && !instanced && !smallPrimitive && !interpolation) {
         VkShaderModule valid = stages[1].module, other = VK_NULL_HANDLE;
         sm.pCode = varying_mismatch_frag;
         sm.codeSize = sizeof(varying_mismatch_frag);
@@ -1207,11 +1231,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             vkCmdBindIndexBuffer(cmd, meshIndex, meshIndexOffset,
                                  restartFan ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
             vkCmdDrawIndexed(cmd,
-                             restart     ? restartCount
-                             : lineStrip ? 3
-                             : fan       ? 4
-                             : varying   ? 6
-                                         : 3,
+                             restart         ? restartCount
+                             : interpolation ? 3
+                             : lineStrip     ? 3
+                             : fan           ? 4
+                             : varying       ? 6
+                                             : 3,
                              instanced ? 3 : 1, 1, -1, instanced ? 2 : 0);
             for (unsigned draw = 1; draw < drawCount; draw++) {
                 // Rebind both streams and their offsets. One variant reuses
@@ -1232,7 +1257,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 vkCmdDrawIndexed(cmd, 6, 1, 1, sharedIndices ? -1 : 0, 0);
             }
         } else {
-            if (smallPrimitive) {
+            if (interpolation) {
+                vkCmdBindVertexBuffers(cmd, 2, 1, &meshBuffers[2], &meshOffsets[2]);
+                vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
+                vkCmdDraw(cmd, 3, 1, 2, 0);
+            } else if (smallPrimitive) {
                 vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
                 vkCmdDraw(cmd, 4, 1, 2, 0);
             } else if (instanced || strip) {
@@ -1277,7 +1306,27 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         }
         unsigned red = 0, topRed = 0;
         const uint32_t* pixels = map;
-        if (smallPrimitive) {
+        if (interpolation) {
+            unsigned inside = 0, outside = 0;
+            for (unsigned y = 0; y < side; y++)
+                for (unsigned x = 0; x < side; x++) {
+                    float c = ((float)y + .5f - 4) / 24, b = ((float)x + .5f - 4 - 12 * c) / 24, a = 1 - b - c;
+                    uint32_t pixel = pixels[y * side + x];
+                    if (a < 0 || b < 0 || c < 0) {
+                        CHECK(pixel == 0xffff0000u);
+                        outside++;
+                        continue;
+                    }
+                    float denom = a + b * .5f + c * .25f;
+                    float expected[4] = {.25f * 255, b * 255, (b * .5f / denom) * 255, 255};
+                    for (unsigned ch = 0; ch < 4; ch++) {
+                        float err = (float)((pixel >> (ch * 8)) & 255) - expected[ch];
+                        CHECK(err >= -1.1f && err <= 1.1f);
+                    }
+                    inside++;
+                }
+            CHECK(inside == 288 && outside == 736);
+        } else if (smallPrimitive) {
             unsigned actual = 0;
             for (unsigned y = 0; y < side; y++)
                 for (unsigned x = 0; x < side; x++) {
@@ -1492,7 +1541,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
-    if (restart)
+    if (interpolation)
+        line(decoratedProducer
+                 ? "PASS: native indexed flat/noperspective/smooth from decorated producer, unequal clip W pixel oracle"
+                 : "PASS: native flat/noperspective/smooth from undecorated producer, unequal clip W pixel oracle");
+    else if (restart)
         line(restartEmpty  ? "PASS: native all-restart indexed strip, no vertex fetch and exact empty output"
              : restartLine ? "PASS: native uint16 restart line strip, two disjoint scanlines"
              : restartFan  ? "PASS: native uint32 restart triangle fan, disjoint quads and incomplete segment"

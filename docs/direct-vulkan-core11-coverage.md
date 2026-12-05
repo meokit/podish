@@ -211,8 +211,8 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxVertexInputBindings | 16 | 32 | 4 | BLOCKER | per-binding vertex/instance owner and range validation |
 | limits.maxVertexInputAttributeOffset | 2047 | 2047 | 248 | BLOCKER | bounded aligned native attribute offset |
 | limits.maxVertexInputBindingStride | 2048 | 2048 | 256 | BLOCKER | bounded vertex/instance binding stride |
-| limits.maxVertexOutputComponents | 64 | 128 | 16 | BLOCKER | smooth float varying interface |
-| limits.maxFragmentInputComponents | 64 | 128 | 16 | BLOCKER | smooth float varying interface |
+| limits.maxVertexOutputComponents | 64 | 128 | 16 | BLOCKER | native smooth/flat/noperspective float varying interface |
+| limits.maxFragmentInputComponents | 64 | 128 | 16 | BLOCKER | native smooth/flat/noperspective float varying interface |
 | limits.maxDrawIndexedIndexValue | 16777215 | 4294967295 | 1023 | BLOCKER | validated coherent index snapshot and per-stream range |
 | limits.maxFramebufferWidth | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferHeight | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |

@@ -848,8 +848,10 @@ and the lesser of the native 16-component profile / actual host
 component limits. Pipeline creation checks exact type/location for
 every consumed fragment input; unused vertex outputs are legal.
 Default smooth interpolation is performed by the actual Vulkan
-rasterizer. Flat, no-perspective, centroid/sample, component-packed,
-integer/matrix/array and interface block varyings are not exposed.
+rasterizer. At this first smooth-only step Flat and NoPerspective were not
+exposed (see the subsequent interpolation slice). Centroid/sample,
+component-packed, integer/matrix/array and interface block varyings
+remain excluded.
 The previously reviewed Flat decorations on multiview/device-index
 builtins remain separate and cannot activate user flat varyings.
 
@@ -1033,3 +1035,32 @@ pixels, the central gap and 640 total background pixels. Native
 uint16 line-strip restart verifies two separate scanlines; an
 all-marker strip verifies 1024 untouched background pixels.
 Token, stock SMP and 1.1-ceiling HAL pass all four variants.
+
+### Flat and NoPerspective float varyings
+
+The reviewed float32 scalar/vector user interface now reflects the
+standard Flat and NoPerspective decorations in addition to default
+smooth interpolation. A decoration must apply to a standalone
+vertex output or fragment input; the previous reviewed builtin
+Flat domains remain separate. Invalid/conflicting decorations
+and unsupported centroid/sample, integer, block/array/matrix or
+component-packed interfaces remain excluded.
+
+In monolithic graphics pipelines Vulkan stage interface matching
+does not require interpolation decorations to match. The fragment
+input controls actual interpolation, while type and location still
+match exactly. See the official [shader interface matching rules](https://docs.vulkan.org/spec/latest/chapters/interfaces.html)
+and [fragment interpolation rules](https://docs.vulkan.org/spec/latest/chapters/shaders.html).
+The native shader binary retains its original decorations; no
+guest-side or C# interpolation is substituted.
+
+Actual GPU fixtures use a triangle with clip W values 1, 2, 4
+and three scalar outputs consumed as Flat, NoPerspective and smooth.
+The foreground oracle compares the provoking first vertex value,
+affine barycentric interpolation, and independently computed
+perspective-correct interpolation in three different color channels
+for all 288 triangle pixels; all 736 background pixels are checked.
+One producer omits interpolation decorations, the other declares
+Flat/NoPerspective and uses an indexed draw. Both actual native
+token, stock Android SMP and native 1.1-ceiling HAL pass.
+No optional feature, extension, core version or quota is raised.

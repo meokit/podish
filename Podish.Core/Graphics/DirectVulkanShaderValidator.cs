@@ -23,13 +23,23 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
     internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler);
-    internal readonly record struct InterfaceVariable(uint Location, uint Components);
+    internal enum Interpolation : byte { Smooth, Flat, NoPerspective }
+    internal readonly record struct InterfaceVariable(uint Location, uint Components,
+        Interpolation Mode = Interpolation.Smooth);
     internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false, bool PointSizeOne = false);
 
     internal static bool VaryingsCompatible(ReadOnlySpan<InterfaceVariable> vertex, ReadOnlySpan<InterfaceVariable> fragment)
     {
+        // Vulkan monolithic pipeline stage matching excludes interpolation
+        // decorations; the consuming fragment input determines interpolation.
         foreach (var input in fragment)
-            if (!vertex.Contains(input)) return false;
+        {
+            bool matched = false;
+            foreach (var output in vertex)
+                if (output.Location == input.Location && output.Components == input.Components)
+                { matched = true; break; }
+            if (!matched) return false;
+        }
         return true; // unused vertex outputs are legal
     }
 
@@ -241,7 +251,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly Dictionary<uint, uint> _constants = [];
         private readonly Dictionary<uint, float> _floatConstants = [];
         private readonly Dictionary<uint, Decoration> _decorations = [];
-        private readonly HashSet<uint> _flatDecorations = [];
+        private readonly Dictionary<uint, Interpolation> _interpolation = [];
         private readonly Dictionary<uint, (uint Root, uint Type, uint Component, bool Writable)> _interfacePointers = [];
         private readonly Dictionary<uint, uint> _varyingWrites = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _memberBuiltIns = [];
@@ -666,7 +676,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         case 3: _bufferBlocks.Add(w[1]); return true; // Vulkan 1.0 BufferBlock
                         case 33: return _bindings.TryAdd(w[1], w[3]); // Binding
                         case 34: return _descriptorSets.TryAdd(w[1], w[3]); // DescriptorSet
-                        case 14: return (multiview || deviceGroup) && _flatDecorations.Add(w[1]); // only reviewed builtins, checked in Finish
+                        case 13: return _interpolation.TryAdd(w[1], Interpolation.NoPerspective);
+                        case 14: return _interpolation.TryAdd(w[1], Interpolation.Flat);
                         case 0: case 18: case 42: return true; // precision/invariant/no contraction
                         default: return false;
                     }
@@ -843,9 +854,19 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             foreach (var decoration in _decorations)
                 if (decoration.Value.Kind == BuiltIn && decoration.Value.Value == WorkgroupSize &&
                     decoration.Key != _workgroupSizeId) return null;
-            foreach (uint flat in _flatDecorations)
-                if (!_decorations.TryGetValue(flat, out var builtin) || builtin.Kind != BuiltIn ||
-                    !(multiview && builtin.Value == ViewIndex || deviceGroup && builtin.Value == DeviceIndex)) return null;
+            foreach (var pair in _interpolation)
+            {
+                uint id = pair.Key;
+                var variable = _variables[id];
+                if (variable.TypeId == 0 || !_decorations.TryGetValue(id, out var target)) return null;
+                if (target.Kind == Location && (_model == Vertex && variable.Storage == Output ||
+                    _model == Fragment && variable.Storage == Input)) continue;
+                // The earlier integer builtin decoration domains are not
+                // user-defined varying inputs. No other builtin is enabled.
+                if (pair.Value == Interpolation.Flat && target.Kind == BuiltIn &&
+                    (multiview && target.Value == ViewIndex || deviceGroup && target.Value == DeviceIndex)) continue;
+                return null;
+            }
             // Bound even unused aggregate types; no arbitrarily-sized private or
             // local arrays can reach the driver compiler. Total declared storage
             // is a conservative scalar-byte estimate, not a GPU allocation ABI.
@@ -979,7 +1000,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         if (location.Value >= DirectVulkanPhysicalProfile.VaryingLocationCap || components == 0 ||
                             outputs.Any(output => output.Location == location.Value) ||
                             _varyingWrites.GetValueOrDefault(id) != (1u << (int)components) - 1) return null;
-                        outputs.Add(new(location.Value, components));
+                        outputs.Add(new(location.Value, components, _interpolation.GetValueOrDefault(id)));
                     }
                     else if (!VertexOutput(id, pointer.A, ref positions)) return null;
                     continue;
@@ -1005,7 +1026,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         uint components = FloatInterfaceComponents(pointer.A);
                         if (decoration.Value >= DirectVulkanPhysicalProfile.VaryingLocationCap || components == 0 ||
                             inputs.Any(input => input.Location == decoration.Value)) return null;
-                        inputs.Add(new(decoration.Value, components));
+                        inputs.Add(new(decoration.Value, components, _interpolation.GetValueOrDefault(id)));
                         continue;
                     }
                     if (decoration.Kind != BuiltIn || !(decoration.Value == FragCoord && Float4(pointer.A) ||
@@ -1035,7 +1056,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 samples.Add(new SampleRequirement(image, sampler));
             }
             if (usedOpaque.Count != opaqueAddresses.Count) return null;
-            // Bounded plain float user inputs and smooth varying outputs, no
+            // Bounded plain float user inputs and reviewed varying modes, no
             // fragment depth/sample output. The attribute profile
             // excludes VertexIndex (the separate procedural profile has a fixed
             // three-vertex proof). InstanceIndex is a value; aggregate accesses

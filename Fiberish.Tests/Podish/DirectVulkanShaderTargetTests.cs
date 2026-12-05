@@ -10,6 +10,38 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsFragmentInterpolationAndMatchesMonolithicStages()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("InterpolationShaderFixtures")!);
+        var modules = Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};");
+        Assert.Equal(3, modules.Count);
+        var shaders = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match module in modules)
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
+            shaders.Add(module.Groups[1].Value, shader!);
+        }
+        var plain=shaders["interpolation_plain_vert"];
+        var decorated=shaders["interpolation_decorated_vert"];
+        var fragment=shaders["interpolation_frag"];
+        Assert.All(plain.Outputs, value => Assert.Equal(DirectVulkanShaderValidator.Interpolation.Smooth, value.Mode));
+        var modes = new[] { DirectVulkanShaderValidator.Interpolation.Flat,
+            DirectVulkanShaderValidator.Interpolation.NoPerspective, DirectVulkanShaderValidator.Interpolation.Smooth };
+        Assert.Equal(modes, fragment.Inputs.OrderBy(v=>v.Location).Select(v=>v.Mode));
+        Assert.Equal(modes, decorated.Outputs.OrderBy(v=>v.Location).Select(v=>v.Mode));
+        Assert.True(DirectVulkanShaderValidator.VaryingsCompatible(plain.Outputs, fragment.Inputs));
+        Assert.True(DirectVulkanShaderValidator.VaryingsCompatible(decorated.Outputs, fragment.Inputs));
+        Assert.False(DirectVulkanShaderValidator.VaryingsCompatible(plain.Outputs,
+            [new(0, 2, DirectVulkanShaderValidator.Interpolation.Flat)]));
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsExplicitUnitPointSize()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
