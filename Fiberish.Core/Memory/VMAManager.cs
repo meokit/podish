@@ -1633,7 +1633,7 @@ public partial class VMAManager
         if (skippedDontForkRanges.Count > 1)
             MergeRangesInPlace(skippedDontForkRanges);
         else if (skippedDontForkRanges.Count == 0)
-            newMM.PageMapping.EnsureCapacity(PageMapping.Count);
+            newMM.PageMapping.EnsureCapacityFrom(PageMapping);
 
         foreach (var pageAddr in PageMapping.SnapshotMappedPages())
         {
@@ -1667,6 +1667,7 @@ public partial class VMAManager
 
             _ = newMM.PageMapping.AddBinding(pageAddr, clonedBinding, out _);
         }
+        newMM.PageMapping.CompleteCloneReservation();
         return newMM;
     }
 

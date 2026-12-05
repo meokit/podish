@@ -60,7 +60,7 @@ internal readonly struct MappedPageBinding
 public sealed class ProcessPageManager
 {
     private readonly MemoryRuntimeContext _memoryContext;
-    private readonly Dictionary<ulong, MappedPageBinding> _pages = [];
+    private readonly AdaptivePageBindingIndex _pages = new();
 
     public ProcessPageManager(MemoryRuntimeContext memoryContext)
     {
@@ -70,14 +70,16 @@ public sealed class ProcessPageManager
 
     public int Count => _pages.Count;
 
-    internal void EnsureCapacity(int count) => _pages.EnsureCapacity(count);
+    internal void EnsureCapacityFrom(ProcessPageManager source) => _pages.EnsureCapacityFrom(source._pages);
+
+    internal void CompleteCloneReservation() => _pages.CompleteCloneReservation();
 
 #if FIBER_AARCH64_SMP
-    internal void EnsureCapacityForFreshBinding() => _pages.EnsureCapacity(checked(_pages.Count + 1));
+    internal void EnsureCapacityForFreshBinding(ulong pageAddr) => _pages.PrepareAdd(pageAddr);
 
     // On success the binding owns the caller's existing mapping reference.
     internal bool TryAddBindingWithMappingReference(ulong pageAddr, MappedPageBinding binding) =>
-        binding.Ptr != IntPtr.Zero && binding.HostPage.Ptr == binding.Ptr && _pages.TryAdd(pageAddr, binding);
+        binding.Ptr != IntPtr.Zero && binding.HostPage.Ptr == binding.Ptr && _pages.TryAdd(pageAddr, binding, allowPromotion: false);
 #endif
 
     public bool TryGet(ulong pageAddr, out IntPtr ptr)
@@ -104,7 +106,7 @@ public sealed class ProcessPageManager
         return false;
     }
 
-    internal bool AddBinding(ulong pageAddr, MappedPageBinding binding, out bool addedRef)
+    internal bool AddBinding(ulong pageAddr, MappedPageBinding binding, out bool addedRef, bool allowPromotion = true)
     {
         addedRef = false;
         if (binding.Ptr == IntPtr.Zero) return false;
@@ -120,7 +122,8 @@ public sealed class ProcessPageManager
         if (!boundHostPage.TryAddMappingReference(backingRetained: binding.HasResidentBacking)) return false;
         try
         {
-            _pages[pageAddr] = binding;
+            if (!_pages.TryAdd(pageAddr, binding, allowPromotion))
+                throw new InvalidOperationException("Page binding appeared during installation.");
         }
         catch
         {
@@ -129,15 +132,27 @@ public sealed class ProcessPageManager
         }
 #else
         boundHostPage.MapCount++;
-        _pages[pageAddr] = binding;
+        try
+        {
+            if (!_pages.TryAdd(pageAddr, binding, allowPromotion))
+                throw new InvalidOperationException("Page binding appeared during installation.");
+        }
+        catch
+        {
+            boundHostPage.MapCount--;
+            throw;
+        }
 #endif
         addedRef = true;
         return true;
     }
 
-    public void Release(ulong pageAddr, bool preserveOwnerBinding = false)
+    public void Release(ulong pageAddr, bool preserveOwnerBinding = false) =>
+        ReleaseCore(pageAddr, preserveOwnerBinding, allowDemotion: true);
+
+    private void ReleaseCore(ulong pageAddr, bool preserveOwnerBinding, bool allowDemotion)
     {
-        if (!_pages.Remove(pageAddr, out var binding)) return;
+        if (!_pages.Remove(pageAddr, out var binding, allowDemotion)) return;
         var hostPage = binding.HostPage;
 
 #if FIBER_AARCH64_SMP
@@ -163,16 +178,24 @@ public sealed class ProcessPageManager
         if ((end - start) / LinuxConstants.PageSize <= (ulong)_pages.Count)
         {
             for (var page = start; page < end; page += LinuxConstants.PageSize)
-                Release(page, preserveOwnerBinding);
-            return;
+                ReleaseCore(page, preserveOwnerBinding, allowDemotion: false);
         }
-
-        var pages = new List<ulong>();
-        foreach (var page in _pages.Keys)
-            if (page >= start && page < end)
-                pages.Add(page);
-        foreach (var page in pages)
-            Release(page, preserveOwnerBinding);
+        else
+        {
+            var pages = new List<ulong>();
+            foreach (var (page, _) in _pages.Entries())
+                if (page >= start && page < end)
+                    pages.Add(page);
+            foreach (var page in pages)
+                ReleaseCore(page, preserveOwnerBinding, allowDemotion: false);
+        }
+        // Fully released chunks disappear without copying entries back into the
+        // sparse dictionary. At most two boundary chunks remain partly occupied.
+        if (start < end)
+        {
+            _pages.DemoteRangeBoundary(start);
+            _pages.DemoteRangeBoundary(end - LinuxConstants.PageSize);
+        }
     }
 
     internal void VisitMappedPages(ulong start, ulong end, Action<ulong, MappedPageBinding> visitor)
@@ -186,26 +209,12 @@ public sealed class ProcessPageManager
             return;
         }
 
-        foreach (var (page, binding) in _pages)
+        foreach (var (page, binding) in _pages.Entries())
             if (page >= start && page < end)
                 visitor(page, binding);
     }
 
-    public ulong[] SnapshotMappedPages()
-    {
-        if (_pages.Count == 0) return Array.Empty<ulong>();
-        return _pages.Keys.ToArray();
-    }
+    public ulong[] SnapshotMappedPages() => _pages.Snapshot();
 
-    public int CountInRange(ulong start, ulong end)
-    {
-        if (_pages.Count == 0 || start >= end) return 0;
-        var count = 0;
-        foreach (var pageAddr in _pages.Keys)
-        {
-            if (pageAddr >= start && pageAddr < end)
-                count++;
-        }
-        return count;
-    }
+    public int CountInRange(ulong start, ulong end) => _pages.CountInRange(start, end);
 }

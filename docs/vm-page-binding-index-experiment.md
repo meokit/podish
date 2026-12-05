@@ -1,0 +1,115 @@
+# P3 experiment: adaptive process page-binding index
+
+This prototype is intentionally independent of owner resident slots, reverse
+mapping, VMA lookup, and the native translation tables. The baseline is
+`a0a24e07` (compact 40-byte binding and resident record). No reference counts,
+owner identity, generation, or native translation semantics are changed by
+promotion/demotion.
+
+## Representation
+
+Keep one ordinary dictionary for isolated and sparse pages. A run of at least
+48 successful aligned inserts into a 64-page chunk allows conversion to one
+64-element binding array plus a 64-bit occupancy bitmap; a previously promoted
+chunk can demote below 17 pages. Full-range releases remove chunks directly,
+without copying their remaining slots to the sparse dictionary; only partial
+boundary chunks are considered for demotion. An immutable chunk-base and a
+single cached chunk reference preserve the old index's concurrent read-only
+contract; writers continue to require the existing VM synchronization.
+
+SMP prepares the specific page's storage before acquiring/publishing the
+binding reference. Promotion is permitted during preparation; the matching
+insertion cannot promote or grow storage. Promotion allocates the destination
+first and leaves the previous index intact if that allocation fails. Optional
+demotion similarly reserves capacity before moving entries. Only full clones
+without skipped DONTFORK/WIPEONFORK ranges reserve the source's dense/sparse
+shape; no owner or page reference is copied by the index itself.
+
+A sparse table's high-water backing arrays can persist even after its entries
+are removed. The prototype trims such a table only following a successful
+promotion, when its capacity is at least 1024 entries and occupancy is at most
+one quarter. It leaves at least twice the current count (or 64 entries) of
+capacity, doesn't shrink during an outstanding clone reservation, and treats
+trim allocation failure as optional. The high-water regression constructs
+16,384 isolated pages, releases them, then promotes a dense block, confirming
+the old sparse capacity shrinks below 128 entries.
+
+## Isolated representation measurements
+
+A .NET 12 microbenchmark using a 40-byte test value, 16,384 sequential keys,
+and a global sparse dictionary with 75%-occupied dense chunk promotion gave
+these approximate results (one insert pass; allocated bytes measured using
+`GC.GetAllocatedBytesForCurrentThread`; retained array bytes estimated from
+actual dictionary capacities and chunk sizes):
+
+| Representation | Allocated bytes | Retained array/object bytes, approx. |
+|---|---:|---:|
+| Dictionary | 2,017,784 | 1,051,140 |
+| 64-page chunks | 711,840 | 695,296 |
+| 128-page chunks | 700,328 | 684,984 |
+| 256-page chunks | 689,128 | 676,840 |
+
+The 64-page chunk uses a single inline occupancy word, and the small memory
+advantage of larger chunks does not justify more complex bitmaps or larger
+promotion granularity. Random isolated inserts retained the baseline
+dictionary capacity, and allocated effectively the same number of bytes.
+A dense-first double-dictionary lookup was significantly slower for mixed
+loads; sparse-first fallback plus a last-chunk cache avoids that double lookup
+on a sparse hit.
+
+## Guest-level experiment
+
+Native AArch64 static-musl workload binaries, .NET 12 Release, identical
+`libfibercpu.dylib` (SHA256
+`c8914b0a74ac8a8b26a04ddb31744d3f5b47ea0b382b8c9fd513626b6091de43`),
+`--cpu-opt JitMode=off`. Five runs per variant, alternating AB/BA order, guest
+elapsed time (excluding process startup). The sparse workload touches one
+page per 256-KiB chunk, verifying each byte before unmapping; the alias test
+touches four views of the same shared memory; the fork test checks parent
+contents after each child's COW writes. The first working revision had
+significant map and small-clone regressions; a second revision preallocated
+dense clone shape and split sparse fast paths to improve inlining.
+
+Final revision, medians of five independent A/B pairs:
+
+| Guest workload | P0 baseline (ms) | P3 prototype (ms) | Time change | Sampled managed allocation (MB), P0 → P3 |
+|---|---:|---:|---:|---:|
+| mmap/munmap (100,000) | 551.943 | 537.008 | -2.71% | 262.889 → 262.906 |
+| shared mmap (100,000) | 427.516 | 431.393 | +0.91% | — |
+| small clone (300) | 140.058 | 143.961 | +2.79% | — |
+| dense (16,384 pages) | 81.689 | 83.326 | +2.00% | 26.808 → 25.485 |
+| shared aliases (4 × 4,096 pages) | 65.641 | 66.136 | +0.75% | 12.529 → 11.221 |
+| fork/COW (4,096 pages × 20) | 191.261 | 182.536 | -4.56% | 40.160 → 37.024 |
+| isolated sparse (1,024 pages) | 8.353 | 8.428 | +0.90% | 4.285 → 4.282 |
+
+Allocations are separate EventPipe `gc-verbose` traces summed from
+GCAllocationTick samples, not exact retained memory or RSS. Dense binding
+entry arrays account for approximately 1.787 MB of baseline allocation ticks
+versus 0.853 MB of binding-array ticks in the prototype. In the fork workload,
+the corresponding sampled amounts were 6.251 MB versus 2.877 MB. The
+prototype's managed allocation reduction was 4.9% (dense), 10.4% (aliases),
+and 7.8% (fork); sparse and map allocation were essentially unchanged.
+
+The final variant passed 144 targeted native tests and 150 targeted AArch64 SMP
+tests, including COW/fork, mapped-file lifetime, rmap, truncation, TbCoh,
+parallel resident fault, and the new randomized index oracle, clone-shape,
+allocation-free SMP reservation, concurrent read, alias/range-reference
+accounting, and sparse high-water regression tests.
+
+## Decision criteria
+
+The dense-index memory advantage is real, and larger forks ran faster, but
+dense population itself did not improve and smaller clones were modestly
+slower. Keep this as an independently reviewable prototype; use measured
+Android page-index residency and memory pressure to decide whether the
+reduction in allocation/retained metadata justifies the additional index
+complexity. It is not a general acceleration of all VM operations. The
+consecutive-insertion trigger intentionally leaves interleaved sparse
+populations unpromoted, so the synthetic dense-memory result is not an
+estimate for every Android process.
+
+Local benchmark artifacts (including the C guest benchmark source, paired
+raw timings, allocation traces and test logs):
+`/private/tmp/podish-adaptive-binding.x99u3Z`. The final timing table is
+`ab3.log`, the final tests are `tests3.log` and `smp3.log`, and final
+allocation trace JSONs are named `*-base3.json` and `*-current3.json`.
