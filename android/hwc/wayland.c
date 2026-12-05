@@ -329,8 +329,6 @@ static bool init(void) {
         return false;
     if (connection.dmabuf && explicit_sync) {
         connection.fence_device = open("/dev/podish-gpu", O_RDWR | O_CLOEXEC);
-        if (connection.fence_device < 0 && (errno == ENOENT || errno == ENODEV))
-            connection.fence_device = open("/dev/podish-vulkan", O_RDWR | O_CLOEXEC);
         if (connection.fence_device >= 0) {
             connection.surface_sync = connection.next_id++;
             uint32_t sync_args[] = {connection.surface_sync, connection.surface};
