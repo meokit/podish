@@ -660,7 +660,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     for (unsigned mode = 0; mode < 3; ++mode)
         CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, true, 1, false) == 0);
     for (unsigned mode = 0; mode < 3; ++mode)
-        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 64, false) == 0);
+        CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 128, false) == 0);
     for (unsigned mode = 0; mode < 3; mode++)
         CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 16, true) == 0);
 #endif

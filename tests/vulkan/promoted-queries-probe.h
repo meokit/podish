@@ -105,11 +105,11 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     CHECK(maintenance.maxPerSetDescriptors == 1024 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);
     CHECK(properties.properties.apiVersion == VK_API_VERSION_1_0 && driver.driverID == 28 && driver.driverName[0]);
     CHECK(properties.properties.limits.maxImageDimension2D == 2048 &&
-          properties.properties.limits.maxImageArrayLayers == 64 &&
+          properties.properties.limits.maxImageArrayLayers == 128 &&
           properties.properties.limits.maxMemoryAllocationCount == 256 &&
           properties.properties.limits.maxFramebufferWidth == 2048 &&
           properties.properties.limits.maxFramebufferHeight == 2048 &&
-          properties.properties.limits.maxFramebufferLayers == 64 &&
+          properties.properties.limits.maxFramebufferLayers == 128 &&
           properties.properties.limits.maxColorAttachments == 8 &&
           properties.properties.limits.maxFragmentOutputAttachments == 8 &&
           properties.properties.limits.maxBoundDescriptorSets == 4 &&

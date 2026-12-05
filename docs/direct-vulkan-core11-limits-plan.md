@@ -699,3 +699,13 @@ The existing constant LOD, interpolation/clamp and implicit derivative
 cases remain in the same regression. A formally validated
 textureLodOffset fixture is still rejected by the profile. No new
 extension, feature, version, resource limit or memory budget is exposed.
+
+### Ordinary array/framebuffer minimum, first step
+
+The ordinary caps rise from 64 to 128 after actual native
+RenderPass, RenderPass2 and dynamic-rendering draw, layer-relative
+four-layer clear and final-layer 2D view/depth tests. Both color
+images are read back and every pixel of every layer is checked.
+The fixture prechecks each native allocation requirement against
+a combined 4 MiB test budget before allocation. This is below the
+unchanged 64 MiB device limit. Multiview remains six views.

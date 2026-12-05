@@ -65,6 +65,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
           props.limits.maxFramebufferLayers >= layers);
     enum { Side = 32, Pixels = Side * Side, Slice = Pixels * 4, Max = 8 };
     const unsigned depth = count < Max, total = count + depth;
+    const VkDeviceSize budget = layers <= 64 ? 2u * 1024 * 1024 : layers <= 128 ? 4u * 1024 * 1024 : 8u * 1024 * 1024;
     VkDeviceSize charged = 0;
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
@@ -92,6 +93,7 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
         CHECK(vkCreateImage(device, &ci, NULL, &images[i]) == VK_SUCCESS);
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(device, images[i], &req);
+        CHECK(req.size <= budget - charged);
         charged += req.size;
         uint32_t type = 0;
         while (type < mp.memoryTypeCount &&
@@ -135,8 +137,8 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     CHECK(vkCreateBuffer(device, &bi, NULL, &buffer) == VK_SUCCESS);
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device, buffer, &req);
+    CHECK(req.size <= budget - charged);
     charged += req.size;
-    CHECK(charged <= 2 * 1024 * 1024);
     uint32_t type = 0;
     while (type < mp.memoryTypeCount && (!(req.memoryTypeBits & (1u << type)) ||
                                          !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
@@ -550,14 +552,17 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
         line(mode == 0   ? "PASS: EXT vertex Layer=3/ViewportIndex=0 native RenderPass, all layers"
              : mode == 1 ? "PASS: EXT vertex Layer=3/ViewportIndex=0 native RenderPass2, all layers"
                          : "PASS: EXT vertex Layer=3/ViewportIndex=0 native dynamic rendering, all layers");
-    else if (layers > 1)
+    else if (layers > 1) {
+        line(layers == 128   ? "PASS: 128 ordinary array/framebuffer layers, native allocation sum <= 4 MiB"
+             : layers == 256 ? "PASS: 256 ordinary array/framebuffer layers, native allocation sum <= 8 MiB"
+                             : "PASS: ordinary array/framebuffer native allocation sum <= 2 MiB");
         line(mode == 0   ? "PASS: ordinary layered RenderPass default layer draw, partial clear and last-layer 2D "
                            "view/depth, all pixels"
              : mode == 1 ? "PASS: ordinary layered RenderPass2 default layer draw, partial clear and last-layer 2D "
                            "view/depth, all pixels"
                          : "PASS: ordinary layered dynamic rendering default layer draw, partial clear and last-layer "
                            "2D view/depth, all pixels");
-    else if (independent)
+    } else if (independent)
         line(mode == 0   ? "PASS: native independentBlend RenderPass, half destination vs unblended red"
              : mode == 1 ? "PASS: native independentBlend RenderPass2, half destination vs unblended red"
                          : "PASS: native independentBlend dynamic rendering, half destination vs unblended red");
