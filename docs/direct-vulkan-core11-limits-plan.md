@@ -1534,3 +1534,36 @@ full extent and rejects legal but unsupported row-major and wide-stride
 modules; push coverage verifies missing matrix words cannot satisfy the
 draw. Existing limits, capability exposure and shared backing ABI remain
 unchanged.
+
+### Dynamic uniform buffer descriptors
+
+Core UNIFORM_BUFFER_DYNAMIC descriptors now use the actual native
+dynamic descriptor type in layouts, pools, updates, templates and
+copies. Shader reflection remains a uniform-buffer resource, with
+pipeline compatibility additionally permitting the dynamic descriptor
+type and requiring all actual shader stages. The reviewed aggregate
+dynamic uniform limit is four, clamped to the native device limits
+and included in the normal descriptor counts; dynamic storage is not
+yet enabled at this step.
+
+A bind consumes dynamic offsets in increasing set, binding number and
+array-element order (not layout declaration or write order). The bounded
+offset snapshot is copied once from guest memory and checked against
+native alignment and the full descriptor range in the owned buffer
+and allocation before calling the native command. Per-bind-point,
+per-set snapshots survive partial binds to the exact same pipeline
+layout. Each draw resolves its own effective range from that snapshot,
+then records the exact reflected staging intervals and normal immutable
+descriptor references. Rebinding cannot change earlier recorded draws.
+VK_WHOLE_SIZE is normalized as before, leaving no room for nonzero
+dynamic offsets. Reset and secondary execution invalidate bound state.
+
+The real indexed UV/color/texture mesh draws two independently transformed
+and tinted quads in one command. One mode shares a vertex/fragment
+dynamic UBO; another uses an array element, deliberately unsorted
+bindings, a second set and partial rebinds. Each verifies 288 foreground
+pixels (144 per draw) and 736 untouched background pixels, including
+texture quadrant, interpolated colors, and different tint/alpha.
+Direct fixtures reject wrong counts, unaligned offsets and ranges beyond
+the buffer. All native token, Android stock SMP and native 1.1-ceiling
+HAL paths execute the positive fixtures on KosmicKrisp.

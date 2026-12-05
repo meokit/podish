@@ -43,13 +43,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Vulkan primary binding state is undefined after secondary
         // execution. Retain historical resource references, but require
         // fresh state if a later inline subpass uses them.
-        primary.BoundPipeline = primary.BoundSetLayout = 0; Array.Clear(primary.BoundSets);
+        primary.BoundPipeline = primary.BoundSetLayout = 0; Array.Clear(primary.BoundSets); Array.Clear(primary.BoundDynamicOffsets);
         Array.Clear(primary.BoundVertices);
         primary.BoundIndex = primary.IndexOffset = 0;
         primary.IndexType = 0;
         primary.DynamicSet = primary.ViewportRight = primary.ViewportBottom = primary.ScissorRight = primary.ScissorBottom = 0;
         primary.PushState = default;
-        primary.BoundCompute = primary.BoundComputeLayout = 0; Array.Clear(primary.BoundComputeSets);
+        primary.BoundCompute = primary.BoundComputeLayout = 0; Array.Clear(primary.BoundComputeSets); Array.Clear(primary.BoundComputeDynamicOffsets);
         primary.ImageOperations++;
         return Success;
     }
