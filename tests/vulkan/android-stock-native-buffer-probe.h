@@ -3,6 +3,35 @@
 #include <hardware/gralloc.h>
 #include <poll.h>
 #include <sys/mman.h>
+#ifdef PODISH_VK_STOCK_COLOR_BUFFER
+#include "android-stock-native-color-draw.h"
+#ifdef PODISH_VK_STOCK_PRESENT
+#include "wayland.h"
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+#endif
+#endif
+#ifdef PODISH_VK_STOCK_PRESENT
+struct consumer_blocked_acquire {
+    VkResult (*acquire)(VkDevice, VkImage, int, VkSemaphore, VkFence);
+    VkDevice device;
+    VkImage image;
+    int done;
+    VkResult result;
+};
+static void ignore_consumer_signal(int sig) {
+    (void)sig;
+}
+static void* consumer_acquire_worker(void* opaque) {
+    struct consumer_blocked_acquire* p = opaque;
+    // No guest retire fence: the emulator itself must wait for the real
+    // display read retirement, not trust the caller's claim of readiness.
+    p->result = p->acquire(p->device, p->image, -1, 0, 0);
+    __atomic_store_n(&p->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+#endif
 static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) {
     CHECK(open("/dev/podish-vulkan", 2) < 0 && open("/dev/dri/renderD129", 2) < 0);
     int shared = open("/dev/podish-gpu", 2);
@@ -128,6 +157,99 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
         for (unsigned x = 0; x < 32; ++x)
             CHECK(*(const uint32_t*)((const unsigned char*)mapped + y * stride * 4 + x * 4) == 0xffff00ffu);
     CHECK(munmap(mapped, (size_t)handle->data[8]) == 0);
+#ifdef PODISH_VK_STOCK_COLOR_BUFFER
+    // Actual allocator handles, two color attachments, three frames. Reuse
+    // buffer 0 after its real retire fence; LOAD from PRESENT must preserve.
+    buffer_handle_t colorHandles[2] = {NULL, NULL};
+    VkImage colorImages[2] = {0, 0};
+    int strides[2] = {0, 0};
+    for (unsigned k = 0; k < 2; ++k) {
+        CHECK(allocator->alloc(allocator, 32, 32, HAL_PIXEL_FORMAT_RGBA_8888, GRALLOC_USAGE_HW_RENDER, &colorHandles[k],
+                               &strides[k]) == 0);
+        native.handle = colorHandles[k];
+        native.stride = strides[k];
+        ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        CHECK(create(device, &ci, NULL, &colorImages[k]) == VK_SUCCESS);
+    }
+    int retire[2] = {-1, -1};
+#ifdef PODISH_VK_STOCK_PRESENT
+    CHECK(podish_wayland_ready() && podish_wayland_has_dmabuf());
+    pthread_t consumer_waiter;
+    CHECK(signal(SIGUSR1, ignore_consumer_signal) != SIG_ERR);
+    struct consumer_blocked_acquire early = {acquire, device, colorImages[0], 0, VK_ERROR_UNKNOWN};
+#endif
+    for (unsigned frame = 0; frame < 3; ++frame) {
+        unsigned k = frame % 2;
+        // Hand the actual HWC retire fd directly to the driver. It may
+        // still be pending; the emulator must suspend without blocking HWC.
+#ifdef PODISH_VK_STOCK_PRESENT
+        if (frame == 2) {
+            CHECK(!pthread_join(consumer_waiter, NULL) && early.result == VK_SUCCESS);
+            struct pollfd old = {retire[0], POLLIN, 0};
+            CHECK(poll(&old, 1, 5000) == 1 && (old.revents & POLLIN));
+            close(retire[0]);
+            line("PASS: omitted guest retire fence still waited for actual consumer GPU retirement");
+        } else
+#endif
+            CHECK(acquire(device, colorImages[k], retire[k], 0, 0) == VK_SUCCESS);
+        retire[k] = -1;
+        CHECK(stock_native_draw(loader, device, queue, pool, colorImages[k], frame == 2, frame == 1) == 0);
+        int releaseFd = -1;
+        CHECK(release(queue, 0, NULL, colorImages[k], &releaseFd) == VK_SUCCESS && releaseFd >= 0);
+        struct pollfd ready = {releaseFd, POLLIN, 0};
+        CHECK(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));
+#ifdef PODISH_VK_STOCK_PRESENT
+        retire[k] =
+            podish_wayland_present_dmabuf(colorHandles[k]->data[0], 32, 32, strides[k] * 4, 0, 0x34324241, releaseFd);
+        CHECK(retire[k] >= 0);
+        close(releaseFd);
+        CHECK(podish_wayland_test_roundtrip());
+        if (frame == 0) {
+            CHECK(!pthread_create(&consumer_waiter, NULL, consumer_acquire_worker, &early));
+            usleep(50000);
+            CHECK(!__atomic_load_n(&early.done, __ATOMIC_ACQUIRE));
+            CHECK(!pthread_kill(consumer_waiter, SIGUSR1));
+            CHECK(!pthread_join(consumer_waiter, NULL) && early.result != VK_SUCCESS);
+            early.done = 0;
+            early.result = VK_ERROR_UNKNOWN;
+            CHECK(!pthread_create(&consumer_waiter, NULL, consumer_acquire_worker, &early));
+            usleep(50000);
+            CHECK(!__atomic_load_n(&early.done, __ATOMIC_ACQUIRE));
+            line("PASS: acquire cancellation did not release the actual consumer or strand the next reservation");
+        }
+#else
+        // Test-only observation; no presentation relay.
+        const unsigned char* bytes =
+            mmap(NULL, colorHandles[k]->data[8], PROT_READ, MAP_SHARED, colorHandles[k]->data[0], 0);
+        CHECK(bytes != MAP_FAILED);
+        unsigned red = 0;
+        uint32_t background = frame == 1 ? 0xff00ff00u : 0xffff0000u;
+        for (unsigned y = 0; y < 32; ++y)
+            for (unsigned x = 0; x < 32; ++x) {
+                uint32_t px = *(const uint32_t*)(bytes + y * strides[k] * 4 + x * 4);
+                CHECK(px == 0xff0000ffu || px == background);
+                red += px == 0xff0000ffu;
+            }
+        CHECK(red == 288 && munmap((void*)bytes, colorHandles[k]->data[8]) == 0);
+        retire[k] = releaseFd;
+#endif
+    }
+#ifdef PODISH_VK_STOCK_PRESENT
+    struct pollfd retired = {retire[1], POLLIN, 0};
+    CHECK(poll(&retired, 1, 5000) == 1 && (retired.revents & POLLIN));
+    podish_wayland_close();
+    line("PASS: stock public Vulkan render into private optimal image -> GPU release copy -> three Wayland frames, "
+         "retirement/reacquire");
+#else
+    line("PASS: stock color attachment GPU triangle, 288 red/736 blue or green, preserved LOAD after reacquire");
+#endif
+    for (unsigned k = 0; k < 2; ++k) {
+        if (retire[k] >= 0)
+            close(retire[k]);
+        destroy(device, colorImages[k], NULL);
+        CHECK(allocator->free(allocator, colorHandles[k]) == 0);
+    }
+#endif
     vkDestroyCommandPool(device, pool, NULL);
     destroy(device, image, NULL);
     CHECK(allocator->free(allocator, handle) == 0);

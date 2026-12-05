@@ -62,17 +62,24 @@ internal readonly record struct WaylandDisplayCommand(
         _ => null
     };
 
-    public void RetainBuffer()
+    public WaylandDisplayCommand RetainBuffer()
     {
         SharedMemoryFile?.Get();
         if (Kind == WaylandDisplayCommandKind.PresentGpuSurface)
+        {
             GpuFrame.Buffer.Retain();
+            return this with { GpuFrame = GpuFrame.ForkConsumer() };
+        }
+        return this;
     }
 
     public void ReleaseBuffer()
     {
         SharedMemoryFile?.Close();
         if (Kind == WaylandDisplayCommandKind.PresentGpuSurface)
+        {
+            GpuFrame.ReleaseConsumer();
             GpuFrame.Buffer.Release();
+        }
     }
 }

@@ -133,6 +133,7 @@ internal sealed class SharedGpuBackingDevice : Inode
         public int HostFd => fd;
         public LinuxFile Backing => backing;
         public bool CanDirectImport => true;
+        public SharedGpuEpochs Epochs { get; } = new();
         public bool TryClaimDirectProducer() => Interlocked.CompareExchange(ref _producer, 1, 0) == 0;
         public void ReleaseDirectProducer() => Volatile.Write(ref _producer, 0);
         public void Retain() => Interlocked.Increment(ref _refs);

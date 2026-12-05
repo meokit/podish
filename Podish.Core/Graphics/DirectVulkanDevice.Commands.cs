@@ -719,7 +719,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (command.OneTime || rc != Success) command.State = CommandState.Invalid;
         if (rc != Success)
         {
-            d.Lost = true;
+            MarkDeviceLost(d);
             return rc;
         }
 

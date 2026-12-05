@@ -454,7 +454,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int Track(Device d, int rc)
     {
-        if (rc == -4) d.Lost = true;
+        if (rc == -4) MarkDeviceLost(d);
         return rc;
     }
 

@@ -8,7 +8,7 @@ public class LinearPrimeScanoutBuffer : DrmScanoutBuffer
     private readonly Action _releaseResource;
 
     internal LinearPrimeScanoutBuffer(uint width, uint height, uint pitch, uint offset, uint format,
-        int hostFd, ulong backingSize, Action releaseResource)
+        int hostFd, ulong backingSize, Action releaseResource, SharedGpuEpochs? epochs = null)
         : base(width, height, pitch)
     {
         Offset = offset;
@@ -16,8 +16,10 @@ public class LinearPrimeScanoutBuffer : DrmScanoutBuffer
         HostFd = hostFd;
         BackingSize = backingSize;
         _releaseResource = releaseResource;
+        Epochs = epochs;
     }
 
+    internal SharedGpuEpochs? Epochs { get; }
     /// <summary>Borrowed Darwin file descriptor valid while the caller holds a buffer reference.</summary>
     public int HostFd { get; }
     public ulong BackingSize { get; }
@@ -33,6 +35,6 @@ public class LinearPrimeScanoutBuffer : DrmScanoutBuffer
 public sealed class VenusScanoutBuffer : LinearPrimeScanoutBuffer
 {
     internal VenusScanoutBuffer(uint width, uint height, uint pitch, uint offset, uint format,
-        int hostFd, ulong backingSize, Action releaseResource)
-        : base(width, height, pitch, offset, format, hostFd, backingSize, releaseResource) { }
+        int hostFd, ulong backingSize, Action releaseResource, SharedGpuEpochs? epochs = null)
+        : base(width, height, pitch, offset, format, hostFd, backingSize, releaseResource, epochs) { }
 }

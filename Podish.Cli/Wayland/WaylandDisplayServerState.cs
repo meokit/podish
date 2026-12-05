@@ -133,8 +133,7 @@ internal sealed class WaylandDisplayServerState : IDisposable
                 return;
 
             // A client can destroy its surface before the display thread finishes uploading it.
-            command.RetainBuffer();
-            _commands.Enqueue(command);
+            _commands.Enqueue(command.RetainBuffer());
             _wake.Set();
         }
     }

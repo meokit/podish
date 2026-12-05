@@ -495,3 +495,432 @@ Local acceptance logs:
 `/tmp/stage7b-{generated-gles,legacy-gles,venus,venus-fallback}.log`,
 `/tmp/stage7b-browser-{generated,legacy}.log` and corresponding
 `/tmp/stage7b-{generated,legacy}-gles.png`.
+
+## Stage 7c: optimal color attachment, GPU release-copy, pending native acquire
+
+This section supersedes stage 7a/7b's transfer-only and ready-acquire
+limitations. The direct profile remains experimental and opt-in; the
+original Android loader and default Venus/ANGLE selection are unchanged.
+
+### Native color attachment profile
+
+The private Android v7 extension still uses one actual PGR1 handle.
+The usage query now accepts RGBA8 ordinary `COLOR_ATTACHMENT` and its
+combinations with transfer source/destination, but only after the
+host driver confirms optimal image support for the usage plus
+TRANSFER_SRC and the exact external linear transfer image capability.
+The queue must support graphics. The actual allocation path checks
+both native format extents, the existing narrow image limits
+(maximum 1024×1024, one mip/layer/sample, exclusive queue family),
+native requirements, device/container memory budgets and known
+Android LP64 native-buffer usage fields. No protected, sampled,
+storage, input attachment, shared/persistent, alias/deferred bind,
+other format or arbitrary pNext support is advertised by this
+private usage query. The stock loader's broader surface usage
+report remains outside our control.
+
+- Transfer-only guest images use the original direct linear import;
+  there is no extra release-copy on that path.
+- A color image is two native images on the **same producer VkDevice**:
+  the existing imported transfer-capable linear PGR1 image, and an
+  exclusively bound host-owned optimal image with guest usage plus
+  internal TRANSFER_SRC. The optimal image has its own charged native
+  device-local allocation, is not guest-mappable, and is the sole
+  image exposed to guest views, framebuffer and draw commands.
+  Neither native address nor memory handle is exposed.
+- Ordinary single-color render passes accept explicit Color layout,
+  Undefined initial layout, or guest PRESENT_SRC_KHR initial/final
+  layout (the latter only when bound to a validated imported optimal
+  image). PRESENT is translated to native COLOR_ATTACHMENT_OPTIMAL,
+  not passed to the host without WSI. CLEAR and valid LOAD/STORE,
+  and an optional narrow external-to-color subpass dependency are
+  supported. Existing explicit layout and transfer operations remain
+  validated. PRESENT on a normal offscreen image is rejected.
+- A private command pool/buffer is recorded once per imported color
+  image. Release consumes the guest's validated native semaphore
+  waits, transitions optimal COLOR→TRANSFER_SRC, discards the
+  previous linear contents with UNDEFINED→TRANSFER_DST, copies the
+  entire image on the GPU, makes the linear transfer writes visible
+  to host-mapped backing and restores optimal COLOR layout.
+  The private command is resubmitted only after earlier GPU
+  completion. Native queue completion precedes the returned ready
+  virtual sync file. The original linear presenter imports the
+  same backing in its own device; no native VkImage crosses devices.
+- The consumer is read-only. The optimal image persists across
+  acquisitions; LOAD after reacquire preserves the producer's
+  previous pixels without copying linear→optimal. This is one GPU
+  copy per color release, none on acquisition. No external writer
+  interop/CPU-lock preservation or arbitrary mutable consumer is
+  supported. An image acquired without preserved contents must be
+  initialized before release.
+- The existing acquisition epoch records command uses and prevents
+  stale pre-acquire/pre-release command buffers from being submitted
+  against a later ownership period. Each imported backing still
+  has one exclusive producer lease. Destruction first retires
+  submitted native work, destroys private copy command pool and both
+  images, then native allocations, then releases the shared lease.
+  Creation rollback releases each partial object and leaves quota
+  unchanged. An uncertain native completion still quarantines native
+  allocations under the existing failure handling.
+
+The opt-in HWC wrapper now disables its wl_shm CPU fallback when
+`ro.hardware.vulkan=podish-direct`; rejected GPU targets report an
+error after stock descriptor cleanup. Other gralloc/Venus/WebGPU
+profiles keep their existing presentation behavior. The HWC module
+build passed; a complete Android HWC service boot in direct mode
+has not yet been validated.
+
+### Pending native acquire is an emulator scheduler wait
+
+`IAsyncIoctl` is an opt-in VFS interface. Ordinary ioctl dispatch and
+Binder retain their current synchronous/immediate paths; the direct
+Vulkan device returns a completed ValueTask for normal legal calls
+and for already signaled native-buffer acquire. The only new
+suspension is a HAL AcquireImageANDROID with an actually pending
+typed virtual sync-file.
+
+1. Under the existing owner gate, snapshot the guest frame once,
+   resolve the HAL wrapper and owner, pin and consume the exact
+   sync-file fd, validate the image, acquisition state, semaphore,
+   native fence and absence of a competing reservation. The managed
+   pending record retains the completion and exact session/device/
+   image/epoch/tokens, not a native address or guest file number.
+2. Release the gate and register a scheduler wait over the fence's
+   ordinary readiness queue and a cancellation queue. The guest
+   thread suspends; another emulated thread (including HWC) or host
+   completion can signal. No Monitor wait under the Vulkan owner
+   gate, worker-thread spin or host blocking on a guest signal.
+3. Resume on the scheduler and reacquire the owner gate. Revalidate
+   exact session, process, arena validity, device/image identity,
+   epoch, sync objects, pending reservation and actual readiness.
+   Only then submit a real native semaphore/fence signal and
+   transition to Acquired. Reply to the original frame without
+   rereading guest arguments. Ready-only acquire keeps the immediate
+   fast path; all user GPU submits and release copies are still
+   synchronous with actual queue completion.
+4. Successful image/fence/semaphore destruction, session/owner
+   close and device loss cancel pending reservations and wake the
+   waiter. Signal interruption also clears the reservation and
+   returns a failed Vulkan result (the fd is already consumed, so
+   do not restart the ioctl). Task async-scope retirement registers
+   cleanup separately from the resumed continuation. A late
+   signal cannot resurrect a retired object or signal a new handle.
+
+There is no claim of fully asynchronous Vulkan queue submission,
+native pending release fences or complete acquire timeout semantics
+at standard vkAcquireNextImageKHR level. This is a synchronous host
+GPU submission fast path plus a cooperative external-fence wait
+fallback; it is sufficient to avoid blocking the scheduler/owner on
+guest HWC release completion.
+
+### Actual public loader GPU render and presentation
+
+`PODISH_VK_STOCK_NATIVE_BUFFER=1 PODISH_VK_STOCK_COLOR_BUFFER=1`
+with `tests/vulkan/run-android-vulkan-loader.sh` runs actual Android
+13 libvulkan plus newly built actual gralloc (stage 7b ABI). The
+fixture manually calls the private HAL native image create/acquire/
+release veneers as the Android loader would, but ordinary
+vkCreateImageView, render pass, pipeline, command buffer, draw and
+queue submission come from the **public stock loader**. The shader
+modules still pass the same trusted validator. Two real PGR1
+color images are rendered for three frames: red triangle on blue,
+red triangle on green, then reacquire buffer zero and LOAD the
+previous red/blue result without drawing. Headless test-only final
+PGR1 mappings verify 288 red and 736 expected background pixels
+per frame. The earlier independent transfer clear and stock core
+triangle/fenced transfer remain in the same fixture.
+
+Set also `PODISH_VK_STOCK_PRESENT=1 PODISH_VK_VENUS_RENDERER=...`
+and optionally `PODISH_VK_PRESENT_LOG=...` to pass the same color
+image release fd and PGR1 fd through the real existing Android
+HWC Wayland helper into the Diligent GPU compositor. Actual HWC
+retire fd is handed back to the private acquire, not pre-polled.
+The three presentation frame pixels are not mapped/read/uploaded
+by the guest CPU; the separate headless probe verifies pixel
+contents. Actual compositor logs show three GPU buffer compositions
+and fence retirement/reacquire on both native producer drivers.
+The runtime has no Venus guest device/protocol initialization,
+although the compositor package linkage is still present.
+
+### Genuine Android ANativeWindow diagnostic and remaining blocker
+
+An optional independent fixture
+`PODISH_VK_STOCK_WINDOW=1 PODISH_VK_STOCK_NATIVE_BUFFER=1`
+uses the actual rootfs `libmediandk.so` dependency closure (149
+libraries in this image), **not** a fake ANativeWindow. It requests
+a real RGBA8 GPU-color-output `AImageReader`, gets its actual
+BufferQueue ANativeWindow, calls stock vkCreateAndroidSurfaceKHR,
+then surface support/capabilities/formats and stock
+vkCreateSwapchainKHR for color attachment. No loader or binder
+service interposition is used. The reader and native window implementations are original Android code.
+
+Observed in the isolated stock-loader fixture:
+
+- With `PODISH_VK_STOCK_WINDOW_BINDER=0`, the previous stock
+  color/pixel tests succeed, `AImageReader_newWithUsage` and
+  `AImageReader_getWindow` each return 0. The subsequent stock
+  surface setup invokes HIDL services and aborts with
+  `Opening '/dev/hwbinder' failed`, `Binder driver could not be opened`.
+- With Binder enabled (the default diagnostic), Android HIDL waits
+  for `hwservicemanager.ready` during loader WSI device-extension
+  negotiation and does not progress; a 35 s outer timeout ends the
+  test. The sandbox has virtual Binder devices but no actual running
+  HIDL service manager, graphics allocator/mapper or property service.
+  We do not fake their readiness. The original Android rootfs has
+  the graphics allocator 2.0 service and mapper 2.0/2.1 implementation;
+  the separate loader fixture deliberately does not launch them.
+
+Thus actual AImageReader creation/window retrieval is proven, but
+stock vkCreateSwapchainKHR on that window is **not yet reached or
+claimed**. Next integration is a genuine service environment
+(start real Android init/property and Binder managers, graphics
+allocator/mapper with actual direct-profile gralloc, then local
+BufferQueue swapchain and eventually user-facing SurfaceFlinger
+Surface). The broader RenderEngine/ANGLE/Zink sampleable image
+interop, large dimensions, BGRA, extended swapchain usages and
+full Android application selection remain separate milestones.
+
+### Stage 7c verification (2026-12-05, Apple M5 Max)
+
+| Test | Result |
+| --- | --- |
+| Stock color image / release-copy | KosmicKrisp and MoltenVK 1.4.1 × Native/SMP: actual 288 red / 736 blue or green; LOAD preserves red/blue on reacquire |
+| Real compositor | Both producer drivers: two native color buffers, three GPU compositions each, HWC retire/reacquire PASS; runtime protocol explicitly disabled |
+| Pending acquire | Both drivers × Native/SMP: actual pending → another guest thread signal → native fence; signal interruption, image/fence destruction and late completion cancellation PASS; duplicate reservation rejected |
+| SMP | Four concurrent native transfer/acquire/release lifetimes; owner fd close cancels pending acquisition and cleans abandoned native image; both drivers |
+| Old backing and Vulkan data-plane | Four old Venus backing runs and eight existing dual-driver Native/SMP × token/HAL draw/compute/sync/transfer runs PASS |
+| Stock loader defaults | Both drivers without WSI opt-in: device, old triangle, fenced 4096-byte readback PASS |
+| Native Core / Wayland / generator | 2452 PASS + 1 skip / 51 PASS / 9 PASS; Python-only generator target passed |
+| Native/SMP build, Native CLI publish, Wasm AArch64 publish | PASS (existing native emulator artifacts reused) |
+| Gralloc/HWC | Actual gralloc from stage7b; rebuilt HWC direct no-CPU-fallback module with Android 13 headers |
+| Legacy graphics | Generated/legacy i386 ANGLE GLES 3, old Venus UAPI + missing direct driver fallback, real Android libsync + pending Wayland fence PASS; Chrome generated Bionic GLES3 and legacy two WebGPU frames PASS (540×320 center red, backgrounds 32/64/128 and blue) |
+| Genuine Android ANativeWindow diagnostic | BLOCKED by actual HIDL services; AImageReader/window success without Binder then HIDL abort; with Binder waits for hwservicemanager.ready |
+
+Local acceptance logs: `/tmp/stage7c-final-{async,legacy,stock}-*.log`,
+`/tmp/stage7c-present-{kk,molten}.log`,
+`/tmp/stage7c-engine-{kk,molten}.log`,
+`/tmp/stage7c-real-window.log`, `/tmp/stage7c-real-window-binder.log`,
+`/tmp/stage7c-data-*.log`, `/tmp/stage7c-stock-default-*.log`,
+`/tmp/stage7c-{core,wayland,generator,python-only,final-build,smp-build,publish,wasm-publish,hwc-build}.log`,
+`/tmp/stage7c-{generated-gles,legacy-gles,venus,venus-fallback,old-wayland-fence}.log`.
+
+Chrome regression logs: `/tmp/stage7c-browser-{generated,legacy}.log` and
+`/tmp/stage7c-{generated,legacy}-gles.png`.
+
+## Stage 7d: real Android init, graphics service graph and native-window blocker
+
+This stage runs the **actual Android 13 service environment**, not the
+isolated property-area loader fixture from Stage 7c. It reuses the
+previously prepared stock ReDroid OCI image and its existing boot
+compatibility overlays (including the actual patched init executable).
+Each run clones only that prepared image's OCI state, copies the boot
+configuration/services, and writes all test artifacts/state into a new
+scratch directory. The original image/configuration remains untouched.
+Actual init, property service, Binder/hwbinder/vndbinder, servicemanager,
+hwservicemanager, vendor graphics allocator 2.0 and mapper 2.0/2.1 are
+not replaced or given fake readiness properties.
+
+### Explicit profile and actual service allocation
+
+Patch `0010-select-podish-direct-vulkan.patch` adds
+`androidboot.podish_direct_vulkan=1` to the ReDroid guest-mode
+selection. It requires the two actual character devices and the
+generated `vulkan.podish-direct.so` and actual `gralloc.podish.so`
+files. It sets `ro.hardware.vulkan=podish-direct`,
+`ro.hardware.gralloc=podish`, and selects existing Android ANGLE.
+It does not silently choose a software EGL backend when ANGLE or an
+essential file/device is absent. No change to default Venus/WebGPU
+selection. Existing `androidboot.podish_wayland=1` uses the actual
+Stage 7c HWC module; its direct-profile wl_shm fallback stays disabled.
+The patch was checked against a scratch copy of the original ReDroid
+source with the preceding 0002/0003/0004/0006 GPU config patches.
+
+A real init property-triggered probe waits for **actual**
+`hwservicemanager.ready=true` and the actual vendor allocator service
+running, then exercises the stock system libraries. Logs show
+actual selected properties, `/dev/podish-gpu` and
+`/dev/podish-vulkan-direct`, no Venus guest protocol initialization,
+and actual `android.hardware.graphics.allocator@2.0::IAllocator/default`
+registration. The mapper negotiates its real available 2.x
+implementation, not fabricated 3/4 readiness.
+
+A public `AHardwareBuffer_allocate` with RGBA8, 32×32,
+GPU color output + sampled-image + read-only CPU usage returns a
+real native handle with one fd and eight ints (PGR1) across the
+HIDL allocator/mapper boundary. The actual observed legacy usage
+is 0x303, whose Android GrallocUsageConversion mapping gives
+producer 0x206 and consumer 0x106. Stage 7c's metadata gate was
+too narrow for this legitimate read-only consumer. The host now
+validates the **exact** conversion for the bounded legacy mask
+(0x300 GPU bits plus CPU read rarely/often), requires GPU render
+target, and rejects CPU_WRITE, protected, invalid/mismatched or
+unknown usage metadata. No arbitrary external writer, new native
+pointer or GPU sharing across devices is introduced. CPU read
+permission is for legal test-only final observation, not a CPU
+presentation path.
+
+`android-real-gralloc-service-probe.c` takes the actual allocation,
+uses Android's real SP-HAL load mechanism to invoke the private HAL
+native-image/acquire/release operations on a stock-created device,
+draws using public stock Vulkan, and performs native GPU release-copy.
+Actual `AHardwareBuffer_lock` via the real mapper then reads the final
+pixels: 288 red and 736 blue. CPU-write/mismatched gralloc metadata
+is rejected. Both KosmicKrisp and MoltenVK pass this in the real
+Android service graph.
+
+Its optional `--present` mode allocates two **GPU-only** AHardwareBuffers
+(usage 0x300, no CPU read/write bit), draws three frames and hands the
+actual PGR1 fd + actual GPU completion through the existing Android
+HWC Wayland client helper. Retire fd is passed to reacquire, then
+LOAD preserves the first frame. Both producer drivers pass, and
+the actual macOS compositor window screenshot shows the red
+triangle on blue. No guest CPU pixel mappings in these frames.
+These are actual simple native test applications running in the
+booted Android service environment, **not SurfaceFlinger composition
+or an Android app window managed by SurfaceFlinger**. The real HWC
+service is opened, but the test directly uses the HWC client helper
+because the real SurfaceFlinger has not completed startup in this
+profile.
+
+### Real ANativeWindow and stock swapchain: exact blocker
+
+`android-real-swapchain-probe.c` uses the original Android
+AImageReader/BufferQueue and stock public libvulkan. It genuinely
+obtains an ANativeWindow, creates a public VkInstance and
+`vkCreateAndroidSurfaceKHR`, and queries surface support and
+capabilities from that window. Real boot now gets past the isolated
+fixture's Stage 7c Binder/HIDL startup blocker:
+
+- AImageReader_newWithUsage = 0, getWindow = 0.
+- Native GPU reports Apple M5 Max, Vulkan API 1.0.
+- Stock VkSurface creation succeeds, actual buffer queue surface
+  capabilities report 32×32, min 3 / max 64, usage mask 0x9f.
+- Stock `vkGetPhysicalDeviceSurfaceFormatsKHR` waits for the
+  real SurfaceFlingerAIDL service. The actual Android 13 source
+  `frameworks/native/vulkan/libvulkan/swapchain.cpp` calls
+  `native_window_get_wide_color_support`; the real
+  `Surface::getWideColorSupport` queries ComposerServiceAIDL's
+  internal display token. Local AImageReader is therefore not a
+  way to avoid this SurfaceFlinger dependency on this stock image.
+- As a separate diagnostic, the probe can select the actual
+  Android-guaranteed RGBA8 UNORM/SRGB_NONLINEAR pair directly,
+  without pretending the blocked format query returned successfully.
+  It calls the actual stock `vkCreateSwapchainKHR`, but that
+  call also waits for SurfaceFlingerAIDL in this service environment.
+  Guest timeout expires (124) in both tests. A real debuggerd
+  backtrace was captured, but mapped library names appear as
+  MMAP2/ELF_LOAD so individual internal frames were not symbolicated.
+
+The root cause is now a concrete graphics-service dependency,
+not absent Binder or fake window ABI. Actual SurfaceFlinger is
+launched by original init and opens the real HWC service, but
+its stock ANGLE RenderEngine aborts:
+
+```
+ANGLE Error:RendererVk.cpp:127 (VerifyExtensionsPresent):
+Extension not supported: VK_KHR_maintenance1
+ANGLE Display::initialize error 0: ... (-7)
+RenderEngine: no suitable EGLConfig found, giving up
+SurfaceFlinger received signal 6
+```
+
+The real ServiceManager then reports repeated waits for
+`SurfaceFlingerAIDL`. No fake service, property, extension or
+successful no-op implementation was added to bypass this.
+Maintenance1 is the **first observed ANGLE requirement**, not proof
+that it is the only extension/features/API block. Advertising it
+without implementing its real semantics would be incorrect.
+The existing transfer/color and read-only usage subset does
+not claim general ANGLE or RenderEngine compatibility.
+
+As an independent control, the **unmodified original Venus selection**
+in a separately cloned identical boot graph initialized actual
+SurfaceFlinger/ANGLE RenderEngine with
+`Virtio-GPU Venus (Apple M5 Max)` and submitted the first 540×320
+HWC dma-buf frame. Within the bounded 100 s control run we did
+not observe full launcher boot or a nonblack desktop screenshot;
+do not count that as full Android boot. The direct profile's
+repeated SurfaceFlinger crash is specific to its graphics
+capabilities, not absent real services.
+
+Next stage must either integrate a genuinely compatible host
+GLES RenderEngine backend with the shared GPU resource interface
+(in coordination with the separate Host GL work), or implement
+the necessary Vulkan extension/features set that stock ANGLE
+actually consumes. Only after real SF startup can the unmodified
+stock surface-format/swapchain, acquire, draw, present and
+AImageReader consumer-readback test complete. The C probe retains
+that entire intended path; it has not been executed beyond
+vkCreateSwapchainKHR yet. No claim of general stock Android
+swapchain, application/game or launcher compatibility.
+
+### Reproduce the independent real boot
+
+`tests/vulkan/run-android-direct-boot.sh` takes:
+
+```sh
+PODISH_ANDROID_BOOT_PROBE=allocator \
+PODISH_ANDROID_JIT_LIB=/path/to/trusted/existing/jit/libfibercpu.dylib \
+PODISH_VULKAN_HEADERS=/path/to/Vulkan-Headers/include \
+PODISH_ANDROID_BOOT_TIMEOUT=60 \
+tests/vulkan/run-android-direct-boot.sh \
+  PREPARED_BASE_BOOT_DIR NEW_SCRATCH CLI_DLL NDK MESA AOSP_HWC_HEADERS \
+  HOST_VULKAN_DRIVER COMPOSITOR_FRAMEWORK_BINARY SPIRV_TOOLS_LIBRARY
+```
+
+The prepared base directory is the previous known boot fixture
+containing `android-trial/{init,init.rc,boringssl.rc,services,
+fuse-connections}` and `android-state/.fiberpod/oci`. The runner
+requires an unused scratch path and copies the OCI and overlays,
+builds actual gralloc/HWC with the NDK, generates the HAL without
+a cross compiler, and makes a private CLI copy. A trusted existing
+JIT-enabled libfibercpu can be provided explicitly; otherwise use
+a JIT-enabled CLI or set `PODISH_ANDROID_CPU_OPT=""` for interpreter
+mode. It records actual guest probe status in
+`android-trial/output/probe.exit` and result in `runner.log`.
+The outer timeout keeps the actual services alive for observation;
+the runner reports the recorded guest result when available.
+Probe modes: `allocator`, `allocator-present` (holds last frame
+20 s for screenshot), `swapchain`, `swapchain-known` (diagnostic).
+No override paths outside the new scratch are written.
+
+### Stage 7d acceptance results (2026-12-05)
+
+| Check | Result |
+| --- | --- |
+| Real Android init + actual HIDL service registration + actual AImageReader Surface | PASS up to real stock surface/capabilities |
+| Actual registered allocator/mapper PGR1 transfer | Both real drivers PASS; usage 0x303, exact shape, actual descriptor and mapper lock/unlock |
+| Actual service allocated image, public stock GPU triangle + GPU release-copy | Both drivers PASS, exact 288 red/736 blue mapper readback |
+| HIDL GPU-only allocation → existing HWC Wayland helper → actual compositor | Both drivers, three frames, retire/reacquire, real macOS window screenshots PASS |
+| Actual stock surface formats / swapchain creation | BLOCKED: real SurfaceFlingerAIDL dependency; first ANGLE failure VK_KHR_maintenance1 |
+| Original Venus selection control | Actual Venus/ANGLE RenderEngine startup and first 540×320 DMA-BUF frame PASS, no full launcher claim |
+| Existing stock native color + LOAD and old fenced readback | Four dual-driver Native/SMP runs PASS |
+| Existing pending acquire/legacy provider | Both drivers Native/SMP signal, cancellation and owner teardown PASS |
+| Existing direct core data plane | Eight dual-driver Native/SMP token/HAL draw/compute/transfer/sync runs PASS |
+| Native Core / Wayland / generator | 2452 PASS + 1 skip / 51 PASS / 9 PASS and Python-only generation |
+| Native/SMP CLI build/publish, old ANGLE GLES, Venus fallback | PASS |
+
+All boot tests used newly built managed CLI from this worktree and
+a copied existing trusted JIT-enabled native emulator artifact from
+the prior approved boot trial, not a fresh native engine compilation.
+No original rootfs/config/process or other worktree was mutated.
+
+Local artifacts (the two screenshots are actual own compositor
+windows, not generated illustrations):
+
+- KosmicKrisp boot scratch:
+  `/private/tmp/podish-stage7d.O3xFfv`. Normal surface-query attempt:
+  `android-trial/output-boot2/{runner.log,logcat.txt}`; guaranteed
+  pair attempt: `android-trial/output-boot3/{runner.log,logcat.txt,swapchain-backtrace.out}`.
+  Actual allocator GPU readback: `android-trial/output/runner.log`.
+  Actual presentation: `android-trial/output/allocator-present.out`
+  and `allocator-present.png`.
+- MoltenVK actual allocator fixture:
+  `/private/tmp/podish-stage7d-molten-b008bd7c/android-trial/output/runner.log`.
+  MoltenVK actual presentation:
+  `/private/tmp/podish-stage7d-molten-present-d6c03887/android-trial/output/runner.log`
+  and `/private/tmp/podish-stage7d-molten-present-d6c03887/allocator-present.png`.
+- Original Venus control:
+  `/private/tmp/podish-stage7d-default-197cb621/android-trial/output/logcat.txt`.
+- Old regression logs: `/tmp/stage7d-{stock,async,legacy,data,present,engine,stock-default}-*.log`,
+  `/tmp/stage7d-{native-build,smp-build,publish,core,wayland,generator,python-only,generated-gles,legacy-gles,venus,venus-fallback}.log`.

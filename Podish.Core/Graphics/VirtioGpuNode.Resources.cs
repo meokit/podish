@@ -25,12 +25,15 @@ internal sealed partial class VirtioGpuNode
             HostFd = fd;
             Virgl = virgl;
             StandaloneShared = standaloneShared;
+            Epochs = standaloneShared && virgl == null ? new() : null;
         }
 
         internal bool StandaloneShared { get; }
         bool ILinearGpuBacking.CanDirectImport => !IsVirgl && StandaloneShared;
+        public SharedGpuEpochs? Epochs { get; }
+
         public LinearPrimeScanoutBuffer CreateScanout(uint width, uint height, uint pitch, uint offset, uint format) =>
-            new VenusScanoutBuffer(width, height, pitch, offset, format, HostFd, HostSize, Release);
+            new VenusScanoutBuffer(width, height, pitch, offset, format, HostFd, HostSize, Release, Epochs);
         public bool TryClaimDirectProducer() => Interlocked.CompareExchange(ref _directProducer, 1, 0) == 0;
         public void ReleaseDirectProducer() => Volatile.Write(ref _directProducer, 0);
         internal uint Id { get; }

@@ -456,6 +456,30 @@ int podish_wayland_present_dmabuf(int fd, uint32_t width, uint32_t height, uint3
     return result;
 }
 
+#ifdef PODISH_VK_STOCK_PRESENT
+// Test-only barrier: wl_display.sync is processed after the preceding
+// surface commit has obtained its host consumer lease.
+bool podish_wayland_test_roundtrip(void) {
+    pthread_mutex_lock(&connection.lock);
+    uint32_t callback = connection.next_id++;
+    connection.callback = callback;
+    bool sent = connection.configured && send_request(1, 0, &callback, 1, -1);
+    pthread_mutex_unlock(&connection.lock);
+    if (!sent)
+        return false;
+    for (unsigned i = 0; i < 500; ++i) {
+        pthread_mutex_lock(&connection.lock);
+        bool done = connection.callback == 0;
+        bool valid = connection.configured;
+        pthread_mutex_unlock(&connection.lock);
+        if (!valid || done)
+            return valid && done;
+        usleep(10000);
+    }
+    return false;
+}
+#endif
+
 void podish_wayland_close(void) {
     pthread_mutex_lock(&connection.lock);
     if (connection.closing) {

@@ -43,6 +43,41 @@ typedef VkResult (*PFN_vkGetSwapchainGrallocUsage2ANDROID)(VkDevice, VkFormat, V
                                                            uint64_t*);
 typedef VkResult (*PFN_vkAcquireImageANDROID)(VkDevice, VkImage, int, VkSemaphore, VkFence);
 typedef VkResult (*PFN_vkQueueSignalReleaseImageANDROID)(VkQueue, uint32_t, const VkSemaphore*, VkImage, int*);
+typedef long guest_pthread_t;
+extern int pthread_create(guest_pthread_t*, const void*, void* (*)(void*), void*);
+extern int pthread_join(guest_pthread_t, void**);
+extern int pthread_kill(guest_pthread_t, int);
+extern void (*signal(int, void (*)(int)))(int);
+static void cancel_signal(int sig) {
+    (void)sig;
+}
+extern int sched_yield(void);
+extern int usleep(unsigned);
+struct pending_acquire {
+    PFN_vkAcquireImageANDROID acquire;
+    VkDevice device;
+    VkImage image;
+    int fd;
+    VkFence fence;
+    VkResult result;
+    int done;
+};
+static void* acquire_worker(void* opaque) {
+    struct pending_acquire* p = opaque;
+    p->result = p->acquire(p->device, p->image, p->fd, 0, p->fence);
+    __atomic_store_n(&p->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+struct signal_fence {
+    int render, fd, result;
+};
+static void* signal_worker(void* opaque) {
+    struct signal_fence* p = opaque;
+    usleep(25000);
+    p->result = ioctl(p->render, 0x4004b702UL, &p->fd);
+    close(p->fd);
+    return NULL;
+}
 struct pgr1 {
     int version, numFds, numInts, data[9];
 };
@@ -277,7 +312,8 @@ static int run_native_buffer(unsigned seed) {
               VK_SUCCESS &&
           consumer == 0x100 && producer == 0x200);
     CHECK(vkGetSwapchainGrallocUsageANDROID(device, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                            &gu) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+                                            &gu) == VK_SUCCESS &&
+          gu == 0x200);
     CHECK(vkGetSwapchainGrallocUsage2ANDROID(device, VK_FORMAT_R8G8B8A8_UNORM, usage, 1, &consumer, &producer) ==
           VK_ERROR_FORMAT_NOT_SUPPORTED);
     VkImageCreateInfo imageInfo = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -411,11 +447,55 @@ static int run_native_buffer(unsigned seed) {
     transition(vkCmdPipelineBarrier, cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
     CHECK(vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
-    int pending = -1;
-    CHECK(!ioctl(render, FENCE_CREATE, &pending));
-    CHECK(vkAcquireImageANDROID(device, image, pending, available, fence) != VK_SUCCESS);
-    if (seed == 0)
-        CHECK(fcntl(pending, 1) < 0); // FD numbers may be reused by other workers
+    if (seed == 0) {
+        // No renderer/native CPU wait: the ioctl must suspend this worker
+        // while another guest thread signals or destroys the reservation.
+        CHECK(signal(10, cancel_signal) != (void (*)(int))-1); // SIGUSR1
+        for (unsigned cancel = 0; cancel < 4; ++cancel) {
+            int pending = -1;
+            CHECK(!ioctl(render, FENCE_CREATE, &pending));
+            int signal = dup(pending);
+            CHECK(signal >= 0);
+            struct pending_acquire request = {vkAcquireImageANDROID, device, image, pending, fence, VK_NOT_READY, 0};
+            guest_pthread_t waiter;
+            CHECK(!pthread_create(&waiter, NULL, acquire_worker, &request));
+            while (fcntl(pending, 1) >= 0 && !__atomic_load_n(&request.done, __ATOMIC_ACQUIRE))
+                sched_yield();
+            CHECK(!__atomic_load_n(&request.done, __ATOMIC_ACQUIRE));
+            CHECK(vkGetFenceStatus(device, fence) == VK_NOT_READY);
+            CHECK(vkAcquireImageANDROID(device, image, -1, 0, 0) != VK_SUCCESS);
+            if (cancel == 1)
+                vkDestroyImage(device, image, NULL);
+            else if (cancel == 2)
+                vkDestroyFence(device, fence, NULL);
+            else if (cancel == 3)
+                CHECK(!pthread_kill(waiter, 10));
+            else
+                CHECK(!ioctl(render, FENCE_SIGNAL, &signal));
+            CHECK(!pthread_join(waiter, NULL));
+            if (cancel) {
+                CHECK(request.result != VK_SUCCESS);
+                if (cancel == 2)
+                    CHECK(vkCreateFence(device, &fci, NULL, &fence) == VK_SUCCESS);
+                if (cancel != 1)
+                    vkDestroyImage(device, image, NULL);
+                CHECK(vkGetFenceStatus(device, fence) == VK_NOT_READY);
+                CHECK(!ioctl(render, FENCE_SIGNAL, &signal)); // late completion cannot resurrect image
+            } else {
+                CHECK(request.result == VK_SUCCESS && vkGetFenceStatus(device, fence) == VK_SUCCESS);
+                CHECK(vkResetFences(device, 1, &fence) == VK_SUCCESS);
+                vkDestroyImage(device, image, NULL);
+            }
+            close(signal);
+            handle.data[0] = prime.fd;
+            imageInfo.pNext = &anb;
+            CHECK(vkCreateImage(device, &imageInfo, NULL, &image) == VK_SUCCESS);
+            imageInfo.pNext = NULL;
+            images[0] = image;
+        }
+        line("PASS: pending acquire suspends guest worker, signals actual native fence, rejects duplicate and cancels "
+             "on signal/image/fence destruction");
+    }
     int invalidFence = -1;
     CHECK(!ioctl(render, FENCE_CREATE, &invalidFence) && !ioctl(render, FENCE_SIGNAL, &invalidFence));
     CHECK(vkAcquireImageANDROID(device, source, invalidFence, available, fence) != VK_SUCCESS);
@@ -446,10 +526,20 @@ static int run_native_buffer(unsigned seed) {
         }
 #endif
         image = images[buffer];
-        if (ready < 0)
-            CHECK(!ioctl(render, FENCE_CREATE, &ready) && !ioctl(render, FENCE_SIGNAL, &ready));
+        struct signal_fence delayed = {render, -1, -1};
+        guest_pthread_t signaller;
+        if (ready < 0) {
+            CHECK(!ioctl(render, FENCE_CREATE, &ready));
+            if (frame == 0) {
+                delayed.fd = dup(ready);
+                CHECK(delayed.fd >= 0 && !pthread_create(&signaller, NULL, signal_worker, &delayed));
+            } else
+                CHECK(!ioctl(render, FENCE_SIGNAL, &ready));
+        }
 
         CHECK(vkAcquireImageANDROID(device, image, ready, available, fence) == VK_SUCCESS);
+        if (delayed.fd >= 0)
+            CHECK(!pthread_join(signaller, NULL) && delayed.result == 0);
         if (seed == 0)
             CHECK(fcntl(ready, 1) < 0);
         CHECK(vkGetFenceStatus(device, fence) == VK_SUCCESS);
@@ -556,13 +646,26 @@ static int run_native_buffer(unsigned seed) {
     if (seed == 4) {
         // All PRIME descriptor/context owners are dropped; only the native
         // image lease still holds backing. Close owner with live native objects.
+        int pending = -1;
+        CHECK(!ioctl(render, FENCE_CREATE, &pending));
+        int signal = dup(pending);
+        CHECK(signal >= 0);
+        struct pending_acquire abandoned = {vkAcquireImageANDROID, device, image, pending, fence, VK_NOT_READY, 0};
+        guest_pthread_t waiter;
+        CHECK(!pthread_create(&waiter, NULL, acquire_worker, &abandoned));
+        usleep(25000);
+        CHECK(!__atomic_load_n(&abandoned.done, __ATOMIC_ACQUIRE));
         close(primeFds[0]);
-        close(render);
         CHECK(close(HAL_WRAPPER_FD(instance)) == 0);
+        CHECK(!pthread_join(waiter, NULL) && abandoned.result != VK_SUCCESS);
+        CHECK(!ioctl(render, FENCE_SIGNAL, &signal));
+        close(signal);
+        close(render);
         CHECK(vkGetFenceStatus(device, fence) != VK_SUCCESS);
         CHECK(!hal->common.close(&hal->common));
         dlclose(lib);
-        line("PASS: SMP owner abandoned imported native image and independent backing retained until teardown");
+        line("PASS: SMP owner close cancels pending acquire, releases abandoned imported native image and independent "
+             "backing");
         return 0;
     }
 #endif
@@ -587,10 +690,6 @@ static int run_native_buffer(unsigned seed) {
 }
 
 #ifdef PODISH_VK_SMP
-typedef long guest_pthread_t;
-extern int pthread_create(guest_pthread_t*, const void*, void* (*)(void*), void*);
-extern int pthread_join(guest_pthread_t, void**);
-extern int sched_yield(void);
 static int workers_ready;
 static void* worker(void* arg) {
     __atomic_fetch_add(&workers_ready, 1, __ATOMIC_SEQ_CST);
