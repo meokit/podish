@@ -1,0 +1,180 @@
+# Direct Host GL: common bridge and presentation plan
+
+Base: `feature/android13-emulator` at `e52fd757`. The direct path is
+opt-in; existing Guest VirtGL, Guest Zink, Venus and ANGLE defaults are
+not replaced. This document distinguishes rendering from presentation.
+
+## Existing boundaries
+
+| Component | Role / decision |
+|---|---|
+| `graphics/bridge/{abi,gles,elf,generate}.py` | One registry/wire ordering for 250 GLES exports, deterministic compiler-free i386/AArch64 ELF, embedding at build. No second Zink guest library. |
+| `AngleDevice*.cs`, `GuestMemory`, `GuestGraphicsStringCache` | Native device translates i386 wire pointers, arrays, buffer maps, GLsync tokens, GL/EGL errors, context/session/share groups and bindings. Now dispatches through `HostGlLibrary` instead of a fixed ANGLE library. |
+| `BrowserAngleGles.cs`, ANGLE WebGPU JS | AArch64 64-bit frame and browser GPU resources; shares generated registry and guest string storage. No native Vulkan dependency. Reuse the ABI and validation policy; browser imports are not native EGL pointers. |
+| `graphics/guest/{egl,wayland,android-window,gbm}.c` | Keep real guest native window ABI, Wayland proxy and Android dequeue/queue/callback glue. No guest callback passed to native EGL. Move remaining portable EGL bookkeeping to C# incrementally. |
+| `scripts/apple/host-zink`, `scripts/apple/venus/virgl.mm` | Existing static Mesa Zink EGL framework accepts a Vulkan resolver and legacy VirGL desktop GL callbacks. New exclusive direct EGL lease exposes native EGL to C#; does not create a hidden primary context or use VirGL commands. |
+| `KmsEglOutput`, Wayland compositor, Android gralloc/HWC | Existing ANGLE texture BO route and separate Venus paths. Converge on shared typed backing and fences once their actual import capabilities are established; keep legacy providers as adapters. |
+
+Native ANGLE implements GLES and uses Metal on Apple, Vulkan on supported
+Linux/Windows. Browser ANGLE uses WebGPU. Neither currently exposes a
+desktop GL guest personality. Mesa Zink supports desktop GL contexts via
+the legacy driver bridge, but GLES/desktop GL capabilities depend on the
+actual Vulkan driver. Do not infer desktop or ES3 capability from a non-null
+`eglGetProcAddress`. The direct GLES profile uses actual EGL config
+renderable bits, caps the reported GL/GLSL version to the implemented
+GLES 2.0/3.0 wire, filters extension strings, and never claims additional
+desktop GL entry points. Direct desktop GL is a future registry/profile
+extension with its own marshalling and context negotiation.
+
+## Slice 1: native EGL selection, headless real guest rendering
+
+`PODISH_HOST_GL_BACKEND=zink` selects the Apple surfaceless Zink framework
+and requires explicit `PODISH_HOST_ZINK_LIBRARY` and
+`PODISH_HOST_ZINK_VULKAN_LIBRARY` (absolute paths to framework executables,
+Vulkan loader or ICD). The latter is deliberately distinct from
+`PODISH_DIRECT_VULKAN_LIBRARY`: selecting GL must not instantiate the
+guest Vulkan ICD. Default/unset backend remains ANGLE with
+`PODISH_ANGLE_DIR`. An active process must use one immutable selection
+(including Vulkan driver) and compatible native display.
+
+C# owns context/surface creation and actual share relationships. The
+native Zink lease just initializes EGL and injects the selected Vulkan
+resolver. Direct ICD invocation fills the loader's missing zero-layer
+enumeration, matching the legacy Apple Vulkan shim. Direct and legacy
+VirGL display leases are mutually exclusive in the same loaded framework;
+the resolver stays alive until EGL termination. The built-in window
+compositor and direct Zink presentation are intentionally rejected rather
+than switched to CPU readback.
+
+ABI v2 PG_INIT adds optional output pointers for surface and conformance
+bits in words 2/3 after the existing renderable output. Existing
+ANGLE/WebGPU hosts ignore those words, and new adapters preserve their
+old defaults when ignored. Zink requires the new adapter, advertises
+pbuffer only and no conformance bits, and rejects old adapters/window
+surfaces. Other opcodes and generated ELF images are unchanged. The
+new Zink selector always mounts the embedded generated core: no
+`PODISH_GENERATED_GLES` opt-in or on-disk GLES core required. The
+guest-only EGL adapter still needs the existing build script.
+
+### Reproduce
+
+On an Apple host with built ANGLE and KosmicKrisp:
+
+```sh
+export PODISH_HOST_ZINK_DIR="$PWD/artifacts/host-zink"
+scripts/apple/prepare-host-zink.sh macosx
+graphics/build-generated-glue.sh /tmp/direct-host-glue
+dotnet build Podish.Cli -c Release
+cli="$PWD/Podish.Cli/bin/Release/net12.0/Podish.Cli.dll"
+zig cc -target x86-linux-gnu.2.11 -O2 -Wall -Wextra -Werror \
+  -Igraphics/guest/include tests/gles/direct-host.c \
+  -L/tmp/direct-host-glue -lEGL -lGLESv2 -ldl -o "$i386_root/probe"
+
+zink="$PODISH_HOST_ZINK_DIR/macosx/PodishHostZink.framework/PodishHostZink"
+python3 tests/gles/host-zink-lease.py "$zink" "$kosmickrisp"
+PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" \
+  PODISH_HOST_ZINK_VULKAN_LIBRARY="$kosmickrisp" \
+  PODISH_GLES_GUEST_DIR=/tmp/direct-host-glue \
+  dotnet "$cli" run --rm --gles --rootfs "$i386_root" \
+  -e PODISH_EXPECT_RENDERER=zink -e PODISH_EXPECT_PBUFFER_ONLY=1 \
+  -e PODISH_EXPECT_ES2_ONLY=1 -- /probe
+
+PODISH_ANGLE_DIR="$angle" PODISH_GLES_GUEST_DIR=/tmp/direct-host-glue \
+  PODISH_GENERATED_GLES=1 dotnet "$cli" run --rm --gles \
+  --rootfs "$i386_root" -e PODISH_EXPECT_RENDERER=ANGLE -- /probe
+```
+
+For the legacy ANGLE control, use `graphics/build-guest.sh` and
+omit `PODISH_GENERATED_GLES`. The probe uses the real glibc dynamic
+linker, compares dlopen/dlsym and eglGetProcAddress, demands clean GL
+error state, renders and asserts one diagnostic pixel, swaps the
+pbuffer, and checks sharing and teardown. It is not a window
+presentation benchmark. Optional `-e PODISH_TEST_DRAW_COUNT=10000`
+times warmed draws and final GPU completion, excluding the readback.
+
+## Next gates and shared-resource dependency
+
+Direct Vulkan Stage7b (independently verified at `69770e36`; pending
+parent merge) establishes:
+
+- `ILinearGpuPrimeFile.LinearBacking` / `ILinearGpuBacking` typed
+  providers, `SharedGpuPrime.AcquireDirect` exclusive retained
+  `SharedGpuPrimeLease` with trusted pointer/size; no guest-supplied
+  native address or fd. Validate access, size/alignment and preserve
+  ownership until native imports and actual GPU work retire.
+- `/dev/podish-gpu` independent allocation and quota accounting,
+  `LinearPrimeScanoutBuffer` and actual compositor retirement;
+  `VirtualGpuFence` / `VirtualGpuSyncFile` for explicit acquire/release.
+  Observing or merging a fence does not grant signal authority.
+- The existing Diligent compositor samples the imported linear
+  backing without CPU pixel relay and can disable runtime Venus
+  protocol initialization. Package linkage remains until separately
+  split.
+
+Both tested Apple drivers support this linear image only for transfer;
+do not render into or sample it as a GL texture by assuming EGLImage
+interop. For Zink, investigate same-device optimal texture to shared
+buffer/image GPU copy using Mesa's Gallium resource/queue ownership.
+Existing Zink `resource_from_user_memory` is gated by
+`VK_EXT_external_memory_host` and uses HOST_ALLOCATION, not necessarily
+the HOST_MAPPED_FOREIGN handle type used by Stage7b. Probe actual native
+import, size/alignment and memory requirements; keep GPU writes ordered
+through the existing Zink context. Alternatively prove same-device
+typed Metal texture import/export using the existing
+`vkPodishGetMetalTexture` / `vkPodishImportMetalTexture` helpers, without
+turning VirGL-specific handles into a new guest protocol or duplicating
+the shared allocation/fence lifecycle. Do not copy frame pixels through
+CPU or make a second Zink device solely for presentation.
+
+Ordered milestones (first presentation is not implemented in slice 1):
+
+1. Native direct EGL/GLES selection, real guest loader/draw; verify
+   driver limits and fallbacks (this slice).
+2. Prove the native GPU transfer/export into the shared backing on an
+   actual consumer; no new independent allocator. Reuse Stage7b
+   ownership, typed descriptors, fence and display target after merge.
+   Validate consecutive frames, acquire and release, resize,
+   destruction with a retained consumer, and capacity/backpressure.
+3. Reuse the same C# GL device/wire for native AArch64. Expand scalar
+   pointer-width/return handling without truncating guest offsets,
+   addresses or map/string outputs; share the generated schema,
+   syscall frame and owner checks. Actual Bionic dlopen and split HAL
+   are gates before Android gralloc/HWC and Wayland can use the common
+   backend. Keep native-window/Wayland callbacks guest-side.
+4. Extend EGL and desktop GL registry only when selected backend
+   actually supplies the API; capability-aware probes and real apps.
+   Keep ANGLE WebGPU usable without host Vulkan. Compare zero-CPU
+   present performance, GPU context/allocation count and transfer
+   overhead against existing compatible paths, then consider defaults.
+
+## Slice 1 acceptance (Apple M5 Max, 2026-12-05)
+
+| Gate | Actual result |
+|---|---|
+| Build patched Mesa 25.0.7 framework | PASS, macOS; iOS not tested |
+| Native i386 Release CLI | PASS, freshly built fibercpu |
+| Native Apple managed desktop API build | PASS; not an iOS publish |
+| Generated vs legacy ANGLE GLES2 probe | PASS both, actual Metal backend; same test executable |
+| Generated vs legacy ANGLE GLES3 probe | PASS both |
+| Generated Zink / KosmicKrisp GLES2 | PASS actual glibc loader, GPU shader and VBO draw, errors, shared context, pbuffer-only config, ES3 rejection, no on-disk GLES core |
+| Zink / MoltenVK GLES2 | FAIL strict initial context error check: GL_OUT_OF_MEMORY in Mesa framebuffer resize with D24/S8; diagnostic no-depth context worked, not used to misadvertise config |
+| Invalid selection and old guest adapter | PASS, unsupported fbdev startup and old adapter initialization explicitly rejected |
+| Zink GLES3 | No actual EGL config on either tested driver; not advertised |
+| Native lease ownership | PASS direct/legacy mutual exclusion, legacy desktop GL 2.1 context, and reacquisition |
+| Wasm AArch64 publish & actual Chrome/WebGPU generated draw | PASS with baseline native Wasm archive; 540×320 canvas (center red, corner blue (32,64,128)); static ELF fixture loader, not full Android split HAL |
+| Compiler-free generation | 9/9 tests, generated wrappers check |
+| Real Wayland/Android Zink window, GLES3, desktop GL, VirGL guest workload | Pending; not claims of full replacement |
+
+Zink warns that the real drivers lack parts of its base feature
+requirements (KosmicKrisp: fillModeNonSolid and custom border color;
+MoltenVK: logicOp and custom border color). The simple GLES2 draw
+passes on KosmicKrisp despite a depth-clip warning; this is not GL
+conformance or representative app coverage.
+
+Five independent runs of 10,000 warmed 16×16 triangle draws (one VBO,
+final glFinish): median 16.440 ms generated ANGLE, 17.509 ms legacy
+ANGLE, 12.841 ms generated Zink/KosmicKrisp. This is only a tiny
+headless call/draw microcase, not a comparison of display FPS,
+driver feature parity or real app performance.
+
+Logs: `/tmp/host-gl-{cli-i386-final,zink-build,zink-rebuild,native-api,guest-*,zink-lease,browser-publish*,browser-smoke*,bench-*}.log`.

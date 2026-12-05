@@ -44,7 +44,7 @@ internal sealed unsafe partial class AngleDisplayRenderer
     private readonly delegate* unmanaged[Cdecl]<uint, uint, void> _glBlendFunc;
     private readonly delegate* unmanaged[Cdecl]<uint, int, int, void> _glDrawArrays;
 
-    private AngleDisplayRenderer(AngleLibrary angle, KmsEglWindow window)
+    private AngleDisplayRenderer(HostGlLibrary angle, KmsEglWindow window)
     {
         _angle = angle;
         _window = window;

@@ -8,7 +8,7 @@ internal sealed unsafe partial class AngleDevice
 {
     private const int GbmSlots = 3;
 
-    private sealed class GbmSlot(AngleLibrary angle, KmsEglOutput output, nint surface, int width, int height)
+    private sealed class GbmSlot(HostGlLibrary angle, KmsEglOutput output, nint surface, int width, int height)
         : DrmScanoutBuffer((uint)width, (uint)height, (uint)width * 4)
     {
         internal readonly nint Surface = surface;

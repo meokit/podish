@@ -179,13 +179,45 @@ internal sealed unsafe partial class AngleDevice
     private static readonly byte[] ManagedExtensionString = System.Text.Encoding.ASCII.GetBytes(
         string.Join(' ', ManagedExtensions.Select(name => System.Text.Encoding.ASCII.GetString(name[..^1]))) + '\0');
 
-    private static int WriteExtensionCount<T>(Context context, uint address, GuestMemory guest)
+    private static bool IsBridgeState(uint name) => name is 0x821B or 0x821C or 0x821D;
+
+    private static int WriteBridgeState<T>(Context context, uint name, uint address, GuestMemory guest)
         where T : unmanaged, INumberBase<T>
     {
-        var count = context.Managed == null ? 0 : typeof(T) == typeof(byte) ? 1 : ManagedExtensions.Length;
-        T value = T.CreateChecked(count);
+        if (context.Version < 3) return Flag(context, InvalidEnum);
+        int reported = name switch
+        {
+            0x821B => (int)context.Version, // GL_MAJOR_VERSION
+            0x821C => 0, // GL_MINOR_VERSION: the wire exposes only GLES 3.0
+            _ => context.Managed == null ? 0 : ManagedExtensions.Length,
+        };
+        T value = T.CreateChecked(typeof(T) == typeof(byte) ? (reported != 0 ? 1 : 0) : reported);
         guest.Write(address, MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in value)));
         return 0;
+    }
+
+    // Mesa can return a higher compatible context than was requested.
+    // Only advertise the API actually implemented by the guest bridge.
+    private static ReadOnlySpan<byte> ReportedString(Context context, uint name, byte* pointer)
+    {
+        int length = 0;
+        while (length < 511 && pointer[length] != 0) length++;
+        ReadOnlySpan<byte> text = new(pointer, length);
+        if (name == 0x1F02) // GL_VERSION
+        {
+            if (context.Version == 2 && !text.StartsWith("OpenGL ES 2.0"u8))
+                return "OpenGL ES 2.0 Podish bridge"u8;
+            if (context.Version == 3 && !text.StartsWith("OpenGL ES 3.0"u8))
+                return "OpenGL ES 3.0 Podish bridge"u8;
+        }
+        if (name == 0x8B8C) // GL_SHADING_LANGUAGE_VERSION
+        {
+            if (context.Version == 2 && !text.StartsWith("OpenGL ES GLSL ES 1.0"u8))
+                return "OpenGL ES GLSL ES 1.00 Podish bridge"u8;
+            if (context.Version == 3 && !text.StartsWith("OpenGL ES GLSL ES 3.00"u8))
+                return "OpenGL ES GLSL ES 3.00 Podish bridge"u8;
+        }
+        return text;
     }
 
     private static int UnsupportedGl(Context context, uint op)
@@ -199,6 +231,8 @@ internal sealed unsafe partial class AngleDevice
         };
     }
 
+    private static bool IsStringName(uint name) => name is 0x1F00 or 0x1F01 or 0x1F02 or 0x1F03 or 0x8B8C;
+
     // New pointer-return ABI for compiler-free GLES thunks. The legacy
     // copy-out glGetString/ioctl cases remain unchanged.
     private int GetGeneratedString(Session session, FiberTask task, uint contextId, Context context,
@@ -206,6 +240,11 @@ internal sealed unsafe partial class AngleDevice
     {
         uint name = a[0], index = indexed ? a[1] : 0;
         uint output = a[2];
+        if (!indexed && !IsStringName(name))
+        {
+            Flag(context, InvalidEnum);
+            return -(int)Errno.EINVAL;
+        }
         if (indexed && context.Version < 3)
         {
             UnsupportedGl(context, GlGetStringi);
@@ -230,9 +269,9 @@ internal sealed unsafe partial class AngleDevice
             {
                 var pointer = ((delegate* unmanaged[Cdecl]<uint, byte*>)Gl("glGetString"))(name);
                 if (pointer == null) return -(int)Errno.EINVAL;
-                int length = 0;
-                while (length < scratch.Length - 1 && pointer[length] != 0) length++;
-                new ReadOnlySpan<byte>(pointer, length).CopyTo(scratch);
+                var reported = ReportedString(context, name, pointer);
+                int length = reported.Length;
+                reported.CopyTo(scratch);
                 scratch[length] = 0;
                 text = scratch[..(length + 1)];
             }
@@ -247,6 +286,11 @@ internal sealed unsafe partial class AngleDevice
     private static int GetString(Context context, nint proc, Span<uint> a, GuestMemory guest)
     {
         if (a[2] == 0) return -(int)Errno.EINVAL;
+        if (!IsStringName(a[0]))
+        {
+            Flag(context, InvalidEnum);
+            return -(int)Errno.EINVAL;
+        }
         if (a[0] == 0x1F03)
         {
             ReadOnlySpan<byte> extensions = context.Managed == null ? "\0"u8 : ManagedExtensionString;
@@ -256,11 +300,10 @@ internal sealed unsafe partial class AngleDevice
         }
         var text = ((delegate* unmanaged[Cdecl]<uint, byte*>)proc)(a[0]);
         if (text == null) return -(int)Errno.EINVAL;
-        var length = 0;
-        var maximum = (int)Math.Min(a[2] - 1, 511);
-        while (length < maximum && text[length] != 0) length++;
+        var reported = ReportedString(context, a[0], text);
+        var length = (int)Math.Min(a[2] - 1, (uint)reported.Length);
         if ((ulong)a[1] + (uint)length > uint.MaxValue) throw new GuestTransferException(Errno.EFAULT);
-        guest.Write(a[1], new ReadOnlySpan<byte>(text, length));
+        guest.Write(a[1], reported[..length]);
         guest.Write(a[1] + (uint)length, "\0"u8);
         return 0;
     }

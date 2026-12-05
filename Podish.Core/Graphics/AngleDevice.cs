@@ -25,7 +25,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         ImportImage, DestroyImage, ImageRenderbuffer, ImageTexture, PresentWaylandGpu
     }
 
-    private readonly AngleLibrary _angle;
+    private readonly HostGlLibrary _angle;
     private readonly FramebufferDevice? _fb;
     private readonly KmsEglOutput? _kms;
     private nint Config => _kms?.Config ?? _angle.Config;
@@ -36,10 +36,10 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private uint _nextSync = 1;
     private bool _disposed;
 
-    internal AngleDevice(string directory, FramebufferDevice? framebuffer, KmsEglWindow? kmsWindow, ILogger logger,
+    internal AngleDevice(HostGlLibrary.Selection selection, FramebufferDevice? framebuffer, KmsEglWindow? kmsWindow, ILogger logger,
         KmsEglOutput? compositorTextures = null)
     {
-        _angle = AngleLibrary.Acquire(directory, kmsWindow);
+        _angle = HostGlLibrary.Acquire(selection, kmsWindow);
         _fb = framebuffer;
         try
         {
@@ -195,10 +195,24 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         switch ((EglOperation)op)
         {
             case EglOperation.Initialize: // Initialize and negotiate the wire ABI.
-                if (a[0] == 1) return 1;
+                if (a[0] == 1) return _angle.IsZink ? -0x3001 : 1;
                 if (a[0] != Abi) return -(int)Errno.EINVAL;
-                int renderable = AngleLibrary.Es2Bit | (_angle.SupportsEs3 ? AngleLibrary.Es3Bit : 0);
+                int renderable = HostGlLibrary.Es2Bit | (_angle.SupportsEs3 ? HostGlLibrary.Es3Bit : 0);
+                // Optional appended outputs understood by new guest EGL glue.
+                // Reject old Zink adapters rather than advertise unusable window surfaces.
+                if (_angle.IsZink && (a[2] == 0 || a[3] == 0)) return -0x3001;
                 guest.Write(a[1], MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in renderable)));
+                if (a[2] != 0)
+                {
+                    int surfaces = _angle.IsZink ? 1 : 5; // EGL_PBUFFER_BIT, EGL_WINDOW_BIT
+                    guest.Write(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in surfaces)));
+                }
+                if (a[3] != 0)
+                {
+                    // Do not claim GLES conformance for an unvalidated Vulkan driver.
+                    int conformant = _angle.IsZink ? 0 : renderable;
+                    guest.Write(a[3], MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in conformant)));
+                }
                 return (int)Abi;
             case EglOperation.CreateContext: return CreateContext(session, a[0], a[1] != 0, a[2], a[3]);
             case EglOperation.DestroyContext: return DeleteContext(session, a[0]);
@@ -245,6 +259,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         }
         if (managed)
         {
+            if (_angle.IsZink) return -0x3009;
             if (_managedOwner != null) return -0x3002;
             shared = _kms?.TextureContext() ?? 0;
             if (shared == 0) return -0x3009;
@@ -254,6 +269,12 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             0x3098, managed ? 3 : (int)version, 0x30FB, 0, 0x30FC, (int)flags,
             0x3483, 0, 0x3453, 1, 0x3038,
         };
+        if (_angle.IsZink)
+        {
+            // Mesa does not accept ANGLE-specific context attributes.
+            attributes[6] = 0x3038; // EGL_NONE
+            if (!_angle.BindGlesApi()) return AngleError();
+        }
         var handle = _angle.CreateContext(_angle.Display, Config, shared, attributes);
         if (handle == 0) return AngleError();
         var id = session.NextId++;
@@ -266,6 +287,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private int CreateSurface(Session session, int width, int height, uint kind)
     {
         if (session.Surfaces.Count >= MaxObjects) return -0x3003;
+        if (_angle.IsZink && kind != Pbuffer) return -0x3009; // EGL_BAD_MATCH
         if (!ValidSize(width, height) || kind > FbdevPbuffer) return -0x3004; // EGL_BAD_ATTRIBUTE
         if (kind is Fbdev or FbdevPbuffer && _fb == null) return -0x300B;
         if (!FitsSurfaceBudget(width, height)) return -0x3003;

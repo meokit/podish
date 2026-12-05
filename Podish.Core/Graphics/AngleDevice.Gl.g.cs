@@ -362,7 +362,7 @@ internal sealed unsafe partial class AngleDevice
             }
             case 122: // glGetBooleanv
             {
-                if (a[0] == 0x821D && context.Version >= 3) return WriteExtensionCount<byte>(context, a[1], guest);
+                if (IsBridgeState(a[0])) return WriteBridgeState<byte>(context, a[0], a[1], guest);
                 var size1 = Count((uint)StateCount(a[0]), 1);
                 var b1 = guest.Output(a[1], size1);
                 fixed (byte* p1 = b1)
@@ -389,7 +389,7 @@ internal sealed unsafe partial class AngleDevice
             }
             case 125: // glGetFloatv
             {
-                if (a[0] == 0x821D && context.Version >= 3) return WriteExtensionCount<float>(context, a[1], guest);
+                if (IsBridgeState(a[0])) return WriteBridgeState<float>(context, a[0], a[1], guest);
                 var size1 = Count((uint)StateCount(a[0]), 4);
                 var b1 = guest.Output(a[1], size1);
                 fixed (byte* p1 = b1)
@@ -412,7 +412,7 @@ internal sealed unsafe partial class AngleDevice
             }
             case 127: // glGetIntegerv
             {
-                if (a[0] == 0x821D && context.Version >= 3) return WriteExtensionCount<int>(context, a[1], guest);
+                if (IsBridgeState(a[0])) return WriteBridgeState<int>(context, a[0], a[1], guest);
                 var size1 = Count((uint)StateCount(a[0]), 4);
                 var b1 = guest.Output(a[1], size1);
                 fixed (byte* p1 = b1)
@@ -1497,7 +1497,7 @@ internal sealed unsafe partial class AngleDevice
             }
             case 281: // glGetInteger64v
             {
-                if (a[0] == 0x821D && context.Version >= 3) return WriteExtensionCount<long>(context, a[1], guest);
+                if (IsBridgeState(a[0])) return WriteBridgeState<long>(context, a[0], a[1], guest);
                 var size1 = Count((uint)StateCount(a[0]), 8);
                 var b1 = guest.Output(a[1], size1);
                 fixed (byte* p1 = b1)

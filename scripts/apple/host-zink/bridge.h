@@ -9,6 +9,11 @@ extern "C" {
 
 #define PODISH_ZINK_EXPORT __attribute__((visibility("default")))
 
+/* Exclusive direct EGL lease. Returns initialized surfaceless EGLDisplay.
+ * Host must destroy all EGL objects before releasing the lease. */
+PODISH_ZINK_EXPORT void* podish_zink_initialize_direct(void* vk_get_instance_proc_addr);
+PODISH_ZINK_EXPORT void podish_zink_shutdown_direct(void);
+
 /* Lifecycle calls are serialized by the VirGL renderer worker. */
 PODISH_ZINK_EXPORT int podish_zink_initialize(void* vk_get_instance_proc_addr);
 PODISH_ZINK_EXPORT void podish_zink_shutdown(void);

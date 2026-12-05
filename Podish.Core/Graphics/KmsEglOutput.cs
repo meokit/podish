@@ -10,7 +10,7 @@ internal sealed unsafe partial class KmsEglOutput : IDisposable
     private const int Texture2D = 0x0DE1;
     private static readonly Lazy<nint> WslD3d12Core = new(() =>
         NativeLibrary.TryLoad("/usr/lib/wsl/lib/libd3d12core.so", out var handle) ? handle : 0);
-    private readonly AngleLibrary _angle;
+    private readonly HostGlLibrary _angle;
     private readonly KmsEglWindow _window;
     private readonly ILogger _logger;
     internal readonly nint Config;
@@ -27,7 +27,7 @@ internal sealed unsafe partial class KmsEglOutput : IDisposable
     private readonly delegate* unmanaged[Cdecl]<nint> _getContext;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, int, int*, uint> _querySurface;
 
-    internal KmsEglOutput(AngleLibrary angle, KmsEglWindow? window, ILogger logger)
+    internal KmsEglOutput(HostGlLibrary angle, KmsEglWindow? window, ILogger logger)
     {
         _angle = angle;
         _window = window.GetValueOrDefault();
@@ -54,7 +54,7 @@ internal sealed unsafe partial class KmsEglOutput : IDisposable
         {
             0x3033, 0x0005, // WINDOW_BIT | PBUFFER_BIT
             0x303A, 1, // BIND_TO_TEXTURE_RGBA
-            0x3040, AngleLibrary.Es2Bit | AngleLibrary.Es3Bit,
+            0x3040, HostGlLibrary.Es2Bit | HostGlLibrary.Es3Bit,
             0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, 0x3038
         };
         int count;
@@ -217,7 +217,7 @@ internal sealed unsafe partial class KmsEglOutput : IDisposable
         fixed (byte* name = "ySign\0"u8)
         {
             var location = ((delegate* unmanaged[Cdecl]<uint, byte*, int>)Gl("glGetUniformLocation"))(program, name);
-            ((delegate* unmanaged[Cdecl]<int, float, void>)Gl("glUniform1f"))(location, _angle.UsesVulkan ? -1f : 1f);
+            ((delegate* unmanaged[Cdecl]<int, float, void>)Gl("glUniform1f"))(location, _angle.UsesAngleVulkan ? -1f : 1f);
         }
 
         uint vertexBuffer, texture;

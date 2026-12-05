@@ -15,7 +15,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
     private const uint Texture2D = 0x0DE1, Rgba = 0x1908, Rgba8 = 0x8058, UnsignedByte = 0x1401;
     private const uint Framebuffer = 0x8D40, ColorAttachment0 = 0x8CE0, FramebufferComplete = 0x8CD5;
     private const uint ReadFramebuffer = 0x8CA8, DrawFramebuffer = 0x8CA9, ColorBufferBit = 0x4000;
-    private readonly AngleLibrary _angle;
+    private readonly HostGlLibrary _angle;
     private readonly KmsEglWindow _window;
     private nint _surface;
     private nint _context;
@@ -36,11 +36,8 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
     internal static AngleDisplayRenderer Create(KmsEglWindow window, VirtualDrmScanout scanout, DisplaySize logicalSize, bool enableGles,
         ILogger logger)
     {
-        string? directory = Environment.GetEnvironmentVariable("PODISH_ANGLE_DIR");
-        if (string.IsNullOrWhiteSpace(directory))
-            throw new InvalidOperationException("Set PODISH_ANGLE_DIR to the host ANGLE EGL/GLES library directory.");
-
-        var angle = AngleLibrary.Acquire(Path.GetFullPath(directory), window, hardwareCompositor: true);
+        var selection = HostGlLibrary.ResolveSelection(null);
+        var angle = HostGlLibrary.Acquire(selection, window, hardwareCompositor: true);
         AngleDisplayRenderer? renderer = null;
         try
         {
@@ -65,7 +62,7 @@ internal sealed unsafe partial class AngleDisplayRenderer : IWindowSceneRenderer
         int* configArgs = stackalloc int[]
         {
             0x3033, 0x0004, // EGL_SURFACE_TYPE, EGL_WINDOW_BIT
-            0x3040, AngleLibrary.Es3Bit,
+            0x3040, HostGlLibrary.Es3Bit,
             0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038
         };
         nint config;

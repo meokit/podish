@@ -2,7 +2,9 @@
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 
 struct pipe_resource;
@@ -18,18 +20,85 @@ struct podish_zink_context {
 static EGLDisplay display;
 static EGLConfig config;
 static struct podish_zink_context* primary;
+/* The injected Vulkan resolver and Mesa EGL display are process-global.
+ * Direct EGL and the legacy VirGL worker must not own them simultaneously. */
+static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
+static bool direct_owner;
+static PFN_vkGetInstanceProcAddr vk_provider;
 
-int podish_zink_initialize(void* vk_get_instance_proc_addr) {
-    if (!vk_get_instance_proc_addr)
-        return -1;
-    if (display != EGL_NO_DISPLAY)
-        return 0;
+/* An ICD resolver lacks loader-owned layer enumeration. Match the existing
+ * Apple Venus loader shim: direct ICD use has no enabled layers. */
+static VKAPI_ATTR VkResult VKAPI_CALL no_instance_layers(uint32_t* count, VkLayerProperties* properties) {
+    (void)properties;
+    *count = 0;
+    return VK_SUCCESS;
+}
 
-    podish_mesa_zink_set_vk_get_instance_proc_addr((PFN_vkGetInstanceProcAddr)vk_get_instance_proc_addr);
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve_vulkan(VkInstance instance, const char* name) {
+    if (!strcmp(name, "vkGetInstanceProcAddr"))
+        return (PFN_vkVoidFunction)resolve_vulkan;
+    if (!vk_provider)
+        return NULL;
+    PFN_vkVoidFunction proc = vk_provider(instance, name);
+    if (!proc && !instance && !strcmp(name, "vkEnumerateInstanceLayerProperties"))
+        return (PFN_vkVoidFunction)no_instance_layers;
+    return proc;
+}
+
+static EGLDisplay open_display(void* resolver) {
+    if (!resolver)
+        return EGL_NO_DISPLAY;
+    vk_provider = (PFN_vkGetInstanceProcAddr)resolver;
+    podish_mesa_zink_set_vk_get_instance_proc_addr(resolve_vulkan);
     const EGLAttrib attrs[] = {EGL_NONE};
     EGLDisplay candidate = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, attrs);
-    if (candidate == EGL_NO_DISPLAY || !eglInitialize(candidate, NULL, NULL))
+    if (candidate != EGL_NO_DISPLAY && eglInitialize(candidate, NULL, NULL))
+        return candidate;
+    podish_mesa_zink_set_vk_get_instance_proc_addr(NULL);
+    vk_provider = NULL;
+    return EGL_NO_DISPLAY;
+}
+
+/* No private GL context, surface, or share group is created here. Host code
+ * owns all standard EGL objects and selects GLES or desktop GL explicitly. */
+void* podish_zink_initialize_direct(void* resolver) {
+    pthread_mutex_lock(&lifecycle);
+    EGLDisplay result = EGL_NO_DISPLAY;
+    if (display == EGL_NO_DISPLAY) {
+        result = open_display(resolver);
+        if (result != EGL_NO_DISPLAY) {
+            display = result;
+            direct_owner = true;
+        }
+    }
+    pthread_mutex_unlock(&lifecycle);
+    return result;
+}
+
+void podish_zink_shutdown_direct(void) {
+    pthread_mutex_lock(&lifecycle);
+    if (direct_owner) {
+        eglTerminate(display);
+        display = EGL_NO_DISPLAY;
+        direct_owner = false;
+        podish_mesa_zink_set_vk_get_instance_proc_addr(NULL);
+        vk_provider = NULL;
+    }
+    pthread_mutex_unlock(&lifecycle);
+}
+
+int podish_zink_initialize(void* vk_get_instance_proc_addr) {
+    pthread_mutex_lock(&lifecycle);
+    if (display != EGL_NO_DISPLAY) {
+        int result = direct_owner ? -1 : 0;
+        pthread_mutex_unlock(&lifecycle);
+        return result;
+    }
+    EGLDisplay candidate = open_display(vk_get_instance_proc_addr);
+    if (candidate == EGL_NO_DISPLAY) {
+        pthread_mutex_unlock(&lifecycle);
         return -1;
+    }
 
     const EGLint visual[] = {EGL_SURFACE_TYPE,
                              EGL_PBUFFER_BIT,
@@ -45,21 +114,30 @@ int podish_zink_initialize(void* vk_get_instance_proc_addr) {
     EGLint count = 0;
     if (!eglBindAPI(EGL_OPENGL_API) || !eglChooseConfig(candidate, visual, &config, 1, &count) || count != 1) {
         eglTerminate(candidate);
+        podish_mesa_zink_set_vk_get_instance_proc_addr(NULL);
+        vk_provider = NULL;
+        pthread_mutex_unlock(&lifecycle);
         return -1;
     }
     display = candidate;
+    pthread_mutex_unlock(&lifecycle);
     return 0;
 }
 
 void podish_zink_shutdown(void) {
-    if (display == EGL_NO_DISPLAY)
+    pthread_mutex_lock(&lifecycle);
+    if (display == EGL_NO_DISPLAY || direct_owner) {
+        pthread_mutex_unlock(&lifecycle);
         return;
+    }
     eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglTerminate(display);
     display = EGL_NO_DISPLAY;
     config = NULL;
     primary = NULL;
     podish_mesa_zink_set_vk_get_instance_proc_addr(NULL);
+    vk_provider = NULL;
+    pthread_mutex_unlock(&lifecycle);
 }
 
 void* podish_zink_create_context(bool shared, int major, int minor, bool compatibility) {

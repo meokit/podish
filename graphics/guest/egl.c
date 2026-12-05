@@ -71,7 +71,7 @@ struct display {
     void* native;
     int managed_gbm;
     int initialized;
-    EGLint renderable;
+    EGLint renderable, surface_types, conformant;
     struct context* contexts;
     struct surface* surfaces;
     struct image* images;
@@ -360,8 +360,13 @@ EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor) {
     if (!d)
         return EGL_FALSE;
     if (!d->initialized) {
-        if (pg_gl(PG_INIT, PG_ABI, pg_ptr(&d->renderable)) != PG_ABI)
+        // The appended outputs are optional on the original ANGLE/WebGPU ABI.
+        d->surface_types = EGL_PBUFFER_BIT | EGL_WINDOW_BIT;
+        d->conformant = -1;
+        if (pg_gl(PG_INIT, PG_ABI, pg_ptr(&d->renderable), pg_ptr(&d->surface_types), pg_ptr(&d->conformant)) != PG_ABI)
             return fail(EGL_NOT_INITIALIZED);
+        if (d->conformant < 0)
+            d->conformant = d->renderable;
         d->initialized = 1;
     }
     if (major)
@@ -427,7 +432,7 @@ const char* eglQueryString(EGLDisplay display, EGLint name) {
         return NULL;
     switch (name) {
     case EGL_VENDOR:
-        return "Podish (ANGLE)";
+        return "Podish";
     case EGL_VERSION:
         return "1.4 Podish";
     case EGL_CLIENT_APIS:
@@ -463,10 +468,11 @@ static EGLint config_attribute(const struct display* display, EGLint attr) {
     case EGL_BUFFER_SIZE:
         return 32;
     case EGL_SURFACE_TYPE:
-        return EGL_PBUFFER_BIT | (display->platform == PG_PLATFORM_SURFACELESS ? 0 : EGL_WINDOW_BIT);
+        return display->surface_types & (display->platform == PG_PLATFORM_SURFACELESS ? EGL_PBUFFER_BIT : ~0);
     case EGL_RENDERABLE_TYPE:
-    case EGL_CONFORMANT:
         return display->renderable;
+    case EGL_CONFORMANT:
+        return display->conformant;
     case EGL_NATIVE_VISUAL_ID:
         if (display->platform == PG_PLATFORM_ANDROID)
             return PG_ANDROID_RGBA_8888;
@@ -770,6 +776,8 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativ
         return EGL_NO_SURFACE;
     if (config != PG_CONFIG)
         return (fail(EGL_BAD_CONFIG), EGL_NO_SURFACE);
+    if (!(d->surface_types & EGL_WINDOW_BIT))
+        return (fail(EGL_BAD_MATCH), EGL_NO_SURFACE);
     for (const EGLint* a = attribs; a && *a != EGL_NONE; a += 2)
         if (a[0] != EGL_RENDER_BUFFER || a[1] != EGL_BACK_BUFFER)
             return (fail(EGL_BAD_ATTRIBUTE), EGL_NO_SURFACE);

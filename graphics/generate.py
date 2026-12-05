@@ -213,8 +213,8 @@ def generate():
         call = f"((delegate* unmanaged[Cdecl]<{signature}>)proc)({', '.join(native_args)})"
         if name in ("glGetBooleanv", "glGetFloatv", "glGetIntegerv", "glGetInteger64v"):
             value_type = {"glGetBooleanv": "byte", "glGetFloatv": "float", "glGetInteger64v": "long"}.get(name, "int")
-            setup.insert(0, f"                if (a[0] == 0x821D && context.Version >= 3) "
-                            f"return WriteExtensionCount<{value_type}>(context, a[1], guest);")
+            setup.insert(0, f"                if (IsBridgeState(a[0])) "
+                            f"return WriteBridgeState<{value_type}>(context, a[0], a[1], guest);")
         host.extend([f"            case {op}: // {name}", "            {"] + setup + fixed)
         indent = "                    " if fixed else "                "
         if fixed:

@@ -260,7 +260,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
         }
         """;
 
-    private readonly AngleLibrary _angle;
+    private readonly HostGlLibrary _angle;
     private readonly KmsEglWindow _window;
     private readonly delegate* unmanaged[Cdecl]<int, uint*, void> _glGenTextures;
     private readonly delegate* unmanaged[Cdecl]<int, uint*, void> _glDeleteTextures;
@@ -318,10 +318,10 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
 
     internal KmsEglOutput? GuestTextures { get; private set; }
     internal bool HasPendingUploads => _uploads.Count != 0;
-    internal AngleLibrary.DisplayLockScope EnterDisplayLock() => _angle.EnterDisplayLock();
+    internal HostGlLibrary.DisplayLockScope EnterDisplayLock() => _angle.EnterDisplayLock();
     internal void Flush() => _glFlush();
 
-    private DesktopAngleRenderer(AngleLibrary angle, KmsEglWindow window)
+    private DesktopAngleRenderer(HostGlLibrary angle, KmsEglWindow window)
     {
         _angle = angle;
         _window = window;
@@ -375,7 +375,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
         if (string.IsNullOrWhiteSpace(angleDirectory))
             throw new InvalidOperationException("ANGLE library directory is required.");
 
-        var angle = AngleLibrary.Acquire(Path.GetFullPath(angleDirectory), window, hardwareCompositor: true);
+        var angle = HostGlLibrary.Acquire(HostGlLibrary.ResolveSelection(angleDirectory), window, hardwareCompositor: true);
         DesktopAngleRenderer? renderer = null;
         try
         {
@@ -400,7 +400,7 @@ internal sealed unsafe class DesktopAngleRenderer : IDesktopSceneRenderer
         int* configArgs = stackalloc int[]
         {
             0x3033, 0x0004, // EGL_SURFACE_TYPE, EGL_WINDOW_BIT
-            0x3040, AngleLibrary.Es3Bit,
+            0x3040, HostGlLibrary.Es3Bit,
             0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038
         };
         nint config;

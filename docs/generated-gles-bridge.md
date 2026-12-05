@@ -5,6 +5,9 @@ compiler-free AArch64 ELF writer. Stage two extends that writer to both GLES
 guest ABIs and adds a Vulkan session lifetime gate. It does not extend the
 Vulkan API beyond the first-stage prototype.
 
+For the opt-in native Host Zink backend and common GPU presentation plan, see
+[Direct Host GL](direct-host-gl.md).
+
 ## Build and runtime selection
 
 The single `GenerateGraphicsBridge` MSBuild target in `Podish.Core.csproj`
