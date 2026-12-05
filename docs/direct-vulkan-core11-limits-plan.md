@@ -626,3 +626,10 @@ layer zero and a partial four-layer clear. A second scope selects only
 the last layer with a 2D view and uses the independent depth state.
 Readback checks every pixel in both attachments across every layer.
 Memory and object budgets are unchanged.
+
+The next verified step raises the ordinary image-array and framebuffer
+limits from sixteen to thirty-two, still intersected with both native
+limits. The real two-color/depth fixture repeats all three render-scope
+variants for 32 layers, including last-layer independent draw and full
+readback, with summed native allocation requirements no greater than
+2 MiB. Multiview and memory budgets remain unchanged.
