@@ -271,8 +271,9 @@ int main(void) {
                                   "VK_KHR_dynamic_rendering",
                                   "VK_KHR_dedicated_allocation",
                                   "VK_KHR_descriptor_update_template",
-                                  "VK_KHR_device_group"};
-    dci.enabledExtensionCount = 17;
+                                  "VK_KHR_device_group",
+                                  "VK_KHR_storage_buffer_storage_class"};
+    dci.enabledExtensionCount = 18;
     dci.ppEnabledExtensionNames = promotedExts;
     VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = VK_TRUE};

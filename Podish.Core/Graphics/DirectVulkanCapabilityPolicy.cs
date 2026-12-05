@@ -7,7 +7,7 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384, DynamicRendering = 32768, DedicatedAllocation = 65536, DescriptorUpdateTemplate = 131072, DeviceGroupCreation = 262144, DeviceGroup = 524288, ExternalMemoryCapabilities = 1048576, ExternalFenceCapabilities = 2097152, ExternalSemaphoreCapabilities = 4194304,
+    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024, Maintenance2 = 2048, Multiview = 4096, RenderPass2 = 8192, DepthStencilResolve = 16384, DynamicRendering = 32768, DedicatedAllocation = 65536, DescriptorUpdateTemplate = 131072, DeviceGroupCreation = 262144, DeviceGroup = 524288, ExternalMemoryCapabilities = 1048576, ExternalFenceCapabilities = 2097152, ExternalSemaphoreCapabilities = 4194304, StorageBufferStorageClass = 8388608,
 }
 
 internal enum NativeSync2Path { None, Core, Khr }
@@ -122,6 +122,9 @@ internal static class DirectVulkanCapabilityPolicy
     // This policy deliberately handles lower API combinations as well:
     // lowered semantics do not need the promoted native entrypoint;
     // genuine native queries/batches do.
+    internal static bool StorageBufferStorageClass(uint instanceApi, uint physicalApi, bool validator) =>
+        validator && Math.Min(instanceApi, physicalApi) >= ((1u << 22) | (1u << 12));
+
     internal static GuestExtension DeviceExtensions(uint hostInstanceApi, uint hostPhysicalApi, GuestExtension guestInstance)
     {
         const uint v11 = (1u << 22) | (1u << 12), v12 = (1u << 22) | (2u << 12);

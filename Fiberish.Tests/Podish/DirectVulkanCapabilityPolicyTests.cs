@@ -6,6 +6,14 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanCapabilityPolicyTests
 {
     private static uint Api(int minor) => (1u << 22) | ((uint)minor << 12);
+    [Theory]
+    [InlineData(0, 4, true, false)]
+    [InlineData(4, 0, true, false)]
+    [InlineData(1, 4, true, true)]
+    [InlineData(4, 1, false, false)]
+    public void StorageClassRequiresNativeCoreAndTrustedValidator(int instance, int physical, bool validator, bool expected) =>
+        Assert.Equal(expected, DirectVulkanCapabilityPolicy.StorageBufferStorageClass(Api(instance), Api(physical), validator));
+
     [Fact]
     public void Queue2ValidatesExactUnprotectedQueueIdentity()
     {

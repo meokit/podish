@@ -777,3 +777,24 @@ blocker outside this bounded profile.
 Native token, SMP HAL (four concurrent instances), and stock Android
 libvulkan GPU probes pass this shader readback and the existing promoted
 GPU suite. Invalid Boolean and unsupported feature requests are rejected.
+
+### Standard storage-buffer storage class
+
+`VK_KHR_storage_buffer_storage_class` is now advertised only with the
+trusted shader validator and a native 1.1+ session/physical device. No
+extra native feature chain is necessary for the promoted capability.
+SPIR-V 1.0 `SPV_KHR_storage_buffer_storage_class` modules using
+StorageBuffer + Block follow the existing storage-buffer policy (one
+static typed block, bounded vec4 members, compute stage, reflected read
+and write ranges); Uniform + BufferBlock remains supported. The extension
+must be enabled on the guest device, independent of native availability.
+No runtime arrays, pointer escape, or unvalidated binding/member access
+is introduced. The template probe uses a real StorageBuffer-class
+SPIR-V 1.0 module and verifies both GPU outputs. The direct probe also
+checks shader creation on a device without the extension returns
+FEATURE_NOT_PRESENT.
+
+16-bit storage remains disabled. Its 16-bit layout, typed access and
+feature negotiation have not been implemented. Relaxed block layout
+remains unadvertised: a trusted relaxed-layout validator alone would not
+suffice without matching byte-range reflection and pipeline semantics.

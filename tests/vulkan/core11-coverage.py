@@ -64,7 +64,7 @@ GROUPS = {
     'VK_KHR_relaxed_block_layout': 'missing validator and interface layout rules',
     'VK_KHR_sampler_ycbcr_conversion': 'disabled: multiplanar resource/sampling path absent',
     'VK_KHR_shader_draw_parameters': 'disabled: shader builtins and draw domains absent',
-    'VK_KHR_storage_buffer_storage_class': 'partial shader profile; standard class extension not advertised',
+    'VK_KHR_storage_buffer_storage_class': 'standard extension: SPIR-V 1.0 StorageBuffer + Block, bounded static descriptors',
     'VK_KHR_variable_pointers': 'disabled: validator/resource policy absent',
 }
 # Every promoted struct is classified by its owning group; remaining core

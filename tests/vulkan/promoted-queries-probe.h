@@ -19,11 +19,12 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_dedicated_allocation") ? 64 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_descriptor_update_template") ? 128 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_device_group") ? 256 : 0;
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_storage_buffer_storage_class") ? 512 : 0;
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_memory"));
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_fence"));
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_semaphore"));
     }
-    CHECK(maintenanceBits == 511);
+    CHECK(maintenanceBits == 1023);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);

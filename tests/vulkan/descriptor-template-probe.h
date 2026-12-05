@@ -3,6 +3,7 @@
 #include "shaders/compute-spirv.h"
 #include "shaders/device-group-compute-spirv.h"
 #include "shaders/robust-buffer-spirv.h"
+#include "shaders/storage-class-compute-spirv.h"
 #include <string.h>
 _Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");
 static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
@@ -158,8 +159,8 @@ static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, Vk
     VkPipelineLayout pipelineLayout;
     CHECK(vkCreatePipelineLayout(device, &li, NULL, &pipelineLayout) == VK_SUCCESS);
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                   .codeSize = sizeof(storage_compute),
-                                   .pCode = storage_compute};
+                                   .codeSize = sizeof(storage_class_compute),
+                                   .pCode = storage_class_compute};
     VkShaderModule shader;
     CHECK(vkCreateShaderModule(device, &sm, NULL, &shader) == VK_SUCCESS);
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -364,6 +365,6 @@ static int descriptor_template_probe(void* loader, VkPhysicalDevice physical, Vk
         vkFreeMemory(device, memories[i], NULL);
     }
     line("PASS: actual native descriptor update template, sparse guest offsets/stride, identically defined reversed "
-         "layout, both array elements copied and GPU storage shader readback");
+         "layout, both array elements copied and GPU StorageBuffer class shader readback");
     return 0;
 }

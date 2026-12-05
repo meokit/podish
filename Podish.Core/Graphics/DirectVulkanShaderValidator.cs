@@ -106,7 +106,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
     // Called only with a single bounded guest snapshot under the device gate.
     // Exact same snapshot is passed to the real driver after both checks.
-    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, out Shader? shader)
+    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, out Shader? shader)
     {
         shader = null;
         if (bytes.Length < 20 || (bytes.Length & 3) != 0) return -3;
@@ -125,7 +125,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             finally { if (diagnostic != 0) _destroyDiagnostic(diagnostic); }
             if (result != Valid) return result == NativeOutOfMemory ? -1 : -3;
 
-            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup);
+            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass);
             var handle = GCHandle.Alloc(policy);
             diagnostic = 0;
             try
@@ -163,9 +163,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     // capability/storage class, and input/output declarations. SPIRV-Tools
     // owns binary decoding, instruction grammar, ID/type/control-flow rules,
     // and Vulkan environment validation. Unknown features fail closed.
-    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup)
+    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass)
     {
-        private const uint Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9;
+        private const uint Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12;
         private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
@@ -210,7 +210,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private bool _originUpperLeft, _localSizeOne, _insideFunction;
         private int _instructions;
 
-        private static bool Storage(uint value) => value is Input or Uniform or Output or Private or Function or PushConstant;
+        private bool Storage(uint value) => value is Input or Uniform or Output or Private or Function or PushConstant || storageClass && value == StorageBuffer;
         private static bool Literal(ReadOnlySpan<uint> words, ReadOnlySpan<byte> expected) =>
             MemoryMarshal.AsBytes(words).StartsWith(expected) &&
             MemoryMarshal.AsBytes(words)[expected.Length..].IndexOfAnyExcept((byte)0) < 0;
@@ -241,21 +241,21 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private bool UniformAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w,
             ReadOnlySpan<ParsedOperand> operands)
         {
-            bool uniformResult = typeId != 0 && _types[typeId].Kind == Op.TypePointer && _types[typeId].B is Uniform or PushConstant;
+            bool uniformResult = typeId != 0 && _types[typeId].Kind == Op.TypePointer && _types[typeId].B is Uniform or PushConstant or StorageBuffer;
             if (uniformResult && op is not (Op.AccessChain or Op.InBoundsAccessChain)) return false;
             (uint Root, uint Member, bool Writable, bool Any32)? chain = null;
             foreach (var operand in operands)
             {
                 if (operand.Kind != 1 || operand.WordCount != 1) continue;
                 uint id = w[operand.Offset];
-                if (_variables[id].TypeId != 0 && _variables[id].Storage is Uniform or PushConstant)
+                if (_variables[id].TypeId != 0 && _variables[id].Storage is Uniform or PushConstant or StorageBuffer)
                 {
                     if (op is not (Op.AccessChain or Op.InBoundsAccessChain) || w.Length != 5 || w[3] != id ||
                         !uniformResult || !_constants.TryGetValue(w[4], out uint member)) return false;
                     uint blockId = _types[_variables[id].TypeId].A;
                     var block = _types[blockId];
                     bool push = _variables[id].Storage == PushConstant;
-                    bool writable = !push && _bufferBlocks.Contains(blockId);
+                    bool writable = !push && (_variables[id].Storage == StorageBuffer || _bufferBlocks.Contains(blockId));
                     bool any32 = writable || push;
                     if ((push ? _model is not (Fragment or Compute) : writable ? _model != Compute : _model != Fragment) ||
                         block.Kind != Op.TypeStruct || member >= block.Members!.Length ||
@@ -369,7 +369,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 case Op.Capability:
                     if (multiview && w[1] == MultiViewCapability) { _usesMultiview = true; return true; }
                     return w[1] is ShaderCapability or MatrixCapability || deviceGroup && w[1] == DeviceGroupCapability;
-                case Op.Extension: return multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8) || deviceGroup && Literal(w[1..], "SPV_KHR_device_group\0"u8);
+                case Op.Extension: return storageClass && Literal(w[1..], "SPV_KHR_storage_buffer_storage_class\0"u8) || multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8) || deviceGroup && Literal(w[1..], "SPV_KHR_device_group\0"u8);
                 case Op.ExtInstImport: return Literal(w[2..], "GLSL.std.450\0"u8);
                 case Op.MemoryModel: return w[1] == 0 && w[2] == 1; // Logical / GLSL450
                 case Op.EntryPoint:
@@ -575,10 +575,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     }
                     continue;
                 }
-                if (variable.Storage == Uniform)
+                if (variable.Storage is Uniform or StorageBuffer)
                 {
                     var block = _types[pointer.A];
-                    bool writable = _bufferBlocks.Contains(pointer.A);
+                    bool writable = variable.Storage == StorageBuffer || _bufferBlocks.Contains(pointer.A);
+                    if (variable.Storage == StorageBuffer && (!storageClass || !_blocks.Contains(pointer.A))) return null;
                     if (writable ? _model != Compute || storageBuffer != null : _model != Fragment || uniform != null || !_blocks.Contains(pointer.A))
                         return null;
                     if (block.Kind != Op.TypeStruct || block.Members!.Length is < 1 or > 4 ||

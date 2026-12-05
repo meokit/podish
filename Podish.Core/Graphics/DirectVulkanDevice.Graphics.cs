@@ -251,7 +251,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             Span<byte> code = rental.AsSpan(0, (int)size);
             Read(task, codeAddress, code);
-            int rc = _shaderValidator.Check(code, d.MultiviewEnabled, d.DeviceGroupEnabled, out var shader);
+            int rc = _shaderValidator.Check(code, d.MultiviewEnabled, d.DeviceGroupEnabled, (d.Extensions & GuestExtension.StorageBufferStorageClass) != 0, out var shader);
             if (rc != Success || shader == null) return rc == Success ? FeatureNotPresent : rc;
             InitHeader(b, 16); Put64(b, 24, size);
             fixed (byte* ptr = b, words = code)

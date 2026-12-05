@@ -9,6 +9,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private sealed record ExtensionDefinition(GuestExtension Bit, byte[] Name, uint Version);
     private static readonly ExtensionDefinition[] GuestExtensions =
     [
+        new(GuestExtension.StorageBufferStorageClass, "VK_KHR_storage_buffer_storage_class\0"u8.ToArray(), 1),
         new(GuestExtension.DeviceGroup, "VK_KHR_device_group\0"u8.ToArray(), 4),
         new(GuestExtension.DeviceGroupCreation, "VK_KHR_device_group_creation\0"u8.ToArray(), 1),
         new(GuestExtension.ExternalMemoryCapabilities, "VK_KHR_external_memory_capabilities\0"u8.ToArray(), 1),
@@ -39,6 +40,8 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) |
+        (DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, _hostMinimumPhysicalVersion, _shaderValidator != null)
+            ? GuestExtension.StorageBufferStorageClass : GuestExtension.None) |
         (NativeDeviceGroup(s, physical) ? GuestExtension.DeviceGroup : GuestExtension.None) |
         (NativeDynamicRendering(s, physical) != NativeDynamicRenderingPath.None ? GuestExtension.DynamicRendering : GuestExtension.None) |
         (NativeDepthResolve(s, physical).Path != NativeDepthResolvePath.None ? GuestExtension.DepthStencilResolve : GuestExtension.None) |
