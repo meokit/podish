@@ -80,7 +80,7 @@ public sealed class DirectVulkanPhysicalProfileTests
 
     [Theory]
     [InlineData(1u, 1u, 1u)]
-    [InlineData(32u, 4u, 2u)]
+    [InlineData(32u, 8u, 4u)]
     public void DynamicBufferDescriptorsAreBoundedByNativeAndReviewedCount(uint native, uint expected, uint expectedStorage)
     {
         var original = Profile();

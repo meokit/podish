@@ -56,8 +56,8 @@ internal sealed class DirectVulkanPhysicalProfile
         FramebufferHeight = Clamp(664, ImageSide);
         ViewportWidth = Clamp(576, ImageSide);
         ViewportHeight = Clamp(580, ImageSide);
-        DynamicUniforms = Clamp(400, Math.Min(4, Math.Min(DescriptorSlots, U32(properties, 396)))); // reviewed dynamic uniform descriptor count
-        DynamicStorages = Clamp(408, Math.Min(2, Math.Min(DescriptorSlots, U32(properties, 404))));
+        DynamicUniforms = Clamp(400, Math.Min(8, Math.Min(DescriptorSlots, U32(properties, 396)))); // reviewed dynamic uniform descriptor count
+        DynamicStorages = Clamp(408, Math.Min(4, Math.Min(DescriptorSlots, U32(properties, 404))));
         DescriptorSets = Clamp(360, DescriptorSetsCap); // maxBoundDescriptorSets
         VertexAttributes = Clamp(424, VertexAttributeCap);
         VertexBindings = Clamp(428, VertexBindingCap);

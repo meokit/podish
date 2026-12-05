@@ -208,8 +208,8 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxImageArrayLayers | 256 | 2048 | 256 | PASS | PhysicalProfile.ArrayLayers |
 | limits.maxMemoryAllocationCount | 4096 | 4096 | 2048 | BLOCKER | PhysicalProfile.AllocationCount |
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
-| limits.maxDescriptorSetUniformBuffersDynamic | 8 | 32 | 4 | BLOCKER | PhysicalProfile.DynamicUniforms / ordered offset snapshots |
-| limits.maxDescriptorSetStorageBuffersDynamic | 4 | 32 | 2 | BLOCKER | PhysicalProfile.DynamicStorages / typed compute readback |
+| limits.maxDescriptorSetUniformBuffersDynamic | 8 | 32 | 8 | PASS | PhysicalProfile.DynamicUniforms / ordered offset snapshots |
+| limits.maxDescriptorSetStorageBuffersDynamic | 4 | 32 | 4 | PASS | PhysicalProfile.DynamicStorages / typed compute readback |
 | limits.maxVertexInputAttributes | 16 | 32 | 4 | BLOCKER | typed float vector inputs, native SFLOAT/normalized fetch |
 | limits.maxVertexInputBindings | 16 | 32 | 4 | BLOCKER | per-binding vertex/instance owner and range validation |
 | limits.maxVertexInputAttributeOffset | 2047 | 2047 | 248 | BLOCKER | bounded aligned native attribute offset |
@@ -257,9 +257,9 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxPerStageResources | 4294967295 | UNVERIFIED: native value is not evidence of guest support |
 | maxDescriptorSetSamplers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxDescriptorSetUniformBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxDescriptorSetUniformBuffersDynamic | 32 | minimum 8, implemented cap 4 |
+| maxDescriptorSetUniformBuffersDynamic | 32 | minimum 8, implemented cap 8 |
 | maxDescriptorSetStorageBuffers | 1048576 | UNVERIFIED: native value is not evidence of guest support |
-| maxDescriptorSetStorageBuffersDynamic | 32 | minimum 4, implemented cap 2 |
+| maxDescriptorSetStorageBuffersDynamic | 32 | minimum 4, implemented cap 4 |
 | maxDescriptorSetSampledImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxDescriptorSetStorageImages | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxDescriptorSetInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |

@@ -821,6 +821,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             vkGetPhysicalDeviceProperties(physical, &pp);
             VkDeviceSize alignment = pp.limits.minUniformBufferOffsetAlignment;
             CHECK(alignment && alignment <= 65536);
+            if (dynamicArray)
+                CHECK(pp.limits.maxDescriptorSetUniformBuffersDynamic >= 8);
             fragmentOffset = uniformShared ? 16 : alignment < vertexBytes ? vertexBytes : alignment;
             if (dynamicUniform)
                 dynamicStep = alignment < 32 ? 32 : (uint32_t)alignment;
@@ -845,7 +847,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             memcpy(mapped, matrixUniform ? matrixTransform : transform, vertexBytes);
             memcpy((uint8_t*)mapped + fragmentOffset, tint, 16);
             if (dynamicUniform) {
-                const float left[4] = {.5f, .5f, -.375f, -.125f}, right[4] = {.5f, .5f, .375f, -.125f};
+                const float left[4] = {.5f, .5f, dynamicArray ? -.5f : -.375f, dynamicArray ? -.25f : -.125f},
+                            right[4] = {.5f, .5f, dynamicArray ? .25f : .375f, dynamicArray ? -.25f : -.125f};
+                const float bias[4] = {.125f, .125f, 0, 0};
+                if (dynamicArray)
+                    memcpy((uint8_t*)mapped + 5 * dynamicStep, bias, 16);
                 const float rightTint[4] = {.75f, .5f, .625f, .875f};
                 memcpy((uint8_t*)mapped + dynamicStep, left, 16);
                 memcpy((uint8_t*)mapped + 3 * dynamicStep, right, 16);
@@ -873,7 +879,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             dynamicUniform ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         if (dynamicArray)
             bindings[bindingCount++] =
-                (VkDescriptorSetLayoutBinding){2, uniformType, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL};
+                (VkDescriptorSetLayoutBinding){2, uniformType, 5, VK_SHADER_STAGE_VERTEX_BIT, NULL};
         if (vertexUniform) {
             bindings[bindingCount++] = (VkDescriptorSetLayoutBinding){
                 0, uniformType, dynamicArray ? 2u : 1u,
@@ -895,7 +901,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         VkDescriptorPoolSize sizes[3] = {{bindings[0].descriptorType, 1}, {bindings[1].descriptorType, 1}};
         unsigned sizeCount = separate ? 2 : 1;
         if (vertexUniform)
-            sizes[sizeCount++] = (VkDescriptorPoolSize){uniformType, dynamicArray ? 4u : uniformShared ? 1u : 2u};
+            sizes[sizeCount++] = (VkDescriptorPoolSize){uniformType, dynamicArray ? 8u : uniformShared ? 1u : 2u};
         VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                           .maxSets = dynamicArray ? 2u : 1u,
                                           .poolSizeCount = sizeCount,
@@ -928,7 +934,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         unsigned writeCount = separate ? 2 : 1;
         VkDescriptorBufferInfo uniforms[2] = {{uniformBuffer, 0, uniformShared ? 32u : vertexBytes},
                                               {uniformBuffer, dynamicArray ? dynamicStep : fragmentOffset, 16}};
-        VkDescriptorBufferInfo dummy = {uniformBuffer, 0, 16}, extraUniform = {uniformBuffer, 2 * dynamicStep, 16};
+        VkDescriptorBufferInfo dummy[5], extraUniform = {uniformBuffer, 2 * dynamicStep, 16};
+        for (unsigned i = 0; i < 5; ++i)
+            dummy[i] = (VkDescriptorBufferInfo){uniformBuffer, 0, 16};
         if (vertexUniform) {
             writes[writeCount++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                                           .dstSet = descriptorSet,
@@ -948,9 +956,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             writes[writeCount++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                                           .dstSet = descriptorSet,
                                                           .dstBinding = 2,
-                                                          .descriptorCount = 1,
+                                                          .descriptorCount = 5,
                                                           .descriptorType = uniformType,
-                                                          .pBufferInfo = &dummy};
+                                                          .pBufferInfo = dummy};
             writes[writeCount++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                                           .dstSet = extraSet,
                                                           .dstBinding = 1,
@@ -1715,8 +1723,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 1, &offset);
         } else if (dynamicArray) {
             VkDescriptorSet sets[] = {descriptorSet, extraSet};
-            uint32_t offsets[] = {dynamicStep, 0, 2 * dynamicStep, 0}; // array then binding2 then set1
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 4, offsets);
+            uint32_t offsets[] = {dynamicStep,     0,           2 * dynamicStep, 0,
+                                  3 * dynamicStep, dynamicStep, 5 * dynamicStep, 0}; // array then binding2 then set1
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 8, offsets);
         }
         if (relaxed) {
             const float tint[4] = {1, 1, 1, 1}; // alpha at 0, vec3 at 4
@@ -1766,8 +1775,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 1,
                                             &offset);
                 } else {
-                    uint32_t offsets[] = {0, 2 * dynamicStep, dynamicStep};
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 3,
+                    uint32_t offsets[] = {0, 2 * dynamicStep, dynamicStep,    3 * dynamicStep,
+                                          0, 4 * dynamicStep, 5 * dynamicStep};
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 7,
                                             offsets);
                     uint32_t offset = 2 * dynamicStep;
                     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &extraSet, 1, &offset);
@@ -2206,7 +2216,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                    "144 pixels");
     else if (dynamicUniform)
         line(dynamicShared ? "PASS: dynamic shared vertex/fragment UBO two offset draws, 288 transformed pixels"
-                           : "PASS: dynamic UBO array, unsorted bindings, two sets and partial rebind, 288 pixels");
+                           : "PASS: eight native dynamic UBO slots, arrays, unsorted bindings, two sets and partial "
+                             "rebind, 288 pixels");
     else if (matrixTransformMode)
         line(matrixPush ? "PASS: native column-major mat4 vertex push at offset16, rotated UV/color mesh and 144 pixels"
                         : "PASS: native column-major mat4 vertex UBO, rotated UV/color mesh and 144 pixels");

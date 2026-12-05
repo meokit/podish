@@ -1623,3 +1623,21 @@ limits are still below the required core minima of eight and four
 respectively ([Vulkan required limits](https://docs.vulkan.org/refpages/latest/refpages/source/Required_Limits.html)).
 The coverage matrix records these blockers; no core version or optional
 feature advertisement is raised, and budgets and PGR1 ABI are unchanged.
+
+### Dynamic descriptor minimum counts
+
+The dynamic uniform/storage caps are now eight/four, still clamped to
+native counts and total descriptor limits. The indexed mesh test uses
+eight dynamic uniform descriptors across two sets in one bind (two
+array slots, five bias-array slots and one separate fragment tint).
+Its shader uses the last bias array element as well as the transform
+and the fragment tint. Both draws use different offset batches and
+preserve the expected 288 foreground versus 736 background pixels.
+The native compute test binds four dynamic storage descriptors (two
+input and two output array elements) in addition to two dynamic UBOs
+across four sets. All four storage elements participate in real
+dispatches with different effective offsets, and every mapped word
+including guards is checked. Native host limits lower than these caps
+remain effective. These two counts now meet the inherited core minimum
+in the coverage matrix; this is not evidence that other core limits or
+mandatory semantics have been satisfied.
