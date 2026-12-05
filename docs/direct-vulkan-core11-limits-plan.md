@@ -391,3 +391,8 @@ support and create/allocate, full 64-entry write, copy and sparse
 template (crossing slot 32) plus first/middle/last shader GPU
 readback passed on KosmicKrisp. Existing 16-entry and four-set
 tests remain in the promoted probe.
+
+The second step raises 64 → 256. The same real native allocation,
+full-slot batch update/copy/template and first/middle/last GPU
+readback passed at 256. The physical profile, maintenance3 query,
+layout support and creation cap remain one value.

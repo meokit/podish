@@ -97,7 +97,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     CHECK(!(ds.supportedStencilResolveModes & VK_RESOLVE_MODE_AVERAGE_BIT));
     CHECK(mp.maxMultiviewViewCount == 6 && mp.maxMultiviewInstanceIndex >= ((1u << 27) - 1));
     CHECK(clipping.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY);
-    CHECK(maintenance.maxPerSetDescriptors == 64 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);
+    CHECK(maintenance.maxPerSetDescriptors == 256 && maintenance.maxMemoryAllocationSize == 32u * 1024u * 1024u);
     CHECK(properties.properties.apiVersion == VK_API_VERSION_1_0 && driver.driverID == 28 && driver.driverName[0]);
     CHECK(properties.properties.limits.maxImageDimension2D == 2048 &&
           properties.properties.limits.maxImageArrayLayers == 16 &&

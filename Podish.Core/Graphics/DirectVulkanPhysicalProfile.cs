@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 internal sealed class DirectVulkanPhysicalProfile
 {
     internal const uint ImageSideCap = 2048, ArrayLayerCap = 16, AllocationCountCap = 256,
-        PushBytesCap = 128, DescriptorSlotsCap = 64, DescriptorSetsCap = 4;
+        PushBytesCap = 128, DescriptorSlotsCap = 256, DescriptorSetsCap = 4;
     internal const ulong AllocationBytesCap = 32UL * 1024 * 1024, BufferBytesCap = 16UL * 1024 * 1024;
 
     internal readonly record struct MemoryType(uint Flags, uint HeapIndex, ulong HeapSize);
