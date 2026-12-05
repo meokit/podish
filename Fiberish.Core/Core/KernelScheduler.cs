@@ -17,6 +17,9 @@ namespace Fiberish.Core;
 public partial class KernelScheduler : IDisposable
 {
     private const int DefaultInstructionLimit = 10_000_000;
+    // The single browser worker also services timers and HTTP/SAB completions.
+    // Bound the instruction interval before other runnable tasks get a turn.
+    private const int BrowserDefaultInstructionLimit = 1_000_000;
     private const int InteractiveBurstBudget = 3;
     private const int InteractiveInstructionLimit = 250_000;
     private const int LatencySensitiveInstructionLimit = 1_000_000;
@@ -1149,7 +1152,9 @@ public partial class KernelScheduler : IDisposable
                             ? InteractiveInstructionLimit
                             : HasForegroundLatencyGrace
                                 ? LatencySensitiveInstructionLimit
-                                : DefaultInstructionLimit;
+                                : OperatingSystem.IsBrowser()
+                                    ? BrowserDefaultInstructionLimit
+                                    : DefaultInstructionLimit;
 #if PODISH_BOOT_PROFILE
                         var sliceStart = Stopwatch.GetTimestamp();
                         var readySince = task.BootProfileReadySince;

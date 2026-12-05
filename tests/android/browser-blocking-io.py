@@ -10,6 +10,7 @@ parser.add_argument("--tar", type=Path, required=True)
 parser.add_argument("--out", type=Path, required=True)
 parser.add_argument("--chrome")
 parser.add_argument("--timeout", type=int, default=15)
+parser.add_argument("--expected", default="PASS blocking I/O probe", help="Required guest success text")
 args = parser.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
 
@@ -23,7 +24,7 @@ with sync_playwright() as p:
     page.locator('input[type="file"]').set_input_files(str(args.tar))
     page.get_by_role("button", name="Start from Rootfs").click()
     try:
-        expect(page.locator(".xterm-rows")).to_contain_text("PASS blocking I/O probe", timeout=args.timeout * 1000)
+        expect(page.locator(".xterm-rows")).to_contain_text(args.expected, timeout=args.timeout * 1000)
         expect(page.locator(".xterm-rows")).to_contain_text("[process exited: 0]", timeout=args.timeout * 1000)
     finally:
         output = page.locator(".xterm-rows").inner_text()
