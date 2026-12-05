@@ -841,7 +841,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var maintenance2Path = (enabled & GuestExtension.Maintenance2) != 0 ? NativeMaintenance2(s, physical) : NativeMaintenance2Path.None;
         var maintenance1Path = (enabled & GuestExtension.Maintenance1) != 0 ? NativeMaintenance1(s, physical) : NativeMaintenance1Path.None;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
-        if (!ReadGuestFeatureRequest(s, task, physical, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline, out bool multiview, out bool dynamicRendering, out bool explicitGroup, out bool robust, out bool storage16))
+        if (!ReadGuestFeatureRequest(s, task, physical, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline, out bool multiview, out bool dynamicRendering, out bool explicitGroup, out DirectVulkanBaseFeatures baseFeatures, out bool storage16))
             return FeatureNotPresent;
         var dynamicPath = (enabled & GuestExtension.DynamicRendering) != 0 ? NativeDynamicRendering(s, physical) : NativeDynamicRenderingPath.None;
         if (dynamicRendering && dynamicPath == NativeDynamicRenderingPath.None) return FeatureNotPresent;
@@ -879,8 +879,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         nint handle = 0;
         int rc;
         Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32], nativeDynamic = stackalloc byte[24], nativeGroup = stackalloc byte[32], nativeStorage16 = stackalloc byte[32], nativeDrawParameters = stackalloc byte[24];
-        Span<byte> nativeBase = stackalloc byte[220];
-        nativeBase.Clear(); Put32(nativeBase, 0, robust ? 1u : 0u);
+        Span<byte> nativeBase = stackalloc byte[DirectVulkanBaseFeatures.Size];
+        baseFeatures.Write(nativeBase);
         InitHeader(nativeFeature, (uint)DirectVulkanStruct.PhysicalDeviceSynchronization2Features);
         Put32(nativeFeature, 16, sync2 ? 1u : 0u);
         InitHeader(nativeTimeline, (uint)DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures);
@@ -895,7 +895,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name, depthResolveExt = DepthResolveName, dynamicExt = DynamicRenderingName,
             feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview, dynamicFeature = nativeDynamic, group = nativeGroup, baseFeature = nativeBase, storageFeature = nativeStorage16, drawParametersFeature = nativeDrawParameters)
         {
-            if (robust) ci.Features = baseFeature;
+            if (baseFeatures != default) ci.Features = baseFeature;
             byte** nativeExtensions = stackalloc byte*[9];
             if (dynamicPath == NativeDynamicRenderingPath.Khr) nativeExtensions[ci.ExtensionCount++] = dynamicExt;
             if (depthResolveCapability.Path == NativeDepthResolvePath.Khr) nativeExtensions[ci.ExtensionCount++] = depthResolveExt;
@@ -928,7 +928,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
         if (destroy == 0) return InitializationFailed;
         Device device;
-        try { device = new Device(handle, destroy) { Profile = s.PhysicalProfiles[physical], MemoryBudget = _memoryBudget.CreateDevice(s.PhysicalProfiles[physical]), Extensions = enabled, RobustBufferAccess = robust, Storage16 = storage16,
+        try { device = new Device(handle, destroy) { Profile = s.PhysicalProfiles[physical], MemoryBudget = _memoryBudget.CreateDevice(s.PhysicalProfiles[physical]), Extensions = enabled, RobustBufferAccess = baseFeatures.RobustBufferAccess, IndependentBlend = baseFeatures.IndependentBlend, Storage16 = storage16,
             ShaderTarget = DirectVulkanCapabilityPolicy.ShaderEnvironment(s.GuestApi, s.NativeApi, s.PhysicalProfiles[physical].NativeApi), DepthResolveCapability = depthResolveCapability, MultiviewCapability = multiview ? multiviewCapability : default }; }
         catch
         {

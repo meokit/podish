@@ -161,9 +161,13 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     for (unsigned i = 0; i < sizeof(features); ++i)
         featureBytes[i] = 0xff;
     vkGetPhysicalDeviceFeatures(physical, &features);
-    CHECK(features.robustBufferAccess == VK_TRUE);
+    CHECK(features.robustBufferAccess == VK_TRUE && features.independentBlend == VK_TRUE);
     for (unsigned i = sizeof(VkBool32); i < sizeof(features); ++i)
-        CHECK(featureBytes[i] == 0);
+        if (i < offsetof(VkPhysicalDeviceFeatures, independentBlend) ||
+            i >= offsetof(VkPhysicalDeviceFeatures, independentBlend) + sizeof(VkBool32))
+            CHECK(featureBytes[i] == 0);
+    // Keep the old data-plane fixture on the feature-disabled path.
+    features.independentBlend = VK_FALSE;
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
     CHECK(props.deviceName[0] && mp.memoryTypeCount && props.limits.nonCoherentAtomSize);
     if (seed == 0)

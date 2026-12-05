@@ -29,6 +29,7 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     }
     CHECK(maintenanceBits == 8191);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
+    QUERY(vkGetPhysicalDeviceFeatures);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceProperties);
     QUERY(vkGetPhysicalDeviceMemoryProperties);
@@ -60,10 +61,13 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     CHECK(storage16.storageBuffer16BitAccess && !storage16.uniformAndStorageBuffer16BitAccess &&
           !storage16.storagePushConstant16 && !storage16.storageInputOutput16);
     CHECK(dynamicRendering.dynamicRendering == VK_TRUE);
-    CHECK(features.features.robustBufferAccess && !features.features.geometryShader &&
-          !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
+    CHECK(features.features.robustBufferAccess && features.features.independentBlend &&
+          !features.features.geometryShader && !features.features.sparseBinding && sync2.synchronization2 == VK_TRUE &&
           timeline.timelineSemaphore == VK_TRUE && mv.multiview == VK_TRUE && !mv.multiviewGeometryShader &&
           !mv.multiviewTessellationShader);
+    VkPhysicalDeviceFeatures baseFeatures = {0};
+    vkGetPhysicalDeviceFeatures(physical, &baseFeatures);
+    CHECK(baseFeatures.robustBufferAccess && baseFeatures.independentBlend && !baseFeatures.geometryShader);
     VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceDepthStencilResolveProperties ds = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES, .pNext = &id};

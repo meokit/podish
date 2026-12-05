@@ -581,3 +581,27 @@ at mip1 with maxLod=1, proving selection of image mip2. Each case
 checks 288 exact covered pixels (UNORM rounding tolerance for
 interpolation) and 736 untouched background pixels. No image-format,
 memory budget or core-version limit is raised.
+
+### Native independent attachment blending
+
+The reviewed base feature snapshot now includes native independentBlend
+alongside robustBufferAccess. Both the legacy feature pointer and the
+Features2 root use the same validated request policy; only requested,
+actually supported bits enter native VkPhysicalDeviceFeatures, and
+all unrelated bits remain zero. The logical device retains its
+authoritative enabled state. The prior identical normalized
+attachment-state requirement remains when independentBlend is disabled.
+When enabled, each attachment's blend factors/operations/write mask
+is validated independently; dual-source blending and logic operations
+are still excluded.
+
+Actual native driver query reports independentBlend=1. The direct
+Bionic probe requests it using pEnabledFeatures and stock Android
+uses the Features2 root. All three render-scope APIs exercise a
+two-output shader: attachment zero blends black with half its existing
+destination using a constant-color factor, while attachment one
+disables blending and writes red. Both attachments verify all
+1024 pixels including 288 distinct shader/blend results, 16 clear
+rectangle pixels and 720 background pixels. The old feature-disabled
+HAL data-plane path remains in regression. Pure capability tests
+check absent host support, disabled requests and unknown base fields.

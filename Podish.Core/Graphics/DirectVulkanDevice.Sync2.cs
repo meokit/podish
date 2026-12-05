@@ -100,14 +100,15 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private bool ReadGuestFeatureRequest(Session s, FiberTask task, nint physical, GuestExtension enabled,
         ulong baseFeatures, ulong chain, out bool sync2, out bool timeline, out bool multiview,
-        out bool dynamicRendering, out bool explicitGroup, out bool robust, out bool storage16)
+        out bool dynamicRendering, out bool explicitGroup, out DirectVulkanBaseFeatures requestedBase, out bool storage16)
     {
-        sync2 = timeline = multiview = dynamicRendering = explicitGroup = robust = storage16 = false;
+        sync2 = timeline = multiview = dynamicRendering = explicitGroup = storage16 = false;
+        requestedBase = default;
         if (baseFeatures != 0)
         {
             Span<byte> baseBytes = stackalloc byte[220];
             Read(task, baseFeatures, baseBytes);
-            if (!ReadBaseFeatureRequest(s, physical, baseBytes, out robust)) return false;
+            if (!ReadBaseFeatureRequest(s, physical, baseBytes, out requestedBase)) return false;
         }
         Span<byte> header = stackalloc byte[16], root = stackalloc byte[240], node = stackalloc byte[32];
         GuestExtension seen = GuestExtension.None;
@@ -121,7 +122,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             {
                 if (rootSeen || baseFeatures != 0 || (s.InstanceExtensions & GuestExtension.Properties2) == 0) return false;
                 Read(task, chain, root);
-                if (U32(root, 0) != (uint)type || !ReadBaseFeatureRequest(s, physical, root.Slice(16, 220), out robust)) return false;
+                if (U32(root, 0) != (uint)type || !ReadBaseFeatureRequest(s, physical, root.Slice(16, 220), out requestedBase)) return false;
                 rootSeen = true; chain = U64(root, 8); continue;
             }
             if (type == DirectVulkanStruct.DeviceGroupDeviceCreateInfo)

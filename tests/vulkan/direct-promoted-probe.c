@@ -387,6 +387,11 @@ static int run_promoted(void) {
     groupCreate.physicalDeviceCount = 1;
     groupCreate.pPhysicalDevices = &physical;
     features.features.robustBufferAccess = VK_TRUE;
+    features.features.independentBlend = VK_TRUE;
+    // Use the legacy base feature pointer with the same extension chain.
+    // The stock loader fixture exercises the Features2 root instead.
+    groupCreate.pNext = features.pNext;
+    dci.pEnabledFeatures = &features.features;
     storage16.storageBuffer16BitAccess = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     line("PASS: actual singleton native device group enumeration and translated physical wrapper device creation");

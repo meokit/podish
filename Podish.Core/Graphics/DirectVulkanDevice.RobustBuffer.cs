@@ -5,38 +5,32 @@ internal sealed unsafe partial class DirectVulkanDevice
 {
     private sealed partial class Session
     {
-        internal readonly Dictionary<nint, bool> RobustCapabilities = [];
+        internal readonly Dictionary<nint, DirectVulkanBaseFeatures> BaseCapabilities = [];
     }
 
     private sealed partial class Device
     {
-        internal bool RobustBufferAccess;
+        internal bool RobustBufferAccess, IndependentBlend;
     }
 
-    private static bool NativeRobustBufferAccess(Session s, nint physical)
+    private static DirectVulkanBaseFeatures NativeBaseFeatures(Session s, nint physical)
     {
-        if (s.RobustCapabilities.TryGetValue(physical, out bool supported)) return supported;
-        Span<byte> native = stackalloc byte[220];
+        if (s.BaseCapabilities.TryGetValue(physical, out var supported)) return supported;
+        Span<byte> native = stackalloc byte[DirectVulkanBaseFeatures.Size];
         native.Clear();
         fixed (byte* p = native)
             ((delegate* unmanaged<nint, void*, void>)s.Features)(physical, p);
-        supported = U32(native, 0) == 1;
-        s.RobustCapabilities.Add(physical, supported);
+        supported = DirectVulkanBaseFeatures.FromNative(native);
+        s.BaseCapabilities.Add(physical, supported);
         return supported;
     }
 
-    private static void GuestBaseFeatures(Session s, nint physical, Span<byte> features)
-    {
-        features.Clear();
-        Put32(features, 0, NativeRobustBufferAccess(s, physical) ? 1u : 0u);
-    }
+    private static void GuestBaseFeatures(Session s, nint physical, Span<byte> features) =>
+        NativeBaseFeatures(s, physical).Write(features);
 
-    private static bool ReadBaseFeatureRequest(Session s, nint physical, ReadOnlySpan<byte> features, out bool robust)
-    {
-        robust = U32(features, 0) == 1;
-        return U32(features, 0) <= 1 && features[4..].IndexOfAnyExcept((byte)0) < 0 &&
-            (!robust || NativeRobustBufferAccess(s, physical));
-    }
+    private static bool ReadBaseFeatureRequest(Session s, nint physical, ReadOnlySpan<byte> features,
+        out DirectVulkanBaseFeatures requested) =>
+        DirectVulkanBaseFeatures.TryRequest(features, NativeBaseFeatures(s, physical), out requested);
 
     // Robustness is not an ownership grant. For the bounded static shader
     // profile, permit a short descriptor only if the entire declared block is

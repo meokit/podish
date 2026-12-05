@@ -680,13 +680,13 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (U32(att, 0) > 1 || (U32(att, 28) & ~15u) != 0) return InitializationFailed;
             if (U32(att, 0) != 0)
             {
-                // No dual-source blending or independentBlend feature.
+                // No dual-source blending; independentBlend is negotiated separately.
                 if ((d.OptimalFormatFeatures & 0x100u) == 0 || U32(att, 4) > 13 ||
                     U32(att, 8) > 13 || U32(att, 12) > 4 || U32(att, 16) > 13 ||
                     U32(att, 20) > 13 || U32(att, 24) > 4) return FeatureNotPresent;
             }
             else att[4..28].Clear();
-            if (i != 0 && !att.SequenceEqual(blendAtt[..32])) return FeatureNotPresent;
+            if (i != 0 && !d.IndependentBlend && !att.SequenceEqual(blendAtt[..32])) return FeatureNotPresent;
         }
         Span<byte> blendConstants = stackalloc byte[16];
         if ((dynamicMask & DynamicBlendConstants) == 0)

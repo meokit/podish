@@ -3,7 +3,7 @@
 #include "shaders/mrt-spirv.h"
 #include <stdbool.h>
 static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
-                     unsigned count, unsigned mode) {
+                     unsigned count, unsigned mode, bool independent) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetPhysicalDeviceProperties);
     LOAD(vkGetDeviceProcAddr);
@@ -260,6 +260,21 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     VkPipelineColorBlendStateCreateInfo cbi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                                .attachmentCount = count,
                                                .pAttachments = cba};
+    if (independent) {
+        // Attachment zero uses constant-destination blending; attachment
+        // one has blending disabled. Black shader output at zero becomes
+        // half the independently cleared background; one remains red.
+        cba[0].blendEnable = VK_TRUE;
+        cba[0].srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+        cba[0].dstColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+        cba[0].colorBlendOp = VK_BLEND_OP_ADD;
+        cba[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cba[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        cba[0].alphaBlendOp = VK_BLEND_OP_ADD;
+        cbi.blendConstants[0] = cbi.blendConstants[1] = cbi.blendConstants[2] = 0.5f;
+        cbi.blendConstants[3] = 1;
+        drawn[0] = 0xff181008u;
+    }
     VkPipelineDepthStencilStateCreateInfo dsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
                                                  .depthTestEnable = VK_TRUE,
                                                  .depthWriteEnable = VK_TRUE,
@@ -451,7 +466,11 @@ static int mrt_probe(void* loader, VkPhysicalDevice physical, VkDevice device, V
     }
     vkDestroyBuffer(device, buffer, NULL);
     vkFreeMemory(device, memory, NULL);
-    if (count == 2)
+    if (independent)
+        line(mode == 0   ? "PASS: native independentBlend RenderPass, half destination vs unblended red"
+             : mode == 1 ? "PASS: native independentBlend RenderPass2, half destination vs unblended red"
+                         : "PASS: native independentBlend dynamic rendering, half destination vs unblended red");
+    else if (count == 2)
         line(mode == 0   ? "PASS: 2 color attachments RenderPass GPU output/LOAD/CLEAR/clear batch"
              : mode == 1 ? "PASS: 2 color attachments RenderPass2 GPU output/LOAD/CLEAR/clear batch"
                          : "PASS: 2 color attachments dynamic rendering GPU output/LOAD/CLEAR/clear batch");

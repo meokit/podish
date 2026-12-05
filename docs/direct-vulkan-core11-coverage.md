@@ -180,6 +180,7 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 
 All features below are optional unless the pinned registry specifies an unconditional or conditional requirement.
 Inherited mandatory robustBufferAccess is now host-gated, genuinely enabled on request and GPU-tested in the bounded dedicated-buffer shader domain; general dynamic and vertex access remain restricted.
+IndependentBlend is host-gated and enabled only on guest request; distinct native attachment blend states are GPU-tested for all three render scope ABIs.
 SPIR-V 1.1–1.3 validator target and native compute subgroupElect, scalar subgroup builtins and bounded subgroup barriers are GPU/validator-tested; guest target remains SPIR-V 1.0 until core version promotion. Full subgroup basic stage/barrier/builtin and broader shader semantics remain blockers.
 Protected memory and YCbCr are optional; return explicit false and implement legal query/command domains before core promotion.
 
