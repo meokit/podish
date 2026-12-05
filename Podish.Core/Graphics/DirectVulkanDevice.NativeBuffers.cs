@@ -15,9 +15,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static ReadOnlySpan<byte> AndroidNativeBufferName => "VK_ANDROID_native_buffer\0"u8;
     private static ReadOnlySpan<byte> ExternalMemoryHostName => "VK_EXT_external_memory_host\0"u8;
 
-    private sealed class ImportedImage(VirtioGpuNode.DirectPrimeLease lease, ulong memory)
+    private sealed class ImportedImage(SharedGpuPrimeLease lease, ulong memory)
     {
-        internal readonly VirtioGpuNode.DirectPrimeLease Lease = lease;
+        internal readonly SharedGpuPrimeLease Lease = lease;
         internal readonly ulong Memory = memory;
         internal bool Acquired;
         internal ulong Epoch;
@@ -67,7 +67,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, void*, void>)properties)(physical, p);
         }
         ulong alignment = U64(host, 16);
-        if (!IsPowerOfTwo(alignment) || alignment > MaxAllocationBytes ||
+        if (!IsPowerOfTwo(alignment) || alignment > (ulong)Environment.SystemPageSize || alignment > MaxAllocationBytes ||
             U32(props, 16) < Version11 || !NativeBufferFormat(query, physical, TransferDestination | TransferSource))
             return 0;
         return alignment;
@@ -172,8 +172,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong token = Token((uint)s.Token);
         var file = task.Process.Syscalls.PinFD(fd, task);
         if (file == null) return InvalidExternalHandle;
-        VirtioGpuNode.DirectPrimeLease? lease;
-        try { lease = VirtioGpuNode.AcquireDirectPrime(file, size, d.NativeBufferAlignment); }
+        SharedGpuPrimeLease? lease;
+        try { lease = SharedGpuPrime.AcquireDirect(file, size, d.NativeBufferAlignment); }
         finally { file.Close(); }
         if (lease == null) return InvalidExternalHandle;
         ulong native = 0, memory = 0;
@@ -266,7 +266,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (file == null) return InvalidExternalHandle;
             try
             {
-                var ready = VirtioGpuNode.GetFence(file);
+                var ready = VirtualGpuSyncFile.GetFence(file);
                 if (!syscalls.TryFreeMatchingFD(fd, file, task) || ready == null) return InvalidExternalHandle;
                 // Require completed external ownership before submitting. A
                 // future guest HWC signal could deadlock this synchronous gate.
@@ -325,7 +325,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         imported.Acquired = false;
         // Actual native queue completion precedes this already-signaled
         // emulator sync-file; HWC/Wayland may transfer it with SCM_RIGHTS.
-        int fd = VirtioGpuNode.CreateFenceFd(task, null);
+        int fd = VirtualGpuSyncFile.CreateFenceFd(task, null);
         if (fd < 0) return Success; // -1 is a valid release fence after completed GPU work
         try { WriteCount(task, f[5], (uint)fd); }
         catch { task.Process.Syscalls.TryFreeFD(fd, task); throw; }

@@ -9,11 +9,11 @@ namespace Podish.Core.Graphics;
 
 internal sealed partial class VirtioGpuNode
 {
-    private sealed class Resource
+    private sealed class Resource : ILinearGpuBacking
     {
         private readonly Context _owner;
         private int _refs = 1;
-        private volatile Fence? _lastFence;
+        private volatile VirtualGpuFence? _lastFence;
         private int _directProducer;
 
         internal Resource(Context context, uint id, ulong size, int fd, VirglResourceShape? virgl = null, bool standaloneShared = false)
@@ -28,17 +28,20 @@ internal sealed partial class VirtioGpuNode
         }
 
         internal bool StandaloneShared { get; }
-        internal bool TryClaimDirectProducer() => Interlocked.CompareExchange(ref _directProducer, 1, 0) == 0;
-        internal void ReleaseDirectProducer() => Volatile.Write(ref _directProducer, 0);
+        bool ILinearGpuBacking.CanDirectImport => !IsVirgl && StandaloneShared;
+        public LinearPrimeScanoutBuffer CreateScanout(uint width, uint height, uint pitch, uint offset, uint format) =>
+            new VenusScanoutBuffer(width, height, pitch, offset, format, HostFd, HostSize, Release);
+        public bool TryClaimDirectProducer() => Interlocked.CompareExchange(ref _directProducer, 1, 0) == 0;
+        public void ReleaseDirectProducer() => Volatile.Write(ref _directProducer, 0);
         internal uint Id { get; }
-        internal ulong Size { get; }
+        public ulong Size { get; }
         internal ulong MappedSize => (Size + LinuxConstants.PageOffsetMask) & ~(ulong)LinuxConstants.PageOffsetMask;
-        internal int HostFd { get; private set; }
+        public int HostFd { get; private set; }
         internal VirglResourceShape? Virgl { get; }
         internal bool IsVirgl => _owner.IsVirgl;
-        internal ulong HostSize { get; private set; }
-        internal LinuxFile? Backing { get; private set; }
-        internal Fence? LastFence
+        public ulong HostSize { get; private set; }
+        public LinuxFile? Backing { get; private set; }
+        internal VirtualGpuFence? LastFence
         {
             get => _lastFence;
             set => _lastFence = value;
@@ -53,9 +56,9 @@ internal sealed partial class VirtioGpuNode
             var length = _owner.Renderer.GetSharedFdSize(HostFd);
             if (length < 0 || (ulong)length < MappedSize) return false;
             HostSize = (ulong)length;
-            var pointer = BlobMemory.Map(HostFd, (nuint)MappedSize);
+            var pointer = SharedGpuMappedInode.Map(HostFd, (nuint)MappedSize);
             if (pointer == -1) return false;
-            var inode = new BlobMemory(syscalls.MemfdSuperBlock, Id, MappedSize, pointer);
+            var inode = new SharedGpuMappedInode(syscalls.MemfdSuperBlock, (1UL << 34) + Id, MappedSize, pointer);
             Backing = MakeFile(syscalls, inode, "anon_inode:[venus-blob]", FileFlags.O_RDWR);
             if (_owner.IsVirgl)
             {
@@ -65,9 +68,9 @@ internal sealed partial class VirtioGpuNode
             return true;
         }
 
-        internal void Retain() => Interlocked.Increment(ref _refs);
+        public void Retain() => Interlocked.Increment(ref _refs);
 
-        internal void Release()
+        public void Release()
         {
             if (Interlocked.Decrement(ref _refs) != 0) return;
             _owner.Renderer.DestroyResource(_owner, Id);
@@ -75,77 +78,6 @@ internal sealed partial class VirtioGpuNode
             Backing?.Close();
             _owner.Release();
         }
-    }
-
-    /// <summary>Expose the renderer's MAP_SHARED pages directly to the emulated MMU.</summary>
-    private sealed class BlobMemory : MappingBackedInode
-    {
-        private readonly nint _pointer;
-        private int _mapReferences = 1;
-
-        internal BlobMemory(SuperBlock superBlock, uint id, ulong size, nint pointer)
-        {
-            SuperBlock = superBlock;
-            Ino = (1UL << 34) + id;
-            Type = InodeType.File;
-            Mode = 0x180;
-            Size = size;
-            _pointer = pointer;
-            AnonymousInodeLifecycle.Initialize(this, "Venus blob");
-        }
-
-        public override bool SupportsMmap => true;
-        internal override bool PreferHostMappedMappingPage(PageCacheAccessMode accessMode) => true;
-
-        public override bool TryAcquireMappedPageHandle(LinuxFile? file, long pageIndex, long offset,
-            bool writable, out BackingPageHandle handle)
-        {
-            handle = default;
-            if (offset < 0 || (ulong)offset >= Size) return false;
-            Interlocked.Increment(ref _mapReferences);
-            handle = BackingPageHandle.CreateOwned(_pointer + (nint)offset, this, 0);
-            return true;
-        }
-
-        public override unsafe int ReadToHost(FiberTask? task, LinuxFile file, Span<byte> buffer, long offset)
-        {
-            if (offset < 0) return Invalid;
-            if ((ulong)offset >= Size) return 0;
-            var count = (int)Math.Min((ulong)buffer.Length, Size - (ulong)offset);
-            new ReadOnlySpan<byte>((void*)(_pointer + (nint)offset), count).CopyTo(buffer);
-            return count;
-        }
-
-        public override bool TryFlushMappedPage(LinuxFile? file, long pageIndex,
-            PageWritebackMode mode = PageWritebackMode.Durable) => true;
-
-        protected internal override void ReleaseMappedPageHandle(long releaseToken) => ReleaseMap();
-
-        public override void Release(LinuxFile file)
-        {
-            base.Release(file);
-            AnonymousInodeLifecycle.CloseAliasesAndFinalize(this, "Venus blob close");
-        }
-
-        protected override void OnFinalizeDelete()
-        {
-            base.OnFinalizeDelete();
-            ReleaseMap();
-        }
-
-        private void ReleaseMap()
-        {
-            if (Interlocked.Decrement(ref _mapReferences) == 0)
-                Unmap(_pointer, (nuint)Size);
-        }
-
-        internal static nint Map(int fd, nuint length) => Mmap(0, length, 3, 1, fd, 0); // RW, MAP_SHARED
-
-        [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "mmap")]
-        private static extern nint Mmap(nint address, nuint size, int protection, int flags, int fd, long offset);
-
-        [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "munmap")]
-        internal static extern int Unmap(nint address, nuint size);
     }
 
     private static LinuxFile MakeFile(SyscallManager syscalls, Inode inode, string name, FileFlags flags) =>
@@ -204,67 +136,7 @@ internal sealed partial class VirtioGpuNode
         return 0;
     }
 
-    // Only an independent, emulator-created mappable Venus SHM blob is
-    // eligible. Retain the Resource and its Context; no guest mmap address
-    // or arbitrary host fd/pointer may cross this boundary.
-    internal sealed class DirectPrimeLease(nint pointer, ulong size, Action release) : IDisposable
-    {
-        private Action? _release = release;
-        internal nint Pointer { get; } = pointer;
-        internal ulong Size { get; } = size;
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _release, null) is not { } done) return;
-            BlobMemory.Unmap(Pointer, (nuint)Size);
-            done();
-        }
-    }
-
-    internal static DirectPrimeLease? AcquireDirectPrime(LinuxFile file, ulong size, ulong alignment)
-    {
-        if (!OperatingSystem.IsMacOS() || (file.Flags & FileFlags.O_ACCMODE) != FileFlags.O_RDWR ||
-            file.OpenedInode is not PrimeInode { Resource: { IsVirgl: false, StandaloneShared: true, HostFd: >= 0, Backing: not null } resource } ||
-            size == 0 || size != resource.Size || size > resource.HostSize || alignment == 0 ||
-            (alignment & (alignment - 1)) != 0 || size % alignment != 0 ||
-            !resource.TryClaimDirectProducer()) return null;
-        resource.Retain();
-        nint pointer = BlobMemory.Map(resource.HostFd, (nuint)size);
-        bool leased = false;
-        try
-        {
-            if (pointer == -1 || pointer == 0 || (ulong)pointer % alignment != 0) return null;
-            var lease = new DirectPrimeLease(pointer, size, () =>
-            {
-                resource.ReleaseDirectProducer();
-                resource.Release();
-            });
-            leased = true;
-            return lease;
-        }
-        finally
-        {
-            if (!leased)
-            {
-                if (pointer != -1) BlobMemory.Unmap(pointer, (nuint)size);
-                resource.ReleaseDirectProducer();
-                resource.Release();
-            }
-        }
-    }
-
-    internal static bool IsVenusPrimeFile(LinuxFile file) => file.OpenedInode is PrimeInode { Resource.IsVirgl: false };
     internal static bool IsVirglPrimeFile(LinuxFile file) => file.OpenedInode is PrimeInode { Resource.IsVirgl: true };
-
-    internal static VenusScanoutBuffer? GetLinearPrimeBuffer(LinuxFile file, uint width, uint height,
-        uint pitch, uint offset, uint format)
-    {
-        if (file.OpenedInode is not PrimeInode { Resource: { IsVirgl: false, HostFd: >= 0, Backing: not null } resource })
-            return null;
-
-        resource.Retain();
-        return new VenusScanoutBuffer(width, height, pitch, offset, format,
-            resource.HostFd, resource.HostSize, resource.Release);
-    }
 
     internal static VirglScanoutBuffer? GetVirglPrimeBuffer(LinuxFile file, uint width, uint height,
         uint pitch, uint offset, uint format)
@@ -277,7 +149,7 @@ internal sealed partial class VirtioGpuNode
         return new VirglScanoutBuffer(width, height, pitch, format, resource.GetVirglMetalTexture, resource.Release);
     }
 
-    private sealed class PrimeInode : Inode, ITaskWaitSource
+    private sealed class PrimeInode : Inode, ITaskWaitSource, ILinearGpuPrimeFile
     {
         internal PrimeInode(SuperBlock superBlock, Resource resource)
         {
@@ -291,6 +163,7 @@ internal sealed partial class VirtioGpuNode
         }
 
         internal Resource Resource { get; }
+        ILinearGpuBacking? ILinearGpuPrimeFile.LinearBacking => Resource.IsVirgl ? null : Resource;
         public override bool SupportsMmap => true;
 
         public override void Open(LinuxFile file)
@@ -342,11 +215,10 @@ internal sealed partial class VirtioGpuNode
 
             if (U32(data, 0) is 0 or > 3) return Invalid;
             if (request == 0xc0086202) // DMA_BUF_IOCTL_EXPORT_SYNC_FILE
-                return WriteFd(task, arg, data, 4, CreateFenceFd(task, Resource.LastFence));
+                return WriteFd(task, arg, data, 4, VirtualGpuSyncFile.CreateFenceFd(task, Resource.LastFence, legacyVenus: true));
 
             var input = task.Process.Syscalls.GetFD((int)U32(data, 4), task);
-            if (input?.OpenedInode is not FenceInode fenceFile) return Invalid;
-            var acquire = fenceFile.Fence;
+            if (VirtualGpuSyncFile.GetFence(input) is not { } acquire) return Invalid;
             if (acquire.Signaled) return 0;
             if (Resource.LastFence is { Signaled: false } previous && previous != acquire)
             {

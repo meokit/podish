@@ -105,9 +105,9 @@ internal sealed partial class VirtioGpuNode : Inode
                 return Write(cpu, arg, version) ? 0 : Fault;
             }
             if (request == CreateReleaseFence)
-                return CreateGuestReleaseFence(task, arg);
+                return VirtualGpuSyncFile.CreateGuestReleaseFence(task, arg, legacyVenus: true);
             if (request == SignalReleaseFence)
-                return SignalGuestReleaseFence(task, arg);
+                return VirtualGpuSyncFile.SignalGuestReleaseFence(task, arg);
             if ((request & IoctlTypeMask) != DirectIoctlType) return -(int)Errno.ENOTTY;
             request = (request & ~IoctlTypeMask) | DrmIoctlType;
             if (request is Version or VersionAArch64 or Create3D or TransferFromHost or TransferToHost)

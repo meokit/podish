@@ -506,13 +506,13 @@ public sealed partial class WaylandServer
         RegisterScalingGlobals();
         ExplicitSyncEnabled = enableExplicitSync && framePresenter != null;
         GpuBuffersEnabled = enableGpuBuffers && framePresenter is IWaylandGpuFramePresenter;
-        VenusPrimeEnabled = enableVenusPrime && ExplicitSyncEnabled && framePresenter is IWaylandGpuFramePresenter;
+        LinearPrimeEnabled = enableVenusPrime && ExplicitSyncEnabled && framePresenter is IWaylandGpuFramePresenter;
         VirglPrimeEnabled = enableVirglPrime && ExplicitSyncEnabled && framePresenter is IWaylandGpuFramePresenter;
         if (ExplicitSyncEnabled)
             Globals.Add(ZwpLinuxExplicitSynchronizationV1Protocol.InterfaceName,
                 ZwpLinuxExplicitSynchronizationV1Protocol.Version,
                 static (client, id, version) => client.Register(new LinuxExplicitSyncResource(client, id, version)));
-        if (GpuBuffersEnabled || VenusPrimeEnabled || VirglPrimeEnabled)
+        if (GpuBuffersEnabled || LinearPrimeEnabled || VirglPrimeEnabled)
             Globals.Add(ZwpLinuxDmabufV1Protocol.InterfaceName, ZwpLinuxDmabufV1Protocol.Version,
                 static (client, id, version) => client.Register(new LinuxDmabufResource(client, id, version)));
     }
@@ -526,7 +526,7 @@ public sealed partial class WaylandServer
     public WaylandGlobalRegistry Globals { get; }
     internal bool ExplicitSyncEnabled { get; }
     internal bool GpuBuffersEnabled { get; }
-    internal bool VenusPrimeEnabled { get; }
+    internal bool LinearPrimeEnabled { get; }
     internal bool VirglPrimeEnabled { get; }
     internal ILogger? Logger => _logger;
     internal Func<string, WaylandApplicationIcon?>? ResolveApplicationIcon { get; }

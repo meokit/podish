@@ -4,6 +4,10 @@
 #include <poll.h>
 #include <sys/mman.h>
 static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) {
+    CHECK(open("/dev/podish-vulkan", 2) < 0 && open("/dev/dri/renderD129", 2) < 0);
+    int shared = open("/dev/podish-gpu", 2);
+    CHECK(shared >= 0);
+    close(shared);
     void* grallocLib = dlopen("/vendor/lib64/hw/gralloc.podish.so", 2);
     CHECK(grallocLib);
     gralloc_module_t* gralloc = dlsym(grallocLib, "HMI");
