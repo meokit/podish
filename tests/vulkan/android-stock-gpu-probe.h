@@ -651,6 +651,8 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 10, 32) == 0);
     for (unsigned mode = 0; mode < 3; ++mode)
         CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode) == 0);
+    for (unsigned mode = 0; mode < 3; ++mode)
+        CHECK(mrt_probe(loader, physical, device, queue, pool, 4, mode) == 0);
 #endif
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED

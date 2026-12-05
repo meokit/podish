@@ -533,3 +533,11 @@ attachment independently verifies 288 correct shader pixels, 16
 clear-rectangle pixels and 720 background pixels. Token and stock
 SMP loader pass all three scopes. Budgets and per-device object quotas
 remain unchanged.
+
+The second attachment step raises the verified cap from two to four
+for both physical limits. The same real four-output shader fixture
+passes all three render-scope ABIs, with four independent color
+images, a depth/stencil image, mixed LOAD/CLEAR and one four-color
+clear batch. Every attachment checks all 1024 actual GPU pixels.
+This meets the numerical four-output/four-color minimum, not the
+remaining broader mandatory rendering semantics.
