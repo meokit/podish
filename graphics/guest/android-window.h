@@ -11,5 +11,6 @@ int pg_android_window_acquire(struct pg_android_window* window, uint32_t surface
 int pg_android_window_enqueue(struct pg_android_window* window, uint32_t surface);
 int pg_android_window_swap_interval(struct pg_android_window* window, int interval);
 int pg_android_image_fd(const void* native);
+int pg_android_import_linear_image(const void* native);
 
 #endif

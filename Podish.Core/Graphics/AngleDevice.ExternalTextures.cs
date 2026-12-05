@@ -113,13 +113,23 @@ internal sealed unsafe partial class AngleDevice
     private int ExternalTextureParameter(Context context, uint op, GlesArgs a, GuestMemory guest)
     {
         var texture = ExternalTextureOnUnit(context.Managed!, (uint)GetInteger(ActiveTexture));
+        var result = ExternalSamplerParameter(context, op, a, guest, ref texture.Min, ref texture.Mag);
+        if (texture.Sampler != 0 && op is not (GlGetTexParameterfv or GlGetTexParameteriv) &&
+            a[1] is MagFilter or MinFilter)
+            _kms!.SetImageSamplerParameter(texture.Sampler, a[1], a[1] == MinFilter ? texture.Min : texture.Mag);
+        return result;
+    }
+
+    private static int ExternalSamplerParameter(Context context, uint op, GlesArgs a, GuestMemory guest,
+        ref int min, ref int mag)
+    {
         var parameter = a[1];
         if (op is GlGetTexParameterfv or GlGetTexParameteriv)
         {
             int value = parameter switch
             {
-                MinFilter => texture.Min,
-                MagFilter => texture.Mag,
+                MinFilter => min,
+                MagFilter => mag,
                 WrapS or WrapT => ClampToEdge,
                 RequiredTextureUnits => 1, // The managed RGB image uses one texture.
                 _ => -1,
@@ -142,17 +152,16 @@ internal sealed unsafe partial class AngleDevice
         switch (parameter)
         {
             case MinFilter when numeric is Linear or Nearest:
-                texture.Min = (int)numeric;
+                min = (int)numeric;
                 break;
             case MagFilter when numeric is Linear or Nearest:
-                texture.Mag = (int)numeric;
+                mag = (int)numeric;
                 break;
             case WrapS or WrapT when numeric == ClampToEdge:
                 break;
             default:
                 return Flag(context, InvalidEnum);
         }
-        if (texture.Sampler != 0) _kms!.SetImageSamplerParameter(texture.Sampler, parameter, (int)numeric);
         return 0;
     }
 

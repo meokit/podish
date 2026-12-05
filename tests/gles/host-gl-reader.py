@@ -1,6 +1,7 @@
 """Host-only diagnostic: sample shared GPU publications through a real EGL image/optimal GL texture."""
 import ctypes as C
 import mmap
+import os
 import sys
 import tempfile
 
@@ -42,6 +43,9 @@ assert bind("eglChooseConfig", u, ptr, ptr, ptr, i, ptr)(
 android_format = (bind(f"podish_{backend}_linear_android_format", u, ptr, ptr)(display, config) if angle
                   else bind(f"podish_{backend}_linear_android_format", u, ptr)(config))
 assert android_format == 5, android_format
+read_formats = (bind(f"podish_{backend}_linear_read_formats", u, ptr)(display) if angle
+                else bind(f"podish_{backend}_linear_read_formats", u)())
+assert read_formats & ((1 << 1) | (1 << 2) | (1 << 5)) == ((1 << 1) | (1 << 2) | (1 << 5)), hex(read_formats)
 context = bind("eglCreateContext", ptr, ptr, ptr, ptr, ptr)(
     display, config, None, (i * 3)(0x3098, 2, 0x3038))
 surface = bind("eglCreatePbufferSurface", ptr, ptr, ptr, ptr)(
@@ -63,7 +67,9 @@ scissor = gl("glScissor", None, i, i, i, i)
 
 width, height, pitch = 97, 63, 512
 length = (pitch * height + mmap.PAGESIZE - 1) & ~(mmap.PAGESIZE - 1)
-format_ = u(0x34325241)  # alpha-preserving BGRA
+format_ = u(0x34325241)  # actual GPU producer color format
+reader_format = {"BGRA": 0x34325241, "RGBA": 0x34324241, "RGBX": 0x34324258}[
+    os.getenv("PODISH_TEST_READER_FORMAT", "BGRA")]
 import_linear = bind(f"podish_{backend}_import_draw_linear", ptr, ptr, u64)
 destroy = bind(f"podish_{backend}_destroy_draw_linear", i, ptr)
 copy = bind(f"podish_{backend}_copy_draw_linear", i, ptr, u, u, u, ptr)
@@ -137,16 +143,16 @@ with tempfile.TemporaryFile() as backing:
         destroy_image = C.CFUNCTYPE(u, ptr, ptr)(proc(b"eglDestroyImageKHR"))
         if angle:
             reader = bind("podish_angle_import_read_linear", ptr, ptr, ptr, u64, u, u, u, u)(
-                display, address, length, width, height, pitch, format_.value)
+                display, address, length, width, height, pitch, reader_format)
             assert reader
             image = create_image(display, None, 0x34a7, reader, (i * 1)(0x3038))
             assert image, hex(bind("eglGetError", i)())
             gl("glEGLImageTargetTexture2DOES", None, u, ptr)(target, image)
             assert error() == 0
         else:
-            assert b"GL_EXT_texture_format_BGRA8888" in extensions.split()
+            internal = {0x34325241: 0x80e1, 0x34324241: 0x1908, 0x34324258: 0x1907}[reader_format]
             gl("glTexImage2D", None, u, i, i, i, i, i, u, u, ptr)(
-                target, 0, 0x80e1, width, height, 0, 0x80e1, 0x1401, None)
+                target, 0, internal, width, height, 0, internal, 0x1401, None)
             assert error() == 0
             reader = bind("podish_zink_import_read_linear", ptr, ptr, u64)(address, length)
             assert reader
@@ -165,9 +171,17 @@ with tempfile.TemporaryFile() as backing:
         for color, expected in (((1, 0, 0, .5), (255, 0, 0, 128)), ((0, 1, 0, 1), (0,255,0,255))):
             clear_color(*color)
             clear(0x4000)
-            assert copy(producer, width, height, pitch, C.byref(format_)) == 0
+            if reader_format == format_.value:
+                assert copy(producer, width, height, pitch, C.byref(format_)) == 0
+            else:
+                # Format-only diagnostic fixtures. Production RGBA contents
+                # are written by the Vulkan producer, not CPU relay.
+                for y in range(height):
+                    data[y*pitch:y*pitch+width*4] = bytes(expected) * width
+                if reader_format == 0x34324258:
+                    expected = expected[:3] + (255,)
             if not angle:
-                result = refresh(reader, texture.value, width, height, pitch, format_.value)
+                result = refresh(reader, texture.value, width, height, pitch, reader_format)
                 assert result == 0, result
             clear_color(0, 0, 0, 0)
             clear(0x4000)
@@ -194,4 +208,4 @@ if angle:
     assert bind("eglTerminate", u, ptr)(display)
 else:
     bind("podish_zink_shutdown_direct", None)()
-print(f"PASS: {backend} GPU sampling of two publications through one native reader import and GL texture")
+print(f"PASS: {backend} GPU sampling of two publications in format {reader_format:08x} through one native reader import and GL texture")

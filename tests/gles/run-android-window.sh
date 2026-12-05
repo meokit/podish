@@ -28,13 +28,20 @@ touch "$root/vendor/lib64/egl/libGLES_podish_thunks.so"
     "$here/android-window.c" "$repo/android/hwc/wayland.c" \
     "$glue/libGLES_podish_host.so" "$glue/libGLES_podish_thunks.so" -llog -ldl -pthread -o "$root/probe"
 unset PODISH_KOSMICKRISP_LIBRARY
+extra=()
+if [[ ${PODISH_TEST_READER:-0} == 1 ]]; then
+    extra=(-e PODISH_TEST_READER=1)
+    export PODISH_HOST_GL_ANDROID_READER=1
+else
+    unset PODISH_HOST_GL_ANDROID_READER
+fi
 export PODISH_SHARED_GPU=1
 expected=ANGLE
 [[ ${PODISH_HOST_GL_BACKEND:-angle} != zink ]] || expected=zink
 "${DOTNET:-dotnet}" "$cli" run --rm --network private --gles --wayland-server --wayland-desktop-size 160x160 \
     --compositor "$compositor" --log-level debug --log-file "$log" --rootfs "$root" \
-    -e LD_LIBRARY_PATH=/vendor/lib64/egl -e PODISH_EXPECT_RENDERER="$expected" -- /probe
-python3 - "$log" <<'PY'
+    -e LD_LIBRARY_PATH=/vendor/lib64/egl -e PODISH_EXPECT_RENDERER="$expected" "${extra[@]}" -- /probe
+python3 - "$log" "${PODISH_TEST_READER:-0}" "${PODISH_HOST_GL_BACKEND:-angle}" <<'PY'
 import re, sys
 log = open(sys.argv[1]).read()
 assert log.count("Host GL shared GPU transfer ") == 8
@@ -44,5 +51,8 @@ assert sum(map(int, re.findall(r"Host GL retired (\d+) shared GPU slot imports",
 assert "Could not import the GPU buffer" not in log
 assert "Wayland shm to_frame" not in log
 assert "failed to retire" not in log
+if sys.argv[2] == "1":
+    copies = log.count("Host Zink refreshed shared GPU reader publication")
+    assert copies == (8 if sys.argv[3] == "zink" else 0), copies
 print("PASS: compositor GPU consumption, matching cached import retirement and no shm relay")
 PY

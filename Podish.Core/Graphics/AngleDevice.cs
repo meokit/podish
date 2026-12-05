@@ -29,6 +29,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private readonly HostGlLibrary _angle;
     private readonly FramebufferDevice? _fb;
     private readonly bool _linearWayland;
+    private readonly bool _linearReaderEnabled;
     private bool LinearAndroid => _linearWayland && _angle.LinearAndroidFormat == Pgr1Layout.Bgra8888;
     private readonly ILogger _logger;
     private readonly KmsEglOutput? _kms;
@@ -48,6 +49,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         _fb = framebuffer;
         _logger = logger;
         _linearWayland = linearWayland;
+        _linearReaderEnabled = Environment.GetEnvironmentVariable("PODISH_HOST_GL_ANDROID_READER") == "1";
         try
         {
             if (_linearWayland && !_angle.SupportsLinearCopy)
@@ -115,6 +117,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal readonly Dictionary<uint, Surface> Surfaces = [];
         internal readonly Dictionary<FiberTask, Binding> Bindings = [];
         internal readonly Dictionary<uint, KmsEglOutput.TextureBo> Images = [];
+        internal readonly Dictionary<uint, LinearImage> LinearImages = [];
+        internal readonly Dictionary<LinearImageKey, LinearImage> LinearImageCache = [];
         internal Process? Owner;
         internal readonly GuestGraphicsStringCache Strings = new();
         internal uint NextId = 1;
@@ -124,6 +128,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     {
         internal readonly Dictionary<uint, nint> Syncs = [];
         internal readonly Dictionary<uint, BufferMapping> BufferMappings = [];
+        internal LinearReadGroup? LinearRead;
     }
 
     private sealed class Context(nint handle, uint version, ShareGroup shareGroup)
@@ -135,6 +140,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal uint Error;
         internal bool Deleted;
         internal ManagedFramebufferState? Managed;
+        internal LinearReadContext? LinearReader;
+        internal ExternalProgramState? ExternalPrograms => Managed ?? LinearReader?.Group.Programs;
     }
 
     private sealed class Surface(nint handle, int width, int height, uint kind)
@@ -206,7 +213,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                             value = UnsupportedGl(context, op);
                         else
                             value = context.Managed != null && DispatchManagedGl(context, op, args, guest, out var managed)
-                                ? managed : DispatchGl(context, op, args, guest);
+                                ? managed : context.LinearReader != null && DispatchLinearReaderGl(context, op, args, guest, out var read)
+                                ? read : DispatchGl(context, op, args, guest);
                     }
                     catch (GuestTransferException ex) when (ex.Errno != Errno.EFAULT)
                     {
@@ -277,13 +285,14 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                     if (LinearAndroid && guest.Wide && a.Pointer(5) != 0)
                     {
                         presentation |= 2;
+                        if (LinearReader) presentation |= 4;
                         uint format = _angle.LinearAndroidFormat;
                         guest.Write(a.Pointer(5), MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in format)));
                     }
                     guest.Write(a.Pointer(4), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in presentation)));
                 }
                 return (int)Abi;
-            case EglOperation.CreateContext: return CreateContext(session, a[0], a[1] != 0, a[2], a[3]);
+            case EglOperation.CreateContext: return CreateContext(session, a[0], a[1] != 0, a[2], a[3], guest.Wide);
             case EglOperation.DestroyContext: return DeleteContext(session, a[0]);
             case EglOperation.CreateSurface: return a[2] == AndroidWindow ? -0x3004 : CreateSurface(session, (int)a[0], (int)a[1], a[2]);
             case EglOperation.DestroySurface: return DeleteSurface(session, a[0]);
@@ -306,9 +315,17 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             case EglOperation.CreateGbmSurface:
                 return CreateGbmSurface(session, task, (int)a[0], (int)a[1], (int)a[2], a.Pointer(3), guest);
             case EglOperation.ImportImage: return ImportImage(session, task, a);
-            case EglOperation.DestroyImage: return DestroyImage(session, a[0]);
+            case EglOperation.DestroyImage:
+                if (session.LinearImages.Remove(a[0], out var linearImage)) { linearImage.Release(); return 0; }
+                return DestroyImage(session, a[0]);
             case EglOperation.ImageRenderbuffer: return BindImageRenderbuffer(session, task, a[0], a[1]);
-            case EglOperation.ImageTexture: return BindImageTexture(session, task, a[0], a[1]);
+            case EglOperation.ImageTexture:
+                if (session.Bindings.TryGetValue(task, out var imageBinding) &&
+                    session.Contexts[imageBinding.Context] is { LinearReader: not null } readContext)
+                    return Bind(session, imageBinding) ? AttachLinearImage(readContext, session, a[0], a[1]) : 0;
+                return BindImageTexture(session, task, a[0], a[1]);
+            case EglOperation.ImportAndroidBuffer when LinearReader && guest.Wide:
+                return ImportAndroidImage(session, task, a, guest);
             case EglOperation.CreateAndroidWindow when LinearAndroid && guest.Wide:
                 return CreateSurface(session, (int)a[0], (int)a[1], AndroidWindow);
             case EglOperation.BindAndroidBuffer when LinearAndroid && guest.Wide:
@@ -318,7 +335,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         }
     }
 
-    private int CreateContext(Session session, uint share, bool managed, uint version, uint flags)
+    private int CreateContext(Session session, uint share, bool managed, uint version, uint flags, bool wide)
     {
         if (session.Contexts.Count >= MaxObjects) return -0x3003; // EGL_BAD_ALLOC
         if (version == 0) version = 2; // Older guest libraries leave this word zero.
@@ -330,6 +347,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         {
             if (!session.Contexts.TryGetValue(share, out var other) || other.Deleted) return -0x3006;
             if (managed || other.Managed != null) return -0x3009;
+            if (LinearReader && ((other.LinearReader != null) != (wide && version == 2))) return -0x3009;
             shared = other.Handle;
             shareGroup = other.Shared;
         }
@@ -354,8 +372,15 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         var handle = _angle.CreateContext(_angle.Display, Config, shared, attributes);
         if (handle == 0) return AngleError();
         var id = session.NextId++;
-        session.Contexts.Add(id, new Context(handle, version, shareGroup ?? new ShareGroup())
-            { Managed = managed ? new ManagedFramebufferState(_kms!) : null });
+        var context = new Context(handle, version, shareGroup ?? new ShareGroup())
+            { Managed = managed ? new ManagedFramebufferState(_kms!) : null };
+        if (!managed && wide && version == 2 && LinearReader)
+        {
+            var group = context.Shared.LinearRead ??= new LinearReadGroup();
+            context.LinearReader = new LinearReadContext(group);
+            group.Textures.Add(context.LinearReader.Default);
+        }
+        session.Contexts.Add(id, context);
         if (managed) _managedOwner = session;
         return (int)id;
     }
@@ -396,9 +421,15 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     {
         if (session.Contexts.Remove(id, out var ctx))
         {
-            _angle.DestroyContext(_angle.Display, ctx.Handle);
+            bool retired = _angle.DestroyContext(_angle.Display, ctx.Handle) != 0;
             ctx.Managed?.Dispose();
-            if (!session.Contexts.Values.Any(other => ReferenceEquals(ctx.Shared, other.Shared)))
+            bool last = !session.Contexts.Values.Any(other => ReferenceEquals(ctx.Shared, other.Shared));
+            if (ctx.LinearReader != null)
+            {
+                if (!retired) QuarantineReadGroup(ctx.LinearReader.Group);
+                ReleaseReadContext(ctx.LinearReader, last && retired);
+            }
+            if (last)
                 foreach (var mapping in ctx.Shared.BufferMappings.Values)
                     mapping.Release();
         }
@@ -688,6 +719,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             foreach (var image in session.Images.Values)
                 image.Release();
             session.Images.Clear();
+            foreach (var image in session.LinearImages.Values) image.Release();
+            session.LinearImages.Clear();
             foreach (var id in session.Surfaces.Keys.ToArray())
                 FreeSurface(session, id);
             session.Contexts.Clear();

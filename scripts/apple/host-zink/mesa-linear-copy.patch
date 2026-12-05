@@ -1,7 +1,7 @@
 diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
 --- a/src/gallium/drivers/zink/zink_context.c
 +++ b/src/gallium/drivers/zink/zink_context.c
-@@ -5801,3 +5801,329 @@
+@@ -5801,3 +5801,350 @@
     if (emitted)
        VKCTX(CmdEndDebugUtilsLabelEXT)(cmdbuf);
  }
@@ -19,6 +19,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +};
 +
 +uint64_t podish_zink_screen_linear_alignment(struct pipe_screen *pipe);
++uint32_t podish_zink_screen_linear_read_formats(struct pipe_screen *pipe);
 +void *podish_zink_import_linear(struct pipe_context *pipe, void *pointer, uint64_t size);
 +void *podish_zink_import_read_linear_pipe(struct pipe_context *pipe, void *pointer, uint64_t size);
 +int podish_zink_copy_linear_to_texture_pipe(struct pipe_context *pipe, struct pipe_resource *resource,
@@ -63,6 +64,24 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +podish_zink_screen_linear_alignment(struct pipe_screen *pipe)
 +{
 +   return podish_zink_screen_linear_alignment_for(pipe, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
++}
++
++uint32_t
++podish_zink_screen_linear_read_formats(struct pipe_screen *pipe)
++{
++   if (!podish_zink_screen_linear_alignment_for(pipe, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
++      return 0;
++   struct zink_screen *screen = zink_screen(pipe);
++   uint32_t result = 0;
++   const enum pipe_format formats[] = {PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8X8_UNORM,
++                                       PIPE_FORMAT_B8G8R8A8_UNORM};
++   const unsigned hal[] = {1, 2, 5};
++   for (unsigned i = 0; i < 3; ++i) {
++      if (pipe->is_format_supported(pipe, formats[i], PIPE_TEXTURE_2D, 1, 1, PIPE_BIND_SAMPLER_VIEW) &&
++          zink_get_format(screen, formats[i]) == (i == 2 ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM))
++         result |= 1u << hal[i];
++   }
++   return result;
 +}
 +
 +static void *
@@ -294,7 +313,9 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +       dst->aspect != VK_IMAGE_ASPECT_COLOR_BIT)
 +      return -1;
 +   if (!((dst->format == VK_FORMAT_B8G8R8A8_UNORM && format == 0x34325241) ||
-+         (dst->format == VK_FORMAT_R8G8B8A8_UNORM && format == 0x34324241)))
++         (dst->format == VK_FORMAT_R8G8B8A8_UNORM && format == 0x34324241) ||
++         (dst->format == VK_FORMAT_R8G8B8A8_UNORM && format == 0x34324258 &&
++          resource->format == PIPE_FORMAT_R8G8B8X8_UNORM)))
 +      return -2;
 +   bool no_reorder = ctx->no_reorder;
 +   ctx->no_reorder = true;
@@ -405,7 +426,7 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/platform_surfaceless.c
 --- a/src/egl/drivers/dri2/platform_surfaceless.c
 +++ b/src/egl/drivers/dri2/platform_surfaceless.c
-@@ -407,3 +407,34 @@
+@@ -407,3 +407,44 @@
     dri2_display_destroy(disp);
     return _eglError(EGL_NOT_INITIALIZED, err);
  }
@@ -438,5 +459,15 @@ diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/
 +       dri2_image_format_for_pbuffer_config(dri2_egl_display(disp), config) != PIPE_FORMAT_B8G8R8A8_UNORM)
 +      return 0;
 +   return 5; /* HAL_PIXEL_FORMAT_BGRA_8888 */
++}
++
++uint32_t podish_zink_screen_linear_read_formats(struct pipe_screen *pipe);
++uint32_t podish_mesa_linear_read_formats(EGLDisplay dpy);
++uint32_t
++podish_mesa_linear_read_formats(EGLDisplay dpy)
++{
++   struct dri2_egl_display *dri2 = dri2_egl_display((_EGLDisplay *)dpy);
++   return dri2 && dri2->dri_screen_render_gpu
++      ? podish_zink_screen_linear_read_formats(dri2->dri_screen_render_gpu->base.screen) : 0;
 +}
 +#endif

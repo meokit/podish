@@ -11,6 +11,13 @@ internal sealed unsafe partial class AngleDevice
     private sealed record ShaderRewrite(byte[] Source, HashSet<string> Uniforms);
     private readonly record struct SamplerLocation(int Location, bool External);
     private sealed record ExternalProgram(HashSet<uint> UniformIndices, List<SamplerLocation> Samplers);
+    private class ExternalProgramState
+    {
+        internal readonly Dictionary<uint, ShaderRewrite> ShaderRewrites = [];
+        internal readonly Dictionary<uint, HashSet<string>> CompiledExternalUniforms = [];
+        internal readonly Dictionary<uint, ExternalProgram> ExternalPrograms = [];
+        internal readonly HashSet<uint> DeletedExternalPrograms = [];
+    }
 
     private bool IsShader(uint shader) => ((delegate* unmanaged[Cdecl]<uint, byte>)Gl("glIsShader"))(shader) != 0;
 
@@ -18,7 +25,7 @@ internal sealed unsafe partial class AngleDevice
 
     private bool DispatchExternalProgramGl(Context context, uint op, GlesArgs a, GuestMemory guest, out int value)
     {
-        var state = context.Managed!;
+        var state = context.ExternalPrograms!;
         value = 0;
         switch (op)
         {
@@ -72,7 +79,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private void PruneExternalShaders(ManagedFramebufferState state)
+    private void PruneExternalShaders(ExternalProgramState state)
     {
         foreach (var shader in state.ShaderRewrites.Keys.Concat(state.CompiledExternalUniforms.Keys).Distinct().ToArray())
         {
@@ -97,7 +104,7 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private void LinkExternalProgram(ManagedFramebufferState state, uint program)
+    private void LinkExternalProgram(ExternalProgramState state, uint program)
     {
         var getProgram = (delegate* unmanaged[Cdecl]<uint, uint, int*, void>)Gl("glGetProgramiv");
         int linked = 0, attached = 0;
@@ -162,7 +169,7 @@ internal sealed unsafe partial class AngleDevice
         var type = guest.Output(a.Pointer(5), sizeof(uint));
         var capacity = Count(a[2], 1);
         var name = guest.Output(a.Pointer(6), capacity);
-        var external = context.Managed?.ExternalPrograms.GetValueOrDefault(a[0])?.UniformIndices.Contains(a[1]) == true;
+        var external = context.ExternalPrograms?.ExternalPrograms.GetValueOrDefault(a[0])?.UniformIndices.Contains(a[1]) == true;
         var getError = (delegate* unmanaged[Cdecl]<uint>)Gl("glGetError");
         if (external) SaveNativeErrors(context, getError);
         fixed (byte* len = length, sizePtr = size, typePtr = type, namePtr = name)
@@ -180,7 +187,7 @@ internal sealed unsafe partial class AngleDevice
     private bool TryGetExternalUnits(Context context, out HashSet<uint>? units)
     {
         units = null;
-        var state = context.Managed!;
+        var state = context.ExternalPrograms!;
         if (state.ExternalPrograms.Count == 0) return true;
         var program = (uint)GetInteger(CurrentProgram);
         if (!state.ExternalPrograms.TryGetValue(program, out var samplers)) return true;

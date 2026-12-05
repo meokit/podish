@@ -62,6 +62,15 @@ int pg_android_image_fd(const void* native) {
     return buffer->handle->data[PODISH_WEBGPU_BUFFER_FD];
 }
 
+int pg_android_import_linear_image(const void* native) {
+    const struct ANativeWindowBuffer* buffer = native;
+    const native_handle_t* h = buffer ? buffer->handle : NULL;
+    if (!buffer || buffer->common.magic != ANDROID_NATIVE_BUFFER_MAGIC || !h || h->version != sizeof(*h) ||
+        h->numFds != 1 || h->numInts != 8)
+        return -EINVAL;
+    return pg_gl(PG_IMPORT_ANDROID_BUFFER, pg_ptr(h), buffer->width, buffer->height, buffer->stride, buffer->format);
+}
+
 static int wait_acquire(int fd) {
     struct pollfd fence = {.fd = fd, .events = POLLIN};
     int ready;

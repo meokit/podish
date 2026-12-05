@@ -731,3 +731,61 @@ the display path. Both native drivers report no native
 test uses real `GL_TEXTURE_2D`, not a fake external texture extension.
 Guest external-texture lowering, reader epoch wiring, RGBX semantics
 and the stock Android RenderEngine are separate acceptance gates.
+
+### Experimental guest reader integration
+
+Set `PODISH_HOST_GL_ANDROID_READER=1` on the host for the explicit
+reader experiment. It requires the rebuilt native capability entry
+points, the shared presentation profile, and an AArch64 GLES2
+context. The default native producer profile still does not advertise
+image extensions. The reader experiment supports the restricted
+external-image shader lowering already used by the managed GLES bridge;
+it is not a full EGLImage/renderbuffer or external ESSL3 implementation.
+
+The host uses the common `Pgr1Layout.TryParse` against a guest-MMU
+snapshot, resolves a typed shared backing and caches one native
+image per backing/layout in the owning session. Independent public
+EGLImage tokens and texture siblings share this cache. Private
+texture names are not guest bind/attachment targets; the guest-visible
+texture namespace, parameters, shader lookup, and native GL error
+semantics are preserved by C#. EGLImage destruction does not destroy
+live texture siblings. A deleted name retained by another shared context
+keeps the backing alive. Native import teardown requires real retirement;
+a failed native wait quarantines the exact reader and backing.
+
+For each external-image sampling batch, the shared `SnapshotPublished` /
+`TryRead` contract admits the current publication. ANGLE Metal keeps that
+reader through `finishCommandBuffer` (initial conservative synchronous
+draw batch). It never copies the image. Zink refreshes its reusable
+optimal texture only on a new publication, then releases the reader
+after the existing native queue has completed the transfer. Additional
+texture siblings and draws reuse the same optimal storage. RGBA/RGBX/BGRA
+reader formats are checked against actual native capability and exact
+native image format; RGBX uses opaque alpha, not the fourth input byte.
+Host-only RGBA/RGBX format fixtures sample real native pixels; the
+end-to-end guest probe uses GPU-produced BGRA.
+
+Run the slice 5 command with host `PODISH_TEST_READER=1`. The test
+creates actual gralloc buffers, real Bionic EGLImage handles and
+external texture siblings with separate public image tokens; samples
+each actual GPU publication in two shared contexts, destroys image
+tokens before sampling, and destroys a texture name while another
+context still has its sibling bound. Both native drivers pass eight
+GPU publications, sixteen exact pixel samples plus the retained
+shared-context sample, and eight actual HWC Wayland compositions.
+Zink logs exactly eight native image refreshes; ANGLE logs none.
+Targeted shared epoch/PGR1/external shader/Vulkan capability tests:
+37/37.
+
+The first real Android service graph diagnostic using the stock Android
+EGL loader successfully loaded `/vendor/lib64/egl/libGLES_podish_host.so`
+and the embedded thunk, selected `ro.hardware.gralloc=podish`, and
+reached the actual GLES RenderEngine. It did **not** register
+SurfaceFlinger: both actual config queries requested
+`EGL_RECORDABLE_ANDROID=1`, and the fallback rejected the sole BGRA
+visual. The stock service abort is `no suitable EGLConfig found, giving up`.
+We do not claim video recordable support to evade this error. RGBA
+producer support and the real RenderEngine output/image requirements
+remain required before full stock Android acceptance. See private
+diagnostic logs `/tmp/host-gl-stock-boot-dir` and
+`/tmp/host-gl-stock-trace-dir` (directory paths).

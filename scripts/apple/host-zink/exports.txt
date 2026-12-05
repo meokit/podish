@@ -33,3 +33,4 @@ _podish_zink_linear_alignment
 _podish_zink_linear_android_format
 _podish_zink_import_read_linear
 _podish_zink_copy_linear_to_texture
+_podish_zink_linear_read_formats

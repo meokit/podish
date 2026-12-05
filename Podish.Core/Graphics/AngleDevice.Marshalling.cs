@@ -176,6 +176,12 @@ internal sealed unsafe partial class AngleDevice
         "GL_EXT_unpack_subimage\0"u8.ToArray(),
     ];
 
+    private static readonly byte[][] ReaderExtensions = ["GL_OES_EGL_image_external\0"u8.ToArray()];
+    private static byte[][] Extensions(Context context) => context.Managed != null ? ManagedExtensions :
+        context.LinearReader != null ? ReaderExtensions : [];
+    private static ReadOnlySpan<byte> ExtensionString(Context context) => context.Managed != null ? ManagedExtensionString :
+        context.LinearReader != null ? ReaderExtensions[0] : "\0"u8;
+
     private static readonly byte[] ManagedExtensionString = System.Text.Encoding.ASCII.GetBytes(
         string.Join(' ', ManagedExtensions.Select(name => System.Text.Encoding.ASCII.GetString(name[..^1]))) + '\0');
 
@@ -189,7 +195,7 @@ internal sealed unsafe partial class AngleDevice
         {
             0x821B => (int)context.Version, // GL_MAJOR_VERSION
             0x821C => 0, // GL_MINOR_VERSION: the wire exposes only GLES 3.0
-            _ => context.Managed == null ? 0 : ManagedExtensions.Length,
+            _ => Extensions(context).Length,
         };
         T value = T.CreateChecked(typeof(T) == typeof(byte) ? (reported != 0 ? 1 : 0) : reported);
         guest.Write(address, MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in value)));
@@ -256,15 +262,15 @@ internal sealed unsafe partial class AngleDevice
             Span<byte> scratch = stackalloc byte[512];
             if (indexed)
             {
-                if (name != 0x1F03 || context.Managed == null || index >= ManagedExtensions.Length)
+                if (name != 0x1F03 || index >= Extensions(context).Length)
                 {
                     Flag(context, name != 0x1F03 ? InvalidEnum : InvalidValue);
                     return -(int)Errno.EINVAL;
                 }
-                text = ManagedExtensions[index];
+                text = Extensions(context)[index];
             }
             else if (name == 0x1F03)
-                text = context.Managed == null ? "\0"u8 : ManagedExtensionString;
+                text = ExtensionString(context);
             else
             {
                 var pointer = ((delegate* unmanaged[Cdecl]<uint, byte*>)Gl("glGetString"))(name);
@@ -292,7 +298,7 @@ internal sealed unsafe partial class AngleDevice
         }
         if (a[0] == 0x1F03)
         {
-            ReadOnlySpan<byte> extensions = context.Managed == null ? "\0"u8 : ManagedExtensionString;
+            ReadOnlySpan<byte> extensions = ExtensionString(context);
             if (a[2] < extensions.Length) return -(int)Errno.EINVAL;
             guest.Write(a.Pointer(1), extensions);
             return 0;
@@ -309,12 +315,12 @@ internal sealed unsafe partial class AngleDevice
 
     private static int GetStringi(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
-        if (a[0] != 0x1F03 || context.Managed == null || a[1] >= ManagedExtensions.Length)
+        if (a[0] != 0x1F03 || a[1] >= Extensions(context).Length)
         {
             Flag(context, a[0] != 0x1F03 ? InvalidEnum : InvalidValue);
             return -(int)Errno.EINVAL;
         }
-        var text = ManagedExtensions[a[1]];
+        var text = Extensions(context)[a[1]];
         if (a[3] < text.Length) return -(int)Errno.EINVAL;
         guest.Write(a.Pointer(2), text);
         return 0;
@@ -331,7 +337,7 @@ internal sealed unsafe partial class AngleDevice
         else guest.Read(a.Pointer(3), MemoryMarshal.AsBytes(lengths));
         var pins = new GCHandle[count];
         var strings = stackalloc nint[count];
-        var segments = context.Managed == null ? null : new byte[count][];
+        var segments = context.ExternalPrograms == null ? null : new byte[count][];
         var total = 0;
         var sourceLength = 0;
         try
@@ -351,7 +357,7 @@ internal sealed unsafe partial class AngleDevice
                 pins[i] = GCHandle.Alloc(text, GCHandleType.Pinned);
                 strings[i] = pins[i].AddrOfPinnedObject();
             }
-            if (context.Managed is { } state && segments != null && IsShader(a[0]))
+            if (context.ExternalPrograms is { } state && segments != null && IsShader(a[0]))
             {
                 var source = new byte[sourceLength];
                 var offset = 0;

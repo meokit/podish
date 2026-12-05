@@ -129,3 +129,8 @@ int podish_zink_copy_linear_to_texture(void* opaque, uint32_t texture, uint32_t 
         return -1;
     return podish_mesa_copy_linear_to_texture(opaque, texture, width, height, pitch, format);
 }
+
+uint32_t podish_mesa_linear_read_formats(EGLDisplay dpy);
+uint32_t podish_zink_linear_read_formats(void) {
+    return direct_owner && display != EGL_NO_DISPLAY ? podish_mesa_linear_read_formats(display) : 0;
+}

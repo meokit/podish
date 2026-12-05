@@ -456,6 +456,9 @@ const char* eglQueryString(EGLDisplay display, EGLint name) {
         if (android_managed_supported(d))
             return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context "
                    "EGL_KHR_image_base EGL_ANDROID_image_native_buffer EGL_KHR_fence_sync";
+        if (d->platform == PG_PLATFORM_ANDROID && (d->presentation & PG_PRESENT_ANDROID_READER))
+            return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_image_base "
+                   "EGL_ANDROID_image_native_buffer";
 #endif
         if (d->managed_gbm)
             return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context EGL_KHR_image_base "
@@ -1131,13 +1134,15 @@ PODISH_EXPORT EGLImage eglCreateImageKHR(EGLDisplay display, EGLContext ctx, EGL
         return EGL_NO_IMAGE;
 #if defined(PODISH_ANDROID_WINDOW)
     if (d->platform == PG_PLATFORM_ANDROID && target == PG_NATIVE_BUFFER_ANDROID) {
-        if (!android_managed_supported(d))
+        if (!android_managed_supported(d) && !(d->presentation & PG_PRESENT_ANDROID_READER))
             return (fail(EGL_BAD_MATCH), EGL_NO_IMAGE);
         if (ctx || !buffer)
             return (fail(EGL_BAD_PARAMETER), EGL_NO_IMAGE);
         for (const EGLint* a = attrs; a && a[0] != EGL_NONE; a += 2)
             if (a[0] != PG_IMAGE_PRESERVED || (a[1] != EGL_TRUE && a[1] != EGL_FALSE))
                 return (fail(EGL_BAD_ATTRIBUTE), EGL_NO_IMAGE);
+        if (d->presentation & PG_PRESENT_ANDROID_READER)
+            return track_image(d, pg_android_import_linear_image(buffer));
         const int fd = pg_android_image_fd(buffer);
         return fd < 0 ? (fail(EGL_BAD_PARAMETER), EGL_NO_IMAGE) : track_image(d, pg_gl(PG_IMPORT_ANDROID_BUFFER, fd));
     }

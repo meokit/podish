@@ -36,6 +36,7 @@ struct slot {
 static struct slot slots[SLOTS];
 static int next, queued, canceled, refs, format, usage, fail_once, invalid_fd = -1, original_fd;
 static struct ANativeWindowBuffer* acquired;
+static struct slot* last_queued;
 
 static void inc(android_native_base_t* b) {
     (void)b;
@@ -137,6 +138,7 @@ static int queue(struct ANativeWindow* w, struct ANativeWindowBuffer* b, int fen
     close(fence);
     CHECK(s->retire >= 0 && podish_wayland_test_roundtrip());
     ++queued;
+    last_queued = s;
     acquired = NULL;
     // Allow actual compositor presentation rather than coalescing commits.
     usleep(100000);
@@ -151,6 +153,66 @@ static struct ANativeWindow window = {
     .cancelBuffer = cancel,
     .queueBuffer = queue,
 };
+#define TEX_EXTERNAL 0x8d65
+#define TEX_BINDING_EXTERNAL 0x8d67
+#define SAMPLER_EXTERNAL 0x8d66
+static GLuint make_shader(GLenum kind, const char* source) {
+    GLuint shader = glCreateShader(kind);
+    glShaderSource(shader, 1, &source, NULL);
+    glCompileShader(shader);
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetShaderInfoLog(shader, sizeof(log), NULL, log);
+        fprintf(stderr, "%s\n", log);
+    }
+    CHECK(ok);
+    return shader;
+}
+static GLuint consumer_program(void) {
+    const char* vert = "attribute vec2 p; varying vec2 uv; void main(){gl_Position=vec4(p,0.,1.);uv=(p+1.)*.5;}";
+    const char* frag = "#extension GL_OES_EGL_image_external : require\n"
+                       "precision mediump float; varying vec2 uv; uniform samplerExternalOES img;"
+                       "void main(){gl_FragColor=texture2D(img,uv);}";
+    GLuint v = make_shader(GL_VERTEX_SHADER, vert), f = make_shader(GL_FRAGMENT_SHADER, frag);
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glBindAttribLocation(p, 0, "p");
+    glLinkProgram(p);
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    CHECK(linked);
+    GLenum type = 0;
+    GLint n = 0;
+    char name[32];
+    glGetActiveUniform(p, 0, sizeof(name), NULL, &n, &type, name);
+    CHECK(type == SAMPLER_EXTERNAL && n == 1 && !strcmp(name, "img"));
+    glDeleteShader(v);
+    glDeleteShader(f);
+    return p;
+}
+static void sample(GLuint prog, GLuint tex, int red, int bind) {
+    glUseProgram(prog);
+    if (bind)
+        glBindTexture(TEX_EXTERNAL, tex);
+    GLint binding = 0;
+    glGetIntegerv(TEX_BINDING_EXTERNAL, &binding);
+    CHECK((GLuint)binding == tex);
+    glViewport(0, 0, WIDTH, HEIGHT);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    float verts[] = {-1, -1, 3, -1, -1, 3};
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, verts);
+    glEnableVertexAttribArray(0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK(glGetError() == GL_NO_ERROR);
+    unsigned char pixel[4] = {0};
+    glReadPixels(WIDTH / 2, HEIGHT / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    CHECK(glGetError() == GL_NO_ERROR && pixel[0] == (red ? 255 : 0) && pixel[1] == 64 && pixel[2] == 128 &&
+          pixel[3] == 255);
+}
 int main(void) {
     int gpu = open("/dev/podish-gpu", O_RDWR | O_CLOEXEC);
     uint32_t page = 0;
@@ -191,7 +253,12 @@ int main(void) {
     EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     CHECK(d && eglInitialize(d, NULL, NULL));
     const char* ext = eglQueryString(d, EGL_EXTENSIONS);
-    CHECK(ext && !strstr(ext, "EGL_ANDROID_image_native_buffer") && !strstr(ext, "EGL_KHR_no_config_context"));
+    int read = getenv("PODISH_TEST_READER") != NULL;
+    CHECK(ext && !strstr(ext, "EGL_KHR_no_config_context"));
+    if (read)
+        CHECK(strstr(ext, "EGL_ANDROID_image_native_buffer"));
+    else
+        CHECK(!strstr(ext, "EGL_ANDROID_image_native_buffer"));
     EGLConfig config;
     EGLint n, visual;
     const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
@@ -214,13 +281,71 @@ int main(void) {
     const char* renderer = (const char*)glGetString(GL_RENDERER);
     const char* expected = getenv("PODISH_EXPECT_RENDERER");
     CHECK(renderer && expected && strstr(renderer, expected));
+    EGLContext consumer = EGL_NO_CONTEXT, shared_consumer = EGL_NO_CONTEXT;
+    EGLSurface pbuffer = EGL_NO_SURFACE;
+    GLuint prog = 0, textures[SLOTS][2] = {{0}};
+    PFNEGLCREATEIMAGEKHRPROC create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+    PFNEGLDESTROYIMAGEKHRPROC destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+    void (*target_image)(GLenum, void*) = (void (*)(GLenum, void*))eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    if (read) {
+        CHECK(create_image && destroy_image && target_image);
+        consumer = eglCreateContext(d, config, EGL_NO_CONTEXT, ctxattrs);
+        CHECK(consumer);
+        shared_consumer = eglCreateContext(d, config, consumer, ctxattrs);
+        CHECK(shared_consumer);
+        const EGLint pa[] = {EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT, EGL_NONE};
+        pbuffer = eglCreatePbufferSurface(d, config, pa);
+        CHECK(pbuffer);
+        CHECK(eglMakeCurrent(d, pbuffer, pbuffer, consumer));
+        CHECK(strstr((const char*)glGetString(GL_EXTENSIONS), "GL_OES_EGL_image_external"));
+        prog = consumer_program();
+        CHECK(eglMakeCurrent(d, s, s, ctx));
+    }
     for (int i = 0; i < FRAMES; ++i) {
         glViewport(0, 0, WIDTH, HEIGHT);
         glClearColor(i & 1 ? 1.0f : 0.0f, 0.25f, 0.5f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         CHECK(glGetError() == GL_NO_ERROR && eglSwapBuffers(d, s));
+        if (read) {
+            CHECK(eglMakeCurrent(d, pbuffer, pbuffer, consumer));
+            int slot = (int)(last_queued - slots);
+            if (!textures[slot][0]) {
+                glGenTextures(2, textures[slot]);
+                for (int j = 0; j < 2; ++j) {
+                    // Independent public EGLImage tokens for the same
+                    // allocation must still share one native refresh.
+                    EGLImageKHR image = create_image(d, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
+                                                     (EGLClientBuffer)&last_queued->buffer, NULL);
+                    CHECK(image != EGL_NO_IMAGE_KHR);
+                    glBindTexture(TEX_EXTERNAL, textures[slot][j]);
+                    target_image(TEX_EXTERNAL, image);
+                    CHECK(glGetError() == GL_NO_ERROR);
+                    CHECK(destroy_image(d, image));
+                }
+            }
+            sample(prog, textures[slot][0], i & 1, 1);
+            CHECK(eglMakeCurrent(d, pbuffer, pbuffer, shared_consumer));
+            sample(prog, textures[slot][1], i & 1, 1);
+            CHECK(eglMakeCurrent(d, s, s, ctx));
+        }
     }
     CHECK(queued == FRAMES);
+    if (read) {
+        CHECK(eglMakeCurrent(d, pbuffer, pbuffer, consumer));
+        for (int i = 0; i < SLOTS; ++i)
+            glDeleteTextures(2, textures[i]);
+        CHECK(glGetError() == GL_NO_ERROR);
+        // A shared context can retain its binding after the owning name
+        // is deleted from another context. Native pages remain live.
+        CHECK(eglMakeCurrent(d, pbuffer, pbuffer, shared_consumer));
+        sample(prog, textures[last_queued - slots][1], (FRAMES - 1) & 1, 0);
+        glBindTexture(TEX_EXTERNAL, 0);
+        glDeleteProgram(prog);
+        CHECK(glGetError() == GL_NO_ERROR);
+        CHECK(eglMakeCurrent(d, s, s, ctx));
+        CHECK(eglDestroySurface(d, pbuffer) && eglDestroyContext(d, shared_consumer) && eglDestroyContext(d, consumer));
+        puts("PASS: external EGLImage siblings, eight real publications and exact GPU samples");
+    }
     CHECK(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
     CHECK(eglDestroySurface(d, s) && eglDestroyContext(d, ctx) && eglTerminate(d));
     CHECK(!acquired && refs == 0 && canceled == 4);

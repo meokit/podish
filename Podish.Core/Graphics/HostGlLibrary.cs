@@ -74,6 +74,18 @@ internal sealed unsafe class HostGlLibrary
     private readonly delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int> _copyDrawLinear;
     private readonly delegate* unmanaged[Cdecl]<nint, ulong, nint> _importDrawLinear;
     private readonly delegate* unmanaged[Cdecl]<nint, int> _destroyDrawLinear;
+    private readonly delegate* unmanaged[Cdecl]<nint, nint, ulong, uint, uint, uint, uint, nint> _importMetalRead;
+    private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyMetalRead;
+    private readonly delegate* unmanaged[Cdecl]<int> _finishMetalRead;
+    private readonly delegate* unmanaged[Cdecl]<nint, ulong, nint> _importZinkRead;
+    private readonly delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint, uint, int> _copyZinkRead;
+    private readonly delegate* unmanaged[Cdecl]<nint, nint, uint, nint, int*, nint> _createImage;
+    private readonly delegate* unmanaged[Cdecl]<nint, nint, uint> _destroyImage;
+    private readonly delegate* unmanaged[Cdecl]<uint, nint, void> _bindImage;
+    internal readonly uint LinearReadFormats;
+    internal bool SupportsLinearRead => LinearReadFormats != 0 && _createImage != null && _destroyImage != null && _bindImage != null &&
+        (IsZink ? _importZinkRead != null && _copyZinkRead != null :
+         _importMetalRead != null && _destroyMetalRead != null && _finishMetalRead != null);
     // A pathological driver wait failure must not unmap pages still in use
     // by the GPU or unload the driver. Keep them until process exit.
     private readonly List<object> _unretiredImports = [];
@@ -287,6 +299,31 @@ internal sealed unsafe class HostGlLibrary
             if (SupportsLinearCopy && NativeLibrary.TryGetExport(native, prefix + "linear_android_format", out var androidFormat))
                 LinearAndroidFormat = zink ? ((delegate* unmanaged[Cdecl]<nint, uint>)androidFormat)(Config)
                     : ((delegate* unmanaged[Cdecl]<nint, nint, uint>)androidFormat)(Display, Config);
+            if (SupportsLinearCopy)
+            {
+                if (NativeLibrary.TryGetExport(native, prefix + "linear_read_formats", out var readFormats))
+                    LinearReadFormats = zink ? ((delegate* unmanaged[Cdecl]<uint>)readFormats)()
+                        : ((delegate* unmanaged[Cdecl]<nint, uint>)readFormats)(Display);
+                _createImage = (delegate* unmanaged[Cdecl]<nint, nint, uint, nint, int*, nint>)ResolveGl("eglCreateImageKHR");
+                _destroyImage = (delegate* unmanaged[Cdecl]<nint, nint, uint>)ResolveGl("eglDestroyImageKHR");
+                _bindImage = (delegate* unmanaged[Cdecl]<uint, nint, void>)ResolveGl("glEGLImageTargetTexture2DOES");
+                if (zink)
+                {
+                    if (NativeLibrary.TryGetExport(native, prefix + "import_read_linear", out var read))
+                        _importZinkRead = (delegate* unmanaged[Cdecl]<nint, ulong, nint>)read;
+                    if (NativeLibrary.TryGetExport(native, prefix + "copy_linear_to_texture", out var refresh))
+                        _copyZinkRead = (delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint, uint, int>)refresh;
+                }
+                else
+                {
+                    if (NativeLibrary.TryGetExport(native, prefix + "import_read_linear", out var read))
+                        _importMetalRead = (delegate* unmanaged[Cdecl]<nint, nint, ulong, uint, uint, uint, uint, nint>)read;
+                    if (NativeLibrary.TryGetExport(native, prefix + "destroy_read_linear", out var destroy))
+                        _destroyMetalRead = (delegate* unmanaged[Cdecl]<nint, void>)destroy;
+                    if (NativeLibrary.TryGetExport(native, prefix + "finish_read_linear", out var finish))
+                        _finishMetalRead = (delegate* unmanaged[Cdecl]<int>)finish;
+                }
+            }
         }
         catch
         {
@@ -324,6 +361,31 @@ internal sealed unsafe class HostGlLibrary
         format = fourcc;
         return result;
     }
+
+    internal nint ImportLinearReader(nint pointer, LinearPrimeScanoutBuffer buffer) =>
+        IsZink ? _importZinkRead(pointer, buffer.BackingSize) :
+        _importMetalRead(Display, pointer, buffer.BackingSize, buffer.Width, buffer.Height, buffer.Pitch, buffer.PrimeFormat);
+
+    internal bool DestroyLinearReader(nint native)
+    {
+        if (IsZink) return DestroyDrawLinear(native);
+        _destroyMetalRead(native);
+        return true;
+    }
+
+    internal nint CreateLinearImage(nint native, nint context, uint texture)
+    {
+        int none = 0x3038;
+        // Trusted native EGLImage target, never a guest client buffer.
+        return IsZink ? _createImage(Display, context, 0x30b1, (nint)texture, &none) :
+            _createImage(Display, 0, 0x34a7, native, &none);
+    }
+
+    internal bool DestroyLinearImage(nint image) => _destroyImage(Display, image) != 0;
+    internal void BindLinearImage(nint image) => _bindImage(0x0de1, image);
+    internal bool RefreshLinearImage(nint native, uint texture, LinearPrimeScanoutBuffer buffer) =>
+        _copyZinkRead(native, texture, buffer.Width, buffer.Height, buffer.Pitch, buffer.PrimeFormat) == 0;
+    internal bool RetireLinearReadBatch() => _finishMetalRead() == 0;
 
     internal bool BindGlesApi() => !IsZink ||
         ((delegate* unmanaged[Cdecl]<uint, uint>)Egl("eglBindAPI"))(0x30A0) != 0;

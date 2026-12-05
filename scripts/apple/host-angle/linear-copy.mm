@@ -210,6 +210,19 @@ PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, ui
 // Read-only native import. Lifetime is independent from publication reads:
 // the C# owner holds mapped pages until every image sibling and GPU access
 // retires. Merely keeping this texture alive does not reserve a read epoch.
+PODISH_EXPORT uint32_t podish_angle_linear_read_formats(void *nativeDisplay)
+{
+    if (!podish_angle_linear_alignment(nativeDisplay))
+        return 0;
+    auto device = rx::mtl::GetImpl(static_cast<egl::Display *>(nativeDisplay))->getMetalDevice();
+    uint32_t formats = 0;
+    auto rgba = [device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRGBA8Unorm];
+    auto bgra = [device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
+    if (rgba && 256 % rgba == 0) formats |= (1u << 1) | (1u << 2);
+    if (bgra && 256 % bgra == 0) formats |= 1u << 5;
+    return formats;
+}
+
 PODISH_EXPORT void *podish_angle_import_read_linear(void *nativeDisplay, void *pointer, uint64_t size,
                                                     uint32_t width, uint32_t height,
                                                     uint32_t pitch, uint32_t format)
@@ -225,8 +238,8 @@ PODISH_EXPORT void *podish_angle_import_read_linear(void *nativeDisplay, void *p
         switch (format)
         {
             case 0x34325241: pixelFormat = MTLPixelFormatBGRA8Unorm; break;
-            case 0x34324241: pixelFormat = MTLPixelFormatRGBA8Unorm; break;
-            default: return nullptr; // Do not reinterpret RGBX alpha.
+            case 0x34324241: case 0x34324258: pixelFormat = MTLPixelFormatRGBA8Unorm; break;
+            default: return nullptr;
         }
         auto device = rx::mtl::GetImpl(static_cast<egl::Display *>(nativeDisplay))->getMetalDevice();
         if (pitch % [device minimumLinearTextureAlignmentForPixelFormat:pixelFormat])
@@ -241,6 +254,9 @@ PODISH_EXPORT void *podish_angle_import_read_linear(void *nativeDisplay, void *p
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat width:width height:height mipmapped:NO];
         descriptor.storageMode = MTLStorageModeShared;
         descriptor.usage = MTLTextureUsageShaderRead;
+        if (format == 0x34324258)
+            descriptor.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                                               MTLTextureSwizzleBlue, MTLTextureSwizzleOne);
         id<MTLTexture> texture = [buffer.get() newTextureWithDescriptor:descriptor offset:0 bytesPerRow:pitch];
         if (!texture)
             return nullptr;
@@ -253,4 +269,15 @@ PODISH_EXPORT void *podish_angle_import_read_linear(void *nativeDisplay, void *p
 PODISH_EXPORT void podish_angle_destroy_read_linear(void *texture)
 {
     [(__bridge id<MTLTexture>)texture release];
+}
+
+// Actual queue retirement of an alias-sampling batch. A lost context or
+// failed native wait cannot authorize release of the shared reader epoch.
+PODISH_EXPORT int podish_angle_finish_read_linear()
+{
+    auto *context = currentMetal();
+    if (!context)
+        return -1;
+    auto *metal = rx::mtl::GetImpl(context);
+    return metal->finishCommandBuffer() == angle::Result::Continue && !context->isContextLost() ? 0 : -1;
 }

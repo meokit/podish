@@ -14,7 +14,7 @@ internal sealed unsafe partial class AngleDevice
     private readonly record struct ImageAttachment(uint Type, uint Name, KmsEglOutput.TextureBo Buffer,
         ImageTexture? Texture = null);
 
-    private sealed class ManagedFramebufferState(KmsEglOutput output) : IDisposable
+    private sealed class ManagedFramebufferState(KmsEglOutput output) : ExternalProgramState, IDisposable
     {
         internal readonly Dictionary<uint, KmsEglOutput.TextureBo> Renderbuffers = [];
         internal readonly Dictionary<uint, ImageAttachment> Framebuffers = [];
@@ -25,10 +25,6 @@ internal sealed unsafe partial class AngleDevice
         internal readonly Dictionary<uint, uint> ExternalTextureUnits = [];
         internal readonly ExternalTexture DefaultExternalTexture = new();
         internal uint EmptyExternalTexture;
-        internal readonly Dictionary<uint, ShaderRewrite> ShaderRewrites = [];
-        internal readonly Dictionary<uint, HashSet<string>> CompiledExternalUniforms = [];
-        internal readonly Dictionary<uint, ExternalProgram> ExternalPrograms = [];
-        internal readonly HashSet<uint> DeletedExternalPrograms = [];
 
         public void Dispose()
         {
