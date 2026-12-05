@@ -1044,7 +1044,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
         private bool Scalar(uint id) => _types[id].Kind is Op.TypeBool or Op.TypeInt or Op.TypeFloat;
         private bool Float32(uint id) => _types[id].Kind == Op.TypeFloat && _types[id].A == 32;
-        private uint FloatVertexComponents(uint id) => _types[id].Kind == Op.TypeVector &&
+        private uint FloatVertexComponents(uint id) => Float32(id) ? 1u : _types[id].Kind == Op.TypeVector &&
             _types[id].B is >= 2 and <= 4 && Float32(_types[id].A) ? _types[id].B : 0;
         private uint FloatInterfaceComponents(uint id) => Float32(id) ? 1u : FloatVertexComponents(id);
         private bool Float2(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 2 && Float32(_types[id].A);

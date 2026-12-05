@@ -14,6 +14,7 @@ internal static class DirectVulkanVertexFormats
         new(109, 4, 16, 4), // VK_FORMAT_R32G32B32A32_SFLOAT
         new(37, 4, 4, 1),   // VK_FORMAT_R8G8B8A8_UNORM
         new(38, 4, 4, 1),   // VK_FORMAT_R8G8B8A8_SNORM
+        new(9, 1, 1, 1),    // VK_FORMAT_R8_UNORM
         new(77, 2, 4, 2),   // VK_FORMAT_R16G16_UNORM
     ];
     internal static ReadOnlySpan<DirectVulkanVertexFormat> All => Formats;

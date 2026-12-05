@@ -116,8 +116,8 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
           properties.properties.limits.maxBoundDescriptorSets == 4 &&
           properties.properties.limits.maxVertexInputAttributes == 16 &&
           properties.properties.limits.maxVertexInputBindings == 16 &&
-          properties.properties.limits.maxVertexInputAttributeOffset == 248 &&
-          properties.properties.limits.maxVertexInputBindingStride == 256 &&
+          properties.properties.limits.maxVertexInputAttributeOffset == 2047 &&
+          properties.properties.limits.maxVertexInputBindingStride == 2048 &&
           properties.properties.limits.maxDrawIndexedIndexValue == 1023 &&
           properties.properties.limits.maxVertexOutputComponents == 16 &&
           properties.properties.limits.maxFragmentInputComponents == 16 &&

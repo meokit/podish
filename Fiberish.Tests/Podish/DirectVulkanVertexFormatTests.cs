@@ -6,6 +6,7 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanVertexFormatTests
 {
     [Theory]
+    [InlineData(9u, 1u, 1u, 1u)]
     [InlineData(103u, 2u, 8u, 4u)]
     [InlineData(106u, 3u, 12u, 4u)]
     [InlineData(109u, 4u, 16u, 4u)]

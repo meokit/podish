@@ -116,7 +116,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int storageSample = viewportMode == vertexResourceBase + 10 || viewportMode == vertexResourceBase + 11;
     const int storageSync2 = viewportMode == vertexResourceBase + 11;
     const int wideVertex = viewportMode == vertexResourceBase + 12;
-    const int sparseVertex = viewportMode == vertexResourceBase + 13;
+    const int wideStride = viewportMode == vertexResourceBase + 14;
+    const int sparseVertex = viewportMode == vertexResourceBase + 13 || wideStride;
     const int wideMesh = wideVertex || sparseVertex;
     // Column-major matrix: rotate 90 degrees, scale by .5, translate.
     const float matrixTransform[16] = {0, -.5f, 0, 0, .5f, 0, 0, 0, 0, 0, 1, 0, .25f, -.125f, 0, 1};
@@ -1128,6 +1129,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(physical, &props);
             CHECK(props.limits.maxVertexInputAttributes >= 16 && props.limits.maxVertexInputBindings >= 16);
+            if (wideStride)
+                CHECK(props.limits.maxVertexInputAttributeOffset >= 2047 &&
+                      props.limits.maxVertexInputBindingStride >= 2048);
             for (unsigned i = 0; i < attrCount; i++) {
                 unsigned binding = sparseVertex && i == 1 ? 15 : i;
                 meshBindings[i] = (VkVertexInputBindingDescription){binding, 32, VK_VERTEX_INPUT_RATE_VERTEX};
@@ -1135,6 +1139,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     binding, binding,
                     i == 0 || (wideVertex && i == 1) ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT, 4};
                 meshOffsets[binding] = 16;
+                if (wideStride) {
+                    meshBindings[i].stride = 2048;
+                    meshAttrs[i].offset = i == 0 ? 2040 : 2047;
+                    if (i != 0)
+                        meshAttrs[i].format = VK_FORMAT_R8_UNORM;
+                }
             }
         }
         for (unsigned i = 0; i < attrCount; i++) {
@@ -1148,8 +1158,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             unsigned binding = index ? 0 : meshBindings[i % bindingCount].binding + i / bindingCount;
             VkBuffer* buffer = index ? &meshIndex : &meshBuffers[binding];
             VkDeviceMemory* allocation = index ? &meshIndexMemory : &meshMemory[binding];
+            VkDeviceSize streamBytes = wideStride && !index                             ? 16 + 6 * 2048
+                                       : drawCount == 4 || (restart && !smallPrimitive) ? 512
+                                                                                        : 256;
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                     .size = drawCount == 4 || (restart && !smallPrimitive) ? 512 : 256,
+                                     .size = streamBytes,
+                                     // Each wide-stride allocation includes exactly six elements.
                                      .usage =
                                          index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
             CHECK(vkCreateBuffer(device, &bi, NULL, buffer) == VK_SUCCESS);
@@ -1166,7 +1180,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             CHECK(vkBindBufferMemory(device, *buffer, *allocation, 0) == VK_SUCCESS);
             void* data;
             CHECK(vkMapMemory(device, *allocation, 0, VK_WHOLE_SIZE, 0, &data) == VK_SUCCESS);
-            memset(data, 0, drawCount == 4 || (restart && !smallPrimitive) ? 512 : 256);
+            memset(data, 0, streamBytes);
             if (index) {
                 uint16_t* ix = (uint16_t*)((uint8_t*)data + meshIndexOffset);
                 ix[1] = 5;
@@ -1274,7 +1288,13 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             for (unsigned i = 0; i < 4; i++) {
                 float u = i & 1, v = i >> 1;
                 float uv[2] = {u, v};
-                memcpy((uint8_t*)meshMaps[0] + meshOffsets[0] + (2 + i) * 32 + 4, quad[i], 8);
+                memcpy((uint8_t*)meshMaps[0] + meshOffsets[0] + (2 + i) * meshBindings[0].stride + meshAttrs[0].offset,
+                       quad[i], 8);
+                if (wideStride) {
+                    uint8_t a = 32 + 64 * (i & 1) + 32 * (i >> 1);
+                    *((uint8_t*)meshMaps[15] + meshOffsets[15] + (2 + i) * 2048 + 2047) = a;
+                    continue;
+                }
                 for (unsigned j = 1; j < attrCount; j++) {
                     unsigned binding = meshAttrs[j].binding;
                     float a[4] = {(binding + 1) / 256.0f + u / 32, (16 - binding) / 256.0f + v / 16,
@@ -1389,8 +1409,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                             : mesh  ? multi_vertex_vert
                                                     : triangle_vert};
     if (wideMesh) {
-        sm.pCode = wideVertex ? wide_vertex_vert : sparse_vertex_vert;
-        sm.codeSize = wideVertex ? sizeof(wide_vertex_vert) : sizeof(sparse_vertex_vert);
+        sm.pCode = wideVertex ? wide_vertex_vert : wideStride ? wide_stride_vert : sparse_vertex_vert;
+        sm.codeSize = wideVertex   ? sizeof(wide_vertex_vert)
+                      : wideStride ? sizeof(wide_stride_vert)
+                                   : sizeof(sparse_vertex_vert);
     }
     if (packed) {
         sm.codeSize = sizeof(packed_mesh_vert);
@@ -1643,6 +1665,19 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         meshBindings[count - 1].binding = 16;
         CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
         meshBindings[count - 1].binding = saved.binding;
+        if (wideStride) {
+            meshAttrs[1].offset = 2048;
+            CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
+            meshAttrs[1].offset = 2047;
+            meshAttrs[0].offset = 2039;
+            CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
+            meshAttrs[0].offset = 2040;
+            meshBindings[1].stride = 2049;
+            CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
+            meshBindings[1].stride = 2047;
+            CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
+            meshBindings[1].stride = 2048;
+        }
     }
     if (packed) {
         VkVertexInputAttributeDescription original = meshAttrs[2];
@@ -2067,6 +2102,13 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                             color[2] += weight * ((j % 5 + 1) / 128.0f);
                             color[3] += weight * ((j % 7 + 1) / 128.0f);
                         }
+                        if (wideStride) {
+                            float a = (32 + 64 * u + 32 * v) / 255;
+                            color[0] = a;
+                            color[1] = .25f + .5f * a;
+                            color[2] = .5f;
+                            color[3] = 1;
+                        }
                         for (unsigned ch = 0; ch < 4; ch++) {
                             float error =
                                 (float)((pixel >> (ch * 8)) & 255) - color[ch] * ((texels[quadrant] >> (ch * 8)) & 255);
@@ -2323,6 +2365,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (wideMesh)
         line(wideVertex
                  ? "PASS: native 16 attributes/16 distinct bound streams + index, texture and 576 interpolated pixels"
+             : wideStride
+                 ? "PASS: native R8_UNORM at offset2047 / stride2048 and SFLOAT offset2040, 576 textured pixels"
                  : "PASS: native sparse attribute location15/binding15, texture and 576 interpolated pixels");
     else if (varying)
         line(uvTexture ? "PASS: actual indexed quad mesh, interpolated mirrored UV samples 4x144 texture pixels"

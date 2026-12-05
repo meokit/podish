@@ -214,8 +214,8 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxComputeWorkGroupInvocations | 128 | 1024 | 128 | PASS | ComputeDomain / native 16x8 workgroup; other shapes remain restricted |
 | limits.maxVertexInputAttributes | 16 | 32 | 16 | PASS | typed float vector inputs, native SFLOAT/normalized fetch |
 | limits.maxVertexInputBindings | 16 | 32 | 16 | PASS | per-binding vertex/instance owner and range validation |
-| limits.maxVertexInputAttributeOffset | 2047 | 2047 | 248 | BLOCKER | bounded aligned native attribute offset |
-| limits.maxVertexInputBindingStride | 2048 | 2048 | 256 | BLOCKER | bounded vertex/instance binding stride |
+| limits.maxVertexInputAttributeOffset | 2047 | 2047 | 2047 | PASS | bounded aligned native attribute offset |
+| limits.maxVertexInputBindingStride | 2048 | 2048 | 2048 | PASS | bounded vertex/instance binding stride |
 | limits.maxVertexOutputComponents | 64 | 128 | 16 | BLOCKER | native smooth/flat/noperspective float varying interface |
 | limits.maxFragmentInputComponents | 64 | 128 | 16 | BLOCKER | native smooth/flat/noperspective float varying interface |
 | limits.maxDrawIndexedIndexValue | 16777215 | 4294967295 | 1023 | BLOCKER | validated coherent index snapshot and per-stream range |
@@ -267,8 +267,8 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxDescriptorSetInputAttachments | 1048576 | UNVERIFIED: native value is not evidence of guest support |
 | maxVertexInputAttributes | 32 | minimum 16, implemented cap 16 |
 | maxVertexInputBindings | 32 | minimum 16, implemented cap 16 |
-| maxVertexInputAttributeOffset | 2047 | minimum 2047, implemented cap 248 |
-| maxVertexInputBindingStride | 2048 | minimum 2048, implemented cap 256 |
+| maxVertexInputAttributeOffset | 2047 | minimum 2047, implemented cap 2047 |
+| maxVertexInputBindingStride | 2048 | minimum 2048, implemented cap 2048 |
 | maxVertexOutputComponents | 128 | minimum 64, implemented cap 16 |
 | maxTessellationGenerationLevel | 64 | UNVERIFIED: native value is not evidence of guest support |
 | maxTessellationPatchSize | 32 | UNVERIFIED: native value is not evidence of guest support |
