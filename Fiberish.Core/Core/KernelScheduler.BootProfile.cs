@@ -15,6 +15,10 @@ public partial class KernelScheduler
         private long _slices;
         private readonly Dictionary<(int Pid, string Name), long> _byProcess = new();
         private readonly Dictionary<int, DispatchStats> _dispatch = new();
+        private readonly Dictionary<int, DispatchStats> _probeDispatch = new();
+        private bool _probeSeen;
+        private long _probeLast;
+        private int _probeReports;
 
         private struct DispatchStats
         {
@@ -25,8 +29,9 @@ public partial class KernelScheduler
 
         public void RecordIdle(long start) => _idle += Stopwatch.GetTimestamp() - start;
 
-        public void RecordSlice(Process process, long start, long readySince)
+        public void RecordSlice(FiberTask task, long start, long readySince)
         {
+            var process = task.Process;
             var delta = Stopwatch.GetTimestamp() - start;
             _slices += delta;
             var key = (process.TGID, process.Comm);
@@ -42,11 +47,52 @@ public partial class KernelScheduler
                 stats.MaxReadyTicks = Math.Max(stats.MaxReadyTicks, ready);
             }
             _dispatch[process.TGID] = stats;
+            if (task.IsBootProfileEglProbe && _probeReports < 120)
+            {
+                _probeSeen = true;
+                var thread = _probeDispatch.GetValueOrDefault(task.TID);
+                thread.Slices++;
+                thread.SliceTicks += delta;
+                thread.MaxSliceTicks = Math.Max(thread.MaxSliceTicks, delta);
+                if (readySince > 0 && readySince <= start)
+                {
+                    var ready = start - readySince;
+                    thread.ReadyTicks += ready;
+                    thread.MaxReadyTicks = Math.Max(thread.MaxReadyTicks, ready);
+                }
+                _probeDispatch[task.TID] = thread;
+            }
+        }
+
+        private void ReportProbe(KernelScheduler kernel, long now)
+        {
+            if (!_probeSeen || _probeReports >= 120 || Ms(now - _probeLast) < 500) return;
+            var tasks = kernel._tasks.Values.Where(t => t.IsBootProfileEglProbe && !t.Exited).ToArray();
+            if (tasks.Length == 0)
+            {
+                _probeSeen = false;
+                _probeDispatch.Clear();
+                return;
+            }
+            foreach (var t in tasks)
+            {
+                var stats = _probeDispatch.GetValueOrDefault(t.TID);
+                Logger.LogWarning("[egl probe thread] pid={Pid} tid={Tid} name={Name} state={State}/{Mode} syscall={Syscall} pc={Pc} lr={Lr} wait={Wait} slices={Slices} slice_ms={Slice:F1} ready_ms={Ready:F1} max_ready_ms={MaxReady:F1}",
+                    t.PID, t.TID, t.BootProfileThreadName ?? "-", t.Status, t.ExecutionMode,
+                    t.ExecutionMode == TaskExecutionMode.WaitingAsyncSyscall ? t.SyscallNr : 0,
+                    t.BootProfileLocation(t.CPU.InstructionPointer),
+                    t.CPU.IsAArch64 ? t.BootProfileLocation(t.CPU.ReadArmRegister(30)) : "-",
+                    t.BootProfileProbeWaitDescription, stats.Slices, Ms(stats.SliceTicks), Ms(stats.ReadyTicks), Ms(stats.MaxReadyTicks));
+            }
+            _probeDispatch.Clear();
+            _probeLast = now;
+            _probeReports++;
         }
 
         public void ReportIfDue(KernelScheduler kernel)
         {
             var now = Stopwatch.GetTimestamp();
+            ReportProbe(kernel, now);
             if (Ms(now - _last) < 20000) return;
             var processes = string.Join(",", _byProcess.OrderByDescending(p => p.Value).Take(12)
                 .Select(p => $"{p.Key.Pid}:{p.Key.Name}={Ms(p.Value):F0}"));
@@ -105,6 +151,40 @@ public partial class FiberTask
 {
     internal Func<string>? BootProfileBinderWait { get; set; }
     internal long BootProfileReadySince { get; set; }
+    internal string? BootProfileThreadName { get; set; }
+    internal bool IsBootProfileEglProbe => Process.ExecutablePathRaw.AsSpan().EndsWith("/podish-egl-fence-probe"u8);
+    private (long Start, string Detail)? _bootProfileProbeWait;
+    private int _bootProfileProbeEvents;
+    internal string BootProfileProbeWaitDescription => _bootProfileProbeWait is { } w ?
+        $"{w.Detail} age_ms={Stopwatch.GetElapsedTime(w.Start).TotalMilliseconds:F1}" : "-";
+    internal string BootProfileLocation(ulong pc)
+    {
+        var area = Process.Mem.FindVmArea(pc);
+        return area == null ? $"0x{pc:x}" :
+            $"{area.File?.GetBestEffortPath() ?? area.Name}+0x{pc - area.Start + (ulong)area.Offset:x}";
+    }
+    internal void BeginBootProfileProbeWait(FutexKey key, uint mask, int? timeout, string op, uint expected)
+    {
+        var detail = $"op={op} key={key.Kind}:{key.PageValue:x}:{key.OffsetWithinPage} mask={mask:x} timeout_ms={timeout?.ToString() ?? "infinite"} expected={expected:x}";
+        _bootProfileProbeWait = (Stopwatch.GetTimestamp(), detail);
+        if (_bootProfileProbeEvents++ < 256)
+            Logger.LogWarning("[egl probe futex begin] pid={Pid} tid={Tid} {Detail}", PID, TID, detail);
+    }
+    internal void BootProfileProbeWake(FutexKey key, uint mask, int count, int woken)
+    {
+        if (_bootProfileProbeEvents++ < 256)
+            Logger.LogWarning("[egl probe futex wake] pid={Pid} tid={Tid} key={Kind}:{Page:x}:{Offset} mask={Mask:x} requested={Count} woken={Woken}",
+                PID, TID, key.Kind, key.PageValue, key.OffsetWithinPage, mask, count, woken);
+    }
+    private void FinishBootProfileProbeWait(long result, Exception? error)
+    {
+        var wait = _bootProfileProbeWait;
+        _bootProfileProbeWait = null;
+        if (wait is not { } w || error != null) return;
+        var elapsed = Stopwatch.GetElapsedTime(w.Start).TotalMilliseconds;
+        if (_bootProfileProbeEvents++ < 256 || elapsed >= 500)
+            Logger.LogWarning("[egl probe futex end] pid={Pid} tid={Tid} {Detail} elapsed_ms={Elapsed:F1} result={Result}", PID, TID, w.Detail, elapsed, result);
+    }
 
     private (long Start, int Timeout, string Detail)? _bootProfileGraphicsWait;
 

@@ -61,7 +61,7 @@ public partial class SyscallManager
             if (!TryResolveFutexKey(engine, uaddr, !isPrivate, out var wakeKey, out var error))
                 return new ValueTask<int>(error);
 
-            return new ValueTask<int>(Futex.Wake(wakeKey, count));
+            return new ValueTask<int>(TraceProbeFutexWake(engine, wakeKey, count, LinuxConstants.FUTEX_BITSET_MATCH_ANY));
         }
 
         if (opCode == LinuxConstants.FUTEX_WAIT_BITSET)
@@ -94,7 +94,7 @@ public partial class SyscallManager
             if (!TryResolveFutexKey(engine, uaddr, !isPrivate, out var wakeKey, out var error))
                 return new ValueTask<int>(error);
 
-            return new ValueTask<int>(Futex.Wake(wakeKey, count, a6));
+            return new ValueTask<int>(TraceProbeFutexWake(engine, wakeKey, count, a6));
         }
 
         if (opCode == LinuxConstants.FUTEX_WAIT_REQUEUE_PI)
@@ -250,6 +250,16 @@ public partial class SyscallManager
         return new ValueTask<int>(-(int)Errno.ENOSYS);
     }
 
+    private int TraceProbeFutexWake(Engine engine, FutexKey key, int count, uint mask)
+    {
+        var woken = Futex.Wake(key, count, mask);
+#if PODISH_BOOT_PROFILE
+        if (engine.Owner is FiberTask task && task.IsBootProfileEglProbe)
+            task.BootProfileProbeWake(key, mask, count, woken);
+#endif
+        return woken;
+    }
+
     private ValueTask<int> FutexWait(Engine engine, ulong uaddr, uint expectedValue, int? timeoutMs,
         bool isPrivate,
         uint bitsetMask, string opName)
@@ -293,6 +303,8 @@ public partial class SyscallManager
             result = AwaitFutexWait(task, waitKey, waiter, registration, timeoutMs, opName, uaddr, expectedValue,
                 bitsetMask, isPrivate);
 #if PODISH_BOOT_PROFILE
+        if (!result.IsCompleted && task.IsBootProfileEglProbe)
+            task.BeginBootProfileProbeWait(waitKey, bitsetMask, timeoutMs, opName, expectedValue);
         if (!result.IsCompleted && timeoutMs is >= 500 && task.IsBootProfileGraphicsTask)
             task.BeginBootProfileGraphicsWait(timeoutMs.Value,
                 $"futex={opName} key={waitKey.Kind}:{waitKey.PageValue:x}:{waitKey.OffsetWithinPage} uaddr=0x{uaddr:x}");

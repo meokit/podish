@@ -1161,7 +1161,7 @@ public partial class KernelScheduler : IDisposable
 #endif
                         task.RunSlice(instructionLimit);
 #if PODISH_BOOT_PROFILE
-                        bootProfile.RecordSlice(process, sliceStart, readySince);
+                        bootProfile.RecordSlice(task, sliceStart, readySince);
 #endif
                     }
                     finally

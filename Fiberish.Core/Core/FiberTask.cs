@@ -2863,6 +2863,7 @@ public partial class FiberTask
         PendingWideSyscall = null;
 #if PODISH_BOOT_PROFILE
         FinishBootProfileGraphicsWait(result, error);
+        FinishBootProfileProbeWait(result, error);
 #endif
         try
         {

@@ -81,7 +81,8 @@ service diagnostics `2d553104`. The latter adds snapshots at the same
   name, samples task wait state and normalized syscall number, and reports
   Binder reply target PID/code/queue/looper metadata without IPC payload.
   These are snapshots, not cumulative times spent in each syscall.
-* `PodishBootProfile` is a **build-time opt-in, Browser only**. Production
+* `PodishBootProfile` is a **build-time opt-in** (Browser in these measurements; subsequent EGL
+  diagnostic also enables it on single-vCPU Native). Production
   logging, task dispatch and APIs are unchanged when it is absent. Do not
   enable kmsg forwarding on a public deployment with private user data.
 
