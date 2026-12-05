@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 internal sealed class DirectVulkanMemoryBudget
 {
     internal const ulong DeviceByteCap = 64UL * 1024 * 1024, ContainerByteCap = 256UL * 1024 * 1024;
-    internal const uint InternalAllocationCap = 16, ContainerObjectCap = 1024;
+    internal const uint InternalAllocationCap = 16, ContainerObjectCap = 2080;
     internal enum Kind : byte { Guest, ImportedBacking, OptimalBacking }
     internal enum Result : byte { Success, ByteQuota, ObjectQuota }
 

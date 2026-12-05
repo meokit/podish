@@ -113,4 +113,36 @@ public sealed class DirectVulkanMemoryBudgetTests
         Assert.Equal(0u, budget.Objects);
         Assert.Equal(0UL, budget.Bytes);
     }
+
+    [Fact]
+    public void DefaultContainerObjectQuotaAllowsTwoFullDeviceProfilesAndRemainsBounded()
+    {
+        var profile = DirectVulkanPhysicalProfileTests.Profile();
+        var budget = new DirectVulkanMemoryBudget();
+        var first = budget.CreateDevice(profile);
+        var second = budget.CreateDevice(profile);
+        var third = budget.CreateDevice(profile);
+        var charges = new List<DirectVulkanMemoryBudget.DeviceAccount.Charge>();
+        foreach (var device in new[] { first, second })
+        {
+            for (uint i = 0; i < DirectVulkanMemoryBudget.InternalAllocationCap; i++)
+            {
+                Assert.Equal(Result.Success, device.TryReserve(0, 4096, Kind.ImportedBacking, out var charge));
+                charges.Add(charge);
+            }
+            for (uint i = 0; i < profile.AllocationCount; i++)
+            {
+                Assert.Equal(Result.Success, device.TryReserve(0, 4096, Kind.Guest, out var charge));
+                charges.Add(charge);
+            }
+        }
+        Assert.Equal(DirectVulkanMemoryBudget.ContainerObjectCap, budget.Objects);
+        Assert.Equal(Result.ObjectQuota, third.TryReserve(0, 4096, Kind.Guest, out _));
+        charges[0].Dispose();
+        Assert.Equal(Result.Success, third.TryReserve(0, 4096, Kind.Guest, out var recovered));
+        recovered.Dispose();
+        foreach (var charge in charges) charge.Dispose();
+        Assert.Equal(0u, budget.Objects);
+        Assert.Equal(0UL, budget.Bytes);
+    }
 }

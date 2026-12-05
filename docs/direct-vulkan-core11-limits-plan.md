@@ -749,3 +749,15 @@ reservations before the entire advertised guest count, including
 synthetic lower native counts; separate-device and byte quotas
 remain enforced. The existing in-flight close fixture remains
 bounded at 256 live allocations, independent of the advertised cap.
+
+The next tested count is 1024 separate 16 KiB allocations (16 MiB).
+The container object quota is now 2080, sufficient for two full
+1024-guest/16-backing device profiles while still bounding aggregate
+objects; this is independent of the unchanged byte budgets.
+The synthetic ledger fills both complete profiles, observes the
+aggregate limit on a third, releases one slot and retries. This
+is a policy test, not concurrent native stress. Single-device
+native token and stock SMP runs fill the actual advertised count,
+recycle half, bind and fill/read back first/middle/last, and free
+every allocation. The existing maximum-size and byte-exhaustion
+test still runs separately at its established 64 MiB peak.
