@@ -32,6 +32,26 @@ public sealed class DirectVulkanTextureCopyLayoutTests
         Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(147, 7, 5, 1, offset, row, imageHeight, upload, out _));
     }
 
+    [Theory]
+    [InlineData(147u, 4u, 8u)]
+    [InlineData(148u, 4u, 8u)]
+    [InlineData(149u, 4u, 8u)]
+    [InlineData(150u, 4u, 8u)]
+    [InlineData(151u, 4u, 16u)]
+    [InlineData(152u, 4u, 16u)]
+    public void ReviewedCompressedFormatExactBlockSizes(uint format, uint side, uint bytes)
+    {
+        Assert.True(DirectVulkanTextureCopyLayout.TryLayout(format, out var layout));
+        Assert.Equal((side, side, bytes), (layout.Width, layout.Height, layout.Bytes));
+        Assert.True(layout.Compressed);
+        Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(format, 2 * side - 1, side + 1, 1, bytes,
+            3 * side, 2 * side, true, out var padded));
+        Assert.Equal((ulong)bytes * 5, padded);
+        Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(format, side - 1, 1, 1, bytes, 0, 0, false, out var edge));
+        Assert.Equal((ulong)bytes, edge);
+        Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(format, side - 1, 1, 1, bytes / 2, 0, 0, true, out _));
+    }
+
     [Fact]
     public void OrdinaryFormatsStayTightlyPacked()
     {

@@ -1244,3 +1244,29 @@ swapped mixed-format framebuffer views before native creation. Legacy
 and promoted format queries confirm the new color attachment domain,
 while ETC2 color attachment remains rejected. Token, stock Android SMP
 and four concurrent native 1.1-ceiling HAL lifetimes pass.
+
+### ETC2 RGB, punchthrough alpha and RGBA8 variants
+
+The independent native diagnostic queries each ETC2/EAC format; actual
+KosmicKrisp reports optimal features 0x1d401, single-sample sampled and
+transfer image queries succeed, and compressed attachment queries fail.
+The production format inventory is now an explicit table of format,
+block width/height and bytes rather than a special case for RGB8. The
+same checked footprint, typed ownership, native per-format capability
+lookup, and per-cell definition/layout/retirement are used for all six
+ETC2 RGB, RGB+A1 and RGBA8 UNORM/sRGB formats. Family feature bits remain
+false. In particular the guest still does not implement compressed blit
+source semantics required for the complete textureCompressionETC2
+feature.
+
+The test-only fixture generator uses the published Khronos Data Format
+Specification, chapter 22: constant individual/differential subblocks,
+opaque/nonopaque punchthrough selectors, and EAC alpha blocks with zero
+multiplier. All formats upload padded base mip blocks at nonzero offsets,
+use actual KHR Copy2 for the smaller 3x2 edge mip, and read all five blocks
+back byte-exact (legacy and KHR paths). Native fragment sampling verifies
+all five colors, including transparent alpha=0, varying alpha, and
+intermediate nonlinear sRGB channels (one-byte quantization tolerance).
+Every format checks 288 foreground and 736 background pixels. Token,
+stock SMP and four concurrent 1.1-ceiling HAL lifetimes pass, along with
+the pure block-size/alignment tests.

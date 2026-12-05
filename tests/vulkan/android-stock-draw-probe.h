@@ -3,6 +3,7 @@
 // dispatchable handles before reaching the HAL.
 #include "shaders/address-sample-spirv.h"
 #include "shaders/array-sample-spirv.h"
+#include "shaders/compressed-fixtures.h"
 #include "shaders/cube-sample-spirv.h"
 #include "shaders/etc2-edge-spirv.h"
 #include "shaders/instanced-mesh-spirv.h"
@@ -84,11 +85,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdPushConstants);
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
-    const int compressedTexture = viewportMode == 47;
+    const int compressedTexture =
+        viewportMode >= 47 && viewportMode - 47 < sizeof(compressedFixtures) / sizeof(compressedFixtures[0]);
+    const CompressedFixture* compressed = compressedTexture ? &compressedFixtures[viewportMode - 47] : NULL;
+    unsigned blockSide = compressed ? compressed->side : 4, blockBytes = compressed ? compressed->bytes : 8;
+    const VkExtent3D baseExtent = {2 * blockSide - 1, blockSide + 1, 1},
+                     edgeExtent = {baseExtent.width / 2, baseExtent.height / 2, 1};
     const int extraTexture = viewportMode >= 44 && viewportMode <= 46;
     const int srgbTexture = viewportMode == 44 || viewportMode == 46;
     const int bgraTexture = viewportMode == 45 || viewportMode == 46;
-    const VkFormat textureFormat = compressedTexture ? VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
+    const VkFormat textureFormat = compressedTexture ? compressed->format
                                    : bgraTexture ? (srgbTexture ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM)
                                                  : (srgbTexture ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
     const int cubeSample = viewportMode == 39;
@@ -260,11 +266,15 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const uint32_t srgbDecoded[4] = {0xa0860d37, 0x6037860d, 0xe00d3786, 0xc0be5a04};
     if (extraTexture)
         memcpy(texels, srgbEncoded, sizeof(texels));
-    // ETC2 RGB8 individual-mode constant blocks: repeated 4-bit RGB
-    // endpoints and zero selectors (+2 modifier); unused padding distinct.
-    const uint64_t etc2Words[8] = {0xdeadbeefdeadbeefULL, 0xff,    0xff00, 0x1234567812345678ULL, 0xffff, 0xff00ff,
-                                   0xcafebabecafebabeULL, 0xffff00};
-    const uint64_t etc2Tight[5] = {0xff, 0xff00, 0xffff, 0xff00ff, 0xffff00};
+    // Padded upload: nonzero initial offset, 3 blocks of row pitch,
+    // unused guard blocks, and a separate sub-block edge mip.
+    uint8_t compressedWords[128];
+    if (compressedTexture) {
+        memset(compressedWords, 0xab, sizeof(compressedWords));
+        const unsigned slots[] = {1, 2, 4, 5, 7};
+        for (unsigned i = 0; i < 5; i++)
+            memcpy(compressedWords + slots[i] * blockBytes, compressed->block[i], blockBytes);
+    }
     if (sampled) {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(physical, textureFormat, &fp);
@@ -281,13 +291,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                 .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
         if (compressedTexture) {
             ti.format = textureFormat;
-            ti.extent = (VkExtent3D){7, 5, 1};
+            ti.extent = baseExtent;
             ti.mipLevels = 2;
             ti.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             VkImageFormatProperties props;
             CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, ti.format, ti.imageType, ti.tiling, ti.usage, 0,
                                                            &props) == VK_SUCCESS);
-            CHECK(props.maxExtent.width >= 7 && props.maxMipLevels >= 2 && props.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+            CHECK(props.maxExtent.width >= baseExtent.width && props.maxMipLevels >= 2 &&
+                  props.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
             CHECK(!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT));
         }
         if (extraTexture) {
@@ -383,7 +394,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         VkDeviceMemory uploadMemory = VK_NULL_HANDLE;
         if (!chain) {
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                     .size = compressedTexture ? sizeof(etc2Words) : sizeof(texels),
+                                     .size = compressedTexture ? 8 * blockBytes : sizeof(texels),
                                      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
             CHECK(vkCreateBuffer(device, &bi, NULL, &upload) == VK_SUCCESS);
             vkGetBufferMemoryRequirements(device, upload, &req);
@@ -444,8 +455,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             CHECK(vkBeginCommandBuffer(uc, &ub) == VK_SUCCESS);
         }
         if (!chain) {
-            vkCmdUpdateBuffer(uc, upload, 0, compressedTexture ? sizeof(etc2Words) : sizeof(texels),
-                              compressedTexture ? (const void*)etc2Words : (const void*)texels);
+            vkCmdUpdateBuffer(uc, upload, 0, compressedTexture ? 8 * blockBytes : sizeof(texels),
+                              compressedTexture ? (const void*)compressedWords : (const void*)texels);
             VkMemoryBarrier uploadBarrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                              .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
@@ -474,15 +485,26 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             region.imageSubresource.baseArrayLayer = 15;
         }
         if (compressedTexture) {
-            region = (VkBufferImageCopy){.bufferOffset = 8,
-                                         .bufferRowLength = 12,
-                                         .bufferImageHeight = 8,
+            region = (VkBufferImageCopy){.bufferOffset = blockBytes,
+                                         .bufferRowLength = 3 * blockSide,
+                                         .bufferImageHeight = 2 * blockSide,
                                          .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                         .imageExtent = {7, 5, 1}};
+                                         .imageExtent = baseExtent};
             vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-            region = (VkBufferImageCopy){
-                .bufferOffset = 56, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1}, .imageExtent = {3, 2, 1}};
-            vkCmdCopyBufferToImage(uc, upload, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            PFN_vkCmdCopyBufferToImage2KHR copy2 =
+                (PFN_vkCmdCopyBufferToImage2KHR)vkGetDeviceProcAddr(device, "vkCmdCopyBufferToImage2KHR");
+            CHECK(copy2);
+            VkBufferImageCopy2 edge = {.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+                                       .bufferOffset = 7 * blockBytes,
+                                       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1},
+                                       .imageExtent = edgeExtent};
+            VkCopyBufferToImageInfo2 copy = {.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+                                             .srcBuffer = upload,
+                                             .dstImage = texture,
+                                             .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                             .regionCount = 1,
+                                             .pRegions = &edge};
+            copy2(uc, &copy);
         } else if (cubeSample) {
             for (unsigned face = 0; face < 6; ++face)
                 for (unsigned mip = 0; mip < 2; ++mip) {
@@ -524,13 +546,24 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                  NULL, 1, &ib);
             if (compressedTexture) {
                 region = (VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                             .imageExtent = {7, 5, 1}};
+                                             .imageExtent = baseExtent};
                 vkCmdCopyImageToBuffer(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
-                region = (VkBufferImageCopy){.bufferOffset = 32,
-                                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1},
-                                             .imageExtent = {3, 2, 1}};
-            }
-            vkCmdCopyImageToBuffer(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+                PFN_vkCmdCopyImageToBuffer2KHR read2 =
+                    (PFN_vkCmdCopyImageToBuffer2KHR)vkGetDeviceProcAddr(device, "vkCmdCopyImageToBuffer2KHR");
+                CHECK(read2);
+                VkBufferImageCopy2 edge = {.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+                                           .bufferOffset = 4 * blockBytes,
+                                           .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1},
+                                           .imageExtent = edgeExtent};
+                VkCopyImageToBufferInfo2 copy = {.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
+                                                 .srcImage = texture,
+                                                 .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                                 .dstBuffer = readback,
+                                                 .regionCount = 1,
+                                                 .pRegions = &edge};
+                read2(uc, &copy);
+            } else
+                vkCmdCopyImageToBuffer(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
         }
         ib.oldLayout = (extraTexture || compressedTexture) ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
                                                            : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -563,7 +596,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             }
             if (compressedTexture) {
                 for (unsigned i = 0; i < 5; i++)
-                    CHECK(((const uint64_t*)map)[i] == etc2Tight[i]);
+                    for (unsigned b = 0; b < blockBytes; b++)
+                        CHECK(((const uint8_t*)map)[i * blockBytes + b] == ((const uint8_t*)compressed->block[i])[b]);
             } else {
                 for (unsigned i = 0; i < 4; i++)
                     CHECK(((const uint32_t*)map)[i] == texels[i]);
@@ -1612,17 +1646,19 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 for (unsigned mip = 0; mip < 2; ++mip)
                     CHECK(faceMip[face][mip] > 0);
         } else if (sampled) {
-            unsigned counts[4] = {0}, interpolated = 0, etc2Counts[5] = {0};
+            unsigned counts[4] = {0}, interpolated = 0, blockCounts[5] = {0};
             for (unsigned i = 0; i < side * side; ++i) {
                 if (pixels[i] == 0xffff0000u)
                     continue;
                 unsigned quadrant = (i / side >= side / 2 ? 2 : 0) + (i % side >= side / 2 ? 1 : 0);
                 if (compressedTexture) {
-                    const uint32_t decoded[5] = {0xff0202ffu, 0xff02ff02u, 0xff02ffffu, 0xffff02ffu, 0xffffff02u};
                     unsigned cell = (i % side) & 1 ? 4 : quadrant;
-                    uint32_t expected = decoded[cell];
-                    etc2Counts[cell]++;
-                    CHECK(pixels[i] == expected);
+                    uint32_t expected = compressed->pixel[cell];
+                    blockCounts[cell]++;
+                    for (unsigned ch = 0; ch < 4; ch++) {
+                        int error = (int)((pixels[i] >> (ch * 8)) & 255) - (int)((expected >> (ch * 8)) & 255);
+                        CHECK(error >= -1 && error <= 1);
+                    }
                 } else if (extraTexture) {
                     for (unsigned ch = 0; ch < 4; ch++) {
                         unsigned sourceChannel = bgraTexture && (ch == 0 || ch == 2) ? 2 - ch : ch;
@@ -1680,7 +1716,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             CHECK(red == 288 && counts[0] && counts[1] && counts[2] && counts[3] && pixels[0] == 0xffff0000u);
             if (compressedTexture)
                 for (unsigned cell = 0; cell < 5; cell++)
-                    CHECK(etc2Counts[cell] > 0);
+                    CHECK(blockCounts[cell] > 0);
             if (linear)
                 CHECK(interpolated > 100);
         } else {
@@ -1789,9 +1825,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
-    else if (compressedTexture)
-        line("PASS: real native ETC2 RGB8 padded block upload, tight raw readback and 7x5/3x2 edge mip GPU decode");
-    else if (extraTexture)
+    else if (compressedTexture) {
+        line(compressed->name);
+        line("PASS: native compressed format legacy + KHR Copy2 padded upload, raw readback, five edge-mip GPU colors");
+    } else if (extraTexture)
         line(bgraTexture
                  ? (srgbTexture
                         ? "PASS: real native BGRA8 sRGB raw roundtrip and channel order + linear decode, 288 pixels"

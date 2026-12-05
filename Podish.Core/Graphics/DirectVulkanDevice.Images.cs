@@ -247,8 +247,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.OptimalFormatFeatures = U32(features, 4);
         d.LinearFormatFeatures = U32(features, 0);
         d.BufferFormatFeatures = U32(features, 8);
-        foreach (uint format in DirectVulkanTextureCopyLayout.ExtraFormats)
+        foreach (var layout in DirectVulkanTextureCopyLayout.ExtraFormats)
         {
+            uint format = layout.Format;
             features.Clear();
             fixed (byte* p = features)
                 ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, p);

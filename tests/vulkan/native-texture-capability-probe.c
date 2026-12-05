@@ -43,10 +43,26 @@ int main(int argc, char** argv) {
     featureQuery(p, &features);
     printf("compression ETC2=%u ASTC_LDR=%u BC=%u\n", features.textureCompressionETC2,
            features.textureCompressionASTC_LDR, features.textureCompressionBC);
-    const VkFormat formats[] = {
-        VK_FORMAT_R8G8B8A8_UNORM,       VK_FORMAT_R8G8B8A8_SRGB,           VK_FORMAT_B8G8R8A8_UNORM,
-        VK_FORMAT_B8G8R8A8_SRGB,        VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
-        VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_UNORM_BLOCK,    VK_FORMAT_BC3_UNORM_BLOCK};
+    const VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_FORMAT_R8G8B8A8_SRGB,
+                                VK_FORMAT_B8G8R8A8_UNORM,
+                                VK_FORMAT_B8G8R8A8_SRGB,
+                                VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
+                                VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK,
+                                VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK,
+                                VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK,
+                                VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+                                VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK,
+                                VK_FORMAT_EAC_R11_UNORM_BLOCK,
+                                VK_FORMAT_EAC_R11_SNORM_BLOCK,
+                                VK_FORMAT_EAC_R11G11_UNORM_BLOCK,
+                                VK_FORMAT_EAC_R11G11_SNORM_BLOCK,
+                                VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+                                VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+                                VK_FORMAT_ASTC_8x8_UNORM_BLOCK,
+                                VK_FORMAT_ASTC_8x8_SRGB_BLOCK,
+                                VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+                                VK_FORMAT_BC3_UNORM_BLOCK};
     for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
         VkFormatProperties fp = {0};
         formatQuery(p, formats[i], &fp);

@@ -7,32 +7,55 @@ internal static class DirectVulkanTextureCopyLayout
 {
     internal const uint Rgba8 = 37, Rgba8Srgb = 43, Bgra8 = 44, Bgra8Srgb = 50,
         Etc2Rgb8 = 147; // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
-    internal static ReadOnlySpan<uint> ExtraFormats => [Rgba8Srgb, Bgra8, Bgra8Srgb, Etc2Rgb8];
-    internal static bool IsTexture(uint format) => format == Rgba8 || ExtraFormats.Contains(format);
-    internal static bool IsCompressed(uint format) => format == Etc2Rgb8;
+
+    // Explicit reviewed format inventory; never infer support from adjacent
+    // enum values or the presence of a native compression-family feature.
+    internal readonly record struct FormatLayout(uint Format, uint Width, uint Height, uint Bytes)
+    {
+        internal bool Compressed => Width != 1 || Height != 1;
+    }
+    private static readonly FormatLayout[] ExtraLayouts =
+    [
+        new(Rgba8Srgb, 1, 1, 4), new(Bgra8, 1, 1, 4), new(Bgra8Srgb, 1, 1, 4),
+        new(147, 4, 4, 8),  // ETC2 RGB8 UNORM
+        new(148, 4, 4, 8),  // ETC2 RGB8 sRGB
+        new(149, 4, 4, 8),  // ETC2 RGB8 A1 UNORM
+        new(150, 4, 4, 8),  // ETC2 RGB8 A1 sRGB
+        new(151, 4, 4, 16), // ETC2 RGBA8 UNORM
+        new(152, 4, 4, 16), // ETC2 RGBA8 sRGB
+    ];
+    internal static ReadOnlySpan<FormatLayout> ExtraFormats => ExtraLayouts;
+    internal static bool TryLayout(uint format, out FormatLayout layout)
+    {
+        if (format == Rgba8) { layout = new(Rgba8, 1, 1, 4); return true; }
+        foreach (var candidate in ExtraFormats)
+            if (candidate.Format == format) { layout = candidate; return true; }
+        layout = default; return false;
+    }
+    internal static bool IsTexture(uint format) => TryLayout(format, out _);
+    internal static bool IsCompressed(uint format) => TryLayout(format, out var layout) && layout.Compressed;
 
     internal static bool TryFootprint(uint format, uint width, uint height, uint layers,
         ulong offset, uint rowLength, uint imageHeight, bool upload, out ulong length)
     {
         length = 0;
-        bool compressed = IsCompressed(format);
-        uint block = compressed ? 4u : 1u, bytes = compressed ? 8u : 4u;
-        if (!IsTexture(format) ||
-            width == 0 || height == 0 || layers == 0 || offset % bytes != 0 ||
+        if (!TryLayout(format, out var layout)) return false;
+        uint blockWidth = layout.Width, blockHeight = layout.Height, bytes = layout.Bytes;
+        if (width == 0 || height == 0 || layers == 0 || offset % bytes != 0 ||
             // Padded uploads are safe because all addressed bytes are staged.
             // Padded downloads would need per-row write tracking to preserve
             // untouched guest padding; keep those tightly packed.
-            (!compressed || !upload) && (rowLength != 0 || imageHeight != 0) ||
-            rowLength != 0 && (rowLength < width || rowLength % block != 0) ||
-            imageHeight != 0 && (imageHeight < height || imageHeight % block != 0))
+            (!layout.Compressed || !upload) && (rowLength != 0 || imageHeight != 0) ||
+            rowLength != 0 && (rowLength < width || rowLength % blockWidth != 0) ||
+            imageHeight != 0 && (imageHeight < height || imageHeight % blockHeight != 0))
             return false;
         static ulong Blocks(uint texels, uint block) => ((ulong)texels + block - 1) / block;
-        ulong columns = Blocks(width, block), rows = Blocks(height, block);
+        ulong columns = Blocks(width, blockWidth), rows = Blocks(height, blockHeight);
         try
         {
-            ulong pitch = checked(Blocks(rowLength == 0 ? width : rowLength, block) * bytes);
+            ulong pitch = checked(Blocks(rowLength == 0 ? width : rowLength, blockWidth) * bytes);
             if (pitch > int.MaxValue) return false;
-            ulong slice = checked(pitch * Blocks(imageHeight == 0 ? height : imageHeight, block));
+            ulong slice = checked(pitch * Blocks(imageHeight == 0 ? height : imageHeight, blockHeight));
             length = checked((layers - 1) * slice + (rows - 1) * pitch + columns * bytes);
             if (length <= ulong.MaxValue - offset) return true;
             length = 0; return false;
