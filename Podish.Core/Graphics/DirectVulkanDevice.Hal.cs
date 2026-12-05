@@ -173,6 +173,14 @@ internal sealed unsafe partial class DirectVulkanDevice
                     return -(int)Errno.EINVAL;
                 CloseLocked(s);
                 return Success;
+            case DirectVulkanAbi.ResolverCheck:
+            {
+                var resolverKind = f[3] == 1 ? DirectVulkanDispatchKind.Device : DirectVulkanDispatchKind.Instance;
+                if (!ResolveDispatchable(s, task, resolverKind, f[1], out ulong resolverToken))
+                    return InitializationFailed;
+                f[1] = resolverToken;
+                return ResolvePromoted(s, f);
+            }
             case (ulong)DirectVulkanOperation.EnumerateInstanceExtensionProperties:
             case (ulong)DirectVulkanOperation.EnumerateInstanceLayerProperties:
             case (ulong)DirectVulkanOperation.EnumerateInstanceVersion:

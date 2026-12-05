@@ -9,7 +9,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Podish.Core.Graphics;
 
-/// <summary>Opt-in, headless Vulkan discovery and resource bridge. Not an Android Vulkan HAL or a full ICD.</summary>
+/// <summary>Restricted Direct Vulkan token and Android HAL bridge; not a conformant full ICD.</summary>
 internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 {
     internal const string LibraryEnvironment = "PODISH_KOSMICKRISP_LIBRARY";
@@ -17,7 +17,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     internal const string GuestPath = "/run/podish-vulkan-direct";
     private const int Success = 0, Incomplete = 5, InitializationFailed = -3,
         LayerNotPresent = -6, ExtensionNotPresent = -7, FeatureNotPresent = -8, IncompatibleDriver = -9;
-    private const uint Version10 = 1u << 22;
+    private const uint Version10 = 1u << 22, Version12 = Version10 | (2u << 12);
     private const int MaxPhysicalDevices = 64, MaxQueueFamilies = 256, MaxInstances = 32, MaxDevices = 8, MaxBuffers = 64;
 
     private readonly nint _library;
@@ -28,6 +28,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     // VFS release/teardown and SMP callers must share the same lifetime gate.
     // No native function may run after the library is unloaded.
     private readonly Lock _gate = new();
+    private uint _hostInstanceVersion, _hostMinimumPhysicalVersion;
     private readonly HashSet<Session> _sessions = [];
     private uint _nextToken = 1;
     private int _liveInstances;
@@ -66,9 +67,14 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     // The driver chosen by the administrator is trusted, not guest code.
     private void ValidateKosmicKrisp()
     {
-        const uint version12 = Version10 | (2u << 12);
+        var version = (delegate* unmanaged<uint*, int>)Proc(0, "vkEnumerateInstanceVersion\0"u8);
+        uint hostVersion = Version10;
+        if (version == null || version(&hostVersion) != Success || hostVersion < Version12)
+            throw new InvalidOperationException("KosmicKrisp must provide the Vulkan 1.2 identity query.");
+        _hostInstanceVersion = hostVersion;
+        _hostMinimumPhysicalVersion = uint.MaxValue;
         const uint kosmicKrispDriverId = 28; // VK_DRIVER_ID_MESA_KOSMICKRISP, pinned Vulkan-Headers
-        var application = new ApplicationInfo { SType = 0, ApiVersion = version12 };
+        var application = new ApplicationInfo { SType = 0, ApiVersion = Version12 };
         var info = new InstanceInfo { SType = 1, Application = &application };
         nint instance = 0;
         if (_create(&info, null, &instance) != Success || instance == 0)
@@ -102,6 +108,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                     PutPointer(props, 8, d);
                     properties(device, p);
                 }
+                _hostMinimumPhysicalVersion = Math.Min(_hostMinimumPhysicalVersion, U32(props, 16));
                 if (U32(driver, 16) != kosmicKrispDriverId)
                     throw new InvalidOperationException("Unsupported native Vulkan driver: only KosmicKrisp is supported.");
             }
@@ -181,7 +188,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         internal nint[]? PhysicalDevices;
         internal Dictionary<nint, ulong>? NativeBufferCapabilities;
         internal ulong[]? PhysicalTokens;
-        internal nint CreateDevice, GetDeviceProc;
+        internal nint CreateDevice, GetDeviceProc, Properties2;
+        internal GuestExtension InstanceExtensions;
         internal readonly Dictionary<ulong, Device> Devices = [];
     }
 
@@ -190,6 +198,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         internal readonly nint Handle = handle;
         internal readonly nint Destroy = destroy;
         internal nint CreateBuffer, DestroyBuffer, BufferRequirements;
+        internal GuestExtension Extensions;
+        internal nint BindBuffer2, BindImage2;
+        internal bool BindStateUnknown;
         internal readonly Dictionary<ulong, Buffer> Buffers = [];
     }
 
@@ -360,6 +371,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
     private int Dispatch(Session s, FiberTask task, ReadOnlySpan<ulong> f)
     {
+        if (f[0] == DirectVulkanAbi.ResolverCheck)
+            return ResolvePromoted(s, f);
         switch ((DirectVulkanOperation)f[0])
         {
             case DirectVulkanOperation.CreateInstance: return Create(s, task, f[1], f[2], f[3], (uint)f[7]);
@@ -372,8 +385,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 return Enumerate(s, task, f[2], f[3]);
             case DirectVulkanOperation.EnumerateInstanceExtensionProperties:
                 if (f[1] != 0) return LayerNotPresent;
-                WriteCount(task, f[2], 0);
-                return Success;
+                return EnumerateExtensions(task, GuestExtension.Properties2, f[2], f[3]);
             case DirectVulkanOperation.EnumerateInstanceLayerProperties:
                 WriteCount(task, f[1], 0);
                 return Success;
@@ -384,9 +396,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
         if (s.Devices.TryGetValue(f[1], out var device))
         {
+            if (device.BindStateUnknown && f[0] != (ulong)DirectVulkanOperation.DestroyDevice &&
+                f[0] != (ulong)DirectVulkanOperation.DeviceWaitIdle) return DeviceLost;
             if (device.Pending && f[0] != (ulong)DirectVulkanOperation.DestroyDevice &&
                 f[0] != (ulong)DirectVulkanOperation.DeviceWaitIdle &&
                 f[0] != (ulong)DirectVulkanOperation.AcquireImageANDROID) return DeviceLost;
+            if (DirectVulkanAbi.RequiredExtension(f[0]) != 0)
+                return Track(device, DispatchPromotedDevice(device, task, f));
             switch ((DirectVulkanOperation)f[0])
             {
                 case DirectVulkanOperation.DestroyDevice:
@@ -429,9 +445,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         foreach (var candidate in s.Devices.Values)
         {
             if (candidate.QueueToken == f[1])
-                return Track(candidate, DispatchQueue(s, candidate, task, f));
+                return candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchQueue(s, candidate, task, f));
             if (candidate.Commands.TryGetValue(f[1], out var command))
-                return Track(candidate, DispatchCommand(s, candidate, command, task, f));
+                return candidate.BindStateUnknown ? DeviceLost : Track(candidate, DispatchCommand(s, candidate, command, task, f));
         }
 
         // Resolve opaque tokens only within the session that owns them.
@@ -439,6 +455,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         int index = Array.IndexOf(s.PhysicalTokens, f[1]);
         if (index < 0) return InitializationFailed;
         var physical = s.PhysicalDevices![index];
+        if (DirectVulkanAbi.RequiredExtension(f[0]) != 0)
+            return DispatchPromotedPhysical(s, task, physical, f);
         switch ((DirectVulkanOperation)f[0])
         {
             case DirectVulkanOperation.GetPhysicalDeviceProperties: Query(task, s.Properties, physical, f[2], 824); return Success;
@@ -468,7 +486,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 return Success;
             case DirectVulkanOperation.EnumerateDeviceExtensionProperties:
                 if (f[2] != 0) return LayerNotPresent;
-                return EnumerateNativeBufferExtension(s, task, physical, f[3], f[4]);
+                return EnumerateExtensions(task, AvailableDeviceExtensions(s, physical), f[3], f[4]);
             default: return InitializationFailed;
         }
     }
@@ -516,7 +534,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             BinaryPrimitives.ReadUInt32LittleEndian(bytes[16..]) != 0)
             return InitializationFailed;
         if (BinaryPrimitives.ReadUInt32LittleEndian(bytes[32..]) != 0) return LayerNotPresent;
-        if (BinaryPrimitives.ReadUInt32LittleEndian(bytes[48..]) != 0) return ExtensionNotPresent;
+        if (!TryExtensions(task, U32(bytes, 48), U64(bytes, 56), GuestExtension.Properties2, out var enabled))
+            return ExtensionNotPresent;
         var app = BinaryPrimitives.ReadUInt64LittleEndian(bytes[24..]);
         if (app != 0)
         {
@@ -533,7 +552,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         emptyHandle.Clear();
         Write(task, output, emptyHandle);
         ulong token = Token(fd);
-        var application = new ApplicationInfo { SType = 0, ApiVersion = NativeBufferMode(s) ? Version11 : Version10 };
+        // Guest remains a restricted core 1.0 profile. The trusted native
+        // session may use promoted core operations up to its actual API.
+        var application = new ApplicationInfo { SType = 0, ApiVersion = Math.Min(_hostInstanceVersion, Version12) };
         var createInfo = new InstanceInfo { SType = 1, Application = &application };
         nint instance = 0;
         int rc = _create(&createInfo, null, &instance);
@@ -545,6 +566,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         s.Destroy = Proc(instance, "vkDestroyInstance\0"u8);
         s.Enumerate = Proc(instance, "vkEnumeratePhysicalDevices\0"u8);
         s.Properties = Proc(instance, "vkGetPhysicalDeviceProperties\0"u8);
+        s.Properties2 = Proc(instance, "vkGetPhysicalDeviceProperties2\0"u8);
         s.Features = Proc(instance, "vkGetPhysicalDeviceFeatures\0"u8);
         s.Memory = Proc(instance, "vkGetPhysicalDeviceMemoryProperties\0"u8);
         s.Queues = Proc(instance, "vkGetPhysicalDeviceQueueFamilyProperties\0"u8);
@@ -552,12 +574,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         s.ImageFormatProperties = Proc(instance, "vkGetPhysicalDeviceImageFormatProperties\0"u8);
         s.CreateDevice = Proc(instance, "vkCreateDevice\0"u8);
         s.GetDeviceProc = Proc(instance, "vkGetDeviceProcAddr\0"u8);
-        if (s.Destroy == 0 || s.Enumerate == 0 || s.Properties == 0 || s.Features == 0 || s.Memory == 0 || s.Queues == 0 || s.CreateDevice == 0 || s.GetDeviceProc == 0)
+        if (s.Destroy == 0 || s.Enumerate == 0 || s.Properties == 0 || s.Properties2 == 0 || s.Features == 0 || s.Memory == 0 || s.Queues == 0 || s.CreateDevice == 0 || s.GetDeviceProc == 0)
         {
             CloseLocked(s);
             return InitializationFailed;
         }
         s.Token = token;
+        s.InstanceExtensions = enabled;
         try { WriteDispatchable(s, task, output, DirectVulkanDispatchKind.Instance, token); }
         catch { CloseLocked(s); throw; }
         return Success;
@@ -613,9 +636,30 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         bytes.Clear();
         fixed (byte* pointer = bytes)
             ((delegate* unmanaged<nint, void*, void>)proc)(physical, pointer);
-        if (size == 824) BinaryPrimitives.WriteUInt32LittleEndian(bytes, Version10);
+        if (size == 824)
+        {
+            Put32(bytes, 0, Version10);
+            // Expose the smaller native/implemented bounds for the reviewed
+            // LP64 limits. Alignment and native resource requirements stay
+            // native. This is still not a conformant core feature/limit set.
+            ClampProperty(bytes, 300, MaxImageSide); // maxImageDimension2D
+            ClampProperty(bytes, 312, 1); // maxImageArrayLayers
+            ClampProperty(bytes, 328, MaxPushBytes);
+            ClampProperty(bytes, 332, MaxAllocations);
+            ClampProperty(bytes, 360, 1); // maxBoundDescriptorSets
+            ClampProperty(bytes, 572, 1); // maxViewports
+            ClampProperty(bytes, 576, MaxImageSide); // maxViewportDimensions[0]
+            ClampProperty(bytes, 580, MaxImageSide); // maxViewportDimensions[1]
+            ClampProperty(bytes, 660, MaxImageSide); // maxFramebufferWidth
+            ClampProperty(bytes, 664, MaxImageSide); // maxFramebufferHeight
+            ClampProperty(bytes, 668, 1); // maxFramebufferLayers
+            ClampProperty(bytes, 688, 1); // maxColorAttachments
+        }
         Write(task, output, bytes);
     }
+
+    private static void ClampProperty(Span<byte> bytes, int offset, uint limit) =>
+        Put32(bytes, offset, Math.Min(U32(bytes, offset), limit));
 
     private static int Queues(Session s, FiberTask task, nint physical, ulong countAddress, ulong output)
     {
@@ -634,7 +678,11 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 fixed (byte* pointer = bytes) query(physical, &count, pointer);
                 if (count > capacity) return InitializationFailed;
                 // sparseBinding disabled: never advertise a sparse queue bit.
-                for (int i = 0; i < count; i++) Put32(bytes, i * 24, U32(bytes, i * 24) & ~8u);
+                for (int i = 0; i < count; i++)
+                {
+                    Put32(bytes, i * 24, U32(bytes, i * 24) & ~8u);
+                    Put32(bytes, i * 24 + 4, Math.Min(U32(bytes, i * 24 + 4), 1u));
+                }
                 Write(task, output, bytes[..((int)count * 24)]);
             }
         }
@@ -679,19 +727,27 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (allocator != 0 || s.Devices.Count >= MaxDevices) return InitializationFailed;
         Span<byte> bytes = stackalloc byte[72];
         Read(task, info, bytes);
-        if (U32(bytes, 0) != 3 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 ||
+        if (U32(bytes, 0) != 3 || U32(bytes, 16) != 0 ||
             U32(bytes, 20) != 1)
             return InitializationFailed;
         if (U32(bytes, 32) != 0) return LayerNotPresent;
         uint extensionCount = U32(bytes, 48);
-        ulong nativeBufferAlignment = 0;
-        if (extensionCount != 0)
+        if (!TryExtensions(task, extensionCount, U64(bytes, 56), AvailableDeviceExtensions(s, physical), out var enabled))
+            return ExtensionNotPresent;
+        ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
+        ulong enabledFeatures = U64(bytes, 64), chain = U64(bytes, 8);
+        if (chain != 0)
         {
-            nativeBufferAlignment = RequestedNativeBufferAlignment(s, task, physical, extensionCount, U64(bytes, 56));
-            if (nativeBufferAlignment == 0) return ExtensionNotPresent;
+            // The Properties2 instance extension permits the Features2 root
+            // instead of pEnabledFeatures, but no optional feature is enabled
+            // by this first promoted profile.
+            if (enabledFeatures != 0 || (s.InstanceExtensions & GuestExtension.Properties2) == 0)
+                return FeatureNotPresent;
+            Span<byte> features = stackalloc byte[240];
+            if (!ReadPromotedInput(task, chain, DirectVulkanStruct.PhysicalDeviceFeatures2, features) ||
+                features.Slice(16, 220).IndexOfAnyExcept((byte)0) >= 0) return FeatureNotPresent;
         }
-        ulong enabledFeatures = U64(bytes, 64);
-        if (enabledFeatures != 0)
+        else if (enabledFeatures != 0)
         {
             Span<byte> features = stackalloc byte[220];
             Read(task, enabledFeatures, features);
@@ -738,7 +794,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
         if (destroy == 0) return InitializationFailed;
         Device device;
-        try { device = new Device(handle, destroy); }
+        try { device = new Device(handle, destroy) { Extensions = enabled }; }
         catch
         {
             ((delegate* unmanaged<nint, void*, void>)destroy)(handle, null);
@@ -753,6 +809,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             initialized = device.CreateBuffer != 0 && device.DestroyBuffer != 0 && device.BufferRequirements != 0 &&
                 InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) &&
                 InitializeCommands(s, device) && InitializeSync(s, device, U32(queues, (int)family * 24 + 8)) && InitializeImages(s, device, physical) && InitializeGraphics(s, device) && InitializeCache(s, device) && InitializeDescriptors(s, device) && InitializeVertex(s, device) && InitializeDynamic(s, device) && InitializeCompute(s, device) && InitializeIndirect(s, device) && InitializePush(s, device);
+            if (initialized && (enabled & GuestExtension.BindMemory2) != 0)
+            {
+                device.BindBuffer2 = DeviceProc(s, handle, "vkBindBufferMemory2\0"u8);
+                device.BindImage2 = DeviceProc(s, handle, "vkBindImageMemory2\0"u8);
+                initialized = device.BindBuffer2 != 0 && device.BindImage2 != 0;
+            }
             if (initialized && nativeBufferAlignment != 0)
             {
                 device.GetHostPointerProperties = DeviceProc(s, handle, "vkGetMemoryHostPointerPropertiesEXT\0"u8);

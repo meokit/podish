@@ -99,34 +99,6 @@ internal sealed unsafe partial class DirectVulkanDevice
             U32(props, 16) >= width && U32(props, 20) >= height && (U32(props, 36) & 1) != 0;
     }
 
-    private int EnumerateNativeBufferExtension(Session s, FiberTask task, nint physical, ulong countAddress, ulong output)
-    {
-        uint supported = NativeBufferCapability(s, physical) == 0 ? 0u : 1u;
-        if (output == 0) { WriteCount(task, countAddress, supported); return Success; }
-        uint capacity = ReadCount(task, countAddress);
-        if (supported != 0 && capacity != 0)
-        {
-            Span<byte> property = stackalloc byte[260]; property.Clear();
-            AndroidNativeBufferName.CopyTo(property);
-            // v7: CreateImage native-handle import, usage2, acquire/release.
-            // v8 deferred BindImageMemory2/shared-image support is absent.
-            Put32(property, 256, 7);
-            Write(task, output, property);
-            WriteCount(task, countAddress, 1);
-            return Success;
-        }
-        WriteCount(task, countAddress, 0);
-        return supported == 0 ? Success : Incomplete;
-    }
-
-    private ulong RequestedNativeBufferAlignment(Session s, FiberTask task, nint physical, uint count, ulong names)
-    {
-        if (count != 1 || !NativeBufferMode(s)) return 0;
-        Span<byte> address = stackalloc byte[8], name = stackalloc byte[AndroidNativeBufferName.Length];
-        Read(task, names, address); Read(task, U64(address, 0), name);
-        return name.SequenceEqual(AndroidNativeBufferName) ? NativeBufferCapability(s, physical) : 0;
-    }
-
     private static bool NativeSwapchainUsage(Device d, uint usage, uint width = 1, uint height = 1)
     {
         if ((usage & ColorAttachment) == 0)

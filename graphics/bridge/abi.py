@@ -31,12 +31,15 @@ VULKAN_HAL_EXTENDED_REQUEST = 0xc0605057
 VULKAN_HAL_LONG_REQUEST = 0xc0705057
 VULKAN_HAL_OPEN = 0x100
 VULKAN_HAL_CLOSE = 0x101
+VULKAN_RESOLVER_CHECK = 0x102
 VULKAN_HAL_DEVICE_SIZE = 144
 VULKAN_HAL_FD_OFFSET = 144
 VULKAN_WRAPPER_FD_OFFSET = 16
 
 # Registry records signatures for supported and deferred commands alike.
-VULKAN_REGISTRY = json.loads(Path(__file__).with_name("vulkan_registry.json").read_text())["commands"]
+VULKAN_INVENTORY = json.loads(Path(__file__).with_name("vulkan_registry.json").read_text())
+VULKAN_REGISTRY = VULKAN_INVENTORY["commands"]
+VULKAN_REGISTRY_ALIASES = VULKAN_INVENTORY["aliases"]
 
 # Private Android loader/HAL ABI, from the same pinned vk.xml disabled
 # VK_ANDROID_native_buffer block. Keep this distinct from Vulkan 1.0 registry
@@ -189,6 +192,55 @@ _VULKAN_POLICY = (
     ("vkQueueBindSparse", 136, "borrow", "device"),
 )
 
+# Promoted extension aliases only while the guest core profile stays 1.0.
+# Registry canonical names determine the single managed operation (future
+# core spellings can use the same opcode). Bits are host policy identities,
+# not native VkFeatureFlags.
+VULKAN_PROMOTED_POLICY = (
+    ("vkGetPhysicalDeviceFeatures2KHR", 141, 1, "instance"),
+    ("vkGetPhysicalDeviceProperties2KHR", 142, 1, "instance"),
+    ("vkGetPhysicalDeviceFormatProperties2KHR", 143, 1, "instance"),
+    ("vkGetPhysicalDeviceImageFormatProperties2KHR", 144, 1, "instance"),
+    ("vkGetPhysicalDeviceQueueFamilyProperties2KHR", 145, 1, "instance"),
+    ("vkGetPhysicalDeviceMemoryProperties2KHR", 146, 1, "instance"),
+    ("vkGetPhysicalDeviceSparseImageFormatProperties2KHR", 147, 1, "instance"),
+    ("vkGetBufferMemoryRequirements2KHR", 148, 2, "device"),
+    ("vkGetImageMemoryRequirements2KHR", 149, 2, "device"),
+    ("vkGetImageSparseMemoryRequirements2KHR", 150, 2, "device"),
+    ("vkBindBufferMemory2KHR", 151, 4, "device"),
+    ("vkBindImageMemory2KHR", 152, 4, "device"),
+    ("vkMapMemory2KHR", 153, 8, "device"),
+    ("vkUnmapMemory2KHR", 154, 8, "device"),
+)
+VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_POLICY}
+
+# Reviewed LP64 structures for first promoted batch. Sizes/stypes verified
+# against the pinned official headers by the native test; the registry
+# retains member declarations (including pNext domain) for further policy.
+VULKAN_PROMOTED_STRUCTURES = (
+    ("VkPhysicalDeviceProperties2", 1000059001, 840),
+    ("VkPhysicalDeviceFeatures2", 1000059000, 240),
+    ("VkFormatProperties2", 1000059002, 32),
+    ("VkPhysicalDeviceImageFormatInfo2", 1000059004, 40),
+    ("VkImageFormatProperties2", 1000059003, 48),
+    ("VkQueueFamilyProperties2", 1000059005, 40),
+    ("VkPhysicalDeviceMemoryProperties2", 1000059006, 536),
+    ("VkPhysicalDeviceSparseImageFormatInfo2", 1000059008, 40),
+    ("VkMemoryRequirements2", 1000146003, 40),
+    ("VkBufferMemoryRequirementsInfo2", 1000146000, 24),
+    ("VkImageMemoryRequirementsInfo2", 1000146001, 24),
+    ("VkImageSparseMemoryRequirementsInfo2", 1000146002, 24),
+    ("VkMemoryMapInfo", 1000271000, 48),
+    ("VkMemoryUnmapInfo", 1000271001, 32),
+    ("VkBindBufferMemoryInfo", 1000157000, 40),
+    ("VkBindImageMemoryInfo", 1000157001, 40),
+    ("VkPhysicalDeviceDriverProperties", 1000196000, 536),
+)
+
+def vulkan_canonical_name(name):
+    return VULKAN_REGISTRY_ALIASES.get(name, name)
+
+
 def vulkan_argument_locations(name):
     """Scalar AAPCS64 ABI from registry parameters, separate GPR and FP banks.
 
@@ -225,7 +277,9 @@ def vulkan_entry(policy):
     return name, op, argc, lifetime, scope
 
 
-VULKAN = tuple(map(vulkan_entry, _VULKAN_POLICY))
+VULKAN = tuple(map(vulkan_entry, _VULKAN_POLICY)) + tuple(
+    vulkan_entry((name, opcode, "borrow", scope)) for name, opcode, _, scope in VULKAN_PROMOTED_POLICY)
+
 VULKAN_ANDROID = tuple(map(vulkan_entry, (
     ("vkGetSwapchainGrallocUsageANDROID", 137, "borrow", "device"),
     ("vkGetSwapchainGrallocUsage2ANDROID", 138, "borrow", "device"),

@@ -223,11 +223,18 @@ static int run_native_buffer(unsigned seed) {
     uint32_t n = 1;
     VkPhysicalDevice physical = NULL;
     CHECK(vkEnumeratePhysicalDevices(instance, &n, &physical) >= VK_SUCCESS && physical);
-    n = 1;
-    VkExtensionProperties extension = {0};
-    CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &n, &extension) == VK_SUCCESS && n == 1);
-    for (size_t i = 0; i < sizeof(NATIVE_EXT); ++i)
-        CHECK(extension.extensionName[i] == NATIVE_EXT[i]);
+    n = 16;
+    VkExtensionProperties extensions[16] = {0};
+    CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &n, extensions) == VK_SUCCESS && n <= 16);
+    int hasNative = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        size_t j = 0;
+        while (j < sizeof(NATIVE_EXT) && extensions[i].extensionName[j] == NATIVE_EXT[j])
+            ++j;
+        if (j == sizeof(NATIVE_EXT) && extensions[i].specVersion == 7)
+            hasNative = 1;
+    }
+    CHECK(hasNative);
     line("PASS: capability-gated Android native buffer extension");
     VkQueueFamilyProperties families[256];
     n = 256;

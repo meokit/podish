@@ -264,16 +264,25 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
+    private static bool ValidateImageBinding(Device d, ulong token, ulong memoryToken, ulong offset,
+        out Image image, out Allocation memory)
+    {
+        // Images use exclusive allocation to avoid bufferImageGranularity
+        // aliasing and raw tiled CPU access.
+        image = null!; memory = null!;
+        if (offset != 0 || !d.Images.TryGetValue(token, out image!) || image.Bound ||
+            !d.Allocations.TryGetValue(memoryToken, out memory!) || memory.Map != null ||
+            (image.Requirements.TypeBits & (1u << (int)memory.Type)) == 0 || image.Requirements.Size > memory.Size)
+            return false;
+        foreach (var other in d.Buffers.Values) if (other.MemoryToken == memoryToken) return false;
+        foreach (var other in d.Images.Values) if (other.MemoryToken == memoryToken) return false;
+        return true;
+    }
+
     private static int BindImage(Device d, ulong token, ulong memoryToken, ulong offset)
     {
-        // Images (including the linear query-only CPU layout path) use exclusive, unmappable allocations to avoid
-        // bufferImageGranularity aliasing and raw tiled image CPU access.
-        if (offset != 0 || !d.Images.TryGetValue(token, out var image) || image.Bound ||
-            !d.Allocations.TryGetValue(memoryToken, out var memory) || memory.Map != null ||
-            (image.Requirements.TypeBits & (1u << (int)memory.Type)) == 0 || image.Requirements.Size > memory.Size)
+        if (!ValidateImageBinding(d, token, memoryToken, offset, out var image, out var memory))
             return InitializationFailed;
-        foreach (var other in d.Buffers.Values) if (other.MemoryToken == memoryToken) return InitializationFailed;
-        foreach (var other in d.Images.Values) if (other.MemoryToken == memoryToken) return InitializationFailed;
         int rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindImage)(d.Handle, image.Handle, memory.Handle, 0);
         if (rc == Success) { image.MemoryToken = memoryToken; memory.ImageOnly = true; }
         return rc;

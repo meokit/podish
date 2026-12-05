@@ -8,6 +8,7 @@ import unittest
 from abi import VULKAN, VULKAN_ANDROID, VULKAN_HAL, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry, vulkan_argument_locations, vulkan_frame_words
 from generate import PAGE, SONAME, elf, thunks, write_if_changed, emit_vulkan_arguments
 from elf import Code
+from abi import VULKAN_INVENTORY, VULKAN_PROMOTED_POLICY, VULKAN_PROMOTED_STRUCTURES, vulkan_canonical_name
 
 
 class GeneratedElfTests(unittest.TestCase):
@@ -26,6 +27,25 @@ class GeneratedElfTests(unittest.TestCase):
         self.assertEqual(vulkan_argument_locations("vkCmdSetDepthBias"), [("x", 0), ("s", 0), ("s", 1), ("s", 2)])
         self.assertEqual(vulkan_argument_locations("vkCmdSetBlendConstants"), [("x", 0), ("x", 1)])
         self.assertEqual(vulkan_frame_words(vulkan_entry(("vkCmdWaitEvents", 1001, "borrow", "device"))[2]), 14)
+
+    def test_promoted_inventory(self):
+        self.assertEqual({k: len(v["commands"]) for k, v in VULKAN_INVENTORY["core"].items()},
+                         {"1.0": 137, "1.1": 28, "1.2": 13, "1.3": 37, "1.4": 19})
+        self.assertEqual(len(VULKAN_INVENTORY["aliases"]), 96)
+        self.assertEqual(len(VULKAN_INVENTORY["promoted"]), 86)
+        entries = {e[0]: e for e in VULKAN}
+        for name, op, bit, scope in VULKAN_PROMOTED_POLICY:
+            canonical = vulkan_canonical_name(name)
+            self.assertIn(name, entries)
+            self.assertNotIn(canonical, entries)  # no core 1.1+ exposure
+            self.assertEqual(entries[name][1], op)
+            self.assertEqual(vulkan_argument_locations(name), vulkan_argument_locations(canonical))
+            self.assertIn(bit, (1, 2, 4, 8))
+            self.assertEqual(entries[name][-1], scope)
+        self.assertEqual(len({s for _, s, _ in VULKAN_PROMOTED_STRUCTURES}), len(VULKAN_PROMOTED_STRUCTURES))
+        for name, _, size in VULKAN_PROMOTED_STRUCTURES:
+            self.assertIn(name, VULKAN_INVENTORY["structures"])
+            self.assertEqual(size % 8, 0)
 
     def test_mixed_fp_and_long_frames(self):
         code = Code()
