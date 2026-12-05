@@ -24,6 +24,8 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 lines.append('_Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");')
 for name, member, offset in [
+    ("VkDeviceQueueInfo2", "flags", 16), ("VkDeviceQueueInfo2", "queueFamilyIndex", 20),
+    ("VkDeviceQueueInfo2", "queueIndex", 24),
     ("VkMemoryAllocateFlagsInfo", "flags", 16), ("VkMemoryAllocateFlagsInfo", "deviceMask", 20),
     ("VkDeviceGroupCommandBufferBeginInfo", "deviceMask", 16),
     ("VkDeviceGroupRenderPassBeginInfo", "deviceMask", 16), ("VkDeviceGroupRenderPassBeginInfo", "deviceRenderAreaCount", 20),

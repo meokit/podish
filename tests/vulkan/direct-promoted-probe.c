@@ -339,6 +339,7 @@ static int run_promoted(void) {
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
     line("PASS: actual singleton native device group enumeration and translated physical wrapper device creation");
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
+    CHECK(!vkGetDeviceProcAddr(device, "vkGetDeviceQueue2"));
     CHECK(vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
 #if defined(PODISH_VK_INFLIGHT_CLOSE) && defined(PODISH_VK_HAL_WRAPPERS)
     CHECK(inflight_close(loader, physical, instance, device) == 0);

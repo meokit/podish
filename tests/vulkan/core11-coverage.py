@@ -37,7 +37,7 @@ COMMANDS = {
         'vkDestroySamplerYcbcrConversion'],
     'missing external capability queries': ['vkGetPhysicalDeviceExternalBufferProperties',
         'vkGetPhysicalDeviceExternalFenceProperties', 'vkGetPhysicalDeviceExternalSemaphoreProperties'],
-    'missing queue2 (unprotected valid domain)': ['vkGetDeviceQueue2'],
+    'native queue2 backend verified; core spelling remains gated': ['vkGetDeviceQueue2'],
 }
 
 # Status of all promoted groups. Extension advertising is NOT a promise of
@@ -70,7 +70,7 @@ GROUPS = {
 # Every promoted struct is classified by its owning group; remaining core
 # structures are expressly classified here, not silently assumed supported.
 EXTRA_TYPES = {
-    'VkDeviceQueueInfo2': 'missing queue2',
+    'VkDeviceQueueInfo2': 'reviewed native queue2 identity and guest validation; core spelling gated',
     'VkDeviceQueueCreateFlagBits': 'protected memory disabled',
     'VkProtectedSubmitInfo': 'protected memory disabled',
     'VkPhysicalDeviceProtectedMemoryFeatures': 'protected memory disabled; query missing',

@@ -266,6 +266,7 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkDeviceGroupRenderPassBeginInfo", 1000060003, 32),
     ("VkDeviceGroupCommandBufferBeginInfo", 1000060004, 24),
     ("VkDeviceGroupSubmitInfo", 1000060005, 64),
+    ("VkDeviceQueueInfo2", 1000145003, 32),
     ("VkBindBufferMemoryDeviceGroupInfo", 1000060013, 32),
     ("VkBindImageMemoryDeviceGroupInfo", 1000060014, 48),
     ("VkBufferMemoryRequirementsInfo2", 1000146000, 24),

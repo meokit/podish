@@ -6,6 +6,21 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanCapabilityPolicyTests
 {
     private static uint Api(int minor) => (1u << 22) | ((uint)minor << 12);
+    [Fact]
+    public void Queue2ValidatesExactUnprotectedQueueIdentity()
+    {
+        Span<byte> info = stackalloc byte[32]; info.Clear();
+        static void Put(Span<byte> b, int offset, uint value) =>
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(b[offset..], value);
+        Put(info, 0, 1000145003); Put(info, 20, 3);
+        Assert.True(DirectVulkanCapabilityPolicy.Queue2Request(info, 3));
+        Assert.False(DirectVulkanCapabilityPolicy.Queue2Request(info, 0));
+        Assert.False(DirectVulkanCapabilityPolicy.Queue2Request(info[..24], 3));
+        Put(info, 16, 1); Assert.False(DirectVulkanCapabilityPolicy.Queue2Request(info, 3)); // protected
+        Put(info, 16, 0); Put(info, 24, 1); Assert.False(DirectVulkanCapabilityPolicy.Queue2Request(info, 3));
+        Put(info, 24, 0); Put(info, 12, 1); Assert.False(DirectVulkanCapabilityPolicy.Queue2Request(info, 3));
+    }
+
     [Theory]
     [InlineData(3, 4, false, true, 1)]
     [InlineData(1, 4, true, true, 2)]

@@ -700,3 +700,14 @@ base with actual GPU readback. Invalid group masks, device indices,
 submit counts, unflagged nonzero dispatch and shader without the enabled
 extension are rejected. Existing PGR1 profile validates group device
 extension absence and passes three-frame presentation.
+
+Queue2 backend: on every native logical device creation, actual core 1.1
+`vkGetDeviceQueue2` with flags zero, selected family and queue index zero
+must return the identical actual native queue as legacy retrieval. The
+reviewed LP64 request validator and authoritative guest queue wrapper
+are shared by legacy retrieval and the future core 1.1 spelling.
+Protected queues, unknown pNext and invalid family/index remain
+unsupported. The core 1.1 guest symbol is intentionally **not** exposed
+while the guest version is 1.0 (there is no promoted KHR alias).
+The unit test checks the exact queue2 structure and negative domains;
+the real GPU probes exercise the actual Queue2-retrieved native queue.

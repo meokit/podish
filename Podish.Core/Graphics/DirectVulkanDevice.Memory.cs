@@ -86,7 +86,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private sealed partial class Device
     {
         internal nint AllocateMemory, FreeMemory, BindMemory, MapMemory, UnmapMemory, FlushRanges, InvalidateRanges, GetMemoryCommitment;
-        internal nint GetQueue, QueueWaitIdle, DeviceWaitIdle;
+        internal nint GetQueue, GetQueue2, QueueWaitIdle, DeviceWaitIdle;
         internal nint Queue;
         internal ulong QueueToken;
         internal uint QueueFamily, QueueFlags;
@@ -120,11 +120,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.InvalidateRanges = DeviceProc(s, d.Handle, "vkInvalidateMappedMemoryRanges\0"u8);
         d.GetMemoryCommitment = DeviceProc(s, d.Handle, "vkGetDeviceMemoryCommitment\0"u8);
         d.GetQueue = DeviceProc(s, d.Handle, "vkGetDeviceQueue\0"u8);
+        d.GetQueue2 = DeviceProc(s, d.Handle, "vkGetDeviceQueue2\0"u8);
         d.QueueWaitIdle = DeviceProc(s, d.Handle, "vkQueueWaitIdle\0"u8);
         d.DeviceWaitIdle = DeviceProc(s, d.Handle, "vkDeviceWaitIdle\0"u8);
         if (d.GetMemoryCommitment == 0 || d.AllocateMemory == 0 || d.FreeMemory == 0 || d.BindMemory == 0 || d.MapMemory == 0 ||
             d.UnmapMemory == 0 || d.FlushRanges == 0 || d.InvalidateRanges == 0 ||
-            d.GetQueue == 0 || d.QueueWaitIdle == 0 || d.DeviceWaitIdle == 0) return false;
+            d.GetQueue == 0 || d.GetQueue2 == 0 || d.QueueWaitIdle == 0 || d.DeviceWaitIdle == 0) return false;
 
         // These fixed offsets are Vulkan LP64 layouts, checked by the native
         // and guest ABI probes. Never pass a guest VkPhysicalDevice pointer.
@@ -160,8 +161,16 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.QueueFlags = queueFlags & ~8u;
         nint queue = 0;
         ((delegate* unmanaged<nint, uint, uint, nint*, void>)d.GetQueue)(d.Handle, family, 0, &queue);
-        if (queue == 0) return false;
-        d.Queue = queue;
+        // The native core floor is 1.1. Validate actual Queue2 identity
+        // against the legacy queue on every created device. No synthetic
+        // queue or cross-family/protected queue exists in this profile.
+        Span<byte> info = stackalloc byte[32]; InitHeader(info, 1000145003); Put32(info, 20, family);
+        if (!DirectVulkanCapabilityPolicy.Queue2Request(info, family)) return false;
+        nint queue2 = 0;
+        fixed (byte* p = info)
+            ((delegate* unmanaged<nint, void*, nint*, void>)d.GetQueue2)(d.Handle, p, &queue2);
+        if (queue == 0 || queue2 != queue) return false;
+        d.Queue = queue2;
         d.QueueToken = Token((uint)s.Token);
         return true;
     }
@@ -188,14 +197,26 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return d.Lost ? -4 : MappedRanges(d, task, (uint)f[2], f[3],
                     op == DirectVulkanOperation.FlushMappedMemoryRanges);
             case DirectVulkanOperation.GetDeviceQueue:
-                if ((uint)f[2] != d.QueueFamily || (uint)f[3] != 0) return InitializationFailed;
-                WriteDispatchable(s, task, f[4], DirectVulkanDispatchKind.Queue, d.QueueToken);
-                return Success;
+            {
+                // Both guest queue retrieval ABIs share the queue2
+                // validation and authoritative dispatch wrapper. Core 1.1
+                // spelling is gated until guest version promotion.
+                Span<byte> info = stackalloc byte[32]; InitHeader(info, 1000145003);
+                Put32(info, 20, (uint)f[2]); Put32(info, 24, (uint)f[3]);
+                return ResolveQueue2(s, d, task, info, f[4]);
+            }
             case DirectVulkanOperation.DeviceWaitIdle:
                 return WaitDevice(d);
             default:
                 return DispatchPools(s, d, task, f);
         }
+    }
+
+    private static int ResolveQueue2(Session s, Device d, FiberTask task, ReadOnlySpan<byte> info, ulong output)
+    {
+        if (!DirectVulkanCapabilityPolicy.Queue2Request(info, d.QueueFamily) || d.Queue == 0) return InitializationFailed;
+        WriteDispatchable(s, task, output, DirectVulkanDispatchKind.Queue, d.QueueToken);
+        return Success;
     }
 
     // VkGetDeviceMemoryCommitment is defined only for LAZILY_ALLOCATED

@@ -21,7 +21,7 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | vkGetBufferMemoryRequirements2 | no | vkGetBufferMemoryRequirements2KHR | KHR native requirements / bind / trim |
 | vkGetDescriptorSetLayoutSupport | no | vkGetDescriptorSetLayoutSupportKHR | KHR native requirements / bind / trim |
 | vkGetDeviceGroupPeerMemoryFeatures | no | vkGetDeviceGroupPeerMemoryFeaturesKHR | KHR actual singleton mask/DispatchBase; peer query has no legal singleton indices |
-| vkGetDeviceQueue2 | no | — | missing queue2 (unprotected valid domain) |
+| vkGetDeviceQueue2 | no | — | native queue2 backend verified; core spelling remains gated |
 | vkGetImageMemoryRequirements2 | no | vkGetImageMemoryRequirements2KHR | KHR native requirements / bind / trim |
 | vkGetImageSparseMemoryRequirements2 | no | vkGetImageSparseMemoryRequirements2KHR | KHR native requirements / bind / trim |
 | vkGetPhysicalDeviceExternalBufferProperties | no | — | missing external capability queries |
@@ -92,7 +92,7 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkDeviceGroupRenderPassBeginInfo | yes | VK_KHR_device_group |
 | VkDeviceGroupSubmitInfo | yes | VK_KHR_device_group |
 | VkDeviceQueueCreateFlagBits | — | protected memory disabled |
-| VkDeviceQueueInfo2 | — | missing queue2 |
+| VkDeviceQueueInfo2 | yes | reviewed native queue2 identity and guest validation; core spelling gated |
 | VkExportFenceCreateInfo | — | VK_KHR_external_fence |
 | VkExportMemoryAllocateInfo | — | VK_KHR_external_memory |
 | VkExportSemaphoreCreateInfo | — | VK_KHR_external_semaphore |

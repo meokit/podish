@@ -30,6 +30,15 @@ internal readonly record struct NativeMultiviewCapability(NativeMultiviewPath Pa
 internal static class DirectVulkanCapabilityPolicy
 {
     internal const uint MultiviewMinimumViews = 6, MultiviewMinimumInstanceIndex = (1u << 27) - 1;
+    // Exact reviewed LP64 VkDeviceQueueInfo2 (protected queues disabled).
+    internal static bool Queue2Request(ReadOnlySpan<byte> info, uint family)
+    {
+        if (info.Length != 32) return false;
+        static uint U32(ReadOnlySpan<byte> b, int offset) => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(b[offset..]);
+        return U32(info, 0) == 1000145003 && U32(info, 8) == 0 && U32(info, 12) == 0 &&
+            U32(info, 16) == 0 && U32(info, 20) == family && U32(info, 24) == 0;
+    }
+
     internal static NativeMultiviewCapability Multiview(uint instanceApi, uint physicalApi, bool extension,
         bool feature, uint views, uint instanceIndex, uint arrayLayers)
     {
