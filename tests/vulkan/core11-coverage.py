@@ -97,6 +97,7 @@ LIMITS = [
     ('limits.maxBoundDescriptorSets', 4, 4, 'Query + CreateLayout'),
     ('limits.maxDescriptorSetUniformBuffersDynamic', 8, 8, 'PhysicalProfile.DynamicUniforms / ordered offset snapshots'),
     ('limits.maxDescriptorSetStorageBuffersDynamic', 4, 4, 'PhysicalProfile.DynamicStorages / typed compute readback'),
+    ('limits.maxComputeWorkGroupInvocations', 128, 16, 'ComputeDomain / native 8x1 and 4x4 workgroups'),
     ('limits.maxVertexInputAttributes', 16, 4, 'typed float vector inputs, native SFLOAT/normalized fetch'),
     ('limits.maxVertexInputBindings', 16, 4, 'per-binding vertex/instance owner and range validation'),
     ('limits.maxVertexInputAttributeOffset', 2047, 248, 'bounded aligned native attribute offset'),
@@ -184,6 +185,8 @@ def render():
         'pointSizeRange': '1, 1: native unit point size, largePoints disabled',
         'lineWidthRange': '1, 1: native unit line width, wideLines disabled',
         'strictLines': 'native non-strict line behavior retained; unit line pixel domain verified',
+        'maxComputeWorkGroupSize': 'reviewed 8,4,1 caps; only 1x1, 8x1 and 4x4 shapes',
+        'maxComputeWorkGroupCount': 'BLOCKER: direct dispatch proven for bounded 64-invocation grids; native limit retained for legacy singleton DispatchBase',
     }
     for member in VULKAN_INVENTORY['structures']['VkPhysicalDeviceLimits']['members']:
         field = member['name']

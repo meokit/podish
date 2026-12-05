@@ -10,6 +10,53 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsComputeIndexDomainsAndRejectsRacingAccess()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("MultiInvocationShaderFixtures")!);
+        var modules = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match m in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(m.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(w => Convert.ToUInt32(w.Groups[1].Value, 16)).ToArray();
+            string name = m.Groups[1].Value;
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (name.Contains("unsafe"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            Assert.NotNull(shader!.ComputeDomain);
+            Assert.True(shader.ComputeDomain!.Multi);
+            Assert.Equal(2, shader.ComputeDomain.Arrays.Length);
+            Assert.Equal(2, shader.Storages.Length);
+            foreach (var resource in shader.Storages)
+            {
+                Assert.Equal(256u, resource.MinimumBytes);
+                Assert.False(resource.RobustEligible);
+                Assert.Equal(256u, Assert.Single(resource.Accesses).Length);
+            }
+            modules[name] = shader;
+        }
+        var globalX = modules["compute_global_x"].ComputeDomain!;
+        Assert.Equal(new DirectVulkanComputeWorkgroup(8, 1, 1), globalX.Workgroup);
+        Assert.True(globalX.Allows(8, 1, 1));
+        Assert.False(globalX.Allows(9, 1, 1));
+        var local = modules["compute_local_xy"].ComputeDomain!;
+        Assert.All(local.Arrays, a => Assert.Equal(new DirectVulkanComputeIndex(false, 1, 4), a.Index));
+        Assert.False(local.Allows(2, 1, 1));
+        var globalXY = modules["compute_global_xy"].ComputeDomain!;
+        Assert.All(globalXY.Arrays, a => Assert.Equal(new DirectVulkanComputeIndex(true, 1, 8), a.Index));
+        Assert.True(globalXY.Allows(2, 2, 1));
+        Assert.False(globalXY.Allows(3, 1, 1));
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsAndMergesVertexTextureStages()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

@@ -15,6 +15,7 @@
 #include "descriptor-array-probe.h"
 #include "descriptor-template-probe.h"
 #include "four-sets-probe.h"
+#include "multi-invocation-probe.h"
 #include "multiview-probe.h"
 #include "pending-images-probe.h"
 #include "pending-resources-probe.h"
@@ -687,6 +688,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(descriptor_template_probe(loader, physical, device, queue, pool) == 0);
     CHECK(four_sets_probe(loader, physical, device, queue, pool, false) == 0);
     CHECK(four_sets_probe(loader, physical, device, queue, pool, true) == 0);
+    CHECK(multi_invocation_probe(loader, physical, device, queue, pool) == 0);
     CHECK(descriptor_array_probe(loader, physical, device, queue, pool, 16) == 0);
     CHECK(descriptor_array_probe(loader, physical, device, queue, pool, 64) == 0);
     CHECK(descriptor_array_probe(loader, physical, device, queue, pool, 256) == 0);

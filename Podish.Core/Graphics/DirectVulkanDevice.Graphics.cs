@@ -275,6 +275,9 @@ internal sealed unsafe partial class DirectVulkanDevice
                 shaderViewportIndexLayer: (d.Extensions & GuestExtension.ShaderViewportIndexLayer) != 0);
             if (rc != Success || shader == null) return rc == Success ? FeatureNotPresent : rc;
             if (shader.PointSizeOne && !d.Profile.NativePointOne) return FeatureNotPresent;
+            if (shader.ComputeDomain is { } domain && !domain.Workgroup.FitsNative(
+                U32(d.Profile.NativeProperties, 528), U32(d.Profile.NativeProperties, 532),
+                U32(d.Profile.NativeProperties, 536), U32(d.Profile.NativeProperties, 540))) return FeatureNotPresent;
             if (shader.LayerIndex is uint layer && layer >= d.Profile.FramebufferLayers) return FeatureNotPresent;
             if (shader.Stage == 1 && (!DirectVulkanShaderValidator.InterfaceFits(shader.Outputs, d.Profile.VertexOutputComponents) ||
                     shader.Inputs.Any(input => input.Location >= d.Profile.VertexAttributes)) ||

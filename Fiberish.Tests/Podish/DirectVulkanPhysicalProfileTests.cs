@@ -94,6 +94,24 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(native, Get(profile.NativeProperties, 400));
     }
 
+    [Theory]
+    [InlineData(1024u, 1024u, 2u, 8u, 8u, 1u)]
+    [InlineData(1024u, 4u, 4u, 16u, 4u, 4u)]
+    [InlineData(4u, 1024u, 1024u, 1u, 1u, 1u)]
+    public void ComputeLocalSizeCapsRemainBoundedByNativeProperties(
+        uint nativeInvocations, uint nativeX, uint nativeY, uint invocations, uint x, uint y)
+    {
+        var original = Profile();
+        var props = original.NativeProperties.ToArray();
+        Put(props, 528, nativeInvocations); Put(props, 532, nativeX); Put(props, 536, nativeY); Put(props, 540, 64);
+        Assert.True(DirectVulkanPhysicalProfile.TryCreate(props, original.NativeMemoryProperties, 1024, 1UL << 30, out var profile));
+        Assert.Equal(invocations, Get(profile.GuestProperties, 528));
+        Assert.Equal(x, Get(profile.GuestProperties, 532));
+        Assert.Equal(y, Get(profile.GuestProperties, 536));
+        Assert.Equal(1u, Get(profile.GuestProperties, 540));
+        Assert.Equal(nativeInvocations, Get(profile.NativeProperties, 528));
+    }
+
     [Fact]
     public void LowerNativeCubeLimitConstrainsProfileIndependently()
     {

@@ -54,7 +54,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return rc;
         }
         return SaveGraphics(d, task, token, f[6], GraphicsKind.ComputePipeline, handle, layoutToken, 0,
-            0, 0, null, uniform: shader.Uniforms, storage: shader.Storages, pushCoverage: DirectVulkanPushCoverage.ForStages(32, shader.PushMask), dispatchBase: flags == DispatchBaseFlag);
+            0, 0, shader, uniform: shader.Uniforms, storage: shader.Storages, pushCoverage: DirectVulkanPushCoverage.ForStages(32, shader.PushMask), dispatchBase: flags == DispatchBaseFlag);
     }
 
     private static bool CanComputeRecord(Device d, CommandBuffer c) => (d.QueueFlags & 2) != 0 &&
@@ -98,8 +98,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                 c.Transfers.Add(new Transfer(range, access.Write ? range : null));
             }
         }
-        // Reject overlapping descriptor write ranges; the one-invocation
-        // profile does not prove distinct interface variables alias safely.
+        // Reject overlapping descriptor write ranges; even the injective
+        // per-array compute profile does not prove distinct resources alias safely.
         for (int i = c.ComputeStart; i < c.Transfers.Count; i++)
             for (int j = c.ComputeStart; j < i; j++)
             {
@@ -126,9 +126,12 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int RecordDispatch(Device d, CommandBuffer c, uint x, uint y, uint z)
     {
-        // One invocation by construction (shader LocalSize 1,1,1 and
-        // dispatch 1,1,1). No storage races or unproved invocation indices.
-        if (x != 1 || y != 1 || z != 1 || !RecordComputeResources(d, c)) return Poison(c);
+        // The validator's reviewed workgroup and array index metadata
+        // must prove bounds and injectivity for this exact native dispatch.
+        if (!GetGraphics(d, c.BoundCompute, GraphicsKind.ComputePipeline, out var pipeline) ||
+            pipeline.Shader?.ComputeDomain is not { } domain || !domain.Allows(x, y, z) ||
+            x > d.MaxDispatchX || y > d.MaxDispatchY || z > d.MaxDispatchZ ||
+            !RecordComputeResources(d, c)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, void>)d.DispatchCompute)(c.Handle, x, y, z);
         ComputeBarrier(d, c); c.ImageOperations++;
         return Success;

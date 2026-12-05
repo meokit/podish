@@ -161,6 +161,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!d.DeviceGroupEnabled || x != 1 || y != 1 || z != 1 ||
             bx >= d.MaxDispatchX || by >= d.MaxDispatchY || bz >= d.MaxDispatchZ ||
             !GetGraphics(d, c.BoundCompute, GraphicsKind.ComputePipeline, out var pipeline) ||
+            pipeline.Shader?.ComputeDomain is not { Multi: false } ||
             (bx != 0 || by != 0 || bz != 0) && !pipeline.DispatchBase ||
             !RecordComputeResources(d, c)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, uint, uint, uint, void>)d.DispatchBase)

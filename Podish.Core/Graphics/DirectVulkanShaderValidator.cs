@@ -59,7 +59,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal enum Interpolation : byte { Smooth, Flat, NoPerspective }
     internal readonly record struct InterfaceVariable(uint Location, uint Components,
         Interpolation Mode = Interpolation.Smooth);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false, bool PointSizeOne = false, uint PushMask = 0);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false, bool PointSizeOne = false, uint PushMask = 0, DirectVulkanComputeDomain? ComputeDomain = null);
 
     internal static bool VaryingsCompatible(ReadOnlySpan<InterfaceVariable> vertex, ReadOnlySpan<InterfaceVariable> fragment)
     {
@@ -253,7 +253,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61, StorageBuffer16BitCapability = 4433, DrawParametersCapability = 4427, ShaderViewportIndexLayerCapability = 5254;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
-            Layer = 9, ViewportIndex = 10, FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26, BaseVertex = 4424, BaseInstance = 4425, DrawIndex = 4426,
+            Layer = 9, ViewportIndex = 10, FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26, LocalInvocationId = 27, GlobalInvocationId = 28, BaseVertex = 4424, BaseInstance = 4425, DrawIndex = 4426,
             SubgroupSize = 36, NumSubgroups = 38, SubgroupId = 40, SubgroupLocalInvocationId = 41;
         private const uint BuiltIn = 11, Location = 30, None = uint.MaxValue;
         // Core opcodes from SPIRV-Headers; parsed instructions, not raw stream offsets.
@@ -266,7 +266,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             SpecConstantTrue = 48, SpecConstantFalse = 49, SpecConstant = 50, SpecConstantComposite = 51, SpecConstantOp = 52,
             Function = 54, FunctionEnd = 56, FunctionCall = 57, Variable = 59, Load = 61, Store = 62,
             AccessChain = 65, InBoundsAccessChain = 66, PtrAccessChain = 67, InBoundsPtrAccessChain = 70,
-            VectorExtractDynamic = 77, VectorInsertDynamic = 78,
+            VectorExtractDynamic = 77, VectorInsertDynamic = 78, CompositeExtract = 81, CopyObject = 83,
+            IAdd = 128, IMul = 132,
             SampledImage = 86, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
@@ -293,8 +294,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly Dictionary<uint, uint> _descriptorSets = [], _bindings = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _offsets = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _matrixStrides = [];
+        private readonly Dictionary<uint, uint> _arrayStrides = [];
+        private readonly Dictionary<uint, (bool Global, uint Component)> _invocationPointers = [];
+        private readonly Dictionary<uint, bool> _invocationVectors = [];
+        private readonly Dictionary<uint, DirectVulkanComputeIndex> _invocationIndices = [], _indexLocals = [];
+        private readonly Dictionary<(uint Root, uint Element, uint Member), DirectVulkanComputeIndex> _arrayIndices = [];
         private readonly HashSet<(uint Type, uint Member)> _columnMajor = [];
-        private readonly Dictionary<uint, (uint Root, uint Element, uint Block, uint Member, bool Writable, uint MemberType)> _resourcePointers = [];
+        private readonly Dictionary<uint, (uint Root, uint Element, uint Block, uint Member, bool Writable, uint MemberType, DirectVulkanComputeIndex? Index)> _resourcePointers = [];
         private readonly Dictionary<(uint Root, uint Element, uint Member), uint> _resourceAccesses = [];
         private readonly Dictionary<uint, uint> _imageLoads = [];
         private readonly Dictionary<uint, (uint Image, uint Sampler)> _sampledValues = [];
@@ -303,7 +309,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private byte[]? _entry;
         private uint[]? _interface;
         private uint _modeTarget, _workgroupSizeId;
-        private bool _originUpperLeft, _localSizeOne, _insideFunction;
+        private bool _originUpperLeft, _hasLocalSize, _insideFunction;
+        private DirectVulkanComputeWorkgroup _localSize;
+        private bool MultiCompute => _model == Compute && _hasLocalSize && _localSize.Multi;
         private int _instructions, _functionCount, _labelCount;
         private readonly Dictionary<uint, uint> _layerOutputStores = [];
         private uint? _layerIndex;
@@ -421,40 +429,126 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             return true;
         }
 
+        // Track only actual invocation-ID components and straight-line positive
+        // affine integer expressions. No pointer escapes or unknown local
+        // mutations can establish an index proof.
+        private bool InvocationAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w,
+            ReadOnlySpan<ParsedOperand> operands)
+        {
+            if (!MultiCompute) return true;
+            void Component(bool global, uint component)
+            {
+                if (component < 2) _invocationIndices[resultId] = new(global, component == 0 ? 1u : 0, component == 1 ? 1u : 0);
+            }
+            foreach (var operand in operands)
+            {
+                if (operand.Kind != 1 || operand.WordCount != 1) continue;
+                uint id = w[operand.Offset];
+                var variable = _variables[id];
+                if (variable.TypeId != 0 && variable.Storage == Input &&
+                    _decorations.TryGetValue(id, out var builtin) && builtin.Kind == BuiltIn &&
+                    builtin.Value is GlobalInvocationId or LocalInvocationId)
+                {
+                    bool global = builtin.Value == GlobalInvocationId;
+                    uint vector = _types[variable.TypeId].A;
+                    if (_types[vector].Kind != Op.TypeVector || _types[vector].B != 3 || !Int32(_types[vector].A)) return false;
+                    if (op == Op.Load && w.Length == 4 && w[3] == id && typeId == vector)
+                    {
+                        _invocationVectors.Add(resultId, global); continue;
+                    }
+                    if (op is Op.AccessChain or Op.InBoundsAccessChain && w.Length == 5 && w[3] == id &&
+                        _constants.TryGetValue(w[4], out uint component) && component < 3 &&
+                        _types[typeId].Kind == Op.TypePointer && _types[typeId].B == Input && _types[typeId].A == _types[vector].A)
+                    {
+                        _invocationPointers.Add(resultId, (global, component)); continue;
+                    }
+                    return false;
+                }
+                if (_invocationPointers.TryGetValue(id, out var pointer))
+                {
+                    if (op != Op.Load || w.Length != 4 || w[3] != id || !Int32(typeId)) return false;
+                    Component(pointer.Global, pointer.Component);
+                }
+                // An unoptimized GLSL shader often stores the ID into a
+                // function scalar. Only direct loads/stores of these locals
+                // are accepted, and Finish requires a single basic block.
+                if (variable.TypeId != 0 && variable.Storage == Function && Int32(_types[variable.TypeId].A))
+                {
+                    if (op == Op.Load && w.Length == 4 && w[3] == id && Int32(typeId))
+                    {
+                        if (_indexLocals.TryGetValue(id, out var index)) _invocationIndices[resultId] = index;
+                    }
+                    else if (op == Op.Store && w.Length == 3 && w[1] == id)
+                    {
+                        if (_invocationIndices.TryGetValue(w[2], out var index)) _indexLocals[id] = index;
+                        else _indexLocals.Remove(id);
+                    }
+                    else return false;
+                }
+            }
+            if (Int32(typeId))
+            {
+                if (op == Op.CompositeExtract && w.Length == 5 && _invocationVectors.TryGetValue(w[3], out bool global))
+                    Component(global, w[4]);
+                else if (op == Op.CopyObject && w.Length == 4 && _invocationIndices.TryGetValue(w[3], out var copy))
+                    _invocationIndices[resultId] = copy;
+                else if (op == Op.IAdd && w.Length == 5 && _invocationIndices.TryGetValue(w[3], out var a) &&
+                    _invocationIndices.TryGetValue(w[4], out var b) && DirectVulkanComputeIndex.TryAdd(a, b, out var sum))
+                    _invocationIndices[resultId] = sum;
+                else if (op == Op.IMul && w.Length == 5)
+                {
+                    if (_invocationIndices.TryGetValue(w[3], out var index) && _constants.TryGetValue(w[4], out uint scale) &&
+                        index.TryScale(scale, out var product) ||
+                        _invocationIndices.TryGetValue(w[4], out index) && _constants.TryGetValue(w[3], out scale) &&
+                        index.TryScale(scale, out product)) _invocationIndices[resultId] = product;
+                }
+            }
+            return true;
+        }
+
         private bool UniformAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w,
             ReadOnlySpan<ParsedOperand> operands)
         {
             bool uniformResult = typeId != 0 && _types[typeId].Kind == Op.TypePointer && _types[typeId].B is Uniform or PushConstant or StorageBuffer;
             if (uniformResult && op is not (Op.AccessChain or Op.InBoundsAccessChain)) return false;
-            (uint Root, uint Element, uint Block, uint Member, bool Writable, uint MemberType)? chain = null;
+            (uint Root, uint Element, uint Block, uint Member, bool Writable, uint MemberType, DirectVulkanComputeIndex? Index)? chain = null;
             foreach (var operand in operands)
             {
                 if (operand.Kind != 1 || operand.WordCount != 1) continue;
                 uint id = w[operand.Offset];
                 if (_variables[id].TypeId != 0 && _variables[id].Storage is Uniform or PushConstant or StorageBuffer)
                 {
-                    if (op is not (Op.AccessChain or Op.InBoundsAccessChain) || w.Length is not (5 or 6) ||
+                    if (op is not (Op.AccessChain or Op.InBoundsAccessChain) || w.Length is < 5 or > 7 ||
                         w[3] != id || !uniformResult) return false;
                     uint blockId = _types[_variables[id].TypeId].A, element = 0;
+                    int memberWord = 4;
                     bool push = _variables[id].Storage == PushConstant;
                     if (_types[blockId].Kind == Op.TypeArray)
                     {
-                        if (push || w.Length != 6 ||
+                        if (push || w.Length < 6 ||
                             !DescriptorArray(_types[blockId], out uint count) ||
                             !_constants.TryGetValue(w[4], out element) || element >= count) return false;
-                        blockId = _types[blockId].A;
+                        blockId = _types[blockId].A; memberWord++;
                     }
-                    else if (w.Length != 5) return false;
-                    if (!_constants.TryGetValue(w[^1], out uint member)) return false;
+                    if (!_constants.TryGetValue(w[memberWord], out uint member)) return false;
                     var block = _types[blockId];
                     bool writable = !push && (_variables[id].Storage == StorageBuffer || _bufferBlocks.Contains(blockId));
 
                     if ((push ? _model is not (Vertex or Fragment or Compute) : writable ? _model != Compute : _model is not (Vertex or Fragment or Compute)) ||
                         block.Kind != Op.TypeStruct || member >= block.Members!.Length ||
                         MemberBytes(blockId, member, block.Members[member], writable, push) == 0 ||
-                        _types[typeId].B != _variables[id].Storage ||
-                        _types[typeId].A != block.Members[member]) return false;
-                    chain = (id, element, blockId, member, writable, block.Members[member]);
+                        _types[typeId].B != _variables[id].Storage) return false;
+                    uint memberType = block.Members[member];
+                    DirectVulkanComputeIndex? arrayIndex = null;
+                    if (writable && ComputeArray(memberType, out _))
+                    {
+                        if (w.Length != memberWord + 2 || !_invocationIndices.TryGetValue(w[memberWord + 1], out var index) ||
+                            !index.IsLinear) return false;
+                        arrayIndex = index; memberType = _types[memberType].A;
+                    }
+                    else if (w.Length != memberWord + 1) return false;
+                    if (_types[typeId].A != memberType) return false;
+                    chain = (id, element, blockId, member, writable, memberType, arrayIndex);
                 }
                 else if (_resourcePointers.TryGetValue(id, out var pointer))
                 {
@@ -462,11 +556,19 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         typeId == pointer.MemberType;
                     bool store = pointer.Writable && op == Op.Store && w.Length == 3 && w[1] == id &&
                         _valueTypes[w[2]] == pointer.MemberType;
-                    if (!load && !store || store && _nonWritableMembers.Contains((pointer.Block, pointer.Member))) return false;
+                    if (!load && !store || store && (_nonWritableMembers.Contains((pointer.Block, pointer.Member)) || MultiCompute && pointer.Index == null)) return false;
                     // Validated direct resource member only, no pointer
                     // escape, atomics or arbitrary accesses. Reflect both
                     // conditional and unconditional accesses conservatively.
                     var key = (pointer.Root, pointer.Element, pointer.Member);
+                    if (pointer.Index is { } index)
+                    {
+                        // Every access to a given array member uses the
+                        // same injective expression; no cross-invocation
+                        // read/write indexing of that member.
+                        if (_arrayIndices.TryGetValue(key, out var prior) && prior != index) return false;
+                        _arrayIndices[key] = index;
+                    }
                     _resourceAccesses[key] = _resourceAccesses.GetValueOrDefault(key) | (load ? 1u : 2u);
                 }
             }
@@ -567,10 +669,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private bool BoundedAggregateAccess(Op op, ReadOnlySpan<uint> w)
         {
             // This is a bound check on already validated/decoded type and ID
-            // metadata, not a new SPIR-V grammar parser. The only nonconstant
-            // index proof is a direct load of a builtin whose draw domain is
-            // fixed by the host (VertexIndex 0..2, ViewIndex 0..5, and a
-            // pipeline-recorded InstanceIndex=0 constraint when needed).
+            // metadata, not a new SPIR-V grammar parser. Nonconstant
+            // indices require either an earlier bounded draw builtin proof
+            // or a reviewed storage array pointer whose invocation grid
+            // will be checked at every direct compute dispatch.
             if (op is Op.AccessChain or Op.InBoundsAccessChain)
             {
                 uint baseType = _valueTypes[w[3]];
@@ -589,7 +691,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             {
                                 if (!_constants.TryGetValue(w[i], out uint element) || element >= descriptors) return false;
                             }
-                            else if (!ArrayLength(t, out uint count) || !BoundedIndex(w[i], count)) return false;
+                            else if (!ArrayLength(t, out uint count) ||
+                                !BoundedIndex(w[i], count) && !(i == w.Length - 1 &&
+                                    _resourcePointers.TryGetValue(w[2], out var resource) && resource.Index != null)) return false;
                             pointee = t.A; break;
                         case Op.TypeVector: case Op.TypeMatrix:
                             if (!BoundedIndex(w[i], t.B)) return false;
@@ -609,7 +713,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         internal bool Visit(ushort opcode, uint typeId, uint resultId, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
         {
             if (++_instructions > 4096 || (_insideFunction && (!PositionOnlyBlockAccess((Op)opcode, typeId, resultId, w, operands) ||
-                !UserInterfaceAccess((Op)opcode, typeId, resultId, w, operands) || !UniformAccess((Op)opcode, typeId, resultId, w, operands) || !SampleAccess((Op)opcode, typeId, resultId, w, operands) || !BoundedAggregateAccess((Op)opcode, w)))) return false;
+                !UserInterfaceAccess((Op)opcode, typeId, resultId, w, operands) || !InvocationAccess((Op)opcode, typeId, resultId, w, operands) || !UniformAccess((Op)opcode, typeId, resultId, w, operands) || !SampleAccess((Op)opcode, typeId, resultId, w, operands) || !BoundedAggregateAccess((Op)opcode, w)))) return false;
             if (resultId != 0 && typeId != 0) _valueTypes[resultId] = typeId;
             if ((Op)opcode == Op.Load && w.Length == 4 && Int32(typeId) &&
                 _variables[w[3]].Storage == Input && _decorations.TryGetValue(w[3], out var builtin) && builtin.Kind == BuiltIn)
@@ -651,9 +755,14 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     _interface = w[(3 + (length + 4) / 4)..].ToArray();
                     return _interface.Length <= 16;
                 case Op.ExecutionMode:
-                    if (_originUpperLeft || _localSizeOne) return false;
+                    if (_originUpperLeft || _hasLocalSize) return false;
                     if (w[2] == OriginUpperLeft) _originUpperLeft = true;
-                    else if (w[2] == LocalSize && w.Length == 6 && w[3] == 1 && w[4] == 1 && w[5] == 1) _localSizeOne = true;
+                    else if (w[2] == LocalSize && w.Length == 6)
+                    {
+                        _localSize = new(w[3], w[4], w[5]);
+                        if (!_localSize.Reviewed) return false;
+                        _hasLocalSize = true;
+                    }
                     else return false;
                     _modeTarget = w[1]; return true;
                 case Op.TypeBool: _types[resultId] = new Type(Op.TypeBool, 0, 0); return true;
@@ -689,7 +798,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     return true;
                 case Op.ConstantComposite:
                     // In Vulkan 1.0 the WorkgroupSize builtin may override
-                    // LocalSize. Both encodings must prove one invocation,
+                    // LocalSize. Both encodings must agree on the reviewed size,
                     // not just the execution mode.
                     if (_decorations.TryGetValue(resultId, out var workgroup) &&
                         workgroup.Kind == BuiltIn && workgroup.Value == WorkgroupSize)
@@ -697,9 +806,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         var t = _types[typeId];
                         if (_model != Compute || _workgroupSizeId != 0 || w.Length != 6 ||
                             t.Kind != Op.TypeVector || t.B != 3 || !Int32(t.A) ||
-                            !_constants.TryGetValue(w[3], out uint x) || x != 1 ||
-                            !_constants.TryGetValue(w[4], out uint y) || y != 1 ||
-                            !_constants.TryGetValue(w[5], out uint z) || z != 1) return false;
+                            !_hasLocalSize || !_constants.TryGetValue(w[3], out uint x) || x != _localSize.X ||
+                            !_constants.TryGetValue(w[4], out uint y) || y != _localSize.Y ||
+                            !_constants.TryGetValue(w[5], out uint z) || z != _localSize.Z) return false;
                         _workgroupSizeId = resultId;
                     }
                     return true;
@@ -720,6 +829,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             return _decorations.TryAdd(w[1], new Decoration(w[2], w[3]));
                         case 2: _blocks.Add(w[1]); return true; // Block
                         case 3: _bufferBlocks.Add(w[1]); return true; // Vulkan 1.0 BufferBlock
+                        case 6: return _arrayStrides.TryAdd(w[1], w[3]); // ArrayStride
                         case 33: return _bindings.TryAdd(w[1], w[3]); // Binding
                         case 34: return _descriptorSets.TryAdd(w[1], w[3]); // DescriptorSet
                         case 13: return _interpolation.TryAdd(w[1], Interpolation.NoPerspective);
@@ -739,7 +849,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         default: return false;
                     }
                 case Op.GroupNonUniformElect:
-                    return subgroupBasic && _model == Compute && w.Length == 4 &&
+                    return subgroupBasic && !MultiCompute && _model == Compute && w.Length == 4 &&
                         _constants.TryGetValue(w[3], out uint scope) && scope == 3;
                 case Op.DecorationGroup: case Op.GroupDecorate: case Op.GroupMemberDecorate:
                 case Op.SpecConstantTrue: case Op.SpecConstantFalse: case Op.SpecConstant: case Op.SpecConstantComposite: case Op.SpecConstantOp:
@@ -747,14 +857,14 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     // Core1.1 compute-only, one invocation. The standard
                     // subgroupBarrier() encoding uses constant subgroup scopes
                     // and AcquireRelease with all GLSL subgroup memory classes.
-                    return subgroupBasic && _model == Compute && w.Length == 4 &&
+                    return subgroupBasic && !MultiCompute && _model == Compute && w.Length == 4 &&
                         _constants.TryGetValue(w[1], out uint execScope) && execScope == 3 &&
                         _constants.TryGetValue(w[2], out uint memoryScope) && memoryScope == 3 &&
                         _constants.TryGetValue(w[3], out uint semantics) && semantics == 0xd48;
                 case Op.MemoryBarrier:
                     // Only the buffer or complete subgroup memory barrier
                     // encodings. No workgroup/device-wide or unbounded waits.
-                    return subgroupBasic && _model == Compute && w.Length == 3 &&
+                    return subgroupBasic && !MultiCompute && _model == Compute && w.Length == 3 &&
                         _constants.TryGetValue(w[1], out uint barrierScope) && barrierScope == 3 &&
                         _constants.TryGetValue(w[2], out uint memorySemantics) && memorySemantics is 0x48 or 0xd48;
                 case Op.FunctionCall: case Op.LoopMerge:
@@ -788,6 +898,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (_columnMajor.Contains(key) || _matrixStrides.ContainsKey(key))
                 return !writable && _model == Vertex && Mat4(id) &&
                     _columnMajor.Contains(key) && _matrixStrides.GetValueOrDefault(key) == 16 ? 64u : 0u;
+            if (writable && ComputeArray(id, out uint count)) return count * 4;
             if (writable || push ? Vector4_32(id) : Float4(id)) return 16;
             var t = _types[id];
             if (relaxedLayout)
@@ -806,7 +917,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (length == 0 || length > limit || offset > limit - length) return false;
             var type = _types[memberType];
             bool narrow = Scalar16(memberType) || type.Kind == Op.TypeVector && Scalar16(type.A);
-            uint alignment = Mat4(memberType) ? 16u : narrow ? 2u : relaxedLayout ? 4u : 16u;
+            uint alignment = Mat4(memberType) ? 16u : narrow ? 2u : relaxedLayout || ComputeArray(memberType, out _) ? 4u : 16u;
             // Full block layout rules (including vector straddling) were
             // checked by the official validator before this byte reflection.
             return (offset & (alignment - 1)) == 0;
@@ -818,6 +929,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             return t.Kind == Op.TypeArray && _types[t.A].Kind == Op.TypeStruct &&
                 (_blocks.Contains(t.A) || _bufferBlocks.Contains(t.A)) &&
                 _constants.TryGetValue(t.B, out count) && count > 0 && count <= DirectVulkanPhysicalProfile.DescriptorSlotsCap;
+        }
+        private bool ComputeArray(uint id, out uint count)
+        {
+            count = 0;
+            var t = _types[id];
+            return MultiCompute && t.Kind == Op.TypeArray && (Int32(t.A) || Float32(t.A)) &&
+                _arrayStrides.GetValueOrDefault(id) == 4 && ArrayLength(t, out count);
         }
         private bool ArrayLength(Type t, out uint count) => _constants.TryGetValue(t.B, out count) && count is > 0 and <= 64;
         // Bound aggregate storage without implementing arbitrary recursive type
@@ -905,7 +1023,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         {
             if (_entry == null || _interface == null || _model == None ||
                 (_model == Fragment ? !_originUpperLeft || _modeTarget != _entryId :
-                 _model == Compute ? !_localSizeOne || _modeTarget != _entryId : _originUpperLeft || _localSizeOne)) return null;
+                 _model == Compute ? !_hasLocalSize || _modeTarget != _entryId : _originUpperLeft || _hasLocalSize)) return null;
+            if (MultiCompute && (_functionCount != 1 || _labelCount != 1 || _usesSubgroup || _usesMultiview)) return null;
+            foreach (uint array in _arrayStrides.Keys)
+                if (!ComputeArray(array, out _)) return null;
+            var computeArrays = new List<DirectVulkanComputeArrayAccess>();
             foreach (var decoration in _decorations)
                 if (decoration.Value.Kind == BuiltIn && decoration.Value.Value == WorkgroupSize &&
                     decoration.Key != _workgroupSizeId) return null;
@@ -1018,7 +1140,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         if (!_offsets.TryGetValue((blockId, member), out uint offset) ||
                             !MemberOffset(block.Members[member], offset, length, 256)) return null;
                         lengths[member] = length; offsets[member] = offset;
-                        robustEligible &= length == 16 && (offset & 15) == 0;
+                        robustEligible &= length == 16 && (offset & 15) == 0 && !ComputeArray(block.Members[member], out _);
                         required = Math.Max(required, offset + length);
                     }
                     // A statically indexed descriptor array can be large,
@@ -1030,8 +1152,14 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         bool writes = false;
                         for (uint member = 0; member < block.Members.Length; member++)
                         {
-                            uint access = _resourceAccesses.GetValueOrDefault((id, element, member));
+                            var key = (id, element, member);
+                            uint access = _resourceAccesses.GetValueOrDefault(key);
                             if (access == 0) continue;
+                            if (_arrayIndices.TryGetValue(key, out var arrayIndex))
+                            {
+                                if (!ComputeArray(block.Members[member], out uint count)) return null;
+                                computeArrays.Add(new(arrayIndex, count));
+                            }
                             (accesses ??= new List<StorageAccess>(4)).Add(new StorageAccess(offsets[member], lengths[member], (access & 1) != 0, (access & 2) != 0));
                             writes |= (access & 2) != 0;
                         }
@@ -1063,6 +1191,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     _decorations.TryGetValue(id, out var subgroupBuiltin) && subgroupBuiltin.Kind == BuiltIn &&
                     subgroupBuiltin.Value is SubgroupSize or NumSubgroups or SubgroupId or SubgroupLocalInvocationId &&
                     Int32(pointer.A)) continue;
+                if (MultiCompute && variable.Storage == Input && _decorations.TryGetValue(id, out var invocation) &&
+                    invocation.Kind == BuiltIn && invocation.Value is GlobalInvocationId or LocalInvocationId &&
+                    _types[pointer.A].Kind == Op.TypeVector && _types[pointer.A].B == 3 && Int32(_types[pointer.A].A)) continue;
                 if (_model == Compute) return null;
                 if (_model == Vertex && variable.Storage == Output)
                 {
@@ -1137,9 +1268,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             // using its old zero bound still require firstInstance=0,count=1.
             if (_pointSizeOne && (_functionCount != 1 || _labelCount != 1)) return null;
             if (inputs.Count != 0 && vertexBuiltins != 0 || _usesMultiview && _model == Compute || _usesSubgroup && _model != Compute) return null;
+            DirectVulkanComputeDomain? computeDomain = _model == Compute ? new(_localSize, computeArrays.ToArray()) : null;
+            if (computeDomain is { Multi: true } && !computeDomain.Allows(1, 1, 1)) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs != 0 && (fragmentOutputs & (fragmentOutputs + 1)) == 0 ||
                 _model == Compute && storageWrites
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), outputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex, _pointSizeOne, pushMask) : null;
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), outputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex, _pointSizeOne, pushMask, computeDomain) : null;
         }
     }
 }

@@ -59,7 +59,8 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int RecordDispatchIndirect(Device d, CommandBuffer c, ulong token, ulong offset)
     {
-        if (!RecordComputeResources(d, c) ||
+        if (!GetGraphics(d, c.BoundCompute, GraphicsKind.ComputePipeline, out var pipeline) ||
+            pipeline.Shader?.ComputeDomain is not { Multi: false } || !RecordComputeResources(d, c) ||
             !RecordIndirectRange(d, c, token, offset, IndirectKind.Dispatch, out var buffer)) return Poison(c);
         ((delegate* unmanaged<nint, ulong, ulong, void>)d.DispatchIndirect)(c.Handle, buffer.Handle, offset);
         ComputeBarrier(d, c); c.ImageOperations++;

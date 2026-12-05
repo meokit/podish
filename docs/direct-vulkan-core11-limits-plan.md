@@ -1641,3 +1641,64 @@ including guards is checked. Native host limits lower than these caps
 remain effective. These two counts now meet the inherited core minimum
 in the coverage matrix; this is not evidence that other core limits or
 mandatory semantics have been satisfied.
+
+### Bounded multi-invocation compute and fixed storage arrays
+
+In addition to the existing 1x1x1 compute profile, the validator now
+recognizes native local sizes 8x1x1 and 4x4x1, checked against the actual
+device's size/invocation limits. Both the execution mode and any
+WorkgroupSize builtin constant must agree. There is no new optional
+feature enable or software execution path. The guest local size and
+invocation limits are clamped to the reviewed 8,4,1 and 16, respectively,
+and still reduced by actual native values. They do not imply arbitrary
+combinations of those dimensions.
+
+Official SPIRV-Tools validation precedes the restricted resource proof.
+For a single straight-line function, the policy recognizes typed
+loads of GlobalInvocationId or LocalInvocationId (component pointer or
+vector extraction), direct scalar local copies, and positive affine
+integer addition/multiplication by a constant. A resource index must
+have the form x or x+y*stride with bounded coefficients and matching
+builtin origin. Every access to a particular array member must use the
+same index expression. Pointer escapes, arbitrary value-based indices,
+constant shared stores, loops, multiple basic blocks, subgroup
+operations in the multi profile, and shared workgroup memory are not
+accepted. Writable resources must use these injective array indices;
+the existing read-only uniform/scalar resource domain is retained.
+
+Fixed scalar float32/int32 storage members require explicit ArrayStride
+4, at most 64 elements and the existing 256-byte block extent. No
+runtime arrays, arbitrary resource indices, atomics, or unproved writes
+are accepted. At each actual vkCmdDispatch the validated local size,
+group counts, grid width/height and every accessed array length prove
+that the maximum index fits and distinct invocations cannot address
+the same element (row stride at least grid width when height exceeds
+one). Local indices constrain the dispatch to a single group. Total
+invocations are bounded to 64; direct group axes to eight and z to one,
+and native group count limits remain checked. Full declared array
+extent is required by the typed descriptor range; even a shortened
+robust buffer cannot satisfy it. Normal transfer snapshots stage the
+bounded array and preserve conditional/unaccessed words and external
+guards. Existing overlap rejection applies across resource ranges,
+so distinct descriptor views cannot alias an array writer. Multiple
+dispatches per command, indirect dispatch and nonzero DispatchBase
+are not opened to the multi-invocation profile.
+
+The three native fixtures use ordinary GLSL compiled to SPIR-V and
+different real dispatch shapes: 8x1 local, 3x1 group (24 elements);
+4x4 local, 1x1 group using LocalInvocationId (16 elements); and 4x4
+local, 2x2 groups using global flattened rows (64 elements). Each
+writes a nontrivial per-element integer expression from an input
+buffer, and checks every word in both buffers including outer guards
+and unused array entries. Direct negative probes reject legal SPIR-V
+with noninjective row stride, shared scalar array store or mixed
+local/global write indexes; they also reject excess/overlapping
+dispatch counts, shortened descriptors and aliased input/output.
+Pure tests exercise the proof independent of the driver and official
+reflection tests verify the range and index metadata.
+
+This proves the restricted compute domain, not the mandatory full
+core compute workgroup minima. In particular the native max group
+count remains exposed for the earlier singleton DispatchBase domain;
+it is not a claim that all such direct dispatch counts are supported.
+The coverage matrix records that blocker and the new local size caps.

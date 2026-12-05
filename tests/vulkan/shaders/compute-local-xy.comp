@@ -1,0 +1,8 @@
+#version 450
+layout(local_size_x=4, local_size_y=4, local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint value[64]; } inputData;
+layout(set=0,binding=1,std430) buffer Destination { uint value[64]; } outputData;
+void main() {
+    uint i = gl_LocalInvocationID.x + gl_LocalInvocationID.y * 4u;
+    outputData.value[i] = inputData.value[i] * 3u + i * 7u + 5u;
+}
