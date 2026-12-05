@@ -5,11 +5,18 @@ import struct
 import tempfile
 import unittest
 
-from abi import VULKAN, VULKAN_HAL_SONAME
+from abi import VULKAN, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry
 from generate import PAGE, SONAME, elf, thunks, write_if_changed
 
 
 class GeneratedElfTests(unittest.TestCase):
+    def test_registry_signatures(self):
+        self.assertEqual(len(VULKAN_REGISTRY), 138)
+        self.assertEqual(VULKAN_REGISTRY["vkWaitForFences"][1][-1], ["uint64_t timeout", "uint64_t"])
+        self.assertEqual(len(VULKAN_REGISTRY["vkCmdWaitEvents"][1]), 11)
+        self.assertRaises(AssertionError, vulkan_entry, ("vkCmdSetLineWidth", 1000, "borrow", "device"))
+        self.assertRaises(AssertionError, vulkan_entry, ("vkCmdWaitEvents", 1001, "borrow", "device"))
+
     def test_determinism_and_rebuild(self):
         first = elf(SONAME, *thunks())
         self.assertEqual(first, elf(SONAME, *thunks()))
