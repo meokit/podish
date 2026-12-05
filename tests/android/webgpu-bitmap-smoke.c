@@ -66,7 +66,7 @@ int main(void) {
         return 1;
 
     struct upload upload = {.display = eglGetDisplay(EGL_DEFAULT_DISPLAY)};
-    const EGLint context_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    const EGLint context_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     if (!eglInitialize(upload.display, NULL, NULL))
         return 2;
     upload.context = eglCreateContext(upload.display, NULL, EGL_NO_CONTEXT, context_attrs);

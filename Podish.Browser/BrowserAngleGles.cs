@@ -67,12 +67,13 @@ internal static partial class BrowserAngleGles
     }
 
     private readonly record struct Current(int Context, int Draw, int Read);
+    private readonly record struct Context(int Handle, int Version);
     private readonly record struct ImportedImage(int Handle, LinuxFile File);
 
     private sealed class Session
     {
         private int _nextId = 1;
-        private readonly Dictionary<int, int> _contexts = [];
+        private readonly Dictionary<int, Context> _contexts = [];
         private readonly Dictionary<int, Surface> _surfaces = [];
         private readonly Dictionary<int, ImportedImage> _images = [];
         private readonly Dictionary<FiberTask, Current> _bindings = [];
@@ -95,17 +96,17 @@ internal static partial class BrowserAngleGles
                         return -0x3006;
                     if (third is not (0 or 2 or 3))
                         return -0x3009;
-                    args[0] = (uint)_contexts.GetValueOrDefault(first);
+                    args[0] = (uint)_contexts.GetValueOrDefault(first).Handle;
                     var context = Call(op, default, args);
                     if (context <= 0)
                         return -0x3009;
                     var contextId = _nextId++;
-                    _contexts.Add(contextId, context);
+                    _contexts.Add(contextId, new Context(context, third == 0 ? 2 : third));
                     return contextId;
                 case 3:
-                    if (!_contexts.Remove(first, out context))
+                    if (!_contexts.Remove(first, out var deletedContext))
                         return -0x3006;
-                    args[0] = (uint)context;
+                    args[0] = (uint)deletedContext.Handle;
                     return Call(op, default, args);
                 case 4:
                 case 18:
@@ -282,7 +283,8 @@ internal static partial class BrowserAngleGles
                         return -(int)Errno.EINVAL;
                     break;
                 case 169: case 174: // glTexImage2D, glTexSubImage2D
-                    if (GetInteger(current, 0x88ef) != 0) // GL_PIXEL_UNPACK_BUFFER_BINDING
+                    var es3 = _contexts.GetValueOrDefault(current.Context).Version >= 3;
+                    if (es3 && GetInteger(current, 0x88ef) != 0) // GL_PIXEL_UNPACK_BUFFER_BINDING
                     {
                         if (a[8] > uint.MaxValue)
                             return -(int)Errno.EINVAL;
@@ -292,7 +294,7 @@ internal static partial class BrowserAngleGles
                     source = a[8];
                     if (source != 0)
                         size = PixelBytes(current, (int)args[op == 169 ? 3 : 4],
-                            (int)args[op == 169 ? 4 : 5], args[6], args[7]);
+                            (int)args[op == 169 ? 4 : 5], args[6], args[7], es3);
                     else if (op == 174 && args[4] != 0 && args[5] != 0)
                         return -(int)Errno.EINVAL;
                     break;
@@ -352,7 +354,7 @@ internal static partial class BrowserAngleGles
             _ => 0,
         };
 
-        private long PixelBytes(Current current, int width, int height, uint format, uint type)
+        private long PixelBytes(Current current, int width, int height, uint format, uint type, bool es3)
         {
             if (width <= 0 || height <= 0)
                 return 0;
@@ -378,9 +380,11 @@ internal static partial class BrowserAngleGles
             var alignment = GetInteger(current, 0x0cf5); // GL_UNPACK_ALIGNMENT
             if (alignment is not (1 or 2 or 4 or 8))
                 alignment = 4;
-            var rowLength = GetInteger(current, 0x0cf2);
-            var skipRows = GetInteger(current, 0x0cf3);
-            var skipPixels = GetInteger(current, 0x0cf4);
+            // These unpack queries are core in GLES3. Issuing them in GLES2 would
+            // leak GL_INVALID_ENUM into the application's next glGetError.
+            var rowLength = es3 ? GetInteger(current, 0x0cf2) : 0;
+            var skipRows = es3 ? GetInteger(current, 0x0cf3) : 0;
+            var skipPixels = es3 ? GetInteger(current, 0x0cf4) : 0;
             var stride = ((long)(rowLength > 0 ? rowLength : width) * bytes + alignment - 1) & -alignment;
             if (skipRows < 0 || skipPixels < 0 || stride > int.MaxValue)
                 return -1;
@@ -455,7 +459,7 @@ internal static partial class BrowserAngleGles
             fixed (uint* words = args)
             fixed (byte* data = payload)
             {
-                return CommandAngleGles(op, _contexts.GetValueOrDefault(current.Context),
+                return CommandAngleGles(op, _contexts.GetValueOrDefault(current.Context).Handle,
                     _surfaces.GetValueOrDefault(current.Draw)?.BufferId ?? 0,
                     _surfaces.GetValueOrDefault(current.Read)?.BufferId ?? 0, (nint)words, (nint)data, payload.Length);
             }
@@ -474,7 +478,7 @@ internal static partial class BrowserAngleGles
             }
             foreach (var context in _contexts.Values)
             {
-                args[0] = (uint)context;
+                args[0] = (uint)context.Handle;
                 Call(3, default, args);
             }
             foreach (var surface in _surfaces.Values)
