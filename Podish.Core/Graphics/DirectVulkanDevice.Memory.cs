@@ -66,12 +66,14 @@ internal sealed unsafe partial class DirectVulkanDevice
     private sealed record Mapping(Process Process, VMAManager Memory, VmArea Area,
         ulong AreaStart, ulong AreaLength, ulong GuestAddress, nint HostAddress, ulong Offset, ulong Length)
     {
-        internal bool Valid => !Process.MemoryReleased && ReferenceEquals(Process.Mem, Memory) &&
-            ReferenceEquals(Memory.FindVmArea(AreaStart), Area) && Area.Start == AreaStart && Area.Length == AreaLength;
+        private bool SameArea => !Process.MemoryReleased && ReferenceEquals(Process.Mem, Memory) &&
+            ReferenceEquals(Memory.FindVmArea(AreaStart), Area) && Area.Start == AreaStart && Area.Length == AreaLength &&
+            !Area.IsFileBacked;
+        internal bool Valid => SameArea && Area.DontFork;
 
         internal void Release()
         {
-            if (!Valid) return;
+            if (!SameArea) return;
             var thread = Process.Threads.FirstOrDefault(thread => !thread.Exited);
             if (thread != null) Memory.UnmapDeviceStaging(thread.CPU, Area, AreaStart, AreaLength);
         }
@@ -87,7 +89,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal ulong MapAlignment, AtomSize, MemoryBytes;
         internal MemoryType[] MemoryTypes = [];
         internal readonly Dictionary<ulong, Allocation> Allocations = [];
-        internal bool Lost;
+        internal bool Lost, Pending;
     }
 
     private static bool IsPowerOfTwo(ulong value) => value != 0 && (value & (value - 1)) == 0;
@@ -178,7 +180,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.DeviceWaitIdle:
                 return WaitDevice(d);
             default:
-                return InitializationFailed;
+                return DispatchPools(s, d, task, f);
         }
     }
 
@@ -288,7 +290,13 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private void CloseMemories(Device d)
     {
-        foreach (var pair in d.Allocations.ToArray()) ReleaseAllocation(d, pair.Key, pair.Value);
+        while (d.Allocations.Count != 0)
+        {
+            var enumerator = d.Allocations.GetEnumerator();
+            if (!enumerator.MoveNext()) break;
+            var pair = enumerator.Current;
+            ReleaseAllocation(d, pair.Key, pair.Value);
+        }
     }
 
     private int Map(Device d, FiberTask task, ulong token, ulong offset, ulong requested, uint flags, ulong output)
@@ -308,14 +316,15 @@ internal sealed unsafe partial class DirectVulkanDevice
             return MemoryMapFailed;
         }
         Mapping? staging = null;
+        VmArea? stagingArea = null;
+        var addressSpace = task.Process.Mem;
         bool installed = false;
         try
         {
-            var addressSpace = task.Process.Mem;
             ulong mask = d.MapAlignment - 1;
             ulong padding = (offset & mask) + mask;
             VmArea area;
-            try { area = addressSpace.MapDeviceStaging(task.CPU, length + padding, "Vulkan mapped memory staging"); }
+            try { area = stagingArea = addressSpace.MapDeviceStaging(task.CPU, length + padding, "Vulkan mapped memory staging"); }
             catch (OutOfMemoryException) { return OutOfHostMemory; }
             ulong guest = ((area.Start + mask) & ~mask) + (offset & mask);
             staging = new Mapping(task.Process, addressSpace, area, area.Start, area.Length, guest, host, offset, length);
@@ -334,7 +343,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!installed)
             {
                 ((delegate* unmanaged<nint, ulong, void>)d.UnmapMemory)(d.Handle, memory.Handle);
-                staging?.Release();
+                if (staging != null) staging.Release();
+                else if (stagingArea != null)
+                    addressSpace.UnmapDeviceStaging(task.CPU, stagingArea, stagingArea.Start, stagingArea.Length);
             }
         }
     }
@@ -418,10 +429,16 @@ internal sealed unsafe partial class DirectVulkanDevice
         return rc;
     }
 
+    private static int CompleteWait(Device d, int rc)
+    {
+        if (rc is Success or DeviceLost) d.Pending = false;
+        return Track(d, rc);
+    }
+
     private static int WaitQueue(Device d) =>
-        Track(d, ((delegate* unmanaged<nint, int>)d.QueueWaitIdle)(d.Queue));
+        CompleteWait(d, ((delegate* unmanaged<nint, int>)d.QueueWaitIdle)(d.Queue));
 
     private static int WaitDevice(Device d) =>
-        Track(d, ((delegate* unmanaged<nint, int>)d.DeviceWaitIdle)(d.Handle));
+        CompleteWait(d, ((delegate* unmanaged<nint, int>)d.DeviceWaitIdle)(d.Handle));
 }
 #endif

@@ -54,8 +54,8 @@ same lifetime gate as ordinary calls.
   mapped allocation bounds.
 - Noncoherent invalidate invokes host invalidate then copies the
   specified range back to staging. Coherent invalidate never overwrites
-  newer guest CPU writes. GPU submission will synchronize the coherent
-  intervals used by its commands (see next implementation stage).
+  newer guest CPU writes. GPU submission synchronizes the coherent
+  intervals used by its commands (see below).
 - A single queue is retrieved for the one queue family/index requested
   at device creation. The same token is returned on repeated retrieval.
 
@@ -82,5 +82,133 @@ PASS: generated Vulkan instance/device/buffer bridge
 ```
 
 The four generator structural tests pass. Native CLI managed build was
-rebuilt against the existing baseline emulator artifact. GPU command
-submission/readback is the next independent implementation slice.
+rebuilt against the existing baseline emulator artifact. The memory foundation was committed independently as `7496d3f9`.
+
+
+## Headless GPU transfer slice
+
+Opcodes 27–37 extend the same table-driven ELF (39 exported Vulkan
+functions including the two proc resolvers). The additional functions are
+`vkCreateCommandPool`, `vkDestroyCommandPool`, `vkResetCommandPool`,
+`vkAllocateCommandBuffers`, `vkFreeCommandBuffers`, `vkBeginCommandBuffer`,
+`vkEndCommandBuffer`, `vkResetCommandBuffer`, `vkCmdFillBuffer`,
+`vkCmdCopyBuffer` and `vkQueueSubmit`. The host advertises no optional
+physical-device features; it accepts a null or all-zero enabled-features
+structure. Unknown procedure names resolve to NULL.
+
+The supported recording and submission contract is deliberately narrow:
+
+- One queue from a graphics/compute queue family, up to eight pools and
+  32 live primary command buffers per device; allocate one at a time.
+  Pool ownership, reset flags and command state are checked; begin supports
+  zero or ONE_TIME_SUBMIT flags. Pool destruction implicitly frees children.
+- Up to 16 fill/copy operations in each recording. Copy takes exactly one
+  region; source/destination must be bound to valid same-device allocations,
+  have applicable transfer usage, be in bounds, aligned to four bytes, and
+  not overlap in allocation memory. Fill accepts a four-byte-aligned size
+  or WHOLE_SIZE. The host emits a conservative native transfer/host memory
+  barrier after each operation. No guest barrier structures are accepted.
+- One submit with one executable primary command buffer, no fence,
+  semaphores or extension chains. The host calls the real driver queue
+  submit and waits idle synchronously under the lifetime gate before the
+  ioctl returns. This is not a high-throughput asynchronous queue design.
+- Before submit, validate every recorded resource and relevant staging VMA;
+  upload mapped coherent source intersections. After GPU completion,
+  refresh only mapped coherent destination intersections, preserving
+  unrelated guest CPU writes. Noncoherent staging uses explicit flush and
+  invalidate, never implicit upload/download at submit. Legal Vulkan
+  external synchronization and CPU/GPU data-race rules still apply.
+- Invalid void recording operations poison the recording; End/Submit
+  refuse it until reset. Destroying a referenced buffer invalidates the
+  recorded command; stale, wrong-kind and cross-device handles cannot
+  reach the driver. A successful one-time recording cannot resubmit.
+  Command pools are destroyed before buffers, which are destroyed before
+  native mapped allocations, then the logical device and instance.
+
+The owner gate binds the file description to one guest process, including
+SMP threads but not a forked child. All lifetime/driver access is serialized
+by the same gate. Native wait failures are handled conservatively: after a
+successful submit, queue-wait failure other than DEVICE_LOST triggers a
+device wait. If completion still cannot be established, normal dispatch is
+blocked, teardown retries the wait, and unresolved native resources and the
+library reference are retained rather than destroying potentially in-flight
+objects. The native allocation and instance quotas stay charged for the
+container, while independent guest staging can be detached. This rare
+persistent-driver-failure path is a deliberate resource-leak fail-safe,
+not a tested recovery strategy. Host-driver fault injection remains pending.
+
+### Reproduction
+
+Use the existing [build and opt-in procedure](direct-vulkan-bridge.md).
+The Bionic fixture needs Clang + LLD and Vulkan public headers to compile
+**the test only**, not the embedded driver-facing library:
+
+```sh
+PODISH_VK_DATA_PLANE=1 tests/vulkan/run-direct-bridge.sh \
+  "$PWD/Podish.Cli/bin/Release/net12.0/Podish.Cli.dll" \
+  /path/to/android13-rootfs /path/to/host/vulkan/library /path/to/Vulkan-Headers/include
+
+PODISH_VK_DATA_PLANE=1 PODISH_VK_SMP=1 tests/vulkan/run-direct-bridge.sh \
+  "$PWD/Podish.Cli/bin/aarch64-smp/Release/net12.0/Podish.Cli.dll" \
+  /path/to/android13-rootfs /path/to/host/vulkan/library /path/to/Vulkan-Headers/include
+```
+
+Set `PODISH_VK_PREFER_NONCOHERENT=1` to prefer a compatible noncoherent
+host-visible memory type if the native driver exposes one. The probe
+explicitly reports a skip when none is available. For the older discovery,
+memory and SMP shared-device probe, omit `PODISH_VK_DATA_PLANE`.
+
+### 2026-12-05 acceptance (Apple M5 Max)
+
+Base `45a64241` (generated graphics integration acceptance). The independent
+worktree rebuilt managed Native and SMP CLI and published the AArch64 Wasm
+browser against existing native emulator artifacts; this was not a fresh
+recompile of fibercpu. The main worktree's uncommitted files were neither
+applied nor modified.
+
+| Check | Result |
+| --- | --- |
+| Bionic data plane, MoltenVK | PASS; coherent CPU staging, device-only GPU allocation never mapped |
+| Bionic data plane, packaged KosmicKrisp | PASS; coherent CPU staging, host-visible GPU allocation never mapped |
+| Bionic 4-vCPU, 4 pthreads, both drivers | PASS; independent GPU resource lifetimes, abandoned fd with live pool, bound memory and mapping cleaned |
+| Bionic fork/process ownership, both drivers | PASS; child cannot dispatch inherited descriptor, parent remains usable |
+| Discovery/memory SMP, both drivers | PASS; 32 concurrent instance and buffer lifetimes, abandoned fd / stale token checks |
+| Native Core test suite | PASS; 2452 passed, 1 skipped, 0 failed |
+| Native GLES i386 generated and legacy | PASS; both GLES 3.0 probes |
+| Venus UAPI, valid and unavailable direct library | PASS; both Venus readiness probes, no replacement of Venus selection |
+| Browser Release publish and Chrome WebGPU ANGLE | PASS; generated Bionic GLES 3 draw/presentation and legacy EGL window 2 GPU-only frames, both exit zero; 540×320 canvas sample center red, background RGB (32,64,128) generated and blue legacy |
+| Python-only generation / ABI | PASS; four structural tests, inventory check, MSBuild generation with PATH containing only Python and sh; deterministic ELF and C# outputs |
+| Noncoherent native GPU path | SKIP on both drivers (no compatible noncoherent host-visible type); coherent fallback still passed |
+
+The actual GPU test is not a mock: CPU writes a patterned 1024-byte region
+and the host GPU executes copy into an offset destination; the untouched
+bytes retain their sentinel values. A distinct never-mapped 4096-byte
+allocation is filled by the GPU and copied back. Combined and separate
+submissions, partial coherent mapping readback, unmap/remap persistence,
+nonzero memory binding offsets, invalid create/output/submit parameters,
+wrong/stale handles, repeated frees and one-time command rejection are
+checked. Both drivers emitted:
+
+```text
+PASS: inherited descriptor cannot dispatch outside owning guest process
+PASS: real Vulkan GPU copy 1024 bytes, GPU fill/copy 4096 bytes, mapped readback and lifetime checks
+PASS: SMP abandoned descriptor cleans live command pool, bound memory and mapping
+PASS: 4 concurrent independent Vulkan GPU data-plane lifetimes
+```
+
+ELF inspection: ELF64 LE DYN, AArch64, 39 function exports (+ null symbol),
+no imports/relocations; SHA-256 of deterministic Vulkan ELF
+`3cfb3224802f9f006c2d47879f74266b7de1a2366a4755678563b98b6f2379dd`.
+
+## Explicitly out of scope
+
+This is a restricted transfer probe, not a conformant Vulkan 1.0 driver.
+There are no images, image memory, shaders, pipelines, descriptors,
+draw/dispatch, arbitrary barriers, multi-queue, asynchronous submission,
+fences/semaphores/events, sparse/external/protected memory, extensions,
+Android loader/HAL, AHardwareBuffer, swapchain or WSI/presentation.
+Driver-owned pages are not imported into the guest; staging copies and
+synchronous waits have costs and no performance win is claimed. Noncoherent
+execution needs a real driver exposing a compatible noncoherent memory type.
+The bridge remains native/opt-in; Venus is the existing Android application
+path and Wasm continues to use WebGPU ANGLE.

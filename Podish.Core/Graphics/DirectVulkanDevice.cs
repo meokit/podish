@@ -16,7 +16,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     internal const string GuestPath = "/run/podish-vulkan-direct";
     private const uint Request = DirectVulkanAbi.Request;
     private const int Success = 0, Incomplete = 5, InitializationFailed = -3,
-        LayerNotPresent = -6, ExtensionNotPresent = -7, IncompatibleDriver = -9;
+        LayerNotPresent = -6, ExtensionNotPresent = -7, FeatureNotPresent = -8, IncompatibleDriver = -9;
     private const uint Version10 = 1u << 22;
     private const int MaxPhysicalDevices = 64, MaxQueueFamilies = 256, MaxInstances = 32, MaxDevices = 8, MaxBuffers = 64;
 
@@ -31,7 +31,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private readonly HashSet<Session> _sessions = [];
     private uint _nextToken = 1;
     private int _liveInstances;
-    private bool _disposed;
+    private bool _disposed, _retainLibrary;
 
     internal DirectVulkanDevice(string path)
     {
@@ -125,14 +125,24 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         internal readonly Dictionary<ulong, Buffer> Buffers = [];
     }
 
-    private void CloseDevice(Device device)
+    private bool CloseDevice(Device device)
     {
-        // All accepted submissions complete before leaving the lifetime gate.
+        // A wait failure other than DEVICE_LOST does not prove completion.
+        // Never destroy a command pool or free memory that may still be in use.
+        if (device.Pending)
+        {
+            WaitDevice(device);
+            if (device.Pending) return false;
+        }
+        // All successful submissions complete before leaving the lifetime gate.
+        // Command pools own the native command buffers: destroy before resources.
+        CloseCommandPools(device);
         foreach (var buffer in device.Buffers.Values)
             ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
         device.Buffers.Clear();
         CloseMemories(device);
         ((delegate* unmanaged<nint, void*, void>)device.Destroy)(device.Handle, null);
+        return true;
     }
 
     private void Open(Session session)
@@ -153,8 +163,23 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (!_sessions.Remove(session)) return;
         if (session.Instance != 0)
         {
-            foreach (var device in session.Devices.Values) CloseDevice(device);
+            bool allClosed = true;
+            foreach (var device in session.Devices.Values)
+            {
+                if (CloseDevice(device)) continue;
+                allClosed = false;
+                // Staging is independent guest memory; detach it without
+                // touching a potentially busy native allocation. Retain the
+                // driver/instance, and keep the native allocation quota charged.
+                foreach (var allocation in device.Allocations.Values)
+                    allocation.Map?.Release();
+            }
             session.Devices.Clear();
+            if (!allClosed)
+            {
+                _retainLibrary = true;
+                return;
+            }
             if (session.Destroy != 0)
                 ((delegate* unmanaged<nint, void*, void>)session.Destroy)(session.Instance, null);
             session.Instance = 0;
@@ -169,7 +194,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (_disposed) return;
             _disposed = true;
             foreach (var session in _sessions.ToArray()) CloseLocked(session);
-            NativeLibrary.Free(_library);
+            if (!_retainLibrary) NativeLibrary.Free(_library);
         }
     }
 
@@ -256,11 +281,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
         if (s.Devices.TryGetValue(f[1], out var device))
         {
+            if (device.Pending && f[0] != (ulong)DirectVulkanOperation.DestroyDevice &&
+                f[0] != (ulong)DirectVulkanOperation.DeviceWaitIdle) return DeviceLost;
             switch ((DirectVulkanOperation)f[0])
             {
                 case DirectVulkanOperation.DestroyDevice:
                     if (f[2] != 0) return InitializationFailed;
-                    CloseDevice(device);
+                    if (!CloseDevice(device)) return DeviceLost;
                     s.Devices.Remove(f[1]);
                     return Success;
                 case DirectVulkanOperation.CreateBuffer:
@@ -269,6 +296,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                     if (f[3] != 0) return InitializationFailed;
                     if (f[2] == 0) return Success;
                     if (!device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
+                    InvalidateBufferCommands(device, f[2]);
                     ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
                     return Success;
                 case DirectVulkanOperation.GetBufferMemoryRequirements:
@@ -287,9 +315,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         }
 
         foreach (var candidate in s.Devices.Values)
+        {
             if (candidate.QueueToken == f[1])
-                return (DirectVulkanOperation)f[0] == DirectVulkanOperation.QueueWaitIdle
-                    ? WaitQueue(candidate) : InitializationFailed;
+                return Track(candidate, DispatchQueue(candidate, task, f));
+            if (candidate.Commands.TryGetValue(f[1], out var command))
+                return Track(candidate, DispatchCommand(candidate, command, task, f));
+        }
 
         // Resolve opaque tokens only within the session that owns them.
         if (s.Instance == 0 || s.PhysicalTokens == null) return InitializationFailed;
@@ -299,7 +330,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         switch ((DirectVulkanOperation)f[0])
         {
             case DirectVulkanOperation.GetPhysicalDeviceProperties: Query(task, s.Properties, physical, f[2], 824); return Success;
-            case DirectVulkanOperation.GetPhysicalDeviceFeatures: Query(task, s.Features, physical, f[2], 220); return Success;
+            case DirectVulkanOperation.GetPhysicalDeviceFeatures:
+                // This subset implements no optional device feature. Do not
+                // advertise the driver's unrelated hardware capabilities.
+                Span<byte> features = stackalloc byte[220];
+                features.Clear();
+                Write(task, f[2], features);
+                return Success;
             case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties: Query(task, s.Memory, physical, f[2], 520); return Success;
             case DirectVulkanOperation.GetPhysicalDeviceQueueFamilyProperties: return Queues(s, task, physical, f[2], f[3]);
             case DirectVulkanOperation.CreateDevice:
@@ -506,10 +543,17 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         Span<byte> bytes = stackalloc byte[72];
         Read(task, info, bytes);
         if (U32(bytes, 0) != 3 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 ||
-            U32(bytes, 20) != 1 || U64(bytes, 64) != 0)
+            U32(bytes, 20) != 1)
             return InitializationFailed;
         if (U32(bytes, 32) != 0) return LayerNotPresent;
         if (U32(bytes, 48) != 0) return ExtensionNotPresent;
+        ulong enabledFeatures = U64(bytes, 64);
+        if (enabledFeatures != 0)
+        {
+            Span<byte> features = stackalloc byte[220];
+            Read(task, enabledFeatures, features);
+            if (features.IndexOfAnyExcept((byte)0) >= 0) return FeatureNotPresent;
+        }
         ulong queueAddress = U64(bytes, 24);
         Read(task, queueAddress, bytes[..40]);
         if (U32(bytes, 0) != 2 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 || U32(bytes, 24) != 1)
@@ -545,22 +589,29 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
         if (destroy == 0) destroy = _destroyDevice;
         if (destroy == 0) return InitializationFailed;
-        var device = new Device(handle, destroy)
+        Device device;
+        try { device = new Device(handle, destroy); }
+        catch
         {
-            CreateBuffer = DeviceProc(s, handle, "vkCreateBuffer\0"u8),
-            DestroyBuffer = DeviceProc(s, handle, "vkDestroyBuffer\0"u8),
-            BufferRequirements = DeviceProc(s, handle, "vkGetBufferMemoryRequirements\0"u8)
-        };
+            ((delegate* unmanaged<nint, void*, void>)destroy)(handle, null);
+            throw;
+        }
+        bool initialized;
         try
         {
-            if (device.CreateBuffer == 0 || device.DestroyBuffer == 0 || device.BufferRequirements == 0 ||
-                !InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)))
-            {
-                CloseDevice(device);
-                return InitializationFailed;
-            }
+            device.CreateBuffer = DeviceProc(s, handle, "vkCreateBuffer\0"u8);
+            device.DestroyBuffer = DeviceProc(s, handle, "vkDestroyBuffer\0"u8);
+            device.BufferRequirements = DeviceProc(s, handle, "vkGetBufferMemoryRequirements\0"u8);
+            initialized = device.CreateBuffer != 0 && device.DestroyBuffer != 0 && device.BufferRequirements != 0 &&
+                InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) &&
+                InitializeCommands(s, device);
         }
         catch { CloseDevice(device); throw; }
+        if (!initialized)
+        {
+            CloseDevice(device);
+            return InitializationFailed;
+        }
         try
         {
             s.Devices.Add(token, device);
@@ -594,6 +645,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (buffer == 0) return InitializationFailed;
         MemoryRequirements requirements = default;
         ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)device.BufferRequirements)(device.Handle, buffer, &requirements);
+        // Keep the driver's original memory type indices while masking out
+        // types this bridge cannot allocate. This does not alter native bind ABI.
+        uint supportedTypes = 0;
+        for (int i = 0; i < device.MemoryTypes.Length; i++)
+            if ((device.MemoryTypes[i].Flags & ~0xfu) == 0)
+                supportedTypes |= 1u << i;
+        requirements.TypeBits &= supportedTypes;
         if (requirements.Size < size || !IsPowerOfTwo(requirements.Alignment) || requirements.TypeBits == 0)
         {
             ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer, null);

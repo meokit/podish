@@ -24,8 +24,15 @@ for lib in libc libdl libm libdl_android; do
 done
 extra=()
 run_extra=()
+probe=direct-discovery-probe.c
+if [[ ${PODISH_VK_DATA_PLANE:-0} == 1 ]]; then
+    probe=direct-data-plane-probe.c
+fi
+if [[ ${PODISH_VK_PREFER_NONCOHERENT:-0} == 1 ]]; then
+    extra+=(-DPODISH_VK_PREFER_NONCOHERENT)
+fi
 if [[ ${PODISH_VK_SMP:-0} == 1 ]]; then
-    extra=(-DPODISH_VK_SMP -mno-outline-atomics)
+    extra+=(-DPODISH_VK_SMP -mno-outline-atomics)
     run_extra=(--vcpus 4)
 fi
 cat > "$tmp/start.S" <<'ASM'
@@ -39,7 +46,7 @@ _start:
 ASM
 "${CLANG:-clang}" --target=aarch64-linux-android33 -ffreestanding -fPIE -O2 -Wall -Wextra -Werror \
     -nostdlib -fuse-ld=lld "${extra[@]}" -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 \
-    -Wl,-e,_start -pie "$tmp/start.S" "$here/direct-discovery-probe.c" \
+    -Wl,-e,_start -pie "$tmp/start.S" "$here/$probe" \
     "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" -o "$root/probe"
 PODISH_DIRECT_VULKAN_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
     "${run_extra[@]}" --rootfs "$root" -- /probe

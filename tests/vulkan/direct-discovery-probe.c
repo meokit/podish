@@ -267,7 +267,7 @@ int main(void) {
         (PFN_vkGetBufferMemoryRequirements)getDevice(device, "vkGetBufferMemoryRequirements");
     PFN_vkDestroyDevice destroyDevice = (PFN_vkDestroyDevice)getDevice(device, "vkDestroyDevice");
     CHECK(createBuffer && destroyBuffer && requirements && destroyDevice);
-    CHECK(!getDevice(device, "vkCreateInstance") && !getDevice(device, "vkQueueSubmit"));
+    CHECK(!getDevice(device, "vkCreateInstance") && getDevice(device, "vkQueueSubmit"));
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                               .size = 4096,
                               .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,

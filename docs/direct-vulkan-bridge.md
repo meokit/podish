@@ -1,9 +1,12 @@
 # Generated native Vulkan bridge (experimental)
 
-This is an opt-in AArch64 guest resource/discovery prototype. It calls ordinary
+This is an opt-in AArch64 guest resource/discovery and headless transfer prototype. It calls ordinary
 host Vulkan entry points, without translating them into Venus commands. It
 **is not** a complete Vulkan implementation, an Android hardware module, a
 Vulkan loader/ICD, or a rendering replacement for Venus.
+The third stage adds a restricted real GPU transfer data plane; see
+[Native Vulkan headless data plane](direct-vulkan-data-plane.md) for
+current coverage, staging semantics and acceptance.
 
 ## Build and select
 
@@ -79,8 +82,9 @@ Tokens are not Vulkan driver pointers. The file description owns one
 instance, a stable physical-device enumeration, a table of logical devices
 and per-device buffer tables. The first ioctl binds the session to its
 guest process; inherited descriptors cannot dispatch from a different
-process. Close or container teardown destroys buffers, then devices, then
-the instance. Explicit instance destruction refuses to destroy an instance
+process. Close or container teardown destroys command pools, buffers, memory,
+then devices and the instance (see the data-plane document for rare
+wait-failure handling). Explicit instance destruction refuses to destroy an instance
 with live devices. Bounds are 32 live instances per container, 64 physical
 devices per instance, 256 queue families, 8 logical devices per instance,
 64 buffer objects per device, and 16 MiB per buffer object.
@@ -98,15 +102,16 @@ creation failures roll back host handles where possible. Guest app/engine
 names are ignored, not dereferenced. There is no arbitrary host function
 address or unrestricted native symbol lookup on the wire.
 
-This prototype has no GPU command or memory-sharing interface: Vulkan
-structure data is copied through the existing synchronous guest-memory
-path. In particular it does not map driver-owned memory into a guest or
-accept a guest synchronization object. Do not advertise it to arbitrary
+Vulkan structure data is copied through the existing synchronous guest-memory
+path. The headless transfer slice uses guest-owned staging only; it does not
+map driver-owned pages into a guest or accept a guest synchronization object. Do not advertise it to arbitrary
 applications as a supported driver.
 
-## Coverage
+## First-stage coverage (historical)
 
-The ELF exports the following 18 entry points:
+The initial ELF exported the following 18 entry points; the current
+39-entry inventory and extended operations are documented in the
+[headless data plane](direct-vulkan-data-plane.md).
 
 - Global: `vkGetInstanceProcAddr`, `vkEnumerateInstanceVersion` (reports
   1.0), `vkEnumerateInstanceLayerProperties`,
@@ -125,18 +130,18 @@ The ELF exports the following 18 entry points:
   exclusive-sharing core Vulkan 1.0 buffers are supported, with no sparse
   memory, allocator callback or extension chain.
 
-Unsupported procedure names resolve to NULL. The bridge cannot run a
-Vulkan 1.0-conformant application. In particular, memory allocation,
-binding/mapping, queues, command pools/buffers, images, shaders, pipeline
-and descriptor objects, submits, synchronization, Android native buffers,
-surface/swapchain/presentation, Vulkan extensions and HAL negotiation
-remain unimplemented.
+Unsupported procedure names resolve to NULL. The bridge still cannot run a
+Vulkan 1.0-conformant application. The third stage implements bounded buffer
+allocation, mapping, queue/pool/command lifetimes, and synchronous fill/copy
+submission. Images, shaders, pipeline and descriptor objects, arbitrary
+synchronization, Android native buffers, surface/swapchain/presentation,
+Vulkan extensions and HAL negotiation remain unimplemented.
 
 ## ANGLE generation path
 
 The second stage is described in [Generated GLES bridge](generated-gles-bridge.md).
 The same ELF writer and build target now emit the IA-32 and AArch64 GLES
-core libraries from the shared symbol inventory. The Vulkan ELF is unchanged
+core libraries from the shared symbol inventory. At that second-stage commit the Vulkan ELF was unchanged
 byte-for-byte. Platform-specific EGL/Wayland/GBM/gralloc adapters remain
 separate, opt-in guest builds; the existing graphics paths are preserved.
 
@@ -148,7 +153,8 @@ removes each session, destroys descendants before instances, and unloads the
 host library only after those calls return. Later release is idempotent and
 ioctl on an already removed session returns ENODEV. The normal synchronous
 syscall owner already serializes guest ioctls; this also protects the library
-from host teardown/release interleavings. No new Vulkan API was added.
+from host teardown/release interleavings. No new Vulkan API was added in
+that second stage.
 
 To exercise four actual guest threads, use an SMP-enabled build with the
 same Bionic probe:

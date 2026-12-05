@@ -1,0 +1,514 @@
+#if PODISH_NATIVE_VULKAN
+using System.Runtime.InteropServices;
+using Fiberish.Core;
+using Fiberish.Native;
+
+namespace Podish.Core.Graphics;
+
+internal sealed unsafe partial class DirectVulkanDevice
+{
+    private const int DeviceLost = -4;
+    private const int MaxPools = 8, MaxCommands = 32, MaxTransfers = 16;
+    private const uint TransferSource = 1, TransferDestination = 2;
+    private const uint ResetCommandBufferBit = 2, OneTimeSubmitBit = 1;
+    private const uint TransferStage = 0x1000, HostStage = 0x4000;
+    private const uint TransferReadAccess = 0x800, TransferWriteAccess = 0x1000, HostReadAccess = 0x2000;
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    private struct CommandPoolInfo
+    {
+        [FieldOffset(0)] public uint SType;
+        [FieldOffset(16)] public uint Flags;
+        [FieldOffset(20)] public uint Family;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 32)]
+    private struct CommandAllocateInfo
+    {
+        [FieldOffset(0)] public uint SType;
+        [FieldOffset(16)] public ulong Pool;
+        [FieldOffset(24)] public uint Level;
+        [FieldOffset(28)] public uint Count;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 32)]
+    private struct CommandBeginInfo
+    {
+        [FieldOffset(0)] public uint SType;
+        [FieldOffset(16)] public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    private struct BufferCopy
+    {
+        [FieldOffset(0)] public ulong SourceOffset;
+        [FieldOffset(8)] public ulong DestinationOffset;
+        [FieldOffset(16)] public ulong Size;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    private struct MemoryBarrier
+    {
+        [FieldOffset(0)] public uint SType;
+        [FieldOffset(16)] public uint SourceAccess;
+        [FieldOffset(20)] public uint DestinationAccess;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 72)]
+    private struct SubmitInfo
+    {
+        [FieldOffset(0)] public uint SType;
+        [FieldOffset(40)] public uint Count;
+        [FieldOffset(48)] public nint* Commands;
+    }
+
+    private sealed class CommandPool(ulong handle, uint flags)
+    {
+        internal readonly ulong Handle = handle;
+        internal readonly uint Flags = flags;
+    }
+
+    private enum CommandState : byte { Initial, Recording, Executable, Invalid }
+
+    // The recording captures only validated allocation intervals and opaque
+    // tokens, not guest pointers or arbitrary native addresses.
+    private readonly record struct ResourceRange(ulong BufferToken, ulong MemoryToken, ulong Offset, ulong Length);
+    private readonly record struct Transfer(ResourceRange? Read, ResourceRange Write);
+
+    private sealed class CommandBuffer(nint handle, ulong poolToken)
+    {
+        internal readonly nint Handle = handle;
+        internal readonly ulong PoolToken = poolToken;
+        internal readonly List<Transfer> Transfers = new(MaxTransfers);
+        internal CommandState State;
+        internal bool NativeRecording, OneTime;
+    }
+
+    private sealed partial class Device
+    {
+        internal nint CreatePool, DestroyPool, ResetPool, AllocateCommands, FreeCommands;
+        internal nint BeginCommand, EndCommand, ResetCommand, FillBuffer, CopyBuffer, Barrier, QueueSubmit;
+        internal readonly Dictionary<ulong, CommandPool> Pools = [];
+        internal readonly Dictionary<ulong, CommandBuffer> Commands = [];
+    }
+
+    // Keep the Vulkan 1.0 slice to graphics/compute families; transfer-only
+    // queue fill support is not assumed (maintenance extensions are disabled).
+    private static bool SupportsTransfer(Device d) => (d.QueueFlags & 3) != 0;
+
+    private static bool InitializeCommands(Session s, Device d)
+    {
+        d.CreatePool = DeviceProc(s, d.Handle, "vkCreateCommandPool\0"u8);
+        d.DestroyPool = DeviceProc(s, d.Handle, "vkDestroyCommandPool\0"u8);
+        d.ResetPool = DeviceProc(s, d.Handle, "vkResetCommandPool\0"u8);
+        d.AllocateCommands = DeviceProc(s, d.Handle, "vkAllocateCommandBuffers\0"u8);
+        d.FreeCommands = DeviceProc(s, d.Handle, "vkFreeCommandBuffers\0"u8);
+        d.BeginCommand = DeviceProc(s, d.Handle, "vkBeginCommandBuffer\0"u8);
+        d.EndCommand = DeviceProc(s, d.Handle, "vkEndCommandBuffer\0"u8);
+        d.ResetCommand = DeviceProc(s, d.Handle, "vkResetCommandBuffer\0"u8);
+        d.FillBuffer = DeviceProc(s, d.Handle, "vkCmdFillBuffer\0"u8);
+        d.CopyBuffer = DeviceProc(s, d.Handle, "vkCmdCopyBuffer\0"u8);
+        d.Barrier = DeviceProc(s, d.Handle, "vkCmdPipelineBarrier\0"u8);
+        d.QueueSubmit = DeviceProc(s, d.Handle, "vkQueueSubmit\0"u8);
+        return d.CreatePool != 0 && d.DestroyPool != 0 && d.ResetPool != 0 &&
+            d.AllocateCommands != 0 && d.FreeCommands != 0 && d.BeginCommand != 0 &&
+            d.EndCommand != 0 && d.ResetCommand != 0 && d.FillBuffer != 0 &&
+            d.CopyBuffer != 0 && d.Barrier != 0 && d.QueueSubmit != 0;
+    }
+
+    private int DispatchPools(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        var op = (DirectVulkanOperation)f[0];
+        switch (op)
+        {
+            case DirectVulkanOperation.CreateCommandPool:
+                return d.Lost ? DeviceLost : CreatePool(s, d, task, f[2], f[3], f[4]);
+            case DirectVulkanOperation.DestroyCommandPool:
+                if (f[3] != 0) return InitializationFailed;
+                if (f[2] == 0) return Success;
+                if (!d.Pools.TryGetValue(f[2], out var pool)) return InitializationFailed;
+                DestroyPool(d, f[2], pool);
+                return Success;
+            case DirectVulkanOperation.ResetCommandPool:
+                return d.Lost ? DeviceLost : ResetPool(d, f[2], (uint)f[3]);
+            case DirectVulkanOperation.AllocateCommandBuffers:
+                return d.Lost ? DeviceLost : AllocateCommand(s, d, task, f[2], f[3]);
+            case DirectVulkanOperation.FreeCommandBuffers:
+                return FreeCommands(d, task, f[2], (uint)f[3], f[4]);
+            default:
+                return InitializationFailed;
+        }
+    }
+
+    private int CreatePool(Session s, Device d, FiberTask task, ulong info, ulong allocator, ulong output)
+    {
+        if (allocator != 0 || d.Pools.Count >= MaxPools || !SupportsTransfer(d)) return InitializationFailed;
+        Span<byte> bytes = stackalloc byte[24];
+        Read(task, info, bytes);
+        uint flags = U32(bytes, 16), family = U32(bytes, 20);
+        if (U32(bytes, 0) != 39 || U64(bytes, 8) != 0 || (flags & ~3u) != 0 || family != d.QueueFamily)
+            return InitializationFailed;
+        WriteToken(task, output, 0);
+        ulong token = Token((uint)s.Token);
+        var ci = new CommandPoolInfo { SType = 39, Flags = flags, Family = family };
+        ulong handle = 0;
+        int rc = ((delegate* unmanaged<nint, CommandPoolInfo*, void*, ulong*, int>)d.CreatePool)
+            (d.Handle, &ci, null, &handle);
+        if (rc != Success) return rc;
+        if (handle == 0) return InitializationFailed;
+        try
+        {
+            d.Pools.Add(token, new CommandPool(handle, flags));
+            WriteToken(task, output, token);
+        }
+        catch
+        {
+            d.Pools.Remove(token);
+            ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyPool)(d.Handle, handle, null);
+            throw;
+        }
+        return Success;
+    }
+
+    private static void DestroyPool(Device d, ulong token, CommandPool pool)
+    {
+        if (!d.Pools.Remove(token)) return;
+        Span<ulong> removed = stackalloc ulong[MaxCommands];
+        int count = 0;
+        foreach (var pair in d.Commands)
+            if (pair.Value.PoolToken == token) removed[count++] = pair.Key;
+        foreach (ulong key in removed[..count]) d.Commands.Remove(key);
+        // No pending command buffer survives the synchronous submit gate.
+        ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyPool)(d.Handle, pool.Handle, null);
+    }
+
+    private static void CloseCommandPools(Device d)
+    {
+        while (d.Pools.Count != 0)
+        {
+            var enumerator = d.Pools.GetEnumerator();
+            if (!enumerator.MoveNext()) break;
+            var pair = enumerator.Current;
+            DestroyPool(d, pair.Key, pair.Value);
+        }
+    }
+
+    private static void ClearCommand(CommandBuffer command)
+    {
+        command.Transfers.Clear();
+        command.State = CommandState.Initial;
+        command.NativeRecording = false;
+        command.OneTime = false;
+    }
+
+    private static int ResetPool(Device d, ulong token, uint flags)
+    {
+        if ((flags & ~1u) != 0 || !d.Pools.TryGetValue(token, out var pool)) return InitializationFailed;
+        int rc = ((delegate* unmanaged<nint, ulong, uint, int>)d.ResetPool)(d.Handle, pool.Handle, flags);
+        if (rc == Success)
+            foreach (var command in d.Commands.Values)
+                if (command.PoolToken == token) ClearCommand(command);
+        return rc;
+    }
+
+    private int AllocateCommand(Session s, Device d, FiberTask task, ulong info, ulong output)
+    {
+        if (d.Commands.Count >= MaxCommands) return InitializationFailed;
+        Span<byte> bytes = stackalloc byte[32];
+        Read(task, info, bytes);
+        ulong poolToken = U64(bytes, 16);
+        if (U32(bytes, 0) != 40 || U64(bytes, 8) != 0 || U32(bytes, 24) != 0 ||
+            U32(bytes, 28) != 1 || !d.Pools.TryGetValue(poolToken, out var pool))
+            return InitializationFailed;
+        WriteToken(task, output, 0);
+        ulong token = Token((uint)s.Token);
+        var ci = new CommandAllocateInfo { SType = 40, Pool = pool.Handle, Level = 0, Count = 1 };
+        nint handle = 0;
+        int rc = ((delegate* unmanaged<nint, CommandAllocateInfo*, nint*, int>)d.AllocateCommands)
+            (d.Handle, &ci, &handle);
+        if (rc != Success) return rc;
+        if (handle == 0) return InitializationFailed;
+        try
+        {
+            d.Commands.Add(token, new CommandBuffer(handle, poolToken));
+            WriteToken(task, output, token);
+        }
+        catch
+        {
+            d.Commands.Remove(token);
+            ((delegate* unmanaged<nint, ulong, uint, nint*, void>)d.FreeCommands)(d.Handle, pool.Handle, 1, &handle);
+            throw;
+        }
+        return Success;
+    }
+
+    private static int FreeCommands(Device d, FiberTask task, ulong poolToken, uint count, ulong address)
+    {
+        if (count is 0 or > MaxCommands || !d.Pools.TryGetValue(poolToken, out var pool))
+            return InitializationFailed;
+        Span<ulong> tokens = stackalloc ulong[(int)count];
+        Read(task, address, MemoryMarshal.AsBytes(tokens));
+        Span<nint> handles = stackalloc nint[(int)count];
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            if (tokens[..i].Contains(tokens[i]) ||
+                !d.Commands.TryGetValue(tokens[i], out var command) || command.PoolToken != poolToken)
+                return InitializationFailed;
+            handles[i] = command.Handle;
+        }
+        fixed (nint* pointer = handles)
+            ((delegate* unmanaged<nint, ulong, uint, nint*, void>)d.FreeCommands)
+                (d.Handle, pool.Handle, count, pointer);
+        foreach (ulong token in tokens) d.Commands.Remove(token);
+        return Success;
+    }
+
+    private static int DispatchCommand(Device d, CommandBuffer command, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (d.Lost) return DeviceLost;
+        switch ((DirectVulkanOperation)f[0])
+        {
+            case DirectVulkanOperation.BeginCommandBuffer:
+                return Begin(d, command, task, f[2]);
+            case DirectVulkanOperation.EndCommandBuffer:
+                return End(d, command);
+            case DirectVulkanOperation.ResetCommandBuffer:
+                return ResetCommand(d, command, (uint)f[2]);
+            case DirectVulkanOperation.CmdFillBuffer:
+                return RecordFill(d, command, f[2], f[3], f[4], (uint)f[5]);
+            case DirectVulkanOperation.CmdCopyBuffer:
+                try { return RecordCopy(d, command, task, f[2], f[3], (uint)f[4], f[5]); }
+                catch (GuestTransferException)
+                {
+                    command.State = CommandState.Invalid;
+                    throw;
+                }
+            default:
+                return InitializationFailed;
+        }
+    }
+
+    private static int Begin(Device d, CommandBuffer command, FiberTask task, ulong address)
+    {
+        if (command.NativeRecording || !d.Pools.TryGetValue(command.PoolToken, out var pool) ||
+            (command.State != CommandState.Initial && (pool.Flags & ResetCommandBufferBit) == 0))
+            return InitializationFailed;
+        Span<byte> bytes = stackalloc byte[32];
+        Read(task, address, bytes);
+        uint flags = U32(bytes, 16);
+        if (U32(bytes, 0) != 42 || U64(bytes, 8) != 0 || (flags & ~OneTimeSubmitBit) != 0 ||
+            U64(bytes, 24) != 0) return InitializationFailed;
+        var ci = new CommandBeginInfo { SType = 42, Flags = flags };
+        int rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(command.Handle, &ci);
+        command.Transfers.Clear();
+        command.State = rc == Success ? CommandState.Recording : CommandState.Invalid;
+        command.NativeRecording = rc == Success;
+        command.OneTime = (flags & OneTimeSubmitBit) != 0;
+        return rc;
+    }
+
+    private static int End(Device d, CommandBuffer command)
+    {
+        // A rejected void vkCmd* operation poisons recording. Do not end or
+        // submit a native command stream that no longer matches the guest.
+        if (command.State != CommandState.Recording || !command.NativeRecording) return InitializationFailed;
+        int rc = ((delegate* unmanaged<nint, int>)d.EndCommand)(command.Handle);
+        command.NativeRecording = false;
+        command.State = rc == Success ? CommandState.Executable : CommandState.Invalid;
+        return rc;
+    }
+
+    private static int ResetCommand(Device d, CommandBuffer command, uint flags)
+    {
+        if ((flags & ~1u) != 0 || !d.Pools.TryGetValue(command.PoolToken, out var pool) ||
+            (pool.Flags & ResetCommandBufferBit) == 0) return InitializationFailed;
+        int rc = ((delegate* unmanaged<nint, uint, int>)d.ResetCommand)(command.Handle, flags);
+        if (rc == Success) ClearCommand(command);
+        return rc;
+    }
+
+    private static void InvalidateBufferCommands(Device d, ulong token)
+    {
+        foreach (var command in d.Commands.Values)
+            foreach (var transfer in command.Transfers)
+                if (transfer.Write.BufferToken == token || transfer.Read?.BufferToken == token)
+                {
+                    command.State = CommandState.Invalid;
+                    // Vulkan may itself invalidate a command buffer when a
+                    // recorded resource is destroyed. Do not use it again.
+                    break;
+                }
+    }
+
+    private static bool TryResourceRange(Device d, ulong token, ulong offset, ulong length,
+        uint usage, out Buffer buffer, out ResourceRange range)
+    {
+        range = default;
+        buffer = null!;
+        if (!d.Buffers.TryGetValue(token, out var found) || (found.Usage & usage) == 0 ||
+            !d.Allocations.TryGetValue(found.MemoryToken, out var memory) ||
+            length == 0 || !Contains(found.Size, offset, length) ||
+            !Contains(memory.Size, found.MemoryOffset + offset, length))
+            return false;
+        buffer = found;
+        range = new ResourceRange(token, found.MemoryToken, found.MemoryOffset + offset, length);
+        return true;
+    }
+
+    private static bool CanRecord(Device d, CommandBuffer command) =>
+        SupportsTransfer(d) && command.State == CommandState.Recording && command.NativeRecording &&
+        command.Transfers.Count < MaxTransfers;
+
+    private static int Poison(CommandBuffer command)
+    {
+        command.State = CommandState.Invalid;
+        return InitializationFailed;
+    }
+
+    // Internal transfer/host dependency. Extra ordering is legal; it avoids
+    // requiring arbitrary guest barrier masks/structures in this narrow API.
+    private static void TransferBarrier(Device d, CommandBuffer command)
+    {
+        var barrier = new MemoryBarrier
+        {
+            SType = 46,
+            SourceAccess = TransferReadAccess | TransferWriteAccess,
+            DestinationAccess = TransferReadAccess | TransferWriteAccess | HostReadAccess
+        };
+        ((delegate* unmanaged<nint, uint, uint, uint, uint, MemoryBarrier*, uint, void*, uint, void*, void>)d.Barrier)
+            (command.Handle, TransferStage, TransferStage | HostStage, 0, 1, &barrier, 0, null, 0, null);
+    }
+
+    private static int RecordFill(Device d, CommandBuffer command, ulong token, ulong offset, ulong requested, uint data)
+    {
+        if (!CanRecord(d, command) || !d.Buffers.TryGetValue(token, out var buffer) || offset >= buffer.Size)
+            return Poison(command);
+        ulong length = requested == ulong.MaxValue ? (buffer.Size - offset) & ~3UL : requested;
+        if (((offset | length) & 3UL) != 0 ||
+            !TryResourceRange(d, token, offset, length, TransferDestination, out buffer, out var write))
+            return Poison(command);
+        ((delegate* unmanaged<nint, ulong, ulong, ulong, uint, void>)d.FillBuffer)
+            (command.Handle, buffer.Handle, offset, length, data);
+        TransferBarrier(d, command);
+        command.Transfers.Add(new Transfer(null, write));
+        return Success;
+    }
+
+    private static int RecordCopy(Device d, CommandBuffer command, FiberTask task,
+        ulong source, ulong destination, uint count, ulong regions)
+    {
+        if (!CanRecord(d, command) || count != 1) return Poison(command);
+        Span<byte> bytes = stackalloc byte[24];
+        Read(task, regions, bytes);
+        ulong sourceOffset = U64(bytes, 0), destinationOffset = U64(bytes, 8), length = U64(bytes, 16);
+        if (((sourceOffset | destinationOffset | length) & 3UL) != 0 ||
+            !TryResourceRange(d, source, sourceOffset, length, TransferSource, out var src, out var read) ||
+            !TryResourceRange(d, destination, destinationOffset, length, TransferDestination, out var dst, out var write) ||
+            (read.MemoryToken == write.MemoryToken && Overlap(read.Offset, read.Length, write.Offset, write.Length)))
+            return Poison(command);
+        var copy = new BufferCopy { SourceOffset = sourceOffset, DestinationOffset = destinationOffset, Size = length };
+        ((delegate* unmanaged<nint, ulong, ulong, uint, BufferCopy*, void>)d.CopyBuffer)
+            (command.Handle, src.Handle, dst.Handle, 1, &copy);
+        TransferBarrier(d, command);
+        command.Transfers.Add(new Transfer(read, write));
+        return Success;
+    }
+
+    private static int DispatchQueue(Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        return (DirectVulkanOperation)f[0] switch
+        {
+            DirectVulkanOperation.QueueWaitIdle => WaitQueue(d),
+            DirectVulkanOperation.QueueSubmit => d.Lost ? DeviceLost : Submit(d, task, (uint)f[2], f[3], f[4]),
+            _ => InitializationFailed
+        };
+    }
+
+    private static bool ValidResource(Device d, ResourceRange range)
+    {
+        if (!d.Buffers.TryGetValue(range.BufferToken, out var buffer) ||
+            buffer.MemoryToken != range.MemoryToken ||
+            !d.Allocations.TryGetValue(range.MemoryToken, out var memory) ||
+            range.Offset < buffer.MemoryOffset ||
+            !Contains(buffer.Size, range.Offset - buffer.MemoryOffset, range.Length) ||
+            !Contains(memory.Size, range.Offset, range.Length))
+            return false;
+        return true;
+    }
+
+    private static bool TryMappedIntersection(Device d, ResourceRange range, out Mapping mapping,
+        out ulong offset, out ulong length)
+    {
+        mapping = null!;
+        offset = length = 0;
+        var memory = d.Allocations[range.MemoryToken];
+        if (!memory.Coherent || memory.Map is not { } map) return false;
+        ulong start = Math.Max(range.Offset, map.Offset);
+        ulong end = Math.Min(range.Offset + range.Length, map.Offset + map.Length);
+        if (start >= end) return false;
+        mapping = map;
+        offset = start;
+        length = end - start;
+        return true;
+    }
+
+    private static int Submit(Device d, FiberTask task, uint count, ulong address, ulong fence)
+    {
+        if (count != 1 || fence != 0 || !SupportsTransfer(d)) return InitializationFailed;
+        Span<byte> bytes = stackalloc byte[72];
+        Read(task, address, bytes);
+        if (U32(bytes, 0) != 4 || U64(bytes, 8) != 0 || U32(bytes, 16) != 0 ||
+            U32(bytes, 40) != 1 || U32(bytes, 56) != 0) return InitializationFailed;
+        ulong commands = U64(bytes, 48);
+        Read(task, commands, bytes[..8]);
+        ulong token = U64(bytes, 0);
+        if (!d.Commands.TryGetValue(token, out var command) || command.State != CommandState.Executable ||
+            command.NativeRecording) return InitializationFailed;
+
+        // Validate all recorded resources and guest mapping identities before
+        // calling the driver. No command can remain pending beyond this gate.
+        foreach (var transfer in command.Transfers)
+        {
+            if (!ValidResource(d, transfer.Write) ||
+                (transfer.Read is { } read && !ValidResource(d, read)))
+                return Poison(command);
+            if (TryMappedIntersection(d, transfer.Write, out var mapping, out ulong offset, out ulong length))
+                CheckMapping(task, mapping, offset, length);
+            if (transfer.Read is { } source &&
+                TryMappedIntersection(d, source, out mapping, out offset, out length))
+                CheckMapping(task, mapping, offset, length);
+        }
+
+        // Coherent CPU writes required by GPU reads become available before
+        // submit. Noncoherent allocations require explicit guest flush.
+        foreach (var transfer in command.Transfers)
+            if (transfer.Read is { } read &&
+                TryMappedIntersection(d, read, out var mapping, out ulong offset, out ulong length))
+                Upload(task, mapping, offset, length);
+
+        nint native = command.Handle;
+        var submit = new SubmitInfo { SType = 4, Count = 1, Commands = &native };
+        int rc = ((delegate* unmanaged<nint, uint, SubmitInfo*, ulong, int>)d.QueueSubmit)
+            (d.Queue, 1, &submit, 0);
+        if (rc != Success) return rc;
+        // Synchronous subset: immediately wait on the real GPU queue.
+        d.Pending = true;
+        rc = WaitQueue(d);
+        if (d.Pending) rc = WaitDevice(d);
+        if (command.OneTime || rc != Success) command.State = CommandState.Invalid;
+        if (rc != Success)
+        {
+            d.Lost = true;
+            return rc;
+        }
+
+        // Only transfer destinations are refreshed, never unrelated bytes.
+        // This preserves newer CPU writes in disjoint coherent intervals.
+        // Noncoherent memory remains unchanged until explicit invalidate.
+        foreach (var transfer in command.Transfers)
+            if (TryMappedIntersection(d, transfer.Write, out var mapping, out ulong offset, out ulong length))
+                Download(task, mapping, offset, length);
+        return Success;
+    }
+}
+#endif
