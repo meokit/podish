@@ -1,6 +1,6 @@
 # Direct Vulkan: core device dispatch, stage 6a
 
-Latest update: stage 6d (below) adds 6 operations; 19 required device procs remain.
+Latest update: stage 6e (below) adds 8 operations; 11 required device procs remain.
 
 Status: experimental opt-in token and Android HAL personalities, **not a
 complete Vulkan 1.0 implementation or a working stock Android device dispatch**.
@@ -845,3 +845,252 @@ Raw logs: `/tmp/stage6d-matrix-*.log`, `/tmp/stage6d-stock-*.log`,
 `/tmp/stage6d-native-build.log`, `/tmp/stage6d-smp-build.log`,
 `/tmp/stage6d-validator-missing.log`, `/tmp/stage6d-gles-*.log`,
 `/tmp/stage6d-venus*.log`.
+
+# Stage 6e: GPU events, occlusion/query copies, subpasses and secondary commands (8 more operations)
+
+Eight genuine native core operations added. Stage-5 stock Android 13
+loader's 71 missing device procs have successively dropped to 47,
+32, 25, 19 and now **11**. No resolver-only stubs, CPU rendering
+fallbacks or changes to default Venus/ANGLE selection.
+
+## GPU event recording and submission-time signal proof
+
+`vkCmdSetEvent`, `vkCmdResetEvent`, `vkCmdWaitEvents` are genuine
+native commands. Events remain per-device typed objects, protected
+by the existing owner/descriptor/arena and synchronous pending gate.
+Record immutable bounded actions (32 per command, up to eight
+unique same-device events in a wait). Snapshot and validate the
+event array and memory barrier; pass only translated native handles.
+
+Scope: outside render passes, graphics/compute transfer-capable
+queue, nonzero set/reset masks drawn from top/transfer/bottom,
+wait destination TRANSFER, source exact OR of earlier signal
+stages, or HOST for host-set events. Do not mix host and GPU
+source groups in this slice. Zero or one validated core memory
+barrier, transfer read/write access masks plus host read/write
+only for the proper source stage. No buffer/image barriers,
+extension/pNext or arbitrary nested native addresses.
+
+Native event status is always queried from the driver. The host
+tracks only unambiguous completed signal stage provenance. At
+submit, for every recorded wait, resolve state from the last
+earlier set/reset in that command, or actual native status and
+provenance from a completed earlier submission/host signal.
+Require all waited events actually set by this order and exact
+source-stage match. A future GPU signal or later host thread
+cannot satisfy a wait under the lifetime gate; such a command
+is rejected **before vkQueueSubmit**, not sent to a deadlocking
+native queue. Repeated set without reset is excluded to keep
+provenance unambiguous. A host set after an already-set GPU
+event follows the actual native host call, but marks provenance
+unknown until reset and fresh signal. Signal stage state is
+committed only after successful completed execution. Event
+destruction invalidates all recorded users.
+
+During independent bring-up, MoltenVK 1.4.1 did not publish the
+expected final reset status for a same-event GPU set then reset
+in one submission, whereas KosmicKrisp did. Real separate
+set and reset submissions work on both. The common portable
+profile therefore limits each event to **one state transition
+per command** (several waits may follow a set), rejecting the
+other case rather than faking its status. Multi-event set/wait,
+GPU set followed by wait in the same command, completed
+earlier GPU signal, and actual host-set wait all execute on
+both real drivers. Native GPU fill/copy and actual host-signal
+upload/copy verify all 4096 bytes. Negative waits before signal,
+host reset after recording, stale handles, foreign event arrays,
+bad barrier pointers and unsupported long-frame tail args are
+tested. No guest code handles event state.
+
+`vkCmdWaitEvents` is the first accepted production operation
+using the 11-argument 112-byte long ioctl frame, in both token
+and HAL personalities. The generator uses the same pinned
+registry; actual Bionic calls with valid tail arguments execute
+on the driver. Long-frame size and AAPCS64 stack-slot structure
+are covered by the existing compiler-free generator test.
+
+## Native occlusion queries and GPU query copies
+
+`vkCmdBeginQuery`, `vkCmdEndQuery`, `vkCmdCopyQueryPoolResults`
+join the existing timestamp/reset/status path. Query pools are
+typed as timestamp or core imprecise occlusion (graphics
+queue). Optional precise flag, pipeline statistics and extensions
+remain disabled. One active occlusion query inside a matching
+render pass subpass; no nesting, inherited queries or query
+carried across subpass. Begin/End record genuine native
+commands; end render pass/subpass rejects a still-active query.
+
+The submission-time query state machine processes ordered reset,
+timestamp, begin, end and copy actions for each bounded query
+slot. State transitions Uninitialized -> Reset -> Active ->
+Available (timestamp skips Active); reset before use required.
+Copy does not alter state. A WAIT GPU copy must have a producing
+query earlier in the recording or a completed earlier submit;
+never wait for reset/uninitialized/future query slots.
+A no-WAIT GPU copy supports prior completed available results,
+not a potentially unfinished query in this command. Driver
+query-pool status and CPU results still use native calls,
+including native NOT_READY with availability for reset queries.
+
+Observed cross-driver difference: MoltenVK overwrote the
+unavailable value slot during a no-WAIT GPU query copy, whereas
+KosmicKrisp left the value untouched as specified. The accepted
+GPU copy profile restricts to known available slots on both
+drivers rather than fabricating availability or result bytes.
+This is a deliberate limited query domain, not a claim that
+all valid no-WAIT query copies are implemented.
+
+GPU copies use actual native dstBuffer, offset/stride/flags;
+1..8 queries, result width 32/64, optional availability or
+WAIT, no PARTIAL. Validate entire range and alignment, stride
+up to 4096, normalize ignored zero stride for one query.
+Record each output row's exact allocation interval, not guest
+pointers. Existing coherent readback refreshes only those
+rows, preserving padding and unrelated guest writes; explicit
+noncoherent invalidation remains valid. Query pool destruction
+invalidates all recorded references, including copies; buffers
+follow the usual transfer lifetime rules. Commit query state
+only after actual GPU queue completion.
+
+Bionic records one real draw inside an imprecise occlusion
+query and a second empty query returning zero. Actual native
+host results are compared to GPU-copied 64- and 32-bit results
+with availability and padding. WAIT on same-recording end,
+no-WAIT prior completed result, unavailable copy rejection,
+host NOT_READY, reset-before-begin, unsupported precise flag,
+active-query render-end, and destruction invalidation all
+tested. Timestamp query results likewise GPU-copy to mapped
+buffer and match actual driver results/stride padding.
+
+## Two-subpass native render pass
+
+`vkCmdNextSubpass` and existing creation/bind/render state
+now accept one or two subpasses using a single shared RGBA8
+single-sample color attachment. The two-subpass path requires
+the actual 0->1 framebuffer-region dependency with color
+attachment output stages, source color write and destination
+color read/write. All nested subpass descriptions and references
+are validated and translated; no input/depth/resolve/preserve
+attachments, arbitrary dependencies or multi-attachment layouts.
+Native graphics pipeline must target a valid subpass index;
+binding requires exact active pass and current index. Begin
+starts at zero; next requires no active query and advances
+the checked index, clears bound pipeline, end only allowed
+in final subpass. Image ownership/layout remains a single
+render-pass use and actual color content preserved between
+the two native subpasses.
+
+The real GPU first draws the original larger red triangle,
+then a smaller green triangle after native NextSubpass; readback
+is exactly 160 red + 128 green + 736 blue pixels. Invalid
+dependency/index, wrong-subpass pipeline and early end rejected.
+
+## Inherited secondary graphics execution
+
+`vkCmdExecuteCommands` uses real allocated secondary
+VkCommandBuffer objects through the same token/HAL wrappers.
+Only level 1 allocated from the selected graphics family,
+RENDER_PASS_CONTINUE usage, one exact typed inherited render
+pass/framebuffer and valid subpass index. The guest LP64
+56-byte VkCommandBufferInheritanceInfo is snapshotted and
+reconstructed with native handles; no pNext, inherited
+query/pipeline statistics, simultaneous use, nested secondary,
+transfer/compute or arbitrary inheritance. Secondary record
+commands limited to actual static procedural graphics pipeline
+bind and direct triangle draw (no vertex/index, dynamic,
+descriptor or push-constant resources in this secondary
+profile). Other functions remain genuine in primary but are
+rejected for secondary. Secondary direct submit rejected.
+
+Primary render pass/next-subpass contents may be INLINE or
+SECONDARY_COMMAND_BUFFERS. In secondary-mode subpass, reject
+inline commands; one native vkCmdExecuteCommands with one
+nested dispatchable wrapper from the exact device,
+executable secondary with identical inherited framebuffer/
+subpass. Resolve nested guest wrapper through authoritative
+arena/token identity; no arbitrary native handles. No second
+live primary reference to that secondary until first primary
+actually reset/begun/freed, even if host rejection marked it
+invalid. Keep historical graphics references (including
+inherited objects) and clear primary current binding/dynamic/
+descriptor state, which is undefined after secondary execution.
+Submit rechecks secondary membership, executable state and
+all merged typed object dependencies. Secondary reset,
+implicit re-begin, free, pool reset/destroy invalidate primary
+references; owner teardown closes command pools before native
+graphics descendants.
+
+Bionic runs the same real two-subpass sequence with subpass 0
+inline, subpass 1 recording a native secondary; same exact
+160/128/736 pixel counts. Wrong subpass or inherited object,
+non-command nested wrapper and secondary direct submission
+rejected. SMP workers vary explicit secondary reset/free,
+pool reset/implicit re-begin and abandon live secondary
+references at owner teardown. Full secondary transfer,
+resource/dynamic state, query inheritance, multiple executions
+and simultaneous use remain outside this slice.
+
+## Remaining stock loader mandatory entries (11)
+
+- Allocation/sparse (2): `vkGetDeviceMemoryCommitment`,
+  `vkQueueBindSparse`.
+- Remaining dynamic (6): `vkCmdSetDepthBias`,
+  `vkCmdSetBlendConstants`, `vkCmdSetDepthBounds`,
+  `vkCmdSetStencilCompareMask`, `vkCmdSetStencilWriteMask`,
+  `vkCmdSetStencilReference`.
+- Attachments/resolve (3): `vkCmdClearDepthStencilImage`,
+  `vkCmdClearAttachments`, `vkCmdResolveImage`.
+
+Continue with real depth/stencil, blend and multisample
+resource/pipeline domains and legal lazy/sparse policy, not
+feature-disabled success stubs. Standard stock device-dispatch
+creation still fails and cleans up; neither full Vulkan nor
+Android WSI/HAL production compatibility is claimed.
+
+## Stage 6e verification (2026-12-05)
+
+Apple M5 Max, actual Bionic Android 13 guest, KosmicKrisp and
+MoltenVK 1.4.1, official pinned SPIRV-Tools host validator. All
+eight independent combinations of driver x token/HAL x native/
+4-vCPU SMP passed the full draw + sync probe. Each SMP run
+executes four concurrent owner lifetimes and the abandoned
+owner fixture. Examples of actual outputs:
+
+- GPU set/reset/wait events, long ioctl frame, host/earlier
+  signals and 4096-byte readback.
+- Real imprecise occlusion query, drawn/empty results,
+  GPU-query-copy and availability/padding; actual timestamp
+  GPU-copy and strided readback.
+- Two native color subpasses, then separate inherited secondary
+  execution: each 160 red, 128 green, 736 blue pixels.
+- Existing GPU transfer, graphics, descriptors, compute, push
+  constants, indexed/indirect draw/dispatch, native fence and
+  semaphore paths pass on both drivers.
+- Native and SMP CLI Release builds successful; Native Core
+  2452 passed, 1 skipped, zero failures.
+- Generator 9/9, GenerateGraphicsBridge with PATH containing
+  only Python 3 and shell (no cross compiler).
+- Missing host validator fails closed, with image/transfer
+  paths still available. Generated and legacy i386 ANGLE GLES
+  3.0 probes pass; existing Venus path and unavailable-direct
+  driver fallback pass the device/UAPI probe.
+
+The actual unmodified Android loader fixture was rerun with
+both drivers: instance and physical device discovery succeeds;
+exactly the eleven device procedures listed above are missing,
+vkCreateDevice returns -3, and error cleanup releases the
+instance and descriptor (fixture exit 7, expected). No
+production loader selection was changed.
+
+Reproduce the full GPU matrix with
+`PODISH_VK_SYNC=1 PODISH_VK_DRAW=1` and combinations of
+`PODISH_VK_HAL_WRAPPERS=0/1`, `PODISH_VK_SMP=0/1`
+using `tests/vulkan/run-direct-bridge.sh`, the matching
+native/SMP CLI, Android rootfs and host driver. Draw mode
+also runs the existing compute regression. For the loader
+use `tests/vulkan/run-android-vulkan-loader.sh`. Local
+acceptance logs: `/tmp/stage6e-matrix-*.log`,
+`/tmp/stage6e-stock-*.log`, `/tmp/stage6e-native-core.log`,
+`/tmp/stage6e-{native,smp}-build.log`,
+`/tmp/stage6e-{generator,python-only,validator-missing}.log`,
+`/tmp/stage6e-gles-*.log` and `/tmp/stage6e-venus*.log`.
