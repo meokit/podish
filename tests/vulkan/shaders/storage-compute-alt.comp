@@ -1,0 +1,8 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 3, std430) buffer Payload {
+    uvec4 source;
+    uvec4 destination;
+    uvec4 untouched;
+} data;
+void main() { data.destination = data.source * uvec4(7, 5, 3, 2) + uvec4(11); }

@@ -118,6 +118,9 @@ static VkMappedMemoryRange whole_range(const struct resource* r) {
         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = r->memory, .offset = 0, .size = VK_WHOLE_SIZE};
 }
 
+#if (defined(PODISH_VK_DRAW) && !defined(PODISH_VK_SHADER_DISABLED)) || defined(PODISH_VK_COMPUTE)
+#include "direct-compute-probe.h"
+#endif
 #ifdef PODISH_VK_IMAGE
 #include "direct-image-probe.h"
 #endif
@@ -276,6 +279,13 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
 
     struct api api = {vkCreateBuffer,   vkDestroyBuffer, vkGetBufferMemoryRequirements,
                       vkAllocateMemory, vkFreeMemory,    vkBindBufferMemory};
+#if (defined(PODISH_VK_DRAW) && !defined(PODISH_VK_SHADER_DISABLED)) || defined(PODISH_VK_COMPUTE)
+    if (qp[family].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+        CHECK(run_compute(deviceGet, device, queue, family, &api, &mp, props.limits.nonCoherentAtomSize, seed, 0) == 0);
+        CHECK(run_compute(deviceGet, device, queue, family, &api, &mp, props.limits.nonCoherentAtomSize, seed, 1) == 0);
+    } else
+        line("SKIP: selected queue has no compute support");
+#endif
 #ifdef PODISH_VK_IMAGE
     VkDevice foreignGraphicsDevice = NULL;
     if (seed == 0)

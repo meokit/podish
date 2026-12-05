@@ -164,7 +164,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             var b = native.Slice(i * 24, 24);
             uint binding = U32(b, 0), type = U32(b, 4), n = U32(b, 8), stages = U32(b, 12);
-            if (binding >= 32 || !DescriptorType(type) || n is 0 or > 4 || stages == 0 || (stages & ~0x11u) != 0 ||
+            if (binding >= 32 || !DescriptorType(type) || n is 0 or > 4 || stages == 0 || (stages & ~0x31u) != 0 ||
                 U64(b, 16) != 0 || slots + n > MaxSlots) return InitializationFailed;
             for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return InitializationFailed;
             totals[type] += n;
@@ -426,7 +426,9 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int BindDescriptorSet(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
-        if (!CanGraphicsRecord(d, c) || (uint)f[2] != 0 || (uint)f[4] != 0 || (uint)f[5] != 1 ||
+        uint bindPoint = (uint)f[2];
+        if (!(bindPoint == 0 ? CanGraphicsRecord(d, c) : bindPoint == 1 && CanComputeRecord(d, c)) ||
+            (uint)f[4] != 0 || (uint)f[5] != 1 ||
             (uint)f[8] != 0 || !GetGraphics(d, f[3], GraphicsKind.Layout, out var layout) || layout.ParentA == 0)
             return Poison(c);
         Span<byte> b = stackalloc byte[8]; Read(task, f[6], b);
@@ -435,8 +437,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             c.UsedDescriptorSets.Count >= MaxDescriptorSets) return Poison(c);
         ulong native = set.Handle;
         ((delegate* unmanaged<nint, uint, ulong, uint, uint, ulong*, uint, uint*, void>)d.BindDescriptorSets)
-            (c.Handle, 0, layout.Handle, 0, 1, &native, 0, null);
-        c.BoundSet = token; c.BoundSetLayout = f[3];
+            (c.Handle, bindPoint, layout.Handle, 0, 1, &native, 0, null);
+        if (bindPoint == 0) { c.BoundSet = token; c.BoundSetLayout = f[3]; }
+        else { c.BoundComputeSet = token; c.BoundComputeLayout = f[3]; }
         if (!c.UsedDescriptorSets.Contains(set)) c.UsedDescriptorSets.Add(set);
         UseGraphics(c, f[3]); c.ImageOperations++;
         return Success;

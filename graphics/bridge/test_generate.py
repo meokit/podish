@@ -97,15 +97,15 @@ class GeneratedElfTests(unittest.TestCase):
     def test_shader_fixture_headers_and_validator_pin(self):
         root = pathlib.Path(__file__).resolve().parents[2]
         fixtures = []
-        for filename in ("triangle-spirv.h", "validation-spirv.h"):
+        for filename in ("triangle-spirv.h", "validation-spirv.h", "compute-spirv.h"):
             fixture = (root / "tests/vulkan/shaders" / filename).read_text()
             for body in re.findall(r"\[\] = \{(.*?)\};", fixture, re.S):
                 words = [int(word, 16) for word in re.findall(r"0x[0-9a-fA-F]+", body)]
                 self.assertEqual(words[:2], [0x07230203, 0x00010000])
                 self.assertLessEqual(len(words) * 4, 64 * 1024)
                 fixtures.append(tuple(words))
-        self.assertEqual(len(fixtures), 13)
-        self.assertEqual(len(set(fixtures)), 13)
+        self.assertEqual(len(fixtures), 16)
+        self.assertEqual(len(set(fixtures)), 16)
         host = (root / "Podish.Core/Graphics/DirectVulkanShaderValidator.cs").read_text()
         script = (root / "scripts/apple/prepare-kosmickrisp.sh").read_text()
         revision = re.search(r'Revision = "([0-9a-f]{40})"', host).group(1)

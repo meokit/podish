@@ -151,6 +151,8 @@ _VULKAN_POLICY = (
     ("vkCmdSetViewport", 109, "borrow", "device"),
     ("vkCmdSetScissor", 110, "borrow", "device"),
     ("vkCmdSetLineWidth", 111, "borrow", "device"),
+    ("vkCreateComputePipelines", 112, "borrow", "device"),
+    ("vkCmdDispatch", 113, "borrow", "device"),
 )
 
 def vulkan_argument_locations(name):

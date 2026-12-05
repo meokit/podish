@@ -38,6 +38,10 @@ elif [[ ${PODISH_VK_IMAGE:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_IMAGE)
     probe=direct-data-plane-probe.c
 fi
+if [[ ${PODISH_VK_COMPUTE:-0} == 1 ]]; then
+    extra+=(-DPODISH_VK_COMPUTE)
+    probe=direct-data-plane-probe.c
+fi
 if [[ ${PODISH_VK_SYNC:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_SYNC)
     probe=direct-data-plane-probe.c

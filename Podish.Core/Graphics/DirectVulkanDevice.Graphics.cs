@@ -8,9 +8,9 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int MaxGraphicsObjects = 32;
-    private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler, BufferView }
+    private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler, BufferView, ComputePipeline }
     private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
-        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0)
+        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null)
     {
         internal readonly GraphicsKind Kind = kind;
         internal readonly ulong Handle = handle, ParentA = parentA, ParentB = parentB;
@@ -19,6 +19,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly DirectVulkanShaderValidator.UniformRequirement? Uniform = uniform;
         internal readonly VertexLayout? Vertex = vertex;
         internal readonly uint DynamicMask = dynamicMask;
+        internal readonly DirectVulkanShaderValidator.StorageRequirement? Storage = storage;
     }
 
     private sealed partial class Device
@@ -69,7 +70,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         GraphicsKind.View => d.DestroyView, GraphicsKind.Shader => d.DestroyShader,
         GraphicsKind.RenderPass => d.DestroyRenderPass, GraphicsKind.Framebuffer => d.DestroyFramebuffer,
-        GraphicsKind.Layout => d.DestroyLayout, GraphicsKind.Pipeline => d.DestroyPipeline,
+        GraphicsKind.Layout => d.DestroyLayout, GraphicsKind.Pipeline or GraphicsKind.ComputePipeline => d.DestroyPipeline,
         GraphicsKind.Cache => d.DestroyCache, GraphicsKind.Sampler => d.DestroySampler, GraphicsKind.BufferView => d.DestroyBufferView,
         _ => 0
     };
@@ -99,7 +100,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static void CloseGraphics(Device d)
     {
         // No native command is in flight. Reverse dependency order.
-        Span<GraphicsKind> order = [GraphicsKind.Pipeline, GraphicsKind.Framebuffer, GraphicsKind.Layout,
+        Span<GraphicsKind> order = [GraphicsKind.Pipeline, GraphicsKind.ComputePipeline, GraphicsKind.Framebuffer, GraphicsKind.Layout,
             GraphicsKind.Shader, GraphicsKind.RenderPass, GraphicsKind.View, GraphicsKind.Cache, GraphicsKind.Sampler, GraphicsKind.BufferView];
         foreach (var kind in order)
             foreach (var obj in d.Graphics.Values)
@@ -123,11 +124,18 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.DestroyRenderPass: return DestroyGraphics(d, GraphicsKind.RenderPass, f[2], f[3]);
             case DirectVulkanOperation.DestroyFramebuffer: return DestroyGraphics(d, GraphicsKind.Framebuffer, f[2], f[3]);
             case DirectVulkanOperation.DestroyPipelineLayout: return DestroyGraphics(d, GraphicsKind.Layout, f[2], f[3]);
-            case DirectVulkanOperation.DestroyPipeline: return DestroyGraphics(d, GraphicsKind.Pipeline, f[2], f[3]);
+            case DirectVulkanOperation.DestroyPipeline:
+                return DestroyGraphics(d, GetGraphics(d, f[2], GraphicsKind.ComputePipeline, out _) ?
+                    GraphicsKind.ComputePipeline : GraphicsKind.Pipeline, f[2], f[3]);
         }
         if (d.Lost) return DeviceLost;
-        if ((d.QueueFlags & 1) == 0 || d.Graphics.Count >= MaxGraphicsObjects) return InitializationFailed;
-        if ((DirectVulkanOperation)f[0] == DirectVulkanOperation.CreateGraphicsPipelines)
+        if (d.Graphics.Count >= MaxGraphicsObjects) return InitializationFailed;
+        var op = (DirectVulkanOperation)f[0];
+        if (op == DirectVulkanOperation.CreateComputePipelines)
+            return (d.QueueFlags & 2) != 0 ? CreateComputePipeline(s, d, task, f) : FeatureNotPresent;
+        if ((d.QueueFlags & 1) == 0 && (op is not (DirectVulkanOperation.CreateShaderModule or DirectVulkanOperation.CreatePipelineLayout) ||
+            (d.QueueFlags & 2) == 0)) return InitializationFailed;
+        if (op == DirectVulkanOperation.CreateGraphicsPipelines)
             return CreatePipeline(s, d, task, f);
         if (f[3] != 0) return InitializationFailed;
         switch ((DirectVulkanOperation)f[0])
@@ -142,12 +150,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private int SaveGraphics(Device d, FiberTask task, ulong token, ulong output, GraphicsKind kind, ulong handle,
-        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0)
+        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader, DirectVulkanShaderValidator.UniformRequirement? uniform = null, VertexLayout? vertex = null, uint dynamicMask = 0, DirectVulkanShaderValidator.StorageRequirement? storage = null)
     {
         if (handle == 0) return InitializationFailed;
         try
         {
-            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask));
+            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader, uniform, vertex, dynamicMask, storage));
             WriteToken(task, output, token);
         }
         catch
@@ -406,7 +414,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             case DirectVulkanOperation.CmdBeginRenderPass: return BeginRender(d, c, task, f[2], (uint)f[3]);
             case DirectVulkanOperation.CmdEndRenderPass: return EndRender(d, c);
-            case DirectVulkanOperation.CmdBindPipeline: return BindGraphicsPipeline(d, c, (uint)f[2], f[3]);
+            case DirectVulkanOperation.CmdBindPipeline:
+                return (uint)f[2] == 1 ? BindComputePipeline(d, c, f[3]) : BindGraphicsPipeline(d, c, (uint)f[2], f[3]);
+            case DirectVulkanOperation.CmdDispatch: return RecordDispatch(d, c, (uint)f[2], (uint)f[3], (uint)f[4]);
             case DirectVulkanOperation.CmdSetViewport: return SetViewportOrScissor(d, c, task, f, true);
             case DirectVulkanOperation.CmdSetScissor: return SetViewportOrScissor(d, c, task, f, false);
             case DirectVulkanOperation.CmdSetLineWidth: return SetLineWidth(d, c, f[2]);

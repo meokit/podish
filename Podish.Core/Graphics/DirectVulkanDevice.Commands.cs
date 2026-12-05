@@ -93,6 +93,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly List<DescriptorSet> UsedDescriptorSets = new(MaxDescriptorSets);
         internal readonly List<ResourceRange> ShaderReads = new(MaxTransfers);
         internal ulong BoundSet, BoundSetLayout;
+        internal ulong BoundCompute, BoundComputeSet, BoundComputeLayout;
+        internal int ComputeStart, ComputeCount;
         internal ulong BoundVertex, VertexOffset, BoundIndex, IndexOffset;
         internal uint IndexType;
         internal uint DynamicSet;
@@ -225,6 +227,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.UsedGraphics.Clear();
         command.UsedDescriptorSets.Clear(); command.ShaderReads.Clear();
         command.BoundSet = command.BoundSetLayout = 0;
+        command.BoundCompute = command.BoundComputeSet = command.BoundComputeLayout = 0;
+        command.ComputeStart = command.ComputeCount = 0;
         command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
         command.IndexType = 0; command.Indices = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
@@ -351,6 +355,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.UsedGraphics.Clear();
         command.UsedDescriptorSets.Clear(); command.ShaderReads.Clear();
         command.BoundSet = command.BoundSetLayout = 0;
+        command.BoundCompute = command.BoundComputeSet = command.BoundComputeLayout = 0;
+        command.ComputeStart = command.ComputeCount = 0;
         command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
         command.IndexType = 0; command.Indices = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
@@ -432,11 +438,12 @@ internal sealed unsafe partial class DirectVulkanDevice
             SType = 46,
             SourceAccess = TransferReadAccess | TransferWriteAccess,
             DestinationAccess = TransferReadAccess | TransferWriteAccess | HostReadAccess |
-                ((d.QueueFlags & 1) != 0 ? 0xEu : 0u) // index, vertex attribute, uniform read
+                ((d.QueueFlags & 1) != 0 ? 0xEu : 0u) | // index, vertex attribute, uniform read
+                ((d.QueueFlags & 2) != 0 ? 0x60u : 0u)
         };
         ((delegate* unmanaged<nint, uint, uint, uint, uint, MemoryBarrier*, uint, void*, uint, void*, void>)d.Barrier)
             (command.Handle, TransferStage, TransferStage | HostStage |
-                ((d.QueueFlags & 1) != 0 ? 0x8Cu : 0u), 0, 1, &barrier, 0, null, 0, null);
+                ((d.QueueFlags & 1) != 0 ? 0x8Cu : 0u) | ((d.QueueFlags & 2) != 0 ? ComputeStage : 0u), 0, 1, &barrier, 0, null, 0, null);
     }
 
     private static int RecordFill(Device d, CommandBuffer command, ulong token, ulong offset, ulong requested, uint data)
@@ -589,6 +596,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             foreach (var transfer in command.Transfers)
                 if (transfer.Write is { } write && read.MemoryToken == write.MemoryToken &&
                     Overlap(read.Offset, read.Length, write.Offset, write.Length)) return Poison(command);
+
+        if (!ValidateComputeRanges(command)) return Poison(command);
 
         // Validate all recorded resources and guest mapping identities before
         // calling the driver. No command can remain pending beyond this gate.
