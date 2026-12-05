@@ -1,6 +1,6 @@
 # Direct Vulkan: core device dispatch, stage 6a
 
-Latest update: stage 6c (below) adds 7 operations; 25 required device procs remain.
+Latest update: stage 6d (below) adds 6 operations; 19 required device procs remain.
 
 Status: experimental opt-in token and Android HAL personalities, **not a
 complete Vulkan 1.0 implementation or a working stock Android device dispatch**.
@@ -633,3 +633,215 @@ Raw logs: `/tmp/stage6c-matrix-*.log`, `/tmp/stage6c-stock-*.log`,
 `/tmp/stage6c-validator-missing.log`, `/tmp/stage6c-native-core.log`,
 `/tmp/stage6c-native-build.log`, `/tmp/stage6c-smp-build.log`,
 `/tmp/stage6c-gles-*.log`, `/tmp/stage6c-venus*.log`.
+
+# Stage 6d: compute, native indirect commands and push constants (6 more operations)
+
+Actual stock Android 13 loader diagnostics now have **19 missing mandatory
+device procedures**, down from 25 at stage 6c, 32 at stage 6b, 47 at stage 6a,
+and 71 at stage 5. Six genuine core commands are added, not resolver-only
+stubs. The experimental opt-in / Venus default policy is unchanged.
+
+## Native compute pipeline and storage-buffer profile
+
+`vkCreateComputePipelines`, `vkCmdDispatch` and the existing pipeline/
+descriptor bind and destroy paths now support a bounded real compute
+pipeline. The selected native queue must support compute. Graphics and
+compute pipelines are different typed host objects; their pipeline and
+descriptor binding state is independently tracked, and native compute
+objects share the existing lifetime/rollback gate and pipeline cache.
+
+All SPIR-V remains validated by pinned official SPIRV-Tools with actual
+Vulkan 1.0 environment checking first; the compatibility policy then
+reflects metadata from its official binary parser. The initial compute
+domain is deliberately **one invocation** (local size 1,1,1 and
+dispatch group count 1,1,1); no general workgroup scheduling, parallel
+storage writes, workgroup variables, atomics, loops, barriers,
+extensions or unproved memory indexing. It accepts one Vulkan 1.0
+BufferBlock storage descriptor at set 0, binding 0..31, up to four
+flat 32-bit float or integer vec4 members at aligned explicit offsets
+within 256 bytes. The reflected block range must fit the descriptor
+and actual bound allocation. Only directly addressed constant member
+chains with plain typed vector loads/stores are permitted. The
+existing pointer/aggregate bounds checks continue to reject escape,
+alias, unproved array or vector indices and unsupported capabilities.
+
+Both representations of workgroup size are checked, including a
+WorkgroupSize builtin that may supersede the LocalSize execution mode.
+The test-only SPIR-V assembly fixture with LocalSize 1,1,1 but
+WorkgroupSize 2,1,1 is **legal under the official Vulkan 1.0 validator**;
+the bridge rejects it as outside the one-invocation profile. This
+avoids relying on a compiler fixture or only one metadata field to
+prove the storage write domain.
+
+Native compute creation reflects the actual shader binding and checks
+a single storage-buffer descriptor visible to the compute stage in
+the selected typed pipeline layout. At dispatch, require matching
+bound set/layout, initialized descriptor, enough bytes, and actual
+storage-buffer usage and memory identity. Descriptor mutation
+invalidates a recording as before. Compute pipelines, sets, layouts
+and underlying resources remain independently owned and stale or
+cross-device tokens do not resolve.
+
+For every directly accessed block member, reflect read/write access
+and record the bounded 16-byte native buffer interval, not guest
+addresses. Coherent bytes (even potentially conditionally written
+members) are uploaded before submit, and only actual potentially
+written intervals refreshed on successful queue completion. Thus
+conditional stores do not clobber unrelated or newer guest bytes.
+Noncoherent memory still uses explicit flush/invalidate. Native
+transfer and compute memory barriers include shader/transfer/host
+access stages as appropriate to the selected family. One compute
+dispatch per command; conflicting overlapping ranges with another
+GPU writer or compute-write/other-read in the same recording are
+rejected. Separate completed submits can upload, execute compute
+and transfer readback using real native memory dependencies. No
+fake host arithmetic or CPU compute fallback.
+
+Bionic exercises two genuinely different legally validated modules:
+float storage buffer computation with mapped input/output and a
+uvec4 computation on a GPU storage allocation never CPU mapped.
+The integer alternative uploads via native copy, executes compute,
+then copies to a separate mapped result buffer. Both verify expected
+values and untouched adjacent sentinels, twice with changing inputs.
+Too-short descriptor ranges, wrong entry names, invalid output
+pointers, unsupported invocation sizes, stale set updates and
+conflicting within-command access are rejected.
+
+## Native indirect draw and dispatch
+
+`vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`,
+`vkCmdDispatchIndirect` now record genuine native indirect commands,
+rather than converting to direct draw/dispatch or accepting unchecked
+driver reads. The same proven direct execution domain applies:
+
+- One draw, vertex count three, instance count one, firstVertex and
+  firstInstance zero. Indexed indirect: index count three,
+  firstIndex/vertexOffset/firstInstance zero, one instance and
+  actual checked uint16/uint32 index payload.
+- Dispatch indirect group count 1,1,1 and the same compute profile.
+- Four-byte aligned indirect offset, typed bound INDIRECT_BUFFER
+  resource, exact native argument struct range (16/20/12 bytes).
+  A one-draw stride is ignored by Vulkan; accepted 0 or aligned
+  at least command size and normalized to the native struct size.
+  No multiple draws, arbitrary indirect geometry/counts or
+  GPU-generated indirect argument support.
+- At actual submit, arguments must be covered by a *live coherent*
+  mapping of their exact owned allocation and existing emulator
+  staging VMA. After normal uploads, take bounded local snapshot,
+  check actual fields, upload the identical validated bytes to
+  that object's controlled native mapping, then submit. Same
+  approach for index data; reject overlapping index/indirect
+  snapshots, or any same-command GPU writer to their ranges.
+  Cannot rely on earlier record-time bytes or let concurrent
+  guest modification race a second staging read against validation.
+  No arbitrary host address accepted from guest code.
+- Indirect binding's resource identity is retained in command
+  transfer/graphics-read bookkeeping, so destruction and mapping
+  changes cannot lead to unchecked native memory accesses.
+  Noncoherent/unmapped indirect/indices and arbitrary GPU-generated
+  argument flow are deferred, not silently accepted.
+
+The Bionic fixture deliberately mutates indirect vertexCount,
+firstInstance and groupCount **after** EndCommandBuffer and verifies
+submit-time rejection; unmapping the argument buffer before submit
+also rejects safely. Native nonindexed and indexed indirect draws
+verify 288 red and 128 green pixels respectively; native indirect
+compute verifies the same storage readback as direct dispatch.
+The old validated direct/indexed/dynamic draws remain unchanged.
+
+## Push constants
+
+`vkCmdPushConstants` uses the existing uniform/compute profile,
+not a new guest implementation. Shader validation accepts one
+readonly Block in PushConstant storage for fragment or compute,
+1..8 flat vec4 32-bit members with explicit aligned offsets in the
+core 128-byte minimum limit. Only directly addressed constant
+member/load accesses, no arbitrary pointer or unsupported resource
+type. Actual shader metadata records required bytes; at pipeline
+create verify the layout range and stage visibility.
+
+Native pipeline layout supports at most one range starting at zero,
+4-byte aligned size up to 128 and allowed core vertex/fragment/
+compute stage flags (vertex *shader consumption* remains
+unsupported). Native command requires exact layout token and
+stage-mask match, valid queue/stage domain, aligned offset/size,
+bounds and checked guest value bytes. It snapshots that bounded
+payload in C# then calls native vkCmdPushConstants, which copies
+values at recording time. Track initialized 4-byte words (including
+partial writes) per current exact layout identity, reset when
+binding a different push layout or resetting command recording;
+draw/dispatch with an incomplete required interval is rejected.
+No assumption of general layout compatibility across distinct
+objects. Pipeline and layout ownership preserve lifetime even
+when the module is destroyed.
+
+A fragment-only push color produces 288 actual green pixels,
+and the integer compute variant takes real factors and addends
+from two partial push writes, producing different shader results
+in repeated submissions. The test overwrites the guest payload
+after recording and verifies the recorded original values were
+used. Invalid range, wrong stage, bad guest pointer and incomplete
+push coverage are rejected. The Vulkan generator remains Python-only
+and derives the six added signatures from the same fixed registry.
+
+## Actual remaining stock dispatch entries (19)
+
+Partitioned from both actual Android 13 logs:
+
+- Allocation/sparse (2): `vkGetDeviceMemoryCommitment`, `vkQueueBindSparse`.
+- Remaining dynamic (6): `vkCmdSetDepthBias`, `vkCmdSetBlendConstants`,
+  `vkCmdSetDepthBounds`, `vkCmdSetStencilCompareMask`,
+  `vkCmdSetStencilWriteMask`, `vkCmdSetStencilReference`.
+- Attachments/resolve (3): `vkCmdClearDepthStencilImage`,
+  `vkCmdClearAttachments`, `vkCmdResolveImage`.
+- GPU synchronization/query (6): `vkCmdSetEvent`, `vkCmdResetEvent`,
+  `vkCmdWaitEvents`, `vkCmdBeginQuery`, `vkCmdEndQuery`,
+  `vkCmdCopyQueryPoolResults`.
+- Subpasses/secondary command buffers (2): `vkCmdNextSubpass`,
+  `vkCmdExecuteCommands`.
+
+These need actual spec-aware implementations (depth/stencil/MSAA
+resource and dynamic-state semantics, GPU event lifetime/deadlock
+safety, query and long-frame work, subpass/inheritance state).
+Neither stock vkCreateDevice nor broad core functionality is
+claimed. Stock instance and physical enumeration are still genuine
+and its failed device dispatch cleanup still succeeds. The broader
+compute/storage, descriptor image consumption, general parallel
+workgroups, indirect GPU output chaining, WSI and async queues
+are separate future gates even after all entries are implemented.
+
+## Stage 6d actual verification (Apple M5 Max, 2026-12-05)
+
+Representative native Bionic output on both drivers:
+
+```text
+PASS: real float storage compute, mapped input/output and untouched sentinel
+PASS: real native indirect dispatch, validated GPU-visible argument snapshot and mapping lifetime
+PASS: real uint storage compute, GPU-only allocation and native transfer readback
+PASS: real compute push constants, partial writes and record-time snapshot
+PASS: real native indirect dispatch, validated GPU-visible argument snapshot and mapping lifetime
+PASS: real indirect GPU draw, checked args, 288 red pixels
+PASS: real indexed indirect GPU draw, checked args and indices, 128 green pixels
+PASS: real fragment push constants, 288 green pixels and captured recording bytes
+PASS: real GPU timestamp reset/write/availability/stride and blocking-wait rejection
+PASS: fenced GPU fill and semaphore-ordered readback (4096 bytes)
+```
+
+| Regression | Result |
+|---|---|
+| Native and AArch64 SMP Release CLI build | Both pass, 0 errors (existing native artifacts reused) |
+| Native Core | 2452 pass, 1 existing skip, 0 fail |
+| Generator | 9/9 pass |
+| Compiler-free MSBuild generation | Pass with PATH restricted to python3 and sh |
+| Bionic actual GPU matrix | 8/8 pass, both drivers × token/HAL × native/SMP |
+| SMP lifecycle | Existing shared-device sync and descriptor suites, four full concurrent GPU lifetimes; live compute pipelines, argument/storage maps and graphics objects abandoned at owner teardown |
+| Previous shader/transfer/descriptor/sync | All pass, including original exact pixels |
+| Missing trusted validator | Fail closed; image/transfer still usable |
+| Native generated/legacy GLES and Venus UAPI/fallback | Both GLES 3.0 probes and both Venus probes pass |
+| Stock Android loader | Both drivers: 19 missing procedures, vkCreateDevice -3, fd cleanup pass; expected exit 7 |
+
+Raw logs: `/tmp/stage6d-matrix-*.log`, `/tmp/stage6d-stock-*.log`,
+`/tmp/stage6d-native-core.log`,
+`/tmp/stage6d-native-build.log`, `/tmp/stage6d-smp-build.log`,
+`/tmp/stage6d-validator-missing.log`, `/tmp/stage6d-gles-*.log`,
+`/tmp/stage6d-venus*.log`.
