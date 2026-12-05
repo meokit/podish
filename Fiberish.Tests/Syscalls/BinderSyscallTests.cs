@@ -17,8 +17,11 @@ public sealed class BinderSyscallTests
     private const uint BrTransaction = 0x80407202, BrReply = 0x80407203;
     private const uint DeadReply = 0x7205, Complete = 0x7206;
 
-    [Fact]
-    public async Task BinderRoundTripUsesSeparateArenasAndEpollReadiness()
+    [Theory]
+    [InlineData(7)]
+    [InlineData(1024)]
+    [InlineData(1025)]
+    public async Task BinderRoundTripUsesSeparateArenasAndEpollReadiness(int payloadSize)
     {
         using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
         env.Scheduler.RegisterProcess(env.Process);
@@ -50,7 +53,8 @@ public sealed class BinderSyscallTests
         Assert.Equal(0, Invoke(server, 22, epoll, Events, 1, 0)); // epoll_pwait
         Assert.Equal(-(long)Errno.EAGAIN, ExchangeResult(server, serverFd, [], read: true));
 
-        var request = MakeTransaction(client, Transaction, code: 42, "request");
+        var requestText = new string('r', payloadSize);
+        var request = MakeTransaction(client, Transaction, code: 42, requestText);
         Put32(request, 24, 0x12); // FLAG_COLLECT_NOTED_APP_OPS | TF_ACCEPT_FDS
         Assert.Equal(Complete, U32(WriteRead(client, clientFd, request, read: true)));
         Assert.Equal(1, Invoke(server, 22, epoll, Events, 1, 0));
@@ -61,7 +65,10 @@ public sealed class BinderSyscallTests
         Assert.Equal(0x12u, U32(incoming, 24));
         Assert.Equal((uint)client.Process.TGID, U32(incoming, 28));
         Assert.Equal(serverArena, U64(incoming, 52));
-        Assert.Equal("request", Encoding.ASCII.GetString(Read(server, serverArena, 7)));
+        Assert.Equal(requestText, Encoding.ASCII.GetString(Read(server, serverArena, payloadSize)));
+        var padding = ((payloadSize + 7) & ~7) - payloadSize;
+        if (padding != 0)
+            Assert.Equal(new byte[padding], Read(server, serverArena + (ulong)payloadSize, padding));
         Assert.Equal(0, Invoke(server, 22, epoll, Events, 1, 0));
         Assert.False(server.CPU.CopyToUser(serverArena, [1]));
 
