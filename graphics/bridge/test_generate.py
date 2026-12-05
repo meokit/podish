@@ -1,5 +1,4 @@
 """Structural checks independent of an assembler or linker."""
-import hashlib
 import pathlib
 import re
 import struct
@@ -40,18 +39,22 @@ class GeneratedElfTests(unittest.TestCase):
             elif argc == 7:
                 self.assertEqual(words[8:11], (0xF90027FF, 0xF9002BFF, 0xF9002FFF))
 
-    def test_reviewed_shader_fixture_digests(self):
+    def test_shader_fixture_headers_and_validator_pin(self):
         root = pathlib.Path(__file__).resolve().parents[2]
-        fixture = (root / "tests/vulkan/shaders/triangle-spirv.h").read_text()
-        host = (root / "Podish.Core/Graphics/DirectVulkanDevice.Graphics.cs").read_text()
-        for name, stage, size in (("vert", "Vertex", 1092), ("frag", "Fragment", 348)):
-            body = re.search(r"triangle_" + name + r"\[\] = \{(.*?)\};", fixture, re.S).group(1)
-            words = [int(word, 16) for word in re.findall(r"0x[0-9a-fA-F]+", body)]
-            data = struct.pack("<" + "I" * len(words), *words)
-            self.assertEqual(len(data), size)
-            self.assertEqual(words[:2], [0x07230203, 0x00010000])
-            digest = re.search(stage + r'Digest = Convert.FromHexString\("([0-9a-f]+)"\)', host).group(1)
-            self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+        fixtures = []
+        for filename in ("triangle-spirv.h", "validation-spirv.h"):
+            fixture = (root / "tests/vulkan/shaders" / filename).read_text()
+            for body in re.findall(r"\[\] = \{(.*?)\};", fixture, re.S):
+                words = [int(word, 16) for word in re.findall(r"0x[0-9a-fA-F]+", body)]
+                self.assertEqual(words[:2], [0x07230203, 0x00010000])
+                self.assertLessEqual(len(words) * 4, 64 * 1024)
+                fixtures.append(tuple(words))
+        self.assertEqual(len(fixtures), 9)
+        self.assertEqual(len(set(fixtures)), 9)
+        host = (root / "Podish.Core/Graphics/DirectVulkanShaderValidator.cs").read_text()
+        script = (root / "scripts/apple/prepare-kosmickrisp.sh").read_text()
+        revision = re.search(r'Revision = "([0-9a-f]{40})"', host).group(1)
+        self.assertIn("SPIRV_TOOLS_REV=" + revision, script)
 
     def test_loader_contract(self):
         image = elf(SONAME, *thunks())

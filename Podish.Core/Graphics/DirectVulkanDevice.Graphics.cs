@@ -1,5 +1,5 @@
 #if PODISH_NATIVE_VULKAN
-using System.Security.Cryptography;
+using System.Buffers;
 using Fiberish.Core;
 using Fiberish.Native;
 
@@ -10,11 +10,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxGraphicsObjects = 32;
     private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline }
     private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
-        uint width = 0, uint height = 0, uint stage = 0)
+        uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null)
     {
         internal readonly GraphicsKind Kind = kind;
         internal readonly ulong Handle = handle, ParentA = parentA, ParentB = parentB;
-        internal readonly uint Width = width, Height = height, Stage = stage;
+        internal readonly uint Width = width, Height = height;
+        internal readonly DirectVulkanShaderValidator.Shader? Shader = shader;
     }
 
     private sealed partial class Device
@@ -24,12 +25,6 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal nint BeginRenderPass, EndRenderPass, BindPipeline, Draw;
         internal readonly Dictionary<ulong, GraphicsObject> Graphics = [];
     }
-
-    // The first draw slice accepts exact, reviewed SPIR-V 1.0 modules only.
-    // Arbitrary unvalidated guest SPIR-V must not reach a native compiler.
-    // Sources and validated binaries: tests/vulkan/shaders/triangle*.
-    private static readonly byte[] VertexDigest = Convert.FromHexString("c4636135067c6c70434b37cb117fa7d66a81a2921ababbe267232449f1b4b073");
-    private static readonly byte[] FragmentDigest = Convert.FromHexString("08a616e823c478f466571a3de3fe375ed370f20a90689823a54df67a013c748b");
 
     private static bool InitializeGraphics(Session s, Device d)
     {
@@ -131,12 +126,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private int SaveGraphics(Device d, FiberTask task, ulong token, ulong output, GraphicsKind kind, ulong handle,
-        ulong parentA, ulong parentB, uint width, uint height, uint stage)
+        ulong parentA, ulong parentB, uint width, uint height, DirectVulkanShaderValidator.Shader? shader)
     {
         if (handle == 0) return InitializationFailed;
         try
         {
-            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, stage));
+            d.Graphics.Add(token, new GraphicsObject(kind, handle, parentA, parentB, width, height, shader));
             WriteToken(task, output, token);
         }
         catch
@@ -149,12 +144,12 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     private int CreateGraphicsObject(Session s, Device d, FiberTask task, ulong output, GraphicsKind kind, nint proc,
-        void* info, ulong parentA = 0, ulong parentB = 0, uint width = 0, uint height = 0, uint stage = 0)
+        void* info, ulong parentA = 0, ulong parentB = 0, uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null)
     {
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token), handle = 0;
         int rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)proc)(d.Handle, info, null, &handle);
-        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, stage) : rc;
+        return rc == Success ? SaveGraphics(d, task, token, output, kind, handle, parentA, parentB, width, height, shader) : rc;
     }
 
     private static bool CreateHeader(ReadOnlySpan<byte> b, uint type) => Header(b, type) && U32(b, 16) == 0;
@@ -175,19 +170,27 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int CreateShader(Session s, Device d, FiberTask task, ulong address, ulong output)
     {
+        if (_shaderValidator == null) return FeatureNotPresent;
         Span<byte> b = stackalloc byte[40]; Read(task, address, b);
-        ulong size = U64(b, 24);
-        if (!CreateHeader(b, 16) || size is not (1092 or 348)) return FeatureNotPresent;
-        Span<byte> code = stackalloc byte[(int)size]; Read(task, U64(b, 32), code);
-        Span<byte> hash = stackalloc byte[32]; SHA256.HashData(code, hash);
-        uint stage = hash.SequenceEqual(VertexDigest) ? 1u : hash.SequenceEqual(FragmentDigest) ? 16u : 0u;
-        if (stage == 0) return FeatureNotPresent;
-        InitHeader(b, 16); Put64(b, 24, size);
-        fixed (byte* ptr = b, words = code)
+        ulong size = U64(b, 24), codeAddress = U64(b, 32);
+        if (!CreateHeader(b, 16) || size < 20 || (size & 3) != 0 || codeAddress == 0 || (codeAddress & 3) != 0)
+            return InitializationFailed;
+        if (size > DirectVulkanShaderValidator.MaxModuleBytes) return FeatureNotPresent;
+        byte[] rental = ArrayPool<byte>.Shared.Rent((int)size);
+        try
         {
-            PutPointer(b, 32, words);
-            return CreateGraphicsObject(s, d, task, output, GraphicsKind.Shader, d.CreateShader, ptr, stage: stage);
+            Span<byte> code = rental.AsSpan(0, (int)size);
+            Read(task, codeAddress, code);
+            int rc = _shaderValidator.Check(code, out var shader);
+            if (rc != Success || shader == null) return rc == Success ? FeatureNotPresent : rc;
+            InitHeader(b, 16); Put64(b, 24, size);
+            fixed (byte* ptr = b, words = code)
+            {
+                PutPointer(b, 32, words);
+                return CreateGraphicsObject(s, d, task, output, GraphicsKind.Shader, d.CreateShader, ptr, shader: shader);
+            }
         }
+        finally { ArrayPool<byte>.Shared.Return(rental, clearArray: true); }
     }
 
     private int CreateRenderPass(Session s, Device d, FiberTask task, ulong address, ulong output)
@@ -239,12 +242,16 @@ internal sealed unsafe partial class DirectVulkanDevice
             return CreateGraphicsObject(s, d, task, output, GraphicsKind.Layout, d.CreateLayout, ptr);
     }
 
-    private static bool ReadStage(Device d, FiberTask task, Span<byte> b, uint stage)
+    private static bool ReadStage(Device d, FiberTask task, Span<byte> b, uint stage, out byte[] name)
     {
+        name = [];
         if (!CreateHeader(b, 18) || U32(b, 20) != stage || U64(b, 40) != 0 ||
-            !GetGraphics(d, U64(b, 24), GraphicsKind.Shader, out var module) || module.Stage != stage) return false;
-        Span<byte> name = stackalloc byte[5]; Read(task, U64(b, 32), name);
-        if (!name.SequenceEqual("main\0"u8)) return false;
+            !GetGraphics(d, U64(b, 24), GraphicsKind.Shader, out var module) || module.Shader is not { } shader || shader.Stage != stage)
+            return false;
+        Span<byte> guestName = stackalloc byte[shader.EntryPoint.Length];
+        Read(task, U64(b, 32), guestName);
+        if (!guestName.SequenceEqual(shader.EntryPoint)) return false;
+        name = shader.EntryPoint;
         InitHeader(b, 18); Put32(b, 20, stage); Put64(b, 24, module.Handle);
         return true;
     }
@@ -262,7 +269,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> raster = stackalloc byte[64], multisample = stackalloc byte[48], blend = stackalloc byte[56];
         Read(task, U64(b, 24), stages); Read(task, U64(b, 32), vertex); Read(task, U64(b, 40), assembly);
         Read(task, U64(b, 56), viewport); Read(task, U64(b, 64), raster); Read(task, U64(b, 72), multisample); Read(task, U64(b, 88), blend);
-        if (!ReadStage(d, task, stages[..48], 1) || !ReadStage(d, task, stages[48..], 16) ||
+        if (!ReadStage(d, task, stages[..48], 1, out var vertexName) || !ReadStage(d, task, stages[48..], 16, out var fragmentName) ||
             !CreateHeader(vertex, 19) || U32(vertex, 20) != 0 || U32(vertex, 32) != 0 ||
             !CreateHeader(assembly, 20) || U32(assembly, 20) != 3 || U32(assembly, 24) != 0 ||
             !CreateHeader(viewport, 22) || U32(viewport, 20) != 1 || U32(viewport, 32) != 1 ||
@@ -288,9 +295,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong token = Token((uint)s.Token), handle = 0;
         int rc;
         fixed (byte* ptr = b, st = stages, vi = vertex, ia = assembly, vs = viewport, rs = raster, ms = multisample,
-            bs = blend, v = vp, sc = scissor, att = blendAtt, main = "main\0"u8)
+            bs = blend, v = vp, sc = scissor, att = blendAtt, vertexEntry = vertexName, fragmentEntry = fragmentName)
         {
-            PutPointer(stages, 32, main); PutPointer(stages, 80, main);
+            PutPointer(stages, 32, vertexEntry); PutPointer(stages, 80, fragmentEntry);
             PutPointer(viewport, 24, v); PutPointer(viewport, 40, sc); PutPointer(blend, 32, att);
             PutPointer(b, 24, st); PutPointer(b, 32, vi); PutPointer(b, 40, ia); PutPointer(b, 56, vs);
             PutPointer(b, 64, rs); PutPointer(b, 72, ms); PutPointer(b, 88, bs);
@@ -302,7 +309,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (handle != 0) DestroyGraphicsNative(d, GraphicsKind.Pipeline, handle);
             return rc;
         }
-        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, 0);
+        return SaveGraphics(d, task, token, f[6], GraphicsKind.Pipeline, handle, layoutToken, passToken, width, height, null);
     }
 
     private static bool CanGraphicsRecord(Device d, CommandBuffer c) => (d.QueueFlags & 1) != 0 &&

@@ -1,0 +1,427 @@
+#if PODISH_NATIVE_VULKAN
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
+
+namespace Podish.Core.Graphics;
+
+/// <summary>
+/// The native SPIRV-Tools validator decides SPIR-V/Vulkan legality. Its
+/// grammar-aware binary parser supplies instructions to a much narrower
+/// pipeline policy; this is not a second SPIR-V parser or validator.
+/// </summary>
+internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
+{
+    internal const string LibraryEnvironment = "PODISH_DIRECT_VULKAN_SPIRV_TOOLS_LIBRARY";
+    // Same pinned Khronos revision as scripts/apple/prepare-kosmickrisp.sh.
+    internal const string Revision = "ef96ed763b43b59b33b31b362f09a02b729fa1c9";
+    internal const int MaxModuleBytes = 64 * 1024;
+    private const uint MaxIds = 4096;
+    private const int Valid = 0, Unsupported = 1, Invalid = -4, NativeOutOfMemory = -2;
+    private const int Vulkan10 = 1;
+    internal sealed record Shader(uint Stage, byte[] EntryPoint);
+
+    private readonly nint _library, _context;
+    private readonly delegate* unmanaged[Cdecl]<nint, void> _destroyContext, _destroyDiagnostic;
+    private readonly delegate* unmanaged[Cdecl]<nint, uint*, nuint, nint*, int> _validate;
+    private readonly delegate* unmanaged[Cdecl]<nint, void*, uint*, nuint,
+        delegate* unmanaged[Cdecl]<void*, int, uint, uint, uint, uint, uint, int>,
+        delegate* unmanaged[Cdecl]<void*, ParsedInstruction*, int>, nint*, int> _parse;
+
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
+    private struct ParsedOperand
+    {
+        [FieldOffset(0)] internal ushort Offset;
+        [FieldOffset(2)] internal ushort WordCount;
+        [FieldOffset(4)] internal int Kind;
+    }
+
+    // LP64 libspirv.h layout for the pinned revision. Operands/words are
+    // owned by SPIRV-Tools and valid only during the synchronous callback.
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    private struct ParsedInstruction
+    {
+        [FieldOffset(0)] internal uint* Words;
+        [FieldOffset(8)] internal ushort WordCount;
+        [FieldOffset(10)] internal ushort Opcode;
+        [FieldOffset(16)] internal uint TypeId;
+        [FieldOffset(20)] internal uint ResultId;
+        [FieldOffset(24)] internal ParsedOperand* Operands;
+        [FieldOffset(32)] internal ushort OperandCount;
+    }
+
+    internal static DirectVulkanShaderValidator? TryLoad(string? path, ILogger logger)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+        try
+        {
+            if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("Validator path must be an absolute host path.");
+            var validator = new DirectVulkanShaderValidator(path);
+            logger.LogInformation("Loaded pinned SPIRV-Tools for direct Vulkan shader validation");
+            return validator;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or
+            ArgumentException or InvalidOperationException)
+        {
+            logger.LogWarning(ex, "Direct Vulkan shader validation unavailable; shader module creation is disabled.");
+            return null;
+        }
+    }
+
+    private DirectVulkanShaderValidator(string path)
+    {
+        _library = NativeLibrary.Load(path);
+        try
+        {
+            var version = (delegate* unmanaged[Cdecl]<nint>)Export("spvSoftwareVersionDetailsString");
+            if (Marshal.PtrToStringUTF8(version()) != "SPIRV-Tools v2026.4 " + Revision)
+                throw new InvalidOperationException("SPIRV-Tools revision does not match the configured ABI.");
+            var createContext = (delegate* unmanaged[Cdecl]<int, nint>)Export("spvContextCreate");
+            _destroyContext = (delegate* unmanaged[Cdecl]<nint, void>)Export("spvContextDestroy");
+            _destroyDiagnostic = (delegate* unmanaged[Cdecl]<nint, void>)Export("spvDiagnosticDestroy");
+            _validate = (delegate* unmanaged[Cdecl]<nint, uint*, nuint, nint*, int>)Export("spvValidateBinary");
+            _parse = (delegate* unmanaged[Cdecl]<nint, void*, uint*, nuint,
+                delegate* unmanaged[Cdecl]<void*, int, uint, uint, uint, uint, uint, int>,
+                delegate* unmanaged[Cdecl]<void*, ParsedInstruction*, int>, nint*, int>)Export("spvBinaryParse");
+            _context = createContext(Vulkan10);
+            if (_context == 0) throw new InvalidOperationException("SPIRV-Tools context initialization failed.");
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    private nint Export(string name) => NativeLibrary.GetExport(_library, name);
+
+    public void Dispose()
+    {
+        if (_context != 0) _destroyContext(_context);
+        NativeLibrary.Free(_library);
+    }
+
+    // Called only with a single bounded guest snapshot under the device gate.
+    // Exact same snapshot is passed to the real driver after both checks.
+    internal int Check(ReadOnlySpan<byte> bytes, out Shader? shader)
+    {
+        shader = null;
+        if (bytes.Length < 20 || (bytes.Length & 3) != 0) return -3;
+        if (bytes.Length > MaxModuleBytes) return -8;
+        var words = MemoryMarshal.Cast<byte, uint>(bytes);
+        if (!BitConverter.IsLittleEndian || words[0] != 0x07230203 || words[4] != 0 || words[3] == 0) return -3;
+        if (words[1] != 0x00010000 || words[3] > MaxIds) return -8;
+        fixed (uint* code = words)
+        {
+            nint diagnostic = 0;
+            int result;
+            try
+            {
+                result = _validate(_context, code, (nuint)words.Length, &diagnostic);
+            }
+            finally { if (diagnostic != 0) _destroyDiagnostic(diagnostic); }
+            if (result != Valid) return result == NativeOutOfMemory ? -1 : -3;
+
+            var policy = new PipelinePolicy((int)words[3]);
+            var handle = GCHandle.Alloc(policy);
+            diagnostic = 0;
+            try
+            {
+                result = _parse(_context, (void*)GCHandle.ToIntPtr(handle), code, (nuint)words.Length,
+                    null, &Visit, &diagnostic);
+                if (result != Valid) return result == Unsupported ? -8 : result == NativeOutOfMemory ? -1 : -3;
+                shader = policy.Finish();
+                return shader == null ? -8 : 0;
+            }
+            finally
+            {
+                if (diagnostic != 0) _destroyDiagnostic(diagnostic);
+                handle.Free();
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int Visit(void* data, ParsedInstruction* instruction)
+    {
+        // Never allow a managed exception to cross the native C callback.
+        try
+        {
+            var policy = (PipelinePolicy)GCHandle.FromIntPtr((nint)data).Target!;
+            return policy.Visit(instruction->Opcode, instruction->TypeId, instruction->ResultId,
+                new ReadOnlySpan<uint>(instruction->Words, instruction->WordCount),
+                new ReadOnlySpan<ParsedOperand>(instruction->Operands, instruction->OperandCount)) ? Valid : Unsupported;
+        }
+        catch (OutOfMemoryException) { return NativeOutOfMemory; }
+        catch (Exception) { return Invalid; }
+    }
+
+    // Only the metadata required by the present fixed pipeline: entry point,
+    // capability/storage class, and input/output declarations. SPIRV-Tools
+    // owns binary decoding, instruction grammar, ID/type/control-flow rules,
+    // and Vulkan environment validation. Unknown features fail closed.
+    private sealed class PipelinePolicy(int bound)
+    {
+        private const uint Input = 1, Output = 3, Private = 6, Function = 7;
+        private const uint ShaderCapability = 1, MatrixCapability = 0;
+        private const uint Vertex = 0, Fragment = 4, OriginUpperLeft = 7;
+        private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
+            FragCoord = 15, FrontFacing = 17, VertexIndex = 42, InstanceIndex = 43;
+        private const uint BuiltIn = 11, Location = 30, None = uint.MaxValue;
+        // Core opcodes from SPIRV-Headers; parsed instructions, not raw stream offsets.
+        private enum Op : ushort
+        {
+            Extension = 10, ExtInstImport = 11, MemoryModel = 14, EntryPoint = 15, ExecutionMode = 16, Capability = 17,
+            TypeBool = 20, TypeInt = 21, TypeFloat = 22, TypeVector = 23, TypeMatrix = 24,
+            TypeImage = 25, TypeSampler = 26, TypeSampledImage = 27, TypeArray = 28, TypeRuntimeArray = 29,
+            TypeStruct = 30, TypeOpaque = 31, TypePointer = 32, TypeForwardPointer = 39, Constant = 43, ConstantNull = 46,
+            SpecConstantTrue = 48, SpecConstantFalse = 49, SpecConstant = 50, SpecConstantComposite = 51, SpecConstantOp = 52,
+            Function = 54, FunctionEnd = 56, FunctionCall = 57, Variable = 59,
+            AccessChain = 65, InBoundsAccessChain = 66, PtrAccessChain = 67, InBoundsPtrAccessChain = 70,
+            Decorate = 71, MemberDecorate = 72,
+            DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
+            ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246
+        }
+        private readonly record struct Type(Op Kind, uint A, uint B, uint[]? Members = null);
+        private readonly record struct Variable(uint TypeId, uint Storage);
+        private readonly record struct Decoration(uint Kind, uint Value);
+        private readonly Type[] _types = new Type[bound];
+        private readonly Variable[] _variables = new Variable[bound];
+        private readonly Dictionary<uint, uint> _constants = [];
+        private readonly Dictionary<uint, Decoration> _decorations = [];
+        private readonly Dictionary<(uint Type, uint Member), uint> _memberBuiltIns = [];
+        private readonly HashSet<uint> _blocks = [];
+        private uint _model = None, _entryId;
+        private byte[]? _entry;
+        private uint[]? _interface;
+        private uint _modeTarget;
+        private bool _originUpperLeft, _insideFunction;
+        private int _instructions;
+
+        private static bool Storage(uint value) => value is Input or Output or Private or Function;
+        private static bool Literal(ReadOnlySpan<uint> words, ReadOnlySpan<byte> expected) =>
+            MemoryMarshal.AsBytes(words).StartsWith(expected) &&
+            MemoryMarshal.AsBytes(words)[expected.Length..].IndexOfAnyExcept((byte)0) < 0;
+
+        private bool PositionOnlyBlockAccess(Op op, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
+        {
+            // gl_PerVertex can declare optional PointSize/ClipDistance/
+            // CullDistance even when the associated features are disabled.
+            // Only a direct access chain to the Position member is allowed;
+            // copying/loading or aliasing the entire output block is not.
+            // The official parser identifies actual ID operands (not literals).
+            foreach (var operand in operands)
+            {
+                if (operand.Kind != 1 || operand.WordCount != 1) continue; // SPV_OPERAND_TYPE_ID
+                uint id = w[operand.Offset];
+                var variable = _variables[id];
+                if (variable.TypeId == 0 || variable.Storage != Output) continue;
+                uint pointee = _types[variable.TypeId].A;
+                if (_types[pointee].Kind != Op.TypeStruct) continue;
+                if (op is not (Op.AccessChain or Op.InBoundsAccessChain) || w.Length < 5 || w[3] != id ||
+                    !_constants.TryGetValue(w[4], out uint member) ||
+                    !_memberBuiltIns.TryGetValue((pointee, member), out uint builtin) || builtin != Position)
+                    return false;
+            }
+            return true;
+        }
+
+        internal bool Visit(ushort opcode, uint typeId, uint resultId, ReadOnlySpan<uint> w, ReadOnlySpan<ParsedOperand> operands)
+        {
+            if (++_instructions > 4096 || (_insideFunction && !PositionOnlyBlockAccess((Op)opcode, w, operands))) return false;
+            // This subset intentionally cannot contain loops, indirect calls,
+            // specialization, addressing extensions, or resource-binding groups.
+            // Validator verifies any remaining core instruction's legality.
+            switch ((Op)opcode)
+            {
+                case Op.Capability: return w[1] is ShaderCapability or MatrixCapability;
+                case Op.Extension: return false;
+                case Op.ExtInstImport: return Literal(w[2..], "GLSL.std.450\0"u8);
+                case Op.MemoryModel: return w[1] == 0 && w[2] == 1; // Logical / GLSL450
+                case Op.EntryPoint:
+                    if (_entry != null || w[1] is not (Vertex or Fragment)) return false;
+                    var text = MemoryMarshal.AsBytes(w[3..]);
+                    int length = text.IndexOf((byte)0);
+                    if (length is < 1 or > 63) return false;
+                    // This pipeline accepts ASCII entry names and stores the
+                    // exact name, including terminator, for native stage creation.
+                    foreach (byte c in text[..length]) if (c < 0x21 || c > 0x7e) return false;
+                    _model = w[1]; _entryId = w[2]; _entry = text[..(length + 1)].ToArray();
+                    _interface = w[(3 + (length + 4) / 4)..].ToArray();
+                    return _interface.Length <= 8;
+                case Op.ExecutionMode:
+                    if (_originUpperLeft || w[2] != OriginUpperLeft) return false;
+                    _originUpperLeft = true; _modeTarget = w[1]; return true;
+                case Op.TypeBool: _types[resultId] = new Type(Op.TypeBool, 0, 0); return true;
+                case Op.TypeInt:
+                case Op.TypeFloat:
+                    if (w[2] != 32) return false;
+                    _types[resultId] = new Type((Op)opcode, 0, 0); return true;
+                case Op.TypeVector:
+                case Op.TypeMatrix:
+                case Op.TypeArray:
+                    _types[resultId] = new Type((Op)opcode, w[2], w[3]); return true;
+                case Op.TypeStruct:
+                    if (w.Length > 18) return false;
+                    _types[resultId] = new Type(Op.TypeStruct, 0, 0, w[2..].ToArray()); return true;
+                case Op.TypePointer:
+                    if (!Storage(w[2])) return false;
+                    _types[resultId] = new Type(Op.TypePointer, w[3], w[2]); return true;
+                case Op.TypeImage: case Op.TypeSampler: case Op.TypeSampledImage: case Op.TypeRuntimeArray:
+                case Op.TypeOpaque: case Op.TypeForwardPointer: return false;
+                case Op.Constant:
+                    if (w.Length == 4 && _types[typeId].Kind == Op.TypeInt) _constants[resultId] = w[3];
+                    return true;
+                case Op.ConstantNull:
+                    if (_types[typeId].Kind == Op.TypeInt) _constants[resultId] = 0;
+                    return true;
+                case Op.Function: _insideFunction = true; return true;
+                case Op.FunctionEnd: _insideFunction = false; return true;
+                case Op.Variable:
+                    if (!Storage(w[3])) return false;
+                    _variables[resultId] = new Variable(typeId, w[3]); return true;
+                case Op.Decorate:
+                    switch (w[2])
+                    {
+                        case BuiltIn: case Location:
+                            return _decorations.TryAdd(w[1], new Decoration(w[2], w[3]));
+                        case 2: _blocks.Add(w[1]); return true; // Block
+                        case 0: case 18: case 42: return true; // precision/invariant/no contraction
+                        default: return false;
+                    }
+                case Op.MemberDecorate:
+                    switch (w[3])
+                    {
+                        case BuiltIn: return _memberBuiltIns.TryAdd((w[1], w[2]), w[4]);
+                        case 0: case 18: return true;
+                        default: return false;
+                    }
+                case Op.DecorationGroup: case Op.GroupDecorate: case Op.GroupMemberDecorate:
+                case Op.SpecConstantTrue: case Op.SpecConstantFalse: case Op.SpecConstant: case Op.SpecConstantComposite: case Op.SpecConstantOp:
+                case Op.FunctionCall: case Op.ControlBarrier: case Op.MemoryBarrier: case Op.LoopMerge:
+                case Op.PtrAccessChain: case Op.InBoundsPtrAccessChain:
+                    return false;
+                default: return true;
+            }
+        }
+
+        private bool Scalar(uint id) => _types[id].Kind is Op.TypeBool or Op.TypeInt or Op.TypeFloat;
+        private bool Float4(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 4 && _types[_types[id].A].Kind == Op.TypeFloat;
+        private bool Int32(uint id) => _types[id].Kind == Op.TypeInt;
+        private bool ArrayLength(Type t, out uint count) => _constants.TryGetValue(t.B, out count) && count is > 0 and <= 64;
+        // Bound aggregate storage without implementing arbitrary recursive type
+        // analysis: simple vectors/matrices, one-dimensional arrays of scalars
+        // or vectors, and flat structures of those. SPIRV-Tools checks type legality.
+        private int SimpleBytes(uint id)
+        {
+            var t = _types[id];
+            if (Scalar(id)) return 4;
+            if (t.Kind == Op.TypeVector && Scalar(t.A) && t.B is >= 2 and <= 4) return (int)t.B * 4;
+            if (t.Kind == Op.TypeMatrix && _types[t.A].Kind == Op.TypeVector && t.B is >= 2 and <= 4)
+            {
+                int column = SimpleBytes(t.A);
+                return column > 0 ? column * (int)t.B : 0;
+            }
+            if (t.Kind == Op.TypeArray && (Scalar(t.A) || _types[t.A].Kind == Op.TypeVector) && ArrayLength(t, out uint count))
+            {
+                int element = SimpleBytes(t.A);
+                return element > 0 ? element * (int)count : 0;
+            }
+            return 0;
+        }
+        private int StorageBytes(uint id)
+        {
+            var t = _types[id];
+            if (t.Kind != Op.TypeStruct) return SimpleBytes(id);
+            int size = 0;
+            foreach (uint member in t.Members!)
+            {
+                int n = SimpleBytes(member);
+                if (n == 0) return 0;
+                size += n;
+            }
+            return size;
+        }
+
+        private bool VertexOutput(uint id, uint pointee, ref int positions)
+        {
+            if (_decorations.TryGetValue(id, out var d))
+            {
+                if (d.Kind != BuiltIn || d.Value != Position || !Float4(pointee)) return false;
+                positions++; return true;
+            }
+            var type = _types[pointee];
+            if (type.Kind != Op.TypeStruct || !_blocks.Contains(pointee)) return false;
+            // Normal GLSL gl_PerVertex declares the core position and optional
+            // unused PointSize/ClipDistance/CullDistance members. Actual use
+            // of clip/cull requires capabilities rejected above.
+            for (int member = 0; member < type.Members!.Length; member++)
+            {
+                if (!_memberBuiltIns.TryGetValue((pointee, (uint)member), out uint builtin)) return false;
+                switch (builtin)
+                {
+                    case Position: if (!Float4(type.Members[member])) return false; positions++; break;
+                    case PointSize: if (_types[type.Members[member]].Kind != Op.TypeFloat) return false; break;
+                    case ClipDistance: case CullDistance:
+                        var array = _types[type.Members[member]];
+                        if (array.Kind != Op.TypeArray || _types[array.A].Kind != Op.TypeFloat || !ArrayLength(array, out uint length) || length > 8) return false;
+                        break;
+                    default: return false;
+                }
+            }
+            return true;
+        }
+
+        internal Shader? Finish()
+        {
+            if (_entry == null || _interface == null || _model == None ||
+                (_model == Fragment ? !_originUpperLeft || _modeTarget != _entryId : _originUpperLeft)) return null;
+            // Bound even unused aggregate types; no arbitrarily-sized private or
+            // local arrays can reach the driver compiler. Total declared storage
+            // is a conservative scalar-byte estimate, not a GPU allocation ABI.
+            for (uint id = 1; id < _types.Length; id++)
+            {
+                var t = _types[id];
+                if (t.Kind is Op.TypeArray or Op.TypeStruct && StorageBytes(id) == 0) return null;
+            }
+            int storage = 0, positions = 0, fragmentOutputs = 0;
+            for (uint id = 1; id < _variables.Length; id++)
+            {
+                var variable = _variables[id];
+                if (variable.TypeId == 0) continue;
+                var pointer = _types[variable.TypeId];
+                if (pointer.Kind != Op.TypePointer || pointer.B != variable.Storage) return null;
+                int bytes = StorageBytes(pointer.A);
+                if (bytes == 0 || (storage += bytes) > 16 * 1024) return null;
+                if (variable.Storage is not (Input or Output)) continue;
+                if (!_interface.Contains(id)) return null;
+                if (_model == Vertex && variable.Storage == Output)
+                {
+                    if (!VertexOutput(id, pointer.A, ref positions)) return null;
+                    continue;
+                }
+                if (!_decorations.TryGetValue(id, out var decoration)) return null;
+                if (_model == Vertex)
+                {
+                    if (decoration.Kind != BuiltIn || decoration.Value is not (VertexIndex or InstanceIndex) || !Int32(pointer.A)) return null;
+                }
+                else if (variable.Storage == Input)
+                {
+                    if (decoration.Kind != BuiltIn || !(decoration.Value == FragCoord && Float4(pointer.A) ||
+                        decoration.Value == FrontFacing && _types[pointer.A].Kind == Op.TypeBool)) return null;
+                }
+                else
+                {
+                    if (decoration.Kind != Location || decoration.Value != 0 || !Float4(pointer.A)) return null;
+                    fragmentOutputs++;
+                }
+            }
+            // No user vertex inputs/varyings, no fragment depth/sample output,
+            // one vec4 color at location zero. Thus the two stages link with
+            // this pipeline's empty vertex input/layout and RGBA8 attachment.
+            return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs == 1
+                ? new Shader(_model == Vertex ? 1u : 16u, _entry) : null;
+        }
+    }
+}
+#endif

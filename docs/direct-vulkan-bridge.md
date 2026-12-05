@@ -30,7 +30,10 @@ dotnet Podish.Cli/bin/Release/net12.0/Podish.Cli.dll run --rm \
 ```
 
 The host environment variable selects a trusted **host** library, not a guest
-file. For macOS testing, a native MoltenVK dylib or the
+file. To enable shader creation, also configure the
+[pinned host SPIRV-Tools validator](direct-vulkan-draw.md#trusted-shader-validator);
+without it, shader module creation fails closed while transfer/image clear
+remain available. For macOS testing, a native MoltenVK dylib or the
 `PodishKosmicKrisp.framework/PodishKosmicKrisp` binary produced by
 `scripts/apple/prepare-venus.sh` works. The adapter resolves either the public
 Vulkan loader resolver or the latter driver's ICD resolver. No host driver

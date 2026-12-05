@@ -182,10 +182,13 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
     CHECK(vkEndCommandBuffer(transition) == VK_SUCCESS);
     CHECK(vkQueueSubmit(queue, 1, &transitionSubmit, VK_NULL_HANDLE) == VK_SUCCESS);
 #ifdef PODISH_VK_DRAW
-    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice) == 0);
+    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 0) == 0);
+#ifndef PODISH_VK_SHADER_DISABLED
+    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 1) == 0);
+#endif
 #endif
     if (seed == 4) {
-#ifdef PODISH_VK_DRAW
+#if defined(PODISH_VK_DRAW) && !defined(PODISH_VK_SHADER_DISABLED)
         line("PASS: SMP fixture abandons live image, native graphics descendants and readback mapping");
 #else
         line("PASS: SMP fixture abandons live image and readback mapping");

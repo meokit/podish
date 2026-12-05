@@ -75,20 +75,15 @@ The intentionally small graphics contract is:
   is COLOR_ATTACHMENT_OPTIMAL. Use explicit whole-image barriers before
   and after the pass. The clear covers every pixel, so the image contents
   are defined even if no draw occurs.
-- Shader module creation accepts **only the two exact, reviewed SPIR-V 1.0
-  binaries** in `tests/vulkan/shaders/triangle-spirv.h`, via SHA-256 of a
-  bounded guest snapshot. They contain a descriptor-free vertex shader
-  using `gl_VertexIndex` and a red fragment shader. The GLSL sources are
-  in the same directory. `glslangValidator --target-env vulkan1.0 -V -Os`
-  produced these fixtures and `spirv-val --target-env vulkan1.0` accepted
-  both. Both drivers actually create/compile shader modules and a native
-  pipeline. This is not support for arbitrary guest SPIR-V. General shader
-  validation and a larger well-defined safe feature subset are later work.
-  The guest ELF build and test executable don't need a shader compiler.
+- Shader module creation accepts validated SPIR-V 1.0 modules compatible
+  with this pipeline (there is **no shader-content or fixture hash/size
+  whitelist**). See the [trusted shader validator](#trusted-shader-validator)
+  below for the actual capability and interface policy.
 - Empty pipeline layout; one graphics pipeline without cache, derivatives,
   specializations, dynamic state, descriptors, vertex buffers, tessellation,
   depth/stencil, multisampling or blending. Exactly the vertex/fragment
-  stages in that order, `main`, triangle list, static positive viewport and
+  stages in that order, each entry name from its validated module, triangle
+  list, static positive viewport and
   scissor matching the full framebuffer, filled polygons, no culling,
   RGBA writes. The bridge rejects other pipeline shapes.
 - `vkCmdDraw(3,1,0,0)` only, inside the compatible active render pass
@@ -109,28 +104,111 @@ The intentionally small graphics contract is:
   layouts/shaders, render passes, views, images, buffers, then allocations,
   device and instance. The third-stage pending-wait fail-safe still applies.
 
+### Trusted shader validator
+
+Shader creation is a second native-host opt-in. Set the absolute host path
+before starting the container:
+
+```sh
+export PODISH_DIRECT_VULKAN_SPIRV_TOOLS_LIBRARY=/absolute/path/libSPIRV-Tools-shared.dylib
+```
+
+The existing `scripts/apple/prepare-kosmickrisp.sh` build already builds
+and installs SPIRV-Tools at Khronos revision
+`ef96ed763b43b59b33b31b362f09a02b729fa1c9` (v2026.4), including its shared
+library under `${PODISH_VENUS_DIR}/_kosmickrisp-tools/lib` (or the configured
+external toolchain). The bridge reuses that **host-native** artifact and
+checks the complete revision string via `spvSoftwareVersionDetailsString`
+before binding the C API. Other hosts may build the same pinned revision
+with its pinned SPIRV-Headers using standard host CMake; a native shared
+library for their own architecture is needed. With those pinned source trees,
+`cmake -S SPIRV-Tools -B build -DSPIRV-Headers_SOURCE_DIR=/path/to/SPIRV-Headers -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON`
+and `cmake --build build --target SPIRV-Tools-shared` are sufficient for the
+validator library alone; the full KosmicKrisp/LLVM build is unnecessary.
+No network fetch, subprocess,
+NDK, cross compiler or shader compiler is invoked by the bridge build or
+runtime. Guest environment/arguments cannot select this library. This is
+a trusted administrator configuration, not code authentication; the host
+must only point to its trusted library and dependencies that the guest cannot modify. On absent, missing, incompatible
+or wrong-revision validator, shader creation returns
+`VK_ERROR_FEATURE_NOT_PRESENT`; buffer/image clear and transfer remain usable.
+There is no unvalidated driver fallback and no automatic library search.
+Apple mobile packaging/signing of a validator is separate, not implemented.
+
+The C# host snapshots at most 64 KiB of shader code once into a bounded
+rented buffer, checks SPIR-V 1.0 header and an ID bound of 4096, and invokes
+`spvValidateBinary` with the official Vulkan 1.0 target environment. Native
+validator diagnostics are freed. Only after successful validation does
+`spvBinaryParse` (the same Khronos grammar-aware parser) supply checked
+instruction/operand metadata to the small, fail-closed pipeline policy.
+The policy does **not** decode the binary stream or reimplement SPIR-V
+legality. The same byte snapshot is passed to `vkCreateShaderModule` after
+both checks. Context and loaded library belong to the bridge and are
+released under its existing SMP lifetime gate. Callback exceptions never
+cross into native code. The pinned `libspirv.h` LP64 callback structs and
+constants were checked against the host C header (`cc -I/path/to/spirv-tools/include tests/vulkan/spirv-tools-abi-probe.c -o /tmp/spirv-tools-abi-probe && /tmp/spirv-tools-abi-probe`).
+
+The current policy accepts one vertex or fragment entry point (1–63
+printable ASCII bytes), Shader/Matrix capability, Logical/GLSL450 memory
+model, GLSL.std.450 extended instructions, 32-bit scalar/vector/matrix and
+bounded flat local/private aggregate storage. Vertex inputs may be the
+built-ins VertexIndex/InstanceIndex only; vertex output must be a vec4
+Position, directly or as a built-in block. Standard GLSL gl_PerVertex
+may declare PointSize/ClipDistance/CullDistance, but the parser's actual
+ID operands are used to allow only direct Position member access (no whole
+block load/copy or aliasing); unused optional declarations aren't a license
+to use disabled features. Fragment inputs may be FragCoord/FrontFacing;
+fragment output must be one float vec4 at location zero, with OriginUpperLeft.
+No user varyings, descriptors, push constants, sampled/storage images,
+resource bindings, extra color/depth/sample outputs, specialization,
+optional capabilities or extensions are accepted. No loops, function calls,
+barriers or pointer arithmetic extensions; bound instructions to 4096,
+arrays to 64 scalar/vector elements, structs to 16 flat members, total
+variable storage to a conservative 16 KiB scalar-byte estimate. This is a
+restricted reusable shader profile, not a general shader compiler or proof
+of shader runtime correctness or native driver security. An accepted
+module's stage and name are stored in its typed object; `vkCreateGraphicsPipelines`
+compares the guest stage/name and pins the validated entry string, never
+passes a guest pointer to the compiler. Malformed modules for the Vulkan
+1.0 environment return `VK_ERROR_INITIALIZATION_FAILED`; valid modules
+outside the profile return `VK_ERROR_FEATURE_NOT_PRESENT` (including bounds,
+unsupported capabilities/features and incompatible interfaces). Native
+out-of-memory maps to `VK_ERROR_OUT_OF_HOST_MEMORY`.
+
 ### Actual GPU acceptance: 2026-12-05
 
 The actual Bionic guest loader opens the generated ELF explicitly. The
 probe performs clear and image-to-buffer copy, then clears to blue as part
 of a render pass, creates the real graphics pipeline from guest SPIR-V,
 issues a draw and copies the image to a readback buffer. Both MoltenVK and
-KosmicKrisp on the Apple M5 Max produced **288 red pixels and 736 blue
-pixels** in the 32×32 RGBA8 image. All 1024 pixels must be opaque red or
-blue; the center, corner, red area, and triangle interior/exterior (with
-edge tolerance) are checked. No software rendering fallback is used.
+KosmicKrisp on the Apple M5 Max rendered two independently compiled legal
+shader programs. The original fixture (`main`/`main`, array-indexed
+vertex positions, constant red output) produced **288 red and 736 blue
+pixels**; a distinct smaller procedural triangle and conditional fragment
+program using FragCoord (`vertexAlt`/`fragmentAlt`) produced **128 green
+and 896 blue pixels**. Both on a 32×32 RGBA8 image, all 1024 pixels checked
+including interior/exterior geometry, center and background. No software
+rendering fallback is used. Fixtures are under `tests/vulkan/shaders/`;
+test-only GLSL sources, binary words, and `spirv-val --target-env vulkan1.0`
+verification are independent of production acceptance. Five other legal
+fixtures (vertex attribute input, descriptor binding, Float64 capability,
+location 1 output, PointSize access) intentionally return feature-not-present;
+malformed header/body and wrong pipeline stage/entry point fail before driver
+creation.
 
 ```text
 PASS: real GPU optimal RGBA image clear, layout transitions, and all 1024 pixel readbacks
-GPU triangle pixels: red=0288 blue=0736
-PASS: real GPU triangle draw; red center, blue background, all 1024 pixels classified and geometry checked
+PASS: malformed SPIR-V rejected; legal vertex-input/descriptor/Float64/color-location/point-size modules unsupported
+PASS: original SPIR-V main/main draw; 288 red, 736 blue pixels (geometry checked)
+PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)
 PASS: real Vulkan GPU copy 1024 bytes, GPU fill/copy 4096 bytes, mapped readback and lifetime checks
 PASS: SMP fixture abandons live image, native graphics descendants and readback mapping
 PASS: SMP abandoned descriptor cleans live command pool, bound memory and mapping
 PASS: 4 concurrent independent Vulkan GPU data-plane lifetimes
 ```
 
-Reproduction (same test-only Clang/LLD, Bionic and public headers as stage 3):
+Reproduction (same test-only Clang/LLD, Bionic and public headers as stage 3;
+set the trusted validator host variable above):
 
 ```sh
 PODISH_VK_DRAW=1 tests/vulkan/run-direct-bridge.sh \
@@ -141,15 +219,16 @@ PODISH_VK_DRAW=1 PODISH_VK_SMP=1 tests/vulkan/run-direct-bridge.sh \
 
 | Check | Result |
 | --- | --- |
-| Bionic image clear and triangle, MoltenVK and KosmicKrisp | PASS (exact pixel counts above for both) |
+| Bionic image clear and two different shader programs, MoltenVK and KosmicKrisp | PASS (exact pixel counts above for both) |
+| Missing, nonexistent, and non-validator host library | PASS; shader create fails closed, image/transfer still pass (`PODISH_VK_SHADER_DISABLED=1`) |
 | Bionic 4-vCPU / 4 pthreads, both drivers | PASS; abandoned descriptor with live image, view/framebuffer/pipeline, command pool and mapped readback is cleaned |
 | Owner/process, cross-device image and view, wrong kind/stale handles, old-layout submit, wrong shader/pipeline/command parameters | PASS; driver dispatch rejects invalid inputs, guest recovers by reset |
 | Earlier Bionic transfer, image-only, 32 independent instance/buffer and shared-device SMP lifetimes, both drivers | PASS |
-| Native Core | PASS; 2452 passed, 1 skipped, 0 failed on isolated rerun (first concurrent run stalled and was stopped) |
+| Native Core | PASS; 2452 passed, 1 skipped, 0 failed on both the isolated stage-four rerun and validator follow-up |
 | Native i386 generated/legacy GLES 3.0 | PASS |
 | Venus UAPI with direct Vulkan configured / failed library load | PASS |
 | Wasm Release publish, actual Chrome generated/legacy WebGPU ANGLE | PASS; generated Bionic GLES3 draw and legacy EGL 2 GPU-only frames; 540×320 canvas center red, background (32,64,128) generated / blue legacy |
-| Python-only generation, deterministic ELF/C# and structural checks | PASS; six Python tests, including long AAPCS64 frame, SPIR-V fixture digests, and both GLES architectures |
+| Python-only generation, deterministic ELF/C# and structural checks | PASS; six Python tests, including long AAPCS64 frame, SPIR-V fixture headers / validator revision pin, and both GLES architectures |
 
 Builds used preliminary .NET 12 SDK and existing baseline emulator artifacts
 (`FiberishSkipNativeBuild=true`); no newly compiled fibercpu is claimed.
@@ -200,7 +279,7 @@ For a conventional Android surface + visibly presented triangle/game:
 | Area | Missing or still restricted functions / extensions |
 | --- | --- |
 | Standard loader core dispatch | A valid HAL/dispatch ABI; complete Vulkan 1.0 dispatch table, including `vkEnumerateDeviceLayerProperties`; `vkGetPhysicalDeviceProperties2` / Features2 / MemoryProperties2 / QueueFamilyProperties2 and format queries for Vulkan 1.1 or `VK_KHR_get_physical_device_properties2` consumers. API version must not overstate capabilities. |
-| Ordinary game vertex/uniform/texture data | `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, `vkCmdDrawIndexed`, `vkCmdDrawIndirect`, `vkCmdPushConstants`, `vkCreateDescriptorSetLayout`, `vkCreateDescriptorPool`, `vkAllocateDescriptorSets`, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets`, `vkCreateSampler`, `vkCmdCopyBufferToImage`, `vkCmdCopyImage`, `vkCmdBlitImage`, `vkGetImageSubresourceLayout`; arbitrary reviewed shader subset and multiple formats, mips, attachments, depth, blending, viewport/scissor and resource transitions. |
+| Ordinary game vertex/uniform/texture data | `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, `vkCmdDrawIndexed`, `vkCmdDrawIndirect`, `vkCmdPushConstants`, `vkCreateDescriptorSetLayout`, `vkCreateDescriptorPool`, `vkAllocateDescriptorSets`, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets`, `vkCreateSampler`, `vkCmdCopyBufferToImage`, `vkCmdCopyImage`, `vkCmdBlitImage`, `vkGetImageSubresourceLayout`; wider validated shader/interface subset and multiple formats, mips, attachments, depth, blending, viewport/scissor and resource transitions. |
 | Typical pipeline and resource creation | `vkCreatePipelineCache`, `vkGetPipelineCacheData`, `vkMergePipelineCaches`, `vkGetRenderAreaGranularity`, `vkCmdSetViewport`, `vkCmdSetScissor`, `vkGetImageMemoryRequirements2`, `vkBindImageMemory2` / `VK_KHR_bind_memory2`, dedicated allocation/external memory negotiation; broader valid core states and limits. |
 | App synchronization | `vkCreateFence`, `vkDestroyFence`, `vkWaitForFences`, `vkResetFences`, `vkGetFenceStatus`, `vkCreateSemaphore`, `vkDestroySemaphore`; multi-command submit, semaphore/fence waits/signals, asynchronous execution and lifecycle, later timeline/API 1.2 if advertised. |
 | Public Android WSI | `VK_KHR_surface`, `VK_KHR_android_surface`, `VK_KHR_swapchain`; `vkCreateAndroidSurfaceKHR`, `vkDestroySurfaceKHR`, `vkGetPhysicalDeviceSurfaceSupportKHR`, SurfaceCapabilities/Formats/PresentModes, `vkCreateSwapchainKHR`, `vkDestroySwapchainKHR`, `vkGetSwapchainImagesKHR`, `vkAcquireNextImageKHR`, `vkQueuePresentKHR` (and newer variants only if advertised). In Android the loader implements WSI in collaboration with the following private HAL hooks. |
@@ -244,3 +323,7 @@ standard Android Vulkan loader, game, WSI/swapchain, AHB/HWC presentation,
 zero-copy driver memory, arbitrary SPIR-V, general asynchronous sync or
 performance improvement is claimed. The safe default remains Venus, and
 Wasm still uses WebGPU ANGLE.
+
+See [proposed HAL veneer and C#-owned guest dispatch wrappers](direct-vulkan-hal-design.md)
+for the next-stage engineering design. It is not implemented or selected by
+Android in this stage.

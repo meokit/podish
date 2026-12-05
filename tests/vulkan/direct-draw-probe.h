@@ -1,5 +1,6 @@
 // Real native Vulkan graphics pipeline: shaders execute on the host driver.
 #include "shaders/triangle-spirv.h"
+#include "shaders/validation-spirv.h"
 _Static_assert(sizeof(VkShaderModuleCreateInfo) == 40, "LP64 shader");
 _Static_assert(sizeof(VkImageViewCreateInfo) == 80, "LP64 view");
 _Static_assert(sizeof(VkRenderPassCreateInfo) == 64, "LP64 pass");
@@ -20,7 +21,7 @@ _Static_assert(sizeof(VkRenderPassBeginInfo) == 64, "LP64 render begin");
 
 static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue queue, VkCommandBuffer command,
                     VkImage image, uint32_t side, struct resource* readback, void* map, unsigned seed,
-                    VkDevice foreignDevice) {
+                    VkDevice foreignDevice, int alternative) {
     LOAD(vkCreateImageView);
     LOAD(vkDestroyImageView);
     LOAD(vkDestroyImage);
@@ -45,6 +46,16 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkInvalidateMappedMemoryRanges);
+#ifdef PODISH_VK_SHADER_DISABLED
+    VkShaderModuleCreateInfo disabled = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                         .codeSize = sizeof(triangle_vert),
+                                         .pCode = triangle_vert};
+    VkShaderModule noShader = VK_NULL_HANDLE;
+    CHECK(vkCreateShaderModule(device, &disabled, NULL, &noShader) == VK_ERROR_FEATURE_NOT_PRESENT && !noShader);
+    if (seed == 0)
+        line("PASS: absent or incompatible trusted validator fails closed; image/transfer still usable");
+    return 0;
+#endif
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                 .image = image,
@@ -64,20 +75,49 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                                    .codeSize = sizeof(triangle_vert),
                                    .pCode = triangle_vert};
     VkShaderModule vertex = VK_NULL_HANDLE, fragment = VK_NULL_HANDLE;
-    uint32_t bad[sizeof(triangle_vert) / 4];
-    for (unsigned i = 0; i < sizeof(bad) / 4; ++i)
-        bad[i] = triangle_vert[i];
-    bad[0] ^= 1;
-    sm.pCode = bad;
-    CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_ERROR_FEATURE_NOT_PRESENT && !vertex);
-    sm.pCode = triangle_vert;
+    if (!alternative) {
+        uint32_t bad[sizeof(triangle_vert) / 4];
+        for (unsigned i = 0; i < sizeof(bad) / 4; ++i)
+            bad[i] = triangle_vert[i];
+        bad[0] ^= 1;
+        sm.pCode = bad;
+        CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_ERROR_INITIALIZATION_FAILED && !vertex);
+        bad[0] ^= 1;
+        bad[5] = 0; // valid header, malformed instruction: official validator rejects
+        CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_ERROR_INITIALIZATION_FAILED && !vertex);
+        // Individually validated, legal SPIR-V but incompatible with the current pipeline.
+        struct unsupported_shader {
+            const uint32_t* code;
+            size_t size;
+        } unsupported[] = {{unsupported_vertex_input_vert, sizeof(unsupported_vertex_input_vert)},
+                           {unsupported_descriptor_frag, sizeof(unsupported_descriptor_frag)},
+                           {unsupported_float64_frag, sizeof(unsupported_float64_frag)},
+                           {unsupported_location_frag, sizeof(unsupported_location_frag)},
+                           {unsupported_point_size_vert, sizeof(unsupported_point_size_vert)}};
+        for (unsigned i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); ++i) {
+            sm.pCode = unsupported[i].code;
+            sm.codeSize = unsupported[i].size;
+            CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_ERROR_FEATURE_NOT_PRESENT && !vertex);
+        }
+        if (seed == 0)
+            line("PASS: malformed SPIR-V rejected; legal vertex-input/descriptor/Float64/color-location/point-size "
+                 "modules unsupported");
+    }
+    sm.pCode = alternative ? triangle_alt_vert : triangle_vert;
+    sm.codeSize = alternative ? sizeof(triangle_alt_vert) : sizeof(triangle_vert);
     sm.pNext = (const void*)(uintptr_t)1;
     CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) != VK_SUCCESS && !vertex);
     sm.pNext = NULL;
+    const uint32_t* validCode = sm.pCode;
+    sm.pCode = (const uint32_t*)(uintptr_t)1;
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) != VK_SUCCESS && !vertex);
+    sm.pCode = (const uint32_t*)(uintptr_t)4;
+    CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) != VK_SUCCESS && !vertex);
+    sm.pCode = validCode;
     CHECK(vkCreateShaderModule(device, &sm, NULL, (VkShaderModule*)(uintptr_t)1) != VK_SUCCESS);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_SUCCESS && vertex);
-    sm.codeSize = sizeof(triangle_frag);
-    sm.pCode = triangle_frag;
+    sm.codeSize = alternative ? sizeof(triangle_alt_frag) : sizeof(triangle_frag);
+    sm.pCode = alternative ? triangle_alt_frag : triangle_frag;
     CHECK(vkCreateShaderModule(device, &sm, NULL, &fragment) == VK_SUCCESS && fragment);
 
     VkAttachmentDescription att = {.format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -116,14 +156,16 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     VkPipelineLayout layout = VK_NULL_HANDLE;
     CHECK(vkCreatePipelineLayout(device, &lci, NULL, &layout) == VK_SUCCESS && layout);
 
+    const char* vertexEntry = alternative ? "vertexAlt" : "main";
+    const char* fragmentEntry = alternative ? "fragmentAlt" : "main";
     VkPipelineShaderStageCreateInfo stages[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                   .stage = VK_SHADER_STAGE_VERTEX_BIT,
                                                   .module = vertex,
-                                                  .pName = "main"},
+                                                  .pName = vertexEntry},
                                                  {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                   .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
                                                   .module = fragment,
-                                                  .pName = "main"}};
+                                                  .pName = fragmentEntry}};
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                   .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -168,7 +210,9 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     rsi.pNext = NULL;
     stages[0].pName = (const char*)(uintptr_t)1;
     CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
-    stages[0].pName = "main";
+    stages[0].pName = alternative ? "main" : "wrong";
+    CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
+    stages[0].pName = vertexEntry;
     CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &pipeline) == VK_SUCCESS && pipeline);
     vkDestroyShaderModule(device, vertex, NULL); // legal after native pipeline creation
     vkDestroyShaderModule(device, fragment, NULL);
@@ -224,38 +268,35 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkInvalidateMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
     }
     const unsigned char* pixels = (const unsigned char*)map + readback->bindOffset;
-    unsigned red = 0, blue = 0;
+    unsigned colored = 0, blue = 0;
+    unsigned channel = alternative ? 1 : 0, other = alternative ? 0 : 1;
+    int low = alternative ? 8 : 4, high = (int)side - low;
     for (unsigned i = 0; i < side * side; ++i) {
         const unsigned char* px = pixels + i * 4;
-        CHECK(px[1] == 0 && px[3] == 255);
-        int isRed = px[0] == 255 && px[2] == 0;
-        int isBlue = px[0] == 0 && px[2] == 255;
-        CHECK(isRed || isBlue);
-        red += (unsigned)isRed;
+        CHECK(px[other] == 0 && px[3] == 255);
+        int isColored = px[channel] == 255 && px[2] == 0;
+        int isBlue = px[channel] == 0 && px[2] == 255;
+        CHECK(isColored || isBlue);
+        colored += (unsigned)isColored;
         blue += (unsigned)isBlue;
-        // Pixel-center geometry for vertices (4,4), (28,4), (16,28).
-        // Exclude a one-pixel tolerance near the three edges.
         int x2 = (int)(2 * (i % side) + 1), y2 = (int)(2 * (i / side) + 1);
-        if (y2 >= 10 && y2 <= 54 && 2 * x2 > y2 + 12 && 2 * x2 < 116 - y2)
-            CHECK(isRed);
-        if (y2 < 6 || y2 > 58 || 2 * x2 < y2 + 4 || 2 * x2 > 124 - y2)
+        int left = y2 + 2 * low, right = 4 * high + 2 * low - y2;
+        if (y2 >= 2 * low + 2 && y2 <= 2 * high - 2 && 2 * x2 > left + 4 && 2 * x2 < right - 4)
+            CHECK(isColored);
+        if (y2 < 2 * low - 2 || y2 > 2 * high + 2 || 2 * x2 < left - 4 || 2 * x2 > right + 4)
             CHECK(isBlue);
     }
-    CHECK(red >= 250 && red <= 325 && red + blue == side * side);
-    CHECK(pixels[0] == 0 && pixels[2] == 255);
+    CHECK(colored == (alternative ? 128u : 288u) && colored + blue == side * side);
+    CHECK(pixels[channel] == 0 && pixels[2] == 255);
     const unsigned char* center = pixels + 4 * ((side / 2) * side + side / 2);
-    CHECK(center[0] == 255 && center[2] == 0);
+    CHECK(center[channel] == 255 && center[2] == 0);
     if (seed == 0) {
-        char counts[] = "GPU triangle pixels: red=0000 blue=0000";
-        for (unsigned i = 0, r = red, b = blue; i < 4; ++i, r /= 10, b /= 10) {
-            counts[28 - i] = (char)('0' + r % 10);
-            counts[38 - i] = (char)('0' + b % 10);
-        }
-        line(counts);
-        line("PASS: real GPU triangle draw; red center, blue background, all 1024 pixels classified and geometry "
-             "checked");
+        if (alternative)
+            line("PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)");
+        else
+            line("PASS: original SPIR-V main/main draw; 288 red, 736 blue pixels (geometry checked)");
     }
-    if (seed == 4)
+    if (seed == 4 && alternative)
         return 0;
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipeline(device, pipeline, NULL);

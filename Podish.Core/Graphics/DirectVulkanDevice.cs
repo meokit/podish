@@ -5,6 +5,7 @@ using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
+using Microsoft.Extensions.Logging;
 
 namespace Podish.Core.Graphics;
 
@@ -21,6 +22,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private const int MaxPhysicalDevices = 64, MaxQueueFamilies = 256, MaxInstances = 32, MaxDevices = 8, MaxBuffers = 64;
 
     private readonly nint _library;
+    private readonly DirectVulkanShaderValidator? _shaderValidator;
     private readonly delegate* unmanaged<nint, byte*, nint> _getProc;
     private readonly delegate* unmanaged<void*, void*, nint*, int> _create;
     private readonly nint _destroy, _destroyDevice;
@@ -33,7 +35,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     private int _liveInstances;
     private bool _disposed, _retainLibrary;
 
-    internal DirectVulkanDevice(string path)
+    internal DirectVulkanDevice(string path, ILogger logger)
     {
         if (OperatingSystem.IsBrowser() || !Environment.Is64BitProcess)
             throw new PlatformNotSupportedException("Direct Vulkan requires a native 64-bit host.");
@@ -49,6 +51,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (_create == null) throw new EntryPointNotFoundException("Host Vulkan vkCreateInstance");
             NativeLibrary.TryGetExport(_library, "vkDestroyInstance", out _destroy);
             NativeLibrary.TryGetExport(_library, "vkDestroyDevice", out _destroyDevice);
+            _shaderValidator = DirectVulkanShaderValidator.TryLoad(
+                Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment), logger);
         }
         catch
         {
@@ -196,6 +200,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (_disposed) return;
             _disposed = true;
             foreach (var session in _sessions.ToArray()) CloseLocked(session);
+            _shaderValidator?.Dispose();
             if (!_retainLibrary) NativeLibrary.Free(_library);
         }
     }
