@@ -86,6 +86,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly nint Handle = handle;
         internal readonly ulong PoolToken = poolToken;
         internal readonly List<QueryAction> QueryActions = new(MaxQueryActions);
+        internal ulong ActiveQuery;
+        internal uint ActiveQueryIndex;
         internal readonly List<EventAction> EventActions = new(MaxEventActions);
         internal readonly List<Transfer> Transfers = new(MaxTransfers);
         internal readonly List<ImageUse> UsedImages = new(MaxImages);
@@ -226,6 +228,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         command.Transfers.Clear();
         command.QueryActions.Clear();
+        command.ActiveQuery = 0; command.ActiveQueryIndex = 0;
         command.EventActions.Clear();
         command.UsedImages.Clear();
         command.ImageOperations = 0;
@@ -327,6 +330,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdWaitEvents:
                 try { return RecordWaitEvents(d, command, task, f); }
                 catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
+            case DirectVulkanOperation.CmdBeginQuery:
+            case DirectVulkanOperation.CmdEndQuery:
+                return RecordOcclusion(d, command, f);
+            case DirectVulkanOperation.CmdCopyQueryPoolResults:
+                return RecordQueryCopy(d, command, f);
             case DirectVulkanOperation.CmdResetQueryPool:
             case DirectVulkanOperation.CmdWriteTimestamp:
                 return RecordQuery(d, command, f);
@@ -362,6 +370,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         int rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(command.Handle, &ci);
         command.Transfers.Clear();
         command.QueryActions.Clear();
+        command.ActiveQuery = 0; command.ActiveQueryIndex = 0;
         command.EventActions.Clear();
         command.UsedImages.Clear();
         command.ImageOperations = 0;
@@ -386,7 +395,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         // A rejected void vkCmd* operation poisons recording. Do not end or
         // submit a native command stream that no longer matches the guest.
-        if (command.State != CommandState.Recording || !command.NativeRecording || command.ActiveFramebuffer != 0) return InitializationFailed;
+        if (command.State != CommandState.Recording || !command.NativeRecording || command.ActiveFramebuffer != 0 || command.ActiveQuery != 0) return InitializationFailed;
         int rc = ((delegate* unmanaged<nint, int>)d.EndCommand)(command.Handle);
         command.NativeRecording = false;
         command.State = rc == Success ? CommandState.Executable : CommandState.Invalid;

@@ -423,8 +423,8 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
 #ifdef PODISH_VK_SYNC
     CHECK(run_gpu_events(deviceGet, device, otherDevice, queue, command, gpu.buffer, src.buffer, dst.buffer, source,
                          dest, srcRange, dstRange, srcCoherent, dstCoherent, seed) == 0);
-    CHECK(run_sync(deviceGet, device, otherDevice, queue, command, dst.buffer, qp[family].timestampValidBits, seed) ==
-          0);
+    CHECK(run_sync(deviceGet, device, otherDevice, queue, command, dst.buffer, dest, dstRange, dstCoherent,
+                   qp[family].timestampValidBits, seed) == 0);
     if (!dstCoherent)
         CHECK(vkInvalidateMappedMemoryRanges(device, 1, &dstRange) == VK_SUCCESS);
     for (unsigned i = 0; i < Bytes / 4; ++i)

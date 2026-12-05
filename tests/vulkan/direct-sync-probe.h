@@ -77,7 +77,8 @@ static int run_shared_sync_threads(PFN_vkGetDeviceProcAddr get, VkDevice device)
 #endif
 
 static int run_sync(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkDevice otherDevice, VkQueue queue,
-                    VkCommandBuffer command, VkBuffer destination, uint32_t timestampBits, unsigned seed) {
+                    VkCommandBuffer command, VkBuffer destination, unsigned char* readback,
+                    VkMappedMemoryRange destRange, int coherent, uint32_t timestampBits, unsigned seed) {
     int abandon = seed == 4;
 #ifdef PODISH_VK_SMP
     if (seed == 0)
@@ -100,6 +101,8 @@ static int run_sync(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkDevice
     LOAD(vkGetQueryPoolResults);
     LOAD(vkCmdResetQueryPool);
     LOAD(vkCmdWriteTimestamp);
+    LOAD(vkCmdCopyQueryPoolResults);
+    LOAD(vkInvalidateMappedMemoryRanges);
     LOAD(vkResetCommandBuffer);
     LOAD(vkBeginCommandBuffer);
     LOAD(vkEndCommandBuffer);
@@ -203,6 +206,24 @@ static int run_sync(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkDevice
                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
                                         VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
               results[1] == 1 && results[3] == 1);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdCopyQueryPoolResults(command, queries, 0, 2, destination, 64, 24,
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+        submit.waitSemaphoreCount = 0;
+        submit.signalSemaphoreCount = 0;
+        CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+        if (!coherent)
+            CHECK(vkInvalidateMappedMemoryRanges(device, 1, &destRange) == VK_SUCCESS);
+        uint64_t* rows = (uint64_t*)(readback + 64);
+        CHECK(rows[0] == results[0] && rows[1] == 1 && rows[2] == UINT64_C(0x1728394017283940) &&
+              rows[3] == results[2] && rows[4] == 1 && rows[5] == UINT64_C(0x1728394017283940));
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdFillBuffer(command, destination, 0, Bytes, 0x17283940);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+        CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+        line("PASS: actual native timestamp GPU query-copy and strided readback");
         CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
         CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);

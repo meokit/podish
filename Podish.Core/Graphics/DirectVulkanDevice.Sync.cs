@@ -10,12 +10,14 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int NotReady = 1;
 
     private enum SyncKind : byte { Fence, Semaphore, Event, QueryPool }
-    private enum QueryState : byte { Uninitialized, Reset, Available }
+    private enum QueryState : byte { Uninitialized, Reset, Active, Available }
+    private enum QueryActionKind : byte { Reset, Timestamp, Begin, End, Copy }
 
-    private sealed class SyncObject(ulong handle, SyncKind kind, int queryCount)
+    private sealed class SyncObject(ulong handle, SyncKind kind, int queryCount, uint queryType)
     {
         internal readonly ulong Handle = handle;
         internal readonly SyncKind Kind = kind;
+        internal readonly uint QueryType = queryType;
         // Binary semaphore state is authoritative only after a completed
         // synchronous submit. Fence and event status come from the driver.
         internal bool Signaled;
@@ -23,7 +25,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly QueryState[] Queries = new QueryState[queryCount];
     }
 
-    private readonly record struct QueryAction(ulong Pool, uint First, uint Count, bool Write);
+    private readonly record struct QueryAction(ulong Pool, uint First, uint Count, QueryActionKind Kind, bool Wait = false);
 
     private sealed partial class Device
     {
@@ -32,6 +34,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal nint CreateFence, DestroyFence, ResetFences, GetFenceStatus, WaitForFences;
         internal nint CreateSemaphore, DestroySemaphore, CreateEvent, DestroyEvent, GetEventStatus, SetEvent, ResetEvent;
         internal nint CreateQueryPool, DestroyQueryPool, GetQueryPoolResults, CmdResetQueryPool, CmdWriteTimestamp;
+        internal nint CmdBeginQuery, CmdEndQuery, CmdCopyQueryPoolResults;
     }
 
     private static bool InitializeSync(Session s, Device d, uint timestampBits)
@@ -54,12 +57,16 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.GetQueryPoolResults = DeviceProc(s, d.Handle, "vkGetQueryPoolResults\0"u8);
         d.CmdResetQueryPool = DeviceProc(s, d.Handle, "vkCmdResetQueryPool\0"u8);
         d.CmdWriteTimestamp = DeviceProc(s, d.Handle, "vkCmdWriteTimestamp\0"u8);
+        d.CmdBeginQuery = DeviceProc(s, d.Handle, "vkCmdBeginQuery\0"u8);
+        d.CmdEndQuery = DeviceProc(s, d.Handle, "vkCmdEndQuery\0"u8);
+        d.CmdCopyQueryPoolResults = DeviceProc(s, d.Handle, "vkCmdCopyQueryPoolResults\0"u8);
         return d.CreateFence != 0 && d.DestroyFence != 0 && d.ResetFences != 0 &&
             d.GetFenceStatus != 0 && d.WaitForFences != 0 && d.CreateSemaphore != 0 &&
             d.DestroySemaphore != 0 && d.CreateEvent != 0 && d.DestroyEvent != 0 &&
             d.GetEventStatus != 0 && d.SetEvent != 0 && d.ResetEvent != 0 &&
             d.CreateQueryPool != 0 && d.DestroyQueryPool != 0 && d.GetQueryPoolResults != 0 &&
-            d.CmdResetQueryPool != 0 && d.CmdWriteTimestamp != 0 && InitializeEvents(s, d);
+            d.CmdResetQueryPool != 0 && d.CmdWriteTimestamp != 0 && d.CmdBeginQuery != 0 && d.CmdEndQuery != 0 &&
+            d.CmdCopyQueryPoolResults != 0 && InitializeEvents(s, d);
     }
 
     private static bool TrySync(Device d, ulong token, SyncKind kind, out SyncObject obj)
@@ -101,8 +108,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             ci.QueryType = U32(bytes, 20);
             ci.QueryCount = U32(bytes, 24);
-            // Only timestamp pools; no occlusion/pipeline statistics or extensions.
-            if (ci.QueryType != 2 || d.TimestampBits == 0) return FeatureNotPresent;
+            // Imprecise core occlusion and native timestamp; no optional
+            // pipeline statistics or extension query pools.
+            if (ci.QueryType == 0 ? (d.QueueFlags & 1) == 0 : ci.QueryType != 2 || d.TimestampBits == 0)
+                return FeatureNotPresent;
             if (ci.QueryCount is 0 or > MaxQueries || U32(bytes, 28) != 0) return InitializationFailed;
         }
         WriteToken(task, output, 0);
@@ -119,7 +128,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (handle == 0) return InitializationFailed;
         try
         {
-            d.SyncObjects.Add(token, new SyncObject(handle, kind, (int)ci.QueryCount));
+            d.SyncObjects.Add(token, new SyncObject(handle, kind, (int)ci.QueryCount, ci.QueryType));
             WriteToken(task, output, token);
         }
         catch
@@ -259,7 +268,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong needed = (count - 1) * stride + row;
         if (size < needed || needed > 4096) return InitializationFailed;
         foreach (var q in pool.Queries.AsSpan((int)first, (int)count))
-            if (q == QueryState.Uninitialized || ((flags & 2) != 0 && q != QueryState.Available))
+            if (q is QueryState.Uninitialized or QueryState.Active || ((flags & 2) != 0 && q != QueryState.Available))
                 return InitializationFailed;
         Span<byte> bytes = stackalloc byte[(int)needed];
         Read(task, address, bytes);
@@ -282,46 +291,15 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (write)
         {
             uint stage = (uint)f[2];
-            // A single supported stage only, on the selected queue family.
-            if (stage is not (1 or TransferStage or 0x2000)) return Poison(command);
+            if (pool.QueryType != 2 || stage is not (1 or TransferStage or 0x2000)) return Poison(command);
             ((delegate* unmanaged<nint, uint, ulong, uint, void>)d.CmdWriteTimestamp)
                 (command.Handle, stage, pool.Handle, first);
         }
         else
             ((delegate* unmanaged<nint, ulong, uint, uint, void>)d.CmdResetQueryPool)
                 (command.Handle, pool.Handle, first, count);
-        command.QueryActions.Add(new QueryAction(token, first, count, write));
+        command.QueryActions.Add(new QueryAction(token, first, count, write ? QueryActionKind.Timestamp : QueryActionKind.Reset));
         return Success;
-    }
-
-    private static bool ValidateQueryActions(Device d, CommandBuffer command)
-    {
-        for (int i = 0; i < command.QueryActions.Count; i++)
-        {
-            var action = command.QueryActions[i];
-            if (!TrySync(d, action.Pool, SyncKind.QueryPool, out var pool)) return false;
-            if (!action.Write) continue;
-            QueryState state = pool.Queries[action.First];
-            for (int j = i - 1; j >= 0; j--)
-            {
-                var previous = command.QueryActions[j];
-                if (previous.Pool == action.Pool && action.First >= previous.First &&
-                    action.First - previous.First < previous.Count)
-                {
-                    state = previous.Write ? QueryState.Available : QueryState.Reset;
-                    break;
-                }
-            }
-            if (state != QueryState.Reset) return false;
-        }
-        return true;
-    }
-
-    private static void CommitQueryActions(Device d, CommandBuffer command)
-    {
-        foreach (var action in command.QueryActions)
-            d.SyncObjects[action.Pool].Queries.AsSpan((int)action.First, (int)action.Count)
-                .Fill(action.Write ? QueryState.Available : QueryState.Reset);
     }
 }
 #endif

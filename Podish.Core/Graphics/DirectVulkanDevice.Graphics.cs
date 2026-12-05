@@ -479,7 +479,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int EndRender(Device d, CommandBuffer c)
     {
-        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.ActiveImage == null) return Poison(c);
+        if (!CanGraphicsRecord(d, c) || c.ActiveFramebuffer == 0 || c.ActiveImage == null || c.ActiveQuery != 0) return Poison(c);
         ((delegate* unmanaged<nint, void>)d.EndRenderPass)(c.Handle);
         c.ActiveImage.Defined = true; // full render-area clear, plus optional draw
         c.ActiveImage = null; c.ActiveFramebuffer = 0; c.BoundPipeline = 0;

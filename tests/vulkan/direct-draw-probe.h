@@ -66,6 +66,13 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     LOAD(vkCmdSetScissor);
     LOAD(vkCmdSetLineWidth);
     LOAD(vkCmdPushConstants);
+    LOAD(vkCreateQueryPool);
+    LOAD(vkDestroyQueryPool);
+    LOAD(vkGetQueryPoolResults);
+    LOAD(vkCmdResetQueryPool);
+    LOAD(vkCmdBeginQuery);
+    LOAD(vkCmdEndQuery);
+    LOAD(vkCmdCopyQueryPoolResults);
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkInvalidateMappedMemoryRanges);
@@ -494,6 +501,62 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                                   .renderArea = {.extent = {side, side}},
                                   .clearValueCount = 1,
                                   .pClearValues = &clear};
+    VkQueryPool occlusion = 0;
+    struct resource queryBuffer = {0};
+    void* queryMap = NULL;
+    uint64_t* queryWords = NULL;
+    const uint64_t sentinel = UINT64_C(0x1122334455667788);
+    const VkQueryResultFlags queryFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+    if (mode == 0) {
+        VkQueryPoolCreateInfo qi = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 3};
+        CHECK(vkCreateQueryPool(device, &qi, NULL, &occlusion) == VK_SUCCESS && occlusion);
+        CHECK(make_resource_usage(api, device, mp, atom, 1, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &queryBuffer) == 0);
+        CHECK(vkMapMemory(device, queryBuffer.memory, 0, VK_WHOLE_SIZE, 0, &queryMap) == VK_SUCCESS);
+        queryWords = (uint64_t*)((unsigned char*)queryMap + queryBuffer.bindOffset);
+        for (unsigned i = 0; i < Bytes / 8; ++i)
+            queryWords[i] = sentinel;
+        if (!(queryBuffer.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange mapped = whole_range(&queryBuffer);
+            CHECK(vkFlushMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
+        }
+        VkSubmitInfo bad = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdResetQueryPool(command, occlusion, 0, 3);
+        vkCmdCopyQueryPoolResults(command, occlusion, 2, 1, queryBuffer.buffer, 128, 0,
+                                  queryFlags | VK_QUERY_RESULT_WAIT_BIT);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+        CHECK(vkQueueSubmit(queue, 1, &bad, 0) != VK_SUCCESS); // WAIT on a query not written yet
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBeginQuery(command, occlusion, 0, 0); // never reset
+        vkCmdEndQuery(command, occlusion, 0);
+        vkCmdEndRenderPass(command);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+        CHECK(vkQueueSubmit(queue, 1, &bad, 0) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdResetQueryPool(command, occlusion, 0, 3);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBeginQuery(command, occlusion, 0, VK_QUERY_CONTROL_PRECISE_BIT); // feature disabled
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdResetQueryPool(command, occlusion, 0, 3);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBeginQuery(command, occlusion, 0, 0);
+        vkCmdEndRenderPass(command); // active query cannot leave producing subpass
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    }
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
                          NULL, 0, NULL, 1, &barrier);
@@ -632,6 +695,8 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
     }
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    if (occlusion)
+        vkCmdResetQueryPool(command, occlusion, 0, 3);
     if (push) {
         vkCmdPushConstants(command, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pushColor), pushColor);
         pushColor[1] = 0; // native recording must capture prior green
@@ -651,6 +716,8 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     if (uniform)
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
+    if (occlusion)
+        vkCmdBeginQuery(command, occlusion, 0, 0);
     if (indirect) {
         if (indexed)
             vkCmdDrawIndexedIndirect(command, indirectBuffer.buffer, argOffset, 1,
@@ -661,7 +728,16 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         vkCmdDrawIndexed(command, 3, 1, firstIndex, 0, 0);
     else
         vkCmdDraw(command, 3, 1, 0, 0);
+    if (occlusion) {
+        vkCmdEndQuery(command, occlusion, 0);
+        vkCmdBeginQuery(command, occlusion, 1, 0);
+        vkCmdEndQuery(command, occlusion, 1); // no draw, no samples
+    }
     vkCmdEndRenderPass(command);
+    if (occlusion) {
+        vkCmdCopyQueryPoolResults(command, occlusion, 0, 2, queryBuffer.buffer, 64, 24,
+                                  queryFlags | VK_QUERY_RESULT_WAIT_BIT);
+    }
     barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -674,6 +750,51 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
     CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+    if (occlusion) {
+        if (!(queryBuffer.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange mapped = whole_range(&queryBuffer);
+            CHECK(vkInvalidateMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
+        }
+        uint64_t host[4] = {0};
+        CHECK(vkGetQueryPoolResults(device, occlusion, 0, 2, sizeof(host), host, 16,
+                                    queryFlags | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS);
+        CHECK(host[0] > 0 && host[1] != 0 && host[2] == 0 && host[3] != 0);
+        CHECK(queryWords[8] == host[0] && queryWords[9] == host[1] && queryWords[10] == sentinel &&
+              queryWords[11] == host[2] && queryWords[12] == host[3] && queryWords[13] == sentinel);
+        CHECK(queryWords[16] == sentinel && queryWords[17] == sentinel && queryWords[18] == sentinel);
+        uint64_t unavailable[2] = {sentinel, sentinel};
+        CHECK(vkGetQueryPoolResults(device, occlusion, 2, 1, sizeof(unavailable), unavailable, 16, queryFlags) ==
+              VK_NOT_READY);
+        CHECK(unavailable[0] == sentinel && unavailable[1] == 0);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdCopyQueryPoolResults(command, occlusion, 2, 1, queryBuffer.buffer, 128, 0, queryFlags);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+        CHECK(vkQueueSubmit(queue, 1, &submit, 0) != VK_SUCCESS); // unavailable copy outside supported portable domain
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdCopyQueryPoolResults(command, occlusion, 0, 1, queryBuffer.buffer, 128, 0, queryFlags);
+        vkCmdCopyQueryPoolResults(command, occlusion, 0, 2, queryBuffer.buffer, 160, 8,
+                                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+        CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS); // prior completed result, real no-WAIT copy
+        if (!(queryBuffer.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange mapped = whole_range(&queryBuffer);
+            CHECK(vkInvalidateMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
+        }
+        CHECK(queryWords[16] == host[0] && queryWords[17] == host[1] && queryWords[18] == sentinel);
+        uint32_t* narrow = (uint32_t*)((unsigned char*)queryWords + 160);
+        CHECK(narrow[0] == (uint32_t)host[0] && narrow[1] != 0 && narrow[2] == 0 && narrow[3] != 0);
+        line("PASS: real native imprecise occlusion query, drawn/empty samples, GPU-copy results and "
+             "availability/padding");
+        if (seed != 4) {
+            vkDestroyQueryPool(device, occlusion, NULL);
+            CHECK(vkQueueSubmit(queue, 1, &submit, 0) != VK_SUCCESS);
+            vkDestroyQueryPool(device, occlusion, NULL);
+            vkUnmapMemory(device, queryBuffer.memory);
+            api->destroyBuffer(device, queryBuffer.buffer, NULL);
+            api->freeMemory(device, queryBuffer.memory, NULL);
+        }
+    }
     if (!(readback->flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
         VkMappedMemoryRange mapped = whole_range(readback);
         CHECK(vkInvalidateMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
