@@ -78,6 +78,7 @@ internal sealed unsafe class HostGlLibrary
     // by the GPU or unload the driver. Keep them until process exit.
     private readonly List<object> _unretiredImports = [];
     internal readonly ulong LinearCopyAlignment;
+    internal readonly uint LinearAndroidFormat;
     internal bool SupportsLinearCopy => _copyDrawLinear != null && _importDrawLinear != null &&
                                        _destroyDrawLinear != null && LinearCopyAlignment != 0 &&
                                        LinearCopyAlignment <= (uint)Environment.SystemPageSize;
@@ -283,6 +284,9 @@ internal sealed unsafe class HostGlLibrary
                     throw new InvalidOperationException($"Host GL has no RGBA8 GLES pbuffer config (0x{GetError():X}).");
             }
             Config = config;
+            if (SupportsLinearCopy && NativeLibrary.TryGetExport(native, prefix + "linear_android_format", out var androidFormat))
+                LinearAndroidFormat = zink ? ((delegate* unmanaged[Cdecl]<nint, uint>)androidFormat)(Config)
+                    : ((delegate* unmanaged[Cdecl]<nint, nint, uint>)androidFormat)(Display, Config);
         }
         catch
         {
@@ -313,9 +317,9 @@ internal sealed unsafe class HostGlLibrary
         lock (Gate) _unretiredImports.Add(import);
     }
 
-    internal int CopyDrawLinear(nint imported, uint width, uint height, uint pitch, out uint format)
+    internal int CopyDrawLinear(nint imported, uint width, uint height, uint pitch, uint requestedFormat, out uint format)
     {
-        uint fourcc = 0;
+        uint fourcc = requestedFormat;
         int result = _copyDrawLinear == null ? -1 : _copyDrawLinear(imported, width, height, pitch, &fourcc);
         format = fourcc;
         return result;

@@ -61,7 +61,7 @@ just those two platform adapters using Zig, linked against the generated
 GLES core. The core file in that output is needed at glue link time; Podish
 uses its embedded copy at runtime when opted in.
 
-### Native AArch64 (current headless Android profile)
+### Native AArch64 (headless and shared GPU producer profiles)
 
 The previously generated AAPCS64 ELF now runs against the same native
 C# Host GL dispatcher as i386, for either ANGLE or KosmicKrisp-backed
@@ -71,9 +71,11 @@ the AArch64 core at the same read-only path as the browser profile.
 A native split adapter is built via
 `graphics/build-android-generated-glue.sh NDK MESA_SOURCE OUTPUT`.
 Tests use the real Bionic linker, shader and VBO/client-array GPU draws,
-high addresses above 4 GiB and guest threads. Android window/BufferQueue,
-SurfaceFlinger and HWC integration are later gates, not advertised by
-the headless profile. See [Direct Host GL slice 4](direct-host-gl.md#slice-4-native-aarch64-gles-real-bionic-loader).
+high addresses above 4 GiB and guest threads. The shared GPU profile also
+negotiates BGRA Android producer windows and exercises real native-window
+callbacks plus the production HWC Wayland client. Stock BufferQueue,
+SurfaceFlinger and native-buffer EGLImage remain later gates. See
+[Direct Host GL slice 5](direct-host-gl.md#slice-5-native-android-producer-only-pgr1-window).
 
 ### Android browser
 

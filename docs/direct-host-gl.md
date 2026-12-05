@@ -626,3 +626,72 @@ introduce CPU frame relays to work around any of these gates.
 Logs: `/tmp/host-gl-a64-{angle,zink,zink-glthread}-final.log`,
 `/tmp/host-gl-a64-regression-{angle,zink}-wayland/`,
 `/tmp/host-gl-a64-*.log`.
+
+## Slice 5: native Android producer-only PGR1 window
+
+With shared GPU enabled and the independent Wayland compositor selected,
+the native AArch64 EGL adapter negotiates a separate producer-window bit
+and actual native visual ID (BGRA8888 = 5). Older native libraries retain
+their previous Wayland-only or pbuffer profile. The Browser ANGLE/WebGPU
+Android profile is unchanged. The window capability does **not** imply
+native-buffer EGLImage import, no-config contexts, or native fence
+extensions. Those remain unadvertised in this profile.
+
+The guest-only ANativeWindow adapter invokes the actual guest callbacks,
+requests HW_RENDER/HW_TEXTURE and its negotiated format, dequeues and
+waits the real guest retire fence before binding. The host pins the
+typed PGR1 descriptor, checks the canonical 256-byte row pitch, zero
+offset, 4Bpp native visual, exact host-page allocation and bounds, and
+resizes the same native EGL pbuffer when needed. The swap shares the
+existing Wayland GPU import/write epoch/retirement implementation;
+the slot cache retains three native imports (with retirement on slot
+replacement). A GPU-completed publication returns a virtual sync-file fd
+to the guest queueBuffer callback. The guest transfers ownership of that
+fd, not a host pointer or native fd. Both GL and Vulkan producers continue
+to use the shared backing device, leases, epochs, and compositor.
+
+Native ANGLE's existing Metal compute copy now preserves alpha for BGRA
+Android buffers (XRGB for Wayland remains opaque). Zink queries the
+actual surfaceless EGL pbuffer configuration and only negotiates BGRA
+when its actual Vulkan image has matching BGRA order. The native copy
+rejects inconsistent requested formats before writing. No RGBA/RGBX
+producer format support is implied by the shared PGR1 allocator's support.
+
+### Reproduction and acceptance
+
+```sh
+graphics/build-android-generated-glue.sh "$ndk" "$mesa_source" /tmp/a64-glue
+PODISH_HOST_GL_BACKEND=angle PODISH_ANGLE_DIR="$angle" \
+  tests/gles/run-android-window.sh "$cli" "$android_root" "$ndk_clang" \
+    "$mesa_source" /tmp/a64-glue "$compositor" /tmp/angle-window.log
+PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" \
+  PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY="$kosmickrisp" \
+  tests/gles/run-android-window.sh "$cli" "$android_root" "$ndk_clang" \
+    "$mesa_source" /tmp/a64-glue "$compositor" /tmp/zink-window.log
+```
+
+Test-only callbacks construct PGR1 handles via the real shared allocation
+ioctl (97x63, 512-byte pitch, 32768-byte size on M5 Max). The same
+production HWC Wayland client submits those allocations and fences;
+the independent native GPU compositor consumes them. The fixture uses
+the real Bionic loader and embedded generated GLES core with an empty
+vendor placeholder. It is **not** stock Android BufferQueue or gralloc
+HAL, and does not prove SurfaceFlinger composing imported EGLImages.
+
+| Gate | Apple M5 Max result |
+|---|---|
+| Native angle / zink GPU BGRA copy | PASS exact RGBA color and alpha bytes, unsupported copy order rejected, no GL state/error loss |
+| Real Bionic ANativeWindow producer | PASS both backends 8/8 transfers + 8/8 GPU compositions, 3/3 cached imports retired, PGR1 padded allocation, real producer/retire fence, malformed layout and non-typed fd rejection, cancel on teardown |
+| AArch64 headless regression | PASS both GLES2, ANGLE GLES3 |
+| i386 Wayland regression | PASS both 8-frame/resize, shared epoch wait & cancel, stock Weston 1160 / 1195 transfers and compositions (bounded smoke counts, not comparative FPS) |
+| Browser regression | PASS shared split adapter real Bionic wire oracle, published Chromium actual WebGPU generated GLES3 (540x320, red center and (32,64,128) corner) |
+
+Logs: `/tmp/host-gl-{angle,zink}-android-{window,probe,headless}.log`,
+`/tmp/host-gl-android-regression-{angle,zink}/`,
+`/tmp/host-gl-android-browser-smoke.log`.
+
+Next: adopt the common PGR1 metadata parser from the independent
+gralloc/Vulkan migration, validate real allocator+BufferQueue, and
+implement a shared EGLImage consumer lifecycle. A producer must not
+be blocked for the full lifetime of a cached Android EGLImage;
+reader admission and real GPU retirement must be per publication/use.

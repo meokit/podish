@@ -71,7 +71,7 @@ struct display {
     void* native;
     int managed_gbm;
     int initialized;
-    EGLint renderable, surface_types, conformant, presentation;
+    EGLint renderable, surface_types, conformant, presentation, native_visual;
     struct context* contexts;
     struct surface* surfaces;
     struct image* images;
@@ -81,12 +81,15 @@ struct display {
     struct display* next;
 };
 
-// Browser's original ABI leaves the presentation profile at zero and
-// advertises Android windows. Native headless/Wayland-only profiles
-// must not claim Android native-buffer or no-config window support.
+// Browser retains the original managed Android profile; native producer
+// windows do not imply native-buffer image import or no-config contexts.
 static int android_window_supported(const struct display* d) {
     return d->platform == PG_PLATFORM_ANDROID && (d->surface_types & EGL_WINDOW_BIT) &&
-           d->presentation != PG_PRESENT_LINEAR;
+           (d->presentation == 0 || (d->presentation & PG_PRESENT_ANDROID_LINEAR));
+}
+
+static int android_managed_supported(const struct display* d) {
+    return android_window_supported(d) && d->presentation == 0;
 }
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -372,8 +375,9 @@ EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor) {
         d->surface_types = EGL_PBUFFER_BIT | EGL_WINDOW_BIT;
         d->conformant = -1;
         d->presentation = 0;
+        d->native_visual = PG_ANDROID_RGBA_8888;
         if (pg_gl(PG_INIT, PG_ABI, pg_ptr(&d->renderable), pg_ptr(&d->surface_types), pg_ptr(&d->conformant),
-                  pg_ptr(&d->presentation)) != PG_ABI)
+                  pg_ptr(&d->presentation), pg_ptr(&d->native_visual)) != PG_ABI)
             return fail(EGL_NOT_INITIALIZED);
         if (d->conformant < 0)
             d->conformant = d->renderable;
@@ -449,7 +453,7 @@ const char* eglQueryString(EGLDisplay display, EGLint name) {
         return "OpenGL_ES";
     case EGL_EXTENSIONS:
 #if defined(PODISH_ANDROID_WINDOW)
-        if (android_window_supported(d))
+        if (android_managed_supported(d))
             return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context "
                    "EGL_KHR_image_base EGL_ANDROID_image_native_buffer EGL_KHR_fence_sync";
 #endif
@@ -480,7 +484,8 @@ static EGLint config_attribute(const struct display* display, EGLint attr) {
     case EGL_SURFACE_TYPE:
         return display->surface_types &
                (display->platform == PG_PLATFORM_SURFACELESS ||
-                        (display->presentation == PG_PRESENT_LINEAR && display->platform != PG_PLATFORM_WAYLAND)
+                        ((display->presentation & PG_PRESENT_LINEAR) && display->platform != PG_PLATFORM_WAYLAND &&
+                         !android_window_supported(display))
                     ? EGL_PBUFFER_BIT
                     : ~0);
     case EGL_RENDERABLE_TYPE:
@@ -489,7 +494,7 @@ static EGLint config_attribute(const struct display* display, EGLint attr) {
         return display->conformant;
     case EGL_NATIVE_VISUAL_ID:
         if (display->platform == PG_PLATFORM_ANDROID)
-            return PG_ANDROID_RGBA_8888;
+            return display->native_visual;
         return display->platform == PG_PLATFORM_GBM ? PG_GBM_ARGB8888 : 0;
     case EGL_NATIVE_RENDERABLE:
         return EGL_FALSE;
@@ -615,7 +620,7 @@ EGLContext eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext sha
     struct display* d = lookup(display, 1);
     if (!d)
         return EGL_NO_CONTEXT;
-    int managed = config == NULL && (d->managed_gbm || android_window_supported(d));
+    int managed = config == NULL && (d->managed_gbm || android_managed_supported(d));
     if (config != PG_CONFIG && !managed)
         return (fail(EGL_BAD_CONFIG), EGL_NO_CONTEXT);
     if (share && !lookup_context(d, share))
@@ -757,7 +762,8 @@ static EGLSurface make_gbm_surface(struct display* display, void* native) {
 #if defined(PODISH_ANDROID_WINDOW)
 static EGLSurface make_android_surface(struct display* display, void* native) {
     int width, height;
-    struct pg_android_window* window = pg_android_window_open(native, &width, &height);
+    struct pg_android_window* window = pg_android_window_open(
+        native, &width, &height, display->presentation & PG_PRESENT_ANDROID_LINEAR ? display->native_visual : 0);
     if (!window)
         return (fail(EGL_BAD_NATIVE_WINDOW), EGL_NO_SURFACE);
     struct surface* surface = calloc(1, sizeof(*surface));
@@ -805,7 +811,7 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config, EGLNativ
     int width, height;
     if (d->platform == PG_PLATFORM_WAYLAND) {
         struct pg_wayland* window = pg_wayland_create(d->native, (struct wl_egl_window*)(uintptr_t)native,
-                                                      d->presentation == PG_PRESENT_LINEAR);
+                                                      (d->presentation & PG_PRESENT_LINEAR) != 0);
         if (!window)
             return (fail(EGL_BAD_NATIVE_WINDOW), EGL_NO_SURFACE);
         if (pg_wayland_size(window, &width, &height) < 0) {
@@ -1125,7 +1131,7 @@ PODISH_EXPORT EGLImage eglCreateImageKHR(EGLDisplay display, EGLContext ctx, EGL
         return EGL_NO_IMAGE;
 #if defined(PODISH_ANDROID_WINDOW)
     if (d->platform == PG_PLATFORM_ANDROID && target == PG_NATIVE_BUFFER_ANDROID) {
-        if (!android_window_supported(d))
+        if (!android_managed_supported(d))
             return (fail(EGL_BAD_MATCH), EGL_NO_IMAGE);
         if (ctx || !buffer)
             return (fail(EGL_BAD_PARAMETER), EGL_NO_IMAGE);

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Test-only native window callbacks; real Bionic, GPU producer and HWC consumer.
+set -euo pipefail
+if [[ $# != 7 ]]; then
+    echo "Usage: $0 CLI_DLL ANDROID_ROOTFS NDK_CLANG MESA_SOURCE GLUE_DIR COMPOSITOR LOG" >&2
+    exit 2
+fi
+cli=$1; android=$2; cc=$3; mesa=$4; glue=$5/egl; compositor=$6; log=$7
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+root="$tmp/root"
+runtime=apex/com.android.runtime
+mkdir -p "$root/$runtime/bin" "$root/$runtime/lib64/bionic" "$root/system/bin" "$root/system/lib64" "$root/vendor/lib64/egl" "$root/run"
+cp "$android/$runtime/bin/linker64" "$root/$runtime/bin/"
+cp "$android/$runtime/lib64/bionic/"*.so "$root/$runtime/lib64/bionic/"
+ln -s "/$runtime/bin/linker64" "$root/system/bin/linker64"
+for lib in libc libdl libm libdl_android; do
+    ln -s "/$runtime/lib64/bionic/$lib.so" "$root/system/lib64/$lib.so"
+done
+cp "$android/system/lib64/liblog.so" "$android/system/lib64/libc++.so" "$root/system/lib64/"
+cp "$glue/libGLES_podish_host.so" "$root/vendor/lib64/egl/"
+touch "$root/vendor/lib64/egl/libGLES_podish_thunks.so"
+"$cc" -O2 -Wall -Wextra -Werror -DPODISH_VK_STOCK_PRESENT \
+    -isystem "$mesa/include/android_stub" -I"$repo/graphics/guest/include" -I"$repo/android/hwc" \
+    "$here/android-window.c" "$repo/android/hwc/wayland.c" \
+    "$glue/libGLES_podish_host.so" "$glue/libGLES_podish_thunks.so" -llog -ldl -pthread -o "$root/probe"
+unset PODISH_KOSMICKRISP_LIBRARY
+export PODISH_SHARED_GPU=1
+expected=ANGLE
+[[ ${PODISH_HOST_GL_BACKEND:-angle} != zink ]] || expected=zink
+"${DOTNET:-dotnet}" "$cli" run --rm --network private --gles --wayland-server --wayland-desktop-size 160x160 \
+    --compositor "$compositor" --log-level debug --log-file "$log" --rootfs "$root" \
+    -e LD_LIBRARY_PATH=/vendor/lib64/egl -e PODISH_EXPECT_RENDERER="$expected" -- /probe
+python3 - "$log" <<'PY'
+import re, sys
+log = open(sys.argv[1]).read()
+assert log.count("Host GL shared GPU transfer ") == 8
+assert log.count("Composited a Wayland GPU buffer") == 8
+assert log.count("Host GL imported shared GPU slot") == 3
+assert sum(map(int, re.findall(r"Host GL retired (\d+) shared GPU slot imports", log))) == 3
+assert "Could not import the GPU buffer" not in log
+assert "Wayland shm to_frame" not in log
+assert "failed to retire" not in log
+print("PASS: compositor GPU consumption, matching cached import retirement and no shm relay")
+PY

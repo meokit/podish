@@ -14,9 +14,10 @@ struct pg_android_window {
     struct ANativeWindowBuffer* acquired;
     int width;
     int height;
+    int linear_format;
 };
 
-struct pg_android_window* pg_android_window_open(void* native, int* width, int* height) {
+struct pg_android_window* pg_android_window_open(void* native, int* width, int* height, int linear_format) {
     struct ANativeWindow* window = native;
     if (!window || window->common.magic != ANDROID_NATIVE_WINDOW_MAGIC || !window->common.incRef ||
         !window->common.decRef || !window->dequeueBuffer || !window->queueBuffer || !window->cancelBuffer ||
@@ -29,6 +30,9 @@ struct pg_android_window* pg_android_window_open(void* native, int* width, int* 
     if (native_window_set_usage(window, GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE) != 0)
         return NULL;
 
+    if (linear_format && native_window_set_buffers_format(window, linear_format) != 0)
+        return NULL;
+
     struct pg_android_window* state = calloc(1, sizeof(*state));
     if (!state)
         return NULL;
@@ -36,6 +40,7 @@ struct pg_android_window* pg_android_window_open(void* native, int* width, int* 
     state->handle = window;
     state->width = *width;
     state->height = *height;
+    state->linear_format = linear_format;
     return state;
 }
 
@@ -81,8 +86,23 @@ int pg_android_window_acquire(struct pg_android_window* window, uint32_t surface
         if (fence >= 0)
             close(fence);
 
-        const int fd = pg_android_image_fd(buffer);
-        result = fd < 0 ? fd : pg_gl(PG_BIND_ANDROID_BUFFER, surface, fd);
+        if (window->linear_format) {
+            // PGR1 native_handle_t; the host validates the canonical layout
+            // and pins the exact typed open-file description.
+            const native_handle_t* h = buffer ? buffer->handle : NULL;
+            if (!buffer || buffer->common.magic != ANDROID_NATIVE_BUFFER_MAGIC || !h || h->version != sizeof(*h) ||
+                h->numFds != 1 || h->numInts != 8 || h->data[0] < 0 || h->data[1] != 0x50475231 ||
+                h->data[2] != buffer->width || h->data[3] != buffer->height || h->data[4] != window->linear_format ||
+                buffer->format != window->linear_format || h->data[5] != buffer->stride || h->data[5] <= 0 ||
+                (int64_t)h->data[5] * 4 != h->data[6] || h->data[7] != 0 || h->data[8] <= 0)
+                result = -EINVAL;
+            else
+                result = pg_gl(PG_BIND_ANDROID_BUFFER, surface, h->data[0], h->data[2], h->data[3], h->data[6],
+                               h->data[4], h->data[8]);
+        } else {
+            const int fd = pg_android_image_fd(buffer);
+            result = fd < 0 ? fd : pg_gl(PG_BIND_ANDROID_BUFFER, surface, fd);
+        }
         if (result < 0) {
             window->handle->cancelBuffer(window->handle, buffer, -1);
             return result;
@@ -104,8 +124,9 @@ int pg_android_window_enqueue(struct pg_android_window* window, uint32_t surface
         return result;
     struct ANativeWindowBuffer* buffer = window->acquired;
     window->acquired = NULL;
-    // The host waits for rendering into this allocation before reporting success.
-    return window->handle->queueBuffer(window->handle, buffer, -1);
+    // Native completion returns a sync-file fd owned by queueBuffer. The
+    // Browser ABI instead returns zero after completion and queues -1.
+    return window->handle->queueBuffer(window->handle, buffer, window->linear_format ? result : -1);
 }
 
 int pg_android_window_swap_interval(struct pg_android_window* window, int interval) {

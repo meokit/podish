@@ -16,18 +16,20 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private const uint Abi = 2;
     private const int MaxObjects = 64;
     private const int MaxSurfacePixels = 2 * FramebufferDevice.DimensionLimit * FramebufferDevice.DimensionLimit;
-    private const uint Pbuffer = 0, Fbdev = 1, Wayland = 2, FbdevPbuffer = 3, Gbm = 4;
+    private const uint Pbuffer = 0, Fbdev = 1, Wayland = 2, FbdevPbuffer = 3, Gbm = 4, AndroidWindow = 5;
 
     private enum EglOperation : uint
     {
         Initialize = 1, CreateContext, DestroyContext, CreateSurface, DestroySurface,
         MakeCurrent, Present, ResizeSurface, FramebufferSize, ReleaseThread, SwapBuffers, CreateGbmSurface,
-        ImportImage, DestroyImage, ImageRenderbuffer, ImageTexture, PresentWaylandGpu
+        ImportImage, DestroyImage, ImageRenderbuffer, ImageTexture, PresentWaylandGpu,
+        CreateAndroidWindow, BindAndroidBuffer, ImportAndroidBuffer, FinishAndroidBuffer
     }
 
     private readonly HostGlLibrary _angle;
     private readonly FramebufferDevice? _fb;
     private readonly bool _linearWayland;
+    private bool LinearAndroid => _linearWayland && _angle.LinearAndroidFormat == 5;
     private readonly ILogger _logger;
     private readonly KmsEglOutput? _kms;
     private nint Config => _kms?.Config ?? _angle.Config;
@@ -145,6 +147,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal GbmBuffers? Buffers;
         internal Dictionary<LinuxFile, LinearImport>? LinearImports;
         internal PendingLinearPresent? PendingPresent;
+        internal AndroidAcquisition? AndroidBuffer;
     }
 
     private readonly record struct Binding(uint Context, uint Draw, uint Read);
@@ -213,12 +216,15 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                 }
                 else if (_linearWayland && op == (uint)EglOperation.PresentWaylandGpu)
                     value = PrepareLinearPresent(session, task, args[0], (int)args[1], args[2], allowPending, out pending);
+                else if (LinearAndroid && guest.Wide && op == (uint)EglOperation.FinishAndroidBuffer)
+                    value = PrepareAndroidPresent(session, task, args[0], allowPending, out pending);
                 else
                     value = DispatchEgl(session, task, op, args, guest);
             }
 
             if (pending != null) return 0;
-            return WriteIoctlResult(task, address, value, _linearWayland && op == (uint)EglOperation.PresentWaylandGpu);
+            return WriteIoctlResult(task, address, value, (_linearWayland && op == (uint)EglOperation.PresentWaylandGpu) ||
+                (LinearAndroid && guest.Wide && op == (uint)EglOperation.FinishAndroidBuffer));
         }
         catch (GuestTransferException ex)
         {
@@ -268,16 +274,25 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                 if (a.Pointer(4) != 0)
                 {
                     int presentation = _linearWayland ? 1 : 0;
+                    if (LinearAndroid && guest.Wide && a.Pointer(5) != 0)
+                    {
+                        presentation |= 2;
+                        uint format = _angle.LinearAndroidFormat;
+                        guest.Write(a.Pointer(5), MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in format)));
+                    }
                     guest.Write(a.Pointer(4), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in presentation)));
                 }
                 return (int)Abi;
             case EglOperation.CreateContext: return CreateContext(session, a[0], a[1] != 0, a[2], a[3]);
             case EglOperation.DestroyContext: return DeleteContext(session, a[0]);
-            case EglOperation.CreateSurface: return CreateSurface(session, (int)a[0], (int)a[1], a[2]);
+            case EglOperation.CreateSurface: return a[2] == AndroidWindow ? -0x3004 : CreateSurface(session, (int)a[0], (int)a[1], a[2]);
             case EglOperation.DestroySurface: return DeleteSurface(session, a[0]);
             case EglOperation.MakeCurrent: return SetCurrent(session, task, new Binding(a[0], a[1], a[2]));
             case EglOperation.Present: return Present(session, task, a[0], a.Pointer(1), a[2], guest);
-            case EglOperation.ResizeSurface: return ResizeSurface(session, task, a[0], (int)a[1], (int)a[2]);
+            case EglOperation.ResizeSurface:
+                if (session.Surfaces.TryGetValue(a[0], out var resizing) && resizing.Kind == AndroidWindow)
+                    return -0x300D; // only a validated dequeued PGR1 slot can resize an Android surface
+                return ResizeSurface(session, task, a[0], (int)a[1], (int)a[2]);
             case EglOperation.FramebufferSize:
             {
                 if (_fb == null) return -0x300B;
@@ -294,6 +309,10 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             case EglOperation.DestroyImage: return DestroyImage(session, a[0]);
             case EglOperation.ImageRenderbuffer: return BindImageRenderbuffer(session, task, a[0], a[1]);
             case EglOperation.ImageTexture: return BindImageTexture(session, task, a[0], a[1]);
+            case EglOperation.CreateAndroidWindow when LinearAndroid && guest.Wide:
+                return CreateSurface(session, (int)a[0], (int)a[1], AndroidWindow);
+            case EglOperation.BindAndroidBuffer when LinearAndroid && guest.Wide:
+                return AcquireAndroidBuffer(session, task, a);
             case EglOperation.PresentWaylandGpu: return PresentWaylandGpu(session, task, a[0], (int)a[1], a[2]);
             default: return -(int)Errno.ENOTTY;
         }
@@ -344,8 +363,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private int CreateSurface(Session session, int width, int height, uint kind)
     {
         if (session.Surfaces.Count >= MaxObjects) return -0x3003;
-        if ((_angle.IsZink || _linearWayland) && kind != Pbuffer && !(kind == Wayland && _linearWayland)) return -0x3009; // EGL_BAD_MATCH
-        if (!ValidSize(width, height) || kind > FbdevPbuffer) return -0x3004; // EGL_BAD_ATTRIBUTE
+        if ((_angle.IsZink || _linearWayland) && kind != Pbuffer && !(kind == Wayland && _linearWayland) && !(kind == AndroidWindow && LinearAndroid)) return -0x3009; // EGL_BAD_MATCH
+        if (!ValidSize(width, height) || (kind > FbdevPbuffer && kind != AndroidWindow)) return -0x3004; // EGL_BAD_ATTRIBUTE
         if (kind is Fbdev or FbdevPbuffer && _fb == null) return -0x300B;
         if (!FitsSurfaceBudget(width, height)) return -0x3003;
         var handle = NewPbuffer(width, height);
@@ -389,6 +408,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     {
         if (!session.Surfaces.Remove(id, out var surface)) return;
         ReleaseLinearImports(surface);
+        ReleaseAndroidAcquisition(surface);
         if (surface.Buffers is { } buffers) buffers.Dispose();
         else _angle.DestroySurface(_angle.Display, surface.Handle);
     }

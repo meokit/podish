@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 struct pg_android_window;
-struct pg_android_window* pg_android_window_open(void* native, int* width, int* height);
+struct pg_android_window* pg_android_window_open(void* native, int* width, int* height, int linear_format);
 void pg_android_window_close(struct pg_android_window* window);
 int pg_android_window_acquire(struct pg_android_window* window, uint32_t surface, int* width, int* height);
 int pg_android_window_enqueue(struct pg_android_window* window, uint32_t surface);
