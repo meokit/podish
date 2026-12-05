@@ -32,35 +32,73 @@ internal sealed partial class AngleDevice
         }
     }
 
-    private sealed class PendingLinearPresent(AngleDevice owner, KernelScheduler scheduler, Session session,
-        Surface surface, Binding binding, LinearImport import, SharedGpuEpochs.WriteEpoch write) : ITaskAsyncRegistration
+    // Shared wait/registration contract for both a window swap and a
+    // writable native EGLImage publication. No scheduler wait is entered
+    // while owner/display lock is held.
+    private abstract class PendingGpuWrite(AngleDevice owner, KernelScheduler scheduler,
+        SharedGpuEpochs.WriteEpoch write) : ITaskAsyncRegistration
     {
-        internal readonly Session Session = session;
-        internal readonly Surface Surface = surface;
-        internal readonly Binding Binding = binding;
-        internal readonly LinearImport Import = import;
+        protected readonly AngleDevice Owner = owner;
         internal readonly SharedGpuEpochs.WriteEpoch Write = write;
         internal readonly AsyncWaitQueue Canceled = new(scheduler);
+        protected abstract bool Current { get; }
+        protected abstract void Clear();
+        internal abstract bool FenceResult { get; }
+        protected abstract int Fail();
+        protected abstract int Complete(FiberTask task);
 
         public bool IsActive
         {
-            get { using (owner._angle.EnterDisplayLock()) return ReferenceEquals(Surface.PendingPresent, this); }
+            get { using (Owner._angle.EnterDisplayLock()) return Current; }
         }
 
         public void Cancel()
         {
-            using (owner._angle.EnterDisplayLock()) CancelLocked();
+            using (Owner._angle.EnterDisplayLock()) CancelLocked();
         }
 
         public void Dispose() => Cancel();
 
         internal void CancelLocked()
         {
-            if (!ReferenceEquals(Surface.PendingPresent, this)) return;
-            Surface.PendingPresent = null;
+            if (!Current) return;
+            Clear();
             Write.Dispose();
             if (scheduler.IsSchedulerThread) Canceled.Set();
             else scheduler.ScheduleFromAnyThread(Canceled.Set);
+        }
+
+        internal int ResumeLocked(FiberTask task, bool ready)
+        {
+            if (!Current) return Fail();
+            Clear();
+            if (ready && Write.Ready.Signaled && !Owner._disposed && !task.IsRetiring)
+                return Complete(task);
+            Write.Dispose();
+            return Fail();
+        }
+    }
+
+    private sealed class PendingLinearPresent(AngleDevice owner, KernelScheduler scheduler, Session session,
+        Surface surface, Binding binding, LinearImport import, SharedGpuEpochs.WriteEpoch write)
+        : PendingGpuWrite(owner, scheduler, write)
+    {
+        protected override bool Current => ReferenceEquals(surface.PendingPresent, this);
+        protected override void Clear() => surface.PendingPresent = null;
+        internal override bool FenceResult => true;
+        protected override int Fail() => -0x3002;
+
+        protected override int Complete(FiberTask task)
+        {
+            if (Owner._sessions.Contains(session) && ReferenceEquals(session.Owner, task.Process) &&
+                session.Bindings.TryGetValue(task, out var current) && current == binding &&
+                session.Contexts.ContainsKey(binding.Context) &&
+                session.Surfaces.TryGetValue(binding.Draw, out var currentSurface) && ReferenceEquals(surface, currentSurface) &&
+                surface.LinearImports?.TryGetValue(import.File, out var currentImport) == true &&
+                ReferenceEquals(import, currentImport))
+                return Owner.CompleteLinearPresent(session, task, surface, binding, import, Write);
+            Write.Dispose();
+            return Fail();
         }
     }
 
@@ -79,7 +117,7 @@ internal sealed partial class AngleDevice
     }
 
     private int PrepareLinearPresent(Session session, FiberTask task, uint id, int fd, uint pitch, bool allowPending,
-        out PendingLinearPresent? pending)
+        out PendingGpuWrite? pending)
     {
         pending = null;
         if (!session.Surfaces.TryGetValue(id, out var surface) || surface.Kind != Wayland ||
@@ -94,7 +132,7 @@ internal sealed partial class AngleDevice
     // Takes one owned file ref, regardless of success. The same producer
     // import, write epoch, async retirement and copy serve both platforms.
     private int PrepareLinearPresent(Session session, FiberTask task, Surface surface, Binding binding,
-        LinuxFile? file, uint pitch, uint fourcc, bool allowPending, out PendingLinearPresent? pending)
+        LinuxFile? file, uint pitch, uint fourcc, bool allowPending, out PendingGpuWrite? pending)
     {
         pending = null;
         uint width = (uint)surface.Width, height = (uint)surface.Height;
@@ -156,8 +194,9 @@ internal sealed partial class AngleDevice
             }
             try
             {
-                pending = new PendingLinearPresent(this, task.CommonKernel, session, surface, binding, import, write);
-                surface.PendingPresent = pending;
+                var request = new PendingLinearPresent(this, task.CommonKernel, session, surface, binding, import, write);
+                pending = request;
+                surface.PendingPresent = request;
             }
             catch
             {
@@ -170,7 +209,7 @@ internal sealed partial class AngleDevice
         finally { file?.Close(); }
     }
 
-    private async ValueTask<int> FinishLinearPresentAsync(PendingLinearPresent pending, FiberTask task, ulong address)
+    private async ValueTask<int> FinishGpuWriteAsync(PendingGpuWrite pending, FiberTask task, ulong address)
     {
         TaskAsyncOperationHandle? cleanup = null;
         AwaitResult waited = AwaitResult.Interrupted;
@@ -191,31 +230,14 @@ internal sealed partial class AngleDevice
 
             using (_angle.EnterDisplayLock())
             {
-                int result = -0x3002;
-                if (ReferenceEquals(pending.Surface.PendingPresent, pending))
-                {
-                    pending.Surface.PendingPresent = null;
-                    var session = pending.Session;
-                    var binding = pending.Binding;
-                    var import = pending.Import;
-                    if (waited == AwaitResult.Completed && pending.Write.Ready.Signaled && !_disposed &&
-                        !task.IsRetiring && _sessions.Contains(session) && ReferenceEquals(session.Owner, task.Process) &&
-                        session.Bindings.TryGetValue(task, out var current) && current == binding &&
-                        session.Contexts.ContainsKey(binding.Context) &&
-                        session.Surfaces.TryGetValue(binding.Draw, out var surface) && ReferenceEquals(surface, pending.Surface) &&
-                        surface.LinearImports?.TryGetValue(import.File, out var currentImport) == true &&
-                        ReferenceEquals(import, currentImport))
-                        result = CompleteLinearPresent(session, task, surface, binding, import, pending.Write);
-                    else
-                        pending.Write.Dispose();
-                }
+                int result = pending.ResumeLocked(task, waited == AwaitResult.Completed);
 
                 if (task.IsRetiring)
                 {
-                    if (result >= 0) task.Process.Syscalls.TryFreeFD(result, task);
+                    if (pending.FenceResult && result >= 0) task.Process.Syscalls.TryFreeFD(result, task);
                     return -(int)Errno.EINTR;
                 }
-                return WriteIoctlResult(task, address, result, true);
+                return WriteIoctlResult(task, address, result, pending.FenceResult);
             }
         }
         finally

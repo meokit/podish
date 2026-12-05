@@ -41,7 +41,7 @@ internal sealed partial class AngleDevice
     }
 
     private int PrepareAndroidPresent(Session session, FiberTask task, uint id, bool allowPending,
-        out PendingLinearPresent? pending)
+        out PendingGpuWrite? pending)
     {
         pending = null;
         if (!session.Surfaces.TryGetValue(id, out var surface) || surface.Kind != AndroidWindow ||

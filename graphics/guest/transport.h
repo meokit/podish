@@ -10,6 +10,7 @@
 #define PG_PRESENT_LINEAR 1
 #define PG_PRESENT_ANDROID_LINEAR 2
 #define PG_PRESENT_ANDROID_READER 4
+#define PG_PRESENT_ANDROID_FENCE 8
 #if defined(__ANDROID__) && defined(__aarch64__)
 #define PG_IOCTL 0xC0605047u
 typedef uint64_t pg_arg;
@@ -39,6 +40,9 @@ enum pg_operation {
     PG_BIND_ANDROID_BUFFER,
     PG_IMPORT_ANDROID_BUFFER,
     PG_FINISH_ANDROID_BUFFER,
+    // 22/23 reserved for generated GLES string-address requests.
+    PG_CREATE_GPU_FENCE = 24,
+    PG_VALIDATE_GPU_FENCE = 25,
 };
 
 struct pg_request {

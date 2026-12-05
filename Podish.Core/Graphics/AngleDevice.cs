@@ -23,13 +23,16 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         Initialize = 1, CreateContext, DestroyContext, CreateSurface, DestroySurface,
         MakeCurrent, Present, ResizeSurface, FramebufferSize, ReleaseThread, SwapBuffers, CreateGbmSurface,
         ImportImage, DestroyImage, ImageRenderbuffer, ImageTexture, PresentWaylandGpu,
-        CreateAndroidWindow, BindAndroidBuffer, ImportAndroidBuffer, FinishAndroidBuffer
+        CreateAndroidWindow, BindAndroidBuffer, ImportAndroidBuffer, FinishAndroidBuffer,
+        // 22/23 are reserved generated string-address operations.
+        CreateGpuFence = GeneratedGlesAbi.CreateGpuFence, ValidateGpuFence = GeneratedGlesAbi.ValidateGpuFence
     }
 
     private readonly HostGlLibrary _angle;
     private readonly FramebufferDevice? _fb;
     private readonly bool _linearWayland;
     private readonly bool _linearReaderEnabled;
+    private readonly bool _linearWriterEnabled;
     private bool LinearAndroid => _linearWayland && _angle.LinearAndroidFormat is Pgr1Layout.Rgba8888 or Pgr1Layout.Bgra8888;
     private readonly ILogger _logger;
     private readonly KmsEglOutput? _kms;
@@ -50,6 +53,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         _logger = logger;
         _linearWayland = linearWayland;
         _linearReaderEnabled = Environment.GetEnvironmentVariable("PODISH_HOST_GL_ANDROID_READER") == "1";
+        _linearWriterEnabled = Environment.GetEnvironmentVariable("PODISH_HOST_GL_ANDROID_WRITER") == "1";
         try
         {
             if (_linearWayland && !_angle.SupportsLinearCopy)
@@ -162,11 +166,11 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private ValueTask<int> InvokeIoctlAsync(Session session, FiberTask task, ulong address, bool extended)
     {
         int result = Invoke(session, task, address, extended, true, out var pending);
-        return pending == null ? ValueTask.FromResult(result) : FinishLinearPresentAsync(pending, task, address);
+        return pending == null ? ValueTask.FromResult(result) : FinishGpuWriteAsync(pending, task, address);
     }
 
     private int Invoke(Session session, FiberTask task, ulong address, bool extended, bool allowPending,
-        out PendingLinearPresent? pending)
+        out PendingGpuWrite? pending)
     {
         pending = null;
         var guest = new GuestMemory(task);
@@ -211,6 +215,8 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                         }
                         else if (op >= GlEs3First && (!extended || context.Version < 3))
                             value = UnsupportedGl(context, op);
+                        else if (LinearWriter && op is (GlFinish or GlFlush) && context.LinearReader?.DirtyWriter != null)
+                            value = PrepareImageWrite(session, task, current, context, allowPending, out pending);
                         else
                             value = context.Managed != null && DispatchManagedGl(context, op, args, guest, out var managed)
                                 ? managed : context.LinearReader != null && DispatchLinearReaderGl(context, op, args, guest, out var read)
@@ -226,13 +232,16 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                     value = PrepareLinearPresent(session, task, args[0], (int)args[1], args[2], allowPending, out pending);
                 else if (LinearAndroid && guest.Wide && op == (uint)EglOperation.FinishAndroidBuffer)
                     value = PrepareAndroidPresent(session, task, args[0], allowPending, out pending);
+                else if (LinearWriter && _angle.SupportsLinearFence && guest.Wide && op == (uint)EglOperation.CreateGpuFence)
+                    value = PrepareGpuFence(session, task, allowPending, out pending);
                 else
                     value = DispatchEgl(session, task, op, args, guest);
             }
 
             if (pending != null) return 0;
             return WriteIoctlResult(task, address, value, (_linearWayland && op == (uint)EglOperation.PresentWaylandGpu) ||
-                (LinearAndroid && guest.Wide && op == (uint)EglOperation.FinishAndroidBuffer));
+                (LinearAndroid && guest.Wide && op == (uint)EglOperation.FinishAndroidBuffer) ||
+                (LinearWriter && guest.Wide && op == (uint)EglOperation.CreateGpuFence));
         }
         catch (GuestTransferException ex)
         {
@@ -286,6 +295,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                     {
                         presentation |= 2;
                         if (LinearReader) presentation |= 4;
+                        if (LinearWriter && _angle.SupportsLinearFence) presentation |= 8;
                         uint format = _angle.LinearAndroidFormat;
                         guest.Write(a.Pointer(5), MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in format)));
                     }
@@ -324,6 +334,11 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                     session.Contexts[imageBinding.Context] is { LinearReader: not null } readContext)
                     return Bind(session, imageBinding) ? AttachLinearImage(readContext, session, a[0], a[1]) : 0;
                 return BindImageTexture(session, task, a[0], a[1]);
+            case EglOperation.ValidateGpuFence when LinearWriter && _angle.SupportsLinearFence && guest.Wide:
+                var file = task.Process.Syscalls.PinFD((int)a[0], task);
+                if (file == null) return -0x300C;
+                try { return VirtualGpuSyncFile.GetFence(file) != null ? 1 : -0x300C; }
+                finally { file.Close(); }
             case EglOperation.ImportAndroidBuffer when LinearReader && guest.Wide:
                 return ImportAndroidImage(session, task, a, guest);
             case EglOperation.CreateAndroidWindow when LinearAndroid && guest.Wide:
@@ -426,7 +441,12 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             bool last = !session.Contexts.Values.Any(other => ReferenceEquals(ctx.Shared, other.Shared));
             if (ctx.LinearReader != null)
             {
-                if (!retired) QuarantineReadGroup(ctx.LinearReader.Group);
+                if (!retired)
+                {
+                    QuarantineReadGroup(ctx.LinearReader.Group);
+                    ctx.LinearReader.DirtyWriter?.Quarantine(null);
+                    foreach (var attachment in ctx.LinearReader.WriterFramebuffers.Values) attachment.Image?.Quarantine(null);
+                }
                 ReleaseReadContext(ctx.LinearReader, last && retired);
             }
             if (last)

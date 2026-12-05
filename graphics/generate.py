@@ -24,7 +24,7 @@ SPECIAL = {
     "glGetUniformIndices", "glTransformFeedbackVaryings",
 }
 NAMED_OPS = (
-    "glBindSampler", "glBindTexture", "glCompileShader", "glCompressedTexImage2D", "glCompressedTexSubImage2D", "glCopyTexImage2D",
+    "glBindSampler", "glBindTexture", "glClear", "glBlitFramebuffer", "glClearBufferfv", "glClearBufferiv", "glClearBufferuiv", "glCompileShader", "glCompressedTexImage2D", "glCompressedTexSubImage2D", "glCopyTexImage2D",
     "glCopyTexSubImage2D", "glDeleteFramebuffers", "glDeleteProgram", "glDeleteRenderbuffers", "glDeleteSamplers", "glDeleteShader",
     "glDeleteTextures", "glDetachShader", "glDrawArrays", "glDrawArraysInstanced", "glDrawElements",
     "glDrawElementsInstanced", "glDrawRangeElements",

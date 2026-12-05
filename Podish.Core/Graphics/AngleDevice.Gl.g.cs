@@ -1747,6 +1747,11 @@ internal sealed unsafe partial class AngleDevice
     internal const int GlFirst = 64, GlEs3First = GlFirst + 142;
     private const int GlBindSampler = 288;
     private const int GlBindTexture = 70;
+    private const int GlClear = 79;
+    private const int GlBlitFramebuffer = 229;
+    private const int GlClearBufferfv = 264;
+    private const int GlClearBufferiv = 262;
+    private const int GlClearBufferuiv = 263;
     private const int GlCompileShader = 84;
     private const int GlCompressedTexImage2D = 85;
     private const int GlCompressedTexSubImage2D = 86;

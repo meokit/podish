@@ -13,9 +13,11 @@ internal sealed unsafe partial class AngleDevice
     // siblings may outlive the public EGLImage token.
     private readonly record struct LinearImageKey(SharedGpuEpochs Epochs, uint Width, uint Height, uint Pitch, uint Format);
 
-    private sealed class LinearImage(HostGlLibrary library, LinearPrimeScanoutBuffer buffer, Action onReleased, ILogger logger)
+    private sealed class LinearImage(HostGlLibrary library, LinearPrimeScanoutBuffer buffer, LinuxFile file, Action onReleased, ILogger logger)
     {
         internal readonly LinearPrimeScanoutBuffer Buffer = buffer;
+        internal readonly LinuxFile File = file;
+        internal LinearWriterState? Writer;
         internal nint Mapping, Native, Image;
         internal ulong Publication;
         internal bool Uncertain;
@@ -29,6 +31,11 @@ internal sealed unsafe partial class AngleDevice
             if (--_references != 0) return;
             onReleased();
             if (Uncertain) return;
+            if (Writer != null && !Writer.Retire())
+            {
+                Quarantine(null);
+                return;
+            }
             // Native texture siblings have been deleted or their sharegroup
             // has been destroyed; all submitted read batches have retired.
             if ((Image != 0 && !library.DestroyLinearImage(Image)) ||
@@ -40,6 +47,7 @@ internal sealed unsafe partial class AngleDevice
             if (Mapping != 0) SharedGpuMappedInode.Unmap(Mapping, (nuint)Buffer.BackingSize);
             if (Native != 0) logger.LogDebug("Host GL retired shared GPU reader {Width}x{Height}", Buffer.Width, Buffer.Height);
             Buffer.Release();
+            File.Close();
         }
 
         internal bool EnsureNative()
@@ -85,6 +93,7 @@ internal sealed unsafe partial class AngleDevice
         internal readonly Dictionary<uint, LinearExternalTexture> Names = [];
         internal readonly HashSet<LinearExternalTexture> Textures = [];
         internal readonly HashSet<uint> PrivateNames = [];
+        internal readonly Dictionary<uint, WriterTexture> WriterTextures = [];
         internal bool Uncertain;
         internal bool NeedsCollection;
     }
@@ -94,6 +103,9 @@ internal sealed unsafe partial class AngleDevice
         internal readonly LinearReadGroup Group = group;
         internal readonly Dictionary<uint, LinearExternalTexture> Units = [];
         internal readonly LinearExternalTexture Default = new(0) { Bindings = 1 };
+        internal readonly Dictionary<uint, WriterTexture> WriterFramebuffers = [];
+        internal LinearImage? DirtyWriter;
+        internal PendingImageWrite? PendingWriter;
     }
 
     private int ImportAndroidImage(Session session, FiberTask task, GlesArgs a, GuestMemory guest)
@@ -129,8 +141,13 @@ internal sealed unsafe partial class AngleDevice
             else
             {
                 if (session.LinearImageCache.Count >= MaxObjects) { scanout.Release(); return -0x3003; }
-                existing = new LinearImage(_angle, scanout, () => session.LinearImageCache.Remove(key), _logger);
-                session.LinearImageCache.Add(key, existing);
+                file.Get();
+                try
+                {
+                    existing = new LinearImage(_angle, scanout, file, () => session.LinearImageCache.Remove(key), _logger);
+                    session.LinearImageCache.Add(key, existing);
+                }
+                catch { scanout.Release(); file.Close(); throw; }
             }
             var image = existing;
             uint id = session.NextId++;
@@ -165,6 +182,8 @@ internal sealed unsafe partial class AngleDevice
         group.Uncertain = true;
         foreach (var texture in group.Textures)
             texture.Image?.Quarantine(null);
+        foreach (var texture in group.WriterTextures.Values)
+            texture.Image?.Quarantine(null);
         _angle.RetainUnretiredImport(group);
     }
 
@@ -184,6 +203,10 @@ internal sealed unsafe partial class AngleDevice
     // becomes current. Last sharegroup teardown retires all native names.
     private void ReleaseReadContext(LinearReadContext state, bool last)
     {
+        state.PendingWriter?.CancelLocked();
+        ReleaseDirtyWriter(state);
+        foreach (var fb in state.WriterFramebuffers.Values) fb.Release();
+        state.WriterFramebuffers.Clear();
         foreach (var texture in state.Units.Values) texture.Bindings--;
         state.Default.Bindings--;
         state.Units.Clear();
@@ -191,6 +214,8 @@ internal sealed unsafe partial class AngleDevice
         if (!last) return;
         foreach (var texture in state.Group.Textures) texture.Named = false;
         state.Group.Names.Clear();
+        foreach (var writer in state.Group.WriterTextures.Values) writer.Release();
+        state.Group.WriterTextures.Clear();
         CollectReadTextures(state.Group, contextDestroyed: true);
     }
 
@@ -234,6 +259,8 @@ internal sealed unsafe partial class AngleDevice
 
     private int AttachLinearImage(Context context, Session session, uint target, uint id)
     {
+        if (target == Texture2D && LinearWriter)
+            return AttachWriterImage(context, session, id);
         if (target != TextureExternal) return Flag(context, InvalidEnum);
         if (!session.LinearImages.TryGetValue(id, out var image)) return Flag(context, InvalidValue);
         var state = context.LinearReader!;
@@ -310,6 +337,12 @@ internal sealed unsafe partial class AngleDevice
 
     private bool DispatchLinearReaderGl(Context context, uint op, GlesArgs a, GuestMemory guest, out int value)
     {
+        if (LinearWriter && DispatchLinearWriterGl(context, op, a, guest, out value)) return true;
+        return DispatchLinearReaderGlCore(context, op, a, guest, out value);
+    }
+
+    private bool DispatchLinearReaderGlCore(Context context, uint op, GlesArgs a, GuestMemory guest, out int value)
+    {
         if (DispatchExternalProgramGl(context, op, a, guest, out value)) return true;
         var state = context.LinearReader!;
         var group = state.Group;
@@ -346,6 +379,7 @@ internal sealed unsafe partial class AngleDevice
                     if (group.PrivateNames.Contains(name)) { value = Flag(context, InvalidOperation); return true; }
                 fixed (uint* ptr = names)
                     ((delegate* unmanaged[Cdecl]<int, uint*, void>)Gl("glDeleteTextures"))(names.Length, ptr);
+                RemoveWriterTextureNames(context, names);
                 foreach (uint name in names)
                 {
                     if (!group.Names.Remove(name, out var texture)) continue;

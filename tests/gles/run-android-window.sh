@@ -23,9 +23,11 @@ cp "$android/system/lib64/liblog.so" "$android/system/lib64/libc++.so" "$root/sy
 cp "$gralloc" "$root/vendor/lib64/hw/gralloc.podish.so"
 cp "$glue/libGLES_podish_host.so" "$root/vendor/lib64/egl/"
 touch "$root/vendor/lib64/egl/libGLES_podish_thunks.so"
+source="$here/android-window.c"
+if [[ ${PODISH_TEST_WRITER:-0} == 1 ]]; then source="$here/android-fbo-writer.c"; fi
 "$cc" -O2 -Wall -Wextra -Werror -DPODISH_VK_STOCK_PRESENT \
     -isystem "$mesa/include/android_stub" -I"$repo/graphics/guest/include" -I"$repo/android/hwc" \
-    "$here/android-window.c" "$repo/android/hwc/wayland.c" \
+    "$source" "$repo/android/hwc/wayland.c" \
     "$glue/libGLES_podish_host.so" "$glue/libGLES_podish_thunks.so" -llog -ldl -pthread -o "$root/probe"
 unset PODISH_KOSMICKRISP_LIBRARY
 extra=()
@@ -36,15 +38,29 @@ if [[ ${PODISH_TEST_READER:-0} == 1 ]]; then
 else
     unset PODISH_HOST_GL_ANDROID_READER
 fi
+if [[ ${PODISH_TEST_WRITER:-0} == 1 ]]; then
+    export PODISH_HOST_GL_ANDROID_READER=1 PODISH_HOST_GL_ANDROID_WRITER=1
+else
+    unset PODISH_HOST_GL_ANDROID_WRITER
+fi
 export PODISH_SHARED_GPU=1
 expected=ANGLE
 [[ ${PODISH_HOST_GL_BACKEND:-angle} != zink ]] || expected=zink
 "${DOTNET:-dotnet}" "$cli" run --rm --network private --gles --wayland-server --wayland-desktop-size 160x160 \
     --compositor "$compositor" --log-level debug --log-file "$log" --rootfs "$root" \
     -e LD_LIBRARY_PATH=/vendor/lib64/egl -e PODISH_EXPECT_RENDERER="$expected" -e PODISH_EXPECT_RGBA=1 "${extra[@]}" -- /probe
-python3 - "$log" "${PODISH_TEST_READER:-0}" "${PODISH_HOST_GL_BACKEND:-angle}" <<'PY'
+python3 - "$log" "${PODISH_TEST_READER:-0}" "${PODISH_HOST_GL_BACKEND:-angle}" "${PODISH_TEST_WRITER:-0}" <<'PY'
 import re, sys
 log = open(sys.argv[1]).read()
+if sys.argv[4] == "1":
+    assert log.count("Host GL writable EGLImage GPU publication 97x63") == 3
+    assert log.count("Composited a Wayland GPU buffer 97x63") == 3
+    assert log.count("Host GL imported writable EGLImage 97x63") == 2
+    assert "Host GL waiting for shared GPU consumer retirement before EGLImage publication" in log
+    assert "Wayland shm to_frame" not in log
+    assert "Could not import the GPU buffer" not in log
+    print("PASS: actual reader retirement wait and GPU-only FBO presentation")
+    sys.exit(0)
 assert log.count("Host GL shared GPU transfer ") == 8
 assert log.count("Composited a Wayland GPU buffer") == 8
 assert log.count("Host GL imported shared GPU slot") == 3
