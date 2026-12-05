@@ -204,7 +204,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 |---|---:|---:|---:|---|---|
 | limits.maxImageDimension2D | 4096 | 32768 | 1024 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxImageArrayLayers | 256 | 2048 | 6 | BLOCKER | PhysicalProfile.ArrayLayers |
-| limits.maxMemoryAllocationCount | 4096 | 4096 | 64 | BLOCKER | PhysicalProfile.AllocationCount |
+| limits.maxMemoryAllocationCount | 4096 | 4096 | 128 | BLOCKER | PhysicalProfile.AllocationCount |
 | limits.maxBoundDescriptorSets | 4 | 32 | 1 | BLOCKER | Query + CreateLayout |
 | limits.maxFramebufferWidth | 4096 | 16384 | 1024 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferHeight | 4096 | 16384 | 1024 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
@@ -231,7 +231,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxUniformBufferRange | 65536 | UNVERIFIED: native value is not evidence of guest support |
 | maxStorageBufferRange | 4294967295 | UNVERIFIED: native value is not evidence of guest support |
 | maxPushConstantsSize | 256 | minimum 128, implemented cap 128 |
-| maxMemoryAllocationCount | 4096 | minimum 4096, implemented cap 64 |
+| maxMemoryAllocationCount | 4096 | minimum 4096, implemented cap 128 |
 | maxSamplerAllocationCount | 4000 | UNVERIFIED: native value is not evidence of guest support |
 | bufferImageGranularity | 16 | UNVERIFIED: native value is not evidence of guest support |
 | sparseAddressSpaceSize | 549755813888 | UNVERIFIED: native value is not evidence of guest support |

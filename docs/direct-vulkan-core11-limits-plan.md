@@ -267,3 +267,14 @@ cardinality. Retained native work and PGR1 are not released early.
 The actual limits probe now also uses two non-overlapping buffers on
 one native allocation, batch bind, GPU copy/readback, and replacement
 binding into the exact range released by native buffer destruction.
+
+The actual native capability re-query on KosmicKrisp reports
+maxMemoryAllocationCount=4096 (native limits: max 2D extent 32768,
+array layers 2048, framebuffer width 16384). The first cardinality
+step raises only the guest allocation-count cap from 64 to 128.
+Both Bionic token and stock-loader probes allocate all 128 distinct
+native 16 KiB allocations (2 MiB total), release/reallocate half,
+and release all. They also exercise shared-allocation binding/transfer
+and the previous 32/64 MiB size/budget checks. Actual host memory
+count and global quota remain independently enforced; no byte budget,
+per-allocation size, image, descriptor or PGR1 limit is raised.

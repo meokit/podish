@@ -33,8 +33,8 @@ static int memory_limits_probe(void* loader, VkPhysicalDevice physical, VkDevice
     while (type < mp.memoryTypeCount && (mp.memoryTypes[type].propertyFlags & coherent) != coherent)
         type++;
     CHECK(type < mp.memoryTypeCount);
-    CHECK(props.limits.maxMemoryAllocationCount == 64);
-    enum { Count = 64, Small = 16 * 1024, Chunk = 256 * 1024, MapBytes = 2 * Chunk + 4096 };
+    CHECK(props.limits.maxMemoryAllocationCount == 128);
+    enum { Count = 128, Small = 16 * 1024, Chunk = 256 * 1024, MapBytes = 2 * Chunk + 4096 };
     CHECK(mp.memoryHeaps[mp.memoryTypes[type].heapIndex].size == 64u * 1024u * 1024u);
     VkMemoryAllocateInfo ai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = Small, .memoryTypeIndex = type};
@@ -50,7 +50,7 @@ static int memory_limits_probe(void* loader, VkPhysicalDevice physical, VkDevice
         CHECK(vkAllocateMemory(device, &ai, NULL, &small[i]) == VK_SUCCESS && small[i]);
     for (unsigned i = 0; i < Count; i++)
         vkFreeMemory(device, small[i], NULL);
-    line("PASS: 64 actual native small allocations (1 MiB), free/reallocate half, release all");
+    line("PASS: 128 actual native small allocations (2 MiB), free/reallocate half, release all");
 
     // One actual maximum-sized allocation; only bounded head/tail windows
     // are mapped, no allocation or CPU snapshot larger than existing limits.
