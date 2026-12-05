@@ -1,6 +1,7 @@
 // Legal public-loader triangle probe. Deliberate invalid arguments remain
 // in direct bridge fixtures because a stock loader may dereference invalid
 // dispatchable handles before reaching the HAL.
+#include "shaders/array-sample-spirv.h"
 #include "shaders/instanced-mesh-spirv.h"
 #include "shaders/interpolation-spirv.h"
 #include "shaders/mip-chain-spirv.h"
@@ -80,7 +81,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdPushConstants);
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
-    const int varying = viewportMode >= 18, uvTexture = viewportMode == 19;
+    const int arraySample = viewportMode == 37 || viewportMode == 38;
+    const int varying = viewportMode >= 18 && viewportMode <= 36, uvTexture = viewportMode == 19;
     const int packed = viewportMode == 23, instanced = viewportMode == 24 || viewportMode == 25;
     const int multiDraw = viewportMode >= 20 && viewportMode <= 22, sharedIndices = viewportMode >= 21;
     const unsigned drawCount = viewportMode == 22 ? 4 : multiDraw ? 2 : 1;
@@ -91,16 +93,17 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int lineList = viewportMode == 28, lineStrip = viewportMode == 29 || restartLine, point = viewportMode == 30,
               smallPrimitive = lineList || lineStrip || point;
     const int interpolation = viewportMode == 35 || viewportMode == 36, decoratedProducer = viewportMode == 36;
-    const int mesh = viewportMode >= 16, meshIndexed = viewportMode >= 17 && viewportMode != 25 && viewportMode != 35 &&
-                                                       (!strip || restart) && !lineList && !point;
+    const int mesh = viewportMode >= 16 && viewportMode <= 36, meshIndexed = mesh && viewportMode >= 17 &&
+                                                                             viewportMode != 25 && viewportMode != 35 &&
+                                                                             (!strip || restart) && !lineList && !point;
     const unsigned restartCount = restartEmpty ? 4 : restartLine ? 7 : 14;
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
-    const int chain = viewportMode >= 11 && viewportMode <= 15;
+    const int chain = (viewportMode >= 11 && viewportMode <= 15) || arraySample;
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
     const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture;
-    const int separate = viewportMode == 7;
+    const int separate = viewportMode == 7 || viewportMode == 38;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
     const int attachmentSample = viewportMode == 10;
@@ -260,6 +263,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             ti.extent.width = ti.extent.height = 16;
             ti.mipLevels = 4;
         }
+        if (arraySample)
+            ti.arrayLayers = 4;
         if (mipmapped) {
             ti.extent.width = ti.extent.height = 16;
             ti.mipLevels = 4;
@@ -299,6 +304,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         if (chain) {
             tv.subresourceRange.baseMipLevel = mipImplicit ? 1 : 0;
             tv.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+        }
+        if (arraySample) {
+            tv.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            tv.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 1, 2};
         }
         CHECK(vkCreateImageView(device, &tv, NULL, &textureView) == VK_SUCCESS);
         if (attachmentSample) {
@@ -395,6 +404,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         if (chain)
             ib.subresourceRange =
                 (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
+        if (arraySample)
+            ib.subresourceRange = tv.subresourceRange;
         if (!mipmapped)
             vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
                                  NULL, 1, &ib);
@@ -403,7 +414,19 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             region.imageSubresource.mipLevel = 3;
             region.imageSubresource.baseArrayLayer = 15;
         }
-        if (chain) {
+        if (arraySample) {
+            // Deliberately leave unrelated cells undefined: the native view
+            // starts at layer 1/mip 1 and exposes exactly four defined cells.
+            for (unsigned layer = 0; layer < 2; ++layer)
+                for (unsigned mip = 0; mip < 2; ++mip) {
+                    uint32_t pixel = texels[layer * 2 + mip];
+                    VkClearColorValue value = {.float32 = {(float)(pixel & 255) / 255,
+                                                           (float)((pixel >> 8) & 255) / 255,
+                                                           (float)((pixel >> 16) & 255) / 255, 1}};
+                    VkImageSubresourceRange cell = {VK_IMAGE_ASPECT_COLOR_BIT, mip + 1, 1, layer + 1, 1};
+                    vkCmdClearColorImage(uc, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &cell);
+                }
+        } else if (chain) {
             // Actual native writes to every level; each level has a unique
             // color and all visible levels are defined before sampling.
             for (unsigned mip = 0; mip < 4; ++mip) {
@@ -1009,6 +1032,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                    : mipImplicit ? mip_implicit_frag
                                  : mip_nearest_frag;
     }
+    if (arraySample) {
+        sm.codeSize = separate ? sizeof(array_sample_separate_frag) : sizeof(array_sample_frag);
+        sm.pCode = separate ? array_sample_separate_frag : array_sample_frag;
+    }
     if (varying) {
         sm.codeSize = uvTexture ? sizeof(varying_texture_frag) : sizeof(varying_color_frag);
         sm.pCode = uvTexture ? varying_texture_frag : varying_color_frag;
@@ -1587,6 +1614,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (arraySample)
+        line(separate ? "PASS: separate native array image/sampler, four distinct view-relative layer+mip pixels"
+                      : "PASS: combined native sampler2DArray, four distinct view-relative layer+mip pixels");
     else if (chain)
         line(mipDynamic ? "PASS: native dynamically computed explicit mip LOD, four distinct levels and exact pixels"
              : mipGrad

@@ -233,7 +233,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             !d.Images.TryGetValue(token, out var image) || !image.Bound || U32(b, 36) != image.Format ||
             !ReadImageSelection(b[56..], image, out var selected) ||
             (viewType == 1 && selected.Layers != 1 || image.Imported != null && viewType != 1) ||
-            selected.Levels > 1 && (viewType != 1 || !TextureDomain(image.Format, image.Tiling, image.Usage))) return InitializationFailed;
+            selected.Levels > 1 && !TextureDomain(image.Format, image.Tiling, image.Usage)) return InitializationFailed;
         uint usage = image.Usage;
         Span<byte> extension = stackalloc byte[24]; extension.Clear();
         bool hasUsage = U64(b, 8) != 0;

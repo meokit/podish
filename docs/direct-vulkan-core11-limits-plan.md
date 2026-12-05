@@ -1064,3 +1064,25 @@ One producer omits interpolation decorations, the other declares
 Flat/NoPerspective and uses an indexed draw. Both actual native
 token, stock Android SMP and native 1.1-ceiling HAL pass.
 No optional feature, extension, core version or quota is raised.
+
+### Native 2D-array texture sampling
+
+The validated Shader capability now accepts floating, non-depth, normalized,
+single-sample 2D array textures as well as ordinary 2D textures. Reflection
+retains the image dimensionality as the required Vulkan view type for each
+combined or separate image/sampler descriptor. An array view can expose
+multiple mip levels and a nonzero base layer. The resource gate requires an
+owned bound RGBA8 optimal image with native sampled-image format support,
+native filtering support where requested, and every selected mip/layer cell
+defined and in shader-read layout. The cells are individually retained by
+command tracking; cells outside the view do not need to be defined. Array
+indices and LOD are native floating sample coordinates, not guest memory
+offsets. No descriptor-indexing capability is enabled.
+
+The combined and separate native GPU probes allocate four layers and four
+mips, clear only layers 1–2 and mips 1–2 to four unique colors, then sample
+a view starting at layer 1 / mip 1 with runtime layer and LOD selection.
+Both verify all 288 foreground pixels against the view-relative four-color
+oracle, plus 736 background pixels. Direct token, stock Android SMP and
+four concurrent HAL lifetimes with native 1.1 ceiling all pass. The existing
+resource caps and Guest core version are unchanged.

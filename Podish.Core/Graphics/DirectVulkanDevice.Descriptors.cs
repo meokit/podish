@@ -623,7 +623,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var sampler) || !sampler.SampleAllowed ||
                 sampler.SampleLinear && (d.OptimalFormatFeatures & 0x1000u) == 0 ||
-                !GetGraphics(d, imageRef.A, GraphicsKind.View, out var view) || view.ViewType != 1 ||
+                !GetGraphics(d, imageRef.A, GraphicsKind.View, out var view) || view.ViewType != texture.ViewType ||
                 (view.ViewUsage & SampledImage) == 0 || !d.Images.TryGetValue(view.ParentA, out var image) ||
                 image.MemoryToken == 0 || image.Imported != null || image.Format != Rgba8 || image.Tiling != 0 ||
                 image.Samples != 1 || (d.OptimalFormatFeatures & 1u) == 0)
@@ -632,10 +632,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             // the sampler's LOD clamp. ImageUse retains each exact cell and
             // the same authoritative layout/content as transfers/attachments.
             var selection = view.ViewSelection;
-            if (selection.Layers != 1 || selection.Levels == 0) return false;
+            if (selection.Layers == 0 || selection.Levels == 0) return false;
             for (uint mip = selection.Mip; mip < selection.Mip + selection.Levels; mip++)
+            for (uint layer = selection.Layer; layer < selection.Layer + selection.Layers; layer++)
             {
-                var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout, image.Subresource(mip, selection.Layer));
+                var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout, image.Subresource(mip, layer));
                 if (use == null || !use.Defined || ActiveColorImage(c, use)) return false;
             }
             UseGraphics(c, imageRef.A); UseGraphics(c, samplerToken);

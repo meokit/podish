@@ -22,7 +22,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal readonly record struct UniformRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, bool RobustEligible);
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
-    internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler);
+    internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType);
     internal enum Interpolation : byte { Smooth, Flat, NoPerspective }
     internal readonly record struct InterfaceVariable(uint Location, uint Components,
         Interpolation Mode = Interpolation.Smooth);
@@ -477,8 +477,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     case Op.ImageSampleExplicitLod:
                         bool explicitLod = op == Op.ImageSampleExplicitLod;
                         if ((!explicitLod ? w.Length != 5 : !ExplicitSampleOperands(w)) ||
-                            !Float4(typeId) || !Float2(_valueTypes[w[4]]) ||
+                            !Float4(typeId) ||
                             !_sampledValues.TryGetValue(w[3], out var sample)) return false;
+                        uint viewType = _types[_types[_valueTypes[w[3]]].A].B;
+                        if (FloatInterfaceComponents(_valueTypes[w[4]]) != (viewType == 1 ? 2u : 3u)) return false;
                         _samples.Add(sample);
                         return _samples.Count <= 8;
                     default: return false;
@@ -626,11 +628,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (!Storage(w[2]) || (w[2] == UniformConstant) != OpaqueType(w[3])) return false;
                     _types[resultId] = new Type(Op.TypePointer, w[3], w[2]); return true;
                 case Op.TypeImage:
-                    // float, 2D, non-depth, non-array, single sample,
+                    // float, 2D or 2D array, non-depth, single sample,
                     // sampled (not storage), Unknown image format.
                     if (w.Length != 9 || !Float32(w[2]) || w[3] != 1 || w[4] != 0 ||
-                        w[5] != 0 || w[6] != 0 || w[7] != 1 || w[8] != 0) return false;
-                    _types[resultId] = new Type(Op.TypeImage, w[2], 0); return true;
+                        w[5] > 1 || w[6] != 0 || w[7] != 1 || w[8] != 0) return false;
+                    _types[resultId] = new Type(Op.TypeImage, w[2], w[5] == 0 ? 1u : 5u); return true;
                 case Op.TypeSampler:
                     _types[resultId] = new Type(Op.TypeSampler, 0, 0); return true;
                 case Op.TypeSampledImage:
@@ -1053,7 +1055,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (!opaqueAddresses.TryGetValue(sample.Sampler, out var address)) return null;
                     usedOpaque.Add(sample.Sampler); sampler = address;
                 }
-                samples.Add(new SampleRequirement(image, sampler));
+                uint imageType = _types[_variables[sample.Image].TypeId].A;
+                if (_types[imageType].Kind == Op.TypeSampledImage) imageType = _types[imageType].A;
+                samples.Add(new SampleRequirement(image, sampler, _types[imageType].B));
             }
             if (usedOpaque.Count != opaqueAddresses.Count) return null;
             // Bounded plain float user inputs and reviewed varying modes, no
