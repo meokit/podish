@@ -462,7 +462,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (d.NativeBufferAlignment == 0) return FeatureNotPresent;
         if (d.Lost || d.Pending) return DeviceLost;
-        if (!d.Images.TryGetValue(f[4], out var image) || image.Imported is not { Acquired: true } imported ||
+        if (!d.Images.TryGetValue(f[4], out var image) || image.Imported is not { Acquired: true, WriteEpoch: not null } imported ||
             image.Layout != PresentLayout || !image.Defined) return InitializationFailed;
         uint count = (uint)f[2];
         Span<ulong> tokens = stackalloc ulong[MaxSyncBatch], handles = stackalloc ulong[MaxSyncBatch];
@@ -484,7 +484,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         if (rc != Success) return rc;
         foreach (ulong token in tokens[..(int)count]) d.SyncObjects[token].Signaled = false;
-        imported.WriteEpoch?.Publish();
+        imported.WriteEpoch.Publish();
         imported.WriteEpoch = null;
         imported.Acquired = false;
         // Actual native queue completion precedes this already-signaled
