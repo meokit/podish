@@ -197,7 +197,7 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
     CHECK(vkEndCommandBuffer(transition) == VK_SUCCESS);
     CHECK(vkQueueSubmit(queue, 1, &transitionSubmit, VK_NULL_HANDLE) == VK_SUCCESS);
     CHECK(run_lazy(vkGetPhysicalDeviceImageFormatProperties, physical, deviceGet, device, queue, command, api, mp,
-                   memory, foreignDevice) == 0);
+                   memory, foreignDevice, seed) == 0);
     CHECK(run_transfer_images(deviceGet, device, queue, command, image, &readback, map, api, mp,
                               format.optimalTilingFeatures) == 0);
 #ifdef PODISH_VK_DRAW
@@ -250,7 +250,7 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
     if (vkGetPhysicalDeviceImageFormatProperties(
             physical, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &dsProps) == VK_SUCCESS) {
-        CHECK(run_depth(deviceGet, device, queue, command, image, Side, &readback, map, api, mp) == 0);
+        CHECK(run_depth(deviceGet, device, queue, command, image, Side, &readback, map, api, mp, seed) == 0);
     } else
         line("SKIP: host does not support D32_SFLOAT_S8_UINT depth/stencil domain");
     CHECK(run_subpass(deviceGet, device, queue, command, image, Side, &readback, map, seed, family, 0) == 0);

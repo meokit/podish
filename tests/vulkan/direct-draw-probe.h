@@ -684,6 +684,21 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
         CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
     }
+    if (resolveTarget) {
+        VkImageResolve bad = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .extent = {side, side, 1}};
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdResolveImage(command, resolveTarget, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bad); // reversed sample counts
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdResolveImage(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, resolveTarget,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, (const VkImageResolve*)(uintptr_t)1);
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    }
     if (blendMode) {
         CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
         vkCmdSetBlendConstants(command, (const float*)(uintptr_t)1);

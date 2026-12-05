@@ -3,7 +3,7 @@
 static int run_lazy(PFN_vkGetPhysicalDeviceImageFormatProperties query, VkPhysicalDevice physical,
                     PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue queue, VkCommandBuffer command,
                     const struct api* api, const VkPhysicalDeviceMemoryProperties* mp, VkDeviceMemory normalMemory,
-                    VkDevice foreignDevice) {
+                    VkDevice foreignDevice, unsigned seed) {
     LOAD(vkGetDeviceMemoryCommitment);
     LOAD(vkQueueBindSparse);
     const VkDeviceSize sentinel = UINT64_C(0x1122334455667788);
@@ -79,6 +79,16 @@ static int run_lazy(PFN_vkGetPhysicalDeviceImageFormatProperties query, VkPhysic
     committed = sentinel;
     vkGetDeviceMemoryCommitment(device, memory, &committed);
     CHECK(committed <= size);
+    vkGetDeviceMemoryCommitment(device, memory, (VkDeviceSize*)(uintptr_t)1);
+    VkBufferCreateInfo bufferInfo = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 16, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBuffer ordinary = 0;
+    CHECK(api->createBuffer(device, &bufferInfo, NULL, &ordinary) == VK_SUCCESS);
+    VkMemoryRequirements ordinaryReq = {0};
+    api->requirements(device, ordinary, &ordinaryReq);
+    CHECK(!(ordinaryReq.memoryTypeBits & (1u << lazy)));
+    CHECK(api->bind(device, ordinary, memory, 0) != VK_SUCCESS);
+    api->destroyBuffer(device, ordinary, NULL);
     if (foreignDevice) {
         VkDeviceSize unchanged = sentinel;
         vkGetDeviceMemoryCommitment(foreignDevice, memory, &unchanged);
@@ -88,6 +98,7 @@ static int run_lazy(PFN_vkGetPhysicalDeviceImageFormatProperties query, VkPhysic
     CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS && !map);
     if (transient) {
         CHECK(vkBindImageMemory(device, image, memory, 0) == VK_SUCCESS);
+        api->freeMemory(device, memory, NULL); // still bound: must stay live
         VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                     .image = image,
@@ -162,6 +173,10 @@ static int run_lazy(PFN_vkGetPhysicalDeviceImageFormatProperties query, VkPhysic
         VkDeviceSize after = sentinel;
         vkGetDeviceMemoryCommitment(device, memory, &after);
         CHECK(after <= size && after >= committed);
+        if (seed == 4) {
+            line("PASS: SMP owner leaves native lazy transient image, framebuffer, query and allocation live");
+            return 0;
+        }
         vkDestroyQueryPool(device, queries, NULL);
         vkDestroyFramebuffer(device, frame, NULL);
         vkDestroyRenderPass(device, pass, NULL);

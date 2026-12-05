@@ -31,7 +31,7 @@ static void depth_transition(PFN_vkCmdPipelineBarrier barrier, VkCommandBuffer c
 
 static int run_depth(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue queue, VkCommandBuffer command,
                      VkImage colorImage, uint32_t side, struct resource* readback, void* map, const struct api* api,
-                     const VkPhysicalDeviceMemoryProperties* mp) {
+                     const VkPhysicalDeviceMemoryProperties* mp, unsigned seed) {
     LOAD(vkDestroyImage);
     LOAD(vkCreateImageView);
     LOAD(vkDestroyImageView);
@@ -222,6 +222,13 @@ static int run_depth(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue
     vkCmdSetDepthBounds(command, 1, 0);
     CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
     CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    depth_transition(vkCmdPipelineBarrier, command, depthImage, VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkClearDepthStencilValue badClear = {.depth = 2, .stencil = 3};
+    vkCmdClearDepthStencilImage(command, depthImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &badClear, 1, &dsRange);
+    CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+    CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
     for (unsigned passNo = 0; passNo < 6; ++passNo) {
         CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
         if (passNo == 0) {
@@ -288,6 +295,10 @@ static int run_depth(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue
     }
     line("PASS: native depth/stencil clear/load, dynamic depth bias, stencil compare/write/reference and attachment "
          "clears; 0/0/288/0/288/0 red pixels");
+    if (seed == 4) {
+        line("PASS: SMP owner leaves native depth/stencil image, both framebuffer views and pipeline live");
+        return 0;
+    }
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyFramebuffer(device, frame, NULL);

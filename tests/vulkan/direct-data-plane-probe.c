@@ -171,6 +171,8 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     count = 256;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, qp);
     CHECK(count > 0 && count <= 256);
+    for (uint32_t i = 0; i < count; ++i)
+        CHECK(!(qp[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT));
     uint32_t family = UINT32_MAX;
     for (uint32_t i = 0; i < count; ++i) {
 #ifdef PODISH_VK_IMAGE
@@ -196,6 +198,9 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     features.robustBufferAccess = VK_TRUE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     features.robustBufferAccess = VK_FALSE;
+    features.sparseBinding = VK_TRUE;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    features.sparseBinding = VK_FALSE;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
 #ifdef PODISH_VK_HAL_WRAPPERS
     CHECK(HAL_WRAPPER_WORDS(device)[0] == PODISH_HAL_MAGIC);
