@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace fiberish {
@@ -45,6 +46,7 @@ private:
     uint64_t next_allocation_order_ = 0;
     std::vector<int> free_slots_;
     std::vector<Slot> slots_;
+    std::unordered_map<const void*, uint32_t> arena_counts_;
 };
 
 }  // namespace fiberish

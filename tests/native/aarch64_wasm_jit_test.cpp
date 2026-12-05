@@ -1013,6 +1013,52 @@ void CheckEvictionThreshold() {
     assert(evicted->header.entry == evicted->FirstOp()->handler);
     assert(evicted->header.chain.jit_hot_count == 96);
 }
+
+void CheckFullTableNoOwner() {
+    constexpr unsigned slots = 1024;
+    constexpr unsigned words_per_block = 2;
+    constexpr unsigned words_per_page = PageBytes / sizeof(uint32_t);
+    constexpr unsigned pages = slots * words_per_block / words_per_page;
+    alignas(PageBytes) std::array<std::array<uint32_t, words_per_page>, pages> donor_code{};
+    alignas(PageBytes) std::array<uint32_t, words_per_page> newcomer_code{};
+    Machine newcomer{Exact};
+    newcomer_code[0] = 0x91000800; // ADD X0, X0, #2
+    newcomer_code[1] = Brk;
+    newcomer_code[2] = 0x91000c00; // ADD X0, X0, #3
+    newcomer_code[3] = Brk;
+    newcomer.Map(Pc, newcomer_code.data(), 5);
+    {
+        Machine donor{"JitMode=exact\0JitHotThreshold=96\0"sv};
+        for (unsigned page = 0; page < pages; ++page) {
+            for (unsigned word = 0; word < words_per_page; word += words_per_block) {
+                donor_code[page][word] = 0x91000400;
+                donor_code[page][word + 1] = Brk;
+            }
+            donor.Map(Pc + page * PageBytes, donor_code[page].data(), 5);
+        }
+        for (unsigned i = 0; i < slots; ++i) {
+            const auto offset = i * words_per_block * sizeof(uint32_t);
+            const auto pc = Pc + offset;
+            const auto* backing = donor_code[offset / PageBytes].data();
+            donor.Run(pc, 16);
+            auto* block = donor.cpu->mmu.lookup_arm_block(pc, reinterpret_cast<const uint8_t*>(backing));
+            assert(block);
+            fiberish::ObserveArmDirectHotBlock(*donor.cpu, *block);
+            donor.Compiled(pc, backing);
+        }
+        newcomer.Run(Pc, 16);
+        const auto* denied =
+            newcomer.cpu->mmu.lookup_arm_block(Pc, reinterpret_cast<const uint8_t*>(newcomer_code.data()));
+        assert(denied && !(denied->flags & ArmBlock::FastJitFlag));
+        assert(AArch64_RegRead(newcomer.cpu, 0) == 2);
+        donor.Compiled(Pc, donor_code[0].data());
+    }
+    // ReleaseArena removes the final arena count and frees slots.
+    AArch64_RegWrite(newcomer.cpu, 0, 0);
+    newcomer.Run(Pc + 8, 16);
+    newcomer.Compiled(Pc + 8, newcomer_code.data());
+    assert(AArch64_RegRead(newcomer.cpu, 0) == 3);
+}
 } // namespace
 
 int main() {
@@ -1037,4 +1083,5 @@ int main() {
     CheckMemory();
     CheckSignedLoads();
     CheckEvictionThreshold();
+    CheckFullTableNoOwner();
 }

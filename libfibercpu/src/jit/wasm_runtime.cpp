@@ -103,6 +103,7 @@ int WasmTablePool::Acquire(uint32_t capacity, void* owner, const void* arena) {
     const int slot = free_slots_.back();
     free_slots_.pop_back();
     slots_[slot - base_] = {owner, arena, next_allocation_order_++};
+    if (arena) ++arena_counts_[arena];
     return slot;
 }
 
@@ -117,6 +118,7 @@ int WasmTablePool::NextVictim(const void* arena) {
         return -1;
     }
 
+    if (!arena_counts_.contains(arena)) return -1;
     uint32_t victim = Size();
     for (uint32_t offset = 0; offset < Size(); ++offset) {
         const auto& slot = slots_[offset];
@@ -137,6 +139,11 @@ bool WasmTablePool::Release(int slot, const void* expected_owner) {
     if (!Contains(slot)) return false;
     auto& entry = slots_[slot - base_];
     if (!entry.owner || entry.owner != expected_owner) return false;
+    if (entry.arena) {
+        auto found = arena_counts_.find(entry.arena);
+        assert(found != arena_counts_.end() && found->second);
+        if (--found->second == 0) arena_counts_.erase(found);
+    }
     entry = {};
     fiber_wasm_table_clear_slot(slot);
     free_slots_.push_back(slot);
@@ -148,6 +155,7 @@ void WasmTablePool::ReleaseArena(const void* arena) {
         const auto& entry = slots_[offset];
         if (entry.owner && entry.arena == arena) Release(base_ + static_cast<int>(offset), entry.owner);
     }
+    assert(!arena || !arena_counts_.contains(arena));
 }
 
 void WasmTablePool::Reset(void (*detach)(void*, int, void*), void* context) {
@@ -159,6 +167,7 @@ void WasmTablePool::Reset(void (*detach)(void*, int, void*), void* context) {
         entry = {};
         fiber_wasm_table_clear_slot(slot);
     }
+    arena_counts_.clear();
     RebuildFreeSlots();
 }
 

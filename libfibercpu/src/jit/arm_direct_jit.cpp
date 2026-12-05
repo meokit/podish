@@ -107,9 +107,23 @@ public:
                         aarch64::HotProfile* profile
 #endif
     ) {
+        auto& table = ArmTable();
+#if FIBERCPU_AARCH64_HOT_PROFILE
+        if (profile) ++profile->attempts;
+#endif
+        // The single owner cannot change table occupancy while building
+        // bytes. Retain the old local-victim policy without doing wasted
+        // builder work for an arena that has no installable slot.
+        const bool full = table.Size() && table.LiveSlots() == table.Size();
+        const int victim = full ? table.NextVictim(this) : -1;
+        if (full && victim < 0) {
+#if FIBERCPU_AARCH64_HOT_PROFILE
+            if (profile) ++profile->denied;
+#endif
+            return nullptr;
+        }
 #if FIBERCPU_AARCH64_HOT_PROFILE
         arm_jit::ArmWasmCompileStats stats;
-        if (profile) ++profile->attempts;
         const auto build_start = profile ? aarch64::ProfileClock::now() : aarch64::ProfileClock::time_point{};
         const auto bytes =
             CompileArmWasmBlock(block, &aarch64::detail::FiberArmJitLeave, {}, region, profile ? &stats : nullptr);
@@ -130,20 +144,16 @@ public:
 #endif
         if (bytes.empty()) return nullptr;
 
-        auto& table = ArmTable();
-        int slot = table.Acquire(kArmWasmTableCapacity, &block, this);
-        const bool evicting = slot < 0;
-        if (evicting) {
-            slot = table.NextVictim(this);
-            if (slot < 0) {
+        int slot = full ? victim : table.Acquire(kArmWasmTableCapacity, &block, this);
+        const bool evicting = full;
+        if (slot < 0) {
 #if FIBERCPU_AARCH64_HOT_PROFILE
-                if (profile) {
-                    ++profile->denied;
-                    profile->denied_build_ns += build_ns;
-                }
-#endif
-                return nullptr;
+            if (profile) {
+                ++profile->denied;
+                profile->denied_build_ns += build_ns;
             }
+#endif
+            return nullptr;
         }
 #if FIBERCPU_AARCH64_HOT_PROFILE
         const auto install_start = profile ? aarch64::ProfileClock::now() : aarch64::ProfileClock::time_point{};
