@@ -73,8 +73,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
-    const int chain = viewportMode >= 11 && viewportMode <= 13;
+    const int chain = viewportMode >= 11 && viewportMode <= 15;
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
+    const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
     const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain;
     const int separate = viewportMode == 7;
     const int linear = viewportMode == 8;
@@ -700,10 +701,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = separate ? sample_separate_frag : sample_combined_frag;
     }
     if (chain) {
-        sm.codeSize = mipLinear     ? sizeof(mip_linear_frag)
+        sm.codeSize = mipDynamic    ? sizeof(mip_dynamic_frag)
+                      : mipGrad     ? sizeof(mip_grad_frag)
+                      : mipLinear   ? sizeof(mip_linear_frag)
                       : mipImplicit ? sizeof(mip_implicit_frag)
                                     : sizeof(mip_nearest_frag);
-        sm.pCode = mipLinear ? mip_linear_frag : mipImplicit ? mip_implicit_frag : mip_nearest_frag;
+        sm.pCode = mipDynamic    ? mip_dynamic_frag
+                   : mipGrad     ? mip_grad_frag
+                   : mipLinear   ? mip_linear_frag
+                   : mipImplicit ? mip_implicit_frag
+                                 : mip_nearest_frag;
     }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
@@ -1005,7 +1012,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
     else if (chain)
-        line(mipLinear     ? "PASS: real explicit mip LOD linear interpolation and min/max clamp, 4-level view"
+        line(mipDynamic ? "PASS: native dynamically computed explicit mip LOD, four distinct levels and exact pixels"
+             : mipGrad
+                 ? "PASS: native dynamically computed explicit texture gradients, four distinct levels and exact pixels"
+             : mipLinear   ? "PASS: real explicit mip LOD linear interpolation and min/max clamp, 4-level view"
              : mipImplicit ? "PASS: native implicit derivative LOD, nonzero base mip view and sampler max clamp"
                            : "PASS: native explicit nearest mip LOD, four distinct levels and exact sampled pixels");
     else if (attachmentSample)

@@ -353,7 +353,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
         // Only direct fragment loads from scalar descriptor variables,
         // optional pairing of separate image/sampler, and normalized 2D
-        // implicit or finite constant explicit LOD sampling. No opaque value may escape this SSA chain.
+        // implicit, scalar explicit LOD or explicit float2 gradients. The
+        // native normalized sampler clamps LOD to the finite configured range
+        // and to the validated image view. No opaque value escapes this SSA chain.
         private bool SampleAccess(Op op, uint typeId, uint resultId, ReadOnlySpan<uint> w,
             ReadOnlySpan<ParsedOperand> operands)
         {
@@ -380,8 +382,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     case Op.ImageSampleImplicitLod:
                     case Op.ImageSampleExplicitLod:
                         bool explicitLod = op == Op.ImageSampleExplicitLod;
-                        if ((!explicitLod ? w.Length != 5 : w.Length != 7 || w[5] != 2 ||
-                                !_floatConstants.TryGetValue(w[6], out float lod) || !float.IsFinite(lod)) ||
+                        if ((!explicitLod ? w.Length != 5 : !ExplicitSampleOperands(w)) ||
                             !Float4(typeId) || !Float2(_valueTypes[w[4]]) ||
                             !_sampledValues.TryGetValue(w[3], out var sample)) return false;
                         _samples.Add(sample);
@@ -397,6 +398,20 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     OpaqueType(_valueTypes[id])) return false;
             }
             return true;
+        }
+
+        private bool ExplicitSampleOperands(ReadOnlySpan<uint> w)
+        {
+            // The official validator checks operand grammar. Accept only Lod
+            // or Grad, never offsets, bias, sparse or other operand masks.
+            // Runtime floating values are native GPU arithmetic, not guest
+            // pointers or integer resource indices; all view levels are bound
+            // and retained independently of the selected LOD.
+            if (w.Length == 7 && w[5] == 2)
+                return Float32(_valueTypes[w[6]]) &&
+                    (!_floatConstants.TryGetValue(w[6], out float lod) || float.IsFinite(lod));
+            return w.Length == 8 && w[5] == 4 &&
+                Float2(_valueTypes[w[6]]) && Float2(_valueTypes[w[7]]);
         }
 
         private bool BoundedIndex(uint id, uint length)

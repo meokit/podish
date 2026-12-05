@@ -569,8 +569,9 @@ After formal SPIRV-Tools validation the profile accepts the ordinary
 float2 implicit LOD operation and explicit LOD with the sole Lod
 operand, a finite scalar float constant. Native LOD clamp handles
 values beyond the view-relative chain (negative and positive).
-Dynamic explicit LOD operands, gradients, bias, offsets, gather,
-texture arrays and depth comparison remain unsupported.
+At this first mip-chain step dynamic explicit LOD and gradients were
+not enabled; see the subsequent sampling slice below. Bias, offsets,
+gather, texture arrays and depth comparison remain unsupported.
 
 Three actual Bionic shaders sample a native 16×16 texture with four
 distinct GPU-cleared mip levels: explicit fractional nearest LOD
@@ -673,3 +674,28 @@ validator test checks that the extension-disabled shader is rejected
 and that the enabled shader reflects its actual Layer/ViewportIndex.
 No private ABI, core version change, backing ABI or memory budget
 change is involved.
+
+### Dynamically computed LOD and texture gradients
+
+The same officially validated fragment-only normalized 2D sampling
+profile now accepts an explicit Lod operand whose reflected type is
+float32 (including GPU-computed values), or the sole Grad operand pair
+with two float2 values. Finite literal LODs remain checked. Runtime
+floating-point values are evaluated by the native shader/sampler,
+not interpreted as addresses or integer resource indices; the existing
+finite native sampler clamp and image-view level bounds apply. Every
+visible image level must still be bound, defined, shader-readable and
+retained for the draw, regardless of the selected level. This does
+not promise defined pixel values for nonfinite texture coordinates or
+gradients. The SPIR-V instruction mask remains strict: no offsets,
+bias, sparse, gather, comparison, arrays or other image operand forms.
+
+Two additional actual Bionic shaders compute the quadrant level from
+FragCoord at runtime and issue a single textureLod or textureGrad.
+The latter derives the explicit gradient vectors from exp2 of the
+computed level. Both select the four distinct native GPU-cleared
+mip colors, checking all 288 triangle and 736 background pixels.
+The existing constant LOD, interpolation/clamp and implicit derivative
+cases remain in the same regression. A formally validated
+textureLodOffset fixture is still rejected by the profile. No new
+extension, feature, version, resource limit or memory budget is exposed.

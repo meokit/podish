@@ -10,7 +10,7 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
-    public void PinnedValidatorReflectsMipSamplingWithImplicitAndConstantExplicitLod()
+    public void PinnedValidatorReflectsMipSamplingWithImplicitExplicitAndGradients()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
         if (string.IsNullOrEmpty(path)) return;
@@ -18,13 +18,20 @@ public sealed class DirectVulkanShaderTargetTests
         Assert.NotNull(validator);
         using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("MipChainShaderFixtures")!);
         var modules = Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};");
-        Assert.Equal(3, modules.Count);
+        Assert.Equal(6, modules.Count);
         foreach (Match module in modules)
         {
             var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u")
                 .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
-            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false,
-                ShaderTarget.Vulkan10, false, out var shader));
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false,
+                ShaderTarget.Vulkan10, false, out var shader);
+            if (module.Groups[1].Value == "mip_offset_frag")
+            {
+                Assert.Equal(-8, rc); // formally valid but unsupported ConstOffset operand
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
             var sample = Assert.Single(shader!.Samples);
             Assert.Equal(new DirectVulkanShaderValidator.DescriptorAddress(0, 3, 0), sample.Image);
             Assert.Null(sample.Sampler);
