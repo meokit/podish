@@ -93,6 +93,15 @@ getprop ro.hardware.egl
 getprop hwservicemanager.ready
 getprop init.svc.vendor.gralloc-2-0
 ls -l /dev/podish-gpu /dev/podish-vulkan-direct
+if [ "$(getprop ro.hardware.vulkan)" != podish-direct ] ||
+   [ "$(getprop ro.hardware.gralloc)" != podish ] ||
+   [ ! -c /dev/podish-gpu ] || [ ! -c /dev/podish-vulkan-direct ] ||
+   [ -e /dev/podish-vulkan ] || [ -e /dev/dri/renderD129 ]; then
+    echo "FAIL: direct profile not selected or Venus guest device present"
+    echo 1 > "$share/probe.exit"
+    exit 1
+fi
+echo "PASS: actual direct profile selected, no Venus guest device"
 timeout 45 /system/bin/''' + commands[probe] + '''
 rc=$?
 echo "$rc" > "$share/probe.exit"
