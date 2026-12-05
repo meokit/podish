@@ -8,8 +8,8 @@ internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int MaxDescriptorLayouts = 16, MaxDescriptorPools = 8, MaxDescriptorSets = 32;
     private const int MaxBindings = 8, MaxSlots = 16, MaxDescriptorBatch = 8, DescriptorTypes = 8;
-    private readonly record struct DescriptorBinding(uint Binding, uint Type, uint Count, int Start);
-    private readonly record struct DescriptorRef(ulong A, ulong B)
+    private readonly record struct DescriptorBinding(uint Binding, uint Type, uint Count, int Start, uint Stages);
+    private readonly record struct DescriptorRef(ulong A, ulong B, ulong Offset = 0, ulong Range = 0)
     {
         internal bool Initialized => A != 0;
     }
@@ -47,7 +47,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private sealed partial class Device
     {
         internal nint CreateDescriptorLayout, DestroyDescriptorLayout, CreateDescriptorPool, DestroyDescriptorPool,
-            ResetDescriptorPool, AllocateDescriptorSets, FreeDescriptorSets, UpdateDescriptorSets;
+            ResetDescriptorPool, AllocateDescriptorSets, FreeDescriptorSets, UpdateDescriptorSets, BindDescriptorSets;
         internal ulong UniformAlignment, StorageAlignment;
         internal uint MaxUniformRange, MaxStorageRange;
         internal readonly Dictionary<ulong, DescriptorLayout> DescriptorLayouts = [];
@@ -65,9 +65,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.AllocateDescriptorSets = DeviceProc(s, d.Handle, "vkAllocateDescriptorSets\0"u8);
         d.FreeDescriptorSets = DeviceProc(s, d.Handle, "vkFreeDescriptorSets\0"u8);
         d.UpdateDescriptorSets = DeviceProc(s, d.Handle, "vkUpdateDescriptorSets\0"u8);
+        d.BindDescriptorSets = DeviceProc(s, d.Handle, "vkCmdBindDescriptorSets\0"u8);
         return d.CreateDescriptorLayout != 0 && d.DestroyDescriptorLayout != 0 && d.CreateDescriptorPool != 0 &&
             d.DestroyDescriptorPool != 0 && d.ResetDescriptorPool != 0 && d.AllocateDescriptorSets != 0 &&
-            d.FreeDescriptorSets != 0 && d.UpdateDescriptorSets != 0;
+            d.FreeDescriptorSets != 0 && d.UpdateDescriptorSets != 0 && d.BindDescriptorSets != 0;
     }
 
     // Basic non-dynamic descriptors; no immutable samplers, storage images,
@@ -90,13 +91,21 @@ internal sealed unsafe partial class DirectVulkanDevice
         int count = 0;
         foreach (var pair in d.DescriptorSets)
             if (pair.Value.Pool == token) remove[count++] = pair.Key;
-        foreach (ulong key in remove[..count]) d.DescriptorSets.Remove(key);
+        foreach (ulong key in remove[..count])
+        {
+            InvalidateDescriptorCommands(d, key);
+            d.DescriptorSets.Remove(key);
+        }
     }
 
-    private static void CloseDescriptors(Device d)
+    private static void CloseDescriptorPools(Device d)
     {
         foreach (var pool in d.DescriptorPools.Values) DestroyDescriptorNative(d, d.DestroyDescriptorPool, pool.Handle);
         d.DescriptorPools.Clear(); d.DescriptorSets.Clear();
+    }
+
+    private static void CloseDescriptorLayouts(Device d)
+    {
         foreach (var layout in d.DescriptorLayouts.Values) DestroyDescriptorNative(d, d.DestroyDescriptorLayout, layout.Handle);
         d.DescriptorLayouts.Clear();
     }
@@ -111,7 +120,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (f[2] == 0) return Success;
                 foreach (var set in d.DescriptorSets.Values)
                     if (set.LayoutToken == f[2]) return InitializationFailed;
-                if (!d.DescriptorLayouts.Remove(f[2], out var layout)) return InitializationFailed;
+                if (ReferencedByGraphics(d, f[2]) || !d.DescriptorLayouts.Remove(f[2], out var layout)) return InitializationFailed;
                 DestroyDescriptorNative(d, d.DestroyDescriptorLayout, layout.Handle);
                 return Success;
             case DirectVulkanOperation.DestroyDescriptorPool:
@@ -160,7 +169,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return InitializationFailed;
             totals[type] += n;
             if (totals[type] > 4) return InitializationFailed;
-            layouts[i] = new(binding, type, n, slots); slots += (int)n;
+            layouts[i] = new(binding, type, n, slots, stages); slots += (int)n;
         }
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token), handle = 0;
@@ -291,8 +300,10 @@ internal sealed unsafe partial class DirectVulkanDevice
             rc = ((delegate* unmanaged<nint, ulong, uint, ulong*, int>)d.FreeDescriptorSets)(d.Handle, pool.Handle, count, h);
         if (rc == Success)
             foreach (ulong token in tokens)
-                if (d.DescriptorSets.Remove(token, out var set))
+                if (d.DescriptorSets.TryGetValue(token, out var set))
                 {
+                    InvalidateDescriptorCommands(d, token);
+                    d.DescriptorSets.Remove(token);
                     pool.Sets--;
                     for (int j = 0; j < DescriptorTypes; j++) pool.Used[j] -= set.Layout.Counts[j];
                 }
@@ -318,7 +329,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (range == ulong.MaxValue) range = buffer.Size - offset;
             if (range > (type == 6 ? d.MaxUniformRange : d.MaxStorageRange) ||
                 !TryResourceRange(d, token, offset, range, type == 6 ? 16u : 32u, out _, out _)) return false;
-            Put64(b, 0, buffer.Handle); Put64(b, 16, range); reference = new(token, 0); return true;
+            Put64(b, 0, buffer.Handle); Put64(b, 16, range); reference = new(token, 0, offset, range); return true;
         }
         if (type is 4 or 5)
         {
@@ -397,8 +408,55 @@ internal sealed unsafe partial class DirectVulkanDevice
             ((delegate* unmanaged<nint, uint, void*, uint, void*, void>)d.UpdateDescriptorSets)
                 (d.Handle, writeCount, wp, copyCount, cp);
         }
-        foreach (var change in changes) change.Set.Slots[change.Slot] = change.Value;
+        foreach (var change in changes)
+        {
+            change.Set.Slots[change.Slot] = change.Value;
+            foreach (var command in d.Commands.Values)
+                if (command.UsedDescriptorSets.Contains(change.Set)) command.State = CommandState.Invalid;
+        }
         return Success;
+    }
+
+    private static void InvalidateDescriptorCommands(Device d, ulong token)
+    {
+        if (!d.DescriptorSets.TryGetValue(token, out var set)) return;
+        foreach (var command in d.Commands.Values)
+            if (command.UsedDescriptorSets.Contains(set)) command.State = CommandState.Invalid;
+    }
+
+    private static int BindDescriptorSet(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (!CanGraphicsRecord(d, c) || (uint)f[2] != 0 || (uint)f[4] != 0 || (uint)f[5] != 1 ||
+            (uint)f[8] != 0 || !GetGraphics(d, f[3], GraphicsKind.Layout, out var layout) || layout.ParentA == 0)
+            return Poison(c);
+        Span<byte> b = stackalloc byte[8]; Read(task, f[6], b);
+        ulong token = U64(b, 0);
+        if (!d.DescriptorSets.TryGetValue(token, out var set) || set.LayoutToken != layout.ParentA ||
+            c.UsedDescriptorSets.Count >= MaxDescriptorSets) return Poison(c);
+        ulong native = set.Handle;
+        ((delegate* unmanaged<nint, uint, ulong, uint, uint, ulong*, uint, uint*, void>)d.BindDescriptorSets)
+            (c.Handle, 0, layout.Handle, 0, 1, &native, 0, null);
+        c.BoundSet = token; c.BoundSetLayout = f[3];
+        if (!c.UsedDescriptorSets.Contains(set)) c.UsedDescriptorSets.Add(set);
+        UseGraphics(c, f[3]); c.ImageOperations++;
+        return Success;
+    }
+
+    private static bool RecordUniformRead(Device d, CommandBuffer c, GraphicsObject pipeline)
+    {
+        if (pipeline.Uniform is not { } requirement) return true;
+        if (c.Transfers.Count >= MaxTransfers || c.BoundSetLayout != pipeline.ParentA ||
+            !d.DescriptorSets.TryGetValue(c.BoundSet, out var set) ||
+            !set.Layout.Find(requirement.Binding, 0, 1, out var binding) || binding.Type != 6) return false;
+        var reference = set.Slots[binding.Start];
+        if (!reference.Initialized || requirement.MinimumBytes > reference.Range ||
+            !TryResourceRange(d, reference.A, reference.Offset, requirement.MinimumBytes, 16, out _, out var read))
+            return false;
+        // CPU-supplied read-only data in this shader profile. Reject overlap
+        // with GPU writes in this command, including writes recorded later.
+        c.ShaderReads.Add(read);
+        c.Transfers.Add(new Transfer(read, null));
+        return true;
     }
 }
 #endif

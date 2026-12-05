@@ -23,7 +23,10 @@ _Static_assert(sizeof(VkRenderPassBeginInfo) == 64, "LP64 render begin");
 
 static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue queue, VkCommandBuffer command,
                     VkImage image, uint32_t side, struct resource* readback, void* map, unsigned seed,
-                    VkDevice foreignDevice, int alternative) {
+                    VkDevice foreignDevice, int mode, const struct api* api, const VkPhysicalDeviceMemoryProperties* mp,
+                    VkDeviceSize atom) {
+    int alternative = mode & 1, uniform = mode >= 2;
+    unsigned channel = uniform ? (alternative ? 0 : 1) : (alternative ? 1 : 0);
     LOAD(vkCreateImageView);
     LOAD(vkDestroyImageView);
     LOAD(vkDestroyImage);
@@ -55,6 +58,16 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkInvalidateMappedMemoryRanges);
+    LOAD(vkFlushMappedMemoryRanges);
+    LOAD(vkMapMemory);
+    LOAD(vkUnmapMemory);
+    LOAD(vkCreateDescriptorSetLayout);
+    LOAD(vkDestroyDescriptorSetLayout);
+    LOAD(vkCreateDescriptorPool);
+    LOAD(vkDestroyDescriptorPool);
+    LOAD(vkAllocateDescriptorSets);
+    LOAD(vkUpdateDescriptorSets);
+    LOAD(vkCmdBindDescriptorSets);
 #ifdef PODISH_VK_SHADER_DISABLED
     VkShaderModuleCreateInfo disabled = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                                          .codeSize = sizeof(triangle_vert),
@@ -99,7 +112,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
             const uint32_t* code;
             size_t size;
         } unsupported[] = {{unsupported_vertex_input_vert, sizeof(unsupported_vertex_input_vert)},
-                           {unsupported_descriptor_frag, sizeof(unsupported_descriptor_frag)},
+                           {unsupported_uniform_array_frag, sizeof(unsupported_uniform_array_frag)},
                            {unsupported_float64_frag, sizeof(unsupported_float64_frag)},
                            {unsupported_location_frag, sizeof(unsupported_location_frag)},
                            {unsupported_point_size_vert, sizeof(unsupported_point_size_vert)}};
@@ -109,7 +122,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
             CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_ERROR_FEATURE_NOT_PRESENT && !vertex);
         }
         if (seed == 0)
-            line("PASS: malformed SPIR-V rejected; legal vertex-input/descriptor/Float64/color-location/point-size "
+            line("PASS: malformed SPIR-V rejected; legal vertex-input/uniform-array/Float64/color-location/point-size "
                  "modules unsupported");
     }
     sm.pCode = alternative ? triangle_alt_vert : triangle_vert;
@@ -125,8 +138,10 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     sm.pCode = validCode;
     CHECK(vkCreateShaderModule(device, &sm, NULL, (VkShaderModule*)(uintptr_t)1) != VK_SUCCESS);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &vertex) == VK_SUCCESS && vertex);
-    sm.codeSize = alternative ? sizeof(triangle_alt_frag) : sizeof(triangle_frag);
-    sm.pCode = alternative ? triangle_alt_frag : triangle_frag;
+    sm.codeSize = uniform ? (alternative ? sizeof(uniform_alt_frag) : sizeof(uniform_color_frag))
+                          : (alternative ? sizeof(triangle_alt_frag) : sizeof(triangle_frag));
+    sm.pCode = uniform ? (alternative ? uniform_alt_frag : uniform_color_frag)
+                       : (alternative ? triangle_alt_frag : triangle_frag);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &fragment) == VK_SUCCESS && fragment);
 
     VkAttachmentDescription att = {.format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -171,10 +186,60 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     vkDestroyRenderPass(device, pass, NULL); // framebuffer keeps pass alive
     VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     VkPipelineLayout layout = VK_NULL_HANDLE;
+    struct resource uniformBuffer = {0};
+    void* uniformMap = NULL;
+    VkDescriptorSetLayout setLayout = 0;
+    VkDescriptorPool descriptorPool = 0;
+    VkDescriptorSet descriptorSet = 0;
+    VkDescriptorBufferInfo uniformInfo = {0};
+    VkWriteDescriptorSet uniformWrite = {0};
+    if (uniform) {
+        CHECK(make_resource_usage(api, device, mp, atom, 1, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &uniformBuffer) == 0);
+        CHECK(vkMapMemory(device, uniformBuffer.memory, 0, VK_WHOLE_SIZE, 0, &uniformMap) == VK_SUCCESS);
+        float* color = (float*)((unsigned char*)uniformMap + uniformBuffer.bindOffset);
+        for (unsigned i = 0; i < 8; ++i)
+            color[i] = 0;
+        color[channel] = 1;
+        color[3] = 1;
+        for (unsigned i = 4; i < 8; ++i)
+            color[i] = 1;
+        if (!(uniformBuffer.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange mapped = whole_range(&uniformBuffer);
+            CHECK(vkFlushMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
+        }
+        VkDescriptorSetLayoutBinding b = {.binding = alternative ? 3 : 0,
+                                          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                          .descriptorCount = 1,
+                                          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT};
+        VkDescriptorSetLayoutCreateInfo dli = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
+        CHECK(vkCreateDescriptorSetLayout(device, &dli, NULL, &setLayout) == VK_SUCCESS);
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+        VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                          .maxSets = 1,
+                                          .poolSizeCount = 1,
+                                          .pPoolSizes = &ps};
+        CHECK(vkCreateDescriptorPool(device, &dpi, NULL, &descriptorPool) == VK_SUCCESS);
+        VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                          .descriptorPool = descriptorPool,
+                                          .descriptorSetCount = 1,
+                                          .pSetLayouts = &setLayout};
+        CHECK(vkAllocateDescriptorSets(device, &ai, &descriptorSet) == VK_SUCCESS);
+        uniformInfo = (VkDescriptorBufferInfo){uniformBuffer.buffer, 0, 4}; // too short for shader
+        uniformWrite = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                              .dstSet = descriptorSet,
+                                              .dstBinding = b.binding,
+                                              .descriptorCount = 1,
+                                              .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                              .pBufferInfo = &uniformInfo};
+        vkUpdateDescriptorSets(device, 1, &uniformWrite, 0, NULL);
+        lci.setLayoutCount = 1;
+        lci.pSetLayouts = &setLayout;
+    }
     CHECK(vkCreatePipelineLayout(device, &lci, NULL, &layout) == VK_SUCCESS && layout);
 
     const char* vertexEntry = alternative ? "vertexAlt" : "main";
-    const char* fragmentEntry = alternative ? "fragmentAlt" : "main";
+    const char* fragmentEntry = !uniform && alternative ? "fragmentAlt" : "main";
     VkPipelineShaderStageCreateInfo stages[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                   .stage = VK_SHADER_STAGE_VERTEX_BIT,
                                                   .module = vertex,
@@ -216,6 +281,15 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                                         .renderPass = pass,
                                         .basePipelineIndex = -1};
     VkPipeline pipeline = VK_NULL_HANDLE;
+    if (uniform) {
+        VkPipelineLayoutCreateInfo empty = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        VkPipelineLayout incompatible = 0;
+        CHECK(vkCreatePipelineLayout(device, &empty, NULL, &incompatible) == VK_SUCCESS);
+        gpi.layout = incompatible;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
+        gpi.layout = layout;
+        vkDestroyPipelineLayout(device, incompatible, NULL);
+    }
     stages[0].module = fragment;
     CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
     stages[0].module = vertex;
@@ -324,11 +398,34 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     vkCmdEndRenderPass(command);
     CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
     CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    if (uniform) {
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdDraw(command, 3, 1, 0, 0); // missing set
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
+        vkCmdDraw(command, 3, 1, 0, 0); // range too small
+        CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        uniformInfo.range = alternative ? 32 : 16;
+        vkUpdateDescriptorSets(device, 1, &uniformWrite, 0, NULL);
+    }
     CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
                          NULL, 0, NULL, 1, &barrier);
     vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    if (uniform)
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
     vkCmdDraw(command, 3, 1, 0, 0);
     vkCmdEndRenderPass(command);
     barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -349,7 +446,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     }
     const unsigned char* pixels = (const unsigned char*)map + readback->bindOffset;
     unsigned colored = 0, blue = 0;
-    unsigned channel = alternative ? 1 : 0, other = alternative ? 0 : 1;
+    unsigned other = 1 - channel;
     int low = alternative ? 8 : 4, high = (int)side - low;
     for (unsigned i = 0; i < side * side; ++i) {
         const unsigned char* px = pixels + i * 4;
@@ -370,18 +467,55 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     CHECK(pixels[channel] == 0 && pixels[2] == 255);
     const unsigned char* center = pixels + 4 * ((side / 2) * side + side / 2);
     CHECK(center[channel] == 255 && center[2] == 0);
-    if (seed == 0) {
+    if (uniform) {
+        // Coherent mapped bytes may change between submissions without
+        // descriptor update or re-recording. Real shader must see new color.
+        float* color = (float*)((unsigned char*)uniformMap + uniformBuffer.bindOffset);
+        color[channel] = 0;
+        color[other] = 1;
+        if (!(uniformBuffer.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange mapped = whole_range(&uniformBuffer);
+            CHECK(vkFlushMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
+        }
+        CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+        if (!(readback->flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange mapped = whole_range(readback);
+            CHECK(vkInvalidateMappedMemoryRanges(device, 1, &mapped) == VK_SUCCESS);
+        }
+        CHECK(center[channel] == 0 && center[other] == 255 && center[2] == 0);
+        unsigned changed = 0;
+        for (unsigned i = 0; i < side * side; ++i) {
+            const unsigned char* px = pixels + 4 * i;
+            CHECK(px[channel] == 0 && px[3] == 255);
+            int isChanged = px[other] == 255 && px[2] == 0;
+            CHECK(isChanged || (px[other] == 0 && px[2] == 255));
+            changed += (unsigned)isChanged;
+        }
+        CHECK(changed == colored);
+        // Descriptor mutation invalidates the previously executable command.
+        vkUpdateDescriptorSets(device, 1, &uniformWrite, 0, NULL);
+        CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
+        line(alternative ? "PASS: real uniform shader binding 3, two vec4 members, 128 red then green pixels"
+                         : "PASS: real uniform shader binding 0, mapped data, 288 green then red pixels");
+    } else if (seed == 0) {
         if (alternative)
             line("PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)");
         else
             line("PASS: original SPIR-V main/main draw; 288 red, 736 blue pixels (geometry checked)");
     }
-    if (seed == 4 && alternative)
+    if (seed == 4 && mode == 3)
         return 0;
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
     vkDestroyPipelineLayout(device, layout, NULL);
+    if (uniform) {
+        vkDestroyDescriptorPool(device, descriptorPool, NULL);
+        vkDestroyDescriptorSetLayout(device, setLayout, NULL);
+        vkUnmapMemory(device, uniformBuffer.memory);
+        api->destroyBuffer(device, uniformBuffer.buffer, NULL);
+        api->freeMemory(device, uniformBuffer.memory, NULL);
+    }
     vkDestroyFramebuffer(device, frame, NULL);
     vkDestroyRenderPass(device, pass, NULL);
     vkDestroyImageView(device, view, NULL);

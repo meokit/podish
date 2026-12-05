@@ -141,6 +141,7 @@ _VULKAN_POLICY = (
     ("vkAllocateDescriptorSets", 102, "borrow", "device"),
     ("vkFreeDescriptorSets", 103, "borrow", "device"),
     ("vkUpdateDescriptorSets", 104, "borrow", "device"),
+    ("vkCmdBindDescriptorSets", 105, "borrow", "device"),
 )
 
 # Current thunk supports integer/pointer AAPCS64 arguments only. Refuse to

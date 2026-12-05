@@ -153,8 +153,9 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         // Command pools own the native command buffers: destroy before resources.
         CloseCommandPools(device);
         CloseSyncObjects(device);
-        CloseDescriptors(device);
+        CloseDescriptorPools(device);
         CloseGraphics(device);
+        CloseDescriptorLayouts(device);
         CloseImages(device);
         foreach (var buffer in device.Buffers.Values)
             ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);

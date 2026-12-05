@@ -194,9 +194,15 @@ static int run_image(PFN_vkGetInstanceProcAddr get, VkInstance instance, VkPhysi
     CHECK(run_transfer_images(deviceGet, device, queue, command, image, &readback, map, api, mp,
                               format.optimalTilingFeatures) == 0);
 #ifdef PODISH_VK_DRAW
-    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 0) == 0);
+    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 0, api, mp,
+                   atom) == 0);
 #ifndef PODISH_VK_SHADER_DISABLED
-    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 1) == 0);
+    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 1, api, mp,
+                   atom) == 0);
+    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 2, api, mp,
+                   atom) == 0);
+    CHECK(run_draw(deviceGet, device, queue, command, image, Side, &readback, map, seed, foreignDevice, 3, api, mp,
+                   atom) == 0);
 #endif
 #endif
     if (seed == 4) {

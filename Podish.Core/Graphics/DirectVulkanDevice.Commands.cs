@@ -90,6 +90,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly List<ImageUse> UsedImages = new(MaxImages);
         internal int ImageOperations;
         internal readonly List<ulong> UsedGraphics = new(MaxGraphicsObjects);
+        internal readonly List<DescriptorSet> UsedDescriptorSets = new(MaxDescriptorSets);
+        internal readonly List<ResourceRange> ShaderReads = new(MaxTransfers);
+        internal ulong BoundSet, BoundSetLayout;
         internal ulong ActiveFramebuffer, BoundPipeline;
         internal ImageUse? ActiveImage;
         internal CommandState State;
@@ -214,6 +217,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.UsedImages.Clear();
         command.ImageOperations = 0;
         command.UsedGraphics.Clear();
+        command.UsedDescriptorSets.Clear(); command.ShaderReads.Clear();
+        command.BoundSet = command.BoundSetLayout = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveImage = null;
         command.State = CommandState.Initial;
@@ -335,6 +340,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.UsedImages.Clear();
         command.ImageOperations = 0;
         command.UsedGraphics.Clear();
+        command.UsedDescriptorSets.Clear(); command.ShaderReads.Clear();
+        command.BoundSet = command.BoundSetLayout = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveImage = null;
         command.State = rc == Success ? CommandState.Recording : CommandState.Invalid;
@@ -409,10 +416,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             SType = 46,
             SourceAccess = TransferReadAccess | TransferWriteAccess,
-            DestinationAccess = TransferReadAccess | TransferWriteAccess | HostReadAccess
+            DestinationAccess = TransferReadAccess | TransferWriteAccess | HostReadAccess |
+                ((d.QueueFlags & 1) != 0 ? 0xEu : 0u) // index, vertex attribute, uniform read
         };
         ((delegate* unmanaged<nint, uint, uint, uint, uint, MemoryBarrier*, uint, void*, uint, void*, void>)d.Barrier)
-            (command.Handle, TransferStage, TransferStage | HostStage, 0, 1, &barrier, 0, null, 0, null);
+            (command.Handle, TransferStage, TransferStage | HostStage |
+                ((d.QueueFlags & 1) != 0 ? 0x8Cu : 0u), 0, 1, &barrier, 0, null, 0, null);
     }
 
     private static int RecordFill(Device d, CommandBuffer command, ulong token, ulong offset, ulong requested, uint data)
@@ -560,6 +569,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!d.Images.TryGetValue(use.Token, out var image) || image.MemoryToken == 0 ||
                 (use.InitialLayout != Undefined && (image.Layout != use.InitialLayout || image.Defined != use.InitialDefined)))
                 return Poison(command);
+
+        foreach (var read in command.ShaderReads)
+            foreach (var transfer in command.Transfers)
+                if (transfer.Write is { } write && read.MemoryToken == write.MemoryToken &&
+                    Overlap(read.Offset, read.Length, write.Offset, write.Length)) return Poison(command);
 
         // Validate all recorded resources and guest mapping identities before
         // calling the driver. No command can remain pending beyond this gate.
