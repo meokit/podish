@@ -1009,3 +1009,27 @@ point-list fixture draws four exact single-pixel points and
 verifies the remaining 1020 pixels. Stock SMP, token and native
 1.1-ceiling HAL pass. The previous rejected point-size fixture
 now explicitly requests unsupported size two.
+
+### Core indexed primitive restart
+
+Pipeline metadata preserves the requested actual primitiveRestartEnable,
+only for native line strip, triangle strip and triangle fan. List,
+adjacency, patch, custom restart values and indirect changes are not
+enabled. Non-indexed draws retain their topology count rules.
+
+Each indexed draw snapshots its own restart state. The fixed uint16
+0xffff or uint32 0xffffffff marker is recognized before signed base
+vertex and max-index arithmetic. Every other index still passes the
+existing per-stream capacity proof. Empty/repeated/incomplete segments
+are legal; if all values are restart markers, no vertex payload is
+uploaded and the actual native indexed draw still executes. Shared
+coherent index snapshots must still agree, independently of how each
+draw interprets its index width/restart state.
+
+Actual Bionic native uint16 triangle strip and uint32 fan draw two
+disjoint quads with leading, repeated, trailing markers and an
+incomplete one-vertex segment. Each case verifies 384 foreground
+pixels, the central gap and 640 total background pixels. Native
+uint16 line-strip restart verifies two separate scanlines; an
+all-marker strip verifies 1024 untouched background pixels.
+Token, stock SMP and 1.1-ceiling HAL pass all four variants.

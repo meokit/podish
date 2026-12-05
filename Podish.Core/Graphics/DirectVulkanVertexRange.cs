@@ -16,7 +16,7 @@ internal static class DirectVulkanVertexRange
         (!requiresInstanceZero || count == 1 && first == 0);
 
     internal static bool TryIndexRange(ReadOnlySpan<byte> bytes, uint type, uint count,
-        int vertexOffset, uint maxIndex, uint vertexLimit, out uint first, out uint last)
+        int vertexOffset, uint maxIndex, uint vertexLimit, out uint first, out uint last, bool primitiveRestart = false)
     {
         first = uint.MaxValue; last = 0;
         if (type > 1 || count == 0 || count > DirectVulkanPhysicalProfile.IndexElementsCap ||
@@ -28,6 +28,9 @@ internal static class DirectVulkanVertexRange
         {
             uint value = type == 0 ? BinaryPrimitives.ReadUInt16LittleEndian(bytes[(i * 2)..]) :
                 BinaryPrimitives.ReadUInt32LittleEndian(bytes[(i * 4)..]);
+            // The fixed core restart value is recognized at its actual index
+            // width before signed base-vertex arithmetic or max-index checks.
+            if (primitiveRestart && value == (type == 0 ? ushort.MaxValue : uint.MaxValue)) continue;
             long vertex = (long)value + vertexOffset;
             if (value > maxIndex || vertex < 0 || vertex >= vertexLimit) return false;
             first = Math.Min(first, (uint)vertex);

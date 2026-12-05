@@ -35,4 +35,17 @@ public sealed class DirectVulkanPrimitiveTests
     [InlineData(5u, 4u, true)]
     public void CountsFollowTheReviewedTopologyDomain(uint topology, uint count, bool valid)
         => Assert.Equal(valid, DirectVulkanPrimitives.ValidCount(topology, count));
+
+    [Theory]
+    [InlineData(0u, false)]
+    [InlineData(1u, false)]
+    [InlineData(2u, true)]
+    [InlineData(3u, false)]
+    [InlineData(4u, true)]
+    [InlineData(5u, true)]
+    public void CoreRestartIsLimitedToReviewedStripAndFanTopologies(uint topology, bool supported)
+    {
+        Assert.Equal(supported, DirectVulkanPrimitives.RestartSupported(topology));
+        Assert.Equal(supported, DirectVulkanPrimitives.ValidCount(topology, 1, restart: true));
+    }
 }

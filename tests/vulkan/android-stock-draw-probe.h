@@ -83,11 +83,15 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int packed = viewportMode == 23, instanced = viewportMode == 24 || viewportMode == 25;
     const int multiDraw = viewportMode >= 20 && viewportMode <= 22, sharedIndices = viewportMode >= 21;
     const unsigned drawCount = viewportMode == 22 ? 4 : multiDraw ? 2 : 1;
-    const int strip = viewportMode == 26, fan = viewportMode == 27, triangleTopology = strip || fan;
-    const int lineList = viewportMode == 28, lineStrip = viewportMode == 29, point = viewportMode == 30,
+    const int restart = viewportMode >= 31 && viewportMode <= 34, restartFan = viewportMode == 32,
+              restartLine = viewportMode == 33, restartEmpty = viewportMode == 34;
+    const int strip = viewportMode == 26 || viewportMode == 31 || restartEmpty, fan = viewportMode == 27 || restartFan,
+              triangleTopology = strip || fan;
+    const int lineList = viewportMode == 28, lineStrip = viewportMode == 29 || restartLine, point = viewportMode == 30,
               smallPrimitive = lineList || lineStrip || point;
     const int mesh = viewportMode >= 16,
-              meshIndexed = viewportMode >= 17 && viewportMode != 25 && !strip && !lineList && !point;
+              meshIndexed = viewportMode >= 17 && viewportMode != 25 && (!strip || restart) && !lineList && !point;
+    const unsigned restartCount = restartEmpty ? 4 : restartLine ? 7 : 14;
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
     const int chain = viewportMode >= 11 && viewportMode <= 15;
@@ -737,7 +741,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             VkBuffer* buffer = index ? &meshIndex : &meshBuffers[binding];
             VkDeviceMemory* allocation = index ? &meshIndexMemory : &meshMemory[binding];
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                     .size = drawCount == 4 ? 512 : 256,
+                                     .size = drawCount == 4 || (restart && !smallPrimitive) ? 512 : 256,
                                      .usage =
                                          index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
             CHECK(vkCreateBuffer(device, &bi, NULL, buffer) == VK_SUCCESS);
@@ -754,7 +758,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             CHECK(vkBindBufferMemory(device, *buffer, *allocation, 0) == VK_SUCCESS);
             void* data;
             CHECK(vkMapMemory(device, *allocation, 0, VK_WHOLE_SIZE, 0, &data) == VK_SUCCESS);
-            memset(data, 0, drawCount == 4 ? 512 : 256);
+            memset(data, 0, drawCount == 4 || (restart && !smallPrimitive) ? 512 : 256);
             if (index) {
                 uint16_t* ix = (uint16_t*)((uint8_t*)data + meshIndexOffset);
                 ix[1] = 5;
@@ -785,6 +789,36 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                         other[6] = 5;
                     }
                 }
+                if (restart) {
+                    uint32_t marker = restartFan ? UINT32_MAX : UINT16_MAX;
+                    // Leading/repeated/trailing markers and a single-vertex
+                    // incomplete segment are legitimate assembly boundaries.
+                    uint32_t raw[14] = {marker, 3, 4, 5, 6, marker, 3, marker, marker, 7, 8, 9, 10, marker};
+                    if (restartFan) {
+                        raw[3] = 6;
+                        raw[4] = 5;
+                        raw[11] = 10;
+                        raw[12] = 9;
+                    }
+                    if (restartLine) {
+                        raw[0] = marker;
+                        raw[1] = 3;
+                        raw[2] = 4;
+                        raw[3] = marker;
+                        raw[4] = 5;
+                        raw[5] = 6;
+                        raw[6] = marker;
+                    }
+                    if (restartEmpty)
+                        for (unsigned j = 0; j < restartCount; j++)
+                            raw[j] = marker;
+                    for (unsigned j = 0; j < restartCount; j++) {
+                        if (restartFan)
+                            ((uint32_t*)((uint8_t*)data + meshIndexOffset))[1 + j] = raw[j];
+                        else
+                            ix[1 + j] = (uint16_t)raw[j];
+                    }
+                }
             } else
                 meshMaps[binding] = data;
         }
@@ -801,11 +835,24 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             const float linePixels[4][2] = {{4.5f, 8.5f}, {27.5f, 8.5f}, {4.5f, 23.5f}, {27.5f, 23.5f}};
             const float stripPixels[3][2] = {{8.5f, 8.5f}, {23.5f, 8.5f}, {23.5f, 23.5f}};
             const float pointPixels[4][2] = {{5.5f, 5.5f}, {26.5f, 5.5f}, {5.5f, 26.5f}, {26.5f, 26.5f}};
-            for (unsigned i = 0; i < (lineStrip ? 3u : 4u); i++) {
-                const float* xy = lineStrip ? stripPixels[i] : point ? pointPixels[i] : linePixels[i];
+            for (unsigned i = 0; i < (lineStrip && !restartLine ? 3u : 4u); i++) {
+                const float* xy = lineStrip && !restartLine ? stripPixels[i] : point ? pointPixels[i] : linePixels[i];
                 float pos[2] = {xy[0] / 16 - 1, xy[1] / 16 - 1};
                 memcpy((uint8_t*)meshMaps[0] + meshOffsets[0] + (2 + i) * 32 + 4, pos, 8);
             }
+        } else if (restart) {
+            // Two disjoint quads from the same vertex buffer. Native restart
+            // must prevent any triangle from bridging the central gap.
+            for (unsigned q = 0; q < 2; q++)
+                for (unsigned i = 0; i < 4; i++) {
+                    unsigned slot = 2 + q * 4 + i;
+                    float pos[2] = {quad[i][0] / 3 + (q ? .5f : -.5f), quad[i][1]};
+                    const float restartUV[2] = {q ? 1 : 0, q ? 1 : 0};
+                    const float restartColor[3] = {q ? 0 : .25f, q ? .75f : 0, .25f};
+                    memcpy((uint8_t*)meshMaps[0] + meshOffsets[0] + slot * 32 + 4, pos, 8);
+                    memcpy((uint8_t*)meshMaps[0] + meshOffsets[0] + slot * 32 + 16, restartUV, 8);
+                    memcpy((uint8_t*)meshMaps[2] + meshOffsets[2] + slot * 40 + 4, restartColor, 12);
+                }
         } else if (instanced) {
             // Per-vertex stream uses slots 2..5 (indexed) or 2..7
             // (non-indexed); instance records use slots 2..4.
@@ -869,6 +916,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                                   .topology = strip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
                                                               : fan ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN
                                                                     : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    asi.primitiveRestartEnable = restart ? VK_TRUE : VK_FALSE;
     if (smallPrimitive)
         asi.topology = point       ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
                        : lineStrip ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP
@@ -1156,12 +1204,14 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                 vkCmdBindVertexBuffers(cmd, 2, 1, &meshBuffers[2], &meshOffsets[2]);
                 vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
             }
-            vkCmdBindIndexBuffer(cmd, meshIndex, meshIndexOffset, VK_INDEX_TYPE_UINT16);
+            vkCmdBindIndexBuffer(cmd, meshIndex, meshIndexOffset,
+                                 restartFan ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
             vkCmdDrawIndexed(cmd,
-                             lineStrip ? 3
-                             : fan     ? 4
-                             : varying ? 6
-                                       : 3,
+                             restart     ? restartCount
+                             : lineStrip ? 3
+                             : fan       ? 4
+                             : varying   ? 6
+                                         : 3,
                              instanced ? 3 : 1, 1, -1, instanced ? 2 : 0);
             for (unsigned draw = 1; draw < drawCount; draw++) {
                 // Rebind both streams and their offsets. One variant reuses
@@ -1236,7 +1286,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     int allowed = 0, required = 0;
                     if (point)
                         allowed = required = (x == 5 || x == 26) && (y == 5 || y == 26);
-                    else if (lineList) {
+                    else if (lineList || restartLine) {
                         allowed = (y == 8 || y == 23) && x >= 4 && x <= 27;
                         required = (y == 8 || y == 23) && x >= 5 && x <= 26;
                     } else {
@@ -1249,7 +1299,28 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     } else
                         CHECK(!required);
                 }
-            CHECK(point ? actual == 4 : lineList ? actual >= 44 && actual <= 48 : actual >= 28 && actual <= 31);
+            CHECK(point                     ? actual == 4
+                  : lineList || restartLine ? actual >= 44 && actual <= 48
+                                            : actual >= 28 && actual <= 31);
+        } else if (restart) {
+            unsigned inside = 0, outside = 0;
+            for (unsigned y = 0; y < side; y++)
+                for (unsigned x = 0; x < side; x++) {
+                    uint32_t pixel = pixels[y * side + x];
+                    int q = y >= 4 && y < 28 && x >= 4 && x < 12 ? 0 : y >= 4 && y < 28 && x >= 20 && x < 28 ? 1 : -1;
+                    if (restartEmpty || q < 0) {
+                        CHECK(pixel == 0xffff0000u);
+                        outside++;
+                        continue;
+                    }
+                    float expected[4] = {(q ? 0 : .25f) * 255, (q ? .875f : 0) * 255, (q ? .5f : .25f) * 255, 255};
+                    for (unsigned ch = 0; ch < 4; ch++) {
+                        float err = (float)((pixel >> (ch * 8)) & 255) - expected[ch];
+                        CHECK(err >= -1.1f && err <= 1.1f);
+                    }
+                    inside++;
+                }
+            CHECK(restartEmpty ? inside == 0 && outside == 1024 : inside == 384 && outside == 640);
         } else if (instanced) {
             unsigned counts[3] = {0}, outside = 0;
             for (unsigned y = 0; y < side; y++)
@@ -1421,7 +1492,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
-    if (smallPrimitive)
+    if (restart)
+        line(restartEmpty  ? "PASS: native all-restart indexed strip, no vertex fetch and exact empty output"
+             : restartLine ? "PASS: native uint16 restart line strip, two disjoint scanlines"
+             : restartFan  ? "PASS: native uint32 restart triangle fan, disjoint quads and incomplete segment"
+                           : "PASS: native uint16 restart triangle strip, disjoint quads and incomplete segment");
+    else if (smallPrimitive)
         line(point      ? "PASS: native size-one point list, four exact point pixels"
              : lineList ? "PASS: native width-one line list, two exact interior scanlines"
                         : "PASS: native indexed width-one line strip, connected horizontal/vertical pixel oracle");

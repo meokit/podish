@@ -57,4 +57,24 @@ public sealed class DirectVulkanVertexRangeTests
         Assert.False(DirectVulkanVertexRange.InstanceRange(0, 2, true));
         Assert.True(DirectVulkanVertexRange.InstanceRange(0, 1, true));
     }
+
+    [Fact]
+    public void CoreRestartMarkersDoNotEnterSignedBaseVertexRange()
+    {
+        byte[] u16 = [255,255,3,0,4,0,255,255,255,255,5,0,255,255];
+        Assert.True(DirectVulkanVertexRange.TryIndexRange(u16, 0, 7, -1, 1023, 8, out uint first, out uint last, true));
+        Assert.Equal(2u, first); Assert.Equal(4u, last);
+        Assert.False(DirectVulkanVertexRange.TryIndexRange(u16, 0, 7, -1, 1023, 8, out _, out _));
+        byte[] u32 = new byte[16];
+        BinaryPrimitives.WriteUInt32LittleEndian(u32, uint.MaxValue);
+        BinaryPrimitives.WriteUInt32LittleEndian(u32.AsSpan(4), 5);
+        BinaryPrimitives.WriteUInt32LittleEndian(u32.AsSpan(8), 3);
+        BinaryPrimitives.WriteUInt32LittleEndian(u32.AsSpan(12), uint.MaxValue);
+        Assert.True(DirectVulkanVertexRange.TryIndexRange(u32, 1, 4, -1, 1023, 8, out first, out last, true));
+        Assert.Equal(2u, first); Assert.Equal(4u, last);
+        Assert.False(DirectVulkanVertexRange.TryIndexRange(u32, 1, 4, -1, 3, 8, out _, out _, true));
+        byte[] markers = [255,255,255,255];
+        Assert.True(DirectVulkanVertexRange.TryIndexRange(markers, 0, 2, int.MinValue, 1023, 8, out first, out last, true));
+        Assert.Equal(uint.MaxValue, first); Assert.Equal(0u, last);
+    }
 }

@@ -16,7 +16,12 @@ internal static class DirectVulkanPrimitives
             _ => false
         };
 
-    internal static bool ValidCount(uint topology, uint count) => topology switch
+    internal static bool RestartSupported(uint topology) => topology is LineStrip or TriangleStrip or TriangleFan;
+
+    // Indexed restart splits assembly at each marker. Empty and incomplete
+    // segments are legal native semantics and do not imply vertex fetches.
+    internal static bool ValidCount(uint topology, uint count, bool restart = false) =>
+        restart ? RestartSupported(topology) && count != 0 : topology switch
     {
         PointList => count >= 1,
         LineList => count >= 2 && count % 2 == 0,

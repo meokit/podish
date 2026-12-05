@@ -17,7 +17,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private readonly record struct BoundVertexBuffer(ulong Token, ulong Offset);
     private readonly record struct VertexFetch(ResourceRange Range, uint Stride, uint Extent);
     private readonly record struct IndexRead(ResourceRange Range, uint Type, uint Count, int VertexOffset,
-        uint VertexLimit, VertexFetch[] Fetches);
+        uint VertexLimit, VertexFetch[] Fetches, bool PrimitiveRestart);
 
     private sealed partial class Device
     {
@@ -163,7 +163,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!CanGraphicsRecord(d, c) || !c.InRenderScope || c.BoundPipeline == 0 ||
             indices > DirectVulkanPhysicalProfile.IndexElementsCap || c.IndexReads.Count >= MaxIndexedDraws ||
-            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !DirectVulkanPrimitives.ValidCount(pipeline.Topology, indices) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || pipeline.Vertex == null || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline))
+            !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !DirectVulkanPrimitives.ValidCount(pipeline.Topology, indices, pipeline.PrimitiveRestart) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || pipeline.Vertex == null || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline))
             return Poison(c);
         if (!RecordIndexedResources(d, c, pipeline, firstIndex, indices, vertexOffset, firstInstance, instances)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, int, uint, void>)d.DrawIndexed)
@@ -215,7 +215,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         c.ShaderReads.Add(index); c.Transfers.Add(new Transfer(index, null));
         if (!RecordGraphicsDescriptorReads(d, c, pipeline)) return false;
-        c.IndexReads.Add(new(index, c.IndexType, count, vertexOffset, limit, fetches));
+        c.IndexReads.Add(new(index, c.IndexType, count, vertexOffset, limit, fetches, pipeline.PrimitiveRestart));
         return true;
     }
 
@@ -241,7 +241,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 Span<byte> bytes = rental.AsSpan(cursor, (int)range.Length);
                 if (!TryCoherentSnapshot(d, task, range, bytes, out var map, out ulong delta) ||
                     !DirectVulkanVertexRange.TryIndexRange(bytes, index.Type, index.Count,
-                        index.VertexOffset, d.Profile.MaxDrawIndex, index.VertexLimit, out uint min, out uint max)) return false;
+                        index.VertexOffset, d.Profile.MaxDrawIndex, index.VertexLimit, out uint min, out uint max, index.PrimitiveRestart)) return false;
                 // Two draws can legitimately use the same or overlapping
                 // index data, possibly through different buffer handles.
                 // If the guest changes overlapping bytes during snapshots,
@@ -264,6 +264,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             for (int i = 0; i < indices.Count; i++)
             {
                 var snapshot = snapshots[i];
+                if (snapshot.Min == uint.MaxValue) continue; // all restart markers, no vertex fetch
                 foreach (var fetch in indices[i].Fetches)
                 {
                     var actual = new ResourceRange(fetch.Range.BufferToken, fetch.Range.MemoryToken,
