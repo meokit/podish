@@ -84,6 +84,9 @@ if [[ ${PODISH_VK_STOCK_COLOR_BUFFER:-0} == 1 ]]; then
 fi
 if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_STOCK_PRESENT -I"$repo/android/hwc")
+    if [[ ${PODISH_VK_STOCK_ACQUIRE_TIMEOUT:-0} == 1 ]]; then
+        extra+=(-DPODISH_VK_STOCK_ACQUIRE_TIMEOUT)
+    fi
     extra_sources+=("$repo/android/hwc/wayland.c")
     extra_libs+=("$root/system/lib64/liblog.so")
 fi

@@ -234,8 +234,15 @@ static int stock_native_gralloc(void* loader, VkDevice device, uint32_t family) 
             close(syncDevice);
             usleep(50000);
             CHECK(!__atomic_load_n(&early.done, __ATOMIC_ACQUIRE));
+#ifdef PODISH_VK_STOCK_ACQUIRE_TIMEOUT
+            // No replacement ever arrives while this acquire waits. The
+            // actual host retirement wait must return a bounded failure.
+            CHECK(!pthread_join(consumer_waiter, NULL) && early.result != VK_SUCCESS);
+            line("PASS: retained display consumer causes bounded acquire failure, not permanent wait");
+#else
             CHECK(!pthread_kill(consumer_waiter, SIGUSR1));
             CHECK(!pthread_join(consumer_waiter, NULL) && early.result != VK_SUCCESS);
+#endif
             early.fd = -1;
             early.done = 0;
             early.result = VK_ERROR_UNKNOWN;
