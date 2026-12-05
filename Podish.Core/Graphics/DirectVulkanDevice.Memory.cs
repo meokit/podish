@@ -10,10 +10,8 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int OutOfHostMemory = -1, OutOfDeviceMemory = -2, MemoryMapFailed = -5;
-    private const ulong MaxDeviceMemoryBytes = 64 * 1024 * 1024;
-    private const ulong MaxContainerMemoryBytes = 256 * 1024 * 1024;
     private const uint HostVisible = 2, HostCoherent = 4, LazyMemory = 0x10;
-    private ulong _liveMemoryBytes;
+    private readonly DirectVulkanMemoryBudget _memoryBudget = new();
 
     [StructLayout(LayoutKind.Explicit, Size = 24)]
     private struct MemoryRequirements
@@ -51,10 +49,11 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
 
-    private sealed class Allocation(ulong handle, ulong size, uint type, uint flags, ulong dedicatedToken = 0)
+    private sealed class Allocation(ulong handle, ulong size, uint type, uint flags, DirectVulkanMemoryBudget.DeviceAccount.Charge charge, ulong dedicatedToken = 0)
     {
         internal readonly ulong Handle = handle, Size = size, DedicatedToken = dedicatedToken;
         internal readonly uint Type = type, Flags = flags;
+        internal readonly DirectVulkanMemoryBudget.DeviceAccount.Charge Charge = charge;
         internal Mapping? Map;
         internal bool ImageOnly;
         internal bool Lazy => (Flags & LazyMemory) != 0;
@@ -87,7 +86,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal nint Queue;
         internal ulong QueueToken;
         internal uint QueueFamily, QueueFlags;
-        internal ulong MapAlignment, AtomSize, MemoryBytes;
+        internal ulong MapAlignment, AtomSize;
+        internal DirectVulkanMemoryBudget.DeviceAccount MemoryBudget = null!;
         internal ReadOnlySpan<DirectVulkanPhysicalProfile.MemoryType> MemoryTypes => Profile.MemoryTypes;
         internal readonly Dictionary<ulong, Allocation> Allocations = [];
         internal bool Lost, Pending;
@@ -221,7 +221,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int Allocate(Session s, Device d, FiberTask task, ulong info, ulong allocator, ulong output)
     {
-        if (allocator != 0 || d.Allocations.Count >= d.Profile.AllocationCount) return InitializationFailed;
+        if (allocator != 0) return InitializationFailed;
         Span<byte> bytes = stackalloc byte[32];
         Read(task, info, bytes);
         ulong size = U64(bytes, 16);
@@ -233,8 +233,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         // bound only to validated transient color attachments (never mapped).
         // Protected, device-coherent or unknown extension flags stay excluded.
         if (!SupportedMemoryType(properties.Flags)) return FeatureNotPresent;
-        if (size > d.Profile.AllocationBytes || size > properties.HeapSize ||
-            size > MaxDeviceMemoryBytes - d.MemoryBytes || size > MaxContainerMemoryBytes - _liveMemoryBytes)
+        if (size > d.Profile.AllocationBytes || size > properties.HeapSize)
             return OutOfDeviceMemory;
 
         Span<byte> dedicated = stackalloc byte[32], group = stackalloc byte[24];
@@ -243,36 +242,48 @@ internal sealed unsafe partial class DirectVulkanDevice
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token);
         var ci = new MemoryAllocateInfo { SType = 5, Size = size, TypeIndex = type };
+        int budget = ReserveMemory(d, type, size, DirectVulkanMemoryBudget.Kind.Guest, out var charge);
+        if (budget != Success) return budget;
         ulong handle = 0;
-        int rc;
-        fixed (byte* node = dedicated, g = group)
-        {
-            if (hasGroup) ci.Next = g;
-            if (dedicatedToken != 0) { PutPointer(dedicated, 8, ci.Next); ci.Next = node; }
-            rc = ((delegate* unmanaged<nint, MemoryAllocateInfo*, void*, ulong*, int>)d.AllocateMemory)
-                (d.Handle, &ci, null, &handle);
-        }
-        if (rc != Success) return rc;
-        if (handle == 0) return InitializationFailed;
-        Allocation? allocation = null;
+        bool saved = false, nativeAllocated = false;
         try
         {
-            allocation = new Allocation(handle, size, type, properties.Flags, dedicatedToken) { ImageOnly = imageOnly };
-            d.Allocations.Add(token, allocation);
-            d.MemoryBytes += size;
-            _liveMemoryBytes += size;
+            int rc;
+            fixed (byte* node = dedicated, g = group)
+            {
+                if (hasGroup) ci.Next = g;
+                if (dedicatedToken != 0) { PutPointer(dedicated, 8, ci.Next); ci.Next = node; }
+                rc = ((delegate* unmanaged<nint, MemoryAllocateInfo*, void*, ulong*, int>)d.AllocateMemory)
+                    (d.Handle, &ci, null, &handle);
+            }
+            if (rc != Success) return rc;
+            if (handle == 0) return InitializationFailed;
+            nativeAllocated = true;
+            d.Allocations.Add(token, new Allocation(handle, size, type, properties.Flags, charge, dedicatedToken) { ImageOnly = imageOnly });
             WriteToken(task, output, token);
+            saved = true;
+            return Success;
         }
-        catch
+        finally
         {
-            if (allocation != null && d.Allocations.ContainsKey(token))
-                ReleaseAllocation(d, token, allocation);
-            else
-                ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, handle, null);
-            throw;
+            if (!saved)
+            {
+                d.Allocations.Remove(token);
+                if (nativeAllocated)
+                    ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, handle, null);
+                charge.Dispose();
+            }
         }
-        return Success;
     }
+
+    private static int ReserveMemory(Device d, uint type, ulong size, DirectVulkanMemoryBudget.Kind kind,
+        out DirectVulkanMemoryBudget.DeviceAccount.Charge charge) =>
+        d.MemoryBudget.TryReserve(type, size, kind, out charge) switch
+        {
+            DirectVulkanMemoryBudget.Result.Success => Success,
+            DirectVulkanMemoryBudget.Result.ObjectQuota => -10, // VK_ERROR_TOO_MANY_OBJECTS
+            _ => OutOfDeviceMemory
+        };
 
     private static bool ValidateBufferBinding(Device d, ulong bufferToken, ulong memoryToken, ulong offset,
         out Buffer buffer, out Allocation memory)
@@ -335,8 +346,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         finally
         {
             ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, memory.Handle, null);
-            d.MemoryBytes -= memory.Size;
-            _liveMemoryBytes -= memory.Size;
+            memory.Charge.Dispose();
         }
     }
 

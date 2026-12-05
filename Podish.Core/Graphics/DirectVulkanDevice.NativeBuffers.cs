@@ -17,11 +17,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static ReadOnlySpan<byte> ExternalMemoryHostName => "VK_EXT_external_memory_host\0"u8;
 
     private sealed class ImportedImage(SharedGpuPrimeLease lease, ulong memory, ulong buffer, ulong renderMemory,
-        ulong renderSize, ulong copyPool, nint releaseCopy, nint acquireCopy, bool renderTarget)
+        DirectVulkanMemoryBudget.DeviceAccount.Charge importCharge, DirectVulkanMemoryBudget.DeviceAccount.Charge renderCharge,
+        ulong copyPool, nint releaseCopy, nint acquireCopy, bool renderTarget)
     {
         internal readonly SharedGpuPrimeLease Lease = lease;
         internal readonly ulong Memory = memory;
-        internal readonly ulong Buffer = buffer, RenderMemory = renderMemory, RenderSize = renderSize, CopyPool = copyPool;
+        internal readonly ulong Buffer = buffer, RenderMemory = renderMemory, CopyPool = copyPool;
+        internal readonly DirectVulkanMemoryBudget.DeviceAccount.Charge ImportCharge = importCharge, RenderCharge = renderCharge;
         internal readonly nint CopyCommand = releaseCopy, AcquireCopy = acquireCopy;
         internal readonly bool RenderTarget = renderTarget;
         internal bool EverReleased;
@@ -158,8 +160,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             metadata.Width != width || metadata.Height != height ||
             metadata.Format is not (Pgr1Layout.Rgba8888 or Pgr1Layout.Rgbx8888) ||
             Pgr1Layout.NormalizeFormat(U32(anb, 28)) != metadata.Format ||
-            U32(anb, 24) != metadata.PixelStride || metadata.Size > MaxDeviceMemoryBytes - d.MemoryBytes ||
-            metadata.Size > MaxContainerMemoryBytes - _liveMemoryBytes) return InvalidExternalHandle;
+            U32(anb, 24) != metadata.PixelStride || metadata.Size > d.Profile.AllocationBytes) return InvalidExternalHandle;
         uint size = metadata.Size, stride = metadata.Pitch;
         WriteToken(task, output, 0);
         ulong token = Token((uint)s.Token);
@@ -167,6 +168,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (lease == null) return InvalidExternalHandle;
         ulong buffer = 0, memory = 0, optimal = 0, optimalMemory = 0, optimalSize = 0, copyPool = 0;
         nint releaseCopy = 0, acquireCopy = 0;
+        DirectVulkanMemoryBudget.DeviceAccount.Charge? importCharge = null, renderCharge = null;
         bool saved = false;
         try
         {
@@ -198,12 +200,15 @@ internal sealed unsafe partial class DirectVulkanDevice
             Span<byte> import = stackalloc byte[32], allocation = stackalloc byte[32];
             InitHeader(import, 1000178000); Put32(import, 16, ForeignHostMemory); Put64(import, 24, (ulong)lease.Pointer);
             InitHeader(allocation, 5); Put64(allocation, 16, size); Put32(allocation, 24, type);
+            rc = ReserveMemory(d, type, size, DirectVulkanMemoryBudget.Kind.ImportedBacking, out importCharge);
+            if (rc != Success) return rc;
             fixed (byte* i = import, a = allocation)
             {
                 PutPointer(allocation, 8, i);
                 rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.AllocateMemory)(d.Handle, a, null, &memory);
             }
-            if (rc != Success || memory == 0) return rc == Success ? InitializationFailed : rc;
+            if (rc != Success) { memory = 0; return rc; }
+            if (memory == 0) return InitializationFailed;
             rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindMemory)(d.Handle, buffer, memory, 0);
             if (rc != Success) return rc;
 
@@ -220,17 +225,18 @@ internal sealed unsafe partial class DirectVulkanDevice
             req = default;
             ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)d.ImageRequirements)(d.Handle, optimal, &req);
             optimalSize = req.Size;
-            if (optimalSize == 0 || optimalSize > d.Profile.AllocationBytes || !IsPowerOfTwo(req.Alignment) ||
-                optimalSize > MaxDeviceMemoryBytes - d.MemoryBytes - size ||
-                optimalSize > MaxContainerMemoryBytes - _liveMemoryBytes - size) return OutOfDeviceMemory;
+            if (optimalSize == 0 || optimalSize > d.Profile.AllocationBytes || !IsPowerOfTwo(req.Alignment)) return OutOfDeviceMemory;
             type = 0;
             while (type < d.MemoryTypes.Length && ((req.TypeBits & (1u << (int)type)) == 0 ||
                 (d.MemoryTypes[(int)type].Flags & 1) == 0 || (d.MemoryTypes[(int)type].Flags & ~0xfu) != 0)) type++;
             if (type == d.MemoryTypes.Length || optimalSize > d.MemoryTypes[(int)type].HeapSize) return FeatureNotPresent;
             InitHeader(allocation, 5); Put64(allocation, 16, optimalSize); Put32(allocation, 24, type);
+            rc = ReserveMemory(d, type, optimalSize, DirectVulkanMemoryBudget.Kind.OptimalBacking, out renderCharge);
+            if (rc != Success) return rc;
             fixed (byte* p = allocation)
                 rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.AllocateMemory)(d.Handle, p, null, &optimalMemory);
-            if (rc != Success || optimalMemory == 0) return rc == Success ? InitializationFailed : rc;
+            if (rc != Success) { optimalMemory = 0; return rc; }
+            if (optimalMemory == 0) return InitializationFailed;
             rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindImage)(d.Handle, optimal, optimalMemory, 0);
             if (rc != Success) return rc;
             rc = RecordNativeCopies(d, optimal, buffer, width, height, stride, render, out copyPool, out releaseCopy, out acquireCopy);
@@ -238,11 +244,10 @@ internal sealed unsafe partial class DirectVulkanDevice
             req.TypeBits = 1u << (int)type;
             d.Images.Add(token, new Image(optimal, width, height, usage, 0, req, 1, Rgba8)
             {
-                Imported = new ImportedImage(lease, memory, buffer, optimalMemory, optimalSize,
+                Imported = new ImportedImage(lease, memory, buffer, optimalMemory, importCharge, renderCharge,
                     copyPool, releaseCopy, acquireCopy, render)
             });
             WriteToken(task, output, token);
-            d.MemoryBytes += size + optimalSize; _liveMemoryBytes += size + optimalSize;
             saved = true;
             return Success;
         }
@@ -256,6 +261,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (optimalMemory != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, optimalMemory, null);
                 if (buffer != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyBuffer)(d.Handle, buffer, null);
                 if (memory != 0) ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, memory, null);
+                renderCharge?.Dispose();
+                importCharge?.Dispose();
                 lease.Dispose();
             }
         }

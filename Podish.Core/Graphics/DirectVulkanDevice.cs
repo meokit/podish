@@ -564,7 +564,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 return FormatProperties(s, task, physical, (uint)f[2], f[3]);
             case DirectVulkanOperation.GetPhysicalDeviceImageFormatProperties:
                 return QueryImageFormat(s, task, physical, f);
-            case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties: Write(task, f[2], s.PhysicalProfiles[physical].NativeMemoryProperties); return Success;
+            case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties: WriteMemoryProperties(s, task, physical, f[2]); return Success;
             case DirectVulkanOperation.GetPhysicalDeviceQueueFamilyProperties: return Queues(s, task, physical, f[2], f[3]);
             case DirectVulkanOperation.CreateDevice:
                 return CreateLogicalDevice(s, task, physical, f[2], f[3], f[4]);
@@ -919,7 +919,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         if (destroy == 0) destroy = Proc(s.Instance, "vkDestroyDevice\0"u8);
         if (destroy == 0) return InitializationFailed;
         Device device;
-        try { device = new Device(handle, destroy) { Profile = s.PhysicalProfiles[physical], Extensions = enabled, RobustBufferAccess = robust, Storage16 = storage16,
+        try { device = new Device(handle, destroy) { Profile = s.PhysicalProfiles[physical], MemoryBudget = _memoryBudget.CreateDevice(s.PhysicalProfiles[physical]), Extensions = enabled, RobustBufferAccess = robust, Storage16 = storage16,
             ShaderTarget = DirectVulkanCapabilityPolicy.ShaderEnvironment(s.GuestApi, s.NativeApi, s.PhysicalProfiles[physical].NativeApi), DepthResolveCapability = depthResolveCapability, MultiviewCapability = multiview ? multiviewCapability : default }; }
         catch
         {

@@ -187,7 +187,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 return PropertiesPromoted(s, task, physical, f[2]);
             case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties2:
                 if (!PlainPromotedOutput(task, f[2], DirectVulkanStruct.PhysicalDeviceMemoryProperties2)) return InitializationFailed;
-                Write(task, GuestOffset(f[2], 16), s.PhysicalProfiles[physical].NativeMemoryProperties);
+                WriteMemoryProperties(s, task, physical, GuestOffset(f[2], 16));
                 return Success;
             case DirectVulkanOperation.GetPhysicalDeviceFormatProperties2:
                 if (!PlainPromotedOutput(task, f[3], DirectVulkanStruct.FormatProperties2)) return InitializationFailed;

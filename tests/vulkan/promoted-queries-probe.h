@@ -123,7 +123,8 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     CHECK(coreMemory.memoryTypeCount == memory.memoryProperties.memoryTypeCount &&
           coreMemory.memoryHeapCount == memory.memoryProperties.memoryHeapCount);
     for (unsigned i = 0; i < coreMemory.memoryHeapCount; i++)
-        CHECK(coreMemory.memoryHeaps[i].size == memory.memoryProperties.memoryHeaps[i].size);
+        CHECK(coreMemory.memoryHeaps[i].size == memory.memoryProperties.memoryHeaps[i].size &&
+              coreMemory.memoryHeaps[i].size <= 64u * 1024u * 1024u);
     line("PASS: consistent physical capability profile across standard and Properties2 / MemoryProperties2 queries");
     uint32_t count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties2KHR(physical, &count, NULL);

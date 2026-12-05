@@ -147,3 +147,37 @@ semantics and other limits remain explicitly unverified in the matrix.
 Memory heap size is a measured physical property, not a reservation
 or a promise of available memory. Device/container budget accounting
 is separate from the physical snapshot.
+
+### Implemented second slice: native allocation ledger
+
+The memory ledger is independent of the physical profile. Existing
+64 MiB per-device and 256 MiB per-container byte budgets remain. Every
+successful native VkDeviceMemory (ordinary guest, PGR1 imported backing,
+or private optimal render backing) consumes a reservation. Native
+count includes the internal objects (up to 16 per device, corresponding
+to the existing eight imported image slots); device native count is
+clipped to the actual host maxMemoryAllocationCount. A separate
+1024-object container allocation budget bounds metadata even when
+many devices allocate tiny resources. Guest allocation count still
+uses the advertised 64 maximum. Per-device heap totals are bounded by
+actual native heap size; native allocation errors remain authoritative
+when other devices or the host consume physical memory.
+
+The exact reservation precedes each native allocation, rolls back on
+failed native create/bind/guest output publication, and is released
+only after the associated native allocation is actually freed.
+Pending/quarantined work keeps its charges; no change to the PGR1
+exclusive import and write/consumer epoch lifetimes. The native import
+and private optimal allocations have independent charges, so a failure
+after the first import rolls back both the native object and lease.
+No raw host heap or pointer is virtualized. Guest memory properties
+report each heap's accessible size clipped to the device byte budget,
+not a promise that each heap can simultaneously use that full amount.
+
+This is allocation-object accounting; non-memory object quotas
+(buffers/images/pools/commands/descriptor objects) retain their
+existing limits and will be audited separately before increasing
+cardinality. Unit tests cover device/physical heap/container quotas,
+native vs guest object cardinality, internal charges and repeated
+cleanup. Real Native token, SMP HAL, and PGR1 three-frame presentation
+exercise native allocations, cleanup and the existing retirement path.
