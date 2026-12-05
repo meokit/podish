@@ -50,6 +50,18 @@ public sealed class DirectVulkanPushCoverageTests
     }
 
     [Fact]
+    public void MatrixPushRequiresEveryWordAtNonzeroOffset()
+    {
+        DirectVulkanPushState state = default;
+        DirectVulkanPushCoverage required = new(0xffff0, 0xf00000, 0);
+        state.Record(5, 1, 0xff0);
+        state.Record(5, 16, 0xf00000);
+        Assert.False(state.Ready(5, required));
+        state.Record(5, 1, 0xff000);
+        Assert.True(state.Ready(5, required));
+    }
+
+    [Fact]
     public void StageValidityIsIncrementalAndLayoutLocalized()
     {
         DirectVulkanPushState state = default;

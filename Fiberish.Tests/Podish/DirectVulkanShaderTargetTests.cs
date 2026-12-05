@@ -10,6 +10,60 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsFullMat4ExtentAndRejectsOtherLayoutProfiles()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("VertexMatrixShaderFixtures")!);
+        var shaders = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match m in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(m.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(w => Convert.ToUInt32(w.Groups[1].Value, 16)).ToArray();
+            string name = m.Groups[1].Value;
+            var rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (name.Contains("row_major"))
+            {
+                Assert.Equal(-8, rc); // valid SPIR-V, unsupported reviewed resource layout
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            shaders.Add(name, shader!);
+            if (name == "vertex_matrix_uniform_vert")
+            {
+                // Change only MatrixStride in the independent fixture to
+                // another legal std140 stride; official validation succeeds
+                // but the reviewed mat4 profile must reject it.
+                var wideStride = words.ToArray();
+                bool found = false;
+                for (int i = 5; i < wideStride.Length;)
+                {
+                    int length = (int)(wideStride[i] >> 16);
+                    if ((wideStride[i] & 0xffff) == 72 && length == 5 && wideStride[i+3] == 7)
+                    {
+                        Assert.Equal(16u, wideStride[i+4]);
+                        wideStride[i+4] = 32;
+                        found = true;
+                    }
+                    i += length;
+                }
+                Assert.True(found);
+                Assert.Equal(-8, validator.Check(MemoryMarshal.AsBytes(wideStride.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out _));
+            }
+        }
+        var uniform = Assert.Single(shaders["vertex_matrix_uniform_vert"].Uniforms);
+        Assert.Equal(64u, uniform.MinimumBytes);
+        Assert.Equal(1u, uniform.Stages);
+        Assert.False(uniform.RobustEligible); // no shortened descriptor for a whole matrix load
+        Assert.Equal(80u, shaders["vertex_matrix_push_vert"].PushBytes);
+        Assert.Equal(0xffff0u, shaders["vertex_matrix_push_vert"].PushMask);
+        Assert.Equal(0xf00000u, shaders["vertex_matrix_push_frag"].PushMask);
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsNonzeroPushOffsetsAndStaticWords()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

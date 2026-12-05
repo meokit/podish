@@ -21,6 +21,7 @@
 #include "shaders/sample-texture-spirv.h"
 #include "shaders/triangle-spirv.h"
 #include "shaders/varying-mesh-spirv.h"
+#include "shaders/vertex-matrix-spirv.h"
 #include "shaders/vertex-push-spirv.h"
 #include "shaders/vertex-uniform-spirv.h"
 #include <string.h>
@@ -96,10 +97,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const unsigned compressedCount = sizeof(compressedFixtures) / sizeof(compressedFixtures[0]);
     const unsigned vertexResourceBase = 47 + 2 * compressedCount;
     const int uniformShared = viewportMode == vertexResourceBase;
-    const int vertexUniform = uniformShared || viewportMode == vertexResourceBase + 1;
+    const int matrixUniform = viewportMode == vertexResourceBase + 4;
+    const int matrixPush = viewportMode == vertexResourceBase + 5;
+    const int matrixTransformMode = matrixUniform || matrixPush;
+    const int vertexUniform = uniformShared || viewportMode == vertexResourceBase + 1 || matrixUniform;
     const int pushOverlap = viewportMode == vertexResourceBase + 3;
-    const int vertexPush = viewportMode == vertexResourceBase + 2 || pushOverlap;
+    const int vertexPush = viewportMode == vertexResourceBase + 2 || pushOverlap || matrixPush;
     const int vertexResources = vertexUniform || vertexPush;
+    // Column-major matrix: rotate 90 degrees, scale by .5, translate.
+    const float matrixTransform[16] = {0, -.5f, 0, 0, .5f, 0, 0, 0, 0, 0, 1, 0, .25f, -.125f, 0, 1};
+    const unsigned vertexBytes = matrixUniform ? 64 : 16;
     const int compressedTexture = viewportMode >= 47 && viewportMode - 47 < 2 * compressedCount;
     const int linearCompressed = compressedTexture && viewportMode - 47 >= compressedCount;
     const CompressedFixture* compressed =
@@ -782,7 +789,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             vkGetPhysicalDeviceProperties(physical, &pp);
             VkDeviceSize alignment = pp.limits.minUniformBufferOffsetAlignment;
             CHECK(alignment && alignment <= 65536);
-            fragmentOffset = uniformShared ? 16 : alignment < 16 ? 16 : alignment;
+            fragmentOffset = uniformShared ? 16 : alignment < vertexBytes ? vertexBytes : alignment;
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                      .size = fragmentOffset + 16,
                                      .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
@@ -801,7 +808,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             void* mapped;
             CHECK(vkMapMemory(device, uniformMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
             const float transform[4] = {.5f, .5f, .25f, -.125f}, tint[4] = {.5f, .75f, 1, .625f};
-            memcpy(mapped, transform, 16);
+            memcpy(mapped, matrixUniform ? matrixTransform : transform, vertexBytes);
             memcpy((uint8_t*)mapped + fragmentOffset, tint, 16);
             if (!(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
                 VkMappedMemoryRange r = {
@@ -862,7 +869,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                            .descriptorType = bindings[1].descriptorType,
                                            .pImageInfo = &images[1]}};
         unsigned writeCount = separate ? 2 : 1;
-        VkDescriptorBufferInfo uniforms[2] = {{uniformBuffer, 0, uniformShared ? 32u : 16u},
+        VkDescriptorBufferInfo uniforms[2] = {{uniformBuffer, 0, uniformShared ? 32u : vertexBytes},
                                               {uniformBuffer, fragmentOffset, 16}};
         if (vertexUniform) {
             writes[writeCount++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -941,8 +948,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         lci.pPushConstantRanges = &pushRange;
     }
     VkPushConstantRange vertexPushRanges[2] = {
-        {VK_SHADER_STAGE_VERTEX_BIT, 0, 16},
-        {VK_SHADER_STAGE_FRAGMENT_BIT, pushOverlap ? 0u : 32u, pushOverlap ? 32u : 16u}};
+        {VK_SHADER_STAGE_VERTEX_BIT, matrixPush ? 16u : 0u, matrixPush ? 64u : 16u},
+        {VK_SHADER_STAGE_FRAGMENT_BIT,
+         matrixPush    ? 80u
+         : pushOverlap ? 0u
+                       : 32u,
+         pushOverlap ? 32u : 16u}};
     if (vertexPush) {
         lci.pushConstantRangeCount = 2;
         lci.pPushConstantRanges = vertexPushRanges;
@@ -1268,13 +1279,22 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.codeSize = decoratedProducer ? sizeof(interpolation_decorated_vert) : sizeof(interpolation_plain_vert);
     }
     if (vertexUniform) {
-        sm.codeSize = sizeof(vertex_uniform_vert);
-        sm.pCode = vertex_uniform_vert;
+        sm.codeSize = matrixUniform ? sizeof(vertex_matrix_uniform_vert) : sizeof(vertex_uniform_vert);
+        sm.pCode = matrixUniform ? vertex_matrix_uniform_vert : vertex_uniform_vert;
     }
     if (vertexPush) {
-        sm.codeSize = sizeof(vertex_push_vert);
-        sm.pCode = vertex_push_vert;
+        sm.codeSize = matrixPush ? sizeof(vertex_matrix_push_vert) : sizeof(vertex_push_vert);
+        sm.pCode = matrixPush ? vertex_matrix_push_vert : vertex_push_vert;
     }
+#ifdef PODISH_VK_DIRECT_PROMOTED
+    if (matrixUniform) {
+        VkShaderModuleCreateInfo unsupported = sm;
+        unsupported.pCode = vertex_matrix_row_major_vert;
+        unsupported.codeSize = sizeof(vertex_matrix_row_major_vert);
+        VkShaderModule rejected = VK_NULL_HANDLE;
+        CHECK(vkCreateShaderModule(device, &unsupported, NULL, &rejected) != VK_SUCCESS && !rejected);
+    }
+#endif
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.codeSize = relaxed ? sizeof(relaxed_frag) : sizeof(triangle_frag);
     sm.pCode = relaxed ? relaxed_frag : triangle_frag;
@@ -1337,8 +1357,12 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = uniformShared ? vertex_uniform_shared_frag : vertex_uniform_separate_frag;
     }
     if (vertexPush) {
-        sm.codeSize = pushOverlap ? sizeof(vertex_push_overlap_frag) : sizeof(vertex_push_distinct_frag);
-        sm.pCode = pushOverlap ? vertex_push_overlap_frag : vertex_push_distinct_frag;
+        sm.codeSize = matrixPush    ? sizeof(vertex_matrix_push_frag)
+                      : pushOverlap ? sizeof(vertex_push_overlap_frag)
+                                    : sizeof(vertex_push_distinct_frag);
+        sm.pCode = matrixPush    ? vertex_matrix_push_frag
+                   : pushOverlap ? vertex_push_overlap_frag
+                                 : vertex_push_distinct_frag;
     }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
@@ -1567,9 +1591,15 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             const float transform[4] = {.5f, .5f, .25f, -.125f}, tint[4] = {.5f, .75f, 1, .625f};
             uint32_t stages = VK_SHADER_STAGE_VERTEX_BIT | (pushOverlap ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);
             // Independent partial writes, then separately initialized nonoverlapping fragment words.
-            vkCmdPushConstants(cmd, layout, stages, 0, 8, transform);
-            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, pushOverlap ? 16 : 32, 16, tint);
-            vkCmdPushConstants(cmd, layout, stages, 8, 8, transform + 2);
+            if (matrixPush) {
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 16, 32, matrixTransform);
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 80, 16, tint);
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 48, 32, matrixTransform + 8);
+            } else {
+                vkCmdPushConstants(cmd, layout, stages, 0, 8, transform);
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, pushOverlap ? 16 : 32, 16, tint);
+                vkCmdPushConstants(cmd, layout, stages, 8, 8, transform + 2);
+            }
         }
         if (meshIndexed) {
             // Partial binding calls at nonzero firstBinding; both required
@@ -1765,9 +1795,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                         continue;
                     }
                     inside++;
-                    unsigned quadrant = (y >= 14 ? 2 : 0) + (x < 20 ? 1 : 0);
+                    float sx = ((float)x + .5f - 14) / 12, sy = ((float)y + .5f - 8) / 12;
+                    float fx = matrixTransformMode ? 1 - sy : sx, fy = matrixTransformMode ? sx : sy;
+                    unsigned quadrant = (fy >= .5f ? 2 : 0) + (fx < .5f ? 1 : 0);
                     counts[quadrant]++;
-                    float fx = ((float)x + .5f - 14) / 12, fy = ((float)y + .5f - 8) / 12;
                     float expected[4] = {(texels[quadrant] & 255) * (.25f + .5f * fx) * .5f,
                                          ((texels[quadrant] >> 8) & 255) * (.25f + .5f * fy) * .75f,
                                          ((texels[quadrant] >> 16) & 255) * .375f, 255 * .625f};
@@ -2012,6 +2043,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
              : sharedIndices
                  ? "PASS: two native indexed draws, shared coherent indices and independent rebound streams"
                  : "PASS: two native indexed draws, distinct index ranges/base and independent rebound streams");
+    else if (matrixTransformMode)
+        line(matrixPush ? "PASS: native column-major mat4 vertex push at offset16, rotated UV/color mesh and 144 pixels"
+                        : "PASS: native column-major mat4 vertex UBO, rotated UV/color mesh and 144 pixels");
     else if (vertexPush)
         line(pushOverlap
                  ? "PASS: overlapping vertex/fragment push ranges, staged writes, texture and transformed 144 pixels"

@@ -279,6 +279,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly HashSet<(uint Type, uint Member)> _nonWritableMembers = [];
         private readonly Dictionary<uint, uint> _descriptorSets = [], _bindings = [];
         private readonly Dictionary<(uint Type, uint Member), uint> _offsets = [];
+        private readonly Dictionary<(uint Type, uint Member), uint> _matrixStrides = [];
+        private readonly HashSet<(uint Type, uint Member)> _columnMajor = [];
         private readonly Dictionary<uint, (uint Root, uint Element, uint Block, uint Member, bool Writable, uint MemberType)> _resourcePointers = [];
         private readonly Dictionary<(uint Root, uint Element, uint Member), uint> _resourceAccesses = [];
         private readonly Dictionary<uint, uint> _imageLoads = [];
@@ -436,7 +438,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
                     if ((push ? _model is not (Vertex or Fragment or Compute) : writable ? _model != Compute : _model is not (Vertex or Fragment or Compute)) ||
                         block.Kind != Op.TypeStruct || member >= block.Members!.Length ||
-                        MemberBytes(block.Members[member], writable, push) == 0 ||
+                        MemberBytes(blockId, member, block.Members[member], writable, push) == 0 ||
                         _types[typeId].B != _variables[id].Storage ||
                         _types[typeId].A != block.Members[member]) return false;
                     chain = (id, element, blockId, member, writable, block.Members[member]);
@@ -711,6 +713,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     {
                         case BuiltIn: return _memberBuiltIns.TryAdd((w[1], w[2]), w[4]);
                         case 35: return _offsets.TryAdd((w[1], w[2]), w[4]); // Offset
+                        case 5: return _columnMajor.Add((w[1], w[2])); // ColMajor
+                        case 7: return _matrixStrides.TryAdd((w[1], w[2]), w[4]); // MatrixStride
                         case 24: return _nonWritableMembers.Add((w[1], w[2])); // NonWritable
                         case 0: case 18: return true;
                         default: return false;
@@ -750,14 +754,21 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private bool Vector4_32(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 4 &&
             (Float32(_types[id].A) || Int32(_types[id].A));
         private bool Float4(uint id) => _types[id].Kind == Op.TypeVector && _types[id].B == 4 && Float32(_types[id].A);
+        private bool Mat4(uint id) => _types[id].Kind == Op.TypeMatrix && _types[id].B == 4 && Float4(_types[id].A);
         private bool Int32(uint id) => _types[id].Kind == Op.TypeInt && _types[id].A == 32;
         private bool Scalar16(uint id) => _types[id].Kind is Op.TypeInt or Op.TypeFloat && _types[id].A == 16;
 
         // Only flat, statically addressed members. Official SPIRV-Tools
         // validates layout and capability restrictions, including no 16-bit
         // arithmetic with only StorageBuffer16BitAccess enabled.
-        private uint MemberBytes(uint id, bool writable, bool push)
+        private uint MemberBytes(uint block, uint member, uint id, bool writable, bool push)
         {
+            // Read-only vertex mat4, explicit static column-major 16-byte
+            // strides. The resource pointer may load only the entire member.
+            var key = (block, member);
+            if (_columnMajor.Contains(key) || _matrixStrides.ContainsKey(key))
+                return !writable && _model == Vertex && Mat4(id) &&
+                    _columnMajor.Contains(key) && _matrixStrides.GetValueOrDefault(key) == 16 ? 64u : 0u;
             if (writable || push ? Vector4_32(id) : Float4(id)) return 16;
             var t = _types[id];
             if (relaxedLayout)
@@ -776,7 +787,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (length == 0 || length > limit || offset > limit - length) return false;
             var type = _types[memberType];
             bool narrow = Scalar16(memberType) || type.Kind == Op.TypeVector && Scalar16(type.A);
-            uint alignment = narrow ? 2u : relaxedLayout ? 4u : 16u;
+            uint alignment = Mat4(memberType) ? 16u : narrow ? 2u : relaxedLayout ? 4u : 16u;
             // Full block layout rules (including vector straddling) were
             // checked by the official validator before this byte reflection.
             return (offset & (alignment - 1)) == 0;
@@ -892,6 +903,17 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     (multiview && target.Value == ViewIndex || deviceGroup && target.Value == DeviceIndex)) continue;
                 return null;
             }
+            // A matrix layout decoration is only accepted for an actual
+            // Block struct's reviewed mat4 member; no row-major, larger
+            // stride, nested matrices, or unrelated decorated pointers.
+            if (_columnMajor.Count != _matrixStrides.Count) return null;
+            foreach (var key in _columnMajor)
+                if (_model != Vertex || !_blocks.Contains(key.Type) ||
+                    _types[key.Type].Kind != Op.TypeStruct ||
+                    key.Member >= _types[key.Type].Members!.Length ||
+                    !Mat4(_types[key.Type].Members![key.Member]) ||
+                    _matrixStrides.GetValueOrDefault(key) != 16) return null;
+
             // Bound even unused aggregate types; no arbitrarily-sized private or
             // local arrays can reach the driver compiler. Total declared storage
             // is a conservative scalar-byte estimate, not a GPU allocation ABI.
@@ -938,7 +960,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         !_blocks.Contains(pointer.A) || block.Members!.Length is < 1 or > 8) return null;
                     for (uint member = 0; member < block.Members.Length; member++)
                     {
-                        uint length = MemberBytes(block.Members[member], false, true);
+                        uint length = MemberBytes(pointer.A, member, block.Members[member], false, true);
                         if (!_offsets.TryGetValue((pointer.A, member), out uint offset) ||
                             !MemberOffset(block.Members[member], offset, length, 128)) return null;
                         pushBytes = Math.Max(pushBytes, offset + length);
@@ -973,7 +995,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     var offsets = new uint[block.Members.Length];
                     for (uint member = 0; member < block.Members.Length; member++)
                     {
-                        uint length = MemberBytes(block.Members[member], writable, false);
+                        uint length = MemberBytes(blockId, member, block.Members[member], writable, false);
                         if (!_offsets.TryGetValue((blockId, member), out uint offset) ||
                             !MemberOffset(block.Members[member], offset, length, 256)) return null;
                         lengths[member] = length; offsets[member] = offset;

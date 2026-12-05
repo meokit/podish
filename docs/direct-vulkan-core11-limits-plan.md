@@ -1508,3 +1508,29 @@ exercise per-stage coverage, range bounds, incremental validity and
 layout identity, plus actual shader reflection for nonzero offsets.
 Token, Android stock SMP and four 1.1-ceiling HAL lifetimes pass,
 including the old fragment and compute push paths.
+
+### Static column-major mat4 vertex transforms
+
+The reviewed shader profile now accepts whole, statically addressed
+float32 mat4 loads from read-only vertex uniform blocks and push constants.
+The official SPIR-V validator still validates every module before the
+profile check. The latter requires a column-major member with stride 16,
+16-byte-aligned offset and full 64-byte extent; uniform requirements
+retain that extent (no shortened robust descriptor) and push requirements
+include all sixteen words. No matrix arithmetic or guest addresses are
+interpreted by the host bridge: the original matrix-times-vector shader
+executes on the native driver. Row-major, other matrix strides/shapes and
+partial or dynamically indexed matrix resource access are not supported.
+
+A nonidentity rotation, scale and translation transforms the actual
+indexed UV/color mesh while sampling a fragment texture and tint.
+One draw uses the 64-byte vertex UBO and independent fragment UBO;
+another uses a mat4 push member at offset 16, initialized in two parts
+around the fragment tint update at offset 80. Each verifies the rotated
+texture quadrants, interpolated vertex colors and 144 foreground versus
+880 background pixels. Token, stock Android SMP and four concurrent
+1.1-ceiling HAL lifetimes pass both draws. Targeted reflection checks the
+full extent and rejects legal but unsupported row-major and wide-stride
+modules; push coverage verifies missing matrix words cannot satisfy the
+draw. Existing limits, capability exposure and shared backing ABI remain
+unchanged.
