@@ -440,3 +440,11 @@ positions, 288 covered pixels and 736 untouched blue pixels; one
 uses a combined sampler and one separate bindings. Linear filtering,
 mip/layer subresources, depth sampling, imported PGR1 and other
 formats are not part of this first slice.
+
+The second sampler slice allows normalized noncomparison min/mag
+linear filters only when the actual optimal RGBA8 format advertises
+SAMPLED_IMAGE_FILTER_LINEAR. The public format query exposes that
+native intersection. The same four-texel image is sampled with
+linear filtering and every covered pixel is compared against
+the clamp-to-edge bilinear reference (UNORM rounding tolerance);
+over 100 covered pixels must differ from every input texel.

@@ -9,6 +9,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                       VkBuffer readback, VkDeviceMemory memory, VkMemoryPropertyFlags flags, unsigned viewportMode,
                       unsigned side) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
+    LOAD(vkGetPhysicalDeviceFormatProperties);
     LOAD(vkCreateImage);
     LOAD(vkDestroyImage);
     LOAD(vkGetImageMemoryRequirements);
@@ -65,8 +66,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     CHECK(side == 32 || (side == 2048 && viewportMode == 0));
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
-    const int sampled = viewportMode == 6 || viewportMode == 7;
+    const int sampled = viewportMode == 6 || viewportMode == 7 || viewportMode == 8;
     const int separate = viewportMode == 7;
+    const int linear = viewportMode == 8;
     const int negativeViewport = viewportMode == 1 || viewportMode == 2;
     VkImageLayout depthLayout = viewportMode == 3 ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
                                                   : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
@@ -203,6 +205,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkSampler sampler = VK_NULL_HANDLE;
     const uint32_t texels[4] = {0xff0000ff, 0xff00ff00, 0xff00ffff, 0xffff00ff};
     if (sampled) {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+        CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+        if (linear)
+            CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         VkImageCreateInfo ti = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                 .imageType = VK_IMAGE_TYPE_2D,
                                 .format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -284,8 +291,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkFreeMemory(device, uploadMemory, NULL);
 
         VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-                                   .magFilter = VK_FILTER_NEAREST,
-                                   .minFilter = VK_FILTER_NEAREST,
+                                   .magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+                                   .minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
                                    .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
                                    .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                    .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -606,16 +613,36 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         unsigned red = 0, topRed = 0;
         const uint32_t* pixels = map;
         if (sampled) {
-            unsigned counts[4] = {0};
+            unsigned counts[4] = {0}, interpolated = 0;
             for (unsigned i = 0; i < side * side; ++i) {
                 if (pixels[i] == 0xffff0000u)
                     continue;
                 unsigned quadrant = (i / side >= side / 2 ? 2 : 0) + (i % side >= side / 2 ? 1 : 0);
-                CHECK(pixels[i] == texels[quadrant]);
+                if (linear) {
+                    float x = ((float)(i % side) + 0.5f) * 2.0f / side - 0.5f;
+                    float y = ((float)(i / side) + 0.5f) * 2.0f / side - 0.5f;
+                    x = x < 0 ? 0 : x > 1 ? 1 : x;
+                    y = y < 0 ? 0 : y > 1 ? 1 : y;
+                    float weight[4] = {(1 - x) * (1 - y), x * (1 - y), (1 - x) * y, x * y};
+                    int exact = 0;
+                    for (unsigned k = 0; k < 4; ++k)
+                        exact |= pixels[i] == texels[k];
+                    interpolated += !exact;
+                    for (unsigned channel = 0; channel < 4; ++channel) {
+                        float value = 0;
+                        for (unsigned k = 0; k < 4; ++k)
+                            value += weight[k] * ((texels[k] >> (8 * channel)) & 255);
+                        float error = (float)((pixels[i] >> (8 * channel)) & 255) - value;
+                        CHECK(error >= -1.1f && error <= 1.1f);
+                    }
+                } else
+                    CHECK(pixels[i] == texels[quadrant]);
                 counts[quadrant]++;
                 red++;
             }
             CHECK(red == 288 && counts[0] && counts[1] && counts[2] && counts[3] && pixels[0] == 0xffff0000u);
+            if (linear)
+                CHECK(interpolated > 100);
         } else {
             for (unsigned i = 0; i < side * side; ++i) {
                 CHECK(pixels[i] == 0xff0000ffu || pixels[i] == 0xffff0000u);
@@ -671,6 +698,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (viewportMode == 4)
         line("PASS: maintenance2 native writable depth / read-only stencil, second depth test rejected all pixels "
              "(288+0 red)");
+    else if (linear)
+        line("PASS: native RGBA8 linear filtering, 288 bilinear sampled pixels including >100 interpolated colors");
     else if (sampled)
         line(separate ? "PASS: native separate 2D sampled image/sampler, uploaded four texels, 288 sampled pixels all "
                         "quadrants"

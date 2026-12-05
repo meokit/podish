@@ -89,7 +89,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (s.FormatProperties != 0 && format == Rgba8)
         {
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
-            uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xcd81u, buffer = U32(p, 8) & 0x18u;
+            uint linear = U32(p, 0) & 0xcc00u, optimal = U32(p, 4) & 0xdd81u, buffer = U32(p, 8) & 0x18u;
             p.Clear(); Put32(p, 0, linear); Put32(p, 4, optimal); Put32(p, 8, buffer);
         }
         else if (s.FormatProperties != 0 && format == DepthStencil)

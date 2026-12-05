@@ -621,7 +621,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (!TryBoundDescriptor(d, c, pipeline, false, samplerAddress, 1, 0, out var samplerRef)) return false;
                 samplerToken = samplerRef.A;
             }
-            if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var sampler) || !sampler.SampleNearest ||
+            if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var sampler) || !sampler.SampleAllowed ||
+                sampler.SampleLinear && (d.OptimalFormatFeatures & 0x1000u) == 0 ||
                 !GetGraphics(d, imageRef.A, GraphicsKind.View, out var view) || view.ViewType != 1 ||
                 (view.ViewUsage & SampledImage) == 0 || !d.Images.TryGetValue(view.ParentA, out var image) ||
                 image.MemoryToken == 0 || image.Imported != null || image.Format != Rgba8 || image.Tiling != 0 ||
