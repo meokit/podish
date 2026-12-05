@@ -997,6 +997,23 @@ internal sealed class OwnerPageSlots
         Func<ResidentPageRecord, bool>? predicate = null)
     {
         if (startPageIndex >= endPageIndex) return 0;
+        if (endPageIndex - startPageIndex == 1)
+        {
+            ResidentPageRecord page;
+            lock (_lock)
+            {
+                if (!_pages.TryGetValue(startPageIndex, out page) ||
+                    (predicate != null && !predicate(page)))
+                    return 0;
+
+                RemovePageLocked(startPageIndex, out _);
+            }
+
+            ApplyPageCountDelta(-1);
+            ReleasePageOwnership(startPageIndex, page, true);
+            return 1;
+        }
+
         List<(uint PageIndex, ResidentPageRecord Page)>? toRelease = null;
         var pageCountDelta = 0;
         lock (_lock)

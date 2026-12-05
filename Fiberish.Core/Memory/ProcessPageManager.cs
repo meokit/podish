@@ -58,6 +58,8 @@ public sealed class ProcessPageManager
 
     public int Count => _pages.Count;
 
+    internal void EnsureCapacity(int count) => _pages.EnsureCapacity(count);
+
 #if FIBER_AARCH64_SMP
     internal void EnsureCapacityForFreshBinding() => _pages.EnsureCapacity(checked(_pages.Count + 1));
 

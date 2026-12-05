@@ -11,6 +11,31 @@ namespace Fiberish.Tests.Syscalls;
 
 public class PathWalkSyscallTests
 {
+    [Fact]
+    public void PublicNameDataMutators_UpdateTheSameObjectAcrossSymlinks()
+    {
+        var (root, mount) = CreateOverlayRootWithFileAndSymlinks();
+        using var env = new TestEnv((root, mount));
+        var walker = env.SyscallManager.PathWalker;
+        var state = new NameData(new PathLocation(root, mount));
+        var alias = state;
+        var bytes = "/indirect"u8.ToArray();
+
+        Assert.True(walker.PathInit(state, bytes, bytes.Length));
+        Assert.True(walker.LinkPathWalk(state));
+        Assert.False(alias.HasError);
+        Assert.Equal(2, alias.TotalLinkCount);
+        Assert.Equal(0, alias.Depth);
+        Assert.Equal("file", alias.Dentry!.Name);
+        Assert.Equal("file", alias.LastName!.Value);
+
+        alias.Reset();
+        Assert.Equal(LastType.None, state.LastType);
+        Assert.Equal(0, state.TotalLinkCount);
+        Assert.False(walker.PathInit(state, Array.Empty<byte>(), 0));
+        Assert.Equal(-(int)Errno.ENOENT, alias.ErrorCode);
+    }
+
     [Theory]
     [InlineData("/link")]
     [InlineData("/indirect")]

@@ -457,7 +457,7 @@ public partial class SyscallManager
 
         var lookupFlags = noFollow ? LookupFlags.None : LookupFlags.FollowSymlink;
         var lookupData =
-            sm.PathWalker.PathWalkWithData(pathBytes, pathLength, startLoc.IsValid ? startLoc : null, lookupFlags);
+            sm.PathWalker.PathWalkState(pathBytes, pathLength, startLoc.IsValid ? startLoc : null, lookupFlags);
         if (lookupData.HasError && lookupData.ErrorCode != -(int)Errno.ENOENT)
             return lookupData.ErrorCode;
 
@@ -504,7 +504,7 @@ public partial class SyscallManager
             if (wantCreate)
             {
                 var noFollowData =
-                    sm.PathWalker.PathWalkWithData(pathBytes, pathLength, startLoc.IsValid ? startLoc : null,
+                    sm.PathWalker.PathWalkState(pathBytes, pathLength, startLoc.IsValid ? startLoc : null,
                         LookupFlags.None);
                 if (noFollowData.HasError && noFollowData.ErrorCode != -(int)Errno.ENOENT)
                     return noFollowData.ErrorCode;

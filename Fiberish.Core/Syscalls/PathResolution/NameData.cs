@@ -15,6 +15,8 @@ public class NameData
     /// </summary>
     public const int MaxSymlinkDepth = LinuxConstants.MaxSymlinkDepth;
 
+    internal NameDataState State;
+
     /// <summary>
     ///     Creates a new NameData with the specified starting location.
     /// </summary>
@@ -22,62 +24,104 @@ public class NameData
     /// <param name="flags">Lookup flags.</param>
     public NameData(PathLocation start, LookupFlags flags = LookupFlags.FollowSymlink)
     {
-        Path = start;
-        Flags = flags;
-        LastType = LastType.None;
-        ErrorCode = 0;
+        State = new NameDataState(start, flags);
+    }
+
+    internal NameData(NameDataState state)
+    {
+        State = state;
     }
 
     /// <summary>
     ///     Current path location (dentry + mount).
     /// </summary>
-    public PathLocation Path { get; set; }
+    public PathLocation Path
+    {
+        get => State.Path;
+        set => State.Path = value;
+    }
 
     /// <summary>
     ///     The last component name encountered during path resolution.
     ///     Used for create operations to expose the raw filename component.
     /// </summary>
-    public FsName? LastName { get; set; }
+    public FsName? LastName
+    {
+        get => State.LastName;
+        set => State.LastName = value;
+    }
 
     /// <summary>
     ///     Type of the last path component.
     /// </summary>
-    public LastType LastType { get; set; }
+    public LastType LastType
+    {
+        get => State.LastType;
+        set => State.LastType = value;
+    }
 
     /// <summary>
     ///     Flags controlling lookup behavior.
     /// </summary>
-    public LookupFlags Flags { get; set; }
+    public LookupFlags Flags
+    {
+        get => State.Flags;
+        set => State.Flags = value;
+    }
 
     /// <summary>
     ///     Current symlink recursion depth.
     /// </summary>
-    public int Depth { get; set; }
+    public int Depth
+    {
+        get => State.Depth;
+        set => State.Depth = value;
+    }
 
     /// <summary>
     ///     Total number of symlinks traversed.
     /// </summary>
-    public int TotalLinkCount { get; set; }
+    public int TotalLinkCount
+    {
+        get => State.TotalLinkCount;
+        set => State.TotalLinkCount = value;
+    }
 
     /// <summary>
     ///     Raw path bytes currently being resolved.
     /// </summary>
-    public byte[] PathBytes { get; set; } = Array.Empty<byte>();
+    public byte[] PathBytes
+    {
+        get => State.PathBytes;
+        set => State.PathBytes = value;
+    }
 
     /// <summary>
     ///     Effective length within <see cref="PathBytes" /> to consider during lookup.
     /// </summary>
-    public int PathLength { get; set; }
+    public int PathLength
+    {
+        get => State.PathLength;
+        set => State.PathLength = value;
+    }
 
     /// <summary>
     ///     Current byte position in the active path buffer.
     /// </summary>
-    public int PathPosition { get; set; }
+    public int PathPosition
+    {
+        get => State.PathPosition;
+        set => State.PathPosition = value;
+    }
 
     /// <summary>
     ///     Error code if resolution failed (negative errno).
     /// </summary>
-    public int ErrorCode { get; set; }
+    public int ErrorCode
+    {
+        get => State.ErrorCode;
+        set => State.ErrorCode = value;
+    }
 
     /// <summary>
     ///     Whether resolution encountered an error.
@@ -85,13 +129,12 @@ public class NameData
     public bool HasError => ErrorCode != 0;
 
 #if FIBER_AARCH64_SMP
-    internal bool CachedOnly { get; init; }
-    internal bool NeedsOwner { get; private set; }
+    internal bool CachedOnly { get => State.CachedOnly; init => State.CachedOnly = value; }
+    internal bool NeedsOwner => State.NeedsOwner;
 
     internal bool DeferToOwner()
     {
-        NeedsOwner = true;
-        return false;
+        return State.DeferToOwner();
     }
 #endif
 
@@ -144,13 +187,55 @@ public class NameData
     /// </summary>
     public bool SetError(int errno)
     {
-        ErrorCode = errno;
-        return false;
+        return State.SetError(errno);
     }
 
     /// <summary>
     ///     Resets the state for a new path resolution.
     /// </summary>
+    public void Reset()
+    {
+        State.Reset();
+    }
+}
+
+// A synchronous walk needs no separately allocated state object. Public
+// NameData keeps its original reference semantics and wraps this same state.
+internal struct NameDataState(PathLocation start, LookupFlags flags)
+{
+    public PathLocation Path = start;
+    public LookupFlags Flags = flags;
+    public FsName? LastName;
+    public LastType LastType = LastType.None;
+    public int Depth;
+    public int TotalLinkCount;
+    public byte[] PathBytes = Array.Empty<byte>();
+    public int PathLength;
+    public int PathPosition;
+    public int ErrorCode;
+
+    public readonly bool HasError => ErrorCode != 0;
+    public readonly Dentry? Dentry => Path.Dentry;
+    public readonly Mount? Mount => Path.Mount;
+    public readonly bool IsValid => Path.IsValid;
+
+#if FIBER_AARCH64_SMP
+    internal bool CachedOnly;
+    internal bool NeedsOwner;
+
+    internal bool DeferToOwner()
+    {
+        NeedsOwner = true;
+        return false;
+    }
+#endif
+
+    public bool SetError(int errno)
+    {
+        ErrorCode = errno;
+        return false;
+    }
+
     public void Reset()
     {
         LastName = null;

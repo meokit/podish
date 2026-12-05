@@ -91,7 +91,7 @@ public class ElfLoader
 
     internal static PathLocation ResolveInterpreter(byte[] path, SyscallManager sys, Process? process)
     {
-        var lookup = sys.PathWalker.PathWalkWithData(path, path.Length, null, LookupFlags.FollowSymlink);
+        var lookup = sys.PathWalker.PathWalkState(path, path.Length, null, LookupFlags.FollowSymlink);
         if (lookup.HasError)
             throw new ExecFileException((Errno)(-lookup.ErrorCode), "ELF interpreter path lookup failed.");
         if (!lookup.Path.IsValid)

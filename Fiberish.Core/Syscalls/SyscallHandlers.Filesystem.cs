@@ -35,7 +35,7 @@ public partial class SyscallManager
         if (newPathErr != 0) return newPathErr;
         using var newPathLease = newPath;
 
-        var oldLookup = PathWalker.PathWalkWithData(oldPath.UnsafeBuffer, oldPath.Length, null, LookupFlags.None);
+        var oldLookup = PathWalker.PathWalkState(oldPath.UnsafeBuffer, oldPath.Length, null, LookupFlags.None);
         if (oldLookup.HasError) return oldLookup.ErrorCode;
         var oldLoc = oldLookup.Path;
         if (!oldLoc.IsValid) return -(int)Errno.ENOENT;
@@ -46,7 +46,7 @@ public partial class SyscallManager
 
         if (oldLoc.Dentry!.Inode!.Type == InodeType.Directory)
         {
-            var newLookup = PathWalker.PathWalkWithData(newPath.UnsafeBuffer, newPath.Length, null, LookupFlags.None);
+            var newLookup = PathWalker.PathWalkState(newPath.UnsafeBuffer, newPath.Length, null, LookupFlags.None);
             if (!newLookup.HasError && newLookup.Path.IsValid)
                 return -(int)Errno.EEXIST;
             return -(int)Errno.EPERM;
@@ -91,7 +91,7 @@ public partial class SyscallManager
         }
 
         var followLink = (flags & LinuxConstants.AT_SYMLINK_FOLLOW) != 0;
-        var oldLookup = PathWalker.PathWalkWithData(oldpath.UnsafeBuffer, oldpath.Length,
+        var oldLookup = PathWalker.PathWalkState(oldpath.UnsafeBuffer, oldpath.Length,
             oldStartLoc.IsValid ? oldStartLoc : CurrentWorkingDirectory,
             followLink ? LookupFlags.FollowSymlink : LookupFlags.None);
         if (oldLookup.HasError) return oldLookup.ErrorCode;
@@ -105,7 +105,7 @@ public partial class SyscallManager
 
         if (oldLoc.Dentry!.Inode!.Type == InodeType.Directory)
         {
-            var newLookup = PathWalker.PathWalkWithData(newpath.UnsafeBuffer, newpath.Length,
+            var newLookup = PathWalker.PathWalkState(newpath.UnsafeBuffer, newpath.Length,
                 newStartLoc.IsValid ? newStartLoc : CurrentWorkingDirectory, LookupFlags.None);
             if (!newLookup.HasError && newLookup.Path.IsValid)
                 return -(int)Errno.EEXIST;
@@ -124,7 +124,7 @@ public partial class SyscallManager
         var pathErr = ReadPathArgumentBytes(a1, out var path);
         if (pathErr != 0) return pathErr;
         using var pathLease = path;
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
         if (lookup.HasError) return lookup.ErrorCode;
         var loc = lookup.Path;
         if (!loc.IsValid || loc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -197,7 +197,7 @@ public partial class SyscallManager
             return new ValueTask<int>(pathErr);
         using var pathLease = path;
 
-        var lookup = sm.PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
+        var lookup = sm.PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
         if (lookup.HasError)
             return new ValueTask<int>(lookup.ErrorCode);
 
@@ -333,7 +333,7 @@ public partial class SyscallManager
         if (err != 0) return err;
 
         // Check if directory exists and is empty
-        var targetLookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
+        var targetLookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
         if (targetLookup.HasError) return targetLookup.ErrorCode;
         var targetLoc = targetLookup.Path;
         if (!targetLoc.IsValid || targetLoc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -719,7 +719,7 @@ public partial class SyscallManager
             PathWalker.PathWalkForCreate(path.UnsafeBuffer, path.Length, startLoc.IsValid ? startLoc : null);
         if (err != 0) return err;
 
-        var targetLookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length,
+        var targetLookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length,
             startLoc.IsValid ? startLoc : CurrentWorkingDirectory, LookupFlags.None);
         if (targetLookup.HasError) return targetLookup.ErrorCode;
         var targetLoc = targetLookup.Path;
@@ -872,7 +872,7 @@ public partial class SyscallManager
         }
 
         var followLink = (flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) == 0;
-        var lookup = PathWalker.PathWalkWithData(
+        var lookup = PathWalker.PathWalkState(
             path.UnsafeBuffer,
             path.Length,
             startLoc.IsValid ? startLoc : CurrentWorkingDirectory,
@@ -934,7 +934,7 @@ public partial class SyscallManager
             }
 
             var followLink = (flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) == 0;
-            var lookup = PathWalker.PathWalkWithData(
+            var lookup = PathWalker.PathWalkState(
                 path.UnsafeBuffer,
                 path.Length,
                 startLoc.IsValid ? startLoc : CurrentWorkingDirectory,
@@ -1018,7 +1018,7 @@ LocResolvedUtimens32:
             }
 
             var followLink = (flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) == 0;
-            var lookup = PathWalker.PathWalkWithData(
+            var lookup = PathWalker.PathWalkState(
                 path.UnsafeBuffer,
                 path.Length,
                 startLoc.IsValid ? startLoc : CurrentWorkingDirectory,
@@ -1129,7 +1129,7 @@ LocResolvedUtimens64:
         }
 
         var followLink = (flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) == 0;
-        var lookup = PathWalker.PathWalkWithData(
+        var lookup = PathWalker.PathWalkState(
             path.UnsafeBuffer,
             path.Length,
             startLoc.IsValid ? startLoc : CurrentWorkingDirectory,
@@ -1167,7 +1167,7 @@ LocResolvedUtimens64:
         }
 
         var followLink = (flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) == 0;
-        var lookup = PathWalker.PathWalkWithData(
+        var lookup = PathWalker.PathWalkState(
             path.UnsafeBuffer,
             path.Length,
             startLoc.IsValid ? startLoc : CurrentWorkingDirectory,
@@ -1205,7 +1205,7 @@ LocResolvedUtimens64:
         var knownFlags = AT_EACCESS | LinuxConstants.AT_SYMLINK_NOFOLLOW;
         if ((a4 & ~knownFlags) != 0) return -(int)Errno.EINVAL;
         var followLink = (a4 & LinuxConstants.AT_SYMLINK_NOFOLLOW) == 0;
-        var lookup = PathWalker.PathWalkWithData(
+        var lookup = PathWalker.PathWalkState(
             path.UnsafeBuffer,
             path.Length,
             startLoc.IsValid ? startLoc : CurrentWorkingDirectory,
@@ -1531,7 +1531,7 @@ LocResolvedUtimens64:
         var pathErr = ReadPathArgumentBytes(a1, out var path);
         if (pathErr != 0) return pathErr;
         using var pathLease = path;
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
         if (lookup.HasError) return lookup.ErrorCode;
         var loc = lookup.Path;
         if (!loc.IsValid || loc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -1546,7 +1546,7 @@ LocResolvedUtimens64:
         var pathErr = ReadPathArgumentBytes(a1, out var path);
         if (pathErr != 0) return pathErr;
         using var pathLease = path;
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
         if (lookup.HasError) return lookup.ErrorCode;
         var loc = lookup.Path;
         if (!loc.IsValid || loc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -1649,7 +1649,7 @@ LocResolvedUtimens64:
         }
 
         var followLink = (flags & LinuxConstants.AT_SYMLINK_NOFOLLOW) == 0;
-        var lookup = PathWalker.PathWalkWithData(
+        var lookup = PathWalker.PathWalkState(
             path.UnsafeBuffer,
             path.Length,
             startLoc.IsValid ? startLoc : CurrentWorkingDirectory,
@@ -1676,7 +1676,7 @@ LocResolvedUtimens64:
         using var pathLease = path;
         var mode = a2;
 
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
         if (lookup.HasError) return lookup.ErrorCode;
         var loc = lookup.Path;
         if (!loc.IsValid || loc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -1729,7 +1729,7 @@ LocResolvedUtimens64:
         var uid = (int)a2;
         var gid = (int)a3;
 
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
         if (lookup.HasError) return lookup.ErrorCode;
         var loc = lookup.Path;
         if (!loc.IsValid || loc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -1773,7 +1773,7 @@ LocResolvedUtimens64:
         var uid = (int)a2;
         var gid = (int)a3;
 
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
         if (lookup.HasError) return lookup.ErrorCode;
         var loc = lookup.Path;
         if (!loc.IsValid || loc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -1854,7 +1854,7 @@ LocResolvedUtimens64:
         var (parentLoc, name, err) = PathWalker.PathWalkForCreate(path.UnsafeBuffer, path.Length);
         if (err != 0) return err;
 
-        var targetLookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
+        var targetLookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
         if (targetLookup.HasError) return targetLookup.ErrorCode;
         var targetLoc = targetLookup.Path;
         if (!targetLoc.IsValid || targetLoc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -1896,7 +1896,7 @@ LocResolvedUtimens64:
         using var pathLease = path;
         var mode = (int)a2;
         if ((mode & ~7) != 0) return -(int)Errno.EINVAL;
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.FollowSymlink);
         if (lookup.HasError) return lookup.ErrorCode;
         var loc = lookup.Path;
         if (!loc.IsValid || loc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -2080,9 +2080,10 @@ LocResolvedUtimens64:
         BinaryPrimitives.WriteUInt32LittleEndian(buf[24..], (uint)inode.Uid);
         BinaryPrimitives.WriteUInt32LittleEndian(buf[28..], (uint)inode.Gid);
         BinaryPrimitives.WriteUInt64LittleEndian(buf[32..], inode.Rdev);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[48..], inode.Size);
+        var size = inode.Size;
+        BinaryPrimitives.WriteUInt64LittleEndian(buf[48..], size);
         BinaryPrimitives.WriteUInt32LittleEndian(buf[56..], LinuxConstants.PageSize);
-        BinaryPrimitives.WriteUInt64LittleEndian(buf[64..], (inode.Size + 511) / 512);
+        BinaryPrimitives.WriteUInt64LittleEndian(buf[64..], (size + 511) / 512);
         WriteStatxTime(buf, 72, inode.ATime);
         WriteStatxTime(buf, 88, inode.MTime);
         WriteStatxTime(buf, 104, inode.CTime);
@@ -2431,7 +2432,7 @@ LocResolvedUtimens64:
         if (pathErr != 0) return pathErr;
         using var _ = path;
 
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.None);
         if (lookup.HasError) return lookup.ErrorCode;
         var loc = lookup.Path;
         if (!loc.IsValid || loc.Dentry!.Inode == null) return -(int)Errno.ENOENT;
@@ -2489,7 +2490,7 @@ LocResolvedUtimens64:
                 startAt = fdir.LivePath;
             }
 
-            var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, startAt ?? CurrentWorkingDirectory,
+            var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, startAt ?? CurrentWorkingDirectory,
                 LookupFlags.None);
             if (lookup.HasError) return lookup.ErrorCode;
             loc = lookup.Path;

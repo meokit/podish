@@ -226,7 +226,7 @@ public partial class SyscallManager
         var lookupFlags = (mask & LinuxConstants.IN_DONT_FOLLOW) != 0
             ? LookupFlags.None
             : LookupFlags.FollowSymlink;
-        var lookup = PathWalker.PathWalkWithData(path.UnsafeBuffer, path.Length, null, lookupFlags);
+        var lookup = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, lookupFlags);
         if (lookup.HasError) return lookup.ErrorCode;
 
         var loc = lookup.Path;

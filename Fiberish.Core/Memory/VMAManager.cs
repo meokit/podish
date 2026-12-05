@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using Fiberish.Core;
 using Fiberish.Diagnostics;
@@ -462,14 +463,43 @@ public partial class VMAManager
 
         // Snapshot the resident entries before running callbacks that acquire
         // reverse-map locks. Large reservations may contain no resident pages.
-        List<(uint Index, IntPtr Ptr, HostPageOwnerKind Owner)> pages = [];
-        privatePages?.VisitResidentPagesInRange(start, end,
-            (index, page) => pages.Add((index, page.Ptr, HostPageOwnerKind.AnonVma)));
-        sharedPages?.VisitResidentPagesInRange(start, end,
-            (index, page) => pages.Add((index, page.Ptr, HostPageOwnerKind.AddressSpace)));
-        foreach (var (index, ptr, owner) in pages)
-            if (owner == HostPageOwnerKind.AnonVma || (privatePages?.PeekPage(index) ?? IntPtr.Zero) == IntPtr.Zero)
-                visitor(index, ptr, owner);
+        var pool = ArrayPool<(uint Index, IntPtr Ptr, HostPageOwnerKind Owner)>.Shared;
+        (uint Index, IntPtr Ptr, HostPageOwnerKind Owner)[]? pages = null;
+        var count = 0;
+
+        void AddPage(uint index, IntPtr ptr, HostPageOwnerKind owner)
+        {
+            if (pages == null)
+                pages = pool.Rent((int)Math.Clamp(backingCount, 1, 256));
+            else if (count == pages.Length)
+            {
+                var larger = pool.Rent(checked(count * 2));
+                Array.Copy(pages, larger, count);
+                pool.Return(pages);
+                pages = larger;
+            }
+            pages[count++] = (index, ptr, owner);
+        }
+
+        try
+        {
+            privatePages?.VisitResidentPagesInRange(start, end,
+                (index, page) => AddPage(index, page.Ptr, HostPageOwnerKind.AnonVma));
+            sharedPages?.VisitResidentPagesInRange(start, end,
+                (index, page) => AddPage(index, page.Ptr, HostPageOwnerKind.AddressSpace));
+            if (pages == null) return;
+            for (var i = 0; i < count; i++)
+            {
+                var (index, ptr, owner) = pages[i];
+                if (owner == HostPageOwnerKind.AnonVma || (privatePages?.PeekPage(index) ?? IntPtr.Zero) == IntPtr.Zero)
+                    visitor(index, ptr, owner);
+            }
+        }
+        finally
+        {
+            if (pages != null)
+                pool.Return(pages);
+        }
     }
 
     private void UpdateTbCohRolesForVmaRange(VmArea vma, ulong guestStart, ulong guestEndExclusive, Protection oldPerms,
@@ -1558,6 +1588,10 @@ public partial class VMAManager
         skippedDontForkRanges = [];
         var newMM = new VMAManager(MemoryContext);
         newMM.Layout = Layout?.Clone();
+        var inheritedVmaCount = 0;
+        foreach (var vma in _vmas)
+            if (!vma.DontFork) inheritedVmaCount++;
+        newMM._vmas.EnsureCapacity(inheritedVmaCount);
         foreach (var vma in _vmas)
         {
             if (vma.DontFork)
@@ -1594,6 +1628,8 @@ public partial class VMAManager
 
         if (skippedDontForkRanges.Count > 1)
             MergeRangesInPlace(skippedDontForkRanges);
+        else if (skippedDontForkRanges.Count == 0)
+            newMM.PageMapping.EnsureCapacity(PageMapping.Count);
 
         foreach (var pageAddr in PageMapping.SnapshotMappedPages())
         {
@@ -4223,6 +4259,12 @@ public partial class VMAManager
         private int _count;
 
         public int Count => _count;
+
+        public void EnsureCapacity(int count)
+        {
+            if (count > _count)
+                EnsureCapacityForInsert(_count, count - _count);
+        }
 
         public VmArea this[int index]
         {

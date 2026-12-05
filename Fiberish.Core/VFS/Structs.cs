@@ -484,7 +484,6 @@ public class FileSystemType
 public abstract class SuperBlock
 {
     private readonly LinkedList<Dentry> _dentryLru = new();
-    private readonly Dictionary<long, LinkedListNode<Dentry>> _dentryLruNodes = [];
     private readonly DeviceNumberManager? _devManager;
     private readonly HashSet<Dentry> _trackedDentries = [];
 
@@ -538,7 +537,6 @@ public abstract class SuperBlock
         Inodes.Clear();
         _trackedDentries.Clear();
         _dentryLru.Clear();
-        _dentryLruNodes.Clear();
     }
 
     public virtual Inode AllocInode()
@@ -613,26 +611,17 @@ public abstract class SuperBlock
 
     private void AddDentryToLruNoLock(Dentry dentry)
     {
-        if (_dentryLruNodes.ContainsKey(dentry.Id))
-        {
-            dentry.SetLruState(true);
-            return;
-        }
-
-        var node = _dentryLru.AddLast(dentry);
-        _dentryLruNodes[dentry.Id] = node;
+        var node = dentry.LruNode ??= new LinkedListNode<Dentry>(dentry);
+        if (node.List != _dentryLru)
+            _dentryLru.AddLast(node);
         dentry.SetLruState(true);
     }
 
     private void RemoveDentryFromLruNoLock(Dentry dentry)
     {
-        if (!_dentryLruNodes.Remove(dentry.Id, out var node))
-        {
-            dentry.SetLruState(false);
-            return;
-        }
-
-        _dentryLru.Remove(node);
+        var node = dentry.LruNode;
+        if (node?.List == _dentryLru)
+            _dentryLru.Remove(node);
         dentry.SetLruState(false);
     }
 
@@ -4299,6 +4288,9 @@ public class Dentry
 {
     private static long _nextId;
     private bool _isMounted;
+
+    // Only the superblock accesses this node under its LRU lock.
+    internal LinkedListNode<Dentry>? LruNode { get; set; }
 
     public Dentry(FsName name, Inode? inode, Dentry? parent, SuperBlock sb)
     {

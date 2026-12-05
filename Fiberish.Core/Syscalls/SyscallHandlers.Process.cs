@@ -701,7 +701,7 @@ public partial class SyscallManager
         var (envs, envsError) = ReadUserCStringVectorBytes(a3, ref argumentBudget);
         if (envsError < 0) return envsError;
 
-        var lookup = PathWalker.PathWalkWithData(filename.UnsafeBuffer, filename.Length, null, LookupFlags.FollowSymlink);
+        var lookup = PathWalker.PathWalkState(filename.UnsafeBuffer, filename.Length, null, LookupFlags.FollowSymlink);
         if (lookup.HasError)
         {
             Logger.LogDebug("[SysExecve] Could not resolve '{Filename}' (rc={Rc})",
