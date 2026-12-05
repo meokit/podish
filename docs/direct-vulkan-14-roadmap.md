@@ -197,3 +197,177 @@ Measured first-slice results (2026-12-05):
 
 This is an extension milestone, not Vulkan 1.4 conformance, Android full
 desktop/game compatibility, or Linux ICD support.
+
+## Second promoted slice — complete command groups, not version inflation
+
+Baseline `d515bb97`. Two additional KHR groups are exposed within the same
+restricted resource domain, **only when the guest instance enables
+VK_KHR_get_physical_device_properties2**. The dependency is from the fixed
+registry: a newer *native* core version does not replace the guest dependency.
+
+| Guest extension | New operations | Actual implementation |
+|---|---|---|
+| VK_KHR_copy_commands2 v1 | CopyBuffer2, CopyImage2, CopyBufferToImage2, CopyImageToBuffer2, BlitImage2, ResolveImage2 | Real validated native 1.0 operations, each from an exact typed root/region snapshot |
+| VK_KHR_maintenance3 v1 | GetDescriptorSetLayoutSupport; PhysicalDeviceMaintenance3Properties | Actual native core 1.1 query and guest-domain intersection; descriptor layout creation shares the same parser |
+
+Copy2 supports the same single-region buffer transfers and whole-image
+RGBA8 transfer domain as the old API, including nearest blit and four-sample
+resolve. All six commands use the existing resource-range checks, image
+layout and acquisition-epoch validation, native command recording, transfer
+ordering, submit tracking and staging readback. Neither root nor region may
+contain an unimplemented pNext. Invalid commands poison the recording and
+cannot successfully end/submit. The extension resolver does not return native
+pointers. Device enablement is checked again on command dispatch.
+
+Maintenance3 uses the actual native support query for guest-accepted layouts.
+Unsupported guest binding types/counts/flags/immutable samplers are outside
+the profile and report false without forwarding them. A successful query
+does not promise allocation success or unlimited quota. It does not create
+a temporary native layout. Physical maintenance3 properties are queried
+from the actual host and clamped to 16 descriptors per set and 32 MiB per
+allocation. The physical properties2 chain accepts the reviewed driver
+properties and maintenance3 nodes in either order, once each, with a
+bounded two-node chain and exact output headers.
+
+`DirectVulkanCapabilityPolicy` is independent of runtime host library loading.
+Eight unit cases verify version combinations 1.0/1.1/1.3/1.4 and optional
+guest instance extension state. This does not add support for another ICD:
+production still requires the KosmicKrisp identity probe's native 1.2
+minimum. Copy2/requirements2/map2 are lowered semantics independent of native
+promotion version; bind2/maintenance3 require native core 1.1, driver
+properties native core 1.2. No new guest core names or advertised core
+version. Both native instance and physical API limit the policy.
+
+### Why RenderPass2 and other maintenance groups are not yet advertised
+
+The registry explicitly requires
+`(VK_KHR_multiview + VK_KHR_maintenance2) OR guest Vulkan 1.1` for
+`VK_KHR_create_renderpass2`. Multiview has a mandatory extension feature and
+requires actual per-view image-layer/render/shader semantics, not a
+feature bit that may be set true for an implementation supporting only
+viewMask=0. The host has multiview (max views 32), but this guest does not:
+single-layer image lifetime, pipeline and shader profile must first grow.
+Advertising RenderPass2 alone at guest 1.0 would be inconsistent, even with
+all four zero-view KHR commands implemented. No unreachable stub or
+dependency advertisement was added.
+
+For the next implementation, split CreateRenderPass into a bounded guest
+decoder and a normalized render-pass input consumed by the existing
+validation/native recording and lifetime helpers. Version 2 decoder must
+validate all attachment descriptions/references, view masks, dependencies,
+aspect masks, correlation masks and begin/end subpass structures before
+passing normalized data to the semantic helper. Keep the four KHR names
+unadvertised until dependencies are truly met. Acceptance needs actual
+multilayer rendering/readback, not just an identical single-view triangle.
+
+Maintenance4 requires guest core 1.1 and mandatory `maintenance4` feature
+semantics (not simply three resource requirements queries), including
+limits and creation compatibility. Defer until the guest API is ready;
+do not report it because the actual host has it. A useful independent
+earlier slice is KHR dedicated allocation on top of requirements2:
+query native VkMemoryDedicatedRequirements for exact resource, support
+VkMemoryDedicatedAllocateInfo through authoritative typed resource
+identity, enforce allocation size/type and exclusive resource binding,
+and handle allocation-before-bind, destruction and device rollback.
+Do not expose only the query while rejecting the corresponding legal
+dedicated allocation path.
+
+### Sync2 / timeline design gate for next slice
+
+Actual host diagnostics report timelineSemaphore=1, synchronization2=1,
+and maxTimelineSemaphoreValueDifference=UINT64_MAX. Guest feature exposure
+remains zero until the following implementation and acceptance gates.
+
+1. **Native capability and feature chain**: query per physical device
+   VkPhysicalDeviceTimelineSemaphoreFeatures and
+   VkPhysicalDeviceSynchronization2Features through a locally constructed
+   native Features2 chain. Track native core promotion availability
+   separately from actual native extension advertisement (timeline core
+   1.2 or KHR; sync2 core 1.3 or KHR). Present the guest features only for
+   implemented groups, with Properties2 enabled as required by guest
+   extension dependencies. The actual requested feature chain drives the
+   native device creation; use native core if the negotiated API permits,
+   otherwise enable the explicitly detected native KHR extension and its
+   KHR procs. Never enable all host features by default. Native session API
+   currently 1.2 must be negotiated for native 1.3 core sync2. Reject
+   duplicate/mismatched/unknown guest chain nodes; store the resulting
+   immutable enabled device feature policy under the owner gate.
+
+2. **Sync2 command group**: implement all six KHR entrypoints
+   (PipelineBarrier2, SetEvent2, ResetEvent2, WaitEvents2, WriteTimestamp2,
+   QueueSubmit2). Use bounded typed VkDependencyInfo snapshots, nested
+   MemoryBarrier2/BufferMemoryBarrier2/ImageMemoryBarrier2 and 64-bit
+   stage/access masks. Validate against the currently allowed resource
+   domains, queue family ownership, layouts, event identities and
+   image acquisition epoch before native recording. Do not blindly truncate
+   64-bit checks to existing 32-bit masks; high-bit COPY/BLIT/RESOLVE/CLEAR
+   and supported shader/host stage/access pairs need explicit semantic
+   translation or actual native sync2 calls. SetEvent2/WaitEvents2 matching
+   dependency and ResetEvent2 stage semantics must follow native event
+   ordering, not be converted to empty fences. Preserve command poisoning,
+   lifetime invalidation, successful-submit-only state transitions and
+   actual query timestamp results.
+
+3. **Submit2 common state**: refactor the existing legacy Submit at
+   DirectVulkanDevice.Commands.cs into (a) independently validated legacy
+   and Submit2 bounded snapshots and (b) a common command/resource, query,
+   event, image epoch, mapped staging and fence state machine. Translate
+   nested CommandBufferSubmitInfo authoritative wrapper and
+   SemaphoreSubmitInfo typed handles; one queue/device profile, reject
+   unsupported deviceIndex/deviceMask, flags and arbitrary pNext. Actual
+   native QueueSubmit2 path with explicit feature enable when available.
+   Validate before any host queue submit; retain native resources until
+   actual completion; commit state and readback only then. Short-term
+   synchronous path may accept only waits already proven satisfied, just
+   as existing binary submit; never issue a native wait on a future guest
+   signal while retaining the Vulkan owner gate.
+
+4. **Timeline group**: GetSemaphoreCounterValueKHR, SignalSemaphoreKHR,
+   WaitSemaphoresKHR must use real native timeline semaphores, typed
+   separately from binary semaphore semantics. Validate creation
+   SemaphoreTypeCreateInfo, initial value, max value difference, signal
+   monotonicity, wait flags/arrays/values. Extend legacy submit's
+   TimelineSemaphoreSubmitInfo (matching array counts) as well as Submit2
+   value semantics. Android native-buffer acquire/release continues to
+   accept only supported binary/fence types. Existing binary state cannot
+   stand in for a timeline counter.
+
+5. **Scheduler wait implementation**: immediate host counter-query fast
+   path; unsatisfied host timeline waits suspend guest thread through
+   existing ITaskAsyncRegistration/AsyncWaitQueue (see AsyncAcquire).
+   Capture only authoritative owner/session/device/semaphore identities,
+   immutable values, wait-any/all mode, timeout deadline and process
+   cancellation, not guest pointers or native function pointers. Recheck
+   actual counter on bounded kernel timer or native completion notification;
+   release owner gate between checks, allow other guest CPUs to signal.
+   Exact timeout/cancel and owner destruction, signal and retirement
+   ordering; cancel registration exactly once. Eventually future GPU queue
+   waits require true asynchronous submit/retire scheduler and dependency
+   tracking; cannot use blocking WaitQueue under gate. Until supported,
+   document constrained queue submission, not conformant timeline support.
+   Test real stock loader and direct SMP semaphore create/counter values,
+   signal→wait across guest threads, timeout, cancel/destruction, native
+   GPU submit signal/wait and image/buffer results, negative type/feature/
+   pNext cases, and shared-backing retirement unaffected. No feature
+   advertisement until real semantics and complete group accepted.
+
+### Second-slice acceptance
+
+- Native Core 2464 PASS / 1 existing skip (8 added capability cases);
+  Wayland 49 PASS; generator 10/10; compiler-free MSBuild passes.
+- 30 promoted LP64 structure sizes/sTypes and reviewed offsets match
+  official fixed headers. Native/SMP CLI build, native CLI publish,
+  Browser Wasm publish and generated Native ANGLE GLES 3.0 probe pass.
+- Native and SMP stock Android loader and four concurrent direct token/HAL
+  GPU lifetimes exercise **all six** Copy2 commands; actual distinct
+  destination images, overwriting the readback source with a sentinel before
+  final read, validate 1024 red pixels after upload/copy/blit and 1024 green
+  pixels after true native 4x MSAA resolve. Memory requirements2, bind2 and
+  map2 still exercised. Invalid cyclic region chain poisons command.
+- Native maintenance3 query returns supported for accepted layout which
+  is then actually created/destroyed; reports false for guest cap exceeded.
+  Properties2 chain returns clamped actual maintenance3 and driver identity.
+- Existing token/HAL transfer, triangle/compute, sync, independent backing
+  and stock actual three-frame GPU Wayland presentation/reacquire regressions
+  pass. Original explicit opt-in and shared GPU resource epoch contract
+  remain unchanged.
