@@ -4,7 +4,8 @@ import argparse
 import pathlib
 
 from abi import (VULKAN, VULKAN_DEVICE, VULKAN_FRAME_WORDS,
-                 VULKAN_REQUEST as REQUEST, VULKAN_SONAME as SONAME)
+                 VULKAN_REQUEST as REQUEST, VULKAN_SONAME as SONAME,
+                 VULKAN_EXTENDED_FRAME_WORDS, VULKAN_EXTENDED_REQUEST)
 
 DEVICE = "/dev/" + VULKAN_DEVICE
 
@@ -18,11 +19,25 @@ def thunks():
         c.label(name)
         if name in ("vkDestroyInstance", "vkDestroyDevice"):
             c.cbz(0, name + ":null", wide=True)
-        # 64-byte wire frame + 16 bytes for private result/descriptor. No calls
-        # except syscalls; all live values are on the guest stack.
-        c.emit(0xD10143FF)  # sub sp,sp,#80
+        # Preserve the compact ABI. Wide signatures use the same descriptor
+        # word and append args 7–10; AAPCS64 passes args 9/10 on caller stack.
+        extended = argc > 6
+        frame_size = (VULKAN_EXTENDED_FRAME_WORDS if extended else VULKAN_FRAME_WORDS) * 8
+        stack_size = frame_size + 16
+        assert argc <= 10
+        c.emit(0xD10003FF | (stack_size << 10))  # sub sp,sp,#stack_size
         for arg in range(6):
             c.store(arg if arg < argc else 31, 8 * (arg + 1))
+        if extended:
+            for arg in range(6, 10):
+                if arg >= argc:
+                    reg = 31
+                elif arg < 8:
+                    reg = arg
+                else:
+                    reg = 10
+                    c.load(reg, stack_size + (arg - 8) * 8)
+                c.store(reg, 8 * (arg + 2))
         c.mov(9, op)
         c.store(9, 0)
         if lifetime in ("create", "temporary"):
@@ -36,7 +51,7 @@ def thunks():
         else:
             c.copy(0, 0, False)  # lower 32 bits of opaque handle = guest fd
         c.store(0, 56)
-        c.mov(1, REQUEST)
+        c.mov(1, VULKAN_EXTENDED_REQUEST if extended else REQUEST)
         c.emit(0x910003E2)  # mov x2,sp
         c.svc(29)  # ioctl
         c.cbz(0, name + ":ioerr", nonzero=True)
@@ -57,15 +72,15 @@ def thunks():
             c.branch(name + ":return")
         if lifetime in ("create", "destroy", "temporary"):
             c.label(name + ":close")
-            c.store(0, 64)
+            c.store(0, frame_size)
             c.load(0, 56)
             c.svc(57)  # close
-            c.load(0, 64)
+            c.load(0, frame_size)
         c.branch(name + ":return")
         c.label(name + ":error")
         c.mov(0, -3)
         c.label(name + ":return")
-        c.emit(0x910143FF)  # add sp,sp,#80
+        c.emit(0x910003FF | (stack_size << 10))  # add sp,sp,#stack_size
         c.emit(0xD65F03C0)  # ret
         if name in ("vkDestroyInstance", "vkDestroyDevice"):
             c.label(name + ":null")
@@ -153,6 +168,10 @@ def main():
                   f"    internal const string Soname = \"{SONAME}\";\n"
                   f"    internal const uint Request = 0x{REQUEST:08x};\n"
                   f"    internal const int FrameWords = {VULKAN_FRAME_WORDS};\n"
+                  f"    internal const uint ExtendedRequest = 0x{VULKAN_EXTENDED_REQUEST:08x};\n"
+                  f"    internal const int ExtendedFrameWords = {VULKAN_EXTENDED_FRAME_WORDS};\n"
+                  "    internal static bool UsesExtendedFrame(ulong operation) => operation is " +
+                  " or ".join(str(op) for _, op, argc, *_ in VULKAN if argc > 6) + ";\n"
                   "}\n"
                   "internal enum DirectVulkanOperation : ulong\n{\n" +
                   "".join(f"    {name[2:]} = {op},\n" for name, op, *_ in VULKAN) +

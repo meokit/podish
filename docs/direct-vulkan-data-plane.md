@@ -200,7 +200,10 @@ ELF inspection: ELF64 LE DYN, AArch64, 39 function exports (+ null symbol),
 no imports/relocations; SHA-256 of deterministic Vulkan ELF
 `3cfb3224802f9f006c2d47879f74266b7de1a2366a4755678563b98b6f2379dd`.
 
-## Explicitly out of scope
+## Third-stage limitations (historical)
+
+The fourth-stage [offscreen graphics slice](direct-vulkan-draw.md) extends
+this transfer foundation with image clear/readback.
 
 This is a restricted transfer probe, not a conformant Vulkan 1.0 driver.
 There are no images, image memory, shaders, pipelines, descriptors,

@@ -19,6 +19,8 @@ VULKAN_DEVICE = "podish-vulkan-direct"
 VULKAN_SONAME = "libvulkan-podish.so"
 VULKAN_FRAME_WORDS = 8
 VULKAN_REQUEST = 0xc0405056
+VULKAN_EXTENDED_FRAME_WORDS = 12
+VULKAN_EXTENDED_REQUEST = 0xc0605056
 
 # name, wire opcode, argument count (AAPCS64 integer registers),
 # descriptor lifetime, resolver scope.
@@ -60,6 +62,15 @@ VULKAN = (
     ("vkCmdFillBuffer", 35, 5, "borrow", "device"),
     ("vkCmdCopyBuffer", 36, 5, "borrow", "device"),
     ("vkQueueSubmit", 37, 4, "borrow", "device"),
+    ("vkGetPhysicalDeviceFormatProperties", 38, 3, "borrow", "instance"),
+    ("vkGetPhysicalDeviceImageFormatProperties", 39, 7, "borrow", "instance"),
+    ("vkCreateImage", 40, 4, "borrow", "device"),
+    ("vkDestroyImage", 41, 3, "borrow", "device"),
+    ("vkGetImageMemoryRequirements", 42, 3, "borrow", "device"),
+    ("vkBindImageMemory", 43, 4, "borrow", "device"),
+    ("vkCmdPipelineBarrier", 44, 10, "borrow", "device"),
+    ("vkCmdClearColorImage", 45, 6, "borrow", "device"),
+    ("vkCmdCopyImageToBuffer", 46, 6, "borrow", "device"),
 )
 
 # Additive pointer-return operations. The legacy 135/266 copy-out commands

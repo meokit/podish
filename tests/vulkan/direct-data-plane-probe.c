@@ -110,6 +110,10 @@ static VkMappedMemoryRange whole_range(const struct resource* r) {
         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = r->memory, .offset = 0, .size = VK_WHOLE_SIZE};
 }
 
+#ifdef PODISH_VK_IMAGE
+#include "direct-image-probe.h"
+#endif
+
 static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
     CHECK(create);
@@ -147,7 +151,11 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     CHECK(count > 0 && count <= 256);
     uint32_t family = UINT32_MAX;
     for (uint32_t i = 0; i < count; ++i) {
+#ifdef PODISH_VK_IMAGE
+        if (qp[i].queueCount && (qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+#else
         if (qp[i].queueCount && (qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
+#endif
             family = i;
             break;
         }
@@ -194,7 +202,7 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
     LOAD(vkCmdFillBuffer);
     LOAD(vkCmdCopyBuffer);
     LOAD(vkQueueSubmit);
-    CHECK(!deviceGet(device, "vkCreateImage") && !deviceGet(device, "vkCreateSwapchainKHR"));
+    CHECK(deviceGet(device, "vkCreateImage") && !deviceGet(device, "vkCreateSwapchainKHR"));
     VkQueue queue = NULL;
     vkGetDeviceQueue(device, family, 1, &queue);
     CHECK(!queue);
@@ -216,6 +224,10 @@ static int run_plane(PFN_vkGetInstanceProcAddr get, unsigned seed) {
 
     struct api api = {vkCreateBuffer,   vkDestroyBuffer, vkGetBufferMemoryRequirements,
                       vkAllocateMemory, vkFreeMemory,    vkBindBufferMemory};
+#ifdef PODISH_VK_IMAGE
+    CHECK(run_image(get, instance, physical, deviceGet, device, queue, family, &mp, props.limits.nonCoherentAtomSize,
+                    &api, seed) == 0);
+#endif
     struct resource src = {0}, dst = {0}, gpu = {0};
     VkDeviceSize atom = props.limits.nonCoherentAtomSize;
     CHECK(make_resource(&api, device, &mp, atom, 1, &src) == 0);

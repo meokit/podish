@@ -57,6 +57,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly ulong Handle = handle, Size = size;
         internal readonly uint Type = type, Flags = flags;
         internal Mapping? Map;
+        internal bool ImageOnly;
         internal bool Coherent => (Flags & HostCoherent) != 0;
     }
 
@@ -235,7 +236,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private int Bind(Device d, ulong bufferToken, ulong memoryToken, ulong offset)
     {
         if (!d.Buffers.TryGetValue(bufferToken, out var buffer) || buffer.MemoryToken != 0 ||
-            !d.Allocations.TryGetValue(memoryToken, out var memory)) return InitializationFailed;
+            !d.Allocations.TryGetValue(memoryToken, out var memory) || memory.ImageOnly) return InitializationFailed;
         var requirements = buffer.Requirements;
         if ((requirements.TypeBits & (1u << (int)memory.Type)) == 0 ||
             (offset & (requirements.Alignment - 1)) != 0 || !Contains(memory.Size, offset, requirements.Size))
@@ -264,6 +265,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Restrict explicit free to allocations with no still-bound buffer.
         foreach (var buffer in d.Buffers.Values)
             if (buffer.MemoryToken == token) return InitializationFailed;
+        foreach (var image in d.Images.Values)
+            if (image.MemoryToken == token) return InitializationFailed;
         ReleaseAllocation(d, token, memory);
         return Success;
     }
@@ -302,7 +305,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private int Map(Device d, FiberTask task, ulong token, ulong offset, ulong requested, uint flags, ulong output)
     {
         if (flags != 0 || !d.Allocations.TryGetValue(token, out var memory) ||
-            memory.Map != null || (memory.Flags & HostVisible) == 0 ||
+            memory.ImageOnly || memory.Map != null || (memory.Flags & HostVisible) == 0 ||
             !RangeLength(memory.Size, offset, requested, out ulong length)) return MemoryMapFailed;
 
         WriteToken(task, output, 0);

@@ -80,6 +80,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly nint Handle = handle;
         internal readonly ulong PoolToken = poolToken;
         internal readonly List<Transfer> Transfers = new(MaxTransfers);
+        internal readonly List<ImageUse> UsedImages = new(MaxImages);
+        internal int ImageOperations;
         internal CommandState State;
         internal bool NativeRecording, OneTime;
     }
@@ -136,7 +138,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.FreeCommandBuffers:
                 return FreeCommands(d, task, f[2], (uint)f[3], f[4]);
             default:
-                return InitializationFailed;
+                return DispatchImages(s, d, task, f);
         }
     }
 
@@ -196,6 +198,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static void ClearCommand(CommandBuffer command)
     {
         command.Transfers.Clear();
+        command.UsedImages.Clear();
+        command.ImageOperations = 0;
         command.State = CommandState.Initial;
         command.NativeRecording = false;
         command.OneTime = false;
@@ -284,7 +288,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                     throw;
                 }
             default:
-                return InitializationFailed;
+                try { return DispatchImageCommand(d, command, task, f); }
+                catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
         }
     }
 
@@ -301,6 +306,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         var ci = new CommandBeginInfo { SType = 42, Flags = flags };
         int rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(command.Handle, &ci);
         command.Transfers.Clear();
+        command.UsedImages.Clear();
+        command.ImageOperations = 0;
         command.State = rc == Success ? CommandState.Recording : CommandState.Invalid;
         command.NativeRecording = rc == Success;
         command.OneTime = (flags & OneTimeSubmitBit) != 0;
@@ -465,6 +472,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!d.Commands.TryGetValue(token, out var command) || command.State != CommandState.Executable ||
             command.NativeRecording) return InitializationFailed;
 
+        foreach (var use in command.UsedImages)
+            if (!d.Images.TryGetValue(use.Token, out var image) || image.MemoryToken == 0 ||
+                (use.InitialLayout != Undefined && (image.Layout != use.InitialLayout || image.Defined != use.InitialDefined)))
+                return Poison(command);
+
         // Validate all recorded resources and guest mapping identities before
         // calling the driver. No command can remain pending beyond this gate.
         foreach (var transfer in command.Transfers)
@@ -500,6 +512,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             d.Lost = true;
             return rc;
+        }
+
+        foreach (var use in command.UsedImages)
+        {
+            var image = d.Images[use.Token];
+            image.Layout = use.Layout;
+            image.Defined = use.Defined;
         }
 
         // Only transfer destinations are refreshed, never unrelated bytes.

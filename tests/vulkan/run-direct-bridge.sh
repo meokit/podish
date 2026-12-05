@@ -25,6 +25,10 @@ done
 extra=()
 run_extra=()
 probe=direct-discovery-probe.c
+if [[ ${PODISH_VK_IMAGE:-0} == 1 ]]; then
+    extra+=(-DPODISH_VK_IMAGE)
+    probe=direct-data-plane-probe.c
+fi
 if [[ ${PODISH_VK_DATA_PLANE:-0} == 1 ]]; then
     probe=direct-data-plane-probe.c
 fi

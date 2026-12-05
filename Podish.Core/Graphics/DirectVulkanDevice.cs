@@ -100,8 +100,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         }
 
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong address) =>
-            request == Request && file.PrivateData is Session session
-                ? _device.Invoke(session, task, address)
+            (request == Request || request == DirectVulkanAbi.ExtendedRequest) && file.PrivateData is Session session
+                ? _device.Invoke(session, task, request, address)
                 : -(int)Errno.ENOTTY;
     }
 
@@ -110,7 +110,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         internal Process? Owner;
         internal ulong Token;
         internal nint Instance;
-        internal nint Destroy, Enumerate, Properties, Features, Memory, Queues;
+        internal nint Destroy, Enumerate, Properties, Features, Memory, Queues, FormatProperties, ImageFormatProperties;
         internal nint[]? PhysicalDevices;
         internal ulong[]? PhysicalTokens;
         internal nint CreateDevice, GetDeviceProc;
@@ -137,6 +137,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         // All successful submissions complete before leaving the lifetime gate.
         // Command pools own the native command buffers: destroy before resources.
         CloseCommandPools(device);
+        CloseImages(device);
         foreach (var buffer in device.Buffers.Values)
             ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
         device.Buffers.Clear();
@@ -226,21 +227,24 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         Write(task, address, bytes);
     }
 
-    private int Invoke(Session session, FiberTask task, ulong address)
+    private int Invoke(Session session, FiberTask task, uint request, ulong address)
     {
-        lock (_gate) return InvokeLocked(session, task, address);
+        lock (_gate) return InvokeLocked(session, task, request, address);
     }
 
-    private int InvokeLocked(Session session, FiberTask task, ulong address)
+    private int InvokeLocked(Session session, FiberTask task, uint request, ulong address)
     {
         if (_disposed || !_sessions.Contains(session)) return -(int)Errno.ENODEV;
         if (!task.CPU.IsAArch64) return -(int)Errno.ENOTTY;
         session.Owner ??= task.Process;
         if (!ReferenceEquals(session.Owner, task.Process)) return -(int)Errno.EPERM;
-        Span<ulong> frame = stackalloc ulong[DirectVulkanAbi.FrameWords];
+        bool extended = request == DirectVulkanAbi.ExtendedRequest;
+        Span<ulong> frame = stackalloc ulong[extended ? DirectVulkanAbi.ExtendedFrameWords : DirectVulkanAbi.FrameWords];
         try
         {
             Read(task, address, MemoryMarshal.AsBytes(frame));
+            if (extended != DirectVulkanAbi.UsesExtendedFrame(frame[0]))
+                return -(int)Errno.EINVAL;
             if (frame[7] > int.MaxValue) return -(int)Errno.EINVAL;
             int result;
             try { result = Dispatch(session, task, frame); }
@@ -337,6 +341,10 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 features.Clear();
                 Write(task, f[2], features);
                 return Success;
+            case DirectVulkanOperation.GetPhysicalDeviceFormatProperties:
+                return FormatProperties(s, task, physical, (uint)f[2], f[3]);
+            case DirectVulkanOperation.GetPhysicalDeviceImageFormatProperties:
+                return QueryImageFormat(s, task, physical, f);
             case DirectVulkanOperation.GetPhysicalDeviceMemoryProperties: Query(task, s.Memory, physical, f[2], 520); return Success;
             case DirectVulkanOperation.GetPhysicalDeviceQueueFamilyProperties: return Queues(s, task, physical, f[2], f[3]);
             case DirectVulkanOperation.CreateDevice:
@@ -425,6 +433,8 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         s.Features = Proc(instance, "vkGetPhysicalDeviceFeatures\0"u8);
         s.Memory = Proc(instance, "vkGetPhysicalDeviceMemoryProperties\0"u8);
         s.Queues = Proc(instance, "vkGetPhysicalDeviceQueueFamilyProperties\0"u8);
+        s.FormatProperties = Proc(instance, "vkGetPhysicalDeviceFormatProperties\0"u8);
+        s.ImageFormatProperties = Proc(instance, "vkGetPhysicalDeviceImageFormatProperties\0"u8);
         s.CreateDevice = Proc(instance, "vkCreateDevice\0"u8);
         s.GetDeviceProc = Proc(instance, "vkGetDeviceProcAddr\0"u8);
         if (s.Destroy == 0 || s.Enumerate == 0 || s.Properties == 0 || s.Features == 0 || s.Memory == 0 || s.Queues == 0 || s.CreateDevice == 0 || s.GetDeviceProc == 0)
@@ -604,7 +614,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             device.BufferRequirements = DeviceProc(s, handle, "vkGetBufferMemoryRequirements\0"u8);
             initialized = device.CreateBuffer != 0 && device.DestroyBuffer != 0 && device.BufferRequirements != 0 &&
                 InitializeMemoryAndQueue(s, device, physical, family, U32(queues, (int)family * 24)) &&
-                InitializeCommands(s, device);
+                InitializeCommands(s, device) && InitializeImages(s, device, physical);
         }
         catch { CloseDevice(device); throw; }
         if (!initialized)

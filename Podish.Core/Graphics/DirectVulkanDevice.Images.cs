@@ -1,0 +1,332 @@
+#if PODISH_NATIVE_VULKAN
+using System.Buffers.Binary;
+using Fiberish.Core;
+using Fiberish.Native;
+
+namespace Podish.Core.Graphics;
+
+internal sealed unsafe partial class DirectVulkanDevice
+{
+    private const uint Rgba8 = 37, Image2D = 1, ColorAttachment = 16;
+    private const uint Undefined = 0, ColorLayout = 2, TransferSrcLayout = 6, TransferDstLayout = 7;
+    private const uint ColorStage = 0x400, ColorWrite = 0x100, TopStage = 1;
+    private const uint IgnoredFamily = uint.MaxValue;
+    private const int MaxImages = 8, MaxImageSide = 1024, FormatNotSupported = -11;
+
+    private sealed class Image(ulong handle, uint width, uint height, uint usage, MemoryRequirements requirements)
+    {
+        internal readonly ulong Handle = handle;
+        internal readonly uint Width = width, Height = height, Usage = usage;
+        internal readonly MemoryRequirements Requirements = requirements;
+        internal ulong MemoryToken;
+        internal uint Layout;
+        internal bool Defined;
+    }
+
+    private sealed class ImageUse(ulong token, uint initialLayout, bool initialDefined)
+    {
+        internal readonly ulong Token = token;
+        internal readonly uint InitialLayout = initialLayout;
+        internal readonly bool InitialDefined = initialDefined;
+        internal uint Layout = initialLayout;
+        internal bool Defined = initialDefined;
+    }
+
+    private sealed partial class Device
+    {
+        internal nint CreateImage, DestroyImage, ImageRequirements, BindImage, ClearImage, CopyImageToBuffer;
+        internal nint ImageFormatQuery, Physical;
+        internal readonly Dictionary<ulong, Image> Images = [];
+    }
+
+    private static void Put32(Span<byte> b, int offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(b[offset..], value);
+    private static void Put64(Span<byte> b, int offset, ulong value) => BinaryPrimitives.WriteUInt64LittleEndian(b[offset..], value);
+    private static float F32(ReadOnlySpan<byte> b, int offset) => BitConverter.UInt32BitsToSingle(U32(b, offset));
+    private static bool ColorValue(ReadOnlySpan<byte> b)
+    {
+        for (int i = 0; i < 16; i += 4)
+        {
+            float v = F32(b, i);
+            if (!float.IsFinite(v) || v < 0 || v > 1) return false;
+        }
+        return true;
+    }
+
+    private static bool Header(ReadOnlySpan<byte> b, uint type) => U32(b, 0) == type && U64(b, 8) == 0;
+    private static bool ImageUsage(uint usage) => usage != 0 && (usage & ~(TransferSource | TransferDestination | ColorAttachment)) == 0;
+    private static bool WholeColorRange(ReadOnlySpan<byte> b) => U32(b, 0) == 1 && U32(b, 4) == 0 &&
+        U32(b, 8) is 1 or uint.MaxValue && U32(b, 12) == 0 && U32(b, 16) is 1 or uint.MaxValue;
+    private static void ColorRange(Span<byte> b)
+    {
+        b[..20].Clear();
+        Put32(b, 0, 1); Put32(b, 8, 1); Put32(b, 16, 1);
+    }
+
+    private static int FormatProperties(Session s, FiberTask task, nint physical, uint format, ulong output)
+    {
+        Span<byte> p = stackalloc byte[12];
+        p.Clear();
+        if (s.FormatProperties != 0 && format == Rgba8)
+        {
+            fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
+            uint optimal = U32(p, 4) & 0xc080u;
+            p.Clear(); Put32(p, 4, optimal);
+        }
+        Write(task, output, p);
+        return Success;
+    }
+
+    private static int ImageFormat(nint proc, nint physical, uint usage, Span<byte> p)
+    {
+        if (proc == 0 || !ImageUsage(usage)) return FormatNotSupported;
+        p.Clear();
+        int rc;
+        fixed (byte* ptr = p)
+            rc = ((delegate* unmanaged<nint, uint, uint, uint, uint, uint, void*, int>)proc)
+                (physical, Rgba8, Image2D, 0, usage, 0, ptr);
+        if (rc != Success) return rc;
+        if (U32(p, 0) == 0 || U32(p, 4) == 0 || U32(p, 8) == 0 || U32(p, 12) == 0 ||
+            U32(p, 16) == 0 || (U32(p, 20) & 1) == 0) return FormatNotSupported;
+        Put32(p, 0, Math.Min(U32(p, 0), MaxImageSide)); Put32(p, 4, Math.Min(U32(p, 4), MaxImageSide));
+        Put32(p, 8, 1); Put32(p, 12, 1); Put32(p, 16, 1); Put32(p, 20, 1);
+        Put64(p, 24, Math.Min(U64(p, 24), MaxAllocationBytes));
+        return Success;
+    }
+
+    private static int QueryImageFormat(Session s, FiberTask task, nint physical, ReadOnlySpan<ulong> f)
+    {
+        if ((uint)f[2] != Rgba8 || (uint)f[3] != Image2D || (uint)f[4] != 0 || (uint)f[6] != 0)
+            return FormatNotSupported;
+        Span<byte> p = stackalloc byte[32];
+        int rc = ImageFormat(s.ImageFormatProperties, physical, (uint)f[5], p);
+        if (rc == Success) Write(task, f[8], p);
+        return rc;
+    }
+
+    private static bool InitializeImages(Session s, Device d, nint physical)
+    {
+        d.Physical = physical;
+        d.ImageFormatQuery = s.ImageFormatProperties;
+        d.CreateImage = DeviceProc(s, d.Handle, "vkCreateImage\0"u8);
+        d.DestroyImage = DeviceProc(s, d.Handle, "vkDestroyImage\0"u8);
+        d.ImageRequirements = DeviceProc(s, d.Handle, "vkGetImageMemoryRequirements\0"u8);
+        d.BindImage = DeviceProc(s, d.Handle, "vkBindImageMemory\0"u8);
+        d.ClearImage = DeviceProc(s, d.Handle, "vkCmdClearColorImage\0"u8);
+        d.CopyImageToBuffer = DeviceProc(s, d.Handle, "vkCmdCopyImageToBuffer\0"u8);
+        return d.ImageFormatQuery != 0 && d.CreateImage != 0 && d.DestroyImage != 0 && d.ImageRequirements != 0 &&
+            d.BindImage != 0 && d.ClearImage != 0 && d.CopyImageToBuffer != 0;
+    }
+
+    private int DispatchImages(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        switch ((DirectVulkanOperation)f[0])
+        {
+            case DirectVulkanOperation.CreateImage:
+                return d.Lost ? DeviceLost : CreateImage(s, d, task, f[2], f[3], f[4]);
+            case DirectVulkanOperation.DestroyImage:
+                if (f[3] != 0) return InitializationFailed;
+                if (f[2] == 0) return Success;
+                if (!d.Images.Remove(f[2], out var removed)) return InitializationFailed;
+                foreach (var command in d.Commands.Values)
+                    foreach (var use in command.UsedImages)
+                        if (use.Token == f[2]) command.State = CommandState.Invalid;
+                DestroyImage(d, removed);
+                return Success;
+            case DirectVulkanOperation.GetImageMemoryRequirements:
+                if (!d.Images.TryGetValue(f[2], out var image)) return InitializationFailed;
+                Span<byte> p = stackalloc byte[24];
+                p.Clear(); Put64(p, 0, image.Requirements.Size); Put64(p, 8, image.Requirements.Alignment);
+                Put32(p, 16, image.Requirements.TypeBits); Write(task, f[3], p);
+                return Success;
+            case DirectVulkanOperation.BindImageMemory:
+                return d.Lost ? DeviceLost : BindImage(d, f[2], f[3], f[4]);
+            default:
+                return InitializationFailed;
+        }
+    }
+
+    private int CreateImage(Session s, Device d, FiberTask task, ulong address, ulong allocator, ulong output)
+    {
+        if (allocator != 0 || d.Images.Count >= MaxImages) return InitializationFailed;
+        Span<byte> b = stackalloc byte[88];
+        Read(task, address, b);
+        uint width = U32(b, 28), height = U32(b, 32), usage = U32(b, 56);
+        if (!Header(b, 14) || U32(b, 16) != 0 || U32(b, 20) != Image2D || U32(b, 24) != Rgba8 ||
+            width is 0 or > MaxImageSide || height is 0 or > MaxImageSide || U32(b, 36) != 1 ||
+            U32(b, 40) != 1 || U32(b, 44) != 1 || U32(b, 48) != 1 || U32(b, 52) != 0 ||
+            !ImageUsage(usage) || U32(b, 60) != 0 || U32(b, 64) != 0 || U32(b, 80) != Undefined)
+            return FormatNotSupported;
+        Span<byte> props = stackalloc byte[32];
+        int rc = ImageFormat(d.ImageFormatQuery, d.Physical, usage, props);
+        if (rc != Success) return rc;
+        if (width > U32(props, 0) || height > U32(props, 4)) return FormatNotSupported;
+        WriteToken(task, output, 0);
+        ulong token = Token((uint)s.Token);
+        b.Clear(); Put32(b, 0, 14); Put32(b, 20, Image2D); Put32(b, 24, Rgba8);
+        Put32(b, 28, width); Put32(b, 32, height); Put32(b, 36, 1);
+        Put32(b, 40, 1); Put32(b, 44, 1); Put32(b, 48, 1); Put32(b, 56, usage);
+        ulong native = 0;
+        fixed (byte* ptr = b)
+            rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.CreateImage)(d.Handle, ptr, null, &native);
+        if (rc != Success) return rc;
+        if (native == 0) return InitializationFailed;
+        try
+        {
+            MemoryRequirements req = default;
+            ((delegate* unmanaged<nint, ulong, MemoryRequirements*, void>)d.ImageRequirements)(d.Handle, native, &req);
+            uint types = 0;
+            for (int i = 0; i < d.MemoryTypes.Length; i++)
+                if ((d.MemoryTypes[i].Flags & ~0xfu) == 0) types |= 1u << i;
+            req.TypeBits &= types;
+            if (req.Size == 0 || req.Size > MaxAllocationBytes || !IsPowerOfTwo(req.Alignment) || req.TypeBits == 0)
+                return FormatNotSupported;
+            d.Images.Add(token, new Image(native, width, height, usage, req));
+            WriteToken(task, output, token);
+            native = 0;
+            return Success;
+        }
+        finally
+        {
+            if (native != 0)
+            {
+                d.Images.Remove(token);
+                ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, native, null);
+            }
+        }
+    }
+
+    private static int BindImage(Device d, ulong token, ulong memoryToken, ulong offset)
+    {
+        // Optimal tiled images use exclusive, unmappable allocations to avoid
+        // bufferImageGranularity aliasing and raw tiled image CPU access.
+        if (offset != 0 || !d.Images.TryGetValue(token, out var image) || image.MemoryToken != 0 ||
+            !d.Allocations.TryGetValue(memoryToken, out var memory) || memory.Map != null ||
+            (image.Requirements.TypeBits & (1u << (int)memory.Type)) == 0 || image.Requirements.Size > memory.Size)
+            return InitializationFailed;
+        foreach (var other in d.Buffers.Values) if (other.MemoryToken == memoryToken) return InitializationFailed;
+        foreach (var other in d.Images.Values) if (other.MemoryToken == memoryToken) return InitializationFailed;
+        int rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindImage)(d.Handle, image.Handle, memory.Handle, 0);
+        if (rc == Success) { image.MemoryToken = memoryToken; memory.ImageOnly = true; }
+        return rc;
+    }
+
+    private static void DestroyImage(Device d, Image image) =>
+        ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, image.Handle, null);
+
+    private static void CloseImages(Device d)
+    {
+        foreach (var image in d.Images.Values) DestroyImage(d, image);
+        d.Images.Clear();
+    }
+
+    private static bool CanImageRecord(Device d, CommandBuffer c) => CanRecord(d, c) && c.ImageOperations < MaxTransfers;
+
+    private static ImageUse? UseImage(CommandBuffer command, Image image, ulong token, uint layout)
+    {
+        foreach (var use in command.UsedImages)
+            if (use.Token == token)
+            {
+                if (layout == Undefined) return null;
+                return use.Layout == layout ? use : null;
+            }
+        if (layout != Undefined && image.Layout != layout) return null;
+        var created = new ImageUse(token, layout, layout != Undefined && image.Defined);
+        command.UsedImages.Add(created);
+        return created;
+    }
+
+    private static bool LayoutAccess(uint layout, out uint stage, out uint access, out uint usage)
+    {
+        (stage, access, usage) = layout switch
+        {
+            Undefined => (TopStage, 0u, 0u),
+            TransferDstLayout => (TransferStage, TransferWriteAccess, TransferDestination),
+            TransferSrcLayout => (TransferStage, TransferReadAccess, TransferSource),
+            ColorLayout => (ColorStage, ColorWrite, ColorAttachment),
+            _ => (0u, 0u, 0u)
+        };
+        return stage != 0;
+    }
+
+    private static int DispatchImageCommand(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        switch ((DirectVulkanOperation)f[0])
+        {
+            case DirectVulkanOperation.CmdPipelineBarrier: return ImageBarrier(d, c, task, f);
+            case DirectVulkanOperation.CmdClearColorImage: return ClearColor(d, c, task, f);
+            case DirectVulkanOperation.CmdCopyImageToBuffer: return CopyImage(d, c, task, f);
+            default: return InitializationFailed;
+        }
+    }
+
+    private static int ImageBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (!CanImageRecord(d, c) || (uint)f[4] != 0 || (uint)f[5] != 0 || (uint)f[8] != 0 || (uint)f[10] != 1)
+            return Poison(c);
+        Span<byte> b = stackalloc byte[72];
+        Read(task, f[11], b);
+        uint old = U32(b, 24), next = U32(b, 28);
+        ulong token = U64(b, 40);
+        if (!Header(b, 45) || !LayoutAccess(old, out uint srcStage, out uint srcAccess, out uint srcUsage) ||
+            !LayoutAccess(next, out uint dstStage, out uint dstAccess, out uint dstUsage) || next == Undefined || old == next ||
+            (uint)f[2] != srcStage || (uint)f[3] != dstStage || U32(b, 16) != srcAccess || U32(b, 20) != dstAccess ||
+            U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily || !WholeColorRange(b[48..]) ||
+            !d.Images.TryGetValue(token, out var image) || image.MemoryToken == 0 ||
+            (image.Usage & (srcUsage | dstUsage)) != (srcUsage | dstUsage) ||
+            ((old == ColorLayout || next == ColorLayout) && (d.QueueFlags & 1) == 0)) return Poison(c);
+        var use = UseImage(c, image, token, old);
+        if (use == null) return Poison(c);
+        b.Clear(); Put32(b, 0, 45); Put32(b, 16, srcAccess); Put32(b, 20, dstAccess);
+        Put32(b, 24, old); Put32(b, 28, next); Put32(b, 32, IgnoredFamily); Put32(b, 36, IgnoredFamily);
+        Put64(b, 40, image.Handle); ColorRange(b[48..]);
+        fixed (byte* ptr = b)
+            ((delegate* unmanaged<nint, uint, uint, uint, uint, void*, uint, void*, uint, void*, void>)d.Barrier)
+                (c.Handle, srcStage, dstStage, 0, 0, null, 0, null, 1, ptr);
+        use.Layout = next;
+        c.ImageOperations++;
+        return Success;
+    }
+
+    private static int ClearColor(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (!CanImageRecord(d, c) || (uint)f[3] != TransferDstLayout || (uint)f[5] != 1 ||
+            !d.Images.TryGetValue(f[2], out var image) || image.MemoryToken == 0 || (image.Usage & TransferDestination) == 0)
+            return Poison(c);
+        Span<byte> color = stackalloc byte[16]; Span<byte> range = stackalloc byte[20];
+        Read(task, f[4], color); Read(task, f[6], range);
+        if (!ColorValue(color) || !WholeColorRange(range)) return Poison(c);
+        var use = UseImage(c, image, f[2], TransferDstLayout);
+        if (use == null) return Poison(c);
+        ColorRange(range);
+        fixed (byte* clr = color, sub = range)
+            ((delegate* unmanaged<nint, ulong, uint, void*, uint, void*, void>)d.ClearImage)
+                (c.Handle, image.Handle, TransferDstLayout, clr, 1, sub);
+        TransferBarrier(d, c);
+        use.Defined = true;
+        c.ImageOperations++;
+        return Success;
+    }
+
+    private static int CopyImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
+    {
+        if (!CanImageRecord(d, c) || (uint)f[3] != TransferSrcLayout || (uint)f[5] != 1 ||
+            !d.Images.TryGetValue(f[2], out var image) || image.MemoryToken == 0 || (image.Usage & TransferSource) == 0)
+            return Poison(c);
+        Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
+        ulong offset = U64(b, 0), length = (ulong)image.Width * image.Height * 4;
+        if ((offset & 3) != 0 || U32(b, 8) != 0 || U32(b, 12) != 0 || U32(b, 16) != 1 || U32(b, 20) != 0 ||
+            U32(b, 24) != 0 || U32(b, 28) != 1 || U32(b, 32) != 0 || U32(b, 36) != 0 || U32(b, 40) != 0 ||
+            U32(b, 44) != image.Width || U32(b, 48) != image.Height || U32(b, 52) != 1 ||
+            !TryResourceRange(d, f[4], offset, length, TransferDestination, out var buffer, out var write)) return Poison(c);
+        var use = UseImage(c, image, f[2], TransferSrcLayout);
+        if (use == null || !use.Defined) return Poison(c);
+        fixed (byte* ptr = b)
+            ((delegate* unmanaged<nint, ulong, uint, ulong, uint, void*, void>)d.CopyImageToBuffer)
+                (c.Handle, image.Handle, TransferSrcLayout, buffer.Handle, 1, ptr);
+        TransferBarrier(d, c);
+        c.Transfers.Add(new Transfer(null, write));
+        c.ImageOperations++;
+        return Success;
+    }
+}
+#endif

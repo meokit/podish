@@ -19,6 +19,23 @@ class GeneratedElfTests(unittest.TestCase):
             write_if_changed(path, first)
             self.assertEqual(stamp, path.stat().st_mtime_ns)
 
+    def test_extended_argument_frame(self):
+        code, symbols = thunks()
+        offsets = {name: offset for name, offset, _ in symbols}
+        for name, _, argc, *_ in VULKAN:
+            if argc <= 6:
+                continue
+            at = offsets[name]
+            words = struct.unpack_from("<" + "I" * 13, code, at)
+            self.assertEqual(words[0], 0xD101C3FF)  # 112-byte stack frame
+            self.assertEqual(words[7], 0xF90023E6)  # x6 -> wire word 8
+            if argc == 10:
+                self.assertEqual(words[8], 0xF90027E7)  # x7 -> word 9
+                self.assertEqual(words[9], 0xF9403BEA)  # caller stack arg 9
+                self.assertEqual(words[10], 0xF9002BEA)
+                self.assertEqual(words[11], 0xF9403FEA)  # caller stack arg 10
+                self.assertEqual(words[12], 0xF9002FEA)
+
     def test_loader_contract(self):
         image = elf(SONAME, *thunks())
         self.assertEqual(image[:7], b"\x7fELF\x02\x01\x01")
