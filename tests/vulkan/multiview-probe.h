@@ -1,9 +1,10 @@
+#include "shaders/draw-parameters-spirv.h"
 #include "shaders/multiview-spirv.h"
 // Actual six-view render pass and per-layer native GPU readback. The
 // fragment ViewIndex controls color and the vertex ViewIndex xor
 // full minimum InstanceIndex equality controls geometry. No per-layer repeated host draw.
-static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
-                           VkCommandPool pool) {
+static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
+                           int drawParameters) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetDeviceProcAddr);
     LOAD(vkCreateImage);
@@ -114,8 +115,8 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
 
     VkShaderModule modules[3];
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                   .codeSize = sizeof(multiview_vert),
-                                   .pCode = multiview_vert};
+                                   .codeSize = drawParameters ? sizeof(draw_parameters_vert) : sizeof(multiview_vert),
+                                   .pCode = drawParameters ? draw_parameters_vert : multiview_vert};
     CHECK(vkCreateShaderModule(device, &sm, NULL, &modules[0]) == VK_SUCCESS);
     sm.codeSize = sizeof(multiview_frag);
     sm.pCode = multiview_frag;
@@ -467,6 +468,9 @@ static int multiview_probe(void* loader, VkPhysicalDevice physical, VkDevice dev
     }
     vkDestroyBuffer(device, readback, NULL);
     vkFreeMemory(device, memory, NULL);
+    if (drawParameters)
+        line("PASS: actual native BaseVertex, DrawIndex and nonzero BaseInstance shader builtins, multiview GPU pixel "
+             "positions");
     line("PASS: real six-view multiview color/depth GPU draw, ViewIndex vertex+fragment, max instance index, "
          "noncontiguous mask preserves other layers");
     line("PASS: actual RenderPass2 color/depth and two-subpass distinct view masks, all four KHR commands");

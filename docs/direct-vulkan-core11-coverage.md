@@ -61,7 +61,7 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | VK_KHR_multiview | six views and minimum instance index tested; limited shader/attachment domain | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
 | VK_KHR_relaxed_block_layout | trusted Vulkan1.0 relaxed-block options / core1.1 env; actual bounded scalar/vector storage, uniform and push | — | — |
 | VK_KHR_sampler_ycbcr_conversion | disabled: multiplanar resource/sampling path absent | (VK_KHR_maintenance1+VK_KHR_bind_memory2+VK_KHR_get_memory_requirements2+VK_KHR_get_physical_device_properties2),VK_VERSION_1_1 | — |
-| VK_KHR_shader_draw_parameters | disabled: shader builtins and draw domains absent | — | — |
+| VK_KHR_shader_draw_parameters | native-gated KHR extension, real bounded vertex builtins; core feature query remains gated | — | — |
 | VK_KHR_storage_buffer_storage_class | standard extension: SPIR-V 1.0 StorageBuffer + Block, bounded static descriptors | — | — |
 | VK_KHR_variable_pointers | disabled: validator/resource policy absent | (VK_KHR_get_physical_device_properties2+VK_KHR_storage_buffer_storage_class),VK_VERSION_1_1 | — |
 
@@ -150,8 +150,8 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkPhysicalDeviceProtectedMemoryFeatures | — | protected memory disabled; query missing |
 | VkPhysicalDeviceProtectedMemoryProperties | — | protected memory disabled; query missing |
 | VkPhysicalDeviceSamplerYcbcrConversionFeatures | — | VK_KHR_sampler_ycbcr_conversion |
-| VkPhysicalDeviceShaderDrawParameterFeatures | — | alias; shader draw parameters disabled |
-| VkPhysicalDeviceShaderDrawParametersFeatures | — | shader draw parameters disabled; query missing |
+| VkPhysicalDeviceShaderDrawParameterFeatures | — | alias; core query remains gated |
+| VkPhysicalDeviceShaderDrawParametersFeatures | — | KHR extension implemented; core feature query remains gated |
 | VkPhysicalDeviceSparseImageFormatInfo2 | yes | VK_KHR_get_physical_device_properties2 |
 | VkPhysicalDeviceSubgroupProperties | — | mandatory subgroup basic/compute query and execution missing |
 | VkPhysicalDeviceVariablePointerFeatures | — | VK_KHR_variable_pointers, VK_KHR_variable_pointers |
@@ -196,7 +196,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | variablePointers | 1 | 0 | optional |
 | protectedMemory | 0 | 0 | optional |
 | samplerYcbcrConversion | 1 | 0 | optional |
-| shaderDrawParameters | 1 | 0 | VK_KHR_shader_draw_parameters |
+| shaderDrawParameters | 1 | KHR ext only (gated) | VK_KHR_shader_draw_parameters |
 
 ## Known limiting minima (not exhaustive)
 

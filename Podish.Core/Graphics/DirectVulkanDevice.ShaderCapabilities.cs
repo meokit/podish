@@ -11,7 +11,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private sealed partial class Session
     {
-        internal readonly Dictionary<nint, bool> Storage16Capabilities = [];
+        internal readonly Dictionary<nint, bool> Storage16Capabilities = [], DrawParameterCapabilities = [];
     }
 
     private bool NativeStorage16(Session s, nint physical)
@@ -21,18 +21,27 @@ internal sealed unsafe partial class DirectVulkanDevice
         if ((s.InstanceExtensions & GuestExtension.Properties2) == 0 ||
             !DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, _hostMinimumPhysicalVersion, _shaderValidator != null))
             return false;
-        if (s.Storage16Capabilities.TryGetValue(physical, out bool supported)) return supported;
+        return NativeSingleFeature(s, physical, 1000083000, s.Storage16Capabilities);
+    }
+
+    private bool NativeDrawParameters(Session s, nint physical) =>
+        DirectVulkanCapabilityPolicy.StorageBufferStorageClass(s.NativeApi, _hostMinimumPhysicalVersion, _shaderValidator != null) &&
+            NativeSingleFeature(s, physical, 1000063000, s.DrawParameterCapabilities);
+
+    private bool NativeSingleFeature(Session s, nint physical, uint structureType, Dictionary<nint, bool> cache)
+    {
+        if (cache.TryGetValue(physical, out bool supported)) return supported;
         nint features = Proc(s.Instance, "vkGetPhysicalDeviceFeatures2\0"u8);
         if (features == 0) return false;
         Span<byte> root = stackalloc byte[240], node = stackalloc byte[32];
-        InitHeader(root, 1000059000); InitHeader(node, 1000083000);
+        InitHeader(root, 1000059000); InitHeader(node, structureType);
         fixed (byte* r = root, n = node)
         {
             PutPointer(root, 8, n);
             ((delegate* unmanaged<nint, void*, void>)features)(physical, r);
         }
         supported = U32(node, 16) == 1;
-        s.Storage16Capabilities.Add(physical, supported);
+        cache.Add(physical, supported);
         return supported;
     }
 

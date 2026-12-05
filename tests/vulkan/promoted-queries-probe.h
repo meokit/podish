@@ -22,11 +22,12 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_storage_buffer_storage_class") ? 512 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_16bit_storage") ? 1024 : 0;
         maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_relaxed_block_layout") ? 2048 : 0;
+        maintenanceBits |= !strcmp(extensions[i].extensionName, "VK_KHR_shader_draw_parameters") ? 4096 : 0;
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_memory"));
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_fence"));
         CHECK(strcmp(extensions[i].extensionName, "VK_KHR_external_semaphore"));
     }
-    CHECK(maintenanceBits == 4095);
+    CHECK(maintenanceBits == 8191);
     QUERY(vkGetPhysicalDeviceFeatures2KHR);
     QUERY(vkGetPhysicalDeviceProperties2KHR);
     QUERY(vkGetPhysicalDeviceMemoryProperties2KHR);

@@ -65,6 +65,23 @@ public sealed class DirectVulkanShaderTargetTests
         }
     }
 
+    [Fact]
+    public void PinnedValidatorGatesDrawParameterBuiltins()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("DrawParametersShaderFixture")!);
+        var words = Regex.Matches(source.ReadToEnd(), @"0x([\da-fA-F]{8})u")
+            .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+        var bytes = MemoryMarshal.AsBytes(words.AsSpan());
+        Assert.Equal(-8, validator!.Check(bytes, true, false, false, ShaderTarget.Vulkan10, false, out _));
+        Assert.Equal(0, validator.Check(bytes, true, false, false, ShaderTarget.Vulkan10, false, out var shader, drawParameters: true));
+        Assert.True(shader!.Multiview);
+        Assert.False(shader.RequiresInstanceZero);
+    }
+
     // Explicitly opt in to the pinned trusted host validator, just like
     // production. The standard registry/policy tests need no host dependency.
     [Fact]

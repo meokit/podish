@@ -601,7 +601,8 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(pending_resources_probe(loader, physical, device, queue, pool, buffers, memory, flags) == 0);
     CHECK(pending_images_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1]) == 0);
     CHECK(array_image_probe(loader, physical, device, queue, pool) == 0);
-    CHECK(multiview_probe(loader, physical, device, queue, pool) == 0);
+    CHECK(multiview_probe(loader, physical, device, queue, pool, 0) == 0);
+    CHECK(multiview_probe(loader, physical, device, queue, pool, 1) == 0);
     CHECK(depth_resolve_probe(loader, physical, device, queue, pool) == 0);
     CHECK(descriptor_template_probe(loader, physical, device, queue, pool) == 0);
 #endif

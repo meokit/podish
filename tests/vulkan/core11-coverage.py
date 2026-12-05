@@ -63,7 +63,7 @@ GROUPS = {
     'VK_KHR_multiview': 'six views and minimum instance index tested; limited shader/attachment domain',
     'VK_KHR_relaxed_block_layout': 'trusted Vulkan1.0 relaxed-block options / core1.1 env; actual bounded scalar/vector storage, uniform and push',
     'VK_KHR_sampler_ycbcr_conversion': 'disabled: multiplanar resource/sampling path absent',
-    'VK_KHR_shader_draw_parameters': 'disabled: shader builtins and draw domains absent',
+    'VK_KHR_shader_draw_parameters': 'native-gated KHR extension, real bounded vertex builtins; core feature query remains gated',
     'VK_KHR_storage_buffer_storage_class': 'standard extension: SPIR-V 1.0 StorageBuffer + Block, bounded static descriptors',
     'VK_KHR_variable_pointers': 'disabled: validator/resource policy absent',
 }
@@ -78,8 +78,8 @@ EXTRA_TYPES = {
     'VkPhysicalDeviceSubgroupProperties': 'mandatory subgroup basic/compute query and execution missing',
     'VkSubgroupFeatureFlagBits': 'subgroups missing',
     'VkSubgroupFeatureFlags': 'subgroups missing',
-    'VkPhysicalDeviceShaderDrawParametersFeatures': 'shader draw parameters disabled; query missing',
-    'VkPhysicalDeviceShaderDrawParameterFeatures': 'alias; shader draw parameters disabled',
+    'VkPhysicalDeviceShaderDrawParametersFeatures': 'KHR extension implemented; core feature query remains gated',
+    'VkPhysicalDeviceShaderDrawParameterFeatures': 'alias; core query remains gated',
     'VK_API_VERSION_1_1': 'not advertised',
 }
 # Enumerations/flags/struct spellings are canonicalized using the pinned registry.
@@ -131,7 +131,7 @@ def matrix():
             continue
         requirements = [req['depends'] or 'unconditional' for req in CORE['featureRequirements']
                         if any(f['name'] == field for f in req['features'])]
-        features.append((field, HOST['core11Features.' + field], '1 (gated)' if field in ('multiview', 'storageBuffer16BitAccess') else '0',
+        features.append((field, HOST['core11Features.' + field], 'KHR ext only (gated)' if field == 'shaderDrawParameters' else '1 (gated)' if field in ('multiview', 'storageBuffer16BitAccess') else '0',
                          '; '.join(requirements) if requirements else 'optional'))
     return rows, type_rows, features
 

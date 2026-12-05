@@ -123,7 +123,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
     // Called only with a single bounded guest snapshot under the device gate.
     // Exact same snapshot is passed to the real driver after both checks.
-    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, ShaderTarget target, bool subgroupBasic, out Shader? shader, bool storage16 = false, bool relaxedLayout = false)
+    internal int Check(ReadOnlySpan<byte> bytes, bool multiview, bool deviceGroup, bool storageClass, ShaderTarget target, bool subgroupBasic, out Shader? shader, bool storage16 = false, bool relaxedLayout = false, bool drawParameters = false)
     {
         shader = null;
         if (bytes.Length < 20 || (bytes.Length & 3) != 0) return -3;
@@ -149,7 +149,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             finally { if (diagnostic != 0) _destroyDiagnostic(diagnostic); }
             if (result != Valid) return result == NativeOutOfMemory ? -1 : -3;
 
-            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass || core11, core11 && subgroupBasic, storage16, relaxedLayout || core11);
+            var policy = new PipelinePolicy((int)words[3], multiview, deviceGroup, storageClass || core11, core11 && subgroupBasic, storage16, relaxedLayout || core11, drawParameters);
             var handle = GCHandle.Alloc(policy);
             diagnostic = 0;
             try
@@ -187,13 +187,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     // capability/storage class, and input/output declarations. SPIRV-Tools
     // owns binary decoding, instruction grammar, ID/type/control-flow rules,
     // and Vulkan environment validation. Unknown features fail closed.
-    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic, bool storage16, bool relaxedLayout)
+    private sealed class PipelinePolicy(int bound, bool multiview, bool deviceGroup, bool storageClass, bool subgroupBasic, bool storage16, bool relaxedLayout, bool drawParameters)
     {
         private const uint Input = 1, Uniform = 2, Output = 3, Private = 6, Function = 7, PushConstant = 9, StorageBuffer = 12;
-        private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61, StorageBuffer16BitCapability = 4433;
+        private const uint ShaderCapability = 1, MatrixCapability = 0, MultiViewCapability = 4439, DeviceGroupCapability = 4437, GroupNonUniformCapability = 61, StorageBuffer16BitCapability = 4433, DrawParametersCapability = 4427;
         private const uint Vertex = 0, Fragment = 4, Compute = 5, OriginUpperLeft = 7, LocalSize = 17;
         private const uint Position = 0, PointSize = 1, ClipDistance = 3, CullDistance = 4,
-            FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26;
+            FragCoord = 15, FrontFacing = 17, WorkgroupSize = 25, VertexIndex = 42, InstanceIndex = 43, ViewIndex = 4440, DeviceIndex = 4438, WorkgroupId = 26, BaseVertex = 4424, BaseInstance = 4425, DrawIndex = 4426;
         private const uint BuiltIn = 11, Location = 30, None = uint.MaxValue;
         // Core opcodes from SPIRV-Headers; parsed instructions, not raw stream offsets.
         private enum Op : ushort
@@ -392,11 +392,12 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             switch ((Op)opcode)
             {
                 case Op.Capability:
+                    if (drawParameters && w[1] == DrawParametersCapability) return true;
                     if (storage16 && w[1] == StorageBuffer16BitCapability) return true;
                     if (subgroupBasic && w[1] == GroupNonUniformCapability) { _usesSubgroup = true; return true; }
                     if (multiview && w[1] == MultiViewCapability) { _usesMultiview = true; return true; }
                     return w[1] is ShaderCapability or MatrixCapability || deviceGroup && w[1] == DeviceGroupCapability;
-                case Op.Extension: return storage16 && Literal(w[1..], "SPV_KHR_16bit_storage\0"u8) || storageClass && Literal(w[1..], "SPV_KHR_storage_buffer_storage_class\0"u8) || multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8) || deviceGroup && Literal(w[1..], "SPV_KHR_device_group\0"u8);
+                case Op.Extension: return drawParameters && Literal(w[1..], "SPV_KHR_shader_draw_parameters\0"u8) || storage16 && Literal(w[1..], "SPV_KHR_16bit_storage\0"u8) || storageClass && Literal(w[1..], "SPV_KHR_storage_buffer_storage_class\0"u8) || multiview && Literal(w[1..], "SPV_KHR_multiview\0"u8) || deviceGroup && Literal(w[1..], "SPV_KHR_device_group\0"u8);
                 case Op.ExtInstImport: return Literal(w[2..], "GLSL.std.450\0"u8);
                 case Op.MemoryModel: return w[1] == 0 && w[2] == 1; // Logical / GLSL450
                 case Op.EntryPoint:
@@ -693,6 +694,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 {
                     if (decoration.Kind == Location && decoration.Value == 0 && Float2(pointer.A)) vertexInputs++;
                     else if (decoration.Kind == BuiltIn && decoration.Value is VertexIndex or InstanceIndex && Int32(pointer.A)) vertexBuiltins++;
+                    else if (drawParameters && decoration.Kind == BuiltIn &&
+                        decoration.Value is BaseVertex or BaseInstance or DrawIndex && Int32(pointer.A)) { }
                     else if (multiview && decoration.Kind == BuiltIn && decoration.Value == ViewIndex && Int32(pointer.A)) _usesMultiview = true;
                     else return null;
                 }

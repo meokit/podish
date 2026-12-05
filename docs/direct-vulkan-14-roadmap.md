@@ -901,3 +901,25 @@ The actual stock Android loader also renders a triangle with vec3 at
 offset 4 in both a uniform block and a push-constant block, obtaining
 288 red/736 blue pixels. The same fixture is rejected without relaxed
 layout and passes the official Vulkan 1.1 validator environment.
+
+### Shader draw parameters
+
+`VK_KHR_shader_draw_parameters` is now native-capability-gated on the
+actual Vulkan 1.1 shaderDrawParameters feature and the trusted validator.
+The Vulkan 1.0 extension has no guest command or feature struct: enabling
+the extension requests the corresponding native core feature explicitly.
+The core 1.1 feature-structure query/enable path remains gated by the
+future core-version negotiation, not exposed on the 1.0 guest.
+
+The bounded vertex profile accepts the DrawParameters capability,
+SPV_KHR_shader_draw_parameters and scalar 32-bit BaseVertex, BaseInstance,
+DrawIndex inputs only with the negotiated extension. These inputs do
+not automatically prove any array index bounds. The prior draw and
+indirect snapshot restrictions remain. A real multiview vertex shader
+observes nonzero BaseInstance (134217727), actual InstanceIndex, zero
+BaseVertex and DrawIndex in the supported draw domain, and changes
+geometry accordingly. Wrong native values fail pixel-position checks
+on six layers. The old ViewIndex/InstanceIndex shader remains in the
+test alongside this new shader; disabled extension rejection is checked
+with the pinned validator. No artificial draw parameter constants are
+substituted.

@@ -895,7 +895,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var ci = new DeviceCreateInfo { SType = 3, QueueCount = 1, Queues = &queue };
         nint handle = 0;
         int rc;
-        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32], nativeDynamic = stackalloc byte[24], nativeGroup = stackalloc byte[32], nativeStorage16 = stackalloc byte[32];
+        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32], nativeDynamic = stackalloc byte[24], nativeGroup = stackalloc byte[32], nativeStorage16 = stackalloc byte[32], nativeDrawParameters = stackalloc byte[24];
         Span<byte> nativeBase = stackalloc byte[220];
         nativeBase.Clear(); Put32(nativeBase, 0, robust ? 1u : 0u);
         InitHeader(nativeFeature, (uint)DirectVulkanStruct.PhysicalDeviceSynchronization2Features);
@@ -905,10 +905,12 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         InitHeader(nativeMultiview, (uint)DirectVulkanStruct.PhysicalDeviceMultiviewFeatures);
         Put32(nativeMultiview, 16, multiview ? 1u : 0u);
         InitHeader(nativeGroup, 1000070001); Put32(nativeGroup, 16, 1);
+        bool drawParameters = (enabled & GuestExtension.ShaderDrawParameters) != 0;
+        InitHeader(nativeDrawParameters, 1000063000); Put32(nativeDrawParameters, 16, drawParameters ? 1u : 0u);
         InitHeader(nativeStorage16, 1000083000); Put32(nativeStorage16, 16, storage16 ? 1u : 0u);
         InitHeader(nativeDynamic, 1000044003); Put32(nativeDynamic, 16, dynamicRendering ? 1u : 0u);
         fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name, depthResolveExt = DepthResolveName, dynamicExt = DynamicRenderingName,
-            feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview, dynamicFeature = nativeDynamic, group = nativeGroup, baseFeature = nativeBase, storageFeature = nativeStorage16)
+            feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview, dynamicFeature = nativeDynamic, group = nativeGroup, baseFeature = nativeBase, storageFeature = nativeStorage16, drawParametersFeature = nativeDrawParameters)
         {
             if (robust) ci.Features = baseFeature;
             byte** nativeExtensions = stackalloc byte*[9];
@@ -924,6 +926,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (ci.ExtensionCount != 0) ci.Extensions = nativeExtensions;
             if (sync2) ci.Next = feature;
             if (storage16) { PutPointer(nativeStorage16, 8, ci.Next); ci.Next = storageFeature; }
+            if (drawParameters) { PutPointer(nativeDrawParameters, 8, ci.Next); ci.Next = drawParametersFeature; }
             if (timeline) { PutPointer(nativeTimeline, 8, ci.Next); ci.Next = timelineFeature; }
             if (explicitGroup)
             {

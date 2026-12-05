@@ -203,12 +203,13 @@ static int run_promoted(void) {
                           "VK_KHR_device_group",
                           "VK_KHR_storage_buffer_storage_class",
                           "VK_KHR_16bit_storage",
-                          "VK_KHR_relaxed_block_layout"};
+                          "VK_KHR_relaxed_block_layout",
+                          "VK_KHR_shader_draw_parameters"};
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                               .queueCreateInfoCount = 1,
                               .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = 20,
+                              .enabledExtensionCount = 21,
                               .ppEnabledExtensionNames = exts,
                               .pNext = &features};
     VkDevice device = NULL;
@@ -258,10 +259,10 @@ static int run_promoted(void) {
     storage16.uniformAndStorageBuffer16BitAccess = VK_FALSE;
     dci.enabledExtensionCount = 6;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 20;
+    dci.enabledExtensionCount = 21;
     dci.enabledExtensionCount = 13;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
-    dci.enabledExtensionCount = 20;
+    dci.enabledExtensionCount = 21;
     dynamicRendering.dynamicRendering = 2;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
     dynamicRendering.dynamicRendering = VK_TRUE;
@@ -311,7 +312,7 @@ static int run_promoted(void) {
     CHECK(createSem && createSem(device, &semInfo, NULL, &disabledSemaphore) == VK_ERROR_FEATURE_NOT_PRESENT);
     vkDestroyDevice(device, NULL);
     device = NULL;
-    dci.enabledExtensionCount = 20;
+    dci.enabledExtensionCount = 21;
     timeline.pNext = &multiview;
     multiview.multiview = VK_FALSE;
     dynamicRendering.dynamicRendering = VK_FALSE;
@@ -360,7 +361,7 @@ static int run_promoted(void) {
     sync2.synchronization2 = VK_TRUE;
     timeline.timelineSemaphore = VK_TRUE;
     timeline.pNext = &multiview;
-    dci.enabledExtensionCount = 20;
+    dci.enabledExtensionCount = 21;
     VkPhysicalDevice wrongPhysical[2] = {(VkPhysicalDevice)(uintptr_t)0x1234, physical};
     VkDeviceGroupDeviceCreateInfo groupCreate = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO,
                                                  .pNext = &features,
