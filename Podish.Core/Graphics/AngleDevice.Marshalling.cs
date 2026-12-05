@@ -17,7 +17,7 @@ internal sealed unsafe partial class AngleDevice
     private const uint PixelPackBufferBinding = 0x88ED, PixelUnpackBufferBinding = 0x88EF;
     private const uint PackAlignment = 0x0D05, UnpackAlignment = 0x0CF5;
 
-    private readonly record struct Attribute(int Size, uint Type, byte Normalized, int Stride, uint Address, bool Integer);
+    private readonly record struct Attribute(int Size, uint Type, byte Normalized, int Stride, ulong Address, bool Integer);
 
     private nint Gl(string name) => _angle.Gl[Array.IndexOf(GlNames, name)];
 
@@ -150,7 +150,7 @@ internal sealed unsafe partial class AngleDevice
         return 1;
     }
 
-    private int PixelStorei(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int PixelStorei(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         var valid = a[0] is PackAlignment or UnpackAlignment ||
                     ((context.Version >= 3 || context.Managed != null) && a[0] is 0x0CF2 or 0x0CF3 or 0x0CF4) ||
@@ -161,7 +161,7 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private static int BindBuffer(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private static int BindBuffer(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (context.Version < 3 && a[0] is not (ArrayBuffer or ElementBuffer)) return Flag(context, InvalidEnum);
         ((delegate* unmanaged[Cdecl]<uint, uint, void>)proc)(a[0], a[1]);
@@ -181,7 +181,7 @@ internal sealed unsafe partial class AngleDevice
 
     private static bool IsBridgeState(uint name) => name is 0x821B or 0x821C or 0x821D;
 
-    private static int WriteBridgeState<T>(Context context, uint name, uint address, GuestMemory guest)
+    private static int WriteBridgeState<T>(Context context, uint name, ulong address, GuestMemory guest)
         where T : unmanaged, INumberBase<T>
     {
         if (context.Version < 3) return Flag(context, InvalidEnum);
@@ -236,10 +236,10 @@ internal sealed unsafe partial class AngleDevice
     // New pointer-return ABI for compiler-free GLES thunks. The legacy
     // copy-out glGetString/ioctl cases remain unchanged.
     private int GetGeneratedString(Session session, FiberTask task, uint contextId, Context context,
-        bool indexed, Span<uint> a, GuestMemory guest)
+        bool indexed, GlesArgs a, GuestMemory guest)
     {
         uint name = a[0], index = indexed ? a[1] : 0;
-        uint output = a[2];
+        ulong output = a.Pointer(2);
         if (!indexed && !IsStringName(name))
         {
             Flag(context, InvalidEnum);
@@ -278,12 +278,11 @@ internal sealed unsafe partial class AngleDevice
             address = session.Strings.Store(task, contextId, name, index, indexed, text);
             if (address == 0) return -(int)Errno.ENOMEM;
         }
-        uint value = checked((uint)address);
-        guest.Write(output, MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in value)));
+        guest.WritePointer(output, address);
         return 0;
     }
 
-    private static int GetString(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private static int GetString(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (a[2] == 0) return -(int)Errno.EINVAL;
         if (!IsStringName(a[0]))
@@ -295,20 +294,20 @@ internal sealed unsafe partial class AngleDevice
         {
             ReadOnlySpan<byte> extensions = context.Managed == null ? "\0"u8 : ManagedExtensionString;
             if (a[2] < extensions.Length) return -(int)Errno.EINVAL;
-            guest.Write(a[1], extensions);
+            guest.Write(a.Pointer(1), extensions);
             return 0;
         }
         var text = ((delegate* unmanaged[Cdecl]<uint, byte*>)proc)(a[0]);
         if (text == null) return -(int)Errno.EINVAL;
         var reported = ReportedString(context, a[0], text);
         var length = (int)Math.Min(a[2] - 1, (uint)reported.Length);
-        if ((ulong)a[1] + (uint)length > uint.MaxValue) throw new GuestTransferException(Errno.EFAULT);
-        guest.Write(a[1], reported[..length]);
-        guest.Write(a[1] + (uint)length, "\0"u8);
+        if (a.Pointer(1) > ulong.MaxValue - (uint)length) throw new GuestTransferException(Errno.EFAULT);
+        guest.Write(a.Pointer(1), reported[..length]);
+        guest.Write(a.Pointer(1) + (uint)length, "\0"u8);
         return 0;
     }
 
-    private static int GetStringi(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private static int GetStringi(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (a[0] != 0x1F03 || context.Managed == null || a[1] >= ManagedExtensions.Length)
         {
@@ -317,19 +316,19 @@ internal sealed unsafe partial class AngleDevice
         }
         var text = ManagedExtensions[a[1]];
         if (a[3] < text.Length) return -(int)Errno.EINVAL;
-        guest.Write(a[2], text);
+        guest.Write(a.Pointer(2), text);
         return 0;
     }
 
-    private int ShaderSource(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int ShaderSource(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if (a[1] > 1024) return Flag(context, InvalidValue);
         var count = (int)a[1];
-        Span<uint> addresses = stackalloc uint[count];
+        Span<ulong> addresses = stackalloc ulong[count];
+        guest.ReadPointers(a.Pointer(2), addresses);
         Span<int> lengths = stackalloc int[count];
-        guest.Read(a[2], MemoryMarshal.AsBytes(addresses));
-        if (a[3] == 0) lengths.Fill(-1);
-        else guest.Read(a[3], MemoryMarshal.AsBytes(lengths));
+        if (a.Pointer(3) == 0) lengths.Fill(-1);
+        else guest.Read(a.Pointer(3), MemoryMarshal.AsBytes(lengths));
         var pins = new GCHandle[count];
         var strings = stackalloc nint[count];
         var segments = context.Managed == null ? null : new byte[count][];
@@ -386,14 +385,14 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private int VertexAttribPointer(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        VertexAttribPointer(context, proc, a[0], (int)a[1], a[2], (byte)a[3], (int)a[4], a[5], integer: false);
+    private int VertexAttribPointer(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
+        VertexAttribPointer(context, proc, a[0], (int)a[1], a[2], (byte)a[3], (int)a[4], a.Pointer(5), integer: false);
 
-    private int VertexAttribIPointer(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        VertexAttribPointer(context, proc, a[0], (int)a[1], a[2], 0, (int)a[3], a[4], integer: true);
+    private int VertexAttribIPointer(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
+        VertexAttribPointer(context, proc, a[0], (int)a[1], a[2], 0, (int)a[3], a.Pointer(4), integer: true);
 
     private int VertexAttribPointer(Context context, nint proc, uint index, int size, uint type,
-        byte normalized, int stride, uint address, bool integer)
+        byte normalized, int stride, ulong address, bool integer)
     {
         if (index >= GetInteger(0x8869) || size is < 1 or > 4 || stride < 0)
             return Flag(context, InvalidValue);
@@ -420,21 +419,23 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private int GetVertexAttribPointerv(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int GetVertexAttribPointerv(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         nint pointer = -1;
         ((delegate* unmanaged[Cdecl]<uint, uint, nint*, void>)proc)(a[0], a[1], &pointer);
         if (pointer == -1) return 0;
-        var address = DefaultVertexArray(context) && context.Attributes.TryGetValue(a[0], out var attribute)
-            ? attribute.Address : (uint)pointer;
-        guest.Write(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in address)));
+        ulong address = DefaultVertexArray(context) && context.Attributes.TryGetValue(a[0], out var attribute)
+            ? attribute.Address
+            : GetAttributeInteger(a[0], 0x889F /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */) != 0
+                ? (ulong)(nuint)pointer : 0;
+        guest.WritePointer(a.Pointer(2), address);
         return 0;
     }
 
-    private int DrawArrays(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
+    private int DrawArrays(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
         DrawArrays(context, proc, a[0], (int)a[1], (int)a[2], 1, instanced: false, guest);
 
-    private int DrawArraysInstanced(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
+    private int DrawArraysInstanced(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
         DrawArrays(context, proc, a[0], (int)a[1], (int)a[2], (int)a[3], instanced: true, guest);
 
     private int DrawArrays(Context context, nint proc, uint mode, int first, int count, int instances,
@@ -452,17 +453,17 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private int DrawElements(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        DrawElements(context, proc, GlDrawElements, a[0], (int)a[1], a[2], a[3], 1, 0, 0, guest);
+    private int DrawElements(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
+        DrawElements(context, proc, GlDrawElements, a[0], (int)a[1], a[2], a.Pointer(3), 1, 0, 0, guest);
 
-    private int DrawElementsInstanced(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        DrawElements(context, proc, GlDrawElementsInstanced, a[0], (int)a[1], a[2], a[3], (int)a[4], 0, 0, guest);
+    private int DrawElementsInstanced(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
+        DrawElements(context, proc, GlDrawElementsInstanced, a[0], (int)a[1], a[2], a.Pointer(3), (int)a[4], 0, 0, guest);
 
-    private int DrawRangeElements(Context context, nint proc, Span<uint> a, GuestMemory guest) =>
-        DrawElements(context, proc, GlDrawRangeElements, a[0], (int)a[3], a[4], a[5], 1, a[1], a[2], guest);
+    private int DrawRangeElements(Context context, nint proc, GlesArgs a, GuestMemory guest) =>
+        DrawElements(context, proc, GlDrawRangeElements, a[0], (int)a[3], a[4], a.Pointer(5), 1, a[1], a[2], guest);
 
     private int DrawElements(Context context, nint proc, int op, uint mode, int count, uint type,
-        uint address, int instances, uint start, uint end, GuestMemory guest)
+        ulong address, int instances, uint start, uint end, GuestMemory guest)
     {
         if (count < 0 || instances < 0 || end < start) return Flag(context, InvalidValue);
         var elementSize = type switch { 0x1401 => 1, 0x1403 => 2, 0x1405 when context.Version >= 3 => 4, _ => 0 };

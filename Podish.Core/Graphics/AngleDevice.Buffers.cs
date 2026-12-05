@@ -51,12 +51,12 @@ internal sealed unsafe partial class AngleDevice
         return GetNativeBufferPointer(context, target) == mapping.Native ? mapping : null;
     }
 
-    private int MapBufferRange(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int MapBufferRange(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         var target = a[0];
         var binding = BufferBinding(target);
-        var offset = (int)a[1];
-        var length = (int)a[2];
+        var offset = a.NativeInt(1);
+        var length = a.NativeInt(2);
         var access = a[3];
         if (binding == 0) return Flag(context, InvalidEnum);
         if (offset < 0 || length < 0 || (access & ~0x3Fu) != 0) return Flag(context, InvalidValue);
@@ -71,7 +71,7 @@ internal sealed unsafe partial class AngleDevice
 
         var map = (delegate* unmanaged[Cdecl]<uint, nint, nint, uint, void*>)proc;
         var unmap = (delegate* unmanaged[Cdecl]<uint, byte>)Gl("glUnmapBuffer");
-        var staging = guest.AllocateStaging(length);
+        var staging = guest.AllocateStaging((int)length);
         void* native = null;
         var installed = false;
         try
@@ -82,16 +82,15 @@ internal sealed unsafe partial class AngleDevice
             {
                 var original = map(target, offset, length, MapRead);
                 if (original == null) return 0;
-                try { guest.Write(staging.Address, new ReadOnlySpan<byte>(original, length)); }
+                try { guest.Write(staging.Address, new ReadOnlySpan<byte>(original, (int)length)); }
                 finally { unmap(target); }
             }
             native = map(target, offset, length, access);
             if (native == null) return 0;
             if ((access & MapRead) != 0)
-                guest.Write(staging.Address, new ReadOnlySpan<byte>(native, length));
-            uint address = staging.Address;
-            guest.Write(a[4], MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in address)));
-            context.Shared.BufferMappings.Add(name, new BufferMapping((nint)native, staging, length, access));
+                guest.Write(staging.Address, new ReadOnlySpan<byte>(native, (int)length));
+            guest.WritePointer(a.Pointer(4), staging.Address);
+            context.Shared.BufferMappings.Add(name, new BufferMapping((nint)native, staging, (int)length, access));
             installed = true;
             return 0;
         }
@@ -105,19 +104,19 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private int FlushMappedBufferRange(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int FlushMappedBufferRange(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
-        var offset = (int)a[1];
-        var length = (int)a[2];
+        var offset = a.NativeInt(1);
+        var length = a.NativeInt(2);
         var mapping = BoundMapping(context, a[0], out _);
         if (mapping != null && (mapping.Access & MapFlushExplicit) != 0 &&
-            offset >= 0 && length >= 0 && (long)offset + length <= mapping.Length)
-            mapping.Write(guest, offset, length);
+            offset >= 0 && length >= 0 && offset <= mapping.Length && length <= mapping.Length - offset)
+            mapping.Write(guest, (int)offset, (int)length);
         ((delegate* unmanaged[Cdecl]<uint, nint, nint, void>)proc)(a[0], offset, length);
         return 0;
     }
 
-    private int UnmapBuffer(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int UnmapBuffer(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         var unmap = (delegate* unmanaged[Cdecl]<uint, byte>)proc;
         var mapping = BoundMapping(context, a[0], out var name);
@@ -136,22 +135,23 @@ internal sealed unsafe partial class AngleDevice
         return result;
     }
 
-    private int GetBufferPointerv(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int GetBufferPointerv(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         nint pointer = -1;
         ((delegate* unmanaged[Cdecl]<uint, uint, nint*, void>)proc)(a[0], a[1], &pointer);
         if (pointer == -1) return 0;
         var mapping = pointer == 0 ? null : BoundMapping(context, a[0], out _);
         var address = mapping?.Staging.Address ?? 0;
-        guest.Write(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in address)));
+        guest.WritePointer(a.Pointer(2), address);
         return 0;
     }
 
-    private int BufferData(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int BufferData(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
-        var length = (int)a[1];
+        var length = a.NativeInt(1);
         if (length < 0) return Flag(context, InvalidValue);
-        var data = a[2] == 0 ? null : guest.Input(a[2], length);
+        if (length > int.MaxValue) return Flag(context, 0x0505);
+        var data = a.Pointer(2) == 0 ? null : guest.Input(a.Pointer(2), a.TransferLength(1));
         var mapping = BoundMapping(context, a[0], out var name);
         fixed (byte* ptr = data)
             ((delegate* unmanaged[Cdecl]<uint, nint, void*, uint, void>)proc)(a[0], length, ptr, a[3]);
@@ -164,9 +164,9 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private int DeleteBuffers(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int DeleteBuffers(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
-        var data = guest.Input(a[1], Count(a[0], 4))!;
+        var data = guest.Input(a.Pointer(1), Count(a[0], 4))!;
         var names = MemoryMarshal.Cast<byte, uint>(data.AsSpan(0, (int)a[0] * 4));
         try
         {

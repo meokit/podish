@@ -11,7 +11,7 @@ rendering from presentation.
 | Component | Role / decision |
 |---|---|
 | `graphics/bridge/{abi,gles,elf,generate}.py` | One registry/wire ordering for 250 GLES exports, deterministic compiler-free i386/AArch64 ELF, embedding at build. No second Zink guest library. |
-| `AngleDevice*.cs`, `GuestMemory`, `GuestGraphicsStringCache` | Native device translates i386 wire pointers, arrays, buffer maps, GLsync tokens, GL/EGL errors, context/session/share groups and bindings. Now dispatches through `HostGlLibrary` instead of a fixed ANGLE library. |
+| `AngleDevice*.cs`, `GuestMemory`, `GuestGraphicsStringCache` | Native device translates i386 and AArch64 wire pointers, arrays, buffer maps, GLsync tokens, GL/EGL errors, context/session/share groups and bindings. Now dispatches through `HostGlLibrary` instead of a fixed ANGLE library. |
 | `BrowserAngleGles.cs`, ANGLE WebGPU JS | AArch64 64-bit frame and browser GPU resources; shares generated registry and guest string storage. No native Vulkan dependency. Reuse the ABI and validation policy; browser imports are not native EGL pointers. |
 | `graphics/guest/{egl,wayland,android-window,gbm}.c` | Keep real guest native window ABI, Wayland proxy and Android dequeue/queue/callback glue. No guest callback passed to native EGL. Move remaining portable EGL bookkeeping to C# incrementally. |
 | `scripts/apple/host-zink` | Static Mesa Zink EGL framework accepts a Vulkan resolver and grants an exclusive initialized EGL display lease to C#. No hidden primary context or legacy command/context callbacks. |
@@ -520,3 +520,109 @@ Actual acceptance on Apple M5 Max:
 
 Logs: `/tmp/host-gl-kk-only-*.log`,
 `/tmp/host-gl-kk-only-{zink,angle}-wayland/`.
+
+## Slice 4: Native AArch64 GLES, real Bionic loader
+
+The native C# dispatcher now consumes both existing generated frame
+formats. It does **not** generate a second GL dispatcher or use browser
+interop for native AArch64.
+
+- Guest architecture determines the allowed request: 32-bit
+  `0xc0305047` (plus the existing i386 legacy request), or 64-bit
+  `0xc0605047`. Only the negotiated frame is captured once. Native ioctl
+  result writes use the same guest word width (signed result extended
+  to 64 bits for AArch64), including async presentation replies.
+- `GlesArgs` makes the distinction between 32-bit scalars, pointer-width
+  values, signed `GLintptr/GLsizeiptr`, and opaque GLsync tokens explicit.
+  A nonzero upper word of a scalar is rejected, not truncated. GLSL floats
+  and the two halves of GLuint64 keep the established ABI. The one
+  compiler-independent declaration registry still produces the same
+  250 guest symbols for i386 and AArch64.
+- `GuestMemory` validates actual guest virtual ranges, reads pointer
+  arrays at the guest width, and writes full-width pointer outputs.
+  Shader arrays, client vertices/indices, VBO/PBO offsets, mapping and
+  string staging and outputs, EGL negotiation, and sync-token lookup
+  share these helpers. Unbounded transfers are rejected before narrowing
+  a size; buffer allocations exceeding the existing signed-32-bit
+  allocation range are explicitly reported as GL_OUT_OF_MEMORY rather
+  than allocating a truncated-sized buffer. No native GL pointer is
+  returned to the guest.
+- The loader selects the actual initial guest architecture before
+  mounting the corresponding embedded ELF, prior to running guest
+  instructions. AArch64 uses
+  `/run/podish-gles-generated/libGLES_podish_thunks.so`; a regular
+  placeholder at its Android vendor dependency path is overmounted
+  read-only with the same embedded ELF. The i386 EGL/GBM adapter path
+  is unchanged. Built-in AArch64 GBM adapter is not implemented.
+- `graphics/build-android-generated-glue.sh` compiles the same guest
+  EGL/ANativeWindow/Wayland adapter with NDK API 33 and an explicit
+  native SONAME `libGLES_podish_host.so`. The existing WebGPU split
+  builder uses this common script with its original SONAME and
+  gralloc build. Native headless AArch64 negotiates pbuffer only;
+  Android native-buffer and no-config window extensions are not
+  advertised before the corresponding path is implemented. Existing
+  browser profile defaults remain intact.
+
+The expanded probe exposed a real Mesa 25.0.7 GLES2 GLThread issue:
+uploaded client arrays use a base-instance command absent from the
+GLES2 dispatch table, returning GL_INVALID_OPERATION on an otherwise
+valid draw. Disabling GLThread in a diagnostic proved the same client
+data rendered correctly. `mesa-gles2-glthread.patch` restricts this
+native Mesa framework's GLES2 contexts to the ordinary synchronous
+GL frontend (even if a host GLThread override requests enablement).
+It does not change Gallium/Vulkan queue submission, add staging GL
+objects in the guest namespace, or introduce frame-pixel readback.
+The valid client array upload remains the driver's responsibility.
+
+### Reproduce
+
+```sh
+graphics/build-android-generated-glue.sh "$ndk" "$mesa_source" /tmp/a64-glue
+dotnet build Podish.Cli -c Release -p:FiberGuestI386=false -p:FiberGuestAArch64=true
+PODISH_HOST_GL_BACKEND=angle PODISH_ANGLE_DIR="$angle" \
+  tests/gles/run-aarch64-headless.sh "$cli" "$android_root" "$ndk_clang" /tmp/a64-glue
+PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" \
+  PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY="$kosmickrisp" \
+  tests/gles/run-aarch64-headless.sh "$cli" "$android_root" "$ndk_clang" /tmp/a64-glue
+```
+
+The runner builds actual API 33 Bionic applications with the split EGL
+adapter as a dependency. It installs only the adapter and an empty core
+placeholder in a private minimal root containing the real Android 13
+dynamic linker and libraries; successful loading therefore exercises
+the embedded host-provided ELF, not the on-disk build-time copy.
+
+### Acceptance (Apple M5 Max)
+
+| Gate | Actual result |
+|---|---|
+| AArch64 Bionic / native ANGLE GLES2 | PASS real shader/VBO and client array draws, errors, pbuffer, shared objects and separate guest pthread contexts/surfaces |
+| AArch64 Bionic / native Zink KosmicKrisp GLES2 | PASS same probe, including client indices, explicit non-ES3 capability, real GL errors; repeat with Mesa GLThread enable override PASS |
+| AArch64 native ANGLE GLES3 | PASS actual VAO, 3D textures, pixel-store/PBO, uniform vectors/arrays, buffer mapping/flush, sync and share-group API |
+| High address and wide signed arguments | PASS actual mmap above 4 GiB: ioctl frame, shader pointer/length arrays, GL input/output and cached string output; full VBO offset round trip, high mapping output destination, invalid large sizes/offsets and forged high sync token rejected without alias |
+| IA-32 generated and legacy ANGLE GLES3 | PASS |
+| IA-32 native ANGLE/Zink shared Wayland | PASS 8 frames/resize, both reader wait/cancel tests, cached import retirement; stock Weston 1186 / 1168 transfers/compositions respectively in bounded 3-second run |
+| Native driver selection | PASS KosmicKrisp-only Zink and actual alternate-ICD rejection |
+| AArch64 guest Direct Vulkan native-buffer regression | PASS typed allocation, pending acquire/fence/epoch and 1024 real GPU pixels red then green |
+| Browser split guest adapter | PASS shared builder, real Bionic wire oracle 15 calls and fork-safe descriptor cache |
+| Actual browser GLES3/WebGPU | PASS published Chrome probe 540x320, red center and (32,64,128) corner |
+| Common argument/epoch tests and generated ELF | PASS 7/7 and 9/9, generated source check |
+
+The Weston numbers are smoke work counts, not FPS measurements or a
+formal performance ranking. Zink remains GLES2-only on this native
+driver, and its known Mesa feature warnings remain.
+
+**Remaining Android milestones:** complete native PGR1 gralloc
+buffer/window binding with actual acquire/release fences, negotiate
+the real Android pixel format and stride for the shared GPU copy,
+then import and sample gralloc EGLImages for SurfaceFlinger through
+the same backing/reader epoch mechanism. A headless Bionic adapter
+does not prove stock Android HAL loading, SurfaceFlinger or HWC
+presentation. No Android image/window capability is claimed yet.
+Native AArch64 Linux distro Wayland adapters and iOS packaging also
+remain unverified. Do not replace the browser Android profile or
+introduce CPU frame relays to work around any of these gates.
+
+Logs: `/tmp/host-gl-a64-{angle,zink,zink-glthread}-final.log`,
+`/tmp/host-gl-a64-regression-{angle,zink}-wayland/`,
+`/tmp/host-gl-a64-*.log`.

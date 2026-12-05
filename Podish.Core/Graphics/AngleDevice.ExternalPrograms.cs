@@ -16,7 +16,7 @@ internal sealed unsafe partial class AngleDevice
 
     private bool IsProgram(uint program) => ((delegate* unmanaged[Cdecl]<uint, byte>)Gl("glIsProgram"))(program) != 0;
 
-    private bool DispatchExternalProgramGl(Context context, uint op, Span<uint> a, GuestMemory guest, out int value)
+    private bool DispatchExternalProgramGl(Context context, uint op, GlesArgs a, GuestMemory guest, out int value)
     {
         var state = context.Managed!;
         value = 0;
@@ -82,7 +82,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private static int WriteShaderSource(Context context, Span<uint> a, GuestMemory guest, byte[] source)
+    private static int WriteShaderSource(Context context, GlesArgs a, GuestMemory guest, byte[] source)
     {
         if ((int)a[1] < 0) return Flag(context, InvalidValue);
         var capacity = Count(a[1], 1);
@@ -91,9 +91,9 @@ internal sealed unsafe partial class AngleDevice
         {
             var output = new byte[length + 1];
             source.AsSpan(0, length).CopyTo(output);
-            guest.Write(a[3], output);
+            guest.Write(a.Pointer(3), output);
         }
-        if (a[2] != 0) guest.Write(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in length)));
+        if (a.Pointer(2) != 0) guest.Write(a.Pointer(2), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in length)));
         return 0;
     }
 
@@ -154,14 +154,14 @@ internal sealed unsafe partial class AngleDevice
         if (external.UniformIndices.Count != 0) state.ExternalPrograms[program] = external;
     }
 
-    private int GetActiveUniform(Context context, nint proc, Span<uint> a, GuestMemory guest)
+    private int GetActiveUniform(Context context, nint proc, GlesArgs a, GuestMemory guest)
     {
         if ((int)a[2] < 0) return Flag(context, InvalidValue);
-        var length = guest.Output(a[3], sizeof(int), nullable: true);
-        var size = guest.Output(a[4], sizeof(int));
-        var type = guest.Output(a[5], sizeof(uint));
+        var length = guest.Output(a.Pointer(3), sizeof(int), nullable: true);
+        var size = guest.Output(a.Pointer(4), sizeof(int));
+        var type = guest.Output(a.Pointer(5), sizeof(uint));
         var capacity = Count(a[2], 1);
-        var name = guest.Output(a[6], capacity);
+        var name = guest.Output(a.Pointer(6), capacity);
         var external = context.Managed?.ExternalPrograms.GetValueOrDefault(a[0])?.UniformIndices.Contains(a[1]) == true;
         var getError = (delegate* unmanaged[Cdecl]<uint>)Gl("glGetError");
         if (external) SaveNativeErrors(context, getError);
@@ -170,10 +170,10 @@ internal sealed unsafe partial class AngleDevice
                 (a[0], a[1], capacity, len, sizePtr, typePtr, namePtr);
         if (external && CheckNativeError(context, getError))
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(type!, SamplerExternal);
-        guest.WriteOutput(a[3], length, sizeof(int));
-        guest.WriteOutput(a[4], size, sizeof(int));
-        guest.WriteOutput(a[5], type, sizeof(uint));
-        guest.WriteOutput(a[6], name, capacity);
+        guest.WriteOutput(a.Pointer(3), length, sizeof(int));
+        guest.WriteOutput(a.Pointer(4), size, sizeof(int));
+        guest.WriteOutput(a.Pointer(5), type, sizeof(uint));
+        guest.WriteOutput(a.Pointer(6), name, capacity);
         return 0;
     }
 

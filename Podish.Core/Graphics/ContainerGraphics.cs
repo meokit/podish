@@ -13,16 +13,10 @@ internal static class ContainerGraphics
     internal static AngleDevice? Mount(SyscallManager syscalls, KernelScheduler scheduler,
         FramebufferDevice? framebuffer, VirtualConsoleInput? kmsInput, bool gles, bool kmsDrm,
         KmsEglWindow? kmsWindow, VirtualDrmScanout? compositorScanout, KmsEglOutput? compositorTextures, ILogger logger,
-        string? angleDirectory = null, string? guestDirectory = null,
-        bool useGuestKmsLibraries = false, bool linearWayland = false)
+        string? angleDirectory = null, bool linearWayland = false)
     {
         if (gles && OperatingSystem.IsBrowser())
             throw new ContainerConfigurationException("ANGLE GLES is not available in browser WebAssembly.");
-
-        var guest = !string.IsNullOrWhiteSpace(guestDirectory)
-            ? guestDirectory
-            : Environment.GetEnvironmentVariable("PODISH_GLES_GUEST_DIR") ??
-              Path.GetFullPath("artifacts/podish-gles/guest");
 
         try
         {
@@ -30,12 +24,6 @@ internal static class ContainerGraphics
             if (selection?.IsZink == true &&
                 (framebuffer != null || kmsDrm || kmsWindow != null || compositorScanout != null || compositorTextures != null))
                 throw new InvalidOperationException("Direct Host Zink requires the shared linear GPU presentation path, not ANGLE texture or KMS output.");
-            if (gles || (kmsDrm && !useGuestKmsLibraries))
-                MountGuestLibraries(syscalls, guest, gles,
-                    !useGuestKmsLibraries && (kmsDrm || compositorTextures != null),
-                    selection?.IsZink == true || linearWayland ||
-                    Environment.GetEnvironmentVariable("PODISH_GENERATED_GLES") == "1");
-
             var device = gles ? new AngleDevice(selection!, framebuffer, kmsWindow, logger, compositorTextures, linearWayland: linearWayland) : null;
             try
             {
@@ -69,7 +57,39 @@ internal static class ContainerGraphics
         }
     }
 
-    private static void MountGuestLibraries(SyscallManager syscalls, string guest, bool gles, bool kmsDrm, bool generatedGles)
+    // Mount the correct ELF only after the initial ELF loader has selected
+    // the guest architecture (including mixed-architecture host builds).
+    internal static void MountGuestLibraries(SyscallManager syscalls, bool aarch64, bool gles, bool kmsDrm,
+        bool generatedGles, string? guestDirectory)
+    {
+        try
+        {
+            if (aarch64)
+            {
+                if (kmsDrm)
+                    throw new PlatformNotSupportedException("Built-in guest GBM glue currently targets IA-32.");
+                if (gles)
+                {
+                    var split = syscalls.PathWalk(GeneratedGlesLibraries.Aarch64VendorPath, followLink: false);
+                    GeneratedGlesLibraries.MountAarch64(syscalls,
+                        exposeVendorDependency: split.Dentry?.Inode?.Type == InodeType.File);
+                }
+                return;
+            }
+
+            var guest = !string.IsNullOrWhiteSpace(guestDirectory) ? guestDirectory :
+                Environment.GetEnvironmentVariable("PODISH_GLES_GUEST_DIR") ??
+                Path.GetFullPath("artifacts/podish-gles/guest");
+            MountI386Libraries(syscalls, guest, gles, kmsDrm, generatedGles);
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException or
+                                   InvalidOperationException or PlatformNotSupportedException)
+        {
+            throw new ContainerConfigurationException($"Could not mount guest graphics libraries. {ex.Message}");
+        }
+    }
+
+    private static void MountI386Libraries(SyscallManager syscalls, string guest, bool gles, bool kmsDrm, bool generatedGles)
     {
         using var source = new MountFile(syscalls.CreateDetachedTmpfsMount("podish-gles"));
         var root = source.Mount!.Root;

@@ -446,8 +446,7 @@ public sealed class ContainerRuntimeService
             {
                 gles = ContainerGraphics.Mount(runtime.Syscalls, scheduler, request.Framebuffer, request.KmsInput,
                     request.EnableGles, request.EnableKmsDrm, request.KmsWindow, request.CompositorScanout,
-                    request.CompositorTextures, _logger, request.AngleLibraryDirectory, request.GlesGuestLibraryDirectory,
-                    request.UseGuestKmsLibraries, linearWayland: linearWayland);
+                    request.CompositorTextures, _logger, request.AngleLibraryDirectory, linearWayland: linearWayland);
             }
 
 #if PODISH_NATIVE_VULKAN
@@ -548,7 +547,7 @@ public sealed class ContainerRuntimeService
             {
                 const string prefix = "LD_LIBRARY_PATH=";
                 var previous = request.GuestEnvs.LastOrDefault(env => env.StartsWith(prefix, StringComparison.Ordinal));
-                autoEnvs.Add(prefix + ContainerGraphics.GuestPath +
+                autoEnvs.Add(prefix + ContainerGraphics.GuestPath + ":" + GeneratedGlesLibraries.Aarch64GuestPath +
                              (previous?.Length > prefix.Length ? ":" + previous[prefix.Length..] : ""));
             }
 
@@ -583,6 +582,14 @@ public sealed class ContainerRuntimeService
                         resolvedCredentials.SupplementaryGroups,
                         androidServices: request.EnableAndroidBinder),
                 workingDirectory);
+            if (request.EnableGles || (request.EnableKmsDrm && !request.UseGuestKmsLibraries))
+            {
+                startupPhase = "mount-guest-graphics-libraries";
+                ContainerGraphics.MountGuestLibraries(runtime.Syscalls, mainTask.CPU.IsAArch64, request.EnableGles,
+                    !request.UseGuestKmsLibraries && (request.EnableKmsDrm || request.CompositorTextures != null),
+                    gles?.RequiresGeneratedGuestLibraries == true || Environment.GetEnvironmentVariable("PODISH_GENERATED_GLES") == "1",
+                    request.GlesGuestLibraryDirectory);
+            }
             if (request.AArch64VirtualCpuCount > 1 && scheduler.GetVirtualCpuCount(mainTask.CPU.IsAArch64) == 1)
             {
                 var feature = mainTask.CPU.IsAArch64 ? "FiberAArch64Smp" : "FiberI386Smp";

@@ -62,7 +62,7 @@ internal sealed unsafe partial class AngleDevice
     internal DrmScanoutBuffer? AllocateTextureBo(uint width, uint height, uint format) =>
         _kms?.AllocateTexture(width, height, format);
 
-    private int ImportImage(Session session, FiberTask task, Span<uint> args)
+    private int ImportImage(Session session, FiberTask task, GlesArgs args)
     {
         if (session != _managedOwner) return -0x3009;
         if (session.Images.Count >= MaxObjects) return -0x3003;
@@ -101,7 +101,7 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private bool DispatchManagedGl(Context context, uint op, Span<uint> a, GuestMemory guest, out int value)
+    private bool DispatchManagedGl(Context context, uint op, GlesArgs a, GuestMemory guest, out int value)
     {
         var state = context.Managed!;
         value = 0;
@@ -119,7 +119,7 @@ internal sealed unsafe partial class AngleDevice
                 value = Flag(context, InvalidOperation);
                 return true;
             case GlDeleteSamplers:
-                var names = guest.Input(a[1], Count(a[0], 4))!;
+                var names = guest.Input(a.Pointer(1), Count(a[0], 4))!;
                 var samplers = MemoryMarshal.Cast<byte, uint>(names.AsSpan(0, (int)a[0] * 4));
                 for (var i = 0; i < samplers.Length; i++)
                     if (_kms!.OwnsSampler(samplers[i])) samplers[i] = 0;
@@ -187,7 +187,7 @@ internal sealed unsafe partial class AngleDevice
                 return false;
             case GlDeleteFramebuffers:
                 value = DispatchGl(context, op, a, guest);
-                foreach (uint name in MemoryMarshal.Cast<byte, uint>(guest.Input(a[1], Count(a[0], 4))))
+                foreach (uint name in MemoryMarshal.Cast<byte, uint>(guest.Input(a.Pointer(1), Count(a[0], 4))))
                 {
                     state.Detach(name);
                     state.TextureAttachments.Remove(name);
@@ -195,7 +195,7 @@ internal sealed unsafe partial class AngleDevice
                 return true;
             case GlDeleteRenderbuffers:
                 var currentFramebuffer = (uint)GetInteger(0x8CA6);
-                foreach (uint name in MemoryMarshal.Cast<byte, uint>(guest.Input(a[1], Count(a[0], 4))))
+                foreach (uint name in MemoryMarshal.Cast<byte, uint>(guest.Input(a.Pointer(1), Count(a[0], 4))))
                 {
                     if (state.Framebuffers.TryGetValue(currentFramebuffer, out var entry) &&
                         entry.Type == RenderbufferTarget && entry.Name == name)
@@ -218,7 +218,7 @@ internal sealed unsafe partial class AngleDevice
                     case 0x8CD2 or 0x8CD3 when attachment.Type == TextureObject: result = 0; break;
                     default: return false;
                 }
-                guest.Write(a[3], MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in result)));
+                guest.Write(a.Pointer(3), MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in result)));
                 return true;
             case GlGetRenderbufferParameteriv:
                 if (a[0] != RenderbufferTarget ||
@@ -230,7 +230,7 @@ internal sealed unsafe partial class AngleDevice
                     0x8D50 or 0x8D51 or 0x8D52 or 0x8D53 => 8u,
                     _ => 0u,
                 };
-                guest.Write(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in parameter)));
+                guest.Write(a.Pointer(2), MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(in parameter)));
                 return true;
             case GlRenderbufferStorage:
                 if (a[0] != RenderbufferTarget) return false;
@@ -267,7 +267,7 @@ internal sealed unsafe partial class AngleDevice
         state.Framebuffers.Add(framebuffer, attachment);
     }
 
-    private bool UpdateFramebufferAttachment(Context context, uint op, Span<uint> args, GuestMemory guest,
+    private bool UpdateFramebufferAttachment(Context context, uint op, GlesArgs args, GuestMemory guest,
         uint framebuffer, out int value)
     {
         value = 0;

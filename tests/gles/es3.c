@@ -8,6 +8,12 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <sys/mman.h>
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#endif
 
 #define EGL_OPENGL_ES3_BIT_KHR 0x0040
 #define EGL_CONTEXT_MINOR_VERSION_KHR 0x30FB
@@ -61,7 +67,23 @@ static GLuint renderer(void) {
     const char* names[] = {"image", "weights"};
     GLuint indices[2] = {GL_INVALID_INDEX, GL_INVALID_INDEX};
     GLint types[2] = {0};
+#if defined(__aarch64__)
+    void* hint = (void*)(uintptr_t)UINT64_C(0x100040000);
+    char* high = mmap(hint, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(high == hint);
+    const char** high_names = (const char**)high;
+    strcpy(high + 64, names[0]);
+    strcpy(high + 128, names[1]);
+    high_names[0] = high + 64;
+    high_names[1] = high + 128;
+    GLuint* high_indices = (GLuint*)(high + 256);
+    high_indices[0] = high_indices[1] = GL_INVALID_INDEX;
+    glGetUniformIndices(program, 2, high_names, high_indices);
+    memcpy(indices, high_indices, sizeof(indices));
+    CHECK(munmap(high, 4096) == 0);
+#else
     glGetUniformIndices(program, 2, names, indices);
+#endif
     CHECK(indices[0] != GL_INVALID_INDEX && indices[1] != GL_INVALID_INDEX);
     glGetActiveUniformsiv(program, 2, indices, GL_UNIFORM_TYPE, types);
     CHECK(types[0] == GL_SAMPLER_3D && types[1] == GL_FLOAT_MAT2x3);
@@ -82,6 +104,13 @@ static void draw(void) {
     void* pointer = NULL;
     glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &pointer);
     CHECK(pointer == (void*)sizeof(GLint));
+#if defined(__aarch64__)
+    glVertexAttribIPointer(0, 2, GL_INT, 0, (void*)(uintptr_t)UINT64_C(0x100000004));
+    pointer = NULL;
+    glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &pointer);
+    CHECK((uintptr_t)pointer == UINT64_C(0x100000004) && glGetError() == GL_NO_ERROR);
+    glVertexAttribIPointer(0, 2, GL_INT, 0, (void*)sizeof(GLint));
+#endif
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
     static const GLuint indices[] = {99, 0, 1, 2};
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
@@ -144,9 +173,23 @@ static void pixel_buffer_and_mapping(void) {
     void* pointer = NULL;
     glGetBufferPointerv(GL_PIXEL_PACK_BUFFER, GL_BUFFER_MAP_POINTER, &pointer);
     CHECK(pointer == map);
+#if defined(__aarch64__)
+    void* hint = (void*)(uintptr_t)UINT64_C(0x100060000);
+    void** high = mmap(hint, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK((void*)high == hint);
+    *high = (void*)(uintptr_t)UINT64_C(0xaaaaaaaaaaaaaaaa);
+    glGetBufferPointerv(GL_PIXEL_PACK_BUFFER, GL_BUFFER_MAP_POINTER, high);
+    CHECK(*high == map && munmap(high, 4096) == 0);
+#endif
     CHECK(glUnmapBuffer(GL_PIXEL_PACK_BUFFER));
     glGetBufferPointerv(GL_PIXEL_PACK_BUFFER, GL_BUFFER_MAP_POINTER, &pointer);
     CHECK(pointer == NULL);
+#if defined(__aarch64__)
+    CHECK(!glMapBufferRange(GL_PIXEL_PACK_BUFFER, (GLintptr)UINT64_C(0x100000004), 4, GL_MAP_READ_BIT));
+    CHECK(glGetError() == GL_INVALID_VALUE);
+    CHECK(!glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)UINT64_C(0x100000004), GL_MAP_READ_BIT));
+    CHECK(glGetError() == GL_OUT_OF_MEMORY);
+#endif
 
     glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[1]);
     glBufferData(GL_COPY_WRITE_BUFFER, sizeof(initial), initial, GL_DYNAMIC_COPY);
@@ -169,6 +212,10 @@ static void pixel_buffer_and_mapping(void) {
 static void sync_objects(void) {
     GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     CHECK(fence && glIsSync(fence));
+#if defined(__aarch64__)
+    GLsync forged = (GLsync)((uintptr_t)fence | UINT64_C(0x100000000));
+    CHECK(!glIsSync(forged) && glIsSync(fence));
+#endif
     GLint size = 0, type = 0;
     glGetSynciv(fence, GL_SYNC_CONDITION, 1, &size, &type);
     CHECK(size == 1 && type == GL_SYNC_GPU_COMMANDS_COMPLETE);
@@ -270,6 +317,9 @@ int main(void) {
         check_framebuffer();
     CHECK(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
     CHECK(eglDestroyContext(display, context) && eglDestroySurface(display, surface) && eglTerminate(display));
+#if defined(__aarch64__)
+    puts("PASS: AArch64 high-address uniform arrays, full VBO offset, map output, sync token and timeout");
+#endif
     puts("GLES 3.0 probe passed");
     return 0;
 }

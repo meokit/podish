@@ -14,14 +14,14 @@ internal sealed unsafe partial class AngleDevice
         internal KmsEglOutput.TextureBo? Buffer;
     }
 
-    private bool DispatchExternalTextureGl(Context context, uint op, Span<uint> a, GuestMemory guest, out int value)
+    private bool DispatchExternalTextureGl(Context context, uint op, GlesArgs a, GuestMemory guest, out int value)
     {
         var state = context.Managed!;
         value = 0;
         if (op is GlGetBooleanv or GlGetFloatv or GlGetIntegerv && a[0] == TextureBindingExternal)
         {
             uint name = state.ExternalTextureUnits.GetValueOrDefault((uint)GetInteger(ActiveTexture));
-            WriteTextureQuery(op, guest, a[1], (int)name);
+            WriteTextureQuery(op, guest, a.Pointer(1), (int)name);
             return true;
         }
         if (op == GlIsTexture && a[0] != 0 &&
@@ -59,7 +59,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private static void WriteTextureQuery(uint op, GuestMemory guest, uint address, int value)
+    private static void WriteTextureQuery(uint op, GuestMemory guest, ulong address, int value)
     {
         Span<byte> bytes = stackalloc byte[sizeof(int)];
         if (op == GlGetBooleanv)
@@ -110,7 +110,7 @@ internal sealed unsafe partial class AngleDevice
         return state.ExternalTextures.GetValueOrDefault(name) ?? state.DefaultExternalTexture;
     }
 
-    private int ExternalTextureParameter(Context context, uint op, Span<uint> a, GuestMemory guest)
+    private int ExternalTextureParameter(Context context, uint op, GlesArgs a, GuestMemory guest)
     {
         var texture = ExternalTextureOnUnit(context.Managed!, (uint)GetInteger(ActiveTexture));
         var parameter = a[1];
@@ -125,17 +125,18 @@ internal sealed unsafe partial class AngleDevice
                 _ => -1,
             };
             if (value < 0) return Flag(context, InvalidEnum);
-            WriteTextureQuery(op, guest, a[2], value);
+            WriteTextureQuery(op, guest, a.Pointer(2), value);
             return 0;
         }
 
-        uint raw = a[2];
+        uint raw;
         if (op is GlTexParameteriv or GlTexParameterfv)
         {
             Span<byte> data = stackalloc byte[sizeof(uint)];
-            guest.Read(a[2], data);
+            guest.Read(a.Pointer(2), data);
             raw = BinaryPrimitives.ReadUInt32LittleEndian(data);
         }
+        else raw = a[2];
         var numeric = op is GlTexParameterf or GlTexParameterfv
             ? BitConverter.UInt32BitsToSingle(raw) : (int)raw;
         switch (parameter)

@@ -26,11 +26,7 @@ fi
 mkdir -p "$3"
 out="$(cd "$3" && pwd)"
 mkdir -p "$out/egl" "$out/hw"
-"${PYTHON:-python3}" "$graphics/bridge/generate.py" "$out/egl/libGLES_podish_thunks.so" --gles aarch64
+"$graphics/build-android-generated-glue.sh" "$ndk" "$mesa" "$out" libGLES_podish_webgpu.so
 common=(-O2 -fvisibility=hidden -fPIC -shared -Wall -Wextra -Werror -Wl,-z,defs -isystem "$headers")
 "$cc" "${common[@]}" -I "$guest" -Wl,-soname,gralloc.podish_webgpu.so \
     "$android_dir/gralloc/webgpu.c" -o "$out/hw/gralloc.podish_webgpu.so"
-"$cc" "${common[@]}" -DPODISH_ANDROID_WINDOW=1 -I "$guest/include" \
-    -Wl,-soname,libGLES_podish_webgpu.so '-Wl,-rpath,$ORIGIN' \
-    "$guest/egl.c" "$guest/android-window.c" "$guest/wayland.c" \
-    "$out/egl/libGLES_podish_thunks.so" -ldl -o "$out/egl/libGLES_podish_webgpu.so"

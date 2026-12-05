@@ -81,6 +81,14 @@ struct display {
     struct display* next;
 };
 
+// Browser's original ABI leaves the presentation profile at zero and
+// advertises Android windows. Native headless/Wayland-only profiles
+// must not claim Android native-buffer or no-config window support.
+static int android_window_supported(const struct display* d) {
+    return d->platform == PG_PLATFORM_ANDROID && (d->surface_types & EGL_WINDOW_BIT) &&
+           d->presentation != PG_PRESENT_LINEAR;
+}
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct display* displays;
 #if defined(PODISH_ANDROID_WINDOW)
@@ -441,7 +449,7 @@ const char* eglQueryString(EGLDisplay display, EGLint name) {
         return "OpenGL_ES";
     case EGL_EXTENSIONS:
 #if defined(PODISH_ANDROID_WINDOW)
-        if (d->platform == PG_PLATFORM_ANDROID)
+        if (android_window_supported(d))
             return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context "
                    "EGL_KHR_image_base EGL_ANDROID_image_native_buffer EGL_KHR_fence_sync";
 #endif
@@ -607,7 +615,7 @@ EGLContext eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext sha
     struct display* d = lookup(display, 1);
     if (!d)
         return EGL_NO_CONTEXT;
-    int managed = config == NULL && (d->managed_gbm || d->platform == PG_PLATFORM_ANDROID);
+    int managed = config == NULL && (d->managed_gbm || android_window_supported(d));
     if (config != PG_CONFIG && !managed)
         return (fail(EGL_BAD_CONFIG), EGL_NO_CONTEXT);
     if (share && !lookup_context(d, share))
@@ -1117,6 +1125,8 @@ PODISH_EXPORT EGLImage eglCreateImageKHR(EGLDisplay display, EGLContext ctx, EGL
         return EGL_NO_IMAGE;
 #if defined(PODISH_ANDROID_WINDOW)
     if (d->platform == PG_PLATFORM_ANDROID && target == PG_NATIVE_BUFFER_ANDROID) {
+        if (!android_window_supported(d))
+            return (fail(EGL_BAD_MATCH), EGL_NO_IMAGE);
         if (ctx || !buffer)
             return (fail(EGL_BAD_PARAMETER), EGL_NO_IMAGE);
         for (const EGLint* a = attrs; a && a[0] != EGL_NONE; a += 2)

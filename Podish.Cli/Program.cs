@@ -173,7 +173,7 @@ internal class Program
         var fbdevOption = new Option<bool>(
             "--fbdev",
             "Expose /dev/fb0 and display the guest framebuffer in an SDL window");
-        var glesOption = new Option<bool>("--gles", "Expose host EGL and OpenGL ES up to 3.0 to the IA-32 guest (ANGLE by default)");
+        var glesOption = new Option<bool>("--gles", "Expose host EGL and OpenGL ES up to 3.0 to the guest (ANGLE by default)");
         var kmsDrmOption = new Option<bool>("--kmsdrm", "Expose virtual DRM and the guest libgbm. Combine with --gles for guest GPU output");
         var kmsDrmDevicesOption = new Option<bool>("--kmsdrm-devices-only", "Expose virtual DRM without mounting guest libgbm");
         var compositorLibraryOption = new Option<string?>("--compositor", "Path to the host GPU compositor library");

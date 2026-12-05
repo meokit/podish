@@ -8,11 +8,11 @@ using Microsoft.Extensions.Logging;
 
 namespace Podish.Core.Graphics;
 
-/// <summary>The Podish IA-32 GLES ioctl device. All native handles stay on the host.</summary>
+/// <summary>The Podish generated GLES ioctl device (IA-32 and AArch64). All native handles stay on the host.</summary>
 internal sealed unsafe partial class AngleDevice : IDisposable
 {
     internal const string Name = "podish-gles";
-    private const uint RequestV1 = 0xC0285047, RequestV2 = GeneratedGlesAbi.Ioctl32;
+    private const uint RequestV1 = 0xC0285047, RequestV2 = GeneratedGlesAbi.Ioctl32, Request64 = GeneratedGlesAbi.Ioctl64;
     private const uint Abi = 2;
     private const int MaxObjects = 64;
     private const int MaxSurfacePixels = 2 * FramebufferDevice.DimensionLimit * FramebufferDevice.DimensionLimit;
@@ -32,6 +32,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private readonly KmsEglOutput? _kms;
     private nint Config => _kms?.Config ?? _angle.Config;
     internal bool HasKmsOutput { get; }
+    internal bool RequiresGeneratedGuestLibraries => _angle.IsZink || _linearWayland;
     private readonly HashSet<Session> _sessions = [];
     private Session? _hostSession;
     private Binding _hostBinding;
@@ -92,14 +93,17 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             base.Release(file);
         }
 
+        private static bool MatchesRequest(FiberTask task, uint request) =>
+            task.CPU.IsAArch64 ? request == Request64 : request is RequestV1 or RequestV2;
+
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg) =>
-            request is RequestV1 or RequestV2 && file.PrivateData is Session session
-                ? _device.Invoke(session, task, arg, request == RequestV2, false, out _)
+            MatchesRequest(task, request) && file.PrivateData is Session session
+                ? _device.Invoke(session, task, arg, request != RequestV1, false, out _)
                 : -(int)Errno.ENOTTY;
 
         ValueTask<int> IAsyncIoctl.IoctlAsync(LinuxFile file, FiberTask task, uint request, ulong arg) =>
-            request is RequestV1 or RequestV2 && file.PrivateData is Session session
-                ? _device.InvokeIoctlAsync(session, task, arg, request == RequestV2)
+            MatchesRequest(task, request) && file.PrivateData is Session session
+                ? _device.InvokeIoctlAsync(session, task, arg, request != RequestV1)
                 : ValueTask.FromResult(-(int)Errno.ENOTTY);
     }
 
@@ -156,14 +160,22 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     {
         pending = null;
         var guest = new GuestMemory(task);
-        Span<uint> wire = stackalloc uint[1 + 11];
+        Span<ulong> wire = stackalloc ulong[1 + 11];
         try
         {
             wire.Clear();
-            if (address == 0 || !task.CPU.CopyFromUser(address, MemoryMarshal.AsBytes(wire[..(extended ? 12 : 10)])))
-                return -(int)Errno.EFAULT;
-            var op = wire[0];
-            var args = wire[1..];
+            if (address == 0) return -(int)Errno.EFAULT;
+            if (guest.Wide)
+                guest.Read(address, MemoryMarshal.AsBytes(wire));
+            else
+            {
+                Span<uint> narrow = stackalloc uint[extended ? 12 : 10];
+                guest.Read(address, MemoryMarshal.AsBytes(narrow));
+                for (int i = 0; i < narrow.Length; ++i) wire[i] = narrow[i];
+            }
+            if (wire[0] > uint.MaxValue) return -(int)Errno.ENOTTY;
+            uint op = (uint)wire[0];
+            var args = new GlesArgs(wire[1..], guest.Wide);
             int value;
             using (_angle.EnterDisplayLock())
             {
@@ -216,39 +228,47 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     private static int WriteIoctlResult(FiberTask task, ulong address, int value, bool fenceResult)
     {
-        if (task.CPU.CopyToUser(address + sizeof(uint), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in value))))
+        bool wide = task.CPU.IsAArch64;
+        int wordSize = wide ? sizeof(ulong) : sizeof(uint);
+        ulong resultAddress = address + (uint)wordSize;
+        Span<byte> result = stackalloc byte[sizeof(ulong)];
+        if (wide)
+            BinaryPrimitives.WriteInt64LittleEndian(result, value);
+        else
+            BinaryPrimitives.WriteInt32LittleEndian(result, value);
+        if (resultAddress >= address && task.CPU.CopyToUser(resultAddress, result[..wordSize]))
             return 0;
         if (fenceResult && value >= 0) task.Process.Syscalls.TryFreeFD(value, task);
         return -(int)Errno.EFAULT;
     }
 
-    private int DispatchEgl(Session session, FiberTask task, uint op, Span<uint> a, GuestMemory guest)
+    private int DispatchEgl(Session session, FiberTask task, uint op, GlesArgs a, GuestMemory guest)
     {
         switch ((EglOperation)op)
         {
             case EglOperation.Initialize: // Initialize and negotiate the wire ABI.
-                if (a[0] == 1) return _angle.IsZink || _linearWayland ? -0x3001 : 1;
+                if (a[0] == 1) return _angle.IsZink || _linearWayland || guest.Wide ? -0x3001 : 1;
                 if (a[0] != Abi) return -(int)Errno.EINVAL;
                 int renderable = HostGlLibrary.Es2Bit | (_angle.SupportsEs3 ? HostGlLibrary.Es3Bit : 0);
                 // Optional appended outputs understood by new guest EGL glue.
                 // Reject old adapters for restricted or linear presentation profiles.
-                if (((_angle.IsZink || _linearWayland) && (a[2] == 0 || a[3] == 0)) || (_linearWayland && a[4] == 0)) return -0x3001;
-                guest.Write(a[1], MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in renderable)));
-                if (a[2] != 0)
+                if (((_angle.IsZink || _linearWayland || guest.Wide) && (a.Pointer(2) == 0 || a.Pointer(3) == 0)) || (_linearWayland && a.Pointer(4) == 0)) return -0x3001;
+                guest.Write(a.Pointer(1), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in renderable)));
+                if (a.Pointer(2) != 0)
                 {
-                    int surfaces = _angle.IsZink && !_linearWayland ? 1 : 5; // EGL_PBUFFER_BIT, EGL_WINDOW_BIT
-                    guest.Write(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in surfaces)));
+                    int surfaces = (_angle.IsZink || guest.Wide) && !_linearWayland ? 1 : 5; // EGL_PBUFFER_BIT, EGL_WINDOW_BIT
+                    guest.Write(a.Pointer(2), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in surfaces)));
                 }
-                if (a[3] != 0)
+                if (a.Pointer(3) != 0)
                 {
                     // Do not claim GLES conformance for an unvalidated Vulkan driver.
                     int conformant = _angle.IsZink ? 0 : renderable;
-                    guest.Write(a[3], MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in conformant)));
+                    guest.Write(a.Pointer(3), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in conformant)));
                 }
-                if (a[4] != 0)
+                if (a.Pointer(4) != 0)
                 {
                     int presentation = _linearWayland ? 1 : 0;
-                    guest.Write(a[4], MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in presentation)));
+                    guest.Write(a.Pointer(4), MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in presentation)));
                 }
                 return (int)Abi;
             case EglOperation.CreateContext: return CreateContext(session, a[0], a[1] != 0, a[2], a[3]);
@@ -256,20 +276,20 @@ internal sealed unsafe partial class AngleDevice : IDisposable
             case EglOperation.CreateSurface: return CreateSurface(session, (int)a[0], (int)a[1], a[2]);
             case EglOperation.DestroySurface: return DeleteSurface(session, a[0]);
             case EglOperation.MakeCurrent: return SetCurrent(session, task, new Binding(a[0], a[1], a[2]));
-            case EglOperation.Present: return Present(session, task, a[0], a[1], a[2], guest);
+            case EglOperation.Present: return Present(session, task, a[0], a.Pointer(1), a[2], guest);
             case EglOperation.ResizeSurface: return ResizeSurface(session, task, a[0], (int)a[1], (int)a[2]);
             case EglOperation.FramebufferSize:
             {
                 if (_fb == null) return -0x300B;
                 var (width, height) = _fb.VisibleSize;
                 Span<int> size = [width, height];
-                guest.Write(a[0], MemoryMarshal.AsBytes(size));
+                guest.Write(a.Pointer(0), MemoryMarshal.AsBytes(size));
                 return 0;
             }
             case EglOperation.ReleaseThread: return SetCurrent(session, task, default);
             case EglOperation.SwapBuffers: return Present(session, task, a[0], 0, 0, guest);
             case EglOperation.CreateGbmSurface:
-                return CreateGbmSurface(session, task, (int)a[0], (int)a[1], (int)a[2], a[3], guest);
+                return CreateGbmSurface(session, task, (int)a[0], (int)a[1], (int)a[2], a.Pointer(3), guest);
             case EglOperation.ImportImage: return ImportImage(session, task, a);
             case EglOperation.DestroyImage: return DestroyImage(session, a[0]);
             case EglOperation.ImageRenderbuffer: return BindImageRenderbuffer(session, task, a[0], a[1]);
@@ -517,7 +537,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         return _angle.SwapBuffers(_angle.Display, surface.Handle) != 0 ? 0 : AngleError();
     }
 
-    private int Present(Session session, FiberTask task, uint id, uint output, uint length, GuestMemory guest)
+    private int Present(Session session, FiberTask task, uint id, ulong output, uint length, GuestMemory guest)
     {
         if (!session.Surfaces.TryGetValue(id, out var surface)) return -0x300D;
         if (!session.Bindings.TryGetValue(task, out var binding) || binding.Draw != id)

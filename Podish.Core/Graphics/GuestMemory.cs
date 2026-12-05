@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
@@ -8,8 +10,10 @@ internal sealed class GuestMemory(FiberTask task)
 {
     internal const int MaxTransfer = 64 * 1024 * 1024;
     internal const int MaxString = 1024 * 1024;
+    internal bool Wide => task.CPU.IsAArch64;
+    internal int PointerSize => Wide ? sizeof(ulong) : sizeof(uint);
 
-    internal sealed record Staging(Process Process, VMAManager Memory, VmArea Area, uint Address, uint Length)
+    internal sealed record Staging(Process Process, VMAManager Memory, VmArea Area, ulong Address, uint Length)
     {
         internal void Release()
         {
@@ -27,13 +31,13 @@ internal sealed class GuestMemory(FiberTask task)
         try
         {
             var area = memory.MapDeviceStaging(task.CPU, aligned, "GLES buffer mapping");
-            // The graphics command protocol still carries 32-bit pointers.
-            if (area.End > 1UL << 32)
+            // IA-32 still uses 32-bit pointers, AArch64 has native-width mappings.
+            if (!Wide && area.End > 1UL << 32)
             {
                 memory.UnmapDeviceStaging(task.CPU, area, area.Start, aligned);
                 throw new GuestTransferException(Errno.E2BIG);
             }
-            return new Staging(task.Process, memory, area, (uint)area.Start, aligned);
+            return new Staging(task.Process, memory, area, area.Start, aligned);
         }
         catch (OutOfMemoryException)
         {
@@ -41,7 +45,7 @@ internal sealed class GuestMemory(FiberTask task)
         }
     }
 
-    internal byte[]? Input(uint address, int length, bool nullable = false)
+    internal byte[]? Input(ulong address, int length, bool nullable = false)
     {
         ValidateLength(length);
         if (address == 0 && nullable) return null;
@@ -51,7 +55,7 @@ internal sealed class GuestMemory(FiberTask task)
         return bytes;
     }
 
-    internal byte[]? Output(uint address, int length, bool nullable = false)
+    internal byte[]? Output(ulong address, int length, bool nullable = false)
     {
         ValidateLength(length);
         if (address == 0 && nullable) return null;
@@ -61,7 +65,7 @@ internal sealed class GuestMemory(FiberTask task)
         return bytes;
     }
 
-    internal byte[] String(uint address)
+    internal byte[] String(ulong address)
     {
         if (address == 0) throw new GuestTransferException(Errno.EFAULT);
         using var result = new MemoryStream();
@@ -78,30 +82,73 @@ internal sealed class GuestMemory(FiberTask task)
                 return result.ToArray();
             }
             result.Write(chunk);
-            if (address > uint.MaxValue - amount) break;
+            if (address > ulong.MaxValue - (uint)amount) break;
             address += (uint)amount;
         }
         throw new GuestTransferException(Errno.E2BIG);
     }
 
-    internal void Read(uint address, Span<byte> destination)
+    internal void Read(ulong address, Span<byte> destination)
     {
         if (destination.IsEmpty) return;
-        if (address == 0 || (ulong)address + (uint)destination.Length > 1UL << 32 ||
-            !task.CPU.CopyFromUser(address, destination))
+        if (!ValidRange(address, destination.Length) || !task.CPU.CopyFromUser(address, destination))
             throw new GuestTransferException(Errno.EFAULT);
     }
 
-    internal void WriteOutput(uint address, byte[]? data, int length)
+    internal void WriteOutput(ulong address, byte[]? data, int length)
     {
         if (data != null) Write(address, data.AsSpan(0, length));
     }
 
-    internal void Write(uint address, ReadOnlySpan<byte> data)
+    internal void Write(ulong address, ReadOnlySpan<byte> data)
     {
         if (data.IsEmpty) return;
-        if (address == 0 || (ulong)address + (uint)data.Length > 1UL << 32 || !task.CPU.CopyToUser(address, data))
+        if (!ValidRange(address, data.Length) || !task.CPU.CopyToUser(address, data))
             throw new GuestTransferException(Errno.EFAULT);
+    }
+
+    private bool ValidRange(ulong address, int length)
+    {
+        if (address == 0 || length <= 0) return false;
+        ulong last = (uint)(length - 1);
+        return address <= ulong.MaxValue - last && (Wide || address + last <= uint.MaxValue);
+    }
+
+    internal void ReadPointers(ulong address, Span<ulong> pointers)
+    {
+        if (pointers.Length > MaxTransfer / sizeof(ulong)) throw new GuestTransferException(Errno.E2BIG);
+        if (Wide)
+            Read(address, MemoryMarshal.AsBytes(pointers));
+        else
+        {
+            // Widen the narrow array in place, from end to start so no
+            // unread input word is overwritten.
+            var words = MemoryMarshal.Cast<ulong, uint>(pointers)[..pointers.Length];
+            Read(address, MemoryMarshal.AsBytes(words));
+            for (int i = words.Length - 1; i >= 0; --i) pointers[i] = words[i];
+        }
+    }
+
+    internal ulong[] PointerArray(ulong address, int count)
+    {
+        if (count < 0) throw new GuestTransferException(Errno.EINVAL);
+        if (count > MaxTransfer / sizeof(ulong)) throw new GuestTransferException(Errno.E2BIG);
+        var pointers = new ulong[count];
+        ReadPointers(address, pointers);
+        return pointers;
+    }
+
+    internal void WritePointer(ulong address, ulong value)
+    {
+        Span<byte> result = stackalloc byte[sizeof(ulong)];
+        if (Wide)
+            BinaryPrimitives.WriteUInt64LittleEndian(result, value);
+        else
+        {
+            if (value > uint.MaxValue) throw new GuestTransferException(Errno.E2BIG);
+            BinaryPrimitives.WriteUInt32LittleEndian(result, (uint)value);
+        }
+        Write(address, result[..PointerSize]);
     }
 
     private static void ValidateLength(int size)

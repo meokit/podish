@@ -44,7 +44,7 @@ internal sealed unsafe partial class AngleDevice
         return 0;
     }
 
-    private bool DispatchImageTextureGl(Context context, uint op, Span<uint> a, GuestMemory guest, out int value)
+    private bool DispatchImageTextureGl(Context context, uint op, GlesArgs a, GuestMemory guest, out int value)
     {
         var state = context.Managed!;
         value = 0;
@@ -107,7 +107,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private int SampleImageTextures(Context context, uint op, Span<uint> args, GuestMemory guest)
+    private int SampleImageTextures(Context context, uint op, GlesArgs args, GuestMemory guest)
     {
         var state = context.Managed!;
         if (!TryGetExternalUnits(context, out var externalUnits)) return Flag(context, InvalidOperation);
@@ -162,9 +162,9 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private bool DeleteGuestTextures(Context context, Span<uint> args, GuestMemory guest, out int value)
+    private bool DeleteGuestTextures(Context context, GlesArgs args, GuestMemory guest, out int value)
     {
-        var names = MemoryMarshal.Cast<byte, uint>(guest.Input(args[1], Count(args[0], 4)));
+        var names = MemoryMarshal.Cast<byte, uint>(guest.Input(args.Pointer(1), Count(args[0], 4)));
         value = 0;
         var state = context.Managed!;
         foreach (uint name in names)
@@ -220,7 +220,7 @@ internal sealed unsafe partial class AngleDevice
         bind(DrawFramebuffer, bound);
     }
 
-    private void RespecifyImageTexture(Context context, uint op, Span<uint> args, GuestMemory guest, uint name,
+    private void RespecifyImageTexture(Context context, uint op, GlesArgs args, GuestMemory guest, uint name,
         ImageTexture texture)
     {
         var preserveBaseLevel = op == GlGenerateMipmap || (op != GlTexStorage2D && args[1] != 0);
@@ -279,7 +279,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private bool ForwardTextureOperation(Context context, uint op, Span<uint> args, GuestMemory guest)
+    private bool ForwardTextureOperation(Context context, uint op, GlesArgs args, GuestMemory guest)
     {
         var getError = (delegate* unmanaged[Cdecl]<uint>)Gl("glGetError");
         SaveNativeErrors(context, getError);

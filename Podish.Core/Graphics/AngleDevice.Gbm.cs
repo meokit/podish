@@ -46,7 +46,7 @@ internal sealed unsafe partial class AngleDevice
         }
     }
 
-    private int CreateGbmSurface(Session session, FiberTask task, int width, int height, int fd, uint handles,
+    private int CreateGbmSurface(Session session, FiberTask task, int width, int height, int fd, ulong handles,
         GuestMemory guest)
     {
         if (!HasKmsOutput || _kms == null || task.Process.Syscalls.GetFD(fd, task) is not { OpenedInode: DrmCardInode card } file)
