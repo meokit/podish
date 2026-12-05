@@ -416,6 +416,9 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdEndRenderPass: return EndRender(d, c);
             case DirectVulkanOperation.CmdBindPipeline:
                 return (uint)f[2] == 1 ? BindComputePipeline(d, c, f[3]) : BindGraphicsPipeline(d, c, (uint)f[2], f[3]);
+            case DirectVulkanOperation.CmdDispatchIndirect: return RecordDispatchIndirect(d, c, f[2], f[3]);
+            case DirectVulkanOperation.CmdDrawIndirect: return RecordDrawIndirect(d, c, f[2], f[3], (uint)f[4], (uint)f[5], false);
+            case DirectVulkanOperation.CmdDrawIndexedIndirect: return RecordDrawIndirect(d, c, f[2], f[3], (uint)f[4], (uint)f[5], true);
             case DirectVulkanOperation.CmdDispatch: return RecordDispatch(d, c, (uint)f[2], (uint)f[3], (uint)f[4]);
             case DirectVulkanOperation.CmdSetViewport: return SetViewportOrScissor(d, c, task, f, true);
             case DirectVulkanOperation.CmdSetScissor: return SetViewportOrScissor(d, c, task, f, false);

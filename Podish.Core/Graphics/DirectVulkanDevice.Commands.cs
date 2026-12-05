@@ -100,6 +100,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal uint DynamicSet;
         internal uint ViewportRight, ViewportBottom, ScissorRight, ScissorBottom;
         internal IndexRead? Indices;
+        internal IndirectRead? Indirect;
         internal readonly List<ulong> UsedBoundBuffers = new(MaxBuffers);
         internal ulong ActiveFramebuffer, BoundPipeline;
         internal ImageUse? ActiveImage;
@@ -230,7 +231,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.BoundCompute = command.BoundComputeSet = command.BoundComputeLayout = 0;
         command.ComputeStart = command.ComputeCount = 0;
         command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
-        command.IndexType = 0; command.Indices = null; command.UsedBoundBuffers.Clear();
+        command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveImage = null;
@@ -358,7 +359,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.BoundCompute = command.BoundComputeSet = command.BoundComputeLayout = 0;
         command.ComputeStart = command.ComputeCount = 0;
         command.BoundVertex = command.VertexOffset = command.BoundIndex = command.IndexOffset = 0;
-        command.IndexType = 0; command.Indices = null; command.UsedBoundBuffers.Clear();
+        command.IndexType = 0; command.Indices = null; command.Indirect = null; command.UsedBoundBuffers.Clear();
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveImage = null;
@@ -437,12 +438,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             SType = 46,
             SourceAccess = TransferReadAccess | TransferWriteAccess,
-            DestinationAccess = TransferReadAccess | TransferWriteAccess | HostReadAccess |
+            DestinationAccess = TransferReadAccess | TransferWriteAccess | HostReadAccess | IndirectReadAccess |
                 ((d.QueueFlags & 1) != 0 ? 0xEu : 0u) | // index, vertex attribute, uniform read
                 ((d.QueueFlags & 2) != 0 ? 0x60u : 0u)
         };
         ((delegate* unmanaged<nint, uint, uint, uint, uint, MemoryBarrier*, uint, void*, uint, void*, void>)d.Barrier)
-            (command.Handle, TransferStage, TransferStage | HostStage |
+            (command.Handle, TransferStage, TransferStage | HostStage | IndirectStage |
                 ((d.QueueFlags & 1) != 0 ? 0x8Cu : 0u) | ((d.QueueFlags & 2) != 0 ? ComputeStage : 0u), 0, 1, &barrier, 0, null, 0, null);
     }
 
@@ -617,11 +618,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         // Coherent CPU writes required by GPU reads become available before
         // submit. Noncoherent allocations require explicit guest flush.
         foreach (var transfer in command.Transfers)
-            if (transfer.Read is { } read && command.Indices?.Range != read &&
+            if (transfer.Read is { } read && command.Indices?.Range != read && command.Indirect?.Range != read &&
                 TryMappedIntersection(d, read, out var mapping, out ulong offset, out ulong length))
                 Upload(task, mapping, offset, length);
 
-        if (!ValidateIndexSnapshot(d, command, task)) return Poison(command);
+        if (command.Indices is { } indices && command.Indirect is { } indirect && RangesOverlap(indices.Range, indirect.Range) ||
+            !ValidateIndexSnapshot(d, command, task) || !ValidateIndirectSnapshot(d, command, task)) return Poison(command);
         nint native = command.Handle;
         var submit = new SubmitInfo
         {

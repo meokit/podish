@@ -26,7 +26,8 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                     VkDevice foreignDevice, int mode, const struct api* api, const VkPhysicalDeviceMemoryProperties* mp,
                     VkDeviceSize atom) {
     int alternative = mode & 1, uniform = mode == 2 || mode == 3 || mode == 6;
-    int vertexInput = mode >= 4 && mode <= 6, indexed = mode >= 5 && mode <= 6, dynamic = mode == 7;
+    int vertexInput = (mode >= 4 && mode <= 6) || mode == 9, indexed = (mode >= 5 && mode <= 6) || mode == 9;
+    int dynamic = mode == 7, indirect = mode == 8 || mode == 9;
     unsigned channel = uniform ? (alternative ? 0 : 1) : (alternative ? 1 : 0);
     LOAD(vkCreateImageView);
     LOAD(vkDestroyImageView);
@@ -59,6 +60,8 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     LOAD(vkCmdBindVertexBuffers);
     LOAD(vkCmdBindIndexBuffer);
     LOAD(vkCmdDrawIndexed);
+    LOAD(vkCmdDrawIndirect);
+    LOAD(vkCmdDrawIndexedIndirect);
     LOAD(vkCmdSetViewport);
     LOAD(vkCmdSetScissor);
     LOAD(vkCmdSetLineWidth);
@@ -260,11 +263,26 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                                                   .module = fragment,
                                                   .pName = fragmentEntry}};
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    struct resource vertexBuffer = {0}, indexBuffer = {0};
+    struct resource vertexBuffer = {0}, indexBuffer = {0}, indirectBuffer = {0};
     void* vertexMap = NULL;
     void* indexMap = NULL;
     VkDeviceSize vertexOffset = 16, indexOffset = 8;
-    VkIndexType indexType = mode == 5 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    VkIndexType indexType = mode == 5 || mode == 9 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    uint32_t firstIndex = indirect ? 0 : 1;
+    void* indirectMap = NULL;
+    VkDeviceSize argOffset = 16;
+    uint32_t* arguments = NULL;
+    if (indirect) {
+        CHECK(make_resource_usage(api, device, mp, atom, 1, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &indirectBuffer) == 0);
+        CHECK(indirectBuffer.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        CHECK(vkMapMemory(device, indirectBuffer.memory, 0, VK_WHOLE_SIZE, 0, &indirectMap) == VK_SUCCESS);
+        arguments = (uint32_t*)((unsigned char*)indirectMap + indirectBuffer.bindOffset + argOffset);
+        arguments[0] = 3;
+        arguments[1] = 1;
+        arguments[2] = 0;
+        arguments[3] = 0;
+        arguments[4] = 0;
+    }
     VkVertexInputBindingDescription bindDesc = {0, 16, VK_VERTEX_INPUT_RATE_VERTEX};
     VkVertexInputAttributeDescription attrDesc = {0, 0, VK_FORMAT_R32G32_SFLOAT, 4};
     if (vertexInput) {
@@ -293,14 +311,14 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
             // Occupy a nonzero firstIndex as well as nonzero buffer and allocation offsets.
             if (indexType == VK_INDEX_TYPE_UINT16) {
                 uint16_t* p = (uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset);
-                p[1] = 2;
-                p[2] = 0;
-                p[3] = 1;
+                p[firstIndex] = 2;
+                p[firstIndex + 1] = 0;
+                p[firstIndex + 2] = 1;
             } else {
                 uint32_t* p = (uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset);
-                p[1] = 2;
-                p[2] = 0;
-                p[3] = 1;
+                p[firstIndex] = 2;
+                p[firstIndex + 1] = 0;
+                p[firstIndex + 2] = 1;
             }
         }
     }
@@ -523,21 +541,45 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         if (uniform)
             vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
-        vkCmdDrawIndexed(command, 3, 1, 1, 0, 0);
+        vkCmdDrawIndexed(command, 3, 1, firstIndex, 0, 0);
         vkCmdEndRenderPass(command);
         CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
         if (indexType == VK_INDEX_TYPE_UINT16)
-            ((uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[1] = 3;
+            ((uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[firstIndex] = 3;
         else
-            ((uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[1] = 3;
+            ((uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[firstIndex] = 3;
         VkSubmitInfo bad = {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
         CHECK(vkQueueSubmit(queue, 1, &bad, 0) != VK_SUCCESS); // actual mapped index too high at submit
         CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
         if (indexType == VK_INDEX_TYPE_UINT16)
-            ((uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[1] = 2;
+            ((uint16_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[firstIndex] = 2;
         else
-            ((uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[1] = 2;
+            ((uint32_t*)((unsigned char*)indexMap + indexBuffer.bindOffset + indexOffset))[firstIndex] = 2;
+    }
+    if (indirect) {
+        CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+        if (vertexInput)
+            vkCmdBindVertexBuffers(command, 0, 1, &vertexBuffer.buffer, &vertexOffset);
+        if (indexed)
+            vkCmdBindIndexBuffer(command, indexBuffer.buffer, indexOffset, indexType);
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                             0, NULL, 0, NULL, 1, &barrier);
+        vkCmdBeginRenderPass(command, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        if (indexed)
+            vkCmdDrawIndexedIndirect(command, indirectBuffer.buffer, argOffset, 1,
+                                     sizeof(VkDrawIndexedIndirectCommand));
+        else
+            vkCmdDrawIndirect(command, indirectBuffer.buffer, argOffset, 1, sizeof(VkDrawIndirectCommand));
+        vkCmdEndRenderPass(command);
+        CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+        arguments[indexed ? 4 : 0] = indexed ? 1 : 4; // invalid firstInstance or vertex count, changed at submit
+        VkSubmitInfo bad = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &command};
+        CHECK(vkQueueSubmit(queue, 1, &bad, 0) != VK_SUCCESS);
+        CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+        arguments[indexed ? 4 : 0] = indexed ? 0 : 3;
     }
     if (dynamic) {
         CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
@@ -573,8 +615,14 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     if (uniform)
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptorSet, 0, NULL);
-    if (indexed)
-        vkCmdDrawIndexed(command, 3, 1, 1, 0, 0);
+    if (indirect) {
+        if (indexed)
+            vkCmdDrawIndexedIndirect(command, indirectBuffer.buffer, argOffset, 1,
+                                     sizeof(VkDrawIndexedIndirectCommand));
+        else
+            vkCmdDrawIndirect(command, indirectBuffer.buffer, argOffset, 1, 0); // ignored stride for one draw
+    } else if (indexed)
+        vkCmdDrawIndexed(command, 3, 1, firstIndex, 0, 0);
     else
         vkCmdDraw(command, 3, 1, 0, 0);
     vkCmdEndRenderPass(command);
@@ -656,7 +704,7 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
         CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
         line(alternative ? "PASS: real uniform shader binding 3, two vec4 members, 128 red then green pixels"
                          : "PASS: real uniform shader binding 0, mapped data, 288 green then red pixels");
-    } else if (!vertexInput && !dynamic && seed == 0) {
+    } else if (!vertexInput && !dynamic && !indirect && seed == 0) {
         if (alternative)
             line("PASS: alternate SPIR-V vertexAlt/fragmentAlt draw; 128 green, 896 blue pixels (geometry checked)");
         else
@@ -664,7 +712,10 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     }
     if (dynamic)
         line("PASS: real dynamic viewport/scissor, clipping to 16 green pixels, FP line width 1");
-    if (vertexInput) {
+    if (indirect)
+        line(indexed ? "PASS: real indexed indirect GPU draw, checked args and indices, 128 green pixels"
+                     : "PASS: real indirect GPU draw, checked args, 288 red pixels");
+    if (vertexInput && !indirect) {
         if (!indexed)
             line("PASS: real vertex-buffer draw, nonzero binding offset and stride, 288 red pixels");
         else if (indexType == VK_INDEX_TYPE_UINT16)
@@ -706,6 +757,11 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
             CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS);
             api->freeMemory(device, indexBuffer.memory, NULL);
         }
+    }
+    if (indirect) {
+        vkUnmapMemory(device, indirectBuffer.memory);
+        api->destroyBuffer(device, indirectBuffer.buffer, NULL);
+        api->freeMemory(device, indirectBuffer.memory, NULL);
     }
     vkDestroyFramebuffer(device, frame, NULL);
     vkDestroyRenderPass(device, pass, NULL);

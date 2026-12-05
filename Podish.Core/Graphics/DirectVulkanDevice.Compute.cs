@@ -94,11 +94,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         var barrier = new MemoryBarrier
         {
             SType = 46, SourceAccess = ShaderRead | ShaderWrite,
-            DestinationAccess = ShaderRead | ShaderWrite | TransferReadAccess | TransferWriteAccess | HostReadAccess |
+            DestinationAccess = ShaderRead | ShaderWrite | TransferReadAccess | TransferWriteAccess | HostReadAccess | IndirectReadAccess |
                 ((d.QueueFlags & 1) != 0 ? 0xEu : 0u)
         };
         ((delegate* unmanaged<nint, uint, uint, uint, uint, MemoryBarrier*, uint, void*, uint, void*, void>)d.Barrier)
-            (c.Handle, ComputeStage, ComputeStage | TransferStage | HostStage |
+            (c.Handle, ComputeStage, ComputeStage | TransferStage | HostStage | IndirectStage |
                 ((d.QueueFlags & 1) != 0 ? 0x8Cu : 0u), 0, 1, &barrier, 0, null, 0, null);
     }
 

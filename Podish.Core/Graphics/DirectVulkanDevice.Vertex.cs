@@ -97,16 +97,23 @@ internal sealed unsafe partial class DirectVulkanDevice
             indices != 3 || instances != 1 || vertexOffset != 0 || firstInstance != 0 || c.Indices != null ||
             !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || pipeline.Vertex == null || !DynamicDrawReady(d, c, pipeline))
             return Poison(c);
-        ulong width = c.IndexType == 0 ? 2UL : 4UL;
-        if (!TryResourceRange(d, c.BoundIndex, c.IndexOffset + (ulong)firstIndex * width, 3 * width,
-                IndexUsage, out _, out var read) || !RecordVertexRead(d, c, pipeline) ||
-            !RecordUniformRead(d, c, pipeline) || c.Transfers.Count >= MaxTransfers) return Poison(c);
-        c.Indices = new(read, c.IndexType);
-        c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
+        if (!RecordIndexedResources(d, c, pipeline, firstIndex)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, int, uint, void>)d.DrawIndexed)
             (c.Handle, indices, instances, firstIndex, vertexOffset, firstInstance);
         c.ImageOperations++;
         return Success;
+    }
+
+    private static bool RecordIndexedResources(Device d, CommandBuffer c, GraphicsObject pipeline, uint firstIndex)
+    {
+        if (c.Indices != null || pipeline.Vertex == null) return false;
+        ulong width = c.IndexType == 0 ? 2UL : 4UL;
+        if (!TryResourceRange(d, c.BoundIndex, c.IndexOffset + (ulong)firstIndex * width, 3 * width,
+                IndexUsage, out _, out var read) || !RecordVertexRead(d, c, pipeline) ||
+            !RecordUniformRead(d, c, pipeline) || c.Transfers.Count >= MaxTransfers) return false;
+        c.Indices = new(read, c.IndexType);
+        c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
+        return true;
     }
 
     private static bool ValidateIndexSnapshot(Device d, CommandBuffer command, FiberTask task)
@@ -117,13 +124,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         // in-bounds index buffer. One indexed triangle per command, exact
         // coherent mapped interval; no GPU writer to this interval in the
         // command (the ShaderReads/Transfers overlap check).
-        if (!ValidResource(d, range) || !d.Allocations.TryGetValue(range.MemoryToken, out var memory) ||
-            !memory.Coherent || memory.Map is not { } map || range.Offset < map.Offset ||
-            !Contains(map.Length, range.Offset - map.Offset, range.Length)) return false;
-        CheckMapping(task, map, range.Offset, range.Length);
         Span<byte> snapshot = stackalloc byte[(int)range.Length];
-        ulong delta = range.Offset - map.Offset;
-        Read(task, map.GuestAddress + delta, snapshot);
+        if (!TryCoherentSnapshot(d, task, range, snapshot, out var map, out ulong delta)) return false;
         for (int i = 0; i < 3; i++)
         {
             uint value = index.Type == 0 ? BinaryPrimitives.ReadUInt16LittleEndian(snapshot[(i * 2)..]) :

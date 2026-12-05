@@ -28,6 +28,7 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     LOAD(vkCmdBindPipeline);
     LOAD(vkCmdBindDescriptorSets);
     LOAD(vkCmdDispatch);
+    LOAD(vkCmdDispatchIndirect);
     LOAD(vkCmdCopyBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkMapMemory);
@@ -86,7 +87,7 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     // with native transfer upload/readback in separate submissions.
     VkBufferUsageFlags use =
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    struct resource staging = {0}, gpu = {0};
+    struct resource staging = {0}, gpu = {0}, indirect = {0};
     CHECK(make_resource_usage(api, device, mp, atom, 1,
                               alt ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT : use,
                               &staging) == 0);
@@ -96,6 +97,14 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     CHECK(vkMapMemory(device, staging.memory, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS);
     uint32_t* data = (uint32_t*)((unsigned char*)map + staging.bindOffset);
     VkMappedMemoryRange mapped = whole_range(&staging);
+    CHECK(make_resource_usage(api, device, mp, atom, 1, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &indirect) == 0);
+    CHECK(indirect.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    void* indirectMap = NULL;
+    CHECK(vkMapMemory(device, indirect.memory, 0, VK_WHOLE_SIZE, 0, &indirectMap) == VK_SUCCESS);
+    VkDeviceSize argOffset = 16;
+    VkDispatchIndirectCommand* arguments =
+        (VkDispatchIndirectCommand*)((unsigned char*)indirectMap + indirect.bindOffset + argOffset);
+    *arguments = (VkDispatchIndirectCommand){1, 1, 1};
     int coherent = (staging.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     VkDescriptorBufferInfo bi = {alt ? gpu.buffer : staging.buffer, 0, 16}; // shorter than reflected block
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -134,6 +143,15 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     vkCmdDispatch(command, 2, 1, 1); // unsupported race-prone domain
     CHECK(vkEndCommandBuffer(command) != VK_SUCCESS);
     CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
+    vkCmdDispatchIndirect(command, indirect.buffer, argOffset);
+    CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
+    arguments->x = 2; // mutate after recording, actual submit must reject
+    CHECK(vkQueueSubmit(queue, 1, &submit, 0) != VK_SUCCESS);
+    CHECK(vkResetCommandBuffer(command, 0) == VK_SUCCESS);
+    arguments->x = 1;
     VkBufferCopy copy = {.size = 64};
     for (int iteration = 0; iteration < 2; ++iteration) {
         for (unsigned i = 0; i < 16; ++i)
@@ -155,7 +173,10 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
         CHECK(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
-        vkCmdDispatch(command, 1, 1, 1);
+        if (iteration)
+            vkCmdDispatchIndirect(command, indirect.buffer, argOffset);
+        else
+            vkCmdDispatch(command, 1, 1, 1);
         CHECK(vkEndCommandBuffer(command) == VK_SUCCESS);
         CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
         if (alt) {
@@ -186,6 +207,8 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     if (seed == 0)
         line(alt ? "PASS: real uint storage compute, GPU-only allocation and native transfer readback"
                  : "PASS: real float storage compute, mapped input/output and untouched sentinel");
+    if (seed == 0)
+        line("PASS: real native indirect dispatch, validated GPU-visible argument snapshot");
     if (seed == 4 && alt)
         return 0; // live compute objects/storage invalidate at owner teardown
     vkDestroyCommandPool(device, cp, NULL);
@@ -194,6 +217,9 @@ static int run_compute(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQue
     vkDestroyPipelineLayout(device, layout, NULL);
     vkDestroyDescriptorPool(device, pool, NULL);
     vkDestroyDescriptorSetLayout(device, setLayout, NULL);
+    vkUnmapMemory(device, indirect.memory);
+    api->destroyBuffer(device, indirect.buffer, NULL);
+    api->freeMemory(device, indirect.memory, NULL);
     vkUnmapMemory(device, staging.memory);
     api->destroyBuffer(device, staging.buffer, NULL);
     api->freeMemory(device, staging.memory, NULL);
