@@ -325,6 +325,8 @@ int main(void) {
     CHECK(createBuffer && destroyBuffer && requirements && destroyDevice);
     CHECK(!getDevice(device, "vkCreateInstance") && getDevice(device, "vkQueueSubmit"));
     CHECK(!get(instance, "vkGetPhysicalDeviceFeatures2KHR") && !getDevice(device, "vkMapMemory2KHR"));
+    CHECK(!get(instance, "vkCmdCopyImage2KHR") && !get(instance, "vkGetDescriptorSetLayoutSupportKHR"));
+    CHECK(!getDevice(device, "vkCmdCopyBuffer2KHR") && !getDevice(device, "vkGetDescriptorSetLayoutSupportKHR"));
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                               .size = 4096,
                               .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,

@@ -375,6 +375,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CmdUpdateBuffer:
                 try { return RecordUpdate(d, command, task, f[2], f[3], f[4], f[5]); }
                 catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
+            case DirectVulkanOperation.CmdCopyBuffer2:
+            case DirectVulkanOperation.CmdCopyImage2:
+            case DirectVulkanOperation.CmdCopyBufferToImage2:
+            case DirectVulkanOperation.CmdCopyImageToBuffer2:
+            case DirectVulkanOperation.CmdBlitImage2:
+            case DirectVulkanOperation.CmdResolveImage2:
+                try { return RecordCopy2(d, command, task, f); }
+                catch (GuestTransferException) { command.State = CommandState.Invalid; throw; }
             case DirectVulkanOperation.CmdCopyBuffer:
                 try { return RecordCopy(d, command, task, f[2], f[3], (uint)f[4], f[5]); }
                 catch (GuestTransferException)
@@ -561,6 +569,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanRecord(d, command) || count != 1) return Poison(command);
         Span<byte> bytes = stackalloc byte[24];
         Read(task, regions, bytes);
+        return RecordCopyRegion(d, command, source, destination, bytes);
+    }
+
+    private static int RecordCopyRegion(Device d, CommandBuffer command, ulong source, ulong destination, ReadOnlySpan<byte> bytes)
+    {
+        if (!CanRecord(d, command)) return Poison(command);
         ulong sourceOffset = U64(bytes, 0), destinationOffset = U64(bytes, 8), length = U64(bytes, 16);
         if (((sourceOffset | destinationOffset | length) & 3UL) != 0 ||
             !TryResourceRange(d, source, sourceOffset, length, TransferSource, out var src, out var read) ||

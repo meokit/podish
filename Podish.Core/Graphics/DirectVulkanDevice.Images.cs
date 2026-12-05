@@ -461,10 +461,17 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int CopyImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
+        if (!CanImageRecord(d, c) || (uint)f[5] != 1) return Poison(c);
+        Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
+        return CopyImageRegion(d, c, f, b);
+    }
+
+    private static int CopyImageRegion(Device d, CommandBuffer c, ReadOnlySpan<ulong> f, ReadOnlySpan<byte> b)
+    {
         if (!CanImageRecord(d, c) || (uint)f[3] != TransferSrcLayout || (uint)f[5] != 1 ||
             !d.Images.TryGetValue(f[2], out var image) || !image.Bound || image.Format != Rgba8 || (image.Usage & TransferSource) == 0)
             return Poison(c);
-        Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
+
         ulong offset = U64(b, 0), length = (ulong)image.Width * image.Height * 4;
         if (image.Samples != 1 || !WholeBufferImageRegion(b, image) ||
             !TryResourceRange(d, f[4], offset, length, TransferDestination, out var buffer, out var write)) return Poison(c);
@@ -489,10 +496,17 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int CopyBufferImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
+        if (!CanImageRecord(d, c) || (uint)f[5] != 1) return Poison(c);
+        Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
+        return CopyBufferImageRegion(d, c, f, b);
+    }
+
+    private static int CopyBufferImageRegion(Device d, CommandBuffer c, ReadOnlySpan<ulong> f, ReadOnlySpan<byte> b)
+    {
         if (!CanImageRecord(d, c) || (uint)f[4] != TransferDstLayout || (uint)f[5] != 1 ||
             !d.Images.TryGetValue(f[3], out var image) || !image.Bound || image.Format != Rgba8 || (image.Usage & TransferDestination) == 0)
             return Poison(c);
-        Span<byte> b = stackalloc byte[56]; Read(task, f[6], b);
+
         if (image.Samples != 1 || !WholeBufferImageRegion(b, image) ||
             !TryResourceRange(d, f[2], U64(b, 0), (ulong)image.Width * image.Height * 4,
                 TransferSource, out var buffer, out var read)) return Poison(c);
@@ -510,13 +524,20 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int CopyImagePair(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f, bool blit)
     {
+        if (!CanImageRecord(d, c) || (uint)f[6] != 1) return Poison(c);
+        Span<byte> b = stackalloc byte[blit ? 80 : 68]; Read(task, f[8], b);
+        return CopyImagePairRegion(d, c, f, b, blit);
+    }
+
+    private static int CopyImagePairRegion(Device d, CommandBuffer c, ReadOnlySpan<ulong> f, ReadOnlySpan<byte> b, bool blit)
+    {
         if (!CanImageRecord(d, c) || f[2] == f[4] || (uint)f[3] != TransferSrcLayout ||
             (uint)f[5] != TransferDstLayout || (uint)f[6] != 1 ||
             !d.Images.TryGetValue(f[2], out var src) || !d.Images.TryGetValue(f[4], out var dst) ||
             !src.Bound || !dst.Bound || src.Format != Rgba8 || dst.Format != Rgba8 || src.Samples != 1 || dst.Samples != 1 ||
             (src.Usage & TransferSource) == 0 || (dst.Usage & TransferDestination) == 0)
             return Poison(c);
-        Span<byte> b = stackalloc byte[blit ? 80 : 68]; Read(task, f[8], b);
+
         if (blit)
         {
             // Nearest-neighbor, whole single-layer color images, no flips.
@@ -549,6 +570,13 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int ResolveColorImage(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
     {
+        if (!CanImageRecord(d, c) || (uint)f[6] != 1) return Poison(c);
+        Span<byte> b = stackalloc byte[68]; Read(task, f[8], b);
+        return ResolveColorImageRegion(d, c, f, b);
+    }
+
+    private static int ResolveColorImageRegion(Device d, CommandBuffer c, ReadOnlySpan<ulong> f, ReadOnlySpan<byte> b)
+    {
         if (!CanImageRecord(d, c) || (d.QueueFlags & 1) == 0 || f[2] == f[4] ||
             (uint)f[3] != TransferSrcLayout || (uint)f[5] != TransferDstLayout || (uint)f[6] != 1 ||
             !d.Images.TryGetValue(f[2], out var src) || !d.Images.TryGetValue(f[4], out var dst) ||
@@ -556,7 +584,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             src.Samples != 4 || dst.Samples != 1 || dst.Tiling != 0 || (d.OptimalFormatFeatures & 0x80u) == 0 ||
             (src.Usage & TransferSource) == 0 || (dst.Usage & TransferDestination) == 0 ||
             src.Width != dst.Width || src.Height != dst.Height) return Poison(c);
-        Span<byte> b = stackalloc byte[68]; Read(task, f[8], b);
+
         if (!ColorLayers(b) || !ZeroOffset(b[16..]) || !ColorLayers(b[28..]) ||
             !ZeroOffset(b[44..]) || !FullExtent(b[56..], src)) return Poison(c);
         var source = UseImage(c, src, f[2], TransferSrcLayout);

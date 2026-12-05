@@ -815,6 +815,11 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 device.BindImage2 = DeviceProc(s, handle, "vkBindImageMemory2\0"u8);
                 initialized = device.BindBuffer2 != 0 && device.BindImage2 != 0;
             }
+            if (initialized && (enabled & GuestExtension.Maintenance3) != 0)
+            {
+                device.GetDescriptorLayoutSupport = DeviceProc(s, handle, "vkGetDescriptorSetLayoutSupport\0"u8);
+                initialized = device.GetDescriptorLayoutSupport != 0;
+            }
             if (initialized && nativeBufferAlignment != 0)
             {
                 device.GetHostPointerProperties = DeviceProc(s, handle, "vkGetMemoryHostPointerPropertiesEXT\0"u8);

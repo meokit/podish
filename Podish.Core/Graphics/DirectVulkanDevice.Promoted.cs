@@ -6,15 +6,6 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
-    // Guest policy identities generated for command groups in abi.py.
-    // These are NOT the driver's VkPhysicalDeviceFeatures bits.
-    [Flags]
-    private enum GuestExtension : uint
-    {
-        None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
-        MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32,
-    }
-
     private sealed record ExtensionDefinition(GuestExtension Bit, byte[] Name, uint Version);
     private static readonly ExtensionDefinition[] GuestExtensions =
     [
@@ -23,22 +14,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         new(GuestExtension.BindMemory2, "VK_KHR_bind_memory2\0"u8.ToArray(), 1),
         new(GuestExtension.MapMemory2, "VK_KHR_map_memory2\0"u8.ToArray(), 1),
         new(GuestExtension.DriverProperties, "VK_KHR_driver_properties\0"u8.ToArray(), 1),
+        new(GuestExtension.CopyCommands2, "VK_KHR_copy_commands2\0"u8.ToArray(), 1),
+        new(GuestExtension.Maintenance3, "VK_KHR_maintenance3\0"u8.ToArray(), 1),
         new(GuestExtension.NativeBuffer, "VK_ANDROID_native_buffer\0"u8.ToArray(), 7),
     ];
 
-    // Requirements2 and MapMemory2 are lowered to real validated 1.0
-    // operations; no native optional feature or extension is required.
-    // Bind2 is native core 1.1, DriverProperties native core 1.2. Until a
-    // reviewed fallback is added, omit them if either host API is lower.
-    private GuestExtension CommonDeviceExtensions(Session s)
-    {
-        var extensions = GuestExtension.Requirements2 | GuestExtension.MapMemory2;
-        uint api = Math.Min(_hostInstanceVersion, _hostMinimumPhysicalVersion);
-        if (api >= Version11) extensions |= GuestExtension.BindMemory2;
-        if (api >= Version12 && (s.InstanceExtensions & GuestExtension.Properties2) != 0)
-            extensions |= GuestExtension.DriverProperties;
-        return extensions;
-    }
+    private GuestExtension CommonDeviceExtensions(Session s) =>
+        DirectVulkanCapabilityPolicy.DeviceExtensions(_hostInstanceVersion, _hostMinimumPhysicalVersion, s.InstanceExtensions);
 
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) | (NativeBufferCapability(s, physical) != 0 ? GuestExtension.NativeBuffer : GuestExtension.None);
@@ -193,26 +175,51 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!ReadPromotedOutput(task, output, DirectVulkanStruct.PhysicalDeviceProperties2, out ulong next))
             return InitializationFailed;
-        if (next != 0)
+        Span<ulong> nodes = stackalloc ulong[2];
+        Span<DirectVulkanStruct> types = stackalloc DirectVulkanStruct[2];
+        Span<byte> header = stackalloc byte[16];
+        int count = 0;
+        while (next != 0)
         {
-            if ((CommonDeviceExtensions(s) & GuestExtension.DriverProperties) == 0 ||
-                !PlainPromotedOutput(task, next, DirectVulkanStruct.PhysicalDeviceDriverProperties))
-                return InitializationFailed;
-            Span<byte> native = stackalloc byte[536], root = stackalloc byte[840];
-            InitHeader(native, (uint)DirectVulkanStruct.PhysicalDeviceDriverProperties);
+            if (count == nodes.Length || (next & 7) != 0 || next == output) return InitializationFailed;
+            Read(task, next, header);
+            var type = (DirectVulkanStruct)U32(header, 0);
+            var required = type switch
+            {
+                DirectVulkanStruct.PhysicalDeviceDriverProperties => GuestExtension.DriverProperties,
+                DirectVulkanStruct.PhysicalDeviceMaintenance3Properties => GuestExtension.Maintenance3,
+                _ => GuestExtension.None
+            };
+            if (required == GuestExtension.None || (CommonDeviceExtensions(s) & required) == 0 ||
+                !ReadPromotedOutput(task, next, type, out ulong following)) return InitializationFailed;
+            for (int i = 0; i < count; i++)
+                if (types[i] == type || nodes[i] == next) return InitializationFailed;
+            nodes[count] = next; types[count++] = type; next = following;
+        }
+        Span<byte> root = stackalloc byte[840], native = stackalloc byte[536];
+        for (int i = 0; i < count; i++)
+        {
+            var type = types[i];
+            InitHeader(native, (uint)type);
             InitHeader(root, (uint)DirectVulkanStruct.PhysicalDeviceProperties2);
             fixed (byte* d = native, p = root)
             {
                 PutPointer(root, 8, d);
                 ((delegate* unmanaged<nint, void*, void>)s.Properties2)(physical, p);
             }
-            if (U32(native, 16) != 28) return InitializationFailed;
-            // Report the actual backing driver ID, but the guest is our
-            // restricted implementation, not Mesa's conformant native API.
-            native[20..].Clear();
-            "Podish Direct Vulkan (KosmicKrisp)\0"u8.CopyTo(native[20..]);
-            "Restricted Vulkan 1.0 guest profile; promoted KHR extensions\0"u8.CopyTo(native[276..]);
-            Write(task, GuestOffset(next, 16), native[16..]);
+            if (type == DirectVulkanStruct.PhysicalDeviceDriverProperties)
+            {
+                if (U32(native, 16) != 28) return InitializationFailed;
+                native[20..].Clear();
+                "Podish Direct Vulkan (KosmicKrisp)\0"u8.CopyTo(native[20..]);
+                "Restricted Vulkan 1.0 guest profile; promoted KHR extensions\0"u8.CopyTo(native[276..]);
+            }
+            else
+            {
+                Put32(native, 16, Math.Min(U32(native, 16), MaxSlots));
+                Put64(native, 24, Math.Min(U64(native, 24), MaxAllocationBytes));
+            }
+            Write(task, GuestOffset(nodes[i], 16), native.Slice(16, DirectVulkanAbi.StructureSize(type) - 16));
         }
         Query(task, s.Properties, physical, GuestOffset(output, 16), 824);
         return Success;
@@ -257,6 +264,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.Lost) return DeviceLost;
         switch ((DirectVulkanOperation)f[0])
         {
+            case DirectVulkanOperation.GetDescriptorSetLayoutSupport:
+                return DescriptorLayoutSupport(d, task, f[2], f[3]);
             case DirectVulkanOperation.GetBufferMemoryRequirements2:
             case DirectVulkanOperation.GetImageMemoryRequirements2:
             case DirectVulkanOperation.GetImageSparseMemoryRequirements2:

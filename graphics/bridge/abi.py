@@ -211,6 +211,13 @@ VULKAN_PROMOTED_POLICY = (
     ("vkBindImageMemory2KHR", 152, 4, "device"),
     ("vkMapMemory2KHR", 153, 8, "device"),
     ("vkUnmapMemory2KHR", 154, 8, "device"),
+    ("vkCmdCopyBuffer2KHR", 155, 64, "device"),
+    ("vkCmdCopyImage2KHR", 156, 64, "device"),
+    ("vkCmdCopyBufferToImage2KHR", 157, 64, "device"),
+    ("vkCmdCopyImageToBuffer2KHR", 158, 64, "device"),
+    ("vkCmdBlitImage2KHR", 159, 64, "device"),
+    ("vkCmdResolveImage2KHR", 160, 64, "device"),
+    ("vkGetDescriptorSetLayoutSupportKHR", 161, 128, "device"),
 )
 VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_POLICY}
 
@@ -235,6 +242,19 @@ VULKAN_PROMOTED_STRUCTURES = (
     ("VkBindBufferMemoryInfo", 1000157000, 40),
     ("VkBindImageMemoryInfo", 1000157001, 40),
     ("VkPhysicalDeviceDriverProperties", 1000196000, 536),
+    ("VkCopyBufferInfo2", 1000337000, 48),
+    ("VkCopyImageInfo2", 1000337001, 56),
+    ("VkCopyBufferToImageInfo2", 1000337002, 48),
+    ("VkCopyImageToBufferInfo2", 1000337003, 56),
+    ("VkBlitImageInfo2", 1000337004, 64),
+    ("VkResolveImageInfo2", 1000337005, 56),
+    ("VkBufferCopy2", 1000337006, 40),
+    ("VkImageCopy2", 1000337007, 88),
+    ("VkImageBlit2", 1000337008, 96),
+    ("VkBufferImageCopy2", 1000337009, 72),
+    ("VkImageResolve2", 1000337010, 88),
+    ("VkPhysicalDeviceMaintenance3Properties", 1000168000, 32),
+    ("VkDescriptorSetLayoutSupport", 1000168001, 24),
 )
 
 def vulkan_canonical_name(name):
