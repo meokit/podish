@@ -41,6 +41,7 @@ export default function AndroidDevices() {
     const [storageError, setStorageError] = useState(initial.error)
     const [notice, setNotice] = useState('')
     const [status, setStatus] = useState('idle')
+    const [frameSeen, setFrameSeen] = useState(false)
     const [detail, setDetail] = useState('')
     const [log, setLog] = useState('')
     const [showLog, setShowLog] = useState(false)
@@ -54,6 +55,7 @@ export default function AndroidDevices() {
     const saved = items.find(item => item.id === selected)?.device
     const dirty = Boolean(draft && (!saved || JSON.stringify(saved) !== JSON.stringify(draft)))
     const invalid = draft ? validateDevice(draft) : ''
+    const displayVisible = status === 'display' || (status === 'stopping' && frameSeen)
     const blocker = runtimeBlocker()
     const dimensions = policy.orientations[draft?.orientation] || policy.orientations.landscape
 
@@ -94,7 +96,18 @@ export default function AndroidDevices() {
         }
     }, [])
 
+    useEffect(() => {
+        if (!busy && !dirty) return
+        const warn = event => {
+            event.preventDefault()
+            event.returnValue = ''
+        }
+        globalThis.addEventListener('beforeunload', warn)
+        return () => globalThis.removeEventListener('beforeunload', warn)
+    }, [busy, dirty])
+
     function clearSession() {
+        setFrameSeen(false)
         setStatus('idle')
         setDetail('')
         setNotice('')
@@ -176,6 +189,7 @@ export default function AndroidDevices() {
         setLog('')
         setNotice('')
         setDetail('Starting a new, temporary guest.')
+        setFrameSeen(false)
         setStatus('preparing')
         try {
             const client = createPodishWorkerClient()
@@ -200,6 +214,7 @@ export default function AndroidDevices() {
             client.onFrame(({width, height}) => {
                 if (current.current !== session || session.stage === 'stopping') return
                 session.stage = 'display'
+                setFrameSeen(true)
                 setStatus('display')
                 setDetail(`Observed a ${width} × ${height} Wayland frame. Android boot completion and input are not verified.`)
                 appendLog(`\n[Podish] First display frame: ${width} × ${height}\n`)
@@ -283,8 +298,8 @@ export default function AndroidDevices() {
                             <div className="android-panel-head"><div><span className="android-kicker">SESSION</span><h2>Display</h2></div><span className={`android-status ${status}`} role="status"><span className="android-dot"/>{statusNames[status]}</span></div>
                             <div className="android-screen-zone">
                                 <div className={`android-screen ${draft.orientation === 'portrait' ? 'android-portrait' : ''}`} style={{aspectRatio: `${dimensions.width} / ${dimensions.height}`}}>
-                                    <canvas ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display, view only" className={status === 'display' || status === 'stopping' ? '' : 'android-canvas-hidden'}/>
-                                    {status !== 'display' && status !== 'stopping' && <div className="android-screen-message"><DeviceIcon portrait={draft.orientation === 'portrait'}/><strong>{busy ? 'Waiting for guest frames' : 'Display offline'}</strong><small>{dimensions.width} × {dimensions.height} · {policy.dpi} dpi</small></div>}
+                                    <canvas ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display, view only" className={displayVisible ? '' : 'android-canvas-hidden'}/>
+                                    {!displayVisible && <div className="android-screen-message"><DeviceIcon portrait={draft.orientation === 'portrait'}/><strong>{busy ? 'Waiting for guest frames' : 'Display offline'}</strong><small>{dimensions.width} × {dimensions.height} · {policy.dpi} dpi</small></div>}
                                 </div>
                             </div>
                             <div className="android-session-detail" role="status">{detail || 'Start a saved device to view actual guest frames.'}{network && <span className="android-network"> · Streaming image</span>}</div>

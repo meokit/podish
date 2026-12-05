@@ -108,7 +108,12 @@
     .android-library-head h2 { margin: 1px 0; } .android-library-footer { display: none; } .android-device-list { display: flex; overflow-x: auto; } .android-device-item { flex: 0 0 190px; min-height: 60px; } .android-import { align-self: start; }
     .android-main { padding: 18px 13px 30px; } .android-main-heading { align-items: start; flex-wrap: wrap; gap: 10px; margin-bottom: 17px; }
     .android-panel, .android-capabilities { padding: 15px; border-radius: 12px; } .android-device-grid { gap: 12px; } .android-panel-head { margin-bottom: 13px; }
-    .android-screen-zone { min-height: 175px; padding: 10px; } .android-screen.android-portrait { max-width: 150px; } .android-capabilities { display: block; } .android-capabilities dl { margin-top: 15px; } .android-capabilities p { margin-top: 14px; }
+    .android-preview { display: flex; flex-direction: column; }
+    .android-preview .android-panel-head { order: 0; }
+    .android-session-actions { order: 1; margin-bottom: 12px; }
+    .android-screen-zone { order: 2; min-height: 175px; padding: 10px; }
+    .android-session-detail { order: 3; margin-bottom: 0; }
+    .android-preview > .android-warning, .android-preview > .android-hint { order: 4; } .android-screen.android-portrait { max-width: 150px; } .android-capabilities { display: block; } .android-capabilities dl { margin-top: 15px; } .android-capabilities p { margin-top: 14px; }
     .android-welcome { min-height: 55dvh; padding: 14px; }
 }
 @media (prefers-color-scheme: light) { .android-app { color-scheme: dark; } }
