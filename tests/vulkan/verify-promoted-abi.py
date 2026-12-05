@@ -24,6 +24,11 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 lines.append('_Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");')
 for name, member, offset in [
+    ("VkPhysicalDeviceGroupProperties", "physicalDeviceCount", 16),
+    ("VkPhysicalDeviceGroupProperties", "physicalDevices", 24),
+    ("VkPhysicalDeviceGroupProperties", "subsetAllocation", 280),
+    ("VkDeviceGroupDeviceCreateInfo", "physicalDeviceCount", 16),
+    ("VkDeviceGroupDeviceCreateInfo", "pPhysicalDevices", 24),
     ("VkDescriptorUpdateTemplateCreateInfo", "descriptorUpdateEntryCount", 20),
     ("VkDescriptorUpdateTemplateCreateInfo", "pDescriptorUpdateEntries", 24),
     ("VkDescriptorUpdateTemplateCreateInfo", "templateType", 32),

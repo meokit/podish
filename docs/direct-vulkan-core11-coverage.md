@@ -17,7 +17,7 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | vkDestroyDescriptorUpdateTemplate | no | vkDestroyDescriptorUpdateTemplateKHR | KHR native descriptor template; bounded entries and typed snapshot |
 | vkDestroySamplerYcbcrConversion | no | — | optional YCbCr feature disabled; core commands missing |
 | vkEnumerateInstanceVersion | yes | — | version-only (returns 1.0) |
-| vkEnumeratePhysicalDeviceGroups | no | — | missing device group |
+| vkEnumeratePhysicalDeviceGroups | no | vkEnumeratePhysicalDeviceGroupsKHR | KHR actual singleton group enumeration |
 | vkGetBufferMemoryRequirements2 | no | vkGetBufferMemoryRequirements2KHR | KHR native requirements / bind / trim |
 | vkGetDescriptorSetLayoutSupport | no | vkGetDescriptorSetLayoutSupportKHR | KHR native requirements / bind / trim |
 | vkGetDeviceGroupPeerMemoryFeatures | no | — | missing device group |
@@ -46,7 +46,7 @@ Core advertising remains 1.0; inherited mandatory 1.0 limits/semantics also bloc
 | VK_KHR_dedicated_allocation | native dedicated requirements and typed dedicated binding; ordinary owned resources | VK_KHR_get_memory_requirements2,VK_VERSION_1_1 | — |
 | VK_KHR_descriptor_update_template | native template, typed snapshot and lifetime; no push descriptors | — | vkCmdPushDescriptorSetWithTemplateKHR |
 | VK_KHR_device_group | missing single-device mask, submit/bind chains, DispatchBase; WSI separate | VK_KHR_device_group_creation | vkAcquireNextImage2KHR, vkGetDeviceGroupPresentCapabilitiesKHR, vkGetDeviceGroupSurfacePresentModesKHR, vkGetPhysicalDevicePresentRectanglesKHR |
-| VK_KHR_device_group_creation | missing actual group query and device-create chain | — | — |
+| VK_KHR_device_group_creation | actual native singleton groups and group device-create chain; multi-device absent | — | — |
 | VK_KHR_external_fence | disabled: no guest native external handles | VK_KHR_external_fence_capabilities | — |
 | VK_KHR_external_fence_capabilities | missing zero-support query / ID properties | VK_KHR_get_physical_device_properties2,VK_VERSION_1_1 | — |
 | VK_KHR_external_memory | disabled: private PGR1 is not generic external memory | VK_KHR_external_memory_capabilities,VK_VERSION_1_1 | — |
@@ -88,7 +88,7 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkDescriptorUpdateTemplateType | — | VK_KHR_descriptor_update_template |
 | VkDeviceGroupBindSparseInfo | — | VK_KHR_device_group |
 | VkDeviceGroupCommandBufferBeginInfo | — | VK_KHR_device_group |
-| VkDeviceGroupDeviceCreateInfo | — | VK_KHR_device_group_creation |
+| VkDeviceGroupDeviceCreateInfo | yes | VK_KHR_device_group_creation |
 | VkDeviceGroupRenderPassBeginInfo | — | VK_KHR_device_group |
 | VkDeviceGroupSubmitInfo | — | VK_KHR_device_group |
 | VkDeviceQueueCreateFlagBits | — | protected memory disabled |
@@ -138,7 +138,7 @@ ABI-reviewed means listed in the generated LP64 audit; not complete pNext semant
 | VkPhysicalDeviceExternalImageFormatInfo | — | VK_KHR_external_memory_capabilities |
 | VkPhysicalDeviceExternalSemaphoreInfo | — | VK_KHR_external_semaphore_capabilities |
 | VkPhysicalDeviceFeatures2 | yes | VK_KHR_get_physical_device_properties2 |
-| VkPhysicalDeviceGroupProperties | — | VK_KHR_device_group_creation |
+| VkPhysicalDeviceGroupProperties | yes | VK_KHR_device_group_creation |
 | VkPhysicalDeviceIDProperties | — | VK_KHR_external_fence_capabilities, VK_KHR_external_memory_capabilities, VK_KHR_external_semaphore_capabilities |
 | VkPhysicalDeviceImageFormatInfo2 | yes | VK_KHR_get_physical_device_properties2 |
 | VkPhysicalDeviceMaintenance3Properties | yes | VK_KHR_maintenance3 |

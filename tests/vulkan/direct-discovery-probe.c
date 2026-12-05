@@ -224,11 +224,12 @@ int main(void) {
     CHECK(version(&api) == VK_SUCCESS && api == VK_API_VERSION_1_0);
     LOAD(vkEnumerateInstanceExtensionProperties, extensions, NULL);
     uint32_t count = 100;
-    CHECK(extensions(NULL, &count, NULL) == VK_SUCCESS && count == 1);
-    VkExtensionProperties ep = {0};
-    CHECK(extensions(NULL, &count, &ep) == VK_SUCCESS && count == 1 && ep.specVersion == 2);
+    CHECK(extensions(NULL, &count, NULL) == VK_SUCCESS && count == 2);
+    VkExtensionProperties ep[2] = {0};
+    CHECK(extensions(NULL, &count, ep) == VK_SUCCESS && count == 2);
+    CHECK((ep[0].specVersion == 1 && ep[1].specVersion == 2) || (ep[0].specVersion == 2 && ep[1].specVersion == 1));
     count = 0;
-    CHECK(extensions(NULL, &count, &ep) == VK_INCOMPLETE && count == 0);
+    CHECK(extensions(NULL, &count, ep) == VK_INCOMPLETE && count == 0);
     LOAD(vkCreateInstance, create, NULL);
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
@@ -239,6 +240,7 @@ int main(void) {
     CHECK(create(&info, NULL, &instance) != VK_SUCCESS && instance == NULL);
     info.pNext = NULL;
     CHECK(create(&info, NULL, &instance) == VK_SUCCESS && instance);
+    CHECK(!get(instance, "vkEnumeratePhysicalDeviceGroupsKHR"));
 #ifdef PODISH_VK_HAL_WRAPPERS
     CHECK(HAL_WRAPPER_WORDS(instance)[0] == PODISH_HAL_MAGIC);
     // Emulate the loader's writable dispatch word and deliberately change

@@ -9,6 +9,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private sealed record ExtensionDefinition(GuestExtension Bit, byte[] Name, uint Version);
     private static readonly ExtensionDefinition[] GuestExtensions =
     [
+        new(GuestExtension.DeviceGroupCreation, "VK_KHR_device_group_creation\0"u8.ToArray(), 1),
         new(GuestExtension.Properties2, "VK_KHR_get_physical_device_properties2\0"u8.ToArray(), 2),
         new(GuestExtension.DescriptorUpdateTemplate, "VK_KHR_descriptor_update_template\0"u8.ToArray(), 1),
         new(GuestExtension.DedicatedAllocation, "VK_KHR_dedicated_allocation\0"u8.ToArray(), 3),
@@ -109,7 +110,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         var bit = (GuestExtension)DirectVulkanAbi.RequiredExtension(f[2]);
         if (bit == GuestExtension.None || f[3] > 1 || s.Instance == 0) return InitializationFailed;
         if (f[3] == 1)
-            return bit != GuestExtension.Properties2 && s.Devices.TryGetValue(f[1], out var device) &&
+            return (bit & InstanceExtensionMask) == 0 && s.Devices.TryGetValue(f[1], out var device) &&
                 (device.Extensions & bit) != 0 ? Success : ExtensionNotPresent;
         if (f[1] != s.Token) return InitializationFailed;
         var available = CommonDeviceExtensions(s);
@@ -118,7 +119,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (bit == GuestExtension.DynamicRendering && AnyDynamicRendering(s)) available |= bit;
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnySync2) available |= GuestExtension.Synchronization2;
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnyTimeline) available |= GuestExtension.TimelineSemaphore;
-        return ((bit == GuestExtension.Properties2 ? s.InstanceExtensions : available) & bit) != 0
+        return (((bit & InstanceExtensionMask) != 0 ? s.InstanceExtensions : available) & bit) != 0
             ? Success : ExtensionNotPresent;
     }
 
@@ -302,7 +303,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private int DispatchPromotedDevice(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
         var bit = (GuestExtension)DirectVulkanAbi.RequiredExtension(f[0]);
-        if (bit == GuestExtension.Properties2 || (d.Extensions & bit) == 0) return ExtensionNotPresent;
+        if ((bit & InstanceExtensionMask) != 0 || (d.Extensions & bit) == 0) return ExtensionNotPresent;
         if (d.Lost) return DeviceLost;
         switch ((DirectVulkanOperation)f[0])
         {

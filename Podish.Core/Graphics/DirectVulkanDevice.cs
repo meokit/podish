@@ -29,6 +29,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     // VFS release/teardown and SMP callers must share the same lifetime gate.
     // No native function may run after the library is unloaded.
     private readonly Lock _gate = new();
+    private bool _hostSingletonGroups;
     private uint _hostInstanceVersion, _hostMinimumPhysicalVersion, _nativeSessionApi;
     private readonly HashSet<Session> _sessions = [];
     private uint _nextToken = 1;
@@ -110,6 +111,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 if (enumerate(instance, &count, devices) != Success || count != physical.Length)
                     throw new InvalidOperationException("KosmicKrisp physical device enumeration failed.");
 
+            _hostSingletonGroups = QuerySingletonGroups(instance, Proc(instance, "vkEnumeratePhysicalDeviceGroups\0"u8), physical, out _);
             // LP64 VkPhysicalDeviceProperties2 and VkPhysicalDeviceDriverProperties
             // sizes are 840 and 536 respectively (checked against pinned headers).
             Span<byte> props = stackalloc byte[840];
@@ -462,12 +464,16 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 if (s.Instance == 0 || f[1] != s.Token || f[2] != 0 || s.Devices.Count != 0) return InitializationFailed;
                 CloseLocked(s);
                 return Success;
+            case DirectVulkanOperation.EnumeratePhysicalDeviceGroups:
+                if (s.Instance == 0 || f[1] != s.Token || (s.InstanceExtensions & GuestExtension.DeviceGroupCreation) == 0)
+                    return ExtensionNotPresent;
+                return EnumerateGroups(s, task, f[2], f[3]);
             case DirectVulkanOperation.EnumeratePhysicalDevices:
                 if (s.Instance == 0 || f[1] != s.Token) return InitializationFailed;
                 return Enumerate(s, task, f[2], f[3]);
             case DirectVulkanOperation.EnumerateInstanceExtensionProperties:
                 if (f[1] != 0) return LayerNotPresent;
-                return EnumerateExtensions(task, GuestExtension.Properties2, f[2], f[3]);
+                return EnumerateExtensions(task, AvailableInstanceExtensions, f[2], f[3]);
             case DirectVulkanOperation.EnumerateInstanceLayerProperties:
                 WriteCount(task, f[1], 0);
                 return Success;
@@ -617,7 +623,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             BinaryPrimitives.ReadUInt32LittleEndian(bytes[16..]) != 0)
             return InitializationFailed;
         if (BinaryPrimitives.ReadUInt32LittleEndian(bytes[32..]) != 0) return LayerNotPresent;
-        if (!TryExtensions(task, U32(bytes, 48), U64(bytes, 56), GuestExtension.Properties2, out var enabled))
+        if (!TryExtensions(task, U32(bytes, 48), U64(bytes, 56), AvailableInstanceExtensions, out var enabled))
             return ExtensionNotPresent;
         var app = BinaryPrimitives.ReadUInt64LittleEndian(bytes[24..]);
         if (app != 0)
@@ -664,13 +670,19 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         }
         s.Token = token;
         s.InstanceExtensions = enabled;
+        if ((enabled & GuestExtension.DeviceGroupCreation) != 0)
+            s.EnumerateGroups = Proc(instance, "vkEnumeratePhysicalDeviceGroups\0"u8);
         s.NativeApi = application.ApiVersion;
+        if ((enabled & GuestExtension.DeviceGroupCreation) != 0 && !EnsureSingletonGroups(s))
+        {
+            CloseLocked(s); return InitializationFailed;
+        }
         try { WriteDispatchable(s, task, output, DirectVulkanDispatchKind.Instance, token); }
         catch { CloseLocked(s); throw; }
         return Success;
     }
 
-    private int Enumerate(Session s, FiberTask task, ulong countAddress, ulong output)
+    private int EnsurePhysicalDevices(Session s)
     {
         if (s.PhysicalDevices == null)
         {
@@ -692,6 +704,13 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             s.PhysicalTokens = tokens;
             s.PhysicalDevices = physical;
         }
+        return Success;
+    }
+
+    private int Enumerate(Session s, FiberTask task, ulong countAddress, ulong output)
+    {
+        int result = EnsurePhysicalDevices(s);
+        if (result != Success) return result;
         var available = (uint)s.PhysicalTokens!.Length;
         if (output == 0)
         {
@@ -829,7 +848,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var maintenance2Path = (enabled & GuestExtension.Maintenance2) != 0 ? NativeMaintenance2(s, physical) : NativeMaintenance2Path.None;
         var maintenance1Path = (enabled & GuestExtension.Maintenance1) != 0 ? NativeMaintenance1(s, physical) : NativeMaintenance1Path.None;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
-        if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline, out bool multiview, out bool dynamicRendering))
+        if (!ReadGuestFeatureRequest(s, task, physical, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline, out bool multiview, out bool dynamicRendering, out bool explicitGroup))
             return FeatureNotPresent;
         var dynamicPath = (enabled & GuestExtension.DynamicRendering) != 0 ? NativeDynamicRendering(s, physical) : NativeDynamicRenderingPath.None;
         if (dynamicRendering && dynamicPath == NativeDynamicRenderingPath.None) return FeatureNotPresent;
@@ -866,16 +885,17 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         var ci = new DeviceCreateInfo { SType = 3, QueueCount = 1, Queues = &queue };
         nint handle = 0;
         int rc;
-        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32], nativeDynamic = stackalloc byte[24];
+        Span<byte> nativeFeature = stackalloc byte[24], nativeTimeline = stackalloc byte[24], nativeMultiview = stackalloc byte[32], nativeDynamic = stackalloc byte[24], nativeGroup = stackalloc byte[32];
         InitHeader(nativeFeature, (uint)DirectVulkanStruct.PhysicalDeviceSynchronization2Features);
         Put32(nativeFeature, 16, sync2 ? 1u : 0u);
         InitHeader(nativeTimeline, (uint)DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures);
         Put32(nativeTimeline, 16, timeline ? 1u : 0u);
         InitHeader(nativeMultiview, (uint)DirectVulkanStruct.PhysicalDeviceMultiviewFeatures);
         Put32(nativeMultiview, 16, multiview ? 1u : 0u);
+        InitHeader(nativeGroup, 1000070001); Put32(nativeGroup, 16, 1);
         InitHeader(nativeDynamic, 1000044003); Put32(nativeDynamic, 16, dynamicRendering ? 1u : 0u);
         fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name, maintenance2Ext = Maintenance2Name, multiviewExt = MultiviewName, renderPass2Ext = RenderPass2Name, depthResolveExt = DepthResolveName, dynamicExt = DynamicRenderingName,
-            feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview, dynamicFeature = nativeDynamic)
+            feature = nativeFeature, timelineFeature = nativeTimeline, multiviewFeature = nativeMultiview, dynamicFeature = nativeDynamic, group = nativeGroup)
         {
             byte** nativeExtensions = stackalloc byte*[9];
             if (dynamicPath == NativeDynamicRenderingPath.Khr) nativeExtensions[ci.ExtensionCount++] = dynamicExt;
@@ -890,6 +910,11 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (ci.ExtensionCount != 0) ci.Extensions = nativeExtensions;
             if (sync2) ci.Next = feature;
             if (timeline) { PutPointer(nativeTimeline, 8, ci.Next); ci.Next = timelineFeature; }
+            if (explicitGroup)
+            {
+                PutPointer(nativeGroup, 24, &physical);
+                PutPointer(nativeGroup, 8, ci.Next); ci.Next = group;
+            }
             if (dynamicRendering) { PutPointer(nativeDynamic, 8, ci.Next); ci.Next = dynamicFeature; }
             if (multiview) { PutPointer(nativeMultiview, 8, ci.Next); ci.Next = multiviewFeature; }
             rc = ((delegate* unmanaged<nint, void*, void*, nint*, int>)s.CreateDevice)(physical, &ci, null, &handle);

@@ -98,35 +98,40 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static bool ReadGuestFeatureRequest(Session s, FiberTask task, GuestExtension enabled,
-        ulong baseFeatures, ulong chain, out bool sync2, out bool timeline, out bool multiview, out bool dynamicRendering)
+    private bool ReadGuestFeatureRequest(Session s, FiberTask task, nint physical, GuestExtension enabled,
+        ulong baseFeatures, ulong chain, out bool sync2, out bool timeline, out bool multiview,
+        out bool dynamicRendering, out bool explicitGroup)
     {
-        sync2 = timeline = multiview = dynamicRendering = false;
+        sync2 = timeline = multiview = dynamicRendering = explicitGroup = false;
         if (baseFeatures != 0)
         {
             Span<byte> baseBytes = stackalloc byte[220];
             Read(task, baseFeatures, baseBytes);
             if (baseBytes.IndexOfAnyExcept((byte)0) >= 0) return false;
         }
-        if (chain == 0) return true;
-        if ((s.InstanceExtensions & GuestExtension.Properties2) == 0) return false;
         Span<byte> header = stackalloc byte[16], root = stackalloc byte[240], node = stackalloc byte[32];
-        Read(task, chain, header);
-        if (U32(header, 0) == (uint)DirectVulkanStruct.PhysicalDeviceFeatures2)
-        {
-            if (baseFeatures != 0 || !ReadPromotedOutput(task, chain, DirectVulkanStruct.PhysicalDeviceFeatures2, out ulong next))
-                return false;
-            Read(task, chain, root);
-            if (U32(root, 0) != (uint)DirectVulkanStruct.PhysicalDeviceFeatures2 || U64(root, 8) != next ||
-                root.Slice(16, 220).IndexOfAnyExcept((byte)0) >= 0) return false;
-            chain = next;
-        }
         GuestExtension seen = GuestExtension.None;
+        bool rootSeen = false, groupSeen = false;
         for (int i = 0; chain != 0; i++)
         {
-            if (i == 4 || (chain & 7) != 0) return false;
+            if (i == 6 || (chain & 7) != 0) return false;
             Read(task, chain, header);
             var type = (DirectVulkanStruct)U32(header, 0);
+            if (type == DirectVulkanStruct.PhysicalDeviceFeatures2)
+            {
+                if (rootSeen || baseFeatures != 0 || (s.InstanceExtensions & GuestExtension.Properties2) == 0) return false;
+                Read(task, chain, root);
+                if (U32(root, 0) != (uint)type || root.Slice(16, 220).IndexOfAnyExcept((byte)0) >= 0) return false;
+                rootSeen = true; chain = U64(root, 8); continue;
+            }
+            if (type == DirectVulkanStruct.DeviceGroupDeviceCreateInfo)
+            {
+                if (groupSeen || (s.InstanceExtensions & GuestExtension.DeviceGroupCreation) == 0) return false;
+                Read(task, chain, node);
+                if (U32(node, 0) != (uint)type || !ReadGroupDeviceRequest(s, task, physical, node, out explicitGroup)) return false;
+                groupSeen = true; chain = U64(node, 8); continue;
+            }
+            if ((s.InstanceExtensions & GuestExtension.Properties2) == 0) return false;
             int size = DirectVulkanAbi.StructureSize(type);
             if (size is not (24 or 32)) return false;
             Read(task, chain, node[..size]);

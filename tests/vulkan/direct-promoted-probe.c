@@ -144,9 +144,9 @@ static int run_promoted(void) {
     PFN_vkGetInstanceProcAddr get = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
 #endif
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
-    const char* name = "VK_KHR_get_physical_device_properties2";
+    const char* name[] = {"VK_KHR_get_physical_device_properties2", "VK_KHR_device_group_creation"};
     VkInstanceCreateInfo ci = {
-        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .enabledExtensionCount = 1, .ppEnabledExtensionNames = &name};
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .enabledExtensionCount = 2, .ppEnabledExtensionNames = name};
     VkInstance instance = NULL;
     CHECK(create(&ci, NULL, &instance) == VK_SUCCESS);
     CHECK(!get(instance, "vkGetPhysicalDeviceFeatures2"));
@@ -157,9 +157,23 @@ static int run_promoted(void) {
     LOAD(vkCreateDevice);
     LOAD(vkDestroyDevice);
     LOAD(vkGetDeviceProcAddr);
+    PFN_vkEnumeratePhysicalDeviceGroupsKHR groups =
+        (PFN_vkEnumeratePhysicalDeviceGroupsKHR)get(instance, "vkEnumeratePhysicalDeviceGroupsKHR");
+    CHECK(groups && !get(instance, "vkEnumeratePhysicalDeviceGroups"));
+    uint32_t groupCount = 0;
+    CHECK(groups(instance, &groupCount, NULL) == VK_SUCCESS && groupCount == 1);
+    VkPhysicalDeviceGroupProperties group = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES};
+    groupCount = 0;
+    CHECK(groups(instance, &groupCount, &group) == VK_INCOMPLETE && !groupCount);
+    groupCount = 1;
+    group.pNext = &group;
+    CHECK(groups(instance, &groupCount, &group) != VK_SUCCESS);
+    group.pNext = NULL;
+    CHECK(groups(instance, &groupCount, &group) == VK_SUCCESS && groupCount == 1 && group.physicalDeviceCount == 1);
     uint32_t count = 1;
     VkPhysicalDevice physical = NULL;
     CHECK(vkEnumeratePhysicalDevices(instance, &count, &physical) == VK_SUCCESS && physical);
+    CHECK(group.physicalDevices[0] == physical);
     CHECK(promoted_queries(get, instance, physical) == 0);
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {
@@ -302,7 +316,19 @@ static int run_promoted(void) {
     timeline.timelineSemaphore = VK_TRUE;
     timeline.pNext = &multiview;
     dci.enabledExtensionCount = 16;
+    VkPhysicalDevice wrongPhysical[2] = {(VkPhysicalDevice)(uintptr_t)0x1234, physical};
+    VkDeviceGroupDeviceCreateInfo groupCreate = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO,
+                                                 .pNext = &features,
+                                                 .physicalDeviceCount = 1,
+                                                 .pPhysicalDevices = wrongPhysical};
+    dci.pNext = &groupCreate;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    groupCreate.physicalDeviceCount = 2;
+    CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_ERROR_FEATURE_NOT_PRESENT && !device);
+    groupCreate.physicalDeviceCount = 1;
+    groupCreate.pPhysicalDevices = &physical;
     CHECK(vkCreateDevice(physical, &dci, NULL, &device) == VK_SUCCESS && device);
+    line("PASS: actual singleton native device group enumeration and translated physical wrapper device creation");
     CHECK(!vkGetDeviceProcAddr(device, "vkBindBufferMemory2"));
     CHECK(vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR"));
 #if defined(PODISH_VK_INFLIGHT_CLOSE) && defined(PODISH_VK_HAL_WRAPPERS)

@@ -134,9 +134,9 @@ int main(void) {
     LOAD(vkGetDeviceProcAddr);
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
-    const char* promotedInstance = "VK_KHR_get_physical_device_properties2";
-    ci.enabledExtensionCount = 1;
-    ci.ppEnabledExtensionNames = &promotedInstance;
+    const char* promotedInstance[] = {"VK_KHR_get_physical_device_properties2", "VK_KHR_device_group_creation"};
+    ci.enabledExtensionCount = 2;
+    ci.ppEnabledExtensionNames = promotedInstance;
     LOAD(vkGetInstanceProcAddr);
 #endif
     VkInstance instance = NULL;
@@ -257,7 +257,18 @@ int main(void) {
                                                       .pNext = &timeline,
                                                       .synchronization2 = VK_TRUE};
     VkPhysicalDeviceFeatures2 requested = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sync2};
-    dci.pNext = &requested;
+    PFN_vkEnumeratePhysicalDeviceGroupsKHR groups =
+        (PFN_vkEnumeratePhysicalDeviceGroupsKHR)vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDeviceGroupsKHR");
+    CHECK(groups);
+    VkPhysicalDeviceGroupProperties group = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES};
+    uint32_t groupCount = 1;
+    CHECK(groups(instance, &groupCount, &group) == VK_SUCCESS && groupCount == 1 && group.physicalDeviceCount == 1 &&
+          group.physicalDevices[0] == physical);
+    VkDeviceGroupDeviceCreateInfo groupCreate = {.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO,
+                                                 .pNext = &requested,
+                                                 .physicalDeviceCount = 1,
+                                                 .pPhysicalDevices = group.physicalDevices};
+    dci.pNext = &groupCreate;
 #endif
     VkDevice device = NULL;
     rc = vkCreateDevice(physical, &dci, NULL, &device);
@@ -270,6 +281,9 @@ int main(void) {
         return 7;
     }
     line("PASS: stock logical device creation");
+#ifdef PODISH_VK_STOCK_PROMOTED
+    line("PASS: stock singleton native group enumeration and group device creation");
+#endif
     CHECK(HAL_WRAPPER_WORDS(device)[0] && HAL_WRAPPER_WORDS(device)[0] != PODISH_HAL_MAGIC);
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
     CHECK(vkGetDeviceProcAddr(device, "vkCreateSwapchainKHR") && vkGetDeviceProcAddr(device, "vkAcquireNextImageKHR") &&

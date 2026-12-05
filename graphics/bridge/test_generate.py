@@ -45,7 +45,7 @@ class GeneratedElfTests(unittest.TestCase):
             self.assertNotIn(canonical, entries)  # no core 1.1+ exposure
             self.assertEqual(entries[name][1], op)
             self.assertEqual(vulkan_argument_locations(name), vulkan_argument_locations(canonical))
-            self.assertIn(bit, (1, 2, 4, 8, 64, 128, 256, 512, 1024, 8192, 32768, 131072))
+            self.assertIn(bit, (1, 2, 4, 8, 64, 128, 256, 512, 1024, 8192, 32768, 131072, 262144))
             self.assertEqual(entries[name][-1], scope)
         self.assertEqual(len({s for _, s, _ in VULKAN_PROMOTED_STRUCTURES}), len(VULKAN_PROMOTED_STRUCTURES))
         for name, _, size in VULKAN_PROMOTED_STRUCTURES:

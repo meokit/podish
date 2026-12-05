@@ -627,3 +627,33 @@ template updates invalidate previously recorded commands. This proves
 storage-buffer consumption; other supported descriptor types reuse the
 existing validated descriptor translation, not new sampled-image shader
 support.
+
+`VK_KHR_device_group_creation` v1 is now a real instance extension,
+separate from the still-unimplemented device extension
+`VK_KHR_device_group`. The trusted native host must report exactly
+one physical device per actual native group, with a one-to-one match
+to its actual physical enumeration. Otherwise this instance extension
+is not advertised; no fake singleton partition of a multi-device native
+group. A fresh enabled guest instance revalidates the actual groups.
+The native group count/ordering/subset flag are preserved, with the
+same authoritative guest physical tokens/wrappers as ordinary
+enumeration. Count-only, truncated enumeration and reviewed output
+headers are supported.
+
+`VkDeviceGroupDeviceCreateInfo` accepts a legal single-member array
+that must resolve through the same owner arena and match the requested
+physical device and native group. Actual native device creation receives
+a local translated member array and native group pNext. The bounded
+device-create chain can combine this node with the reviewed feature
+nodes, without accepting duplicate/unknown nodes. Count zero is the
+ordinary no-explicit-group case. The direct tests reject foreign/bad
+physical handles, two-device groups and malformed query pNext; actual
+single-member groups are enumerated before ordinary physical-device
+enumeration and their identities agree. Bionic token, SMP HAL, native
+1.1 ceiling and stock Android 13 loader create group devices and execute
+the full real GPU data plane (including dedicated allocation and
+descriptor template shader consumption).
+
+Device-group command/bind/submit/allocation flags, peer capabilities,
+DispatchBase and WSI group modes remain a separate device-extension
+slice. Do not advertise that device extension yet.
