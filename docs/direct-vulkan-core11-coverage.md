@@ -211,7 +211,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxFramebufferLayers | 256 | 2048 | 1 | BLOCKER | whole-array framebuffer profile |
 | limits.maxColorAttachments | 4 | 8 | 1 | BLOCKER | attachment profile |
 | limits.maxPushConstantsSize | 128 | 256 | 128 | PASS | PhysicalProfile.PushBytes |
-| core11Properties.maxPerSetDescriptors | 1024 | 4294967295 | 256 | BLOCKER | PhysicalProfile.DescriptorSlots |
+| core11Properties.maxPerSetDescriptors | 1024 | 4294967295 | 1024 | PASS | PhysicalProfile.DescriptorSlots |
 | core11Properties.maxMemoryAllocationSize | 1073741824 | 41747087360 | 33554432 | BLOCKER | PhysicalProfile.AllocationBytes |
 | core11Properties.maxMultiviewViewCount | 6 | 32 | 6 | PASS | multiview negotiated |
 | core11Properties.maxMultiviewInstanceIndex | 134217727 | 4294967295 | 134217727 | PASS | multiview negotiated |
@@ -346,7 +346,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxMultiviewViewCount | 32 | 6, native gated |
 | maxMultiviewInstanceIndex | 4294967295 | 2^27-1, native gated |
 | protectedNoFault | 0 | protected memory disabled; query absent |
-| maxPerSetDescriptors | 4294967295 | 256: mandatory minimum blocker |
+| maxPerSetDescriptors | 4294967295 | 1024: verified native cardinality, restricted descriptor types and shader semantics |
 | maxMemoryAllocationSize | 41747087360 | 32 MiB: mandatory minimum blocker |
 
 ## Measured native external capability versus guest policy

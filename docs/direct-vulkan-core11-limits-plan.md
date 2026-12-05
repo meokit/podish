@@ -396,3 +396,15 @@ The second step raises 64 → 256. The same real native allocation,
 full-slot batch update/copy/template and first/middle/last GPU
 readback passed at 256. The physical profile, maintenance3 query,
 layout support and creation cap remain one value.
+
+The third step raises 256 → 1024. The real native layout with
+1024 storage-buffer descriptors is supported and allocated. The
+probe performs a full 1024-entry write and copy in one batch, then
+a 1024-entry two-range sparse template update (32 KiB guest
+payload, 24 KiB native payload). The native shader accesses entries
+0, 512 and 1023 and produces the expected separate results before
+and after the template update. All four cardinality probes remain
+in the regression suite. The 1024-slot mandatory numerical minimum
+is exercised, not a claim of full Vulkan 1.1 descriptor semantics:
+the binding count, supported descriptor types, stages, resource
+interfaces, indexing and mutation domain remain restricted.
