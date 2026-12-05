@@ -167,3 +167,46 @@ the integration's cleaner allocation baseline.
 
 Local artifacts: `/private/tmp/podish-p3-slot-pool.a3jV5Z` (`ab.log`,
 `tests.log`, `smp.log`, per-workload GC traces and JSON).
+
+## Integration acceptance (Android 13 branch)
+
+The post-rmap integration isolates the array churn that the older branch's
+trace could not resolve. Guest alias benchmark, 64 resident pages per alias,
+100 rounds, EventPipe sampled allocation (decimal MB):
+
+| Aliases | Original branch | Compact binding + rmap + unpooled P3 | Final pooled P3 |
+|---|---:|---:|---:|
+| 16, total | 36.18 | 38.73 | 34.54 |
+| 16, binding array | 0 | 4.262 | 0.106 |
+| 64, total | 151.17 | 158.01 | 141.50 |
+| 64, binding array | 0 | 15.771 | 0.107 |
+
+Five rotating runs at 200 rounds, with identical native library binaries
+and normal .NET tiering, isolate the incremental impact of P3 on the
+post-rmap branch:
+
+| Aliases | Without P3, ms | Unpooled P3, ms | Pooled P3, ms |
+|---|---:|---:|---:|
+| 16 | 322.155 | 326.906 | 327.204 |
+| 64 | 756.518 | 772.154 | 769.109 |
+
+Accept pooled P3 for its allocation benefit, not as a CPU optimization;
+the measured median CPU cost over the non-P3 variant is around 1.6–1.7%.
+Final integrated Native Core: 2452 pass, one pre-existing skip; SMP targeted:
+260 pass; CPU suite (unchanged by pooling): 3277 pass. Native AArch64 and
+Wasm R2R publish succeeded. Chromium alias and ioctl guest smoke tests and
+Native Vulkan-device version ioctl smoke test succeeded. The Android image
+booted and launched RetroWars with the combined pre-pool code; the trace
+window was not comparable to the earlier Android profiling window for
+whole-game allocation or FPS claims.
+
+The separate range-pruned attachment experiment (54595d2b) remains on
+`experiment/android13-interval-rmap`: correctness tests and synthetic
+disjoint-attachment benchmarks passed, but Android's actual pruning and
+index-rebuild frequencies remain unmeasured. It does not replace the
+resident/latent per-page reverse map.
+
+Local integration logs and guest benchmark artifacts:
+`/private/tmp/podish-vm-syscall-integration.2OJpnu`
+(`final-ab.log`, `final-core.log`, `final-smp.log`, `final-alias-*.json`,
+`final-chrome-*.log`, `final-graphics-ioctl.log`).
