@@ -1,5 +1,8 @@
 # Android 13 Browser: from SystemUI startup to actual boot completion
 
+See the [subsequent 1,050-second visual Launcher milestone](browser-android-launcher-gate.md)
+for the bounded follow-up and actual software fence/receiver diagnostics.
+
 This follows the [1M-slice boot profile](browser-android-boot-profile.md)
 on the merged baseline `e167eb44`. It uses the real lean ReDroid 13
 software guest, not a synthetic Android init, injected service, forced

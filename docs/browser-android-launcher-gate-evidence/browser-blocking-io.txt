@@ -1,0 +1,32 @@
+log Podish browser-wasm host starting
+log Podish.Core, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null
+info [podish/browser] .NET runtime ready
+info [podish/browser] runtime info Podish.Core loaded: Podish.Core
+info [podish/browser] booting imported rootfs {label: rootfs.tar, bytes: 1088512}
+warning [17:58:28.321] [WARN] Podish.Core.PodishContext: Falling back to public DNS because host DNS servers could not be resolved.
+  ____           _ _     _
+ |  _ \ ___   __| (_)___| |__
+ | |_) / _ \ / _` | / __| '_ \
+ |  __/ (_) | (_| | \__ \ | | |
+ |_|   \___/ \__,_|_|___/_| |_|
+ x86 Linux in your browser — powered by WebAssembly
+ GitHub: https://github.com/meokit/podish
+ AltStore: https://github.com/meokit/podish-altstore
+Please choose a custom rootfs to continue.
+Reading rootfs.tar...
+Booting rootfs.tar (1.0 MB)...
+waiting poll
+peer wrote
+PASS blocking poll
+waiting read
+peer wrote
+PASS blocking read
+waiting epoll
+peer wrote
+PASS blocking epoll
+waiting poll timeout
+PASS poll timeout
+waiting nanosleep
+PASS nanosleep
+PASS blocking I/O probe
+[process exited: 0]
