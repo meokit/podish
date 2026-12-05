@@ -8,7 +8,7 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int MaxGraphicsObjects = 32;
-    private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline }
+    private enum GraphicsKind : byte { View, Shader, RenderPass, Framebuffer, Layout, Pipeline, Cache, Sampler }
     private sealed class GraphicsObject(GraphicsKind kind, ulong handle, ulong parentA = 0, ulong parentB = 0,
         uint width = 0, uint height = 0, DirectVulkanShaderValidator.Shader? shader = null)
     {
@@ -62,6 +62,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         GraphicsKind.View => d.DestroyView, GraphicsKind.Shader => d.DestroyShader,
         GraphicsKind.RenderPass => d.DestroyRenderPass, GraphicsKind.Framebuffer => d.DestroyFramebuffer,
         GraphicsKind.Layout => d.DestroyLayout, GraphicsKind.Pipeline => d.DestroyPipeline,
+        GraphicsKind.Cache => d.DestroyCache, GraphicsKind.Sampler => d.DestroySampler,
         _ => 0
     };
 
@@ -91,7 +92,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         // No native command is in flight. Reverse dependency order.
         Span<GraphicsKind> order = [GraphicsKind.Pipeline, GraphicsKind.Framebuffer, GraphicsKind.Layout,
-            GraphicsKind.Shader, GraphicsKind.RenderPass, GraphicsKind.View];
+            GraphicsKind.Shader, GraphicsKind.RenderPass, GraphicsKind.View, GraphicsKind.Cache, GraphicsKind.Sampler];
         foreach (var kind in order)
             foreach (var obj in d.Graphics.Values)
                 if (obj.Kind == kind) DestroyGraphicsNative(d, kind, obj.Handle);
@@ -100,6 +101,8 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int DispatchGraphics(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
+        if ((DirectVulkanOperation)f[0] is >= DirectVulkanOperation.CreatePipelineCache and <= DirectVulkanOperation.GetRenderAreaGranularity)
+            return DispatchCache(s, d, task, f);
         switch ((DirectVulkanOperation)f[0])
         {
             case DirectVulkanOperation.DestroyImageView: return DestroyGraphics(d, GraphicsKind.View, f[2], f[3]);
@@ -258,7 +261,13 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int CreatePipeline(Session s, Device d, FiberTask task, ReadOnlySpan<ulong> f)
     {
-        if (f[2] != 0 || (uint)f[3] != 1 || f[5] != 0) return InitializationFailed;
+        if ((uint)f[3] != 1 || f[5] != 0) return InitializationFailed;
+        ulong nativeCache = 0;
+        if (f[2] != 0)
+        {
+            if (!GetGraphics(d, f[2], GraphicsKind.Cache, out var cache)) return InitializationFailed;
+            nativeCache = cache.Handle;
+        }
         Span<byte> b = stackalloc byte[144]; Read(task, f[4], b);
         ulong layoutToken = U64(b, 104), passToken = U64(b, 112);
         if (!CreateHeader(b, 28) || U32(b, 20) != 2 || U64(b, 48) != 0 || U64(b, 80) != 0 || U64(b, 96) != 0 ||
@@ -301,7 +310,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             PutPointer(viewport, 24, v); PutPointer(viewport, 40, sc); PutPointer(blend, 32, att);
             PutPointer(b, 24, st); PutPointer(b, 32, vi); PutPointer(b, 40, ia); PutPointer(b, 56, vs);
             PutPointer(b, 64, rs); PutPointer(b, 72, ms); PutPointer(b, 88, bs);
-            rc = ((delegate* unmanaged<nint, ulong, uint, void*, void*, ulong*, int>)d.CreatePipeline)(d.Handle, 0, 1, ptr, null, &handle);
+            rc = ((delegate* unmanaged<nint, ulong, uint, void*, void*, ulong*, int>)d.CreatePipeline)(d.Handle, nativeCache, 1, ptr, null, &handle);
         }
         if (rc != Success)
         {

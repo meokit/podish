@@ -119,6 +119,13 @@ _VULKAN_POLICY = (
     ("vkGetQueryPoolResults", 80, "borrow", "device"),
     ("vkCmdResetQueryPool", 81, "borrow", "device"),
     ("vkCmdWriteTimestamp", 82, "borrow", "device"),
+    ("vkCreatePipelineCache", 83, "borrow", "device"),
+    ("vkDestroyPipelineCache", 84, "borrow", "device"),
+    ("vkGetPipelineCacheData", 85, "borrow", "device"),
+    ("vkMergePipelineCaches", 86, "borrow", "device"),
+    ("vkCreateSampler", 87, "borrow", "device"),
+    ("vkDestroySampler", 88, "borrow", "device"),
+    ("vkGetRenderAreaGranularity", 89, "borrow", "device"),
 )
 
 # Current thunk supports integer/pointer AAPCS64 arguments only. Refuse to

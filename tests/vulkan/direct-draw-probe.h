@@ -1,6 +1,8 @@
 // Real native Vulkan graphics pipeline: shaders execute on the host driver.
 #include "shaders/triangle-spirv.h"
 #include "shaders/validation-spirv.h"
+_Static_assert(sizeof(VkPipelineCacheCreateInfo) == 40, "LP64 pipeline cache");
+_Static_assert(sizeof(VkSamplerCreateInfo) == 80, "LP64 sampler");
 _Static_assert(sizeof(VkShaderModuleCreateInfo) == 40, "LP64 shader");
 _Static_assert(sizeof(VkImageViewCreateInfo) == 80, "LP64 view");
 _Static_assert(sizeof(VkRenderPassCreateInfo) == 64, "LP64 pass");
@@ -34,6 +36,13 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     LOAD(vkCreatePipelineLayout);
     LOAD(vkDestroyPipelineLayout);
     LOAD(vkCreateGraphicsPipelines);
+    LOAD(vkCreatePipelineCache);
+    LOAD(vkDestroyPipelineCache);
+    LOAD(vkGetPipelineCacheData);
+    LOAD(vkMergePipelineCaches);
+    LOAD(vkCreateSampler);
+    LOAD(vkDestroySampler);
+    LOAD(vkGetRenderAreaGranularity);
     LOAD(vkDestroyPipeline);
     LOAD(vkBeginCommandBuffer);
     LOAD(vkEndCommandBuffer);
@@ -138,6 +147,14 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
                                    .pSubpasses = &sub};
     VkRenderPass pass = VK_NULL_HANDLE;
     CHECK(vkCreateRenderPass(device, &rpci, NULL, &pass) == VK_SUCCESS && pass);
+    VkExtent2D granularity = {0};
+    vkGetRenderAreaGranularity(device, pass, &granularity);
+    CHECK(granularity.width && granularity.height);
+    if (foreignDevice) {
+        VkExtent2D other = {0};
+        vkGetRenderAreaGranularity(foreignDevice, pass, &other);
+        CHECK(!other.width && !other.height);
+    }
     VkFramebufferCreateInfo fbci = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
                                     .renderPass = pass,
                                     .attachmentCount = 1,
@@ -213,7 +230,70 @@ static int run_draw(PFN_vkGetDeviceProcAddr deviceGet, VkDevice device, VkQueue 
     stages[0].pName = alternative ? "main" : "wrong";
     CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &pipeline) != VK_SUCCESS && !pipeline);
     stages[0].pName = vertexEntry;
-    CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &pipeline) == VK_SUCCESS && pipeline);
+    VkPipelineCacheCreateInfo cacheInfo = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    VkPipelineCache caches[2] = {0};
+    cacheInfo.initialDataSize = 8;
+    cacheInfo.pInitialData = (const void*)(uintptr_t)1;
+    CHECK(vkCreatePipelineCache(device, &cacheInfo, NULL, &caches[0]) < 0);
+    cacheInfo.initialDataSize = 0;
+    cacheInfo.pInitialData = NULL;
+    CHECK(vkCreatePipelineCache(device, &cacheInfo, NULL, (VkPipelineCache*)(uintptr_t)1) < 0);
+    CHECK(vkCreatePipelineCache(device, &cacheInfo, NULL, &caches[0]) == VK_SUCCESS && caches[0]);
+    CHECK(vkCreatePipelineCache(device, &cacheInfo, NULL, &caches[1]) == VK_SUCCESS && caches[1]);
+    if (foreignDevice) {
+        size_t size = 0;
+        CHECK(vkGetPipelineCacheData(foreignDevice, caches[0], &size, NULL) < 0);
+        CHECK(vkCreateGraphicsPipelines(device, (VkPipelineCache)pass, 1, &gpi, NULL, &pipeline) < 0);
+    }
+    CHECK(vkCreateGraphicsPipelines(device, caches[0], 1, &gpi, NULL, &pipeline) == VK_SUCCESS && pipeline);
+    CHECK(vkMergePipelineCaches(device, caches[1], 1, &caches[0]) == VK_SUCCESS);
+    CHECK(vkMergePipelineCaches(device, caches[1], 1, &caches[1]) < 0);
+    VkPipelineCache duplicate[2] = {caches[0], caches[0]};
+    CHECK(vkMergePipelineCaches(device, caches[1], 2, duplicate) < 0);
+    size_t cacheSize = 0;
+    CHECK(vkGetPipelineCacheData(device, caches[1], &cacheSize, NULL) == VK_SUCCESS);
+    CHECK(cacheSize >= sizeof(VkPipelineCacheHeaderVersionOne) && cacheSize <= 1024 * 1024);
+    // Test bounded caller storage and the native artifact header. Independent
+    // test-only Bionic allocation; production never imports the opaque blob.
+    extern void* malloc(size_t);
+    extern void free(void*);
+    unsigned char* blob = malloc(cacheSize);
+    CHECK(blob);
+    size_t tiny = 1;
+    CHECK(vkGetPipelineCacheData(device, caches[1], &tiny, blob) == VK_INCOMPLETE && tiny <= 1);
+    CHECK(vkGetPipelineCacheData(device, caches[1], &cacheSize, blob) == VK_SUCCESS);
+    VkPipelineCacheHeaderVersionOne* header = (VkPipelineCacheHeaderVersionOne*)blob;
+    CHECK(header->headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE);
+    CHECK(header->headerSize >= sizeof(*header) && header->headerSize <= cacheSize);
+    free(blob);
+    vkDestroyPipelineCache(device, caches[0], NULL); // pipeline independent of cache
+    vkDestroyPipelineCache(device, caches[0], NULL);
+    CHECK(vkGetPipelineCacheData(device, caches[0], &cacheSize, NULL) < 0);
+    vkDestroyPipelineCache(device, caches[1], NULL);
+    VkSamplerCreateInfo samplerInfo = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                       .magFilter = VK_FILTER_LINEAR,
+                                       .minFilter = VK_FILTER_LINEAR,
+                                       .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                                       .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                                       .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                       .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                       .maxLod = 4};
+    VkSampler sampler = 0;
+    samplerInfo.anisotropyEnable = VK_TRUE;
+    CHECK(vkCreateSampler(device, &samplerInfo, NULL, &sampler) < 0);
+    samplerInfo.anisotropyEnable = VK_FALSE;
+    samplerInfo.pNext = (const void*)(uintptr_t)1;
+    CHECK(vkCreateSampler(device, &samplerInfo, NULL, &sampler) < 0);
+    samplerInfo.pNext = NULL;
+    CHECK(vkCreateSampler(device, &samplerInfo, NULL, &sampler) == VK_SUCCESS && sampler);
+    vkDestroyPipelineCache(device, (VkPipelineCache)sampler, NULL);
+    if (foreignDevice)
+        vkDestroySampler(foreignDevice, sampler, NULL);
+    vkDestroySampler(device, sampler, NULL);
+    vkDestroySampler(device, sampler, NULL);
+    if (seed == 0 && !alternative)
+        line("PASS: native pipeline cache creation/use/merge/header export and sampler/granularity");
+
     vkDestroyShaderModule(device, vertex, NULL); // legal after native pipeline creation
     vkDestroyShaderModule(device, fragment, NULL);
     vkDestroyPipelineLayout(device, layout, NULL); // conservatively retain while pipeline exists
