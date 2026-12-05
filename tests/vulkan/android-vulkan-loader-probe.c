@@ -1,5 +1,8 @@
 // Stock Android 13 libvulkan.so, not the direct HAL's GetInstanceProcAddr.
 #include "android-loader-property-info.h"
+#ifdef PODISH_VK_STOCK_WINDOW
+#define VK_USE_PLATFORM_ANDROID_KHR
+#endif
 #include "direct-hal-abi.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -50,6 +53,9 @@ static void result(const char* name, VkResult rc) {
 #include "android-stock-gpu-probe.h"
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
 #include "android-stock-native-buffer-probe.h"
+#endif
+#ifdef PODISH_VK_STOCK_WINDOW
+#include "android-stock-window-probe.h"
 #endif
 // Stock loader selects only ro.hardware.vulkan / ro.board.platform; the
 // isolated rootfs has no init/property service. Use real Bionic's property
@@ -211,10 +217,17 @@ int main(void) {
     CHECK(stock_native_gralloc(loader, device, family) == 0);
 #endif
     int gpuResult = stock_gpu(loader, physical, device, family, instanceFd);
+#ifdef PODISH_VK_STOCK_WINDOW
+    int windowResult = stock_real_window(loader, instance, physical, device, family);
+#endif
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
     CHECK(fcntl(instanceFd, 1) < 0);
     CHECK(gpuResult == 0);
     line("PASS: stock successful device/instance destruction closes descriptor");
+#ifdef PODISH_VK_STOCK_WINDOW
+    return windowResult;
+#else
     return 0;
+#endif
 }

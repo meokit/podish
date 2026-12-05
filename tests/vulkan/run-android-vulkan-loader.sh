@@ -7,6 +7,16 @@ if [[ $# != 4 ]]; then
     exit 2
 fi
 cli=$1 android=$2 driver=$3 headers=$4
+if [[ ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} != 1 &&
+      ( ${PODISH_VK_STOCK_COLOR_BUFFER:-0} == 1 || ${PODISH_VK_STOCK_WINDOW:-0} == 1 ||
+        ${PODISH_VK_STOCK_PRESENT:-0} == 1 ) ]]; then
+    echo 'Color/presentation/window probes require PODISH_VK_STOCK_NATIVE_BUFFER=1.' >&2
+    exit 2
+fi
+if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 && ${PODISH_VK_STOCK_COLOR_BUFFER:-0} != 1 ]]; then
+    echo 'Stock presentation requires PODISH_VK_STOCK_COLOR_BUFFER=1.' >&2
+    exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 tmp=$(mktemp -d)
@@ -36,6 +46,7 @@ def source(name):
         if p.is_file(): return p
     raise FileNotFoundError(name)
 q=['libvulkan.so','liblog.so']; seen=set()
+if os.environ.get('PODISH_VK_STOCK_WINDOW') == '1': q += ['libmediandk.so']
 while q:
     name=q.pop()
     if name in seen: continue
@@ -61,6 +72,7 @@ ASM
 extra=()
 extra_sources=()
 extra_libs=()
+if [[ ${PODISH_VK_STOCK_WINDOW:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_WINDOW); fi
 if [[ ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_STOCK_NATIVE_BUFFER -isystem "${PODISH_VK_ANDROID_STUB_HEADERS:?required Android HAL headers}")
     cp "${PODISH_VK_GRALLOC_LIBRARY:?required built gralloc module}" "$root/vendor/lib64/hw/gralloc.podish.so"
@@ -82,8 +94,11 @@ fi
     -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,_start -pie "$tmp/start.S" "$here/android-vulkan-loader-probe.c" "${extra_sources[@]}" \
     "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" "${extra_libs[@]}" -o "$root/probe"
 run_extra=()
+if [[ ${PODISH_VK_STOCK_WINDOW:-0} == 1 && ${PODISH_VK_STOCK_WINDOW_BINDER:-1} == 1 ]]; then
+    run_extra+=(--android-binder)
+fi
 if [[ ${PODISH_VK_SMP:-0} == 1 ]]; then
-    run_extra=(--vcpus 4)
+    run_extra+=(--vcpus 4)
 fi
 if [[ ${PODISH_VK_STOCK_NATIVE_BUFFER:-0} == 1 ]]; then
     export PODISH_VENUS_PROTOCOL=0
