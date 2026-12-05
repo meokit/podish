@@ -25,7 +25,8 @@ for patch in "$android_dir/angle-webgpu/0002-adapt-webgpu-backend-to-emdawn.patc
              "$android_dir/angle-webgpu/0007-resolve-multisampled-color-blits.patch" \
              "$android_dir/angle-webgpu/0008-splat-scalar-wgsl-math-builtin-arguments.patch" \
              "$android_dir/angle-webgpu/0009-match-render-pipeline-sample-count.patch" \
-             "$android_dir/angle-webgpu/0010-fix-wgpu-index-staging-readback.patch"; do
+             "$android_dir/angle-webgpu/0010-fix-wgpu-index-staging-readback.patch" \
+             "$android_dir/angle-webgpu/0011-flush-shared-eglimage-uploads.patch"; do
     if ! git -C "$angle" apply --reverse --check "$patch" 2>/dev/null; then
         git -C "$angle" apply "$patch"
     fi
