@@ -19,7 +19,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         properties.Clear(); memory.Clear();
         Put(properties, 0, (1u << 22) | (1u << 12));
         foreach (int offset in new[] {300, 576, 580, 660, 664}) Put(properties, offset, nativeSide);
-        Put(properties, 424, 32); Put(properties, 428, 32); Put(properties, 432, 2047); Put(properties, 436, 2048);
+        Put(properties, 424, 32); Put(properties, 428, 32); Put(properties, 432, 2047); Put(properties, 436, 2048); Put(properties, 556, uint.MaxValue);
         Put(properties, 360, 32); Put(properties, 500, fragmentOutputs); Put(properties, 508, combinedOutputs); Put(properties, 688, colors); Put(properties, 312, nativeLayers); Put(properties, 668, framebufferLayers); Put(properties, 328, 256); Put(properties, 332, nativeCount);
         Put(properties, 316, uint.MaxValue); Put(properties, 320, uint.MaxValue); Put(properties, 324, uint.MaxValue);
         Put(memory, 0, 1); Put(memory, 4, 7); Put(memory, 260, 1);
@@ -42,7 +42,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(4u, profile.DescriptorSets);
         Assert.Equal(8u, profile.ColorAttachments);
         Assert.Equal(4u, profile.VertexAttributes); Assert.Equal(4u, profile.VertexBindings);
-        Assert.Equal(248u, profile.VertexAttributeOffset); Assert.Equal(256u, profile.VertexStride);
+        Assert.Equal(248u, profile.VertexAttributeOffset); Assert.Equal(256u, profile.VertexStride); Assert.Equal(1023u, profile.MaxDrawIndex);
         Assert.Equal(32UL * 1024 * 1024, profile.AllocationBytes);
         Assert.Equal(16UL * 1024 * 1024, profile.BufferBytes);
         Assert.Equal(2048u, Get(profile.GuestProperties, 332));

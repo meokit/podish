@@ -1,5 +1,5 @@
 #if PODISH_NATIVE_VULKAN
-using System.Buffers.Binary;
+using System.Buffers;
 using System.Runtime.InteropServices;
 using Fiberish.Core;
 
@@ -13,7 +13,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private readonly record struct VertexBinding(uint Binding, uint Stride, uint FirstByte, uint EndByte);
     private sealed record VertexLayout(VertexBinding[] Bindings, uint AttributeCount);
     private readonly record struct BoundVertexBuffer(ulong Token, ulong Offset);
-    private readonly record struct IndexRead(ResourceRange Range, uint Type);
+    private readonly record struct VertexFetch(ResourceRange Range, uint Stride, uint Extent);
+    private readonly record struct IndexRead(ResourceRange Range, uint Type, uint Count, int VertexOffset,
+        uint VertexLimit, VertexFetch[] Fetches);
 
     private sealed partial class Device
     {
@@ -126,15 +128,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static bool RecordVertexRead(Device d, CommandBuffer c, GraphicsObject pipeline)
+    private static bool RecordVertexRead(Device d, CommandBuffer c, GraphicsObject pipeline, uint first = 0, uint count = 3)
     {
-        if (pipeline.Vertex is not { } vertex) return true;
-        if (c.Transfers.Count + vertex.Bindings.Length > MaxTransfers) return false;
+        if (pipeline.Vertex is not { } vertex) return first == 0 && count == 3;
+        if (count == 0 || first >= DirectVulkanPhysicalProfile.VertexElementsCap ||
+            count > DirectVulkanPhysicalProfile.VertexElementsCap - first ||
+            c.Transfers.Count + vertex.Bindings.Length > MaxTransfers) return false;
         foreach (var binding in vertex.Bindings)
         {
             var bound = c.BoundVertices[binding.Binding];
-            if (!TryResourceRange(d, bound.Token, bound.Offset + binding.FirstByte,
-                    2UL * binding.Stride + binding.EndByte - binding.FirstByte, VertexUsage, out _, out var read))
+            if (!TryResourceRange(d, bound.Token, bound.Offset + (ulong)first * binding.Stride + binding.FirstByte,
+                    (ulong)(count - 1) * binding.Stride + binding.EndByte - binding.FirstByte, VertexUsage, out _, out var read))
                 return false;
             c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
         }
@@ -145,25 +149,51 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint firstIndex, int vertexOffset, uint firstInstance)
     {
         if (!CanGraphicsRecord(d, c) || !c.InRenderScope || c.BoundPipeline == 0 ||
-            indices != 3 || vertexOffset != 0 || c.Indices != null ||
+            indices == 0 || indices % 3 != 0 || indices > DirectVulkanPhysicalProfile.IndexElementsCap || c.Indices != null ||
             !GetGraphics(d, c.BoundPipeline, GraphicsKind.Pipeline, out var pipeline) || !ValidDrawInstances(d, pipeline, instances, firstInstance) || pipeline.Vertex == null || !DynamicDrawReady(d, c, pipeline) || !PushReady(c, pipeline))
             return Poison(c);
-        if (!RecordIndexedResources(d, c, pipeline, firstIndex)) return Poison(c);
+        if (!RecordIndexedResources(d, c, pipeline, firstIndex, indices, vertexOffset)) return Poison(c);
         ((delegate* unmanaged<nint, uint, uint, uint, int, uint, void>)d.DrawIndexed)
             (c.Handle, indices, instances, firstIndex, vertexOffset, firstInstance);
         c.ImageOperations++;
         return Success;
     }
 
-    private static bool RecordIndexedResources(Device d, CommandBuffer c, GraphicsObject pipeline, uint firstIndex)
+    private static bool RecordIndexedResources(Device d, CommandBuffer c, GraphicsObject pipeline,
+        uint firstIndex, uint count = 3, int vertexOffset = 0)
     {
-        if (c.Indices != null || pipeline.Vertex == null) return false;
+        if (c.Indices != null || pipeline.Vertex is not { } vertex || count == 0 || count > DirectVulkanPhysicalProfile.IndexElementsCap ||
+            c.Transfers.Count + vertex.Bindings.Length + 1 > MaxTransfers) return false;
         ulong width = c.IndexType == 0 ? 2UL : 4UL;
-        if (!TryResourceRange(d, c.BoundIndex, c.IndexOffset + (ulong)firstIndex * width, 3 * width,
-                IndexUsage, out _, out var read) || !RecordVertexRead(d, c, pipeline) ||
-            !RecordGraphicsDescriptorReads(d, c, pipeline) || c.Transfers.Count >= MaxTransfers) return false;
-        c.Indices = new(read, c.IndexType);
-        c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null));
+        if (!TryResourceRange(d, c.BoundIndex, c.IndexOffset + (ulong)firstIndex * width, count * width,
+                IndexUsage, out _, out var index)) return false;
+
+        // Establish the common safe vertex capacity across every bound
+        // stream. Indices may change before submission; retain this bounded
+        // envelope for lifetimes and conflicting GPU-write checks, but only
+        // upload the actual indexed vertex range after snapshot validation.
+        uint limit = DirectVulkanPhysicalProfile.VertexElementsCap;
+        foreach (var binding in vertex.Bindings)
+        {
+            var bound = c.BoundVertices[binding.Binding];
+            if (!BindableBuffer(d, bound.Token, bound.Offset, VertexUsage, out var buffer) ||
+                binding.EndByte > buffer.Size - bound.Offset) return false;
+            limit = (uint)Math.Min(limit, 1 + (buffer.Size - bound.Offset - binding.EndByte) / binding.Stride);
+        }
+        var fetches = new VertexFetch[vertex.Bindings.Length];
+        for (int i = 0; i < fetches.Length; i++)
+        {
+            var binding = vertex.Bindings[i];
+            var bound = c.BoundVertices[binding.Binding];
+            uint extent = binding.EndByte - binding.FirstByte;
+            if (!TryResourceRange(d, bound.Token, bound.Offset + binding.FirstByte,
+                    (ulong)(limit - 1) * binding.Stride + extent, VertexUsage, out _, out var read)) return false;
+            fetches[i] = new(read, binding.Stride, extent);
+            c.ShaderReads.Add(read); c.Transfers.Add(new Transfer(read, null, IndexedVertex: true));
+        }
+        c.ShaderReads.Add(index); c.Transfers.Add(new Transfer(index, null));
+        if (!RecordGraphicsDescriptorReads(d, c, pipeline)) return false;
+        c.Indices = new(index, c.IndexType, count, vertexOffset, limit, fetches);
         return true;
     }
 
@@ -171,23 +201,31 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (command.Indices is not { } index) return true;
         var range = index.Range;
-        // The actual GPU-visible indices must be in [0,2], not merely an
-        // in-bounds index buffer. One indexed triangle per command, exact
-        // coherent mapped interval; no GPU writer to this interval in the
-        // command (the ShaderReads/Transfers overlap check).
-        Span<byte> snapshot = stackalloc byte[(int)range.Length];
-        if (!TryCoherentSnapshot(d, task, range, snapshot, out var map, out ulong delta)) return false;
-        for (int i = 0; i < 3; i++)
+        byte[] rental = ArrayPool<byte>.Shared.Rent((int)range.Length); // count bounded at recording
+        try
         {
-            uint value = index.Type == 0 ? BinaryPrimitives.ReadUInt16LittleEndian(snapshot[(i * 2)..]) :
-                U32(snapshot, i * 4);
-            if (value > 2) return false;
+            Span<byte> snapshot = rental.AsSpan(0, (int)range.Length);
+            if (!TryCoherentSnapshot(d, task, range, snapshot, out var map, out ulong delta)) return false;
+            if (!DirectVulkanVertexRange.TryIndexRange(snapshot, index.Type, index.Count,
+                    index.VertexOffset, d.Profile.MaxDrawIndex, index.VertexLimit, out uint min, out uint max)) return false;
+
+            // All potential ranges were validated and preflighted before any
+            // staging mutations. Only the actual min..max fetched interval per
+            // stream is uploaded now. The checked index snapshot is written
+            // last so aliases/concurrent guest writes cannot change it.
+            foreach (var fetch in index.Fetches)
+            {
+                var actual = new ResourceRange(fetch.Range.BufferToken, fetch.Range.MemoryToken,
+                    fetch.Range.Offset + (ulong)min * fetch.Stride,
+                    (ulong)(max - min) * fetch.Stride + fetch.Extent);
+                if (!ValidResource(d, actual)) return false;
+                if (TryMappedIntersection(d, actual, out var mapping, out ulong offset, out ulong length))
+                    Upload(task, mapping, offset, length);
+            }
+            snapshot.CopyTo(new Span<byte>((byte*)map.HostAddress + (nint)delta, snapshot.Length));
+            return true;
         }
-        // Upload the SAME checked snapshot after all other coherent uploads.
-        // A concurrent guest write cannot race validation against a second
-        // read of staging. Host address is the mapped range for this allocation.
-        snapshot.CopyTo(new Span<byte>((byte*)map.HostAddress + (nint)delta, snapshot.Length));
-        return true;
+        finally { ArrayPool<byte>.Shared.Return(rental, clearArray: true); }
     }
 }
 #endif

@@ -82,7 +82,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     // The recording captures only validated allocation intervals and opaque
     // tokens, not guest pointers or arbitrary native addresses.
     private readonly record struct ResourceRange(ulong BufferToken, ulong MemoryToken, ulong Offset, ulong Length);
-    private readonly record struct Transfer(ResourceRange? Read, ResourceRange? Write);
+    private readonly record struct Transfer(ResourceRange? Read, ResourceRange? Write, bool IndexedVertex = false);
 
     private sealed class CommandBuffer(nint handle, ulong poolToken, uint level)
     {
@@ -801,7 +801,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             // Coherent CPU writes required by GPU reads become available before
             // submit. Noncoherent allocations require explicit guest flush.
             foreach (var transfer in command.Transfers)
-                if (transfer.Read is { } read && command.Indices?.Range != read && command.Indirect?.Range != read &&
+                if (!transfer.IndexedVertex && transfer.Read is { } read && command.Indices?.Range != read && command.Indirect?.Range != read &&
                     TryMappedIntersection(d, read, out var mapping, out ulong offset, out ulong length))
                     Upload(task, mapping, offset, length);
 

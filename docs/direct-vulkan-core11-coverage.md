@@ -211,6 +211,7 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxVertexInputBindings | 16 | 32 | 4 | BLOCKER | per-binding owner and range validation |
 | limits.maxVertexInputAttributeOffset | 2047 | 2047 | 248 | BLOCKER | bounded aligned native attribute offset |
 | limits.maxVertexInputBindingStride | 2048 | 2048 | 256 | BLOCKER | bounded per-vertex stride |
+| limits.maxDrawIndexedIndexValue | 16777215 | 4294967295 | 1023 | BLOCKER | validated coherent index snapshot and per-stream range |
 | limits.maxFramebufferWidth | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferHeight | 4096 | 16384 | 2048 | BLOCKER | PhysicalProfile.ImageSide / framebuffer extent |
 | limits.maxFramebufferLayers | 256 | 2048 | 256 | PASS | ordinary layered framebuffer profile |
@@ -286,7 +287,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | subPixelPrecisionBits | 8 | UNVERIFIED: native value is not evidence of guest support |
 | subTexelPrecisionBits | 8 | UNVERIFIED: native value is not evidence of guest support |
 | mipmapPrecisionBits | 8 | UNVERIFIED: native value is not evidence of guest support |
-| maxDrawIndexedIndexValue | 4294967295 | UNVERIFIED: native value is not evidence of guest support |
+| maxDrawIndexedIndexValue | 4294967295 | minimum 16777215, implemented cap 1023 |
 | maxDrawIndirectCount | 65535 | UNVERIFIED: native value is not evidence of guest support |
 | maxSamplerLodBias | 15 | UNVERIFIED: native value is not evidence of guest support |
 | maxSamplerAnisotropy | 16 | UNVERIFIED: native value is not evidence of guest support |

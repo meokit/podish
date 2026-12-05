@@ -98,6 +98,7 @@ LIMITS = [
     ('limits.maxVertexInputBindings', 16, 4, 'per-binding owner and range validation'),
     ('limits.maxVertexInputAttributeOffset', 2047, 248, 'bounded aligned native attribute offset'),
     ('limits.maxVertexInputBindingStride', 2048, 256, 'bounded per-vertex stride'),
+    ('limits.maxDrawIndexedIndexValue', (1 << 24) - 1, 1023, 'validated coherent index snapshot and per-stream range'),
     ('limits.maxFramebufferWidth', 4096, 2048, 'PhysicalProfile.ImageSide / framebuffer extent'),
     ('limits.maxFramebufferHeight', 4096, 2048, 'PhysicalProfile.ImageSide / framebuffer extent'),
     ('limits.maxFramebufferLayers', 256, 256, 'ordinary layered framebuffer profile'),

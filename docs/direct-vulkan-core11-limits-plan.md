@@ -811,3 +811,30 @@ bind calls and nonzero uint16 firstIndex. Both render the expected
 288 foreground and 736 background pixels. Token, stock SMP and
 native 1.1-ceiling HAL paths pass, using the same native shader
 compiler and official SPIRV-Tools validation.
+
+The next vertex slice supports bounded ordinary triangle lists in
+attribute-driven pipelines (up to 1024 vertex elements, 3072 indices,
+one indexed draw per command), with nonzero firstVertex/firstIndex
+and signed base vertex. Procedural shaders that index a built-in
+three-element array retain the original 3/0 draw restriction.
+Indirect commands keep their earlier fixed three-element argument
+profile. maxDrawIndexedIndexValue is clipped to 1023.
+
+Recording computes the common available vertex capacity of every
+bound stream from its actual buffer size, binding offset, stride
+and attribute byte extent. It retains conservative resource envelopes
+for lifetime/GPU-write overlap protection. On submit the coherent
+index snapshot is checked as uint16/uint32, including signed
+base-vertex arithmetic and each effective index against that
+capacity. Only the actual min..max fetched interval of each stream
+is uploaded; the identical index snapshot is uploaded last.
+GPU-produced or noncoherent/unmapped index buffers remain outside
+this profile; no guest-controlled native address is accepted.
+
+The four-buffer test now actually uses firstVertex=2. The sparse
+interleaved binding fixture uses raw indices 5,3,4, baseVertex=-1,
+and actual vertex slots 4,2,3. Both real native pixel oracles pass
+under token, stock SMP and 1.1-ceiling KHR/HAL. The previous uint16,
+uint32, indirect and conditional invalid-domain direct probes still
+pass. Pure range tests cover signed base, sparse/reordered indices
+and per-stream/truncated-range rejection.

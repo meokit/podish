@@ -1,0 +1,35 @@
+using System.Buffers.Binary;
+using Podish.Core.Graphics;
+using Xunit;
+
+namespace Fiberish.Tests.Podish;
+
+public sealed class DirectVulkanVertexRangeTests
+{
+    [Fact]
+    public void ActualIndexRangeIncludesSignedBaseVertexAndSparseIndices()
+    {
+        byte[] data = [5,0,3,0,4,0,5,0,4,0,3,0];
+        Assert.True(DirectVulkanVertexRange.TryIndexRange(data, 0, 6, -1, 1023, 8, out uint first, out uint last));
+        Assert.Equal(2u, first);
+        Assert.Equal(4u, last);
+        Assert.True(DirectVulkanVertexRange.TryIndexRange(data, 0, 6, 1, 1023, 8, out first, out last));
+        Assert.Equal(4u, first);
+        Assert.Equal(6u, last);
+    }
+
+    [Fact]
+    public void ActualRangeRespectsAllStreamCapacityAndSnapshotWidth()
+    {
+        byte[] data = new byte[12];
+        BinaryPrimitives.WriteUInt32LittleEndian(data, 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 7);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(8), 3);
+        Assert.True(DirectVulkanVertexRange.TryIndexRange(data, 1, 3, 0, 1023, 8, out uint first, out uint last));
+        Assert.Equal(1u, first); Assert.Equal(7u, last);
+        Assert.False(DirectVulkanVertexRange.TryIndexRange(data, 1, 3, 0, 1023, 7, out _, out _));
+        Assert.False(DirectVulkanVertexRange.TryIndexRange(data, 1, 3, -2, 1023, 8, out _, out _));
+        Assert.False(DirectVulkanVertexRange.TryIndexRange(data.AsSpan(0, 8), 1, 3, 0, 1023, 8, out _, out _));
+        Assert.False(DirectVulkanVertexRange.TryIndexRange(data, 1, 3, 0, 6, 8, out _, out _));
+    }
+}

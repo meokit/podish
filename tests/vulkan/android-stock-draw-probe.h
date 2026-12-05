@@ -718,9 +718,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             memset(data, 0, 256);
             if (index) {
                 uint16_t* ix = (uint16_t*)((uint8_t*)data + meshIndexOffset);
-                ix[1] = 2;
-                ix[2] = 0;
-                ix[3] = 1;
+                ix[1] = 5;
+                ix[2] = 3;
+                ix[3] = 4;
             } else
                 meshMaps[binding] = data;
         }
@@ -728,7 +728,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         const float shift[3] = {.125f, .25f, .25f}, transform[4] = {-.25f, -.125f, -.25f, 1},
                     extra[2] = {.125f, -.125f};
         for (unsigned i = 0; i < 3; i++) {
-            unsigned slot = meshIndexed ? (i + 2) % 3 : i;
+            unsigned slot = 2 + (meshIndexed ? (i + 2) % 3 : i);
             const void* src[4] = {coords[i], shift, transform, extra};
             const unsigned bytes[4] = {8, 12, 16, 8};
             for (unsigned j = 0; j < 4; j++) {
@@ -974,11 +974,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             vkCmdBindVertexBuffers(cmd, 2, 1, &meshBuffers[2], &meshOffsets[2]);
             vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
             vkCmdBindIndexBuffer(cmd, meshIndex, meshIndexOffset, VK_INDEX_TYPE_UINT16);
-            vkCmdDrawIndexed(cmd, 3, 1, 1, 0, 0);
+            vkCmdDrawIndexed(cmd, 3, 1, 1, -1, 0);
         } else {
             if (mesh)
                 vkCmdBindVertexBuffers(cmd, 0, 4, meshBuffers, meshOffsets);
-            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdDraw(cmd, 3, 1, mesh ? 2 : 0, 0);
         }
         vkCmdEndRenderPass(cmd);
         barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
