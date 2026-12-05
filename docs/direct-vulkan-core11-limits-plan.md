@@ -1585,3 +1585,41 @@ write opposite destination regions, using a partial rebind. The mapped
 readback checks all computed vector components, preserves input
 values, and checks every guard word around the ranges. Direct probes
 also reject unaligned storage offsets and offsets beyond the buffer.
+
+### Vertex-stage explicit texture LOD
+
+The reviewed shader profile accepts scalar combined-sampler 2D vertex
+samples with an explicit finite constant LOD in 0..3. The exact
+official-validated module executes unchanged on the real native driver.
+Vertex dynamic LOD, implicit derivatives, gradient operands, separate
+vertex sampler/image pairs, opaque arrays and other vertex view types
+remain outside this slice. The vertex consumer is limited to owned
+RGBA8 UNORM optimal images. The actual native sampled-image format
+flags (including linear filtering when requested), descriptor counts
+per shader stage, initialized descriptor slots and defined view
+subresources still gate the draw. Pipeline reflection merges identical
+vertex and fragment image/sampler requirements by typed address and
+view type, retaining both stage flags. Layout visibility and actual
+bound-set validation require that union.
+
+The former fragment-only shader-read image transition now accepts
+vertex, fragment or both stages, with legacy and synchronization2
+barriers widening the native dependency to both sampled graphics stages.
+The same image ownership, layout, active attachment exclusion and
+resource lifetime checks remain authoritative.
+
+A single real four-mip GPU texture has distinct red/green/yellow/magenta
+levels. The vertex shader samples green at explicit LOD1 to transform
+an indexed UV/color mesh; the fragment shader samples magenta at LOD3
+through the same combined descriptor and uses interpolated colors.
+Legacy and KHR synchronization2 image barriers both exercise this path.
+Each draw checks all 144 transformed and 880 background pixels;
+direct pipeline tests reject fragment-only visibility for the shared binding.
+The independent SPIRV-Tools reflection test checks stage union and
+rejects a legal but unsupported dynamic vertex LOD module.
+
+The current four dynamic uniform and two dynamic storage descriptor
+limits are still below the required core minima of eight and four
+respectively ([Vulkan required limits](https://docs.vulkan.org/refpages/latest/refpages/source/Required_Limits.html)).
+The coverage matrix records these blockers; no core version or optional
+feature advertisement is raised, and budgets and PGR1 ABI are unchanged.

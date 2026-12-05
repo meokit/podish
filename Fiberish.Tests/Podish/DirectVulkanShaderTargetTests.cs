@@ -10,6 +10,40 @@ namespace Fiberish.Tests.Podish;
 public sealed class DirectVulkanShaderTargetTests
 {
     [Fact]
+    public void PinnedValidatorReflectsAndMergesVertexTextureStages()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("VertexTextureShaderFixtures")!);
+        var modules = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match m in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(m.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(w => Convert.ToUInt32(w.Groups[1].Value, 16)).ToArray();
+            string name = m.Groups[1].Value;
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (name.Contains("dynamic"))
+            {
+                Assert.Equal(-8, rc); // legal SPIR-V, outside the reviewed vertex constant-LOD profile
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            modules[name] = shader!;
+        }
+        var vertex = modules["vertex_texture_lod_vert"];
+        var fragment = modules["vertex_texture_lod_frag"];
+        Assert.Equal(1u, Assert.Single(vertex.Samples).Stages);
+        Assert.Equal(16u, Assert.Single(fragment.Samples).Stages);
+        var merged = Assert.Single(DirectVulkanShaderValidator.MergeSamples(vertex.Samples, fragment.Samples));
+        Assert.Equal((1u, 17u), (merged.ViewType, merged.Stages));
+        Assert.Equal(new DirectVulkanShaderValidator.DescriptorAddress(0, 3, 0), merged.Image);
+        Assert.Null(merged.Sampler);
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsFullMat4ExtentAndRejectsOtherLayoutProfiles()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

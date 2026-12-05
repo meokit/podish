@@ -42,7 +42,20 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     }
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
-    internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType);
+    internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType, uint Stages);
+    internal static SampleRequirement[] MergeSamples(ReadOnlySpan<SampleRequirement> vertex, ReadOnlySpan<SampleRequirement> fragment)
+    {
+        var merged = new Dictionary<(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType), SampleRequirement>();
+        void Add(SampleRequirement sample)
+        {
+            var key = (sample.Image, sample.Sampler, sample.ViewType);
+            if (merged.TryGetValue(key, out var prior)) sample = sample with { Stages = sample.Stages | prior.Stages };
+            merged[key] = sample;
+        }
+        foreach (var sample in vertex) Add(sample);
+        foreach (var sample in fragment) Add(sample);
+        return merged.Values.ToArray();
+    }
     internal enum Interpolation : byte { Smooth, Flat, NoPerspective }
     internal readonly record struct InterfaceVariable(uint Location, uint Components,
         Interpolation Mode = Interpolation.Smooth);
@@ -467,7 +480,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
 
         private bool OpaqueType(uint id) => _types[id].Kind is Op.TypeImage or Op.TypeSampler or Op.TypeSampledImage;
 
-        // Only direct fragment loads from scalar descriptor variables,
+        // Only direct vertex/fragment loads from scalar descriptor variables,
         // optional pairing of separate image/sampler, and normalized
         // 2D/2D-array/cube implicit sampling, scalar explicit LOD or
         // dimension-matched explicit gradients. The
@@ -479,7 +492,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             bool opaqueResult = typeId != 0 && OpaqueType(typeId);
             if (opaqueResult || op is Op.SampledImage or Op.ImageSampleImplicitLod or Op.ImageSampleExplicitLod)
             {
-                if (_model != Fragment) return false;
+                if (_model is not (Vertex or Fragment)) return false;
                 switch (op)
                 {
                     case Op.Load:
@@ -503,6 +516,12 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             !Float4(typeId) ||
                             !_sampledValues.TryGetValue(w[3], out var sample)) return false;
                         uint viewType = _types[_types[_valueTypes[w[3]]].A].B;
+                        // Initial vertex profile: reviewed 2D views and
+                        // explicit finite constant LOD, never derivatives
+                        // or opaque descriptor indexing in vertex shaders.
+                        if (_model == Vertex && (!explicitLod || sample.Sampler != 0 || viewType != 1 || w.Length != 7 || w[5] != 2 ||
+                            !_floatConstants.TryGetValue(w[6], out float vertexLod) || !float.IsFinite(vertexLod) || vertexLod < 0 || vertexLod > 3))
+                            return false;
                         if (FloatInterfaceComponents(_valueTypes[w[4]]) != (viewType == 1 ? 2u : 3u) ||
                             explicitLod && !ExplicitSampleOperands(w, viewType)) return false;
                         _samples.Add(sample);
@@ -941,7 +960,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (pointer.Kind != Op.TypePointer || pointer.B != variable.Storage) return null;
                 if (variable.Storage == UniformConstant)
                 {
-                    if (_model != Fragment || !OpaqueType(pointer.A) ||
+                    if (_model is not (Vertex or Fragment) || !OpaqueType(pointer.A) ||
                         !_descriptorSets.TryGetValue(id, out uint sampleSet) || sampleSet >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
                         !_bindings.TryGetValue(id, out uint sampleBinding) || sampleBinding >= 32 ||
                         declaredBindings.Count >= 8 || !declaredBindings.Add((sampleSet, sampleBinding))) return null;
@@ -1108,7 +1127,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 }
                 uint imageType = _types[_variables[sample.Image].TypeId].A;
                 if (_types[imageType].Kind == Op.TypeSampledImage) imageType = _types[imageType].A;
-                samples.Add(new SampleRequirement(image, sampler, _types[imageType].B));
+                samples.Add(new SampleRequirement(image, sampler, _types[imageType].B, _model == Vertex ? 1u : 16u));
             }
             if (usedOpaque.Count != opaqueAddresses.Count) return null;
             // Bounded plain float user inputs and reviewed varying modes, no

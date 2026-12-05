@@ -24,6 +24,7 @@
 #include "shaders/vertex-dynamic-spirv.h"
 #include "shaders/vertex-matrix-spirv.h"
 #include "shaders/vertex-push-spirv.h"
+#include "shaders/vertex-texture-lod-spirv.h"
 #include "shaders/vertex-uniform-spirv.h"
 #include <string.h>
 static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
@@ -107,7 +108,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int vertexUniform = uniformShared || viewportMode == vertexResourceBase + 1 || matrixUniform || dynamicArray;
     const int pushOverlap = viewportMode == vertexResourceBase + 3;
     const int vertexPush = viewportMode == vertexResourceBase + 2 || pushOverlap || matrixPush;
-    const int vertexResources = vertexUniform || vertexPush;
+    const int vertexSample = viewportMode == vertexResourceBase + 8 || viewportMode == vertexResourceBase + 9;
+    const int vertexSampleSync2 = viewportMode == vertexResourceBase + 9;
+    const int vertexResources = vertexUniform || vertexPush || vertexSample;
     // Column-major matrix: rotate 90 degrees, scale by .5, translate.
     const float matrixTransform[16] = {0, -.5f, 0, 0, .5f, 0, 0, 0, 0, 0, 1, 0, .25f, -.125f, 0, 1};
     const unsigned vertexBytes = matrixUniform ? 64 : 16;
@@ -145,7 +148,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const unsigned restartCount = restartEmpty ? 4 : restartLine ? 7 : 14;
     const int mixed = viewportMode == 3 || viewportMode == 4;
     const int relaxed = viewportMode == 5;
-    const int chain = (viewportMode >= 11 && viewportMode <= 15) || arraySample || cubeSample;
+    const int chain = (viewportMode >= 11 && viewportMode <= 15) || arraySample || cubeSample || vertexSample;
     const int mipLinear = viewportMode == 12, mipImplicit = viewportMode == 13;
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
     const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample ||
@@ -601,8 +604,31 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         ib.srcAccessMask =
             (extraTexture || compressedTexture) ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
         ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0,
-                             NULL, 1, &ib);
+        if (vertexSampleSync2) {
+            PFN_vkCmdPipelineBarrier2KHR barrier2 =
+                (PFN_vkCmdPipelineBarrier2KHR)vkGetDeviceProcAddr(device, "vkCmdPipelineBarrier2KHR");
+            CHECK(barrier2);
+            VkImageMemoryBarrier2 imageBarrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                                  .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                                  .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                                  .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                                  .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                                  .oldLayout = ib.oldLayout,
+                                                  .newLayout = ib.newLayout,
+                                                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                                  .image = texture,
+                                                  .subresourceRange = ib.subresourceRange};
+            VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                           .imageMemoryBarrierCount = 1,
+                                           .pImageMemoryBarriers = &imageBarrier};
+            barrier2(uc, &dependency);
+        } else
+            vkCmdPipelineBarrier(uc, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                     (vertexSample ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0),
+                                 0, 0, NULL, 0, NULL, 1, &ib);
         CHECK(vkEndCommandBuffer(uc) == VK_SUCCESS);
         VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &uc};
         CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
@@ -837,7 +863,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             {.binding = 3,
              .descriptorType = separate ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
              .descriptorCount = 1,
-             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT},
+             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | (vertexSample ? VK_SHADER_STAGE_VERTEX_BIT : 0)},
             {.binding = 7,
              .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
              .descriptorCount = 1,
@@ -1347,6 +1373,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         CHECK(vkCreateShaderModule(device, &unsupported, NULL, &rejected) != VK_SUCCESS && !rejected);
     }
 #endif
+    if (vertexSample) {
+        sm.pCode = vertex_texture_lod_vert;
+        sm.codeSize = sizeof(vertex_texture_lod_vert);
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.codeSize = relaxed ? sizeof(relaxed_frag) : sizeof(triangle_frag);
     sm.pCode = relaxed ? relaxed_frag : triangle_frag;
@@ -1420,6 +1450,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                    : pushOverlap ? vertex_push_overlap_frag
                                  : vertex_push_distinct_frag;
     }
+    if (vertexSample) {
+        sm.pCode = vertex_texture_lod_frag;
+        sm.codeSize = sizeof(vertex_texture_lod_frag);
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
                                 .depthFailOp = VK_STENCIL_OP_KEEP,
@@ -1485,6 +1519,25 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         vkCmdPushConstants(invalid, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 16, transform);
         CHECK(vkEndCommandBuffer(invalid) != VK_SUCCESS);
         vkFreeCommandBuffers(device, pool, 1, &invalid);
+    }
+    if (vertexSample) {
+        VkDescriptorSetLayoutBinding fragmentOnly = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                                     VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo si = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                              .bindingCount = 1,
+                                              .pBindings = &fragmentOnly};
+        VkDescriptorSetLayout wrongSet;
+        CHECK(vkCreateDescriptorSetLayout(device, &si, NULL, &wrongSet) == VK_SUCCESS);
+        VkPipelineLayoutCreateInfo li = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &wrongSet};
+        VkPipelineLayout wrongLayout;
+        CHECK(vkCreatePipelineLayout(device, &li, NULL, &wrongLayout) == VK_SUCCESS);
+        gpi.layout = wrongLayout;
+        VkPipeline rejected = VK_NULL_HANDLE;
+        CHECK(vkCreateGraphicsPipelines(device, 0, 1, &gpi, NULL, &rejected) != VK_SUCCESS && !rejected);
+        gpi.layout = layout;
+        vkDestroyPipelineLayout(device, wrongLayout, NULL);
+        vkDestroyDescriptorSetLayout(device, wrongSet, NULL);
     }
     if (vertexUniform && uniformShared && !dynamicUniform) {
         VkDescriptorSetLayoutBinding wrongBindings[2] = {
@@ -1898,9 +1951,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     unsigned quadrant = (fy >= .5f ? 2 : 0) + (fx < .5f ? 1 : 0);
                     counts[quadrant]++;
                     int right = dynamicUniform && x >= 16;
-                    float expected[4] = {(texels[quadrant] & 255) * (.25f + .5f * fx) * (right ? .75f : .5f),
-                                         ((texels[quadrant] >> 8) & 255) * (.25f + .5f * fy) * (right ? .5f : .75f),
-                                         ((texels[quadrant] >> 16) & 255) * .375f * (right ? .625f : 1),
+                    uint32_t texel = vertexSample ? texels[3] : texels[quadrant];
+                    float expected[4] = {(texel & 255) * (.25f + .5f * fx) * (right ? .75f : .5f),
+                                         ((texel >> 8) & 255) * (.25f + .5f * fy) * (right ? .5f : .75f),
+                                         ((texel >> 16) & 255) * .375f * (right ? .625f : 1),
                                          255 * (right ? .875f : .625f)};
                     for (unsigned ch = 0; ch < 4; ch++) {
                         float diff = (float)((pixel >> (ch * 8)) & 255) - expected[ch];
@@ -2145,6 +2199,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
              : sharedIndices
                  ? "PASS: two native indexed draws, shared coherent indices and independent rebound streams"
                  : "PASS: two native indexed draws, distinct index ranges/base and independent rebound streams");
+    else if (vertexSample)
+        line(vertexSampleSync2
+                 ? "PASS: native vertex explicit LOD1 + fragment LOD3, shared sampler and sync2, transformed 144 pixels"
+                 : "PASS: native vertex explicit LOD1 + fragment LOD3, shared sampler and legacy barrier, transformed "
+                   "144 pixels");
     else if (dynamicUniform)
         line(dynamicShared ? "PASS: dynamic shared vertex/fragment UBO two offset draws, 288 transformed pixels"
                            : "PASS: dynamic UBO array, unsorted bindings, two sets and partial rebind, 288 pixels");

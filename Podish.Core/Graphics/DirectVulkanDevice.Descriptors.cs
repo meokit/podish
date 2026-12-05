@@ -675,18 +675,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var texture in pipeline.TextureSamples)
         {
             if (!TryBoundDescriptor(d, c, pipeline, false, texture.Image, 1,
-                    texture.Sampler.HasValue ? 2u : 1u, 16, out var imageRef)) return false;
+                    texture.Sampler.HasValue ? 2u : 1u, texture.Stages, out var imageRef)) return false;
             ulong samplerToken = imageRef.B;
             if (texture.Sampler is { } samplerAddress)
             {
-                if (!TryBoundDescriptor(d, c, pipeline, false, samplerAddress, 1, 0, 16, out var samplerRef)) return false;
+                if (!TryBoundDescriptor(d, c, pipeline, false, samplerAddress, 1, 0, texture.Stages, out var samplerRef)) return false;
                 samplerToken = samplerRef.A;
             }
             if (!GetGraphics(d, samplerToken, GraphicsKind.Sampler, out var sampler) || !sampler.SampleAllowed ||
                 !GetGraphics(d, imageRef.A, GraphicsKind.View, out var view) || view.ViewType != texture.ViewType ||
                 (view.ViewUsage & SampledImage) == 0 || !d.Images.TryGetValue(view.ParentA, out var image) ||
                 image.MemoryToken == 0 || image.Imported != null || !TextureFormat(image.Format) || image.Tiling != 0 ||
-                image.Samples != 1 || (d.OptimalFeatures(image.Format) & 1u) == 0 ||
+                image.Samples != 1 || (texture.Stages & 1) != 0 && image.Format != Rgba8 || (d.OptimalFeatures(image.Format) & 1u) == 0 ||
                 sampler.SampleLinear && (d.OptimalFeatures(image.Format) & 0x1000u) == 0)
                 return false;
             // Require every mip/layer cell visible to the native view,

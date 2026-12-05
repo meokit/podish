@@ -641,10 +641,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         var uniform = DirectVulkanShaderValidator.MergeUniforms(vertexShader.Uniforms, fragmentShader.Uniforms);
         foreach (var requirement in uniform)
             if (!ShaderDescriptorCompatible(d, layout, requirement.Address, requirement.DeclaredCount, 6, requirement.Stages)) return InitializationFailed;
-        var textures = fragmentShader.Samples;
+        var textures = DirectVulkanShaderValidator.MergeSamples(vertexShader.Samples, fragmentShader.Samples);
         foreach (var texture in textures)
-            if (!ShaderDescriptorCompatible(d, layout, texture.Image, 1, texture.Sampler.HasValue ? 2u : 1u, 16) ||
-                texture.Sampler is { } sampler && !ShaderDescriptorCompatible(d, layout, sampler, 1, 0, 16))
+            if (!ShaderDescriptorCompatible(d, layout, texture.Image, 1, texture.Sampler.HasValue ? 2u : 1u, texture.Stages) ||
+                texture.Sampler is { } sampler && !ShaderDescriptorCompatible(d, layout, sampler, 1, 0, texture.Stages))
                 return InitializationFailed;
         Span<byte> dynamicInfo = stackalloc byte[32], dynamicStates = stackalloc byte[32];
         if (!ReadDynamicState(task, U64(b, 96), dynamicInfo, dynamicStates, out uint dynamicMask)) return InitializationFailed;

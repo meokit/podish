@@ -95,6 +95,8 @@ LIMITS = [
     ('limits.maxImageArrayLayers', 256, 256, 'PhysicalProfile.ArrayLayers'),
     ('limits.maxMemoryAllocationCount', 4096, 2048, 'PhysicalProfile.AllocationCount'),
     ('limits.maxBoundDescriptorSets', 4, 4, 'Query + CreateLayout'),
+    ('limits.maxDescriptorSetUniformBuffersDynamic', 8, 4, 'PhysicalProfile.DynamicUniforms / ordered offset snapshots'),
+    ('limits.maxDescriptorSetStorageBuffersDynamic', 4, 2, 'PhysicalProfile.DynamicStorages / typed compute readback'),
     ('limits.maxVertexInputAttributes', 16, 4, 'typed float vector inputs, native SFLOAT/normalized fetch'),
     ('limits.maxVertexInputBindings', 16, 4, 'per-binding vertex/instance owner and range validation'),
     ('limits.maxVertexInputAttributeOffset', 2047, 248, 'bounded aligned native attribute offset'),

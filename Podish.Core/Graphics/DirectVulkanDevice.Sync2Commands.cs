@@ -47,7 +47,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (expectedStage == TransferStage)
             return stage != 0 && (stage & ~TransferStages2) == 0 && access == expectedAccess;
         if (expectedStage == 0x80 && expectedAccess == 0x20)
-            return stage == 0x80 && access is 0x20 or SampledRead2;
+            return SampledGraphicsScope(stage) && access is 0x20 or SampledRead2;
         return stage == expectedStage && access == expectedAccess;
     }
 
@@ -137,6 +137,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                 !LayoutStage2(U64(b, 32), U64(b, 40), ds, da) && !ExtendedAttachmentScope(d, next, U64(b, 32), U64(b, 40)) ||
                 (image.Usage & (su | du)) != (su | du)) return Poison(c);
             if (!TrackImageSelection(d, c, image, U64(b, 64), old, selected, next: next)) return Poison(c);
+            if (old == ShaderReadLayout) Put64(b, 16, SampledGraphicsStages);
+            if (next == ShaderReadLayout) Put64(b, 32, SampledGraphicsStages);
             if (old == ColorLayout) Put64(b, 24, 0x180u);
             if (next == ColorLayout) Put64(b, 40, 0x180u);
             if (ResolveDepthBarrier(d, old)) { Put64(b, 16, ResolveDepthStage); Put64(b, 24, ResolveDepthAccess); }
