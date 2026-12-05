@@ -33,7 +33,7 @@ sources=("$guest/egl.c" "$guest/android-window.c" "$guest/wayland.c" "$guest/tra
 "$cc" "${common[@]}" -DPODISH_ANDROID_WINDOW=1 -I "$guest/include" -Wl,-soname,libGLES_podish_webgpu.so \
     "${sources[@]}" -ldl -o "$out/egl/libGLES_podish_webgpu.so"
 if [[ ${4:-} == --smoke ]]; then
-    for smoke in webgpu-window-smoke webgpu-bitmap-smoke; do
+    for smoke in webgpu-window-smoke webgpu-bitmap-smoke webgpu-glyph-smoke; do
         "$cc" -O2 -static -Wall -Wextra -Werror -DPODISH_ANDROID_WINDOW=1 -isystem "$headers" \
             -I "$guest" -I "$guest/include" "$android_dir/../tests/android/$smoke.c" \
             "${sources[@]}" "$android_dir/gralloc/webgpu.c" -ldl -o "$out/$smoke"
