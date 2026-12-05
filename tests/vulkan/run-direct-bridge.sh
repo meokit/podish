@@ -54,6 +54,7 @@ if [[ ${PODISH_VK_DATA_PLANE:-0} == 1 ]]; then
 fi
 if [[ ${PODISH_VK_PROMOTED:-0} == 1 ]]; then
     probe=direct-promoted-probe.c
+    if [[ ${PODISH_VK_STOCK_DRAW:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_DRAW); fi
 fi
 if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_INFLIGHT_CLOSE)

@@ -23,6 +23,15 @@ public sealed class DirectVulkanCapabilityPolicyTests
     }
 
     [Theory]
+    [InlineData(1, 4, false, false, 1)]
+    [InlineData(4, 0, true, false, 2)]
+    [InlineData(0, 4, false, false, 0)]
+    [InlineData(4, 4, true, true, 0)]
+    public void Maintenance1RequiresNativePathAndImplementedQueueDomain(int instance, int physical,
+        bool extension, bool transferOnly, int expected) =>
+        Assert.Equal(expected, (int)DirectVulkanCapabilityPolicy.Maintenance1(Api(instance), Api(physical), extension, transferOnly));
+
+    [Theory]
     [InlineData(3, 4, false, true, 1)] // Actual native core path, no KHR required.
     [InlineData(4, 3, false, true, 1)]
     [InlineData(2, 4, true, true, 2)] // Native instance limits core qualification.

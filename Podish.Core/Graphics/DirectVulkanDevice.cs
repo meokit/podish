@@ -126,6 +126,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 _hostMinimumPhysicalVersion = Math.Min(_hostMinimumPhysicalVersion, U32(props, 16));
                 if (U32(driver, 16) != kosmicKrispDriverId)
                     throw new InvalidOperationException("Unsupported native Vulkan driver: only KosmicKrisp is supported.");
+                _hostAnyMaintenance1 |= QueryNativeMaintenance1(instance, application.ApiVersion, device, U32(props, 16)) != NativeMaintenance1Path.None;
                 _hostAnySync2 |= QueryNativeSync2(instance, application.ApiVersion, device, U32(props, 16)) != NativeSync2Path.None;
                 _hostAnyTimeline |= QueryNativeTimeline(instance, application.ApiVersion, device, U32(props, 16)).Path != NativeTimelinePath.None;
             }
@@ -817,6 +818,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         uint extensionCount = U32(bytes, 48);
         if (!TryExtensions(task, extensionCount, U64(bytes, 56), AvailableDeviceExtensions(s, physical), out var enabled))
             return ExtensionNotPresent;
+        var maintenance1Path = (enabled & GuestExtension.Maintenance1) != 0 ? NativeMaintenance1(s, physical) : NativeMaintenance1Path.None;
         ulong nativeBufferAlignment = (enabled & GuestExtension.NativeBuffer) != 0 ? NativeBufferCapability(s, physical) : 0;
         if (!ReadGuestFeatureRequest(s, task, enabled, U64(bytes, 64), U64(bytes, 8), out bool sync2, out bool timeline))
             return FeatureNotPresent;
@@ -856,10 +858,11 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         Put32(nativeFeature, 16, sync2 ? 1u : 0u);
         InitHeader(nativeTimeline, (uint)DirectVulkanStruct.PhysicalDeviceTimelineSemaphoreFeatures);
         Put32(nativeTimeline, 16, timeline ? 1u : 0u);
-        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName,
+        fixed (byte* extension = ExternalMemoryHostName, syncExt = Synchronization2Name, timelineExt = TimelineSemaphoreName, maintenance1Ext = Maintenance1Name,
             feature = nativeFeature, timelineFeature = nativeTimeline)
         {
-            byte** nativeExtensions = stackalloc byte*[3];
+            byte** nativeExtensions = stackalloc byte*[4];
+            if (maintenance1Path == NativeMaintenance1Path.Khr) nativeExtensions[ci.ExtensionCount++] = maintenance1Ext;
             if (nativeBufferAlignment != 0) nativeExtensions[ci.ExtensionCount++] = extension;
             if (sync2Path == NativeSync2Path.Khr) nativeExtensions[ci.ExtensionCount++] = syncExt;
             if (timelineCapability.Path == NativeTimelinePath.Khr) nativeExtensions[ci.ExtensionCount++] = timelineExt;
@@ -902,6 +905,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                 device.GetDescriptorLayoutSupport = DeviceProc(s, handle, "vkGetDescriptorSetLayoutSupport\0"u8);
                 initialized = device.GetDescriptorLayoutSupport != 0;
             }
+            if (initialized && maintenance1Path != NativeMaintenance1Path.None) initialized = InitializeMaintenance1(s, device, maintenance1Path);
             if (initialized && sync2) initialized = InitializeSync2(s, device, sync2Path);
             if (initialized && timeline) initialized = InitializeTimeline(s, device, timelineCapability);
             if (initialized && nativeBufferAlignment != 0)

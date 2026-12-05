@@ -7,14 +7,25 @@ internal enum GuestExtension : uint
 {
     None = 0, Properties2 = 1, Requirements2 = 2, BindMemory2 = 4,
     MapMemory2 = 8, DriverProperties = 16, NativeBuffer = 32, CopyCommands2 = 64,
-    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512,
+    Maintenance3 = 128, Synchronization2 = 256, TimelineSemaphore = 512, Maintenance1 = 1024,
 }
 
 internal enum NativeSync2Path { None, Core, Khr }
 internal enum NativeTimelinePath { None, Core, Khr }
+internal enum NativeMaintenance1Path { None, Core, Khr }
 
 internal static class DirectVulkanCapabilityPolicy
 {
+    internal static NativeMaintenance1Path Maintenance1(uint hostInstance, uint hostPhysical, bool extension, bool hasTransferOnlyQueue)
+    {
+        // Current fill/copy/format domain only supports graphics/compute
+        // families. Do not advertise maintenance1 on an exposed transfer-only queue.
+        if (hasTransferOnlyQueue) return NativeMaintenance1Path.None;
+        const uint v11 = (1u << 22) | (1u << 12);
+        if (Math.Min(hostInstance, hostPhysical) >= v11) return NativeMaintenance1Path.Core;
+        return extension ? NativeMaintenance1Path.Khr : NativeMaintenance1Path.None;
+    }
+
     internal static NativeSync2Path Sync2(uint hostInstance, uint hostPhysical, bool extension, bool feature)
     {
         if (!feature) return NativeSync2Path.None;

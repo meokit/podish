@@ -60,11 +60,15 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     EXT(vkCmdResolveImage2KHR);
     EXT(vkCmdPipelineBarrier2KHR);
     EXT(vkSignalSemaphoreKHR);
+    EXT(vkTrimCommandPoolKHR);
     LOAD(vkCreateSemaphore);
     LOAD(vkDestroySemaphore);
     EXT(vkGetDescriptorSetLayoutSupportKHR);
     LOAD(vkCreateDescriptorSetLayout);
     LOAD(vkDestroyDescriptorSetLayout);
+    LOAD(vkCreateDescriptorPool);
+    LOAD(vkDestroyDescriptorPool);
+    LOAD(vkAllocateDescriptorSets);
     VkDescriptorSetLayoutBinding binding = {.binding = 0,
                                             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                             .descriptorCount = 1,
@@ -76,7 +80,21 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(support.supported);
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     CHECK(vkCreateDescriptorSetLayout(device, &layoutInfo, NULL, &layout) == VK_SUCCESS && layout);
+    VkDescriptorPoolSize size = {.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 1};
+    VkDescriptorPoolCreateInfo poolInfo = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size};
+    VkDescriptorPool descriptorPool;
+    CHECK(vkCreateDescriptorPool(device, &poolInfo, NULL, &descriptorPool) == VK_SUCCESS);
+    VkDescriptorSetAllocateInfo setInfo = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                           .descriptorPool = descriptorPool,
+                                           .descriptorSetCount = 1,
+                                           .pSetLayouts = &layout};
+    VkDescriptorSet set;
+    CHECK(vkAllocateDescriptorSets(device, &setInfo, &set) == VK_SUCCESS);
+    CHECK(vkAllocateDescriptorSets(device, &setInfo, &set) == VK_ERROR_OUT_OF_POOL_MEMORY);
+    vkDestroyDescriptorPool(device, descriptorPool, NULL);
     vkDestroyDescriptorSetLayout(device, layout, NULL);
+    line("PASS: maintenance1 descriptor pool exhaustion real OUT_OF_POOL_MEMORY");
     binding.descriptorCount = 5; // Exceeds the restricted bridge's per-type cap.
     vkGetDescriptorSetLayoutSupportKHR(device, &layoutInfo, &support);
     CHECK(!support.supported);
@@ -384,6 +402,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(vkQueueSubmit(queue, 1, &submit, fence) == VK_SUCCESS);
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 0) == VK_TIMEOUT);
+    vkTrimCommandPoolKHR(device, pool, 0);
     VkSemaphoreSignalInfo transferSignal = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = transferTimeline, .value = transferWait};
     CHECK(vkSignalSemaphoreKHR(device, &transferSignal) == VK_SUCCESS);
@@ -412,6 +431,8 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     VkMemoryUnmapInfo unmapInfo = {.sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO, .memory = memory[1]};
     CHECK(vkUnmapMemory2KHR(device, &unmapInfo) == VK_SUCCESS);
     line("PASS: actual deferred copy_commands2 buffer/image upload/copy/blit/readback");
+    vkTrimCommandPoolKHR(device, pool, 0);
+    line("PASS: real maintenance1 command pool trim retains valid submitted commands");
     vkFreeCommandBuffers(device, pool, 1, &cmd);
     CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
     CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
@@ -497,7 +518,11 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     vkDestroyFence(device, fence, NULL);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
 #ifdef PODISH_VK_STOCK_DRAW
-    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1]) == 0);
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 0) == 0);
+#ifdef PODISH_VK_STOCK_PROMOTED
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 1) == 0);
+    CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 2) == 0);
+#endif
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(sync2_probe(loader, device, queue, pool, buffers, memory[1], flags[1]) == 0);

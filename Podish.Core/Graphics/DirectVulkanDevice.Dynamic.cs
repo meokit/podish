@@ -47,17 +47,18 @@ internal sealed unsafe partial class DirectVulkanDevice
         return true;
     }
 
-    // Restricted viewport: finite integer-valued positive dimensions,
-    // no negative-height extension or depth range beyond Vulkan 1.0.
-    private static bool ViewportBounds(ReadOnlySpan<byte> b, out uint right, out uint bottom)
+    // Restricted viewport: finite integer-valued dimensions, negative
+    // height only when native maintenance1 was enabled for this device.
+    private static bool ViewportBounds(ReadOnlySpan<byte> b, bool negativeHeight, out uint right, out uint bottom)
     {
         right = bottom = 0;
         float x = F32(b, 0), y = F32(b, 4), w = F32(b, 8), h = F32(b, 12);
         if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(w) || !float.IsFinite(h) ||
-            x < 0 || y < 0 || w < 1 || h < 1 || x + w > MaxImageSide || y + h > MaxImageSide ||
+            x < 0 || y < 0 || w < 1 || h == 0 || (h < 0 && !negativeHeight) ||
+            x + w > MaxImageSide || MathF.Min(y, y + h) < 0 || MathF.Max(y, y + h) > MaxImageSide ||
             x != MathF.Truncate(x) || y != MathF.Truncate(y) || w != MathF.Truncate(w) || h != MathF.Truncate(h) ||
             F32(b, 16) != 0 || F32(b, 20) != 1) return false;
-        right = (uint)(x + w); bottom = (uint)(y + h);
+        right = (uint)(x + w); bottom = (uint)MathF.Max(y, y + h);
         return true;
     }
 
@@ -75,7 +76,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!CanGraphicsRecord(d, c) || (uint)f[2] != 0 || (uint)f[3] != 1) return Poison(c);
         Span<byte> b = stackalloc byte[viewport ? 24 : 16];
         Read(task, f[4], b);
-        if (!(viewport ? ViewportBounds(b, out uint right, out uint bottom) : ScissorBounds(b, out right, out bottom)))
+        if (!(viewport ? ViewportBounds(b, d.Maintenance1Enabled, out uint right, out uint bottom) : ScissorBounds(b, out right, out bottom)))
             return Poison(c);
         fixed (byte* p = b)
             ((delegate* unmanaged<nint, uint, uint, void*, void>)(viewport ? d.SetViewport : d.SetScissor))(c.Handle, 0, 1, p);

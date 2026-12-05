@@ -47,6 +47,9 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
     VkFormatProperties2 format = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
     vkGetPhysicalDeviceFormatProperties2KHR(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
     CHECK(format.formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    VkFormatFeatureFlags transferBits = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    CHECK((format.formatProperties.optimalTilingFeatures & transferBits) == transferBits);
+    CHECK((format.formatProperties.linearTilingFeatures & transferBits) == transferBits);
     VkPhysicalDeviceImageFormatInfo2 input = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
                                               .format = VK_FORMAT_R8G8B8A8_UNORM,
                                               .type = VK_IMAGE_TYPE_2D,

@@ -37,7 +37,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         DirectVulkanOperation.GetSemaphoreCounterValue or DirectVulkanOperation.SignalSemaphore or
         DirectVulkanOperation.WaitSemaphores or DirectVulkanOperation.GetFenceStatus or
         DirectVulkanOperation.WaitForFences or DirectVulkanOperation.DeviceWaitIdle or
-        DirectVulkanOperation.GetDeviceQueue or DirectVulkanOperation.CreateImage or
+        DirectVulkanOperation.GetDeviceQueue or DirectVulkanOperation.TrimCommandPool or DirectVulkanOperation.CreateImage or
         DirectVulkanOperation.DestroyImage or DirectVulkanOperation.GetImageMemoryRequirements or
         DirectVulkanOperation.GetImageMemoryRequirements2 or DirectVulkanOperation.GetImageSparseMemoryRequirements or
         DirectVulkanOperation.GetImageSparseMemoryRequirements2 or DirectVulkanOperation.GetImageSubresourceLayout or

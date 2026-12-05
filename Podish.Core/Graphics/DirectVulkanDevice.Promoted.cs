@@ -17,6 +17,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         new(GuestExtension.CopyCommands2, "VK_KHR_copy_commands2\0"u8.ToArray(), 1),
         new(GuestExtension.Maintenance3, "VK_KHR_maintenance3\0"u8.ToArray(), 1),
         new(GuestExtension.Synchronization2, "VK_KHR_synchronization2\0"u8.ToArray(), 1),
+        new(GuestExtension.Maintenance1, "VK_KHR_maintenance1\0"u8.ToArray(), 2),
         new(GuestExtension.TimelineSemaphore, "VK_KHR_timeline_semaphore\0"u8.ToArray(), 2),
         new(GuestExtension.NativeBuffer, "VK_ANDROID_native_buffer\0"u8.ToArray(), 7),
     ];
@@ -26,6 +27,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private GuestExtension AvailableDeviceExtensions(Session s, nint physical) =>
         CommonDeviceExtensions(s) |
+        (NativeMaintenance1(s, physical) != NativeMaintenance1Path.None ? GuestExtension.Maintenance1 : GuestExtension.None) |
         ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && NativeSync2(s, physical) != NativeSync2Path.None
             ? GuestExtension.Synchronization2 : GuestExtension.None) |
         ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && NativeTimeline(s, physical).Path != NativeTimelinePath.None
@@ -99,6 +101,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 (device.Extensions & bit) != 0 ? Success : ExtensionNotPresent;
         if (f[1] != s.Token) return InitializationFailed;
         var available = CommonDeviceExtensions(s);
+        if (_hostAnyMaintenance1) available |= GuestExtension.Maintenance1;
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnySync2) available |= GuestExtension.Synchronization2;
         if ((s.InstanceExtensions & GuestExtension.Properties2) != 0 && _hostAnyTimeline) available |= GuestExtension.TimelineSemaphore;
         return ((bit == GuestExtension.Properties2 ? s.InstanceExtensions : available) & bit) != 0
@@ -272,6 +275,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.Lost) return DeviceLost;
         switch ((DirectVulkanOperation)f[0])
         {
+            case DirectVulkanOperation.TrimCommandPool:
+                return TrimPool(d, f[2], (uint)f[3]);
             case DirectVulkanOperation.GetSemaphoreCounterValue:
             case DirectVulkanOperation.SignalSemaphore:
                 return DispatchTimeline(d, task, f);

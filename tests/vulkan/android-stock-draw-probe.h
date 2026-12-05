@@ -3,7 +3,7 @@
 // dispatchable handles before reaching the HAL.
 #include "shaders/triangle-spirv.h"
 static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue, VkCommandPool pool,
-                      VkBuffer readback, VkDeviceMemory memory, VkMemoryPropertyFlags flags) {
+                      VkBuffer readback, VkDeviceMemory memory, VkMemoryPropertyFlags flags, unsigned viewportMode) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkCreateImage);
     LOAD(vkDestroyImage);
@@ -32,6 +32,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     LOAD(vkCmdEndRenderPass);
     LOAD(vkCmdBindPipeline);
     LOAD(vkCmdDraw);
+    LOAD(vkCmdSetViewport);
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkQueueWaitIdle);
@@ -105,12 +106,22 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                   .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkViewport viewport = {.width = Side, .height = Side, .maxDepth = 1};
+    if (viewportMode) {
+        viewport.y = Side;
+        viewport.height = -Side;
+    }
     VkRect2D scissor = {.extent = {Side, Side}};
     VkPipelineViewportStateCreateInfo vpi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
                                              .viewportCount = 1,
                                              .pViewports = &viewport,
                                              .scissorCount = 1,
                                              .pScissors = &scissor};
+    VkDynamicState viewportState = VK_DYNAMIC_STATE_VIEWPORT;
+    VkPipelineDynamicStateCreateInfo dynamic = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                                .dynamicStateCount = 1,
+                                                .pDynamicStates = &viewportState};
+    if (viewportMode == 2)
+        vpi.pViewports = NULL;
     VkPipelineRasterizationStateCreateInfo rsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
                                                   .lineWidth = 1};
     VkPipelineMultisampleStateCreateInfo msi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
@@ -140,6 +151,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                         .pRasterizationState = &rsi,
                                         .pMultisampleState = &msi,
                                         .pColorBlendState = &cbi,
+                                        .pDynamicState = viewportMode == 2 ? &dynamic : NULL,
                                         .layout = layout,
                                         .renderPass = pass,
                                         .basePipelineIndex = -1};
@@ -175,6 +187,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                   .pClearValues = &clear};
     vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    if (viewportMode == 2)
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(cmd);
     barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -201,13 +215,16 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memory, .size = VK_WHOLE_SIZE};
         CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
     }
-    unsigned red = 0;
+    unsigned red = 0, topRed = 0;
     const uint32_t* pixels = map;
     for (unsigned i = 0; i < Side * Side; ++i) {
         CHECK(pixels[i] == 0xff0000ffu || pixels[i] == 0xffff0000u);
         red += pixels[i] == 0xff0000ffu;
+        if (i < Side * Side / 2)
+            topRed += pixels[i] == 0xff0000ffu;
     }
     CHECK(red == 288 && pixels[0] == 0xffff0000u && pixels[(Side / 2) * Side + Side / 2] == 0xff0000ffu);
+    CHECK(viewportMode ? topRed < red / 2 : topRed > red / 2);
     vkUnmapMemory(device, memory);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
     vkDestroyPipeline(device, pipeline, NULL);
@@ -217,6 +234,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     vkDestroyImageView(device, view, NULL);
     vkDestroyImage(device, image, NULL);
     vkFreeMemory(device, imageMemory, NULL);
-    line("PASS: standard stock-loader real SPIR-V triangle GPU draw, 288 red + 736 blue pixels");
+    if (viewportMode == 1)
+        line("PASS: maintenance1 native negative static viewport, inverted triangle 288 red pixels");
+    else if (viewportMode == 2)
+        line("PASS: maintenance1 native negative dynamic viewport, inverted triangle 288 red pixels");
+    else
+        line("PASS: standard stock-loader real SPIR-V triangle GPU draw, 288 red + 736 blue pixels");
     return 0;
 }

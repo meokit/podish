@@ -225,10 +225,11 @@ int main(void) {
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(promoted_queries(vkGetInstanceProcAddr, instance, physical) == 0);
-    const char* promotedExts[] = {"VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",      "VK_KHR_map_memory2",
-                                  "VK_KHR_driver_properties",        "VK_KHR_copy_commands2",    "VK_KHR_maintenance3",
-                                  "VK_KHR_synchronization2",         "VK_KHR_timeline_semaphore"};
-    dci.enabledExtensionCount = 8;
+    const char* promotedExts[] = {
+        "VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",       "VK_KHR_map_memory2",
+        "VK_KHR_driver_properties",        "VK_KHR_copy_commands2",     "VK_KHR_maintenance3",
+        "VK_KHR_synchronization2",         "VK_KHR_timeline_semaphore", "VK_KHR_maintenance1"};
+    dci.enabledExtensionCount = 9;
     dci.ppEnabledExtensionNames = promotedExts;
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE};

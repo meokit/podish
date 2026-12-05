@@ -227,6 +227,7 @@ VULKAN_PROMOTED_POLICY = (
     ("vkGetSemaphoreCounterValueKHR", 168, 512, "device"),
     ("vkSignalSemaphoreKHR", 169, 512, "device"),
     ("vkWaitSemaphoresKHR", 170, 512, "device"),
+    ("vkTrimCommandPoolKHR", 171, 1024, "device"),
 )
 VULKAN_PROMOTED_EXTENSIONS = {name: bit for name, _, bit, _ in VULKAN_PROMOTED_POLICY}
 

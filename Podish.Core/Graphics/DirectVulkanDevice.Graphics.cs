@@ -486,7 +486,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         if ((dynamicMask & DynamicViewport) == 0)
         {
             Read(task, U64(viewport, 24), vp);
-            if (!ViewportBounds(vp, out width, out height) || F32(vp, 0) != 0 || F32(vp, 4) != 0)
+            if (!ViewportBounds(vp, d.Maintenance1Enabled, out width, out height) || F32(vp, 0) != 0 ||
+                MathF.Min(F32(vp, 4), F32(vp, 4) + F32(vp, 12)) != 0)
                 return InitializationFailed;
         }
         if ((dynamicMask & DynamicScissor) == 0)

@@ -63,7 +63,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         Rgba8 => usage == (ColorAttachment | TransientAttachment) ||
             usage != 0 && (usage & ~(TransferSource | TransferDestination | ColorAttachment | SampledImage)) == 0,
-        DepthStencil => (usage & DepthAttachment) != 0 && (usage & ~(DepthAttachment | TransferDestination)) == 0,
+        DepthStencil => usage != 0 && (usage & ~(DepthAttachment | TransferDestination)) == 0,
         _ => false
     };
     private static bool WholeColorRange(ReadOnlySpan<byte> b) => WholeRange(b, 1);
@@ -76,7 +76,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Put32(b, 0, aspect); Put32(b, 8, 1); Put32(b, 16, 1);
     }
 
-    private static int FormatProperties(Session s, FiberTask task, nint physical, uint format, ulong output)
+    private int FormatProperties(Session s, FiberTask task, nint physical, uint format, ulong output)
     {
         Span<byte> p = stackalloc byte[12];
         p.Clear();
@@ -96,6 +96,12 @@ internal sealed unsafe partial class DirectVulkanDevice
             fixed (byte* ptr = p) ((delegate* unmanaged<nint, uint, void*, void>)s.FormatProperties)(physical, format, ptr);
             uint optimal = U32(p, 4) & 0x8200u;
             p.Clear(); Put32(p, 4, optimal);
+        }
+        if (NativeMaintenance1(s, physical) == NativeMaintenance1Path.None)
+        {
+            // Transfer feature bits belong to maintenance1/core 1.1.
+            Put32(p, 0, U32(p, 0) & ~0xc000u);
+            Put32(p, 4, U32(p, 4) & ~0xc000u);
         }
         Write(task, output, p);
         return Success;

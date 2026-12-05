@@ -257,8 +257,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong poolToken = U64(info, 16); uint count = U32(info, 24);
         if (!Header(info, 34) || count is 0 or > MaxDescriptorBatch || !d.DescriptorPools.TryGetValue(poolToken, out var pool))
             return InitializationFailed;
-        if (count > pool.MaxSets - pool.Sets || count > MaxDescriptorSets - d.DescriptorSets.Count)
-            return OutOfDeviceMemory; // Vulkan 1.0, no maintenance1 advertised
+        if (count > pool.MaxSets - pool.Sets) return DescriptorPoolExhausted(d);
+        if (count > MaxDescriptorSets - d.DescriptorSets.Count) return OutOfDeviceMemory;
         Span<ulong> tokens = stackalloc ulong[(int)count], layouts = stackalloc ulong[(int)count], handles = stackalloc ulong[(int)count];
         Read(task, U64(info, 32), MemoryMarshal.AsBytes(layouts));
         var sets = new DescriptorSet[count]; Span<uint> needed = stackalloc uint[DescriptorTypes]; needed.Clear();
@@ -269,7 +269,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             sets[i] = new(poolToken, layouts[i], layout); layouts[i] = layout.Handle; tokens[i] = Token((uint)s.Token);
         }
         for (int j = 0; j < DescriptorTypes; j++)
-            if (needed[j] > pool.Capacity[j] - pool.Used[j]) return OutOfDeviceMemory; // Vulkan 1.0, no maintenance1 advertised
+            if (needed[j] > pool.Capacity[j] - pool.Used[j]) return DescriptorPoolExhausted(d);
         // Preallocate host bookkeeping and check the whole guest output
         // before native allocation. A later guest mapping race is rolled back.
         handles.Clear(); Write(task, output, MemoryMarshal.AsBytes(handles));
@@ -282,7 +282,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             PutPointer(info, 32, l);
             rc = ((delegate* unmanaged<nint, void*, ulong*, int>)d.AllocateDescriptorSets)(d.Handle, p, h);
         }
-        if (rc != Success) return rc;
+        if (rc != Success) return rc == OutOfPoolMemory ? DescriptorPoolExhausted(d) : rc;
         pool.Sets += count;
         for (int j = 0; j < DescriptorTypes; j++) pool.Used[j] += needed[j];
         bool published = false;
