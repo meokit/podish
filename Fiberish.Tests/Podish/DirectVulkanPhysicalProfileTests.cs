@@ -50,7 +50,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(8u, profile.ColorAttachments);
         Assert.Equal(16u, profile.VertexAttributes); Assert.Equal(16u, profile.VertexBindings);
         Assert.Equal(2047u, profile.VertexAttributeOffset); Assert.Equal(2048u, profile.VertexStride); Assert.Equal(1023u, profile.MaxDrawIndex);
-        Assert.Equal(16u, profile.VertexOutputComponents); Assert.Equal(16u, profile.FragmentInputComponents);
+        Assert.Equal(64u, profile.VertexOutputComponents); Assert.Equal(64u, profile.FragmentInputComponents);
         Assert.Equal(32UL * 1024 * 1024, profile.AllocationBytes);
         Assert.Equal(16UL * 1024 * 1024, profile.BufferBytes);
         Assert.Equal(2048u, Get(profile.GuestProperties, 332));
@@ -135,12 +135,14 @@ public sealed class DirectVulkanPhysicalProfileTests
     {
         var original = Profile();
         var props = original.NativeProperties.ToArray();
-        Put(props, 424, 8); Put(props, 428, 3); Put(props, 432, 256); Put(props, 436, 1024);
+        Put(props, 424, 8); Put(props, 428, 3); Put(props, 432, 256); Put(props, 436, 1024); Put(props, 440, 32); Put(props, 496, 28);
         Assert.True(DirectVulkanPhysicalProfile.TryCreate(props, original.NativeMemoryProperties, 1024, 1UL << 30, out var profile));
         Assert.Equal(8u, profile.VertexAttributes); Assert.Equal(3u, profile.VertexBindings);
         Assert.Equal(8u, Get(profile.GuestProperties, 424)); Assert.Equal(3u, Get(profile.GuestProperties, 428));
         Assert.Equal(256u, profile.VertexAttributeOffset); Assert.Equal(1024u, profile.VertexStride);
         Assert.Equal(256u, Get(profile.GuestProperties, 432)); Assert.Equal(1024u, Get(profile.GuestProperties, 436));
+        Assert.Equal(32u, profile.VertexOutputComponents); Assert.Equal(28u, profile.FragmentInputComponents);
+        Assert.Equal(32u, Get(profile.GuestProperties, 440)); Assert.Equal(28u, Get(profile.GuestProperties, 496));
     }
 
     [Fact]

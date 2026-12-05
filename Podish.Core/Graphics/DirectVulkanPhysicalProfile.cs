@@ -9,7 +9,7 @@ internal sealed class DirectVulkanPhysicalProfile
     internal const uint ImageSideCap = 2048, CubeSideCap = 512, ArrayLayerCap = 256, AllocationCountCap = 2048,
         PushBytesCap = 128, DescriptorSlotsCap = 1024, DescriptorSetsCap = 4, ColorAttachmentCap = 8;
     internal const uint VertexAttributeCap = 16, VertexBindingCap = 16, VertexStrideCap = 2048, VertexOffsetCap = 2047;
-    internal const uint VaryingLocationCap = 4, VaryingComponentCap = 16;
+    internal const uint VaryingLocationCap = 16, VaryingComponentCap = 64;
     internal const uint VertexElementsCap = 1024, IndexElementsCap = 3072;
     internal const ulong AllocationBytesCap = 32UL * 1024 * 1024, BufferBytesCap = 16UL * 1024 * 1024;
 

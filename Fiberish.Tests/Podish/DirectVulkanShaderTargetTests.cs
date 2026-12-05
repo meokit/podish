@@ -500,6 +500,42 @@ public sealed class DirectVulkanShaderTargetTests
     }
 
     [Fact]
+    public void PinnedValidatorReflectsSixteenStreamsScalarAndSixtyFourVaryingComponents()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("WideVertexShaderFixtures")!);
+        var shaders = new Dictionary<string, DirectVulkanShaderValidator.Shader>();
+        foreach (Match module in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u")
+                .Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            Assert.Equal(0, validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader));
+            shaders.Add(module.Groups[1].Value, shader!);
+        }
+        Assert.Equal(6, shaders.Count);
+        var vertex = shaders["wide_vertex_vert"];
+        Assert.Equal(Enumerable.Range(0, 16).Select(i => (uint)i), vertex.Inputs.OrderBy(i => i.Location).Select(i => i.Location));
+        Assert.Equal(new uint[] {0, 15}, shaders["sparse_vertex_vert"].Inputs.OrderBy(i => i.Location).Select(i => i.Location));
+        Assert.Equal(new DirectVulkanShaderValidator.InterfaceVariable(15, 1),
+            Assert.Single(shaders["wide_stride_vert"].Inputs.Where(i => i.Location == 15)));
+        var producer = shaders["wide_varyings_vert"].Outputs;
+        var consumer = shaders["wide_varyings_frag"].Inputs;
+        var expected = Enumerable.Range(0, 16).Select(i => new DirectVulkanShaderValidator.InterfaceVariable((uint)i, 4));
+        Assert.Equal(expected, producer.OrderBy(i => i.Location));
+        Assert.Equal(expected, consumer.OrderBy(i => i.Location));
+        Assert.True(DirectVulkanShaderValidator.VaryingsCompatible(producer, consumer));
+        Assert.False(DirectVulkanShaderValidator.VaryingsCompatible(producer.Where(i => i.Location != 15).ToArray(), consumer));
+        Assert.True(DirectVulkanShaderValidator.InterfaceFits(consumer, 64));
+        Assert.False(DirectVulkanShaderValidator.InterfaceFits(consumer, 63));
+        // A sparse high location costs its actual location range, not the count of declared variables.
+        Assert.False(DirectVulkanShaderValidator.InterfaceFits([new(15, 4)], 60));
+        Assert.True(DirectVulkanShaderValidator.InterfaceFits([new(15, 4)], 64));
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsFourTypedVertexInputs()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

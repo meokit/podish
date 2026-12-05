@@ -118,7 +118,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int wideVertex = viewportMode == vertexResourceBase + 12;
     const int wideStride = viewportMode == vertexResourceBase + 14;
     const int sparseVertex = viewportMode == vertexResourceBase + 13 || wideStride;
-    const int wideMesh = wideVertex || sparseVertex;
+    const int wideVaryings = viewportMode == vertexResourceBase + 15;
+    const int wideMesh = wideVertex || sparseVertex || wideVaryings;
     // Column-major matrix: rotate 90 degrees, scale by .5, translate.
     const float matrixTransform[16] = {0, -.5f, 0, 0, .5f, 0, 0, 0, 0, 0, 1, 0, .25f, -.125f, 0, 1};
     const unsigned vertexBytes = matrixUniform ? 64 : 16;
@@ -1129,15 +1130,19 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(physical, &props);
             CHECK(props.limits.maxVertexInputAttributes >= 16 && props.limits.maxVertexInputBindings >= 16);
+            if (wideVaryings)
+                CHECK(props.limits.maxVertexOutputComponents >= 64 && props.limits.maxFragmentInputComponents >= 64);
             if (wideStride)
                 CHECK(props.limits.maxVertexInputAttributeOffset >= 2047 &&
                       props.limits.maxVertexInputBindingStride >= 2048);
             for (unsigned i = 0; i < attrCount; i++) {
                 unsigned binding = sparseVertex && i == 1 ? 15 : i;
                 meshBindings[i] = (VkVertexInputBindingDescription){binding, 32, VK_VERTEX_INPUT_RATE_VERTEX};
-                meshAttrs[i] = (VkVertexInputAttributeDescription){
-                    binding, binding,
-                    i == 0 || (wideVertex && i == 1) ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT, 4};
+                meshAttrs[i] = (VkVertexInputAttributeDescription){binding, binding,
+                                                                   i == 0 || ((wideVertex || wideVaryings) && i == 1)
+                                                                       ? VK_FORMAT_R32G32_SFLOAT
+                                                                       : VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                                   4};
                 meshOffsets[binding] = 16;
                 if (wideStride) {
                     meshBindings[i].stride = 2048;
@@ -1300,7 +1305,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                     float a[4] = {(binding + 1) / 256.0f + u / 32, (16 - binding) / 256.0f + v / 16,
                                   (binding % 5 + 1) / 128.0f, (binding % 7 + 1) / 128.0f};
                     memcpy((uint8_t*)meshMaps[binding] + meshOffsets[binding] + (2 + i) * 32 + 4,
-                           wideVertex && j == 1 ? uv : a, wideVertex && j == 1 ? 8 : 16);
+                           (wideVertex || wideVaryings) && j == 1 ? uv : a,
+                           (wideVertex || wideVaryings) && j == 1 ? 8 : 16);
                 }
             }
         } else if (instanced) {
@@ -1455,6 +1461,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.pCode = vertex_texture_lod_vert;
         sm.codeSize = sizeof(vertex_texture_lod_vert);
     }
+    if (wideVaryings) {
+        sm.pCode = wide_varyings_vert;
+        sm.codeSize = sizeof(wide_varyings_vert);
+    }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
     sm.codeSize = relaxed ? sizeof(relaxed_frag) : sizeof(triangle_frag);
     sm.pCode = relaxed ? relaxed_frag : triangle_frag;
@@ -1533,8 +1543,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         sm.codeSize = sizeof(vertex_texture_lod_frag);
     }
     if (wideMesh) {
-        sm.pCode = wide_vertex_frag;
-        sm.codeSize = sizeof(wide_vertex_frag);
+        sm.pCode = wideVaryings ? wide_varyings_frag : wide_vertex_frag;
+        sm.codeSize = wideVaryings ? sizeof(wide_varyings_frag) : sizeof(wide_vertex_frag);
     }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkStencilOpState stencil = {.failOp = VK_STENCIL_OP_KEEP,
@@ -1852,6 +1862,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             // streams must survive the firstBinding update.
             if (wideVertex)
                 vkCmdBindVertexBuffers(cmd, 0, 16, meshBuffers, meshOffsets);
+            else if (wideVaryings)
+                vkCmdBindVertexBuffers(cmd, 0, 2, meshBuffers, meshOffsets);
             else if (sparseVertex) {
                 vkCmdBindVertexBuffers(cmd, 15, 1, &meshBuffers[15], &meshOffsets[15]);
                 vkCmdBindVertexBuffers(cmd, 0, 1, &meshBuffers[0], &meshOffsets[0]);
@@ -2095,12 +2107,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                         float u = ((float)x + .5f - 4) / 24, v = ((float)y + .5f - 4) / 24;
                         unsigned quadrant = (y >= 16 ? 2 : 0) + (x >= 16 ? 1 : 0);
                         float color[4] = {0};
-                        for (unsigned j = wideVertex ? 2 : 15; j < 16; ++j) {
-                            float weight = wideVertex ? j / 16.0f : 1;
+                        for (unsigned j = wideVaryings ? 1 : wideVertex ? 2 : 15; j < 16; ++j) {
+                            float weight = wideVertex || wideVaryings ? j / 16.0f : 1;
                             color[0] += weight * ((j + 1) / 256.0f + u / 32);
                             color[1] += weight * ((16 - j) / 256.0f + v / 16);
                             color[2] += weight * ((j % 5 + 1) / 128.0f);
                             color[3] += weight * ((j % 7 + 1) / 128.0f);
+                        }
+                        if (wideVaryings) {
+                            color[0] += .125f * .125f;
+                            color[1] += .25f * .125f;
+                            color[2] += .125f * .125f;
+                            color[3] += .25f * .125f;
                         }
                         if (wideStride) {
                             float a = (32 + 64 * u + 32 * v) / 255;
@@ -2362,6 +2380,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
         line(uniformShared
                  ? "PASS: vertex+fragment shared uniform binding, texture/UV/color and transformed 144 pixels"
                  : "PASS: vertex+fragment distinct uniform bindings, texture/UV/color and transformed 144 pixels");
+    else if (wideVaryings)
+        line("PASS: native 16 distinct vec4 varyings / 64 components, texture and 576 interpolated pixels");
     else if (wideMesh)
         line(wideVertex
                  ? "PASS: native 16 attributes/16 distinct bound streams + index, texture and 576 interpolated pixels"

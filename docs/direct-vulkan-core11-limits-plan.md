@@ -789,10 +789,10 @@ aliasing. Pipeline creation snapshots bounded native binding and
 attribute descriptions, requires a matching type/location for each
 shader input, checks native VERTEX_BUFFER format support, unique
 locations/bindings, per-vertex rate, alignment and byte extent inside
-stride. The native device limits are intersected with four attributes,
-four bindings, stride 256 and aligned attribute offset 248. These are
-conservative profile caps, not core-conformance minima. The three
-reviewed native formats are also queried through the guest format APIs.
+stride. At this first step the native device limits were intersected
+with four attributes, four bindings, stride 256 and aligned attribute
+offset 248 (superseded by the vertex minima slice below). The three
+initial reviewed native formats were also queried through the guest format APIs.
 
 Per-binding host state retains typed buffer tokens and checked offsets;
 partial and batched vkCmdBindVertexBuffers calls snapshot all arrays
@@ -843,9 +843,9 @@ and per-stream/truncated-range rejection.
 
 The officially validated shader metadata now reflects standalone
 ordinary float32 scalar/vec2/vec3/vec4 user interfaces by location.
-Vertex outputs and fragment inputs are limited to four locations
-and the lesser of the native 16-component profile / actual host
-component limits. Pipeline creation checks exact type/location for
+At this first step vertex outputs and fragment inputs were limited to
+four locations and the lesser of the 16-component profile / actual
+host component limits (superseded by the vertex minima slice below). Pipeline creation checks exact type/location for
 every consumed fragment input; unused vertex outputs are legal.
 Default smooth interpolation is performed by the actual Vulkan
 rasterizer. At this first smooth-only step Flat and NoPerspective were not
@@ -1902,3 +1902,16 @@ The 16-operation and 16 transfer-row ceilings remain separate from the 128 resou
 The 16-attribute / 16-binding profile now intersects the native counts independently. The Bionic mesh probe consumes 16 separate bound streams and a coherent index buffer in one draw, checks all four textured quadrants (576 interpolated pixels), then repeats with only locations/bindings 0 and 15. Both use typed float inputs and independent exact range snapshots. Direct-path negative cases reject 17 attributes and location/binding 16. Lower native count tests preserve the corresponding independent limits; no increase in allocation byte limits.
 
 The native-clamped stride/offset maxima are now 2048/2047. The exact upper offset is exercised by native R8_UNORM scalar float conversion at byte 2047 of a 2048-byte element, alongside an aligned vec2 SFLOAT at byte 2040. Both six-element streams are bounded to their actual byte extents; index snapshot selects four elements, and the textured oracle validates all 576 pixels. Offset 2048, misaligned SFLOAT offset, over-limit stride and an attribute crossing the stride are rejected before calling native pipeline creation. Other formats still require their own native vertex format feature, alignment and fitting byte extent.
+
+Sixteen vec4 user varyings now span all 64 components, with stage-specific bounded entrypoint metadata and per-location SPIRV-Tools validated types. The actual native indexed mesh writes every output and the fragment shader consumes all 64 components (including texture coordinates and separate weighted color channels). The readback checks 576 independently computed, interpolated textured pixels and 448 untouched background pixels. Interface matching and lower component limit tests reject missing high locations and over-limit location ranges. This is still the reviewed float scalar/vector interface, not unrestricted shader I/O.
+
+Vertex minima verification used KosmicKrisp (native driver 28), the
+unmodified Bionic Android Vulkan loader, and the four concurrent HAL
+instances under the native 1.1 API ceiling. All four added mesh cases
+passed in token, stock SMP and HAL SMP. The full Core run passed 2740
+with one skip; 250 DirectVulkan tests passed with the pinned validator,
+Wayland 49/49, generator 10/10, 84 promoted LP64 ABI layouts and the
+fixed registry matrix/38 compressed formats audits passed. Original
+token draw/compute/fence/transfer and stock PGR1 three-frame
+presentation/retirement/reacquire also passed. The core version is
+unchanged, other numeric/semantic conformance blockers remain.
