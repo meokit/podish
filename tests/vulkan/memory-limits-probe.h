@@ -3,6 +3,7 @@
 static int memory_limits_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
                                uint32_t family) {
     LOAD(vkGetPhysicalDeviceProperties);
+    LOAD(vkGetDeviceProcAddr);
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkAllocateMemory);
     LOAD(vkFreeMemory);
@@ -95,25 +96,41 @@ static int memory_limits_probe(void* loader, VkPhysicalDevice physical, VkDevice
     // alignment. Only the exact destination interval changes.
     enum { Bytes = 3 * Chunk + 64 };
     VkBuffer buffers[2];
-    VkDeviceMemory memories[2];
-    void* maps[2];
+    VkMemoryRequirements reqs[2];
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                             .size = Bytes,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     for (unsigned i = 0; i < 2; i++) {
-        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                 .size = Bytes,
-                                 .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
         CHECK(vkCreateBuffer(device, &bi, NULL, &buffers[i]) == VK_SUCCESS);
-        VkMemoryRequirements req;
-        vkGetBufferMemoryRequirements(device, buffers[i], &req);
-        type = 0;
-        while (type < mp.memoryTypeCount &&
-               (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & coherent) != coherent))
-            type++;
-        CHECK(type < mp.memoryTypeCount);
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = type;
-        CHECK(vkAllocateMemory(device, &ai, NULL, &memories[i]) == VK_SUCCESS);
-        CHECK(vkBindBufferMemory(device, buffers[i], memories[i], 0) == VK_SUCCESS);
-        CHECK(vkMapMemory(device, memories[i], 0, VK_WHOLE_SIZE, 0, &maps[i]) == VK_SUCCESS);
+        vkGetBufferMemoryRequirements(device, buffers[i], &reqs[i]);
+    }
+    type = 0;
+    while (type < mp.memoryTypeCount && (!(reqs[0].memoryTypeBits & reqs[1].memoryTypeBits & (1u << type)) ||
+                                         (mp.memoryTypes[type].propertyFlags & coherent) != coherent))
+        type++;
+    CHECK(type < mp.memoryTypeCount);
+    VkDeviceSize bindOffsets[2] = {0, (reqs[0].size + reqs[1].alignment - 1) & ~(reqs[1].alignment - 1)};
+    ai.allocationSize = bindOffsets[1] + reqs[1].size;
+    ai.memoryTypeIndex = type;
+    VkDeviceMemory shared;
+    CHECK(vkAllocateMemory(device, &ai, NULL, &shared) == VK_SUCCESS);
+    PFN_vkBindBufferMemory2KHR bind2 =
+        (PFN_vkBindBufferMemory2KHR)vkGetDeviceProcAddr(device, "vkBindBufferMemory2KHR");
+    if (bind2) {
+        VkBindBufferMemoryInfo binds[2];
+        for (unsigned i = 0; i < 2; i++)
+            binds[i] = (VkBindBufferMemoryInfo){.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+                                                .buffer = buffers[i],
+                                                .memory = shared,
+                                                .memoryOffset = bindOffsets[i]};
+        CHECK(bind2(device, 2, binds) == VK_SUCCESS);
+    } else
+        for (unsigned i = 0; i < 2; i++)
+            CHECK(vkBindBufferMemory(device, buffers[i], shared, bindOffsets[i]) == VK_SUCCESS);
+    void* map;
+    CHECK(vkMapMemory(device, shared, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS);
+    void* maps[2] = {map, (unsigned char*)map + bindOffsets[1]};
+    for (unsigned i = 0; i < 2; i++) {
         uint32_t* words = maps[i];
         for (unsigned j = 0; j < Bytes / 4; j++)
             words[j] = i ? 0xaabbccdd : 0x19ac0000u ^ j;
@@ -144,11 +161,20 @@ static int memory_limits_probe(void* loader, VkPhysicalDevice physical, VkDevice
         CHECK(words[j] == expected);
     }
     vkDestroyCommandPool(device, pool, NULL);
-    for (unsigned i = 0; i < 2; i++) {
-        vkUnmapMemory(device, memories[i]);
-        vkDestroyBuffer(device, buffers[i], NULL);
-        vkFreeMemory(device, memories[i], NULL);
-    }
+    vkDestroyBuffer(device, buffers[0], NULL);
+    // The other buffer remains bound. Reuse the first buffer's exact
+    // non-overlapping interval after native destruction.
+    VkBuffer replacement;
+    CHECK(vkCreateBuffer(device, &bi, NULL, &replacement) == VK_SUCCESS);
+    VkMemoryRequirements replacementReq;
+    vkGetBufferMemoryRequirements(device, replacement, &replacementReq);
+    CHECK(replacementReq.size <= bindOffsets[1] && (replacementReq.memoryTypeBits & (1u << type)));
+    CHECK(vkBindBufferMemory(device, replacement, shared, 0) == VK_SUCCESS);
+    vkDestroyBuffer(device, replacement, NULL);
+    vkDestroyBuffer(device, buffers[1], NULL);
+    vkUnmapMemory(device, shared);
+    vkFreeMemory(device, shared, NULL);
+    line("PASS: two non-overlapping buffers on one native allocation, batch bind and replacement range reuse");
     line("PASS: native GPU copy across four bounded staging chunks, nonaligned ranges and untouched guards");
     return 0;
 }

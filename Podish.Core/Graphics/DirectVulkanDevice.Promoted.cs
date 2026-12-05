@@ -466,6 +466,19 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         nint proc = images ? d.BindImage2 : d.BindBuffer2;
         if (proc == 0) return FeatureNotPresent;
+        // Reserve reverse-binding capacity for the complete validated
+        // batch before the driver can make any native binding live.
+        if (!images)
+        {
+            var counts = new Dictionary<ulong, int>((int)count);
+            for (int i = 0; i < count; i++)
+            {
+                ulong memoryToken = U64(input.Slice(i * stride, stride), 24);
+                counts[memoryToken] = counts.GetValueOrDefault(memoryToken) + 1;
+            }
+            foreach (var (memoryToken, additional) in counts)
+                ReserveBufferBindings(d.Allocations[memoryToken], additional);
+        }
         int rc;
         fixed (byte* p = native, g = group)
         {
@@ -493,13 +506,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             ulong token = U64(b, 16), memoryToken = U64(b, 24);
             if (images)
             {
-                d.Images[token].MemoryToken = memoryToken;
-                d.Allocations[memoryToken].ImageOnly = true;
+                CommitImageBinding(d.Images[token], token, d.Allocations[memoryToken], memoryToken);
             }
             else
             {
-                d.Buffers[token].MemoryToken = memoryToken;
-                d.Buffers[token].MemoryOffset = U64(b, 32);
+                CommitBufferBinding(d.Buffers[token], token, d.Allocations[memoryToken], memoryToken, U64(b, 32));
             }
         }
         return Success;

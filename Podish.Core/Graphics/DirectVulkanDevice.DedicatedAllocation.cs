@@ -63,8 +63,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             req = target.Requirements; handle = target.Handle; token = buffer;
         }
         if (size != req.Size || (req.TypeBits & (1u << (int)type)) == 0) return false;
-        foreach (var allocation in d.Allocations.Values)
-            if (allocation.DedicatedToken == token) return false;
+        if (d.DedicatedAllocations.ContainsKey(token)) return false;
         InitHeader(native, 1000127001);
         Put64(native, imageOnly ? 16 : 24, handle);
         return true;

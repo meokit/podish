@@ -254,8 +254,11 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
         CloseGraphics(device);
         CloseDescriptorLayouts(device);
         CloseImages(device);
-        foreach (var buffer in device.Buffers.Values)
+        foreach (var (token, buffer) in device.Buffers)
+        {
             ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
+            DetachBufferBinding(device, token, buffer);
+        }
         device.Buffers.Clear();
         CloseMemories(device);
         if (device.MemoryBudget.Objects != 0 || device.MemoryBudget.Bytes != 0)
@@ -524,6 +527,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
                     if (PendingBuffer(device, f[2]) || ReferencedByGraphics(device, f[2]) || ReferencedByDescriptors(device, f[2]) || !device.Buffers.Remove(f[2], out var buffer)) return InitializationFailed;
                     InvalidateBufferCommands(device, f[2]);
                     ((delegate* unmanaged<nint, ulong, void*, void>)device.DestroyBuffer)(device.Handle, buffer.Handle, null);
+                    DetachBufferBinding(device, f[2], buffer);
                     return Success;
                 case DirectVulkanOperation.GetBufferMemoryRequirements:
                     if (!device.Buffers.TryGetValue(f[2], out var resource)) return InitializationFailed;

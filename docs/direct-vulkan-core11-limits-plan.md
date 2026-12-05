@@ -245,3 +245,25 @@ allocation charges totaling 33,570,816 bytes. Only after actual native
 retirement/destruction did the same device log zero objects and zero
 bytes. The runner matches device identities and both counter states;
 it cannot pass merely because another device happened to retire.
+
+### Allocation ownership scaling
+
+The per-device dedicated resource index maps resource token to exact
+allocation identity, eliminating the prior scan of every allocation
+on a dedicated create. Each allocation owns a reverse buffer-binding
+set and optional exclusive image-binding token. Bind and BindMemory2
+reserve set capacity before the native call, commit only after native
+success, and validate overlaps only within that allocation. Explicit
+free checks the reverse ownership state without scanning all buffers
+or images. Native destruction removes the reverse binding; native
+batch failure still quarantines uncertain binding state until ordered
+device teardown. Teardown traverses the allocation dictionary once
+(.NET Core permits removal during enumeration), without allocating
+a snapshot or repeatedly scanning deleted entries.
+
+Pending-memory validation still scans only the fixed 16-entry deferred
+FIFO and bounded command resource snapshots, not live allocation
+cardinality. Retained native work and PGR1 are not released early.
+The actual limits probe now also uses two non-overlapping buffers on
+one native allocation, batch bind, GPU copy/readback, and replacement
+binding into the exact range released by native buffer destruction.

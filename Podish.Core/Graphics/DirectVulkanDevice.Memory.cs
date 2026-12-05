@@ -55,6 +55,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly uint Type = type, Flags = flags;
         internal readonly DirectVulkanMemoryBudget.DeviceAccount.Charge Charge = charge;
         internal Mapping? Map;
+        internal HashSet<ulong>? BoundBuffers;
+        internal ulong BoundImage;
+        internal bool HasBindings => BoundImage != 0 || BoundBuffers is { Count: > 0 };
         internal bool ImageOnly;
         internal bool Lazy => (Flags & LazyMemory) != 0;
         internal bool Coherent => (Flags & HostCoherent) != 0;
@@ -90,6 +93,9 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal DirectVulkanMemoryBudget.DeviceAccount MemoryBudget = null!;
         internal ReadOnlySpan<DirectVulkanPhysicalProfile.MemoryType> MemoryTypes => Profile.MemoryTypes;
         internal readonly Dictionary<ulong, Allocation> Allocations = [];
+        // Resource token -> exact dedicated allocation token. Avoid scanning
+        // all live memory whenever an ordinary resource is created.
+        internal readonly Dictionary<ulong, ulong> DedicatedAllocations = [];
         internal bool Lost, Pending;
     }
 
@@ -260,6 +266,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (handle == 0) return InitializationFailed;
             nativeAllocated = true;
             d.Allocations.Add(token, new Allocation(handle, size, type, properties.Flags, charge, dedicatedToken) { ImageOnly = imageOnly });
+            if (dedicatedToken != 0) d.DedicatedAllocations.Add(dedicatedToken, token);
             WriteToken(task, output, token);
             saved = true;
             return Success;
@@ -269,6 +276,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!saved)
             {
                 d.Allocations.Remove(token);
+                RemoveDedicatedAllocation(d, dedicatedToken, token);
                 if (nativeAllocated)
                     ((delegate* unmanaged<nint, ulong, void*, void>)d.FreeMemory)(d.Handle, handle, null);
                 charge.Dispose();
@@ -296,10 +304,15 @@ internal sealed unsafe partial class DirectVulkanDevice
         if ((requirements.TypeBits & (1u << (int)memory.Type)) == 0 ||
             (offset & (requirements.Alignment - 1)) != 0 || !Contains(memory.Size, offset, requirements.Size))
             return false;
-        foreach (var other in d.Buffers.Values)
-            if (other.MemoryToken == memoryToken &&
-                Overlap(offset, requirements.Size, other.MemoryOffset, other.Requirements.Size))
-                return false;
+        if (memory.BoundBuffers is { } bound)
+            foreach (ulong otherToken in bound)
+            {
+                // Evaluate only buffers sharing this allocation; other
+                // allocations and their bindings are irrelevant.
+                var other = d.Buffers[otherToken];
+                if (Overlap(offset, requirements.Size, other.MemoryOffset, other.Requirements.Size))
+                    return false;
+            }
         return true;
     }
 
@@ -307,13 +320,10 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (!ValidateBufferBinding(d, bufferToken, memoryToken, offset, out var buffer, out var memory))
             return InitializationFailed;
+        ReserveBufferBindings(memory, 1);
         int rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindMemory)
             (d.Handle, buffer.Handle, memory.Handle, offset);
-        if (rc == Success)
-        {
-            buffer.MemoryToken = memoryToken;
-            buffer.MemoryOffset = offset;
-        }
+        if (rc == Success) CommitBufferBinding(buffer, bufferToken, memory, memoryToken, offset);
         return rc;
     }
 
@@ -323,10 +333,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (token == 0) return Success;
         if (PendingMemory(d, token) || !d.Allocations.TryGetValue(token, out var memory)) return InitializationFailed;
         // Restrict explicit free to allocations with no still-bound buffer.
-        foreach (var buffer in d.Buffers.Values)
-            if (buffer.MemoryToken == token) return InitializationFailed;
-        foreach (var image in d.Images.Values)
-            if (image.MemoryToken == token) return InitializationFailed;
+        if (memory.HasBindings) return InitializationFailed;
         ReleaseAllocation(d, token, memory);
         return Success;
     }
@@ -342,6 +349,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private void ReleaseAllocation(Device d, ulong token, Allocation memory)
     {
         if (!d.Allocations.Remove(token)) return;
+        RemoveDedicatedAllocation(d, memory.DedicatedToken, token);
         try { ReleaseMap(d, memory); }
         finally
         {
@@ -352,13 +360,36 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private void CloseMemories(Device d)
     {
-        while (d.Allocations.Count != 0)
-        {
-            var enumerator = d.Allocations.GetEnumerator();
-            if (!enumerator.MoveNext()) break;
-            var pair = enumerator.Current;
+        // Dictionary.Remove preserves active enumerators on .NET Core.
+        // Traverse each entry once, remove before destruction, and avoid
+        // allocating a snapshot during teardown under memory pressure.
+        foreach (var pair in d.Allocations)
             ReleaseAllocation(d, pair.Key, pair.Value);
-        }
+    }
+
+    private static void RemoveDedicatedAllocation(Device d, ulong resource, ulong allocation)
+    {
+        if (resource != 0 && d.DedicatedAllocations.TryGetValue(resource, out ulong actual) && actual == allocation)
+            d.DedicatedAllocations.Remove(resource);
+    }
+
+    private static void ReserveBufferBindings(Allocation memory, int additional)
+    {
+        memory.BoundBuffers ??= [];
+        memory.BoundBuffers.EnsureCapacity(checked(memory.BoundBuffers.Count + additional));
+    }
+
+    private static void CommitBufferBinding(Buffer buffer, ulong token, Allocation memory, ulong memoryToken, ulong offset)
+    {
+        memory.BoundBuffers!.Add(token); // capacity reserved before the native bind
+        buffer.MemoryToken = memoryToken;
+        buffer.MemoryOffset = offset;
+    }
+
+    private static void DetachBufferBinding(Device d, ulong token, Buffer buffer)
+    {
+        if (buffer.MemoryToken != 0 && d.Allocations.TryGetValue(buffer.MemoryToken, out var memory))
+            memory.BoundBuffers?.Remove(token);
     }
 
     private int Map(Device d, FiberTask task, ulong token, ulong offset, ulong requested, uint flags, ulong output)

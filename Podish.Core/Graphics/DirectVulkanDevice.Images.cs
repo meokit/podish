@@ -183,7 +183,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 foreach (var command in d.Commands.Values)
                     foreach (var use in command.UsedImages)
                         if (use.Token == f[2]) command.State = CommandState.Invalid;
-                DestroyImage(d, removed);
+                DestroyImage(d, f[2], removed);
                 return Success;
             case DirectVulkanOperation.GetImageMemoryRequirements:
                 if (!d.Images.TryGetValue(f[2], out var image)) return InitializationFailed;
@@ -285,9 +285,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             !DedicatedBinding(memory, token, offset, image.Dedicated) ||
             (image.Requirements.TypeBits & (1u << (int)memory.Type)) == 0 || image.Requirements.Size > memory.Size)
             return false;
-        foreach (var other in d.Buffers.Values) if (other.MemoryToken == memoryToken) return false;
-        foreach (var other in d.Images.Values) if (other.MemoryToken == memoryToken) return false;
-        return true;
+        return !memory.HasBindings;
     }
 
     private static int BindImage(Device d, ulong token, ulong memoryToken, ulong offset)
@@ -295,17 +293,26 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!ValidateImageBinding(d, token, memoryToken, offset, out var image, out var memory))
             return InitializationFailed;
         int rc = ((delegate* unmanaged<nint, ulong, ulong, ulong, int>)d.BindImage)(d.Handle, image.Handle, memory.Handle, 0);
-        if (rc == Success) { image.MemoryToken = memoryToken; memory.ImageOnly = true; }
+        if (rc == Success) CommitImageBinding(image, token, memory, memoryToken);
         return rc;
     }
 
-    private void DestroyImage(Device d, Image image)
+    private static void CommitImageBinding(Image image, ulong token, Allocation memory, ulong memoryToken)
+    {
+        image.MemoryToken = memoryToken;
+        memory.BoundImage = token;
+        memory.ImageOnly = true;
+    }
+
+    private void DestroyImage(Device d, ulong token, Image image)
     {
         var imported = image.Imported;
         imported?.PendingAcquire?.CancelLocked();
         if (imported is { CopyPool: not 0 })
             ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyPool)(d.Handle, imported.CopyPool, null);
         ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyImage)(d.Handle, image.Handle, null);
+        if (image.MemoryToken != 0 && d.Allocations.TryGetValue(image.MemoryToken, out var memory) && memory.BoundImage == token)
+            memory.BoundImage = 0;
         if (imported != null)
         {
             ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyBuffer)(d.Handle, imported.Buffer, null);
@@ -320,7 +327,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private void CloseImages(Device d)
     {
-        foreach (var image in d.Images.Values) DestroyImage(d, image);
+        foreach (var (token, image) in d.Images) DestroyImage(d, token, image);
         d.Images.Clear();
     }
 
