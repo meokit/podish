@@ -12,6 +12,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const uint PresentLayout = 1000001002, NativeBufferType = 1000010000,
         ForeignHostMemory = 0x100, Version11 = Version10 | (1u << 12);
     private const int InvalidExternalHandle = -1000072003;
+    private const uint AllCommandsStage = 0x10000, MemoryWriteAccess = 0x10000;
     private static ReadOnlySpan<byte> AndroidNativeBufferName => "VK_ANDROID_native_buffer\0"u8;
     private static ReadOnlySpan<byte> ExternalMemoryHostName => "VK_EXT_external_memory_host\0"u8;
 
@@ -162,15 +163,14 @@ internal sealed unsafe partial class DirectVulkanDevice
         bool render = (usage & ColorAttachment) != 0;
         if (!NativeSwapchainUsage(d, usage, width, height) || render && U32(b, 52) != 0) return FormatNotSupported;
         uint linearUsage = render ? TransferSource | TransferDestination : usage;
-        Span<byte> anb = stackalloc byte[40], handle = stackalloc byte[48];
+        Span<byte> anb = stackalloc byte[render ? 56 : 40], handle = stackalloc byte[48];
         Read(task, U64(b, 8), anb);
         if (U32(anb, 0) != NativeBufferType || (U32(anb, 32) & 0x4000u) != 0) return InitializationFailed;
         if (render)
         {
-            Span<byte> modern = stackalloc byte[56]; Read(task, U64(b, 8), modern);
             // GPU texture consumption/render target only. Protected and
             // arbitrary producer flags are not in this profile.
-            if ((U64(modern, 40) & ~0x100UL) != 0 || (U64(modern, 48) & ~0x200UL) != 0)
+            if ((U64(anb, 40) & ~0x100UL) != 0 || (U64(anb, 48) & ~0x200UL) != 0)
                 return FeatureNotPresent;
         }
         // Android 13 stock CreateSwapchainKHR always appends this struct,
@@ -317,7 +317,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         var begin = new CommandBeginInfo { SType = 42 };
         rc = ((delegate* unmanaged<nint, CommandBeginInfo*, int>)d.BeginCommand)(c, &begin);
         if (rc != Success) return rc;
-        NativeCopyBarrier(d, c, optimal, ColorLayout, TransferSrcLayout, 0x10000, TransferStage, 0x10000, TransferReadAccess);
+        NativeCopyBarrier(d, c, optimal, ColorLayout, TransferSrcLayout, AllCommandsStage, TransferStage, MemoryWriteAccess, TransferReadAccess);
         NativeCopyBarrier(d, c, linear, Undefined, TransferDstLayout, TopStage, TransferStage, 0, TransferWriteAccess);
         Span<byte> region = stackalloc byte[68]; region.Clear();
         Put32(region, 0, 1); Put32(region, 12, 1); Put32(region, 28, 1); Put32(region, 40, 1);
@@ -443,7 +443,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         for (int i = 0; i < count; i++)
         {
             if (!d.SyncObjects[tokens[i]].Signaled) return InitializationFailed;
-            stages[i] = 0x10000; // ALL_COMMANDS
+            stages[i] = AllCommandsStage;
         }
         WriteCount(task, f[5], uint.MaxValue);
         int rc;
