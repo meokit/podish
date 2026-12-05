@@ -30,7 +30,7 @@ internal sealed class DirectVulkanMemoryBudget
         private readonly DirectVulkanMemoryBudget _owner;
         private readonly DirectVulkanPhysicalProfile _profile;
         private readonly ulong[] _heapBytes = new ulong[16];
-        private readonly uint _nativeObjectCap;
+        private readonly uint _nativeObjectCap, _internalObjectCap;
         internal ulong Bytes { get; private set; }
         internal uint Objects { get; private set; }
         internal uint GuestObjects { get; private set; }
@@ -38,7 +38,8 @@ internal sealed class DirectVulkanMemoryBudget
         internal DeviceAccount(DirectVulkanMemoryBudget owner, DirectVulkanPhysicalProfile profile)
         {
             _owner = owner; _profile = profile;
-            _nativeObjectCap = (uint)Math.Min(profile.NativeAllocationCount, (ulong)profile.AllocationCount + owner._internalAllocationCap);
+            _internalObjectCap = Math.Min(owner._internalAllocationCap, profile.NativeAllocationCount - profile.AllocationCount);
+            _nativeObjectCap = profile.AllocationCount + _internalObjectCap;
         }
 
         internal Result TryReserve(uint type, ulong size, Kind kind, out Charge charge)
@@ -51,7 +52,7 @@ internal sealed class DirectVulkanMemoryBudget
             int heap = (int)memoryType.HeapIndex;
             if (Objects >= _nativeObjectCap || _owner.Objects >= _owner._containerObjectCap ||
                 kind == Kind.Guest && GuestObjects >= _profile.AllocationCount ||
-                kind != Kind.Guest && Objects - GuestObjects >= _owner._internalAllocationCap)
+                kind != Kind.Guest && Objects - GuestObjects >= _internalObjectCap)
                 return Result.ObjectQuota;
             if (Bytes > _owner._deviceByteCap || size > _owner._deviceByteCap - Bytes ||
                 _owner.Bytes > _owner._containerByteCap || size > _owner._containerByteCap - _owner.Bytes ||

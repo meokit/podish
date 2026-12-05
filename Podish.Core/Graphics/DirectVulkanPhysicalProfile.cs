@@ -6,7 +6,7 @@ namespace Podish.Core.Graphics;
 // limits are not reservations and are independent of device/container quotas.
 internal sealed class DirectVulkanPhysicalProfile
 {
-    internal const uint ImageSideCap = 2048, ArrayLayerCap = 256, AllocationCountCap = 256,
+    internal const uint ImageSideCap = 2048, ArrayLayerCap = 256, AllocationCountCap = 512,
         PushBytesCap = 128, DescriptorSlotsCap = 1024, DescriptorSetsCap = 4, ColorAttachmentCap = 8;
     internal const ulong AllocationBytesCap = 32UL * 1024 * 1024, BufferBytesCap = 16UL * 1024 * 1024;
 
@@ -31,7 +31,11 @@ internal sealed class DirectVulkanPhysicalProfile
         _memory = memory.ToArray();
         _memoryTypes = types;
         NativeAllocationCount = U32(properties, 332);
-        AllocationCount = Clamp(332, AllocationCountCap);
+        // Preserve independent bridge-owned native backing headroom even
+        // if a future host's native allocation count is below our cap. The
+        // combined native allocation limit includes both kinds of objects.
+        uint reserved = Math.Min(DirectVulkanMemoryBudget.InternalAllocationCap, NativeAllocationCount - 1);
+        AllocationCount = Clamp(332, Math.Min(AllocationCountCap, NativeAllocationCount - reserved));
         ImageSide = Clamp(300, ImageSideCap);
         ArrayLayers = Clamp(312, ArrayLayerCap);
         PushBytes = Clamp(328, PushBytesCap);

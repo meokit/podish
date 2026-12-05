@@ -47,6 +47,9 @@ internal sealed unsafe partial class DirectVulkanDevice
     private ulong NativeBufferCapability(Session s, nint physical)
     {
         if (!NativeBufferMode(s)) return 0;
+        var profile = s.PhysicalProfiles[physical];
+        // A PGR1 native image owns two independent VkDeviceMemory objects.
+        if (profile.NativeAllocationCount - profile.AllocationCount < 2) return 0;
         s.NativeBufferCapabilities ??= [];
         if (s.NativeBufferCapabilities.TryGetValue(physical, out ulong known)) return known;
         ulong alignment = QueryNativeBufferCapability(s, physical);

@@ -33,7 +33,7 @@ public sealed class DirectVulkanPhysicalProfileTests
     {
         var profile = Profile();
         Assert.Equal(4096u, profile.NativeAllocationCount);
-        Assert.Equal(256u, profile.AllocationCount);
+        Assert.Equal(512u, profile.AllocationCount);
         Assert.Equal(2048u, profile.ImageSide);
         Assert.Equal(256u, profile.ArrayLayers);
         Assert.Equal(256u, profile.FramebufferLayers);
@@ -42,7 +42,7 @@ public sealed class DirectVulkanPhysicalProfileTests
         Assert.Equal(8u, profile.ColorAttachments);
         Assert.Equal(32UL * 1024 * 1024, profile.AllocationBytes);
         Assert.Equal(16UL * 1024 * 1024, profile.BufferBytes);
-        Assert.Equal(256u, Get(profile.GuestProperties, 332));
+        Assert.Equal(512u, Get(profile.GuestProperties, 332));
         Assert.Equal(4096u, Get(profile.NativeProperties, 332));
         Assert.Equal((uint)profile.BufferBytes, Get(profile.GuestProperties, 324));
         Assert.Equal((uint)(profile.BufferBytes / 4), Get(profile.GuestProperties, 316));
@@ -52,7 +52,7 @@ public sealed class DirectVulkanPhysicalProfileTests
     [Fact]
     public void LowerNativeLimitsAlsoConstrainCreationProfile()
     {
-        var profile = Profile(nativeCount: 12, allocationSize: 8UL * 1024 * 1024,
+        var profile = Profile(nativeCount: 28, allocationSize: 8UL * 1024 * 1024,
             nativeSide: 512, nativeLayers: 4, slots: 8);
         Assert.Equal(12u, profile.AllocationCount);
         Assert.Equal(512u, profile.ImageSide);

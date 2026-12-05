@@ -21,6 +21,7 @@ static int memory_limits_probe(void* loader, VkPhysicalDevice physical, VkDevice
     LOAD(vkBeginCommandBuffer);
     LOAD(vkEndCommandBuffer);
     LOAD(vkCmdCopyBuffer);
+    LOAD(vkCmdFillBuffer);
     LOAD(vkCmdPipelineBarrier);
     LOAD(vkQueueSubmit);
     LOAD(vkQueueWaitIdle);
@@ -33,8 +34,8 @@ static int memory_limits_probe(void* loader, VkPhysicalDevice physical, VkDevice
     while (type < mp.memoryTypeCount && (mp.memoryTypes[type].propertyFlags & coherent) != coherent)
         type++;
     CHECK(type < mp.memoryTypeCount);
-    CHECK(props.limits.maxMemoryAllocationCount == 256);
-    enum { Count = 256, Small = 16 * 1024, Chunk = 256 * 1024, MapBytes = 2 * Chunk + 4096 };
+    CHECK(props.limits.maxMemoryAllocationCount == 512);
+    enum { Count = 512, Small = 16 * 1024, Chunk = 256 * 1024, MapBytes = 2 * Chunk + 4096 };
     CHECK(mp.memoryHeaps[mp.memoryTypes[type].heapIndex].size == 64u * 1024u * 1024u);
     VkMemoryAllocateInfo ai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = Small, .memoryTypeIndex = type};
@@ -44,13 +45,67 @@ static int memory_limits_probe(void* loader, VkPhysicalDevice physical, VkDevice
         for (unsigned j = 0; j < i; j++)
             CHECK(small[j] != small[i]);
     }
-    for (unsigned i = 0; i < Count; i += 2)
+    for (unsigned i = 0; i < Count; i += 2) {
         vkFreeMemory(device, small[i], NULL);
-    for (unsigned i = 0; i < Count; i += 2)
+        small[i] = VK_NULL_HANDLE;
+    }
+    for (unsigned i = 0; i < Count; i += 2) {
         CHECK(vkAllocateMemory(device, &ai, NULL, &small[i]) == VK_SUCCESS && small[i]);
+        for (unsigned j = 0; j < Count; j++)
+            CHECK(j == i || small[j] != small[i]);
+    }
+
+    // Use real allocations at both ends and in the middle of the full live
+    // dictionary (including replaced handles). No extra VkDeviceMemory
+    // object is needed to record/submit or read back these buffers.
+    {
+        const unsigned indices[3] = {0, Count / 2, Count - 1};
+        VkBuffer used[3];
+        VkBufferCreateInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4096, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK(vkCreateBuffer(device, &bi, NULL, &used[i]) == VK_SUCCESS);
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(device, used[i], &req);
+            CHECK(req.size <= Small && (req.memoryTypeBits & (1u << type)));
+            CHECK(vkBindBufferMemory(device, used[i], small[indices[i]], 0) == VK_SUCCESS);
+        }
+        VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
+        VkCommandPool pool;
+        CHECK(vkCreateCommandPool(device, &pi, NULL, &pool) == VK_SUCCESS);
+        VkCommandBufferAllocateInfo ca = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+        VkCommandBuffer cmd;
+        CHECK(vkAllocateCommandBuffers(device, &ca, &cmd) == VK_SUCCESS);
+        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+        for (unsigned i = 0; i < 3; i++)
+            vkCmdFillBuffer(cmd, used[i], 0, 4096, 0x12345600u + i);
+        VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL,
+                             0, NULL);
+        CHECK(vkEndCommandBuffer(cmd) == VK_SUCCESS);
+        VkSubmitInfo submit = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        CHECK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+        CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        for (unsigned i = 0; i < 3; i++) {
+            void* map;
+            CHECK(vkMapMemory(device, small[indices[i]], 0, 4096, 0, &map) == VK_SUCCESS && map);
+            for (unsigned j = 0; j < 1024; j++)
+                CHECK(((const uint32_t*)map)[j] == 0x12345600u + i);
+            vkUnmapMemory(device, small[indices[i]]);
+        }
+        vkDestroyCommandPool(device, pool, NULL);
+        for (unsigned i = 0; i < 3; i++)
+            vkDestroyBuffer(device, used[i], NULL);
+        line("PASS: actual full allocation count, bound first/mid/last native GPU fills and readback");
+    }
     for (unsigned i = 0; i < Count; i++)
         vkFreeMemory(device, small[i], NULL);
-    line("PASS: 256 actual native small allocations (4 MiB), free/reallocate half, release all");
+    line("PASS: 512 actual native small allocations (8 MiB), free/reallocate half, release all");
 
     // One actual maximum-sized allocation; only bounded head/tail windows
     // are mapped, no allocation or CPU snapshot larger than existing limits.

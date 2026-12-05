@@ -46,9 +46,9 @@ public sealed class DirectVulkanMemoryBudgetTests
         var second = budget.CreateDevice(DirectVulkanPhysicalProfileTests.Profile());
         Assert.Equal(Result.Success, second.TryReserve(0, 1, Kind.Guest, out var secondGuest));
         Assert.Equal(Result.ObjectQuota, second.TryReserve(0, 1, Kind.Guest, out _));
-        optimal.Dispose(); import.Dispose();
+        optimal.Dispose(); import.Dispose(); guest.Dispose();
         Assert.Equal(Result.Success, account.TryReserve(0, 1, Kind.Guest, out var recovered));
-        recovered.Dispose(); guest.Dispose(); secondGuest.Dispose();
+        recovered.Dispose(); secondGuest.Dispose();
         Assert.Equal(0u, budget.Objects);
     }
 
@@ -56,9 +56,10 @@ public sealed class DirectVulkanMemoryBudgetTests
     public void GuestCardinalityAndInternalQuotaAreIndependent()
     {
         var budget = new DirectVulkanMemoryBudget(internalAllocationCap: 2);
-        var account = budget.CreateDevice(DirectVulkanPhysicalProfileTests.Profile());
+        var profile = DirectVulkanPhysicalProfileTests.Profile();
+        var account = budget.CreateDevice(profile);
         var guest = new List<DirectVulkanMemoryBudget.DeviceAccount.Charge>();
-        for (int i = 0; i < 256; i++)
+        for (int i = 0; i < profile.AllocationCount; i++)
         {
             Assert.Equal(Result.Success, account.TryReserve(0, 16 * 1024, Kind.Guest, out var charge));
             guest.Add(charge);
@@ -67,11 +68,49 @@ public sealed class DirectVulkanMemoryBudgetTests
         Assert.Equal(Result.Success, account.TryReserve(0, 4096, Kind.ImportedBacking, out var import));
         Assert.Equal(Result.Success, account.TryReserve(0, 4096, Kind.OptimalBacking, out var optimal));
         Assert.Equal(Result.ObjectQuota, account.TryReserve(0, 1, Kind.OptimalBacking, out _));
-        Assert.Equal(258u, account.Objects);
-        Assert.Equal(256u, account.GuestObjects);
+        Assert.Equal(profile.AllocationCount + 2, account.Objects);
+        Assert.Equal(profile.AllocationCount, account.GuestObjects);
         foreach (var allocation in guest) allocation.Dispose();
         import.Dispose(); optimal.Dispose();
         Assert.Equal(0u, account.Objects);
+        Assert.Equal(0UL, budget.Bytes);
+    }
+
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(3u)]
+    [InlineData(40u)]
+    [InlineData(4096u)]
+    public void BackingReservationsCannotPreemptAdvertisedGuestCount(uint nativeCount)
+    {
+        var profile = DirectVulkanPhysicalProfileTests.Profile(nativeCount: nativeCount);
+        var budget = new DirectVulkanMemoryBudget();
+        var account = budget.CreateDevice(profile);
+        uint backingCount = Math.Min(DirectVulkanMemoryBudget.InternalAllocationCap, nativeCount - profile.AllocationCount);
+        var backing = new List<DirectVulkanMemoryBudget.DeviceAccount.Charge>();
+        var guest = new List<DirectVulkanMemoryBudget.DeviceAccount.Charge>();
+        for (uint i = 0; i < backingCount; i++)
+        {
+            Assert.Equal(Result.Success, account.TryReserve(0, 4096, Kind.ImportedBacking, out var charge));
+            backing.Add(charge);
+        }
+        Assert.Equal(Result.ObjectQuota, account.TryReserve(0, 4096, Kind.OptimalBacking, out _));
+        for (uint i = 0; i < profile.AllocationCount; i++)
+        {
+            Assert.Equal(Result.Success, account.TryReserve(0, 4096, Kind.Guest, out var charge));
+            guest.Add(charge);
+        }
+        Assert.Equal(profile.AllocationCount, account.GuestObjects);
+        Assert.True(account.Objects <= nativeCount);
+        Assert.Equal(Result.ObjectQuota, account.TryReserve(0, 4096, Kind.Guest, out _));
+        // Object and byte quotas permit a further separate device while this
+        // one holds its own complete advertised count and backing allowance.
+        var second = budget.CreateDevice(DirectVulkanPhysicalProfileTests.Profile());
+        Assert.Equal(Result.Success, second.TryReserve(0, 4096, Kind.Guest, out var other));
+        other.Dispose();
+        foreach (var charge in backing) charge.Dispose();
+        foreach (var charge in guest) charge.Dispose();
+        Assert.Equal(0u, budget.Objects);
         Assert.Equal(0UL, budget.Bytes);
     }
 }

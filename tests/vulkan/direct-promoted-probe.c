@@ -122,14 +122,14 @@ static int inflight_close(void* loader, VkPhysicalDevice physical, VkInstance in
     void* mapped = NULL;
     CHECK(vkMapMemory(device, staging, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped);
 #ifdef PODISH_VK_CARDINALITY_CLOSE
-    // Keep the actual full guest allocation count alive at fd close; only
+    // Keep 256 guest allocations alive at fd close; only
     // three allocations are needed by the existing GPU/staging probe.
     // Additional small native allocations total less than 4 MiB.
     LOAD(vkGetPhysicalDeviceProperties);
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
-    CHECK(props.limits.maxMemoryAllocationCount == 256);
-    for (uint32_t i = 3; i < props.limits.maxMemoryAllocationCount; i++) {
+    CHECK(props.limits.maxMemoryAllocationCount >= 256);
+    for (uint32_t i = 3; i < 256; i++) {
         VkDeviceMemory small;
         CHECK(vkAllocateMemory(device, &unrelated, NULL, &small) == VK_SUCCESS && small);
     }

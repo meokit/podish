@@ -719,3 +719,33 @@ color pixel (two 32×32 attachments × 256 layers). The numerical
 ordinary image-array and framebuffer layer limits now reach 256;
 this does not establish broader layered-MSAA or shader-stage
 semantics, nor overall core 1.1 support.
+
+### Native allocation cardinality with independent backing headroom
+
+A native allocation count includes both guest allocations and the
+bridge's own Vulkan backing allocations. The physical profile reserves
+up to sixteen native slots (at least one guest slot remains on a
+synthetically small host count); its advertised guest count is
+clamped to the remaining native headroom. The ledger independently
+bounds guest and backing counts and their combined native count.
+A host with fewer than two backing slots cannot advertise the
+native-buffer import path, which needs two native allocations. None
+of these changes modify the PGR1 layout, epoch or byte budget.
+
+KosmicKrisp driver ID 28 (Mesa 26.2.7, Apple M5 Max, Vulkan 1.4.354)
+again reports 4096 native device allocation slots. The 512-slot
+step leaves the 1024-object container quota and 64/256 MiB byte
+budgets unchanged. A fresh device can reserve all 512 guest slots
+and sixteen backing slots within that independent quota.
+
+The opt-in limits fixture allocates all 512 separate 16 KiB native
+allocations (8 MiB), releases and reallocates half with distinct live
+handles, then while all 512 are live binds three native buffers to
+the first, middle and last allocations (including replacements).
+Three actual GPU fills, synchronization and mapping verify 3072
+distinct output words, and all buffers/allocations are destroyed.
+Token and stock SMP loader pass. Pure ledger tests fill backing
+reservations before the entire advertised guest count, including
+synthetic lower native counts; separate-device and byte quotas
+remain enforced. The existing in-flight close fixture remains
+bounded at 256 live allocations, independent of the advertised cap.
