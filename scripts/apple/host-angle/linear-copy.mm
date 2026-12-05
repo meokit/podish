@@ -1,0 +1,196 @@
+// Trusted native Host GL ABI. This file is built into ANGLE's libGLESv2,
+// never into a guest library. Use ANGLE's current draw surface and existing
+// Metal queue without creating a second GL context or modifying GL state.
+#import <Metal/Metal.h>
+
+#include <unistd.h>
+
+#include "common/apple/ObjCPtr.h"
+#include "libANGLE/Config.h"
+#include "libANGLE/Surface.h"
+#include "libANGLE/renderer/metal/ContextMtl.h"
+#include "libANGLE/renderer/metal/DisplayMtl.h"
+#include "libANGLE/renderer/metal/SurfaceMtl.h"
+#include "libGLESv2/global_state.h"
+
+namespace
+{
+struct Pipeline
+{
+    angle::ObjCPtr<id<MTLComputePipelineState>> state;
+    angle::ObjCPtr<id<MTLDevice>> device;
+};
+
+struct Import
+{
+    angle::ObjCPtr<id<MTLBuffer>> buffer;
+    std::shared_ptr<Pipeline> pipeline;
+    bool uncertain = false;
+};
+
+// ANGLE's offscreen framebuffer is bottom-first; the shared scanout is
+// top-first, XRGB8888 (little-endian BGRA). One GPU pass performs both
+// transforms and writes directly into the imported pages.
+static const char kSource[] = R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void present_copy(texture2d<float, access::read> source [[texture(0)]],
+                         device uint *target [[buffer(0)]],
+                         constant uint &pitch [[buffer(1)]],
+                         uint2 pos [[thread_position_in_grid]]) {
+    uint width = source.get_width(), height = source.get_height();
+    if (pos.x >= width || pos.y >= height) return;
+    float3 rgb = source.read(uint2(pos.x, height - 1 - pos.y)).rgb;
+    uint3 b = uint3(round(clamp(rgb, 0.0f, 1.0f) * 255.0f));
+    target[pos.y * pitch + pos.x] = 0xff000000u | (b.r << 16) | (b.g << 8) | b.b;
+}
+)";
+
+std::mutex pipelineMutex;
+std::shared_ptr<Pipeline> cachedPipeline;
+
+std::shared_ptr<Pipeline> getPipeline(id<MTLDevice> device)
+{
+    std::lock_guard<std::mutex> lock(pipelineMutex);
+    auto pipeline = cachedPipeline;
+    if (pipeline && pipeline->device.get() == device)
+        return pipeline;
+    auto library = angle::adoptObjCPtr([device newLibraryWithSource:[NSString stringWithUTF8String:kSource] options:nil error:nullptr]);
+    if (!library)
+        return nullptr;
+    auto fn = angle::adoptObjCPtr([library.get() newFunctionWithName:@"present_copy"]);
+    if (!fn)
+        return nullptr;
+    auto state = angle::adoptObjCPtr([device newComputePipelineStateWithFunction:fn.get() error:nullptr]);
+    if (!state)
+        return nullptr;
+    pipeline = std::make_shared<Pipeline>();
+    pipeline->device = device;
+    pipeline->state = std::move(state);
+    cachedPipeline = pipeline;
+    return pipeline;
+}
+
+gl::Context *currentMetal()
+{
+    auto *context = egl::GetCurrentThread()->getContext();
+    if (!context || context->isContextLost() ||
+        context->getDisplay()->getAttributeMap().get(EGL_PLATFORM_ANGLE_TYPE_ANGLE, 0) !=
+            EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE)
+        return nullptr;
+    return context;
+}
+}  // namespace
+
+#define PODISH_EXPORT extern "C" __attribute__((visibility("default")))
+
+PODISH_EXPORT uint64_t podish_angle_linear_alignment(void *nativeDisplay)
+{
+    // Called only with the initialized, host-owned EGLDisplay.
+    auto *display = static_cast<egl::Display *>(nativeDisplay);
+    if (!display ||
+        display->getAttributeMap().get(EGL_PLATFORM_ANGLE_TYPE_ANGLE, 0) !=
+            EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE ||
+        !rx::mtl::GetImpl(display)->getMetalDevice().hasUnifiedMemory)
+        return 0;
+    return static_cast<uint64_t>(getpagesize());
+}
+
+PODISH_EXPORT void podish_angle_reset_linear_cache()
+{
+    std::lock_guard<std::mutex> lock(pipelineMutex);
+    cachedPipeline.reset();
+}
+
+PODISH_EXPORT void *podish_angle_import_draw_linear(void *pointer, uint64_t size)
+{
+    @autoreleasepool
+    {
+        auto *context = currentMetal();
+        if (!context || !pointer || !size || size > (32u << 20) ||
+            (reinterpret_cast<uintptr_t>(pointer) % getpagesize()) || (size % getpagesize()))
+            return nullptr;
+        auto device = rx::mtl::GetImpl(context)->getDisplay()->getMetalDevice();
+        // Shared coherent memory is an actual requirement, not a fallback.
+        if (!device.hasUnifiedMemory)
+            return nullptr;
+        auto buffer = angle::adoptObjCPtr([device newBufferWithBytesNoCopy:pointer
+                                                                  length:size
+                                                                 options:MTLResourceStorageModeShared
+                                                             deallocator:nil]);
+        if (!buffer || buffer.get().contents != pointer)
+            return nullptr;
+        auto pipeline = getPipeline(device);
+        if (!pipeline)
+            return nullptr;
+        return new Import{std::move(buffer), std::move(pipeline)};
+    }
+}
+
+PODISH_EXPORT int podish_angle_destroy_draw_linear(void *opaque)
+{
+    auto *import = static_cast<Import *>(opaque);
+    if (!import || import->uncertain)
+        return -1;
+    delete import;
+    return 0;
+}
+
+PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, uint32_t height,
+                                                uint32_t pitch, uint32_t *format)
+{
+    @autoreleasepool
+    {
+        auto *import = static_cast<Import *>(opaque);
+        auto *context = currentMetal();
+        if (!import || import->uncertain || !context || !format || !width || !height ||
+            pitch % 4 || uint64_t(pitch) < uint64_t(width) * 4 ||
+            uint64_t(pitch) * height > import->buffer.get().length)
+            return -1;
+        auto *surface = context->getCurrentDrawSurface();
+        if (!surface || surface->getType() != EGL_PBUFFER_BIT || surface->getConfig()->samples != 0)
+            return -1;
+        auto *metal = rx::mtl::GetImpl(context);
+        auto *display = metal->getDisplay();
+        if (import->pipeline->device.get() != display->getMetalDevice())
+            return -1;
+        auto *surfaceMtl = static_cast<rx::SurfaceMtl *>(surface->getImplementation());
+        auto source = surfaceMtl->getColorTexture();
+        if (!source || source->widthAt0() != width || source->heightAt0() != height ||
+            source->samples() != 1)
+            return -1;
+        auto texture = source->get();
+        if (texture.pixelFormat != MTLPixelFormatRGBA8Unorm &&
+            texture.pixelFormat != MTLPixelFormatBGRA8Unorm)
+            return -1;
+        // End and commit ANGLE's current command buffer. Submit the compute
+        // pass to the SAME Metal queue, then wait for actual command-buffer
+        // completion before permitting host publication or another GL call.
+        metal->flushCommandBuffer(rx::mtl::NoWait);
+        id<MTLCommandBuffer> command = [display->cmdQueue().get() commandBuffer];
+        if (!command)
+            return -1;
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        if (!encoder)
+            return -1;
+        [encoder setComputePipelineState:import->pipeline->state.get()];
+        [encoder setTexture:texture atIndex:0];
+        [encoder setBuffer:import->buffer.get() offset:0 atIndex:0];
+        uint32_t words = pitch / 4;
+        [encoder setBytes:&words length:sizeof(words) atIndex:1];
+        [encoder dispatchThreads:MTLSizeMake(width, height, 1)
+           threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [encoder endEncoding];
+        import->uncertain = true;
+        [command commit];
+        [command waitUntilCompleted];
+        MTLCommandBufferStatus status = command.status;
+        import->uncertain = status != MTLCommandBufferStatusCompleted &&
+                            status != MTLCommandBufferStatusError;
+        if (status != MTLCommandBufferStatusCompleted ||
+            metal->finishCommandBuffer() != angle::Result::Continue)
+            return -1;
+        *format = 0x34325258;
+        return 0;
+    }
+}

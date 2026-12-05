@@ -2,7 +2,8 @@
 # Real guest Wayland loader and GPU compositor, independent shared backing.
 set -euo pipefail
 if [[ $# != 5 ]]; then
-    echo "Usage: $0 CLI_DLL I386_GLIBC_ROOTFS ZINK_FRAMEWORK VULKAN_DRIVER COMPOSITOR_FRAMEWORK" >&2
+    echo "Usage: $0 CLI_DLL I386_GLIBC_ROOTFS ZINK_FRAMEWORK VULKAN_DRIVER COMPOSITOR_FRAMEWORK
+       $0 CLI_DLL I386_GLIBC_ROOTFS ANGLE_DIR - COMPOSITOR_FRAMEWORK" >&2
     exit 2
 fi
 cli=$1; root=$2; zink=$3; driver=$4; compositor=$5
@@ -19,13 +20,19 @@ cc=("${ZIG:-zig}" cc -target x86-linux-gnu.2.11 -O2 -Wall -Wextra -Werror)
 "${cc[@]}" -I"$repo/graphics/guest/include" -I"$root/usr/include" "$here/direct-wayland.c" \
     -L"$glue" -L"$root/usr/lib/i386-linux-gnu" -lEGL -lGLESv2 -lwayland-client -lwayland-egl -pthread \
     -o "$root/podish-direct-wayland-probe"
-export PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" PODISH_HOST_ZINK_VULKAN_LIBRARY="$driver"
+if [[ $driver == - ]]; then
+    export PODISH_HOST_GL_BACKEND=angle PODISH_ANGLE_DIR="$zink"
+    expected=ANGLE
+else
+    export PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" PODISH_HOST_ZINK_VULKAN_LIBRARY="$driver"
+    expected=zink
+fi
 export PODISH_GLES_GUEST_DIR="$glue" PODISH_SHARED_GPU=1
 unset PODISH_DIRECT_VULKAN_LIBRARY
 run=("${DOTNET:-dotnet}" "$cli" run --rm --network private --gles --wayland-server
       --compositor "$compositor" --log-level debug --rootfs "$root")
 "${run[@]}" --wayland-desktop-size 160x160 --log-file "$logs/probe-engine.log" \
-    -e PODISH_EXPECT_RENDERER=zink -- /podish-direct-wayland-probe >"$logs/probe.log" 2>&1
+    -e PODISH_EXPECT_RENDERER="$expected" -e PODISH_TEST_GLES_VERSION="${PODISH_GLES_VERSION:-2}" -- /podish-direct-wayland-probe >"$logs/probe.log" 2>&1
 grep 'PASS: real Wayland GLES window' "$logs/probe.log"
 python3 - "$logs/probe-engine.log" <<'PY'
 import re, sys
@@ -44,7 +51,7 @@ PY
 if [[ ${PODISH_GLES_EPOCH_TESTS:-0} == 1 ]]; then
     for mode in wait cancel; do
         "${run[@]}" --wayland-desktop-size 160x160 --log-file "$logs/epoch-$mode-engine.log" \
-            -e PODISH_EXPECT_RENDERER=zink -e PODISH_TEST_GPU_EPOCH="$mode" -- /podish-direct-wayland-probe \
+            -e PODISH_EXPECT_RENDERER="$expected" -e PODISH_TEST_GPU_EPOCH="$mode" -- /podish-direct-wayland-probe \
             >"$logs/epoch-$mode.log" 2>&1
         grep "PASS: shared GPU epoch $mode" "$logs/epoch-$mode.log"
         python3 - "$logs/epoch-$mode-engine.log" "$mode" <<'PY'

@@ -33,7 +33,7 @@ internal static class ContainerGraphics
             if (gles || (kmsDrm && !useGuestKmsLibraries))
                 MountGuestLibraries(syscalls, guest, gles,
                     !useGuestKmsLibraries && (kmsDrm || compositorTextures != null),
-                    selection?.IsZink == true ||
+                    selection?.IsZink == true || linearWayland ||
                     Environment.GetEnvironmentVariable("PODISH_GENERATED_GLES") == "1");
 
             var device = gles ? new AngleDevice(selection!, framebuffer, kmsWindow, logger, compositorTextures, linearWayland: linearWayland) : null;

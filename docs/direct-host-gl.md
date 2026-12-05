@@ -256,7 +256,7 @@ Debian i386 glibc root filesystem with `libwayland-client0`,
 `libwayland-cursor0` for the optional unmodified app smoke.
 
 ```sh
-python3 tests/gles/host-zink-linear.py "$zink" "$kosmickrisp"
+python3 tests/gles/host-gl-linear.py "$zink" "$kosmickrisp"
 PODISH_GLES_WESTON=1 tests/gles/run-direct-wayland.sh     "$cli" "$i386_root" "$zink" "$kosmickrisp" "$compositor"
 ```
 
@@ -374,3 +374,101 @@ Native ANGLE shared linear Wayland, Native AArch64 GLES, Android
 EGL/gralloc/HWC presentation and iOS remain unverified. The native
 Apple desktop app's Vulkan compositor profile still disables guest GL;
 the verified window route here is CLI Wayland, not that app package.
+
+## Slice 3: native ANGLE/Metal joins the same linear presentation path
+
+The macOS ANGLE source variant now provides the same four trusted
+native operations as Zink: alignment query, import, copy and retire.
+It uses the current EGL **draw** pbuffer even when the EGL read surface
+or guest's bound GL framebuffer differs. It does not call guest GL
+functions, create internal guest-visible GL objects, consume a pending
+GL error, use a separate GL context/device/queue, or read frame pixels
+on the CPU.
+
+Why a small native ANGLE extension rather than a GL blit through the
+guest context: the stock macOS framework's Metal device and texture
+client-buffer extensions can import a buffer-backed Metal texture.
+An actual native probe rendered into that texture using GL blit, but
+the result was bottom-first and the ES2 ANGLE blit extension disallows
+flips. A GL blit workaround would also need internal FBO/texture names
+and guest GL state management. The native extension accesses the
+existing offscreen draw texture instead and changes no GL bindings.
+
+- `scripts/apple/host-angle/linear-copy.mm` uses the **initialized
+  ANGLE Metal device** (unified memory required). It imports the
+  retained typed backing via `newBufferWithBytesNoCopy`, checks
+  page alignment, exact pointer aliasing and size, and caches one
+  Metal buffer per slot. One compute pipeline is shared across slots
+  and resize; the pipeline cache is reset at native display teardown.
+- The operation ends/submits ANGLE's current batch and submits one
+  compute pass on the **same existing Metal command queue**. It writes
+  XRGB8888 with top-first orientation directly into the imported
+  pages, accepting the actual RGBA8/BGRA8 draw texture and pitch.
+  No intermediate image is allocated. The copy is synchronous and
+  checks actual Metal command completion and ANGLE completion errors.
+  Unknown retirement quarantines the import, backing and write epoch.
+- `HostGlLibrary` binds these private exports from the selected backend;
+  `AngleDevice.LinearWayland.cs`, slot imports, virtual sync-files,
+  mandatory writer/reader epochs, Wayland platform glue, and Vulkan
+  compositor are unchanged. The generated guest library/ABI is
+  identical for both backends. There is no new transport. The raw
+  CPU-frame ioctl is rejected for a linear Wayland surface.
+- An explicit independent Vulkan compositor with `--gles` requires
+  a capable native GL backend. Unmodified ANGLE still supports its
+  previous headless and ordinary ANGLE/KMS profile, but is rejected
+  for the shared linear route rather than silently reading CPU pixels.
+  ANGLE WebGPU in Wasm is unaffected and requires no native Vulkan
+  or macOS extension.
+
+### Reproduce
+
+Use a dedicated, writable, dependency-synced standalone ANGLE checkout
+at `3a08fe158c95b95504fc913b3f499951adf1f92a` (same upstream revision
+as the browser source variant, without its unrelated WebGPU patches).
+The builder applies the small GN integration patch and copies the
+native operation into libGLESv2. It enables ANGLE Metal only and uses
+upstream's runtime internal-shader compilation path so the optional
+Xcode Metal compiler component is not required. Existing GN/Chromium
+dependencies, Xcode and ninja are prerequisites. This is a macOS
+arm64 CLI build, not yet an XCFramework/iOS package.
+
+```sh
+scripts/apple/prepare-host-angle-linear.sh "$angle_checkout"
+angle="$angle_checkout/out/podish-metal"
+python3 tests/gles/host-gl-linear.py --angle "$angle"
+PODISH_GLES_VERSION=3 PODISH_GLES_EPOCH_TESTS=1 PODISH_GLES_WESTON=1 \
+  tests/gles/run-direct-wayland.sh "$cli" "$i386_root" "$angle" - "$compositor"
+```
+
+The same runner accepts `"$zink" "$kosmickrisp"` in place of
+`"$angle" -` for Host Zink GLES2; both use the exact same generated
+guest binary and compositor. `PODISH_GLES_VERSION=3` additionally
+checks the negotiated ES3 version and actual vertex-array API.
+
+### Acceptance (Apple M5 Max)
+
+| Gate | Result |
+|---|---|
+| Native ANGLE source build | PASS from a clean pinned source (only this native patch); repeated build script succeeds |
+| Shared native color probe | PASS ANGLE and Zink: real imported pages, two color patterns, row order, alignment/stride rejection, different bound FBO and EGL read surface, pending GL error preserved |
+| Native ANGLE GLES2 Wayland | PASS: 8 frames including resize, 6 persistent imports retired, both actual epoch wait/cancel tests |
+| Native ANGLE GLES3 Wayland | PASS: negotiated ES3/VAO calls, 8 GPU transfers/compositions, 6 imports retired |
+| Stock Weston GLES2 (ANGLE) | PASS: 1178 transfers/compositions in bounded 3s run, 3 imports retired (repeat: 1186) |
+| Stock Weston GLES2 (Zink regression, same runner/compositor) | PASS: 1144 transfers/compositions in bounded 3s run, 3 imports retired; 8-frame probe and both epoch tests also pass |
+| Native ANGLE headless regression | PASS generated ES3 on patched and stock ANGLE, legacy GLES control on stock ANGLE |
+| Unpatched ANGLE + explicit Vulkan compositor | PASS explicit startup rejection without shader/copy extension, no CPU fallback |
+| WebGPU browser | PASS published AArch64 generated GLES3 probe on real Chrome, 540x320 center red and corner (32,64,128), reused baseline Wasm native archive |
+| Core epoch / generator tests, native managed API build | PASS 4/4, 9/9 and build |
+
+The Weston counts are work submitted/composited within a bounded
+smoke, not display FPS or a statistically sound performance ranking.
+The original ANGLE texture-import route failed to present on this
+fixture; this is the first verified Native ANGLE shared backing route.
+Native AArch64 GLES frame/argument handling and Android native-window/
+gralloc/HWC integration remain the next common-path milestone. The
+Apple desktop app packaging/selection, iOS and non-Apple native
+backends are not claimed here.
+
+Logs: `/tmp/host-angle-shared-wayland{,-final,-frame-reject}/`,
+`/tmp/host-zink-shared-wayland-{regression,frame-reject}/`,
+`/tmp/host-angle-linear-*.log`.

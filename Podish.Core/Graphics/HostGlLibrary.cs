@@ -13,6 +13,7 @@ internal sealed unsafe class HostGlLibrary
     private readonly nint _gles;
     private readonly nint _vulkan;
     private readonly delegate* unmanaged[Cdecl]<void> _shutdownZink;
+    private readonly delegate* unmanaged[Cdecl]<void> _resetLinearCache;
     private readonly delegate* unmanaged[Cdecl]<byte*, nint> _getProc;
     internal bool IsZink => _selection.IsZink;
 
@@ -166,22 +167,11 @@ internal sealed unsafe class HostGlLibrary
                 if (!NativeLibrary.TryGetExport(_vulkan, "vkGetInstanceProcAddr", out var resolver))
                     resolver = NativeLibrary.GetExport(_vulkan, "vk_icdGetInstanceProcAddr");
                 _egl = NativeLibrary.Load(directory);
-                if (NativeLibrary.TryGetExport(_egl, "podish_zink_import_draw_linear", out var importDraw) &&
-                    NativeLibrary.TryGetExport(_egl, "podish_zink_destroy_draw_linear", out var destroyDraw) &&
-                    NativeLibrary.TryGetExport(_egl, "podish_zink_copy_draw_linear", out var copyDraw) &&
-                    NativeLibrary.TryGetExport(_egl, "podish_zink_linear_alignment", out var alignment))
-                {
-                    _importDrawLinear = (delegate* unmanaged[Cdecl]<nint, ulong, nint>)importDraw;
-                    _destroyDrawLinear = (delegate* unmanaged[Cdecl]<nint, int>)destroyDraw;
-                    _copyDrawLinear = (delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int>)copyDraw;
-                }
                 _shutdownZink = (delegate* unmanaged[Cdecl]<void>)Egl("podish_zink_shutdown_direct");
                 var initializeDirect = (delegate* unmanaged[Cdecl]<nint, nint>)Egl("podish_zink_initialize_direct");
                 Display = initializeDirect(resolver);
                 if (Display == 0)
                     throw new InvalidOperationException("Direct Host Zink could not acquire an EGL display (driver unavailable or display lease already active).");
-                if (_copyDrawLinear != null)
-                    LinearCopyAlignment = ((delegate* unmanaged[Cdecl]<ulong>)Egl("podish_zink_linear_alignment"))();
             }
             else
             {
@@ -255,6 +245,24 @@ internal sealed unsafe class HostGlLibrary
             }
             else if (!BindGlesApi())
                 throw new InvalidOperationException($"Host Zink EGL could not bind GLES (0x{GetError():X}).");
+            // Native backends implement only trusted GPU transfer operations.
+            // The backing identity, ownership and presentation are shared C#.
+            string prefix = zink ? "podish_zink_" : "podish_angle_";
+            nint native = zink ? _egl : _gles;
+            if ((zink || UsesMetal) &&
+                NativeLibrary.TryGetExport(native, prefix + "import_draw_linear", out var importDraw) &&
+                NativeLibrary.TryGetExport(native, prefix + "destroy_draw_linear", out var destroyDraw) &&
+                NativeLibrary.TryGetExport(native, prefix + "copy_draw_linear", out var copyDraw) &&
+                NativeLibrary.TryGetExport(native, prefix + "linear_alignment", out var alignment))
+            {
+                _importDrawLinear = (delegate* unmanaged[Cdecl]<nint, ulong, nint>)importDraw;
+                _destroyDrawLinear = (delegate* unmanaged[Cdecl]<nint, int>)destroyDraw;
+                _copyDrawLinear = (delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int>)copyDraw;
+                if (!zink && NativeLibrary.TryGetExport(native, prefix + "reset_linear_cache", out var reset))
+                    _resetLinearCache = (delegate* unmanaged[Cdecl]<void>)reset;
+                LinearCopyAlignment = zink ? ((delegate* unmanaged[Cdecl]<ulong>)alignment)()
+                    : ((delegate* unmanaged[Cdecl]<nint, ulong>)alignment)(Display);
+            }
             if (Array.IndexOf(Gl, (nint)0, 0, AngleDevice.GlEs3First - AngleDevice.GlFirst) >= 0)
                 throw new InvalidOperationException("Host GL lacks required GLES2 entry points.");
 
@@ -323,7 +331,11 @@ internal sealed unsafe class HostGlLibrary
         if (Display != 0)
         {
             if (IsZink) _shutdownZink();
-            else Terminate(Display);
+            else
+            {
+                if (_resetLinearCache != null) _resetLinearCache();
+                Terminate(Display);
+            }
         }
         if (_gles != 0) NativeLibrary.Free(_gles);
         if (_egl != 0) NativeLibrary.Free(_egl);

@@ -4,19 +4,35 @@ import mmap
 import sys
 import tempfile
 
-lib, vk = C.CDLL(sys.argv[1]), C.CDLL(sys.argv[2])
+angle = sys.argv[1] == "--angle"
+if angle:
+    from pathlib import Path
+    directory = Path(sys.argv[2])
+    lib = C.CDLL(str(directory / "libEGL.dylib"))
+    native = C.CDLL(str(directory / "libGLESv2.dylib"))
+else:
+    lib, vk = C.CDLL(sys.argv[1]), C.CDLL(sys.argv[2])
+    native = lib
+backend = "angle" if angle else "zink"
 
 def bind(name, result, *args):
-    fn = getattr(lib, name)
+    fn = getattr(native if name.startswith("podish_") else lib, name)
     fn.argtypes, fn.restype = args, result
     return fn
 
 ptr, i, u, u64 = C.c_void_p, C.c_int, C.c_uint, C.c_uint64
-resolver = C.cast(getattr(vk, "vkGetInstanceProcAddr", None)
-                  or vk.vk_icdGetInstanceProcAddr, ptr)
-display = bind("podish_zink_initialize_direct", ptr, ptr)(resolver)
+if angle:
+    proc = bind("eglGetProcAddress", ptr, C.c_char_p)
+    platform = C.CFUNCTYPE(ptr, u, ptr, ptr)(proc(b"eglGetPlatformDisplayEXT"))
+    display = platform(0x3202, None, (i * 3)(0x3203, 0x3489, 0x3038))
+    assert display and bind("eglInitialize", u, ptr, ptr, ptr)(display, None, None)
+else:
+    resolver = C.cast(getattr(vk, "vkGetInstanceProcAddr", None)
+                      or vk.vk_icdGetInstanceProcAddr, ptr)
+    display = bind("podish_zink_initialize_direct", ptr, ptr)(resolver)
 assert display
-alignment = bind("podish_zink_linear_alignment", u64)()
+alignment = (bind(f"podish_{backend}_linear_alignment", u64, ptr)(display) if angle
+             else bind(f"podish_{backend}_linear_alignment", u64)())
 assert alignment and alignment <= mmap.PAGESIZE
 assert bind("eglBindAPI", u, u)(0x30a0)
 attributes = (i * 17)(0x3033, 1, 0x3040, 4, 0x3024, 8, 0x3023, 8,
@@ -43,9 +59,9 @@ enable = gl("glEnable", None, u)
 disable = gl("glDisable", None, u)
 scissor = gl("glScissor", None, i, i, i, i)
 length = (64 * 64 * 4 + mmap.PAGESIZE - 1) & ~(mmap.PAGESIZE - 1)
-import_linear = bind("podish_zink_import_draw_linear", ptr, ptr, u64)
-destroy = bind("podish_zink_destroy_draw_linear", i, ptr)
-copy = bind("podish_zink_copy_draw_linear", i, ptr, u, u, u, ptr)
+import_linear = bind(f"podish_{backend}_import_draw_linear", ptr, ptr, u64)
+destroy = bind(f"podish_{backend}_destroy_draw_linear", i, ptr)
+copy = bind(f"podish_{backend}_copy_draw_linear", i, ptr, u, u, u, ptr)
 with tempfile.TemporaryFile() as backing:
     backing.truncate(length)
     with mmap.mmap(backing.fileno(), length, access=mmap.ACCESS_WRITE) as data:
@@ -75,6 +91,17 @@ with tempfile.TemporaryFile() as backing:
                 assert data[64 * 32 * 4:64 * 64 * 4] == bottom_bytes * (64 * 32)
                 assert error() == 0
 
+            read_surface = bind("eglCreatePbufferSurface", ptr, ptr, ptr, ptr)(
+                display, config, (i * 5)(0x3057, 64, 0x3056, 64, 0x3038))
+            assert read_surface and make(display, read_surface, read_surface, context)
+            clear_color(0, 0, 0, 1)
+            clear(0x4000)
+            assert make(display, surface, read_surface, context)
+            assert copy(imported, 64, 64, 256, C.byref(format_)) == 0
+            assert data[:4] == bytes([0, 255, 0, 255])
+            assert make(display, surface, surface, context)
+            assert bind("eglDestroySurface", u, ptr, ptr)(display, read_surface)
+
             # Swapping an EGL draw surface must not copy the guest's bound
             # user FBO or disturb its binding.
             fbo, rb, bound = u(), u(), i()
@@ -87,7 +114,9 @@ with tempfile.TemporaryFile() as backing:
             assert gl("glCheckFramebufferStatus", u, u)(0x8d40) == 0x8cd5
             clear_color(0, 0, 0, 1)
             clear(0x4000)
+            enable(0xDEAD)  # pending guest GL error must survive presentation
             assert copy(imported, 64, 64, 256, C.byref(format_)) == 0
+            assert error() == 0x0500 and error() == 0
             gl("glGetIntegerv", None, u, ptr)(0x8ca6, C.byref(bound))
             assert bound.value == fbo.value
             assert data[:4] == bytes([0, 255, 0, 255])
@@ -101,5 +130,9 @@ with tempfile.TemporaryFile() as backing:
 assert make(display, None, None, None)
 assert bind("eglDestroyContext", u, ptr, ptr)(display, context)
 assert bind("eglDestroySurface", u, ptr, ptr)(display, surface)
-bind("podish_zink_shutdown_direct", None)()
-print("PASS: native Zink GPU copy, real alignment, cached import, two color patterns and orientation")
+if angle:
+    bind("podish_angle_reset_linear_cache", None)()
+    assert bind("eglTerminate", u, ptr)(display)
+else:
+    bind("podish_zink_shutdown_direct", None)()
+print(f"PASS: native {backend} GPU copy, real alignment, cached import, two color patterns and orientation")

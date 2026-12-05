@@ -44,11 +44,11 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         _angle = HostGlLibrary.Acquire(selection, kmsWindow);
         _fb = framebuffer;
         _logger = logger;
-        _linearWayland = selection.IsZink && linearWayland;
+        _linearWayland = linearWayland;
         try
         {
             if (_linearWayland && !_angle.SupportsLinearCopy)
-                throw new InvalidOperationException("Host Zink framework lacks the shared linear GPU copy ABI.");
+                throw new InvalidOperationException("The selected Host GL backend lacks the shared linear GPU copy ABI or capability.");
             HasKmsOutput = kmsWindow != null;
             _kms = HasKmsOutput ? new KmsEglOutput(_angle, kmsWindow, logger) : compositorTextures;
         }
@@ -227,12 +227,12 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         switch ((EglOperation)op)
         {
             case EglOperation.Initialize: // Initialize and negotiate the wire ABI.
-                if (a[0] == 1) return _angle.IsZink ? -0x3001 : 1;
+                if (a[0] == 1) return _angle.IsZink || _linearWayland ? -0x3001 : 1;
                 if (a[0] != Abi) return -(int)Errno.EINVAL;
                 int renderable = HostGlLibrary.Es2Bit | (_angle.SupportsEs3 ? HostGlLibrary.Es3Bit : 0);
                 // Optional appended outputs understood by new guest EGL glue.
-                // Reject old Zink adapters rather than advertise unusable window surfaces.
-                if (_angle.IsZink && (a[2] == 0 || a[3] == 0 || (_linearWayland && a[4] == 0))) return -0x3001;
+                // Reject old adapters for restricted or linear presentation profiles.
+                if (((_angle.IsZink || _linearWayland) && (a[2] == 0 || a[3] == 0)) || (_linearWayland && a[4] == 0)) return -0x3001;
                 guest.Write(a[1], MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in renderable)));
                 if (a[2] != 0)
                 {
@@ -324,7 +324,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private int CreateSurface(Session session, int width, int height, uint kind)
     {
         if (session.Surfaces.Count >= MaxObjects) return -0x3003;
-        if (_angle.IsZink && kind != Pbuffer && !(kind == Wayland && _linearWayland)) return -0x3009; // EGL_BAD_MATCH
+        if ((_angle.IsZink || _linearWayland) && kind != Pbuffer && !(kind == Wayland && _linearWayland)) return -0x3009; // EGL_BAD_MATCH
         if (!ValidSize(width, height) || kind > FbdevPbuffer) return -0x3004; // EGL_BAD_ATTRIBUTE
         if (kind is Fbdev or FbdevPbuffer && _fb == null) return -0x300B;
         if (!FitsSurfaceBudget(width, height)) return -0x3003;
@@ -522,7 +522,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         if (!session.Surfaces.TryGetValue(id, out var surface)) return -0x300D;
         if (!session.Bindings.TryGetValue(task, out var binding) || binding.Draw != id)
             return -0x300D;
-        if (_angle.IsZink && surface.Kind != Pbuffer) return -0x3009; // no CPU fallback
+        if ((_angle.IsZink || _linearWayland) && surface.Kind != Pbuffer) return -0x3009; // no CPU fallback
         if (!Bind(session, binding)) return AngleError();
         if (surface.Buffers is { } buffers) return SwapGbmSurface(session, binding, surface, buffers);
         if (surface.Kind != Pbuffer)

@@ -148,11 +148,14 @@ int main(void) {
 
     EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_EXT, display, NULL);
     CHECK(d != EGL_NO_DISPLAY && eglInitialize(d, NULL, NULL));
-    EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
+    const char* requested = getenv("PODISH_TEST_GLES_VERSION");
+    EGLint version = requested && !strcmp(requested, "3") ? 3 : 2;
+    EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE,
+                      version == 3 ? 0x40 /* EGL_OPENGL_ES3_BIT */ : EGL_OPENGL_ES2_BIT, EGL_NONE};
     EGLConfig config;
     EGLint n;
     CHECK(eglChooseConfig(d, attrs, &config, 1, &n) && n == 1);
-    EGLint context_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLint context_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, version, EGL_NONE};
     EGLContext context = eglCreateContext(d, config, EGL_NO_CONTEXT, context_attrs);
     CHECK(context != EGL_NO_CONTEXT);
     struct wl_egl_window* window = wl_egl_window_create(surface, 64, 64);
@@ -163,13 +166,26 @@ int main(void) {
     const char* expected = getenv("PODISH_EXPECT_RENDERER");
     CHECK(renderer && (!expected || strstr(renderer, expected)));
     printf("Wayland renderer: %s\n", renderer);
-    if (expected && strstr(expected, "zink")) {
+    if (version == 3) {
+        CHECK(strstr((const char*)glGetString(GL_VERSION), "OpenGL ES 3."));
+        void (*gen)(GLsizei, GLuint*) = (void (*)(GLsizei, GLuint*))eglGetProcAddress("glGenVertexArrays");
+        void (*del)(GLsizei, const GLuint*) =
+            (void (*)(GLsizei, const GLuint*))eglGetProcAddress("glDeleteVertexArrays");
+        CHECK(gen && del);
+        GLuint vao = 0;
+        gen(1, &vao);
+        CHECK(vao != 0);
+        del(1, &vao);
+        CHECK(glGetError() == GL_NO_ERROR);
+    }
+    {
         const int invalid_fd = open("/dev/null", O_RDWR);
         CHECK(invalid_fd >= 0);
         // Typed backing validation and pitch validation must fail without
         // creating an import or returning a signaled acquire descriptor.
         CHECK(pg_gl(PG_PRESENT_WAYLAND_GPU, pg_ptr(s), (uint32_t)invalid_fd, 256) == -EGL_BAD_PARAMETER);
         CHECK(pg_gl(PG_PRESENT_WAYLAND_GPU, pg_ptr(s), (uint32_t)-1, 1) == -EGL_BAD_PARAMETER);
+        CHECK(pg_gl(PG_FRAME, pg_ptr(s), 0, 0) == -EGL_BAD_MATCH);
         close(invalid_fd);
     }
     const char* epoch_test = getenv("PODISH_TEST_GPU_EPOCH");
