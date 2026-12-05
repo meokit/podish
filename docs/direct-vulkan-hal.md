@@ -7,7 +7,12 @@ This is an opt-in HAL personality following [the HAL design](direct-vulkan-hal-d
 below is resolved for the bounded core profile. The actual Android 13
 loader creates a device and runs native transfer and triangle draw with
 readback on two drivers; see [core device dispatch, stage 6f](direct-vulkan-core-device.md).
-This is still an experimental fixture, not full Vulkan conformance or WSI support.
+This is still an experimental fixture, not full Vulkan conformance.
+
+[Stage 7a Android WSI experiment](direct-vulkan-android-wsi.md)
+adds capability-gated transfer-only Android native buffers and
+actual GPU producer-to-Wayland compositor presentation, not a
+complete ANativeWindow swapchain or production WSI implementation.
 
 ## Module ABI and open/close (stage 5A)
 
