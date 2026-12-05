@@ -30,7 +30,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private readonly FramebufferDevice? _fb;
     private readonly bool _linearWayland;
     private readonly bool _linearReaderEnabled;
-    private bool LinearAndroid => _linearWayland && _angle.LinearAndroidFormat == Pgr1Layout.Bgra8888;
+    private bool LinearAndroid => _linearWayland && _angle.LinearAndroidFormat is Pgr1Layout.Rgba8888 or Pgr1Layout.Bgra8888;
     private readonly ILogger _logger;
     private readonly KmsEglOutput? _kms;
     private nint Config => _kms?.Config ?? _angle.Config;
@@ -347,7 +347,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         {
             if (!session.Contexts.TryGetValue(share, out var other) || other.Deleted) return -0x3006;
             if (managed || other.Managed != null) return -0x3009;
-            if (LinearReader && ((other.LinearReader != null) != (wide && version == 2))) return -0x3009;
+            if (LinearReader && ((other.LinearReader != null) != wide)) return -0x3009;
             shared = other.Handle;
             shareGroup = other.Shared;
         }
@@ -374,7 +374,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         var id = session.NextId++;
         var context = new Context(handle, version, shareGroup ?? new ShareGroup())
             { Managed = managed ? new ManagedFramebufferState(_kms!) : null };
-        if (!managed && wide && version == 2 && LinearReader)
+        if (!managed && wide && LinearReader)
         {
             var group = context.Shared.LinearRead ??= new LinearReadGroup();
             context.LinearReader = new LinearReadContext(group);

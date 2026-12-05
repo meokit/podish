@@ -25,6 +25,8 @@
 #define PG_PLATFORM_ANDROID 0x3141
 #define PG_NATIVE_BUFFER_ANDROID 0x3140
 #define PG_ANDROID_RGBA_8888 1
+#define PG_ANDROID_RECORDABLE 0x3142
+#define PG_ANDROID_FRAMEBUFFER_TARGET 0x3147
 #define PG_CONFIG ((EGLConfig)(uintptr_t)1)
 #define PG_MAX_SIZE 4096
 #define PG_LINUX_DMA_BUF 0x3270
@@ -499,6 +501,12 @@ static EGLint config_attribute(const struct display* display, EGLint attr) {
         if (display->platform == PG_PLATFORM_ANDROID)
             return display->native_visual;
         return display->platform == PG_PLATFORM_GBM ? PG_GBM_ARGB8888 : 0;
+    case PG_ANDROID_RECORDABLE:
+    case PG_ANDROID_FRAMEBUFFER_TARGET:
+        // Neither Android video recording nor native renderbuffer writes
+        // are implemented by the producer-only profile. Recognize the
+        // query, but never claim a capability that is not proven.
+        return display->presentation & PG_PRESENT_ANDROID_LINEAR ? EGL_FALSE : -1;
     case EGL_NATIVE_RENDERABLE:
         return EGL_FALSE;
     case EGL_CONFIG_CAVEAT:
@@ -1017,9 +1025,22 @@ EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface handle) {
     if (s != current_draw || d != current)
         return fail(EGL_BAD_SURFACE);
 #if defined(PODISH_ANDROID_WINDOW)
-    if (s->android_window)
+    if (s->android_window) {
+        if (d->presentation & PG_PRESENT_ANDROID_LINEAR) {
+            // The native renderer draws to its independent optimal surface.
+            // Do not acquire/wait the NEXT BufferQueue slot after queueing
+            // this frame: an AImageReader consumer can run on this very
+            // thread and must see the queued frame before it can retire an
+            // older displayed buffer. Acquire at the next make-current or
+            // presentation, before reserving the backing write epoch.
+            return called(pg_android_window_acquire(s->android_window, s->id, &s->width, &s->height)) &&
+                   called(pg_android_window_enqueue(s->android_window, s->id));
+        }
+        // Browser managed rendering binds the next actual buffer as its
+        // default framebuffer; keep its existing eager acquire contract.
         return called(pg_android_window_enqueue(s->android_window, s->id)) &&
                called(pg_android_window_acquire(s->android_window, s->id, &s->width, &s->height));
+    }
 #endif
     if (!refresh_size(s))
         return EGL_FALSE;

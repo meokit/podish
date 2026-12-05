@@ -42,7 +42,7 @@ assert bind("eglChooseConfig", u, ptr, ptr, ptr, i, ptr)(
     display, attributes, C.byref(config), 1, C.byref(count)) and count.value
 android_format = (bind(f"podish_{backend}_linear_android_format", u, ptr, ptr)(display, config) if angle
                   else bind(f"podish_{backend}_linear_android_format", u, ptr)(config))
-assert android_format == 5, android_format
+assert android_format == 1, android_format
 read_formats = (bind(f"podish_{backend}_linear_read_formats", u, ptr)(display) if angle
                 else bind(f"podish_{backend}_linear_read_formats", u)())
 assert read_formats & ((1 << 1) | (1 << 2) | (1 << 5)) == ((1 << 1) | (1 << 2) | (1 << 5)), hex(read_formats)
@@ -67,9 +67,11 @@ scissor = gl("glScissor", None, i, i, i, i)
 
 width, height, pitch = 97, 63, 512
 length = (pitch * height + mmap.PAGESIZE - 1) & ~(mmap.PAGESIZE - 1)
-format_ = u(0x34325241)  # actual GPU producer color format
 reader_format = {"BGRA": 0x34325241, "RGBA": 0x34324241, "RGBX": 0x34324258}[
     os.getenv("PODISH_TEST_READER_FORMAT", "BGRA")]
+# RGBX deliberately samples an actual RGBA publication with non-opaque
+# alpha; the reader must force alpha=1 without changing the other colors.
+format_ = u(0x34324241 if reader_format == 0x34324258 else reader_format)
 import_linear = bind(f"podish_{backend}_import_draw_linear", ptr, ptr, u64)
 destroy = bind(f"podish_{backend}_destroy_draw_linear", i, ptr)
 copy = bind(f"podish_{backend}_copy_draw_linear", i, ptr, u, u, u, ptr)
@@ -171,15 +173,9 @@ with tempfile.TemporaryFile() as backing:
         for color, expected in (((1, 0, 0, .5), (255, 0, 0, 128)), ((0, 1, 0, 1), (0,255,0,255))):
             clear_color(*color)
             clear(0x4000)
-            if reader_format == format_.value:
-                assert copy(producer, width, height, pitch, C.byref(format_)) == 0
-            else:
-                # Format-only diagnostic fixtures. Production RGBA contents
-                # are written by the Vulkan producer, not CPU relay.
-                for y in range(height):
-                    data[y*pitch:y*pitch+width*4] = bytes(expected) * width
-                if reader_format == 0x34324258:
-                    expected = expected[:3] + (255,)
+            assert copy(producer, width, height, pitch, C.byref(format_)) == 0
+            if reader_format == 0x34324258:
+                expected = expected[:3] + (255,)
             if not angle:
                 result = refresh(reader, texture.value, width, height, pitch, reader_format)
                 assert result == 0, result

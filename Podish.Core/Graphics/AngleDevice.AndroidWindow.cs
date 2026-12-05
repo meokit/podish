@@ -32,7 +32,8 @@ internal sealed partial class AngleDevice
                 file.OpenedInode?.Size != metadata.Size) return -0x300C;
             int resized = ResizeSurface(session, task, a[0], (int)metadata.Width, (int)metadata.Height);
             if (resized < 0) return resized;
-            surface.AndroidBuffer = new AndroidAcquisition(file, metadata.Pitch, DrmScanoutBuffer.Argb8888);
+            surface.AndroidBuffer = new AndroidAcquisition(file, metadata.Pitch,
+                metadata.Format == Pgr1Layout.Rgba8888 ? DrmScanoutBuffer.Abgr8888 : DrmScanoutBuffer.Argb8888);
             file = null;
             return 0;
         }

@@ -31,6 +31,7 @@ unset PODISH_KOSMICKRISP_LIBRARY
 extra=()
 if [[ ${PODISH_TEST_READER:-0} == 1 ]]; then
     extra=(-e PODISH_TEST_READER=1)
+    if [[ ${PODISH_TEST_ES3:-0} == 1 ]]; then extra+=(-e PODISH_TEST_ES3=1); fi
     export PODISH_HOST_GL_ANDROID_READER=1
 else
     unset PODISH_HOST_GL_ANDROID_READER
@@ -40,7 +41,7 @@ expected=ANGLE
 [[ ${PODISH_HOST_GL_BACKEND:-angle} != zink ]] || expected=zink
 "${DOTNET:-dotnet}" "$cli" run --rm --network private --gles --wayland-server --wayland-desktop-size 160x160 \
     --compositor "$compositor" --log-level debug --log-file "$log" --rootfs "$root" \
-    -e LD_LIBRARY_PATH=/vendor/lib64/egl -e PODISH_EXPECT_RENDERER="$expected" "${extra[@]}" -- /probe
+    -e LD_LIBRARY_PATH=/vendor/lib64/egl -e PODISH_EXPECT_RENDERER="$expected" -e PODISH_EXPECT_RGBA=1 "${extra[@]}" -- /probe
 python3 - "$log" "${PODISH_TEST_READER:-0}" "${PODISH_HOST_GL_BACKEND:-angle}" <<'PY'
 import re, sys
 log = open(sys.argv[1]).read()

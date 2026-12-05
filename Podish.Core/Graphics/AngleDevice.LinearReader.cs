@@ -13,7 +13,7 @@ internal sealed unsafe partial class AngleDevice
     // siblings may outlive the public EGLImage token.
     private readonly record struct LinearImageKey(SharedGpuEpochs Epochs, uint Width, uint Height, uint Pitch, uint Format);
 
-    private sealed class LinearImage(HostGlLibrary library, LinearPrimeScanoutBuffer buffer, Action onReleased)
+    private sealed class LinearImage(HostGlLibrary library, LinearPrimeScanoutBuffer buffer, Action onReleased, ILogger logger)
     {
         internal readonly LinearPrimeScanoutBuffer Buffer = buffer;
         internal nint Mapping, Native, Image;
@@ -38,6 +38,7 @@ internal sealed unsafe partial class AngleDevice
                 return;
             }
             if (Mapping != 0) SharedGpuMappedInode.Unmap(Mapping, (nuint)Buffer.BackingSize);
+            if (Native != 0) logger.LogDebug("Host GL retired shared GPU reader {Width}x{Height}", Buffer.Width, Buffer.Height);
             Buffer.Release();
         }
 
@@ -48,7 +49,11 @@ internal sealed unsafe partial class AngleDevice
             Mapping = SharedGpuMappedInode.Map(Buffer.HostFd, (nuint)Buffer.BackingSize);
             if (Mapping is 0 or -1) { Mapping = 0; return false; }
             Native = library.ImportLinearReader(Mapping, Buffer);
-            if (Native != 0) return true;
+            if (Native != 0)
+            {
+                logger.LogDebug("Host GL imported shared GPU reader {Width}x{Height}", Buffer.Width, Buffer.Height);
+                return true;
+            }
             SharedGpuMappedInode.Unmap(Mapping, (nuint)Buffer.BackingSize);
             Mapping = 0;
             return false;
@@ -124,7 +129,7 @@ internal sealed unsafe partial class AngleDevice
             else
             {
                 if (session.LinearImageCache.Count >= MaxObjects) { scanout.Release(); return -0x3003; }
-                existing = new LinearImage(_angle, scanout, () => session.LinearImageCache.Remove(key));
+                existing = new LinearImage(_angle, scanout, () => session.LinearImageCache.Remove(key), _logger);
                 session.LinearImageCache.Add(key, existing);
             }
             var image = existing;
@@ -388,6 +393,26 @@ internal sealed unsafe partial class AngleDevice
         {
             foreach (uint unit in units)
             {
+                // GLES3 can consume ESSL1 external samplers. A sampler
+                // object with external-incompatible modes is not a
+                // validated sampling configuration; never silently let
+                // an ordinary 2D repeat/mipmap sampler alter external
+                // image reads.
+                if (context.Version >= 3)
+                {
+                    SelectTextureUnit(unit);
+                    uint sampler = (uint)GetInteger(0x8919); // GL_SAMPLER_BINDING
+                    if (sampler != 0)
+                    {
+                        var get = (delegate* unmanaged[Cdecl]<uint, uint, int*, void>)Gl("glGetSamplerParameteriv");
+                        int min = 0, s = 0, t = 0;
+                        get(sampler, MinFilter, &min);
+                        get(sampler, WrapS, &s);
+                        get(sampler, WrapT, &t);
+                        if (min is not (Linear or Nearest) || s != ClampToEdge || t != ClampToEdge)
+                            return Flag(context, InvalidOperation);
+                    }
+                }
                 var texture = ReadTexture(state, unit);
                 if (texture.Native == 0)
                 {
@@ -411,7 +436,7 @@ internal sealed unsafe partial class AngleDevice
                             return Flag(context, InvalidOperation);
                         }
                         image.Publication = ticket;
-                        _logger.LogDebug("Host Zink refreshed shared GPU reader publication {Publication}", ticket);
+                        _logger.LogDebug("Host Zink refreshed shared GPU reader publication {Publication} {Width}x{Height}", ticket, image.Buffer.Width, image.Buffer.Height);
                     }
                 }
                 SelectTextureUnit(unit);

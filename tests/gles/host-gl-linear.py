@@ -41,7 +41,7 @@ assert bind("eglChooseConfig", u, ptr, ptr, ptr, i, ptr)(
     display, attributes, C.byref(config), 1, C.byref(count)) and count.value
 android_format = (bind(f"podish_{backend}_linear_android_format", u, ptr, ptr)(display, config) if angle
                   else bind(f"podish_{backend}_linear_android_format", u, ptr)(config))
-assert android_format == 5, android_format
+assert android_format == 1, android_format
 context = bind("eglCreateContext", ptr, ptr, ptr, ptr, ptr)(
     display, config, None, (i * 3)(0x3098, 2, 0x3038))
 surface = bind("eglCreatePbufferSurface", ptr, ptr, ptr, ptr)(
@@ -100,8 +100,12 @@ with tempfile.TemporaryFile() as backing:
             assert format_.value == 0x34325241
             assert data[:4] == bytes([191, 128, 64, 128]), data[:4]
             format_.value = 0x34324241
+            assert copy(imported, 64, 64, 256, C.byref(format_)) == 0
+            assert format_.value == 0x34324241
+            assert data[:4] == bytes([64, 128, 191, 128]), data[:4]
+            format_.value = 0x12345678
             assert copy(imported, 64, 64, 256, C.byref(format_)) < 0
-            assert data[:4] == bytes([191, 128, 64, 128])
+            assert data[:4] == bytes([64, 128, 191, 128])
             format_.value = 0x34325258
             clear_color(0, 1, 0, 1)
             clear(0x4000)

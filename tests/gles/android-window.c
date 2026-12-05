@@ -27,7 +27,9 @@
         }                                                                                                              \
     } while (0)
 enum { WIDTH = 97, HEIGHT = 63, PITCH = 512, SLOTS = 3, FRAMES = 8 };
-enum { BGRA = 5, ARGB = 0x34325241 };
+enum { RGBA = 1, BGRA = 5, ARGB = 0x34325241, ABGR = 0x34324241 };
+static int visual;
+static uint32_t fourcc;
 struct slot {
     struct ANativeWindowBuffer buffer;
     native_handle_t* handle;
@@ -78,7 +80,7 @@ static int perform(struct ANativeWindow* w, int op, ...) {
     }
     if (op == NATIVE_WINDOW_SET_BUFFERS_FORMAT) {
         format = value;
-        return value == BGRA ? 0 : -EINVAL;
+        return value == visual ? 0 : -EINVAL;
     }
     return -EINVAL;
 }
@@ -134,7 +136,7 @@ static int queue(struct ANativeWindow* w, struct ANativeWindowBuffer* b, int fen
     CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
     struct slot* s = find(b);
     CHECK(s->retire == -1);
-    s->retire = podish_wayland_present_dmabuf(s->handle->data[0], WIDTH, HEIGHT, PITCH, 0, ARGB, fence);
+    s->retire = podish_wayland_present_dmabuf(s->handle->data[0], WIDTH, HEIGHT, PITCH, 0, fourcc, fence);
     close(fence);
     CHECK(s->retire >= 0 && podish_wayland_test_roundtrip());
     ++queued;
@@ -170,6 +172,7 @@ static GLuint make_shader(GLenum kind, const char* source) {
     CHECK(ok);
     return shader;
 }
+static GLuint sample_vbo;
 static GLuint consumer_program(void) {
     const char* vert = "attribute vec2 p; varying vec2 uv; void main(){gl_Position=vec4(p,0.,1.);uv=(p+1.)*.5;}";
     const char* frag = "#extension GL_OES_EGL_image_external : require\n"
@@ -191,6 +194,11 @@ static GLuint consumer_program(void) {
     CHECK(type == SAMPLER_EXTERNAL && n == 1 && !strcmp(name, "img"));
     glDeleteShader(v);
     glDeleteShader(f);
+    const float verts[] = {-1, -1, 3, -1, -1, 3};
+    glGenBuffers(1, &sample_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, sample_vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+    CHECK(glGetError() == GL_NO_ERROR);
     return p;
 }
 static void sample(GLuint prog, GLuint tex, int red, int bind) {
@@ -203,8 +211,8 @@ static void sample(GLuint prog, GLuint tex, int red, int bind) {
     glViewport(0, 0, WIDTH, HEIGHT);
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
-    float verts[] = {-1, -1, 3, -1, -1, 3};
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, verts);
+    glBindBuffer(GL_ARRAY_BUFFER, sample_vbo);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glEnableVertexAttribArray(0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     CHECK(glGetError() == GL_NO_ERROR);
@@ -214,6 +222,23 @@ static void sample(GLuint prog, GLuint tex, int red, int bind) {
           pixel[3] == 255);
 }
 int main(void) {
+    EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    CHECK(d && eglInitialize(d, NULL, NULL));
+    const char* ext = eglQueryString(d, EGL_EXTENSIONS);
+    int read = getenv("PODISH_TEST_READER") != NULL;
+    CHECK(ext && !strstr(ext, "EGL_KHR_no_config_context"));
+    if (read)
+        CHECK(strstr(ext, "EGL_ANDROID_image_native_buffer"));
+    else
+        CHECK(!strstr(ext, "EGL_ANDROID_image_native_buffer"));
+    EGLConfig config;
+    EGLint n;
+    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
+    CHECK(eglChooseConfig(d, attrs, &config, 1, &n) && n == 1);
+    CHECK(eglGetConfigAttrib(d, config, EGL_NATIVE_VISUAL_ID, &visual) && (visual == RGBA || visual == BGRA));
+    if (getenv("PODISH_EXPECT_RGBA"))
+        CHECK(visual == RGBA);
+    fourcc = visual == RGBA ? ABGR : ARGB;
     int gpu = open("/dev/podish-gpu", O_RDWR | O_CLOEXEC);
     uint32_t page = 0;
     CHECK(gpu >= 0 && ioctl(gpu, 0x8004b802u, &page) == 0 && page && !(page & (page - 1)));
@@ -230,10 +255,10 @@ int main(void) {
     for (int i = 0; i < SLOTS; ++i) {
         buffer_handle_t h = NULL;
         int stride = 0;
-        CHECK(!allocator->alloc(allocator, WIDTH, HEIGHT, BGRA, GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE, &h,
-                                &stride));
+        CHECK(!allocator->alloc(allocator, WIDTH, HEIGHT, visual, GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE,
+                                &h, &stride));
         CHECK(h && h->version == sizeof(*h) && h->numFds == 1 && h->numInts == 8 && h->data[1] == 0x50475231 &&
-              h->data[2] == WIDTH && h->data[3] == HEIGHT && h->data[4] == BGRA && stride == PITCH / 4 &&
+              h->data[2] == WIDTH && h->data[3] == HEIGHT && h->data[4] == visual && stride == PITCH / 4 &&
               h->data[5] == stride && h->data[6] == PITCH && h->data[7] == 0 && h->data[8] == (int)size);
         struct slot* s = &slots[i];
         s->retire = -1;
@@ -243,32 +268,18 @@ int main(void) {
             .width = WIDTH,
             .height = HEIGHT,
             .stride = stride,
-            .format = BGRA,
+            .format = visual,
             .handle = h,
         };
     }
     for (int i = 0; i < 300 && !podish_wayland_ready(); ++i)
         usleep(10000);
     CHECK(podish_wayland_ready() && podish_wayland_has_dmabuf());
-    EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    CHECK(d && eglInitialize(d, NULL, NULL));
-    const char* ext = eglQueryString(d, EGL_EXTENSIONS);
-    int read = getenv("PODISH_TEST_READER") != NULL;
-    CHECK(ext && !strstr(ext, "EGL_KHR_no_config_context"));
-    if (read)
-        CHECK(strstr(ext, "EGL_ANDROID_image_native_buffer"));
-    else
-        CHECK(!strstr(ext, "EGL_ANDROID_image_native_buffer"));
-    EGLConfig config;
-    EGLint n, visual;
-    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
-    CHECK(eglChooseConfig(d, attrs, &config, 1, &n) && n == 1);
-    CHECK(eglGetConfigAttrib(d, config, EGL_NATIVE_VISUAL_ID, &visual) && visual == BGRA);
-    const EGLint ctxattrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    const EGLint ctxattrs[] = {EGL_CONTEXT_CLIENT_VERSION, getenv("PODISH_TEST_ES3") ? 3 : 2, EGL_NONE};
     EGLContext ctx = eglCreateContext(d, config, EGL_NO_CONTEXT, ctxattrs);
     CHECK(ctx);
     EGLSurface s = eglCreateWindowSurface(d, config, &window, NULL);
-    CHECK(s && refs == 1 && format == BGRA && usage);
+    CHECK(s && refs == 1 && format == visual && usage);
     invalid_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
     CHECK(invalid_fd >= 0);
     for (int i = 1; i <= 3; ++i) {
@@ -341,11 +352,13 @@ int main(void) {
         sample(prog, textures[last_queued - slots][1], (FRAMES - 1) & 1, 0);
         glBindTexture(TEX_EXTERNAL, 0);
         glDeleteProgram(prog);
+        glDeleteBuffers(1, &sample_vbo);
         CHECK(glGetError() == GL_NO_ERROR);
         CHECK(eglMakeCurrent(d, s, s, ctx));
         CHECK(eglDestroySurface(d, pbuffer) && eglDestroyContext(d, shared_consumer) && eglDestroyContext(d, consumer));
         puts("PASS: external EGLImage siblings, eight real publications and exact GPU samples");
     }
+    CHECK(eglMakeCurrent(d, s, s, ctx)); // acquire an unqueued slot to exercise cancel on teardown
     CHECK(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
     CHECK(eglDestroySurface(d, s) && eglDestroyContext(d, ctx) && eglTerminate(d));
     CHECK(!acquired && refs == 0 && canceled == 4);

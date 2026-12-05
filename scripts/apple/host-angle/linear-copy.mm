@@ -37,13 +37,14 @@ using namespace metal;
 kernel void present_copy(texture2d<float, access::read> source [[texture(0)]],
                          device uint *target [[buffer(0)]],
                          constant uint &pitch [[buffer(1)]],
-                         constant uint &preserveAlpha [[buffer(2)]],
+                         constant uint &layout [[buffer(2)]],
                          uint2 pos [[thread_position_in_grid]]) {
     uint width = source.get_width(), height = source.get_height();
     if (pos.x >= width || pos.y >= height) return;
     float4 rgba = source.read(uint2(pos.x, height - 1 - pos.y));
     uint4 b = uint4(round(clamp(rgba, 0.0f, 1.0f) * 255.0f));
-    target[pos.y * pitch + pos.x] = ((preserveAlpha ? b.a : 255u) << 24) | (b.r << 16) | (b.g << 8) | b.b;
+    uint order = layout == 2 ? (b.b << 16) | (b.g << 8) | b.r : (b.r << 16) | (b.g << 8) | b.b;
+    target[pos.y * pitch + pos.x] = ((layout ? b.a : 255u) << 24) | order;
 }
 )";
 
@@ -97,10 +98,10 @@ PODISH_EXPORT uint64_t podish_angle_linear_alignment(void *nativeDisplay)
     return static_cast<uint64_t>(getpagesize());
 }
 
-// The compute copy explicitly supports alpha-preserving BGRA output.
+// The same compute pass can write alpha-preserving RGBA directly.
 PODISH_EXPORT uint32_t podish_angle_linear_android_format(void *nativeDisplay, void *)
 {
-    return podish_angle_linear_alignment(nativeDisplay) ? 5 : 0;
+    return podish_angle_linear_alignment(nativeDisplay) ? 1 : 0;
 }
 
 PODISH_EXPORT void podish_angle_reset_linear_cache()
@@ -155,7 +156,7 @@ PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, ui
             uint64_t(pitch) * height > import->buffer.get().length)
             return -1;
         uint32_t requested = *format ? *format : 0x34325258;
-        if (requested != 0x34325258 && requested != 0x34325241)
+        if (requested != 0x34325258 && requested != 0x34325241 && requested != 0x34324241)
             return -2;
         auto *surface = context->getCurrentDrawSurface();
         if (!surface || surface->getType() != EGL_PBUFFER_BIT || surface->getConfig()->samples != 0)
@@ -188,8 +189,8 @@ PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, ui
         [encoder setBuffer:import->buffer.get() offset:0 atIndex:0];
         uint32_t words = pitch / 4;
         [encoder setBytes:&words length:sizeof(words) atIndex:1];
-        uint32_t preserveAlpha = requested == 0x34325241;
-        [encoder setBytes:&preserveAlpha length:sizeof(preserveAlpha) atIndex:2];
+        uint32_t layout = requested == 0x34324241 ? 2 : requested == 0x34325241 ? 1 : 0;
+        [encoder setBytes:&layout length:sizeof(layout) atIndex:2];
         [encoder dispatchThreads:MTLSizeMake(width, height, 1)
            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [encoder endEncoding];
