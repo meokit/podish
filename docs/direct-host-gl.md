@@ -3,7 +3,7 @@
 Originally based on `feature/android13-emulator` at `e52fd757`; updated
 with the approved transport removal at `af5fdb87`. The old guest VirGL
 and Venus transport are removed. Host ANGLE remains the default GL
-backend; Host Zink is an explicit selection. This document distinguishes
+backend; Host Zink is an explicit selection with KosmicKrisp only. This document distinguishes
 rendering from presentation.
 
 ## Existing boundaries
@@ -32,9 +32,11 @@ extension with its own marshalling and context negotiation.
 
 `PODISH_HOST_GL_BACKEND=zink` selects the Apple surfaceless Zink framework
 and requires explicit `PODISH_HOST_ZINK_LIBRARY` and
-`PODISH_HOST_ZINK_VULKAN_LIBRARY` (absolute paths to framework executables,
-Vulkan loader or ICD). The latter is deliberately distinct from
-`PODISH_DIRECT_VULKAN_LIBRARY`: selecting GL must not instantiate the
+`PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY` (absolute paths to the native
+framework executables). Only the real KosmicKrisp ICD is supported;
+no system Vulkan loader or other driver is loaded. The latter variable
+is deliberately distinct from `PODISH_KOSMICKRISP_LIBRARY` (the explicit
+guest Direct Vulkan opt-in): selecting GL must not instantiate the
 guest Vulkan ICD. Default/unset backend remains ANGLE with
 `PODISH_ANGLE_DIR`. An active process must use one immutable selection
 (including Vulkan driver) and compatible native display.
@@ -74,7 +76,7 @@ zig cc -target x86-linux-gnu.2.11 -O2 -Wall -Wextra -Werror \
 zink="$PODISH_HOST_ZINK_DIR/macosx/PodishHostZink.framework/PodishHostZink"
 python3 tests/gles/host-zink-lease.py "$zink" "$kosmickrisp"
 PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" \
-  PODISH_HOST_ZINK_VULKAN_LIBRARY="$kosmickrisp" \
+  PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY="$kosmickrisp" \
   PODISH_GLES_GUEST_DIR=/tmp/direct-host-glue \
   dotnet "$cli" run --rm --gles --rootfs "$i386_root" \
   -e PODISH_EXPECT_RENDERER=zink -e PODISH_EXPECT_PBUFFER_ONLY=1 \
@@ -165,8 +167,9 @@ Ordered milestones (slice 2 implements the first Wayland presentation below):
 | Compiler-free generation | 9/9 tests, generated wrappers check |
 | Real Wayland/Android Zink window, GLES3, guest desktop GL | Pending; not claims of full replacement |
 
-Zink warns that the real drivers lack parts of its base feature
-requirements (KosmicKrisp: fillModeNonSolid and custom border color;
+These initial multi-driver results are historical only; current native
+Vulkan policy is KosmicKrisp-only. Zink warned that the tested drivers
+lacked parts of its base feature requirements (KosmicKrisp: fillModeNonSolid and custom border color;
 MoltenVK: logicOp and custom border color). The simple GLES2 draw
 passes on KosmicKrisp despite a depth-clip warning; this is not GL
 conformance or representative app coverage.
@@ -472,3 +475,48 @@ backends are not claimed here.
 Logs: `/tmp/host-angle-shared-wayland{,-final,-frame-reject}/`,
 `/tmp/host-zink-shared-wayland-{regression,frame-reject}/`,
 `/tmp/host-angle-linear-*.log`.
+
+## Slice 3b: KosmicKrisp-only native Vulkan policy
+
+Integrated the approved parent update `8be2f310`. Host Zink and the
+native guest Direct Vulkan bridge now call the same `KosmicKrispHost.Load`
+implementation. It requires Apple ARM64 and an absolute path, resolves
+`vk_icdGetInstanceProcAddr` directly (never the system loader), queries
+all physical devices in a temporary Vulkan 1.2 instance and accepts only
+`VK_DRIVER_ID_MESA_KOSMICKRISP` (28). The identity instance is destroyed
+before GL or guest device initialization; no temporary VkDevice or
+GPU queue is created. The shared check is compiled for i386 GL builds
+too, independently of whether the guest Direct Vulkan device is built.
+
+Use `PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY` for the Host Zink
+producer, while `PODISH_KOSMICKRISP_LIBRARY` remains the separate
+explicit guest Direct Vulkan opt-in. This avoids implicitly mounting
+the guest Vulkan ICD when choosing GL. Both can deliberately point at
+the same packaged native ICD. The previous generic driver variables
+are no longer used. Native ANGLE and Wasm WebGPU are unchanged.
+
+Selection verification:
+
+```sh
+tests/gles/run-zink-selection.sh "$cli" "$i386_root" "$zink" "$kosmickrisp"
+# Optional fifth argument: an installed unsupported ICD, for negative testing only.
+```
+
+Actual acceptance on Apple M5 Max:
+- Native i386 Zink headless GLES2 loader/draw/GL error/share-group pass.
+  Relative and missing paths, and an actual installed non-KosmicKrisp
+  ICD, fail before guest startup.
+- Zink shared Wayland 8 transfers/compositions with resize, both real
+  consumer retirement wait and cancellation tests pass. Stock Weston
+  1166 transfers/compositions in bounded 3s, three imports retired.
+- AArch64 Bionic Direct Vulkan native-buffer probe and actual rejection
+  of a relative path and non-KosmicKrisp ICD pass using the shared
+  loader. Real GPU transfer of 1024 pixels red then green, pending
+  acquire/fence ordering, allocation and typed epoch ownership pass.
+- Native ANGLE GLES3 shared Wayland: 8 transfers/compositions, resize
+  and all 6 imports retired. Actual Chrome/WebGPU GLES3 probe: same
+  540x320 red-center/blue-corner image. Shared epoch tests 4/4,
+  generated ELF tests 9/9, both native CLI architectures build.
+
+Logs: `/tmp/host-gl-kk-only-*.log`,
+`/tmp/host-gl-kk-only-{zink,angle}-wayland/`.

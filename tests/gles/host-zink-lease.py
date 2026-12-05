@@ -4,8 +4,7 @@ import sys
 
 zink, vk = C.CDLL(sys.argv[1]), C.CDLL(sys.argv[2])
 ptr, i, u = C.c_void_p, C.c_int, C.c_uint
-resolver = C.cast(getattr(vk, "vkGetInstanceProcAddr", None)
-                  or vk.vk_icdGetInstanceProcAddr, ptr)
+resolver = C.cast(vk.vk_icdGetInstanceProcAddr, ptr)
 
 def bind(name, result, *args):
     fn = getattr(zink, name)

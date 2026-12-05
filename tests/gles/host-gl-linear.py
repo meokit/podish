@@ -27,8 +27,7 @@ if angle:
     display = platform(0x3202, None, (i * 3)(0x3203, 0x3489, 0x3038))
     assert display and bind("eglInitialize", u, ptr, ptr, ptr)(display, None, None)
 else:
-    resolver = C.cast(getattr(vk, "vkGetInstanceProcAddr", None)
-                      or vk.vk_icdGetInstanceProcAddr, ptr)
+    resolver = C.cast(vk.vk_icdGetInstanceProcAddr, ptr)
     display = bind("podish_zink_initialize_direct", ptr, ptr)(resolver)
 assert display
 alignment = (bind(f"podish_{backend}_linear_alignment", u64, ptr)(display) if angle

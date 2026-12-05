@@ -19,11 +19,11 @@ internal sealed unsafe class HostGlLibrary
 
     internal const string BackendEnvironment = "PODISH_HOST_GL_BACKEND";
     internal const string ZinkLibraryEnvironment = "PODISH_HOST_ZINK_LIBRARY";
-    internal const string ZinkVulkanEnvironment = "PODISH_HOST_ZINK_VULKAN_LIBRARY";
+    internal const string ZinkDriverEnvironment = KosmicKrispHost.ZinkLibraryEnvironment;
 
-    internal sealed record Selection(string Location, string? VulkanLibrary = null)
+    internal sealed record Selection(string Location, string? KosmicKrispLibrary = null)
     {
-        internal bool IsZink => VulkanLibrary != null;
+        internal bool IsZink => KosmicKrispLibrary != null;
     }
 
     internal static Selection ResolveSelection(string? angleDirectory)
@@ -32,9 +32,11 @@ internal sealed unsafe class HostGlLibrary
         if (backend == "zink")
         {
             var library = Environment.GetEnvironmentVariable(ZinkLibraryEnvironment);
-            var vulkan = Environment.GetEnvironmentVariable(ZinkVulkanEnvironment);
+            var vulkan = Environment.GetEnvironmentVariable(ZinkDriverEnvironment);
             if (string.IsNullOrWhiteSpace(library) || string.IsNullOrWhiteSpace(vulkan))
-                throw new InvalidOperationException($"Set {ZinkLibraryEnvironment} and {ZinkVulkanEnvironment} to the host Zink framework executable and Vulkan loader or ICD.");
+                throw new InvalidOperationException($"Set {ZinkLibraryEnvironment} and {ZinkDriverEnvironment} to the absolute Host Zink and KosmicKrisp framework executables.");
+            if (!Path.IsPathFullyQualified(library) || !Path.IsPathFullyQualified(vulkan))
+                throw new InvalidOperationException($"{ZinkLibraryEnvironment} and {ZinkDriverEnvironment} must be absolute host paths.");
             return new(Path.GetFullPath(library), Path.GetFullPath(vulkan));
         }
         if (!string.IsNullOrEmpty(backend) && backend != "angle")
@@ -161,11 +163,7 @@ internal sealed unsafe class HostGlLibrary
         {
             if (zink)
             {
-                if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsIOS())
-                    throw new PlatformNotSupportedException("The direct Host Zink framework currently targets Apple hosts.");
-                _vulkan = NativeLibrary.Load(selection.VulkanLibrary!);
-                if (!NativeLibrary.TryGetExport(_vulkan, "vkGetInstanceProcAddr", out var resolver))
-                    resolver = NativeLibrary.GetExport(_vulkan, "vk_icdGetInstanceProcAddr");
+                _vulkan = KosmicKrispHost.Load(selection.KosmicKrispLibrary!, ZinkDriverEnvironment, out var resolver);
                 _egl = NativeLibrary.Load(directory);
                 _shutdownZink = (delegate* unmanaged[Cdecl]<void>)Egl("podish_zink_shutdown_direct");
                 var initializeDirect = (delegate* unmanaged[Cdecl]<nint, nint>)Egl("podish_zink_initialize_direct");

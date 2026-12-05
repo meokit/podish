@@ -53,6 +53,15 @@ physical device before creating the guest device node. A missing,
 invalid or non-KosmicKrisp configured driver fails explicitly; there
 is no system Vulkan loader or alternate driver fallback. See [the Android profile and verified scope](direct-vulkan-android-wsi.md).
 
+Host Zink is also restricted to the same real KosmicKrisp ICD. It uses
+`PODISH_HOST_GL_BACKEND=zink`, `PODISH_HOST_ZINK_LIBRARY` and
+`PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY` (absolute framework executables).
+This selects only the native GL producer, without implicitly exposing
+the guest Vulkan device; set `PODISH_KOSMICKRISP_LIBRARY` separately
+if guest Direct Vulkan is desired. Both producers use the same native
+ICD loading and driver identity check in `KosmicKrispHost`. See
+[Direct Host GL](direct-host-gl.md) for the common GL presentation path.
+
 The compositor can sample a validated shared fd through imported storage
 buffer memory and can wrap compatible host Metal textures. No cross-device
 native VkImage or pointer crosses the guest boundary. The shared backing

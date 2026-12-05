@@ -2,7 +2,7 @@
 # Real guest Wayland loader and GPU compositor, independent shared backing.
 set -euo pipefail
 if [[ $# != 5 ]]; then
-    echo "Usage: $0 CLI_DLL I386_GLIBC_ROOTFS ZINK_FRAMEWORK VULKAN_DRIVER COMPOSITOR_FRAMEWORK
+    echo "Usage: $0 CLI_DLL I386_GLIBC_ROOTFS ZINK_FRAMEWORK KOSMICKRISP_LIBRARY COMPOSITOR_FRAMEWORK
        $0 CLI_DLL I386_GLIBC_ROOTFS ANGLE_DIR - COMPOSITOR_FRAMEWORK" >&2
     exit 2
 fi
@@ -24,11 +24,11 @@ if [[ $driver == - ]]; then
     export PODISH_HOST_GL_BACKEND=angle PODISH_ANGLE_DIR="$zink"
     expected=ANGLE
 else
-    export PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" PODISH_HOST_ZINK_VULKAN_LIBRARY="$driver"
+    export PODISH_HOST_GL_BACKEND=zink PODISH_HOST_ZINK_LIBRARY="$zink" PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY="$driver"
     expected=zink
 fi
 export PODISH_GLES_GUEST_DIR="$glue" PODISH_SHARED_GPU=1
-unset PODISH_DIRECT_VULKAN_LIBRARY
+unset PODISH_KOSMICKRISP_LIBRARY
 run=("${DOTNET:-dotnet}" "$cli" run --rm --network private --gles --wayland-server
       --compositor "$compositor" --log-level debug --rootfs "$root")
 "${run[@]}" --wayland-desktop-size 160x160 --log-file "$logs/probe-engine.log" \

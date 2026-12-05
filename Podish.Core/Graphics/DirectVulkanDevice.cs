@@ -6,13 +6,15 @@ using Fiberish.Native;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
+using ApplicationInfo = Podish.Core.Graphics.KosmicKrispHost.ApplicationInfo;
+using InstanceInfo = Podish.Core.Graphics.KosmicKrispHost.InstanceInfo;
 
 namespace Podish.Core.Graphics;
 
 /// <summary>Opt-in, headless Vulkan discovery and resource bridge. Not an Android Vulkan HAL or a full ICD.</summary>
 internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 {
-    internal const string LibraryEnvironment = "PODISH_KOSMICKRISP_LIBRARY";
+    internal const string LibraryEnvironment = KosmicKrispHost.GuestLibraryEnvironment;
     internal const string Name = DirectVulkanAbi.Device;
     internal const string GuestPath = "/run/podish-vulkan-direct";
     private const int Success = 0, Incomplete = 5, InitializationFailed = -3,
@@ -35,21 +37,14 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
 
     internal DirectVulkanDevice(string path, ILogger logger, bool nativeBufferBackingAvailable = false)
     {
-        if (!(OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) ||
-            RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
-            throw new PlatformNotSupportedException("Direct Vulkan requires KosmicKrisp on an Apple ARM64 host.");
-        if (!Path.IsPathFullyQualified(path))
-            throw new ArgumentException("PODISH_KOSMICKRISP_LIBRARY must be an absolute host path.", nameof(path));
         _nativeBuffersRequested = nativeBufferBackingAvailable && OperatingSystem.IsMacOS() &&
             Environment.GetEnvironmentVariable("PODISH_DIRECT_VULKAN_NATIVE_BUFFER") == "1";
-        _library = NativeLibrary.Load(path);
+        _library = KosmicKrispHost.Load(path, LibraryEnvironment, out var resolver);
         try
         {
-            // Bind directly to the packaged ICD, never the system Vulkan loader.
-            _getProc = (delegate* unmanaged<nint, byte*, nint>)NativeLibrary.GetExport(_library, "vk_icdGetInstanceProcAddr");
+            _getProc = (delegate* unmanaged<nint, byte*, nint>)resolver;
             _create = (delegate* unmanaged<void*, void*, nint*, int>)Proc(0, "vkCreateInstance\0"u8);
             if (_create == null) throw new EntryPointNotFoundException("Host Vulkan vkCreateInstance");
-            ValidateKosmicKrisp();
             logger.LogInformation("Initialized KosmicKrisp direct Vulkan driver");
             _shaderValidator = DirectVulkanShaderValidator.TryLoad(
                 Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment), logger);
@@ -59,54 +54,6 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             NativeLibrary.Free(_library);
             throw;
         }
-    }
-
-    // Driver identity is queried once, before exposing any guest device. A name,
-    // filename or an ICD resolver alone does not identify the native backend.
-    // The driver chosen by the administrator is trusted, not guest code.
-    private void ValidateKosmicKrisp()
-    {
-        const uint version12 = Version10 | (2u << 12);
-        const uint kosmicKrispDriverId = 28; // VK_DRIVER_ID_MESA_KOSMICKRISP, pinned Vulkan-Headers
-        var application = new ApplicationInfo { SType = 0, ApiVersion = version12 };
-        var info = new InstanceInfo { SType = 1, Application = &application };
-        nint instance = 0;
-        if (_create(&info, null, &instance) != Success || instance == 0)
-            throw new InvalidOperationException("Could not initialize the KosmicKrisp Vulkan 1.2 identity probe.");
-        var destroy = (delegate* unmanaged<nint, void*, void>)Proc(instance, "vkDestroyInstance\0"u8);
-        if (destroy == null) throw new EntryPointNotFoundException("KosmicKrisp vkDestroyInstance");
-        try
-        {
-            var enumerate = (delegate* unmanaged<nint, uint*, nint*, int>)Proc(instance, "vkEnumeratePhysicalDevices\0"u8);
-            var properties = (delegate* unmanaged<nint, void*, void>)Proc(instance, "vkGetPhysicalDeviceProperties2\0"u8);
-            if (enumerate == null || properties == null)
-                throw new EntryPointNotFoundException("KosmicKrisp physical device identity queries");
-            uint count = 0;
-            if (enumerate(instance, &count, null) != Success || count is 0 or > MaxPhysicalDevices)
-                throw new InvalidOperationException("KosmicKrisp reported no usable physical devices.");
-            Span<nint> physical = stackalloc nint[(int)count];
-            fixed (nint* devices = physical)
-                if (enumerate(instance, &count, devices) != Success || count != physical.Length)
-                    throw new InvalidOperationException("KosmicKrisp physical device enumeration failed.");
-
-            // LP64 VkPhysicalDeviceProperties2 and VkPhysicalDeviceDriverProperties
-            // sizes are 840 and 536 respectively (checked against pinned headers).
-            Span<byte> props = stackalloc byte[840];
-            Span<byte> driver = stackalloc byte[536];
-            foreach (nint device in physical)
-            {
-                InitHeader(props, 1000059001);
-                InitHeader(driver, 1000196000);
-                fixed (byte* p = props, d = driver)
-                {
-                    PutPointer(props, 8, d);
-                    properties(device, p);
-                }
-                if (U32(driver, 16) != kosmicKrispDriverId)
-                    throw new InvalidOperationException("Unsupported native Vulkan driver: only KosmicKrisp is supported.");
-            }
-        }
-        finally { destroy(instance, null); }
     }
 
     internal void Mount(SyscallManager syscalls)
@@ -488,22 +435,6 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
     {
         fixed (byte* pointer = name)
             return ((delegate* unmanaged<nint, byte*, nint>)s.GetDeviceProc)(device, pointer);
-    }
-
-    // Vulkan LP64 layouts, deliberately reconstructed rather than passing any
-    // guest pointers (including pNext, strings or allocator callbacks) to the driver.
-    [StructLayout(LayoutKind.Explicit, Size = 48)]
-    private struct ApplicationInfo
-    {
-        [FieldOffset(0)] public uint SType;
-        [FieldOffset(44)] public uint ApiVersion;
-    }
-
-    [StructLayout(LayoutKind.Explicit, Size = 64)]
-    private struct InstanceInfo
-    {
-        [FieldOffset(0)] public uint SType;
-        [FieldOffset(24)] public ApplicationInfo* Application;
     }
 
     private int Create(Session s, FiberTask task, ulong info, ulong allocator, ulong output, uint fd)
