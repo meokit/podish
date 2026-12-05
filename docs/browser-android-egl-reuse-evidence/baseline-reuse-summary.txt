@@ -1,0 +1,29 @@
+Global live module exact-byte reuse (cumulative successful installs):
+T+10.478 {"installs":16664,"exact":840,"other":840,"same":0,"matchBytes":403725,"replaced":14616,"released":1024,"replaceAge":[0,0,1877,8286,4453],"releaseAge":[0,67,622,335,0],"live":1024,"liveBytes":811251,"peakBytes":1092869}
+T+20.564 {"installs":18135,"exact":923,"other":923,"same":0,"matchBytes":443967,"replaced":16087,"released":1024,"replaceAge":[0,0,1877,8682,5528],"releaseAge":[0,67,622,335,0],"live":1024,"liveBytes":749242,"peakBytes":1092869}
+T+36.241 {"installs":18238,"exact":932,"other":932,"same":0,"matchBytes":448351,"replaced":16190,"released":1024,"replaceAge":[0,0,1877,8682,5631],"releaseAge":[0,67,622,335,0],"live":1024,"liveBytes":733071,"peakBytes":1092869}
+T+47.285 {"installs":18261,"exact":932,"other":932,"same":0,"matchBytes":448351,"replaced":16213,"released":1024,"replaceAge":[0,0,1877,8682,5654],"releaseAge":[0,67,622,335,0],"live":1024,"liveBytes":726645,"peakBytes":1092869}
+T+87.395 {"installs":18262,"exact":932,"other":932,"same":0,"matchBytes":448351,"replaced":16214,"released":1024,"replaceAge":[0,0,1877,8682,5655],"releaseAge":[0,67,622,335,0],"live":1024,"liveBytes":725891,"peakBytes":1092869}
+Worker tid=196 t=36.223 dynamic first-entry samples=106828
+pc=0xf4a00aa0 codehash=0xb6979df5e93edf33 estimate=2274 lower=2274 observed_epochs=25 cache_generations=1..5
+pc=0xf4a00aa4 codehash=0x107c1b16f12fb954 estimate=2201 lower=2201 observed_epochs=24 cache_generations=1..5
+pc=0xee967998 codehash=0x9b1874e421db1b96 estimate=1078 lower=316 observed_epochs=1 cache_generations=5..5
+pc=0xee9678f0 codehash=0x5038ccf686893bab estimate=930 lower=168 observed_epochs=1 cache_generations=5..5
+pc=0xee91bedc codehash=0x651f82cf0159cecf estimate=859 lower=157 observed_epochs=2 cache_generations=5..5
+pc=0xee91beb0 codehash=0xf1a0e7b8c1c7f60c estimate=849 lower=147 observed_epochs=2 cache_generations=5..5
+pc=0xf49f4a3c codehash=0xbbf80c505257d60a estimate=812 lower=51 observed_epochs=1 cache_generations=5..5
+pc=0xf4a72028 codehash=0xa543007fe57aeebf estimate=810 lower=49 observed_epochs=1 cache_generations=5..5
+pc=0xf4a71d68 codehash=0xa4c2e07fe4a1385f estimate=811 lower=47 observed_epochs=1 cache_generations=5..5
+pc=0xeedf2bd0 codehash=0x5cb1b09d756e583d estimate=824 lower=23 observed_epochs=1 cache_generations=5..5
+pc=0xeedf2ca4 codehash=0xfd8b2c57520ead44 estimate=816 lower=15 observed_epochs=1 cache_generations=5..5
+pc=0xeea4af20 codehash=0xaf63d460ea01def5 estimate=815 lower=11 observed_epochs=1 cache_generations=5..6
+top-12 lower-bound sample share=5.11%
+global_samples=181583
+global_live=1024
+global_arenas=1
+global_replaced_uses=6082,2538,4268,2719,582,
+global_released_uses=691,169,133,15,16,
+global_live_uses=598,192,164,55,15,
+Use buckets: zero/one/2–7/8–63/>=64 sampled uses per slot; not exact execution counts.
+Lifetime buckets (global JS): <1/<10/<100/<1000/>=1000 ms.
+Live byte matches were compared exactly; worker code identity uses a bounded hashed sample.
