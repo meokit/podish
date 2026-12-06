@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.JavaScript;
@@ -6,6 +7,7 @@ using System.Runtime.Versioning;
 using System.Text;
 using Fiberish.Core;
 using Fiberish.Core.Net;
+using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Podish.Core;
 
@@ -209,12 +211,14 @@ public static partial class BrowserExports
 
         context.SetLogObserver(EmitManagedLog);
 
+        var touchscreen = android ? new VirtualConsoleInput() : null;
         try
         {
             var device = android ? config ?? AndroidDeviceConfig.Default : null;
             var spec = device is not null
                 ? device.CreateBrowserSpec(imageJsonUrl, (ushort)rows, (ushort)cols, (runtime, scheduler, uts, ownerPid) =>
                 {
+                    touchscreen!.RegisterTouchscreen(runtime.Syscalls, scheduler);
                     if (!hardwareDisplay)
                         BrowserAndroidDesktop.Register(runtime, scheduler, uts, ownerPid, device.Width, device.Height);
                     if (angleWebGpuProbe || hardwareDisplay)
@@ -267,6 +271,18 @@ public static partial class BrowserExports
                 if (!data.IsEmpty)
                     state.EnqueueOutput(data);
             });
+
+            if (touchscreen != null)
+            {
+                state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventTouch, payload =>
+                {
+                    if (payload.Length != 5 || payload[4] > 1)
+                        return;
+                    int x = BinaryPrimitives.ReadUInt16LittleEndian(payload);
+                    int y = BinaryPrimitives.ReadUInt16LittleEndian(payload[2..]);
+                    touchscreen.PublishTouch(x, y, device!.Width, device.Height, payload[4] != 0);
+                });
+            }
 
             lock (Sync)
             {

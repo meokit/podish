@@ -1,3 +1,4 @@
+import {createTouchQueue} from './desktop-touch.js'
 import {
     attachQueue,
     createQueueStorage,
@@ -5,6 +6,7 @@ import {
     EVENT_INPUT_BYTES,
     EVENT_OUTPUT_BYTES,
     EVENT_RESIZE,
+    EVENT_TOUCH,
 } from '../public/sab-ring.mjs'
 import {
     attachInterruptController,
@@ -496,6 +498,21 @@ export function createPodishWorkerClient() {
         return Promise.resolve(written)
     }
 
+    const touchQueue = createTouchQueue(({x, y, pressed}) => {
+        const payload = new Uint8Array(5)
+        const view = new DataView(payload.buffer)
+        view.setUint16(0, x, true)
+        view.setUint16(2, y, true)
+        payload[4] = pressed ? 1 : 0
+        const written = sabState.input.tryWritePacketLossy(EVENT_TOUCH, payload)
+        if (written > 0) sabState.irq.signal(IRQ_INPUT_READY)
+        return written > 0
+    })
+
+    function writeTouch(x, y, pressed) {
+        touchQueue.push(x, y, pressed)
+    }
+
     function writeResize(rows, cols) {
         const payload = new Uint8Array(4)
         const view = new DataView(payload.buffer)
@@ -591,12 +608,14 @@ export function createPodishWorkerClient() {
         },
         writeInput,
         writeResize,
+        writeTouch,
         stopSession,
         signalSchedulerWake,
         startRunLoop,
         terminate() {
             if (terminated) return
             terminated = true
+            touchQueue.dispose()
             worker.terminate()
             rejectReady(new Error('Session stopped.'))
             if (activeTimerId !== null) globalThis.clearTimeout(activeTimerId)
@@ -653,6 +672,10 @@ export async function callWorker(method, args = [], transfer = []) {
 
 export function writeSessionInput(bytes) {
     return getLegacyWorker().writeInput(bytes)
+}
+
+export function writeSessionTouch(x, y, pressed) {
+    getLegacyWorker().writeTouch(x, y, pressed)
 }
 
 export function writeSessionResize(rows, cols) {

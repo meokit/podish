@@ -1,3 +1,4 @@
+import {desktopTouchHandlers} from './desktop-touch.js'
 import {useEffect, useRef, useState} from 'react'
 import {defaultDevice, policy, readLibrary, runtimeBlocker, saveLibrary, validateDevice} from './android-device-config.js'
 import {createPodishWorkerClient} from './worker-client.js'
@@ -47,6 +48,7 @@ export default function AndroidDevices() {
     const [showLog, setShowLog] = useState(false)
     const [network, setNetwork] = useState(false)
     const canvas = useRef(null)
+    const desktopPointer = useRef(null)
     const current = useRef(null)
     const logBuffer = useRef('')
     const logTimer = useRef(null)
@@ -107,6 +109,7 @@ export default function AndroidDevices() {
     }, [busy, dirty])
 
     function clearSession() {
+        desktopPointer.current = null
         setFrameSeen(false)
         setStatus('idle')
         setDetail('')
@@ -185,6 +188,7 @@ export default function AndroidDevices() {
         if (!draft || invalid || busy || dirty || blocker || current.current) return
         const session = {client: null, stage: 'preparing', stopTimer: null}
         current.current = session
+        desktopPointer.current = null
         logBuffer.current = ''
         setLog('')
         setNotice('')
@@ -288,7 +292,7 @@ export default function AndroidDevices() {
                     <h1>Make room for<br/>a little Android.</h1>
                     <p>Create a lightweight device profile for a prepared ARM64 image. Start a local software-rendered session when you’re ready.</p>
                     <button className="android-primary" type="button" onClick={() => createDevice()}>+ Create your first device</button>
-                    <small>Preview · display only · no APK installation or touch input yet</small>
+                    <small>Preview · experimental single touch · no APK installation yet</small>
                 </section> : <>
                     <div className="android-main-heading"><div><div className="android-kicker">DEVICE / ANDROID 13</div><h1>{draft.name || 'New device'}</h1><p>ARM64 · Software graphics · Temporary storage</p></div>
                         <div className="android-heading-actions"><button type="button" className="android-secondary" disabled={busy || Boolean(invalid)} onClick={() => saveDownload(draft)}>Export JSON</button>
@@ -298,7 +302,7 @@ export default function AndroidDevices() {
                             <div className="android-panel-head"><div><span className="android-kicker">SESSION</span><h2>Display</h2></div><span className={`android-status ${status}`} role="status"><span className="android-dot"/>{statusNames[status]}</span></div>
                             <div className="android-screen-zone">
                                 <div className={`android-screen ${draft.orientation === 'portrait' ? 'android-portrait' : ''}`} style={{aspectRatio: `${dimensions.width} / ${dimensions.height}`}}>
-                                    <canvas ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display, view only" className={displayVisible ? '' : 'android-canvas-hidden'}/>
+                                    <canvas ref={canvas} width={dimensions.width} height={dimensions.height} aria-label="Android guest display" {...desktopTouchHandlers(desktopPointer, (x, y, pressed) => current.current?.client?.writeTouch(x, y, pressed), () => current.current?.stage === 'display')} className={displayVisible ? '' : 'android-canvas-hidden'}/>
                                     {!displayVisible && <div className="android-screen-message"><DeviceIcon portrait={draft.orientation === 'portrait'}/><strong>{busy ? 'Waiting for guest frames' : 'Display offline'}</strong><small>{dimensions.width} × {dimensions.height} · {policy.dpi} dpi</small></div>}
                                 </div>
                             </div>
@@ -325,7 +329,7 @@ export default function AndroidDevices() {
                             <button type="button" className="android-save" disabled={busy || Boolean(invalid) || !dirty} onClick={saveDevice}>{selected ? 'Save changes' : 'Save device'}</button>
                         </section>
                     </div>
-                    <section className="android-capabilities"><div><span className="android-kicker">MANAGED BY PODISH</span><h2>Runtime profile</h2></div><dl><div><dt>Processor</dt><dd>1 vCPU · Exact Wasm profile</dd></div><div><dt>Graphics</dt><dd>Software / Wayland SHM</dd></div><div><dt>Storage</dt><dd>Temporary tmpfs</dd></div><div><dt>Network</dt><dd>Browser host bridge</dd></div></dl><p>Android touch, audio, APK installation, pause and persistent guest data are not available in this preview. Hardware graphics remain experimental.</p></section>
+                    <section className="android-capabilities"><div><span className="android-kicker">MANAGED BY PODISH</span><h2>Runtime profile</h2></div><dl><div><dt>Processor</dt><dd>1 vCPU · Exact Wasm profile</dd></div><div><dt>Graphics</dt><dd>Software / Wayland SHM</dd></div><div><dt>Storage</dt><dd>Temporary tmpfs</dd></div><div><dt>Network</dt><dd>Browser host bridge</dd></div></dl><p>Single-touch input is experimental. Audio, APK installation, pause and persistent guest data are not available in this preview. Hardware graphics remain experimental.</p></section>
                     {showLog && <section className="android-panel android-diagnostics"><div className="android-panel-head"><div><span className="android-kicker">LOCAL LOGS</span><h2>Boot diagnostics</h2></div><button type="button" className="android-secondary" disabled={!log || !navigator.clipboard} onClick={() => void navigator.clipboard.writeText(log).then(() => setNotice('Diagnostics copied. Review for private paths before sharing.'), error => setNotice(`Copy failed: ${error.message}`))}>Copy output</button></div><pre>{log || 'No boot output yet.'}</pre><p className="android-hint">Last 48,000 characters; not saved or uploaded. Engine output may include image paths.</p></section>}
                 </>}
             </main>

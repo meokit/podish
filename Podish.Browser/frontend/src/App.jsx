@@ -1,3 +1,4 @@
+import {desktopTouchHandlers} from './desktop-touch.js'
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react'
 import {Terminal} from '@xterm/xterm'
 import {FitAddon} from '@xterm/addon-fit'
@@ -12,7 +13,8 @@ import {
     startSessionRunLoop,
     wakeSessionRuntime,
     writeSessionInput,
-    writeSessionResize
+    writeSessionResize,
+    writeSessionTouch
 } from './worker-client'
 import {getTerminalTheme} from './color-scheme'
 
@@ -164,6 +166,7 @@ function ImportRootfsModal({open, busy, selectedFileName, onPickFile, onCancel, 
 export default function App() {
     const terminalRef = useRef(null)
     const desktopRef = useRef(null)
+    const desktopPointer = useRef(null)
     const xtermRef = useRef(null)
     const fitRef = useRef(null)
     const bootFlowStartedRef = useRef(false)
@@ -518,7 +521,8 @@ export default function App() {
             <main className="flex min-h-0 flex-1 flex-col px-0 pb-0 pt-0 sm:px-4 sm:pb-4 sm:pt-3">
                 {androidImage && (
                     <canvas ref={desktopRef} width={540} height={320} aria-label="Android desktop"
-                            className="mx-auto mb-3 max-h-[65dvh] max-w-full bg-black"/>
+                            {...desktopTouchHandlers(desktopPointer, writeSessionTouch)}
+                            className="mx-auto mb-3 max-h-[65dvh] max-w-full touch-none bg-black"/>
                 )}
                 <div
                     ref={terminalRef}

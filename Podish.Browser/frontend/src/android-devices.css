@@ -61,7 +61,7 @@
 .android-screen-zone { background: #10171b; border-radius: 12px; padding: clamp(10px, 2vw, 24px); min-height: 210px; display: grid; place-items: center; }
 .android-screen { position: relative; width: 100%; min-width: 0; background: #0b1115; border: 1px solid #36434c; border-radius: 12px; overflow: hidden; box-shadow: 0 9px 28px #080c1066; }
 .android-screen.android-portrait { max-width: 210px; }
-.android-screen canvas { position: absolute; width: 100%; height: 100%; object-fit: contain; }
+.android-screen canvas { position: absolute; width: 100%; height: 100%; object-fit: contain; touch-action: none; }
 .android-canvas-hidden { visibility: hidden; }
 .android-screen-message { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: #8fa1a9; text-align: center; padding: 8px; }
 .android-screen-message svg { color: var(--and-accent); }
