@@ -138,6 +138,27 @@ static void mapped(void) {
     CHECK(pread(fd, bytes, sizeof(bytes), 4094) == 4 && !memcmp(bytes, "mmap", 4));
     CHECK(close(fd) == 0 && unlink(path) == 0);
 }
+static void mapped_read(void) {
+    char path[PATH_MAX];
+    name(path, "mapped-read");
+    int fd = open_file("mapped-read", O_CREAT | O_EXCL | O_RDWR);
+    CHECK(ftruncate(fd, 8192) == 0);
+    CHECK(pwrite(fd, "mapping", 7, 4093) == 7);
+    CHECK(fsync(fd) == 0 && close(fd) == 0);
+    fd = open_file("mapped-read", O_RDONLY);
+    char* mapping = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    CHECK(mapping != MAP_FAILED);
+    // Force both cold mapped pages after the original guest FD is closed.
+    CHECK(close(fd) == 0);
+    CHECK(!memcmp(mapping + 4093, "mapping", 7));
+    mapping[4096] = 'X';
+    CHECK(mapping[4096] == 'X');
+    CHECK(munmap(mapping, 8192) == 0);
+    fd = open_file("mapped-read", O_RDONLY);
+    char bytes[7];
+    CHECK(pread(fd, bytes, sizeof(bytes), 4093) == 7 && !memcmp(bytes, "mapping", 7));
+    CHECK(close(fd) == 0 && unlink(path) == 0);
+}
 static void permissions(void) {
     char path[PATH_MAX];
     name(path, "private");
@@ -244,6 +265,8 @@ int main(int argc, char** argv) {
         metadata();
     else if (!strcmp(phase, "mapped"))
         mapped();
+    else if (!strcmp(phase, "mapped_read"))
+        mapped_read();
     else if (!strcmp(phase, "permissions"))
         permissions();
     else if (!strcmp(phase, "statfs"))

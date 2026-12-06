@@ -46,7 +46,7 @@ p.add_argument("--wwwroot", type=Path, required=True)
 p.add_argument("--image", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
 p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"))
+p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"))
 p.add_argument("--deadline", type=float, default=60)
 args = p.parse_args()
 args.out.mkdir(parents=True, exist_ok=False)
@@ -86,7 +86,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=args.chrome, headless=True)
             context = browser.new_context()
-            for phase in args.phase or ("basic", "namespace", "metadata", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"):
+            for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"):
                 page = context.new_page()
                 logs = []
                 page.on("console", lambda message: logs.append(message.text))
