@@ -42,6 +42,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     }
     internal readonly record struct StorageAccess(uint Offset, uint Length, bool Read, bool Write);
     internal sealed record StorageRequirement(DescriptorAddress Address, uint DeclaredCount, uint MinimumBytes, StorageAccess[] Accesses, bool RobustEligible);
+    internal readonly record struct InputAttachmentRequirement(DescriptorAddress Address, uint Index);
     internal readonly record struct StorageImageRequirement(DescriptorAddress Address, bool Global, bool Read, bool Write);
     internal readonly record struct SampleRequirement(DescriptorAddress Image, DescriptorAddress? Sampler, uint ViewType, uint Stages, uint ImageCount = 1);
     internal static SampleRequirement[] MergeSamples(ReadOnlySpan<SampleRequirement> vertex, ReadOnlySpan<SampleRequirement> fragment)
@@ -60,7 +61,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
     internal enum Interpolation : byte { Smooth, Flat, NoPerspective }
     internal readonly record struct InterfaceVariable(uint Location, uint Components,
         Interpolation Mode = Interpolation.Smooth);
-    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false, bool PointSizeOne = false, uint PushMask = 0, DirectVulkanComputeDomain? ComputeDomain = null, StorageImageRequirement[]? StorageImages = null, uint SharedBytes = 0);
+    internal sealed record Shader(uint Stage, byte[] EntryPoint, UniformRequirement[] Uniforms, SampleRequirement[] Samples, InterfaceVariable[] Inputs, InterfaceVariable[] Outputs, StorageRequirement[] Storages, uint PushBytes, bool Multiview, bool RequiresInstanceZero, uint FragmentOutputMask, uint? LayerIndex = null, bool WritesViewportIndex = false, bool PointSizeOne = false, uint PushMask = 0, DirectVulkanComputeDomain? ComputeDomain = null, StorageImageRequirement[]? StorageImages = null, uint SharedBytes = 0, InputAttachmentRequirement[]? InputAttachments = null);
 
     internal static bool VaryingsCompatible(ReadOnlySpan<InterfaceVariable> vertex, ReadOnlySpan<InterfaceVariable> fragment)
     {
@@ -312,6 +313,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
         private readonly Dictionary<(uint Root, uint Element, uint Member), uint> _resourceAccesses = [];
         private readonly Dictionary<uint, uint> _imageLoads = [];
         private readonly Dictionary<uint, (uint Root, uint Element)> _opaquePointers = [];
+        private readonly HashSet<uint> _inputAttachmentTypes = [], _inputAttachmentReads = [], _zeroInt2 = [];
+        private readonly Dictionary<uint, uint> _inputAttachmentIndices = [];
+        private bool _inputAttachmentCapability;
         private readonly Dictionary<uint, (uint Image, uint Sampler, uint Element)> _sampledValues = [];
         private readonly HashSet<(uint Image, uint Sampler, uint Element)> _samples = [];
         private const uint CombinedArrayCap = 48;
@@ -713,6 +717,14 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 _opaquePointers.Add(resultId, (w[3], element));
                 return true;
             }
+            if (_model == Fragment && op == Op.ImageRead)
+            {
+                if (w.Length != 5 || !Float4(typeId) ||
+                    !_imageLoads.TryGetValue(w[3], out uint input) ||
+                    !_inputAttachmentTypes.Contains(_valueTypes[w[3]]) || !_zeroInt2.Contains(w[4])) return false;
+                _inputAttachmentReads.Add(input);
+                return true;
+            }
             if (MultiCompute && (opaqueResult || op is Op.ImageRead or Op.ImageWrite))
             {
                 if (op == Op.Load && opaqueResult && _storageImageTypes.Contains(typeId) && w.Length == 4 &&
@@ -758,7 +770,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         if (w.Length != 5 || _types[typeId].Kind != Op.TypeSampledImage ||
                             !_imageLoads.TryGetValue(w[3], out uint image) || !_imageLoads.TryGetValue(w[4], out uint sampler) ||
                             _types[_valueTypes[w[3]]].Kind != Op.TypeImage || _types[_valueTypes[w[4]]].Kind != Op.TypeSampler ||
-                            _types[typeId].A != _valueTypes[w[3]]) return false;
+                            _types[typeId].A != _valueTypes[w[3]] || _inputAttachmentTypes.Contains(_valueTypes[w[3]])) return false;
                         _sampledValues.Add(resultId, (image, sampler, 0));
                         return true;
                     case Op.ImageSampleImplicitLod:
@@ -891,6 +903,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             switch ((Op)opcode)
             {
                 case Op.Capability:
+                    if (w[1] == 40) { _inputAttachmentCapability = true; return true; }
                     if (shaderViewportIndexLayer && w[1] == ShaderViewportIndexLayerCapability) return true;
                     if (drawParameters && w[1] == DrawParametersCapability) return true;
                     if (storage16 && w[1] == StorageBuffer16BitCapability) return true;
@@ -946,6 +959,13 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (!Storage(w[2]) || (w[2] == UniformConstant) != (OpaqueType(w[3]) || CombinedArray(_types[w[3]], out _))) return false;
                     _types[resultId] = new Type(Op.TypePointer, w[3], w[2]); return true;
                 case Op.TypeImage:
+                    if (_model == Fragment && w.Length == 9 && Float32(w[2]) && w[3] == 6 &&
+                        w[4] == 0 && w[5] == 0 && w[6] == 0 && w[7] == 2 && w[8] == 0)
+                    {
+                        _types[resultId] = new Type(Op.TypeImage, w[2], 1);
+                        _inputAttachmentTypes.Add(resultId);
+                        return true;
+                    }
                     // float, 2D, 2D array or non-array cube, non-depth, single sample,
                     // sampled (not storage), Unknown image format.
                     if (MultiCompute && w.Length == 9 && Float32(w[2]) && w[3] == 1 && w[4] == 0 &&
@@ -969,6 +989,8 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (w.Length == 4 && Float32(typeId)) _floatConstants[resultId] = BitConverter.UInt32BitsToSingle(w[3]);
                     return true;
                 case Op.ConstantComposite:
+                    if (Int2(typeId) && w.Length == 5 && _constants.TryGetValue(w[3], out uint zeroX) && zeroX == 0 &&
+                        _constants.TryGetValue(w[4], out uint zeroY) && zeroY == 0) _zeroInt2.Add(resultId);
                     // In Vulkan 1.0 the WorkgroupSize builtin may override
                     // LocalSize. Both encodings must agree on the reviewed size,
                     // not just the execution mode.
@@ -985,6 +1007,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     }
                     return true;
                 case Op.ConstantNull:
+                    if (Int2(typeId)) _zeroInt2.Add(resultId);
                     if (Int32(typeId)) _constants[resultId] = 0;
                     if (Float32(typeId)) _floatConstants[resultId] = 0;
                     return true;
@@ -1025,6 +1048,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         case 24: return MultiCompute && _nonWritableImages.Add(w[1]);
                         case 25: return MultiCompute && _nonReadableImages.Add(w[1]);
                         case 34: return _descriptorSets.TryAdd(w[1], w[3]); // DescriptorSet
+                        case 43: return w.Length == 4 && w[3] == 0 && _inputAttachmentIndices.TryAdd(w[1], w[3]);
                         case 13: return _interpolation.TryAdd(w[1], Interpolation.NoPerspective);
                         case 14: return _interpolation.TryAdd(w[1], Interpolation.Flat);
                         case 0: case 18: case 42: return true; // precision/invariant/no contraction
@@ -1298,6 +1322,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             var uniforms = new List<UniformRequirement>();
             var storages = new List<StorageRequirement>();
             var storageImages = new List<StorageImageRequirement>();
+            var inputAttachments = new List<InputAttachmentRequirement>();
             var opaqueAddresses = new Dictionary<uint, (DescriptorAddress Address, uint Count, uint ValueType)>();
             var resources = new HashSet<DescriptorAddress>();
             var declaredBindings = new HashSet<(uint Set, uint Binding)>();
@@ -1327,7 +1352,14 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     var address = new DescriptorAddress(sampleSet, sampleBinding, 0);
                     if (!resources.Add(address)) return null;
                     if (MultiCompute ? ++storageResources > storageCap : (opaqueResources += opaqueCount) > opaqueCap) return null;
-                    if (MultiCompute)
+                    if (_inputAttachmentTypes.Contains(opaqueType))
+                    {
+                        if (_model != Fragment || opaqueCount != 1 || inputAttachments.Count != 0 ||
+                            !_inputAttachmentIndices.TryGetValue(id, out uint index) || index != 0 ||
+                            !_inputAttachmentReads.Contains(id)) return null;
+                        inputAttachments.Add(new(address, index));
+                    }
+                    else if (MultiCompute)
                     {
                         if (!_storageImageAccesses.TryGetValue(id, out var access) ||
                             _nonWritableImages.Contains(id) == _nonReadableImages.Contains(id)) return null;
@@ -1514,7 +1546,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 if (_types[imageType].Kind == Op.TypeSampledImage) imageType = _types[imageType].A;
                 samples.Add(new SampleRequirement(image.Address with { Element = sample.Element }, sampler, _types[imageType].B, _model == Vertex ? 1u : 16u, image.Count));
             }
-            if (usedOpaque.Count != opaqueAddresses.Count || storageImages.Count != _storageImageAccesses.Count ||
+            if (_inputAttachmentCapability != (inputAttachments.Count != 0) ||
+                inputAttachments.Count != _inputAttachmentIndices.Count || inputAttachments.Count != _inputAttachmentReads.Count ||
+                usedOpaque.Count != opaqueAddresses.Count || storageImages.Count != _storageImageAccesses.Count ||
                 _nonWritableImages.Count + _nonReadableImages.Count != storageImages.Count) return null;
             // Bounded plain float user inputs and reviewed varying modes, no
             // fragment depth/sample output. The attribute profile
@@ -1527,7 +1561,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             if (computeDomain is { Multi: true } && !computeDomain.Allows(1, 1, 1)) return null;
             return _model == Vertex && positions == 1 || _model == Fragment && fragmentOutputs != 0 && (fragmentOutputs & (fragmentOutputs + 1)) == 0 ||
                 _model == Compute && storageWrites
-                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), outputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex, _pointSizeOne, pushMask, computeDomain, storageImages.ToArray(), _sharedBytes) : null;
+                ? new Shader(_model == Vertex ? 1u : _model == Fragment ? 16u : 32u, _entry, uniforms.ToArray(), samples.ToArray(), inputs.ToArray(), outputs.ToArray(), storages.ToArray(), pushBytes, _usesMultiview, _requiresInstanceZero, fragmentOutputs, _layerIndex, _writesViewportIndex, _pointSizeOne, pushMask, computeDomain, storageImages.ToArray(), _sharedBytes, inputAttachments.ToArray()) : null;
         }
     }
 }

@@ -124,7 +124,9 @@ static int promoted_queries(PFN_vkGetInstanceProcAddr get, VkInstance instance, 
           properties.properties.limits.pointSizeRange[0] == 1 && properties.properties.limits.pointSizeRange[1] == 1 &&
           properties.properties.limits.lineWidthRange[0] == 1 && properties.properties.limits.lineWidthRange[1] == 1 &&
           properties.properties.limits.maxPushConstantsSize <= 128 && properties.properties.limits.maxViewports == 1);
-    CHECK(properties.properties.limits.maxPerStageDescriptorSamplers == 48 &&
+    CHECK(properties.properties.limits.maxPerStageDescriptorInputAttachments == 1 &&
+          properties.properties.limits.maxDescriptorSetInputAttachments == 1 &&
+          properties.properties.limits.maxPerStageDescriptorSamplers == 48 &&
           properties.properties.limits.maxPerStageDescriptorSampledImages == 48 &&
           properties.properties.limits.maxDescriptorSetSamplers == 96 &&
           properties.properties.limits.maxDescriptorSetSampledImages == 96 &&

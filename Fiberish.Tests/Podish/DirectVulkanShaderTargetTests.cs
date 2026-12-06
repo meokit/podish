@@ -500,6 +500,40 @@ public sealed class DirectVulkanShaderTargetTests
     }
 
     [Fact]
+    public void PinnedValidatorReflectsScalarSubpassInputAndRejectsUnsupportedIndex()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("InputAttachmentShaderFixtures")!);
+        int accepted = 0;
+        foreach (Match module in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u").Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            var rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            string fixture = module.Groups[1].Value;
+            if (fixture.Contains("unsupported"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            if (fixture.EndsWith("_vert")) Assert.Empty(shader!.InputAttachments!);
+            else
+            {
+                Assert.Equal(16u, shader!.Stage);
+                Assert.Equal(new DirectVulkanShaderValidator.InputAttachmentRequirement(new(0, 3, 0), 0), Assert.Single(shader.InputAttachments!));
+                Assert.Empty(shader.Samples);
+                Assert.Empty(shader.StorageImages!);
+            }
+            ++accepted;
+        }
+        Assert.Equal(2, accepted);
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsAllStorageDescriptorElementsAndReadWriteOwnership()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

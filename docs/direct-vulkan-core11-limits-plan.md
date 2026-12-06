@@ -2028,3 +2028,33 @@ audits pass. The original token draw/compute/transfer/sync and
 stock PGR1 real three-frame GPU presentation/retirement/reacquire
 pass. PGR1 ABI, device/container byte budgets and guest core
 version are unchanged.
+
+### Native color input attachment
+
+The first standard input-attachment domain is a single scalar
+RGBA8, single-sample 2D image, owned and bound by the device. Two
+inline subpasses use distinct framebuffer views: attachment 0
+has full-scope clear, is written as color in subpass 0, and is read
+at input index 0 in subpass 1; attachment 1 is the sole color output
+in subpass 1. Both are stored in COLOR_ATTACHMENT_OPTIMAL at end.
+The native, BY_REGION color-output/write to fragment/input-read
+dependency is checked identically for RenderPass and RenderPass2.
+Host projection reserves both physical cells, transitions the
+defined source to SHADER_READ_ONLY_OPTIMAL on actual NextSubpass,
+and retains both images/views until retirement. Normal sampled
+feedback remains excluded; an input descriptor must refer to
+the exact framebuffer input view. The SPIRV-Tools policy accepts
+only scalar float SubpassData OpImageRead at constant zero
+coordinate and index zero. Input descriptors use their own native
+clamped stage/aggregate budget (1), participate in stage resources,
+and never accept a sampler or arbitrary image pointer.
+
+Real native RenderPass and RenderPass2 probes render the first red
+triangle on blue clear then use full-screen subpassLoad and channel
+permutation. All 1024 pixels match an independent geometric oracle
+(288 green and 736 red). Wrong dependency, wrong attachment reference,
+unsupported index, wrong subpass and another view of the same image
+are rejected in the direct fixture. Multisample/depth or layered
+inputs, input arrays, feedback, arbitrary attachment graphs and
+dynamic-rendering local read remain unsupported (minimum 4 input
+attachments still a blocker).

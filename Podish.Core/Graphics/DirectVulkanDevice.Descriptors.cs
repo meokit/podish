@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 internal sealed unsafe partial class DirectVulkanDevice
 {
     private const int MaxDescriptorLayouts = 16, MaxDescriptorPools = 8, MaxDescriptorSets = 32;
-    private const int MaxBindings = 8, MaxDescriptorBatch = 8, DescriptorTypes = 10;
+    private const int MaxBindings = 8, MaxDescriptorBatch = 8, DescriptorTypes = 11;
     private readonly record struct DescriptorBinding(uint Binding, uint Type, uint Count, int Start, uint Stages);
     private readonly record struct DescriptorRef(ulong A, ulong B, ulong Offset = 0, ulong Range = 0)
     {
@@ -106,7 +106,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     // Basic, dynamic buffers and reviewed compute storage images; no immutable samplers,
-    // input attachments, descriptor indexing, mutation or push descriptors.
+    // descriptor indexing, mutation or push descriptors. One scalar color input attachment.
     private static bool DescriptorType(uint type) => type < DescriptorTypes;
     private static bool ReferencedByDescriptors(Device d, ulong token)
     {
@@ -229,7 +229,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             var b = native.Slice(i * 24, 24);
             uint binding = U32(b, 0), type = U32(b, 4), n = U32(b, 8), stages = U32(b, 12);
             if (binding >= 32 || !DescriptorType(type) || n == 0 || n > profile.DescriptorSlots || stages == 0 || (stages & ~0x31u) != 0 ||
-                type == 3 && stages != 32 || U64(b, 16) != 0 || n > profile.DescriptorSlots - (uint)slots) return false;
+                type == 3 && stages != 32 || type == 10 && stages != 16 || U64(b, 16) != 0 || n > profile.DescriptorSlots - (uint)slots) return false;
             for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return false;
             totals[type] += n;
             layouts[i] = new(binding, type, n, slots, stages); slots += (int)n;
@@ -412,6 +412,13 @@ internal sealed unsafe partial class DirectVulkanDevice
             Put64(b, 0, view.Handle); reference = new(token, 0); return true;
         }
         ulong samplerToken = token, imageToken = U64(b, 8), sampler = 0, image = 0;
+        if (type == 10)
+        {
+            if (U32(b, 16) != ShaderReadLayout || !InputAttachmentView(d, imageToken, out var inputView, out _)) return false;
+            b.Clear(); Put64(b, 8, inputView.Handle); Put32(b, 16, ShaderReadLayout);
+            reference = new(imageToken, 0);
+            return true;
+        }
         if (type == 3)
         {
             if (U32(b, 16) != GeneralLayout || !StorageImageView(d, imageToken, out var storageView, out _)) return false;
@@ -649,7 +656,36 @@ internal sealed unsafe partial class DirectVulkanDevice
             c.ShaderReads.Add(read);
             c.Transfers.Add(new Transfer(read, null));
         }
-        return RecordTextureReads(d, c, pipeline);
+        return RecordTextureReads(d, c, pipeline) && RecordInputAttachmentReads(d, c, pipeline);
+    }
+
+    private static bool InputAttachmentView(Device d, ulong token, out GraphicsObject view, out Image image)
+    {
+        image = null!;
+        return GetGraphics(d, token, GraphicsKind.View, out view) && view.ViewType == 1 &&
+            view.ViewSelection == new ImageSelection(0, 1, 0, 1) && (view.ViewUsage & InputAttachment) != 0 &&
+            d.Images.TryGetValue(view.ParentA, out image!) && image.Imported == null && image.MemoryToken != 0 &&
+            image.Format == Rgba8 && image.Tiling == 0 && image.Samples == 1 && image.Mips == 1 && image.Layers == 1;
+    }
+
+    private static bool RecordInputAttachmentReads(Device d, CommandBuffer c, GraphicsObject pipeline)
+    {
+        if (pipeline.InputAttachments.Length == 0) return true;
+        if (c.ActiveSubpass != 1 || c.Level != 0 ||
+            !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
+            !GetGraphics(d, frame.ParentA, GraphicsKind.RenderPass, out var pass) || !pass.InputAttachmentPass ||
+            c.ActiveColorCount != 2 || c.ActiveColors[0].Uses.Length != 1) return false;
+        foreach (var input in pipeline.InputAttachments)
+        {
+            if (input.Index != 0 ||
+                !TryBoundDescriptor(d, c, pipeline, false, input.Address, 1, 10, 16, out var reference) ||
+                reference.A != frame.ColorViews[0] || !InputAttachmentView(d, reference.A, out var view, out var image))
+                return false;
+            var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout, image.Subresource(0, 0));
+            if (use == null || !use.Defined || !ReferenceEquals(use, c.ActiveColors[0].Uses[0])) return false;
+            UseGraphics(c, reference.A);
+        }
+        return true;
     }
 
     private static bool StorageImageView(Device d, ulong token, out GraphicsObject view, out Image image)

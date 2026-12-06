@@ -70,7 +70,9 @@ internal sealed class DirectVulkanPhysicalProfile
         Clamp(376, Math.Min(48u, pipelineSlots)); Clamp(412, Math.Min(96u, pipelineSlots));
         Clamp(372, Math.Min(1025u, pipelineSlots)); uint storageTotal = Clamp(404, Math.Min(1025u, pipelineSlots));
         Clamp(380, Math.Min(2u, pipelineSlots)); Clamp(416, Math.Min(2u, pipelineSlots));
-        Clamp(384, 0); Clamp(420, 0); // input attachments not supported
+        uint inputCap = U32(properties, 688) >= 2 && U32(properties, 500) >= 2 &&
+            U32(properties, 508) >= 2 && ArrayLayers != 0 ? Math.Min(1u, pipelineSlots) : 0;
+        Clamp(384, inputCap); Clamp(420, inputCap); // reviewed two-color framebuffer, one input
         Clamp(388, Math.Min(1025u, pipelineSlots + ColorAttachmentCap));
         DynamicUniforms = Clamp(400, Math.Min(8, Math.Min(DescriptorSlots, uniformTotal)));
         DynamicStorages = Clamp(408, Math.Min(4, Math.Min(DescriptorSlots, storageTotal)));
