@@ -86,8 +86,20 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
 
     internal void AccountSizeChange(long delta) => Interlocked.Add(ref _usedBytes, delta);
 
-    public override FileSystemCapacity GetCapacity() =>
-        FileSystemCapacity.ForHostPath(Repository.Options.LiveDataPath);
+    public override FileSystemCapacity GetCapacity()
+    {
+        // The explicit quota is a logical byte limit (including sparse and
+        // inline files), independent of physical payload allocation.
+        if (QuotaBytes > 0)
+        {
+            var free = Math.Max(0, QuotaBytes - UsedBytes);
+            return FileSystemCapacity.FromBytes((ulong)QuotaBytes, (ulong)free, (ulong)free);
+        }
+
+        // Unlimited Native volumes report the actual backing volume. OPFS
+        // has no synchronous per-volume capacity query; report unknown there.
+        return FileSystemCapacity.ForHostPath(Repository.Options.LiveDataPath);
+    }
 
     public override Inode AllocInode()
     {

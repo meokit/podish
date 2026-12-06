@@ -25,6 +25,33 @@ public sealed class SilkFsVolumeTests : IDisposable
     }
 
     [Fact]
+    public void CapacityTracksLogicalBytesAcrossReopenAndQuotaShrink()
+    {
+        const int page = LinuxConstants.PageSize;
+        using var memory = new MemoryRuntimeContext();
+        using (var sb = Open(memory, 8 * page))
+        {
+            sb.Get();
+            Assert.Equal(new FileSystemCapacity(8, 8, 8), sb.GetCapacity());
+            DataVolumeInbox.ImportFile(sb, "inline.bin", new MemoryStream(new byte[page]));
+            DataVolumeInbox.ImportFile(sb, "external.bin", new MemoryStream(new byte[2 * page]));
+            Assert.Equal(new FileSystemCapacity(8, 5, 5), sb.GetCapacity());
+            sb.Put();
+        }
+        using (var sb = Open(memory, 2 * page))
+        {
+            Assert.Equal(3 * page, sb.UsedBytes);
+            Assert.Equal(new FileSystemCapacity(2, 0, 0), sb.GetCapacity());
+        }
+        using (var sb = Open(memory))
+        {
+            var capacity = sb.GetCapacity();
+            Assert.True(capacity.Blocks > 0);
+            Assert.True(capacity.AvailableBlocks <= capacity.FreeBlocks && capacity.FreeBlocks <= capacity.Blocks);
+        }
+    }
+
+    [Fact]
     public void InboxImportRejectsDuplicateInvalidNameAndQuotaAcrossReopen()
     {
         using var memory = new MemoryRuntimeContext();

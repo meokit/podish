@@ -110,6 +110,18 @@ public class StatfsCapacityTests
     }
 
     [Fact]
+    public void ImmutableLayerReportsIndexedLogicalBlocksAndNoFreeSpace()
+    {
+        using var context = new MemoryRuntimeContext();
+        var index = new LayerIndex();
+        index.AddEntry(new LayerIndexEntry("/a", InodeType.File, 0x1a4, Size: 1));
+        index.AddEntry(new LayerIndexEntry("/b", InodeType.File, 0x1a4, Size: 4097));
+        var layer = new LayerFileSystem(memoryContext: context).ReadSuper(
+            new FileSystemType { Name = "layerfs" }, 0, "layer", new LayerMountOptions { Index = index });
+        Assert.Equal(new FileSystemCapacity(3, 0, 0), layer.GetCapacity());
+    }
+
+    [Fact]
     public void DiskBackendsUseTheActualBackingVolume()
     {
         var path = Path.Combine(Path.GetTempPath(), $"statfs-test-{Guid.NewGuid():N}");
