@@ -393,3 +393,15 @@ The normal GLES2 client-array and GLES3 Bionic probes now check real RGBA
 output including alignment/row skips, and explicitly check the documented
 unsupported pack-buffer result without submitting that unsupported backend
 operation. Keep their existing real presentation and fence checks.
+
+`tests/android/generated-gles-shared-image-probe.c` is a normal separate
+producer/consumer component test: a GLES2 context renders into one
+gralloc-backed GPU surface, waits for its real queue fence, then an
+independent GLES3 context samples a cached EGLImage as a real
+`samplerExternalOES` into a distinct target. It verifies actual producer
+and reader RGBA outputs for two changed frames, and presents the final
+reader target through the actual Browser canvas. Build it with the
+same static Bionic fixture instructions and set
+`GLES_PROBE_EXPECTED='PASS: actual shared EGLImage producer and independent GLES3 external reader'`.
+This exercises image sharing across contexts without claiming full
+Android SurfaceFlinger layer composition.

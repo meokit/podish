@@ -1042,3 +1042,13 @@ the earlier actual phase snapshot; `summary-reanalyzed.json` and
 changing the original trial artifacts. This is a specific remaining
 producer-to-final-composition content blocker, not a failure to execute
 the GL draw or a gameplay benchmark.
+
+The new ordinary Browser shared-image component test
+(`shared-image-probe.log`, `shared-image-probe.png`) isolates rendering
+into a real source GPU surface and sampling the same cached EGLImage
+in an independent GLES3 external-texture reader context, with normal
+queue fences. Both actual producer/reader colors matched 24,180,72 and
+220,56,144; the final real canvas shows the second pink reader color.
+This component passes; it does not explain the full Android
+SurfaceView layer's black final composition, which needs actual layer/
+input state evidence rather than an arbitrary EGLImage workaround.
