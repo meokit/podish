@@ -430,6 +430,8 @@ public sealed class ContainerRuntimeService
                     throw new ContainerConfigurationException("A positive data quota requires a persistentfs data volume.");
                 if (request.DataVolume != null)
                 {
+                    if (request.DataVolumeFormat == "persistentfs" && request.AArch64VirtualCpuCount != 1)
+                        throw new ContainerConfigurationException("Experimental persistentfs volumes require one guest vCPU.");
                     nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
                     managedMounts.Add(request.DataVolumeFormat == "persistentfs"
                         ? ContainerStorageMounts.PersistentFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault())
@@ -724,6 +726,16 @@ public sealed class ContainerRuntimeService
                     request.ContainerId, request.Image, 1,
                     "scheduler returned before main task exited"));
                 return 1;
+            }
+
+            // The caller must not receive a successful stop if the portable
+            // persistent backend cannot durably checkpoint the stopped guest.
+            foreach (var volume in runtime.Syscalls.Mounts.Select(m => m.SB)
+                         .OfType<PersistentIndexedSuperBlock>().Distinct())
+            {
+                var rc = volume.Commit();
+                if (rc < 0)
+                    throw new IOException($"Persistent volume checkpoint failed at guest exit: errno {-rc}.");
             }
 
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,

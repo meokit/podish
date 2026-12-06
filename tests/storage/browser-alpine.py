@@ -45,6 +45,15 @@ window.runGuest = async (method, args, script) => {
     if (await client.writeInput(bytes) <= 0) throw Error('input was not accepted');
   } catch (error) { result.dataset.error = error.message; }
 };
+window.uploadVolume = async (id, quota) => {
+    const file = new File(['synthetic file upload\\n'], 'upload.txt', {type:'text/plain'});
+    await client.importDataVolumeFile(id, quota, file);
+    // Upload must not overwrite existing files.
+    let duplicateRejected = false;
+    try { await client.importDataVolumeFile(id, quota, file); }
+    catch (e) { duplicateRejected = /already exists/.test(String(e)); }
+    if (!duplicateRejected) throw Error('Upload did not reject duplicate filename');
+};
 window.exportVolume = async (id) => {
     const archive = await client.exportDataVolume(id, true);
     const link = document.createElement('a');
@@ -71,9 +80,18 @@ def main():
     p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     p.add_argument("--query", default="rawwasm=1")
     p.add_argument("--posix-probe", action="store_true")
+    p.add_argument("--upload-volume", help="Upload a synthetic file to this stopped volume after phase one")
     p.add_argument("--export-volume", help="After successful second guest, download and inspect the complete stopped volume")
     p.add_argument("--cache-only", action="store_true", help="Run read-only command with legacy shell and assert zero warm TAR requests")
+    p.add_argument("--quota-only", action="store_true", help="Validate adjustable volume quota across three workers")
     args = p.parse_args()
+    if args.quota_only and (args.cache_only or args.posix_probe or args.upload_volume or args.export_volume):
+        p.error("--quota-only cannot be combined with other probe modes")
+    quota_scripts = {
+        "initial": (4096, 'set -eu; if dd if=/dev/zero of=/data/q bs=1024 count=8; then exit 1; fi; test "$(stat -c %s /data/q)" = 4096; sync; echo ALPINE_QUOTA_PASS'),
+        "grow": (8192, 'set -eu; test "$(stat -c %s /data/q)" = 4096; dd if=/dev/zero of=/data/q bs=1024 count=8; test "$(stat -c %s /data/q)" = 8192; sync; echo ALPINE_QUOTA_PASS'),
+        "shrink": (2048, 'set -eu; test "$(stat -c %s /data/q)" = 8192; if echo z >> /data/q; then exit 1; fi; rm /data/q; dd if=/dev/zero of=/data/q2 bs=1024 count=2; sync; echo ALPINE_QUOTA_PASS'),
+    }
     args.out.mkdir(parents=True, exist_ok=False)
     counts = Counter()
     lock = Lock()
@@ -118,7 +136,7 @@ def main():
                 browser = p.chromium.launch(executable_path=args.chrome, headless=True)
                 context = browser.new_context()
                 all_counts = {}
-                for phase in ("write", "read"):
+                for phase in (tuple(quota_scripts) if args.quota_only else ("write", "read")):
                     page = context.new_page()
                     logs = []
                     page.on("console", lambda message: logs.append(f"{message.type}: {message.text}"))
@@ -127,11 +145,17 @@ def main():
                         page.goto(f"{origin}/probe?{args.query}", wait_until="domcontentloaded")
                         page.wait_for_function("typeof window.runGuest === 'function'")
                         assert page.evaluate("crossOriginIsolated")
-                        script = (HERE / f"alpine-{phase}.sh").read_text()
+                        if args.quota_only:
+                            quota, script = quota_scripts[phase]
+                            config[2] = quota
+                        else:
+                            script = (HERE / f"alpine-{phase}.sh").read_text()
                         if args.cache_only:
                             script = "set -eu; test \"$(cat /etc/alpine-release)\" = 3.22.0; echo ALPINE_CACHE_PASS"
                         if args.posix_probe and not args.cache_only:
                             script += f"\n/bin/podish-storage-probe {phase}\n"
+                        if phase == "read" and args.upload_volume:
+                            script += '\ntest "$(cat /data/inbox/upload.txt)" = "synthetic file upload"\n'
                         # Interactive guest shell executes a script with its own
                         # exit status; the final control packet is authoritative,
                         # rather than text echoed by the terminal.
@@ -144,11 +168,14 @@ def main():
                         if result.get_attribute("data-error"):
                             raise RuntimeError(result.get_attribute("data-error"))
                         assert result.get_attribute("data-exit") == "0", output
-                        marker = "ALPINE_CACHE_PASS" if args.cache_only else f"ALPINE_STORAGE_{phase.upper()}_PASS"
+                        marker = "ALPINE_QUOTA_PASS" if args.quota_only else ("ALPINE_CACHE_PASS" if args.cache_only else f"ALPINE_STORAGE_{phase.upper()}_PASS")
                         assert marker in output, output
                         if args.posix_probe and not args.cache_only:
                             assert f"ALPINE_POSIX_{phase.upper()}_PASS" in output, output
                         print(f"PASS real Browser Alpine {phase}")
+                        if phase == "write" and args.upload_volume:
+                            page.evaluate("args => window.uploadVolume(...args)", [args.upload_volume, config[2]])
+                            print("PASS Browser stopped-volume upload and duplicate rejection")
                         if phase == "read" and args.export_volume:
                             with page.expect_download(timeout=90000) as download:
                                 page.evaluate("id => window.exportVolume(id)", args.export_volume)
@@ -163,6 +190,8 @@ def main():
                                 assert members["persist/renamed"].islnk()
                                 assert members["persist/sym"].issym() and members["persist/sym"].linkname == "file"
                                 assert "tmp/storage-transient" not in members
+                                if args.upload_volume:
+                                    assert tar.extractfile(members["inbox/upload.txt"]).read() == b"synthetic file upload\n"
                             print("PASS Browser stopped-volume TAR gzip download + metadata")
                     finally:
                         try:
@@ -184,7 +213,9 @@ def main():
         finally:
             server.shutdown()
             thread.join()
-    if not args.cache_only:
+    if args.quota_only:
+        print("PASS Browser Alpine quota initial, grow, shrink across three workers")
+    elif not args.cache_only:
         print("PASS two Browser workers, persistent per-device /data, isolated tmpfs and ro root")
 
 if __name__ == "__main__":

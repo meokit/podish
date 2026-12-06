@@ -4,6 +4,7 @@ using Fiberish.Native;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
 using Xunit;
+using Podish.Core;
 
 namespace Fiberish.Tests.VFS;
 
@@ -111,6 +112,43 @@ public class PersistentIndexedVolumeTests
             Assert.Equal(0, sb.UsedBytes);
             mount.Put();
         }
+    }
+
+    [Fact]
+    public void StoppedInboxImport_RejectsDuplicateNoncomponentAndQuota()
+    {
+        using var storage = new TestStorage();
+        using var memory = new MemoryRuntimeContext();
+        var sb = Open(memory, storage, quota: 8);
+        sb.Get();
+        try
+        {
+            using var upload = new TestStorage("payload"u8.ToArray());
+            DataVolumeInbox.ImportFile(sb, "app.txt", upload);
+            Assert.Throws<IOException>(() => DataVolumeInbox.ImportFile(sb, "app.txt", new TestStorage()));
+            Assert.Throws<ArgumentException>(() => DataVolumeInbox.ImportFile(sb, "../file", upload));
+            Assert.Throws<IOException>(() => DataVolumeInbox.ImportFile(sb, "other.txt", upload));
+            Assert.Equal(7, sb.UsedBytes);
+            Assert.NotNull(sb.Root.Inode!.Lookup("inbox")!.Inode!.Lookup("app.txt"));
+            Assert.Null(sb.Root.Inode!.Lookup("inbox")!.Inode!.Lookup("other.txt"));
+        }
+        finally { sb.Put(); }
+    }
+
+    [Fact]
+    public void StoppedInboxImport_DoesNotFollowSymlinkInbox()
+    {
+        using var storage = new TestStorage();
+        using var memory = new MemoryRuntimeContext();
+        var sb = Open(memory, storage);
+        sb.Get();
+        try
+        {
+            var link = new Dentry(FsName.FromString("inbox"), null, sb.Root, sb);
+            Assert.Equal(0, sb.Root.Inode!.Symlink(link, "/"u8.ToArray(), 0, 0));
+            Assert.Throws<IOException>(() => DataVolumeInbox.ImportFile(sb, "file", new TestStorage("data"u8.ToArray())));
+        }
+        finally { sb.Put(); }
     }
 
     [Fact]

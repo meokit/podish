@@ -632,6 +632,22 @@ export function createPodishWorkerClient() {
         })
     }
 
+    async function importDataVolumeFile(volumeId, quotaBytes, file) {
+        if (!(file instanceof File)) throw new Error('Select a file to upload')
+        const root = await navigator.storage.getDirectory()
+        const directory = await root.getDirectoryHandle('podish-data-uploads-v1', {create: true})
+        const stagingName = crypto.randomUUID()
+        try {
+            const handle = await directory.getFileHandle(stagingName, {create: true})
+            await file.stream().pipeTo(await handle.createWritable())
+            const result = JSON.parse(await invoke('ImportPersistentDataVolumeFile',
+                [volumeId, quotaBytes, file.name, stagingName]))
+            if (!result.ok) throw new Error(result.error || 'File import failed')
+        } finally {
+            await directory.removeEntry(stagingName).catch(() => {})
+        }
+    }
+
     async function exportDataVolume(volumeId, gzip = false) {
         const result = JSON.parse(await invoke('ExportPersistentDataVolume', [volumeId, gzip]))
         if (!result.ok || !/^[0-9a-f-]{36}\.tar(?:\.gz)?$/.test(result.archiveName))
@@ -656,6 +672,7 @@ export function createPodishWorkerClient() {
         ready,
         invoke,
         exportDataVolume,
+        importDataVolumeFile,
         attachDesktop(canvas, hardwareDisplay = false) {
             desktopHasFrame = false
             if (hardwareDisplay) {
@@ -728,6 +745,8 @@ const podishWorker = {
     get ready() { return getLegacyWorker().ready },
     onOutput: cb => getLegacyWorker().onOutput(cb),
     onControl: cb => getLegacyWorker().onControl(cb),
+    exportDataVolume: (...args) => getLegacyWorker().exportDataVolume(...args),
+    importDataVolumeFile: (...args) => getLegacyWorker().importDataVolumeFile(...args),
 }
 
 export function attachDesktop(canvas, hardwareDisplay) {

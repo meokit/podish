@@ -13,7 +13,7 @@ import {
     HTTP_RPC_RESULT_PENDING,
 } from './http-rpc-shared.mjs';
 import {dotnet} from './_framework/dotnet.js';
-import {openDataVolume, closeDataVolume, dataVolumeImports, createVolumeExport, discardVolumeExport} from './podish-data-volume.mjs';
+import {openDataVolume, closeDataVolume, dataVolumeImports, createVolumeExport, discardVolumeExport, openVolumeUpload} from './podish-data-volume.mjs';
 
 let browserExportsPromise = null;
 let runtimeInstance = null;
@@ -314,6 +314,20 @@ async function getBrowserExports() {
 
 async function invoke(method, args) {
     const browserExports = await getBrowserExports();
+    if (method === 'ImportPersistentDataVolumeFile') {
+        const [volumeId, quota, name, stagingName] = args;
+        if (!Number.isSafeInteger(quota) || quota < 0)
+            throw new Error('Invalid data volume quota');
+        const destination = await openDataVolume(volumeId, false);
+        let source;
+        try {
+            source = await openVolumeUpload(stagingName);
+            return await browserExports.ImportPersistentDataVolumeFile(destination, source, quota, name);
+        } finally {
+            if (source) closeDataVolume(source);
+            closeDataVolume(destination);
+        }
+    }
     if (method === 'ExportPersistentDataVolume') {
         const [volumeId, gzip = false] = args;
         if (typeof gzip !== 'boolean') throw new Error('Invalid archive compression flag');

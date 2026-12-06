@@ -47,6 +47,14 @@ export async function discardVolumeExport(name) {
     await directory.removeEntry(name);
 }
 
+export async function openVolumeUpload(name) {
+    if (typeof name !== 'string' || !/^[0-9a-f-]{36}$/.test(name))
+        throw new Error('Invalid upload staging token');
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle('podish-data-uploads-v1');
+    return openFileHandle(await directory.getFileHandle(name));
+}
+
 export function closeDataVolume(token) {
     const access = volumes.get(token);
     if (!access) return;

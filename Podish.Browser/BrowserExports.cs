@@ -168,6 +168,31 @@ public static partial class BrowserExports
     }
 
     [JSExport]
+    public static string ImportPersistentDataVolumeFile(int volumeToken, int uploadToken, double quotaBytes, string name)
+    {
+        if (volumeToken <= 0 || uploadToken <= 0 || volumeToken == uploadToken ||
+            !double.IsFinite(quotaBytes) || quotaBytes < 0 || quotaBytes != Math.Truncate(quotaBytes) ||
+            quotaBytes > 9007199254740991d)
+            return Json(false, error: "Invalid file import handles or quota.");
+        using var storage = new BrowserDataVolume(volumeToken);
+        using var source = new BrowserDataVolume(uploadToken);
+        try
+        {
+            if (storage.Length == 0) throw new IOException("Expected an existing data volume.");
+            using var memory = new MemoryRuntimeContext();
+            var volume = PersistentIndexedSuperBlock.Open(new DeviceNumberManager(), memory, storage, (long)quotaBytes);
+            volume.Get();
+            try { DataVolumeInbox.ImportFile(volume, name, source); }
+            finally { volume.Put(); }
+            return Json(true);
+        }
+        catch (Exception ex)
+        {
+            return Json(false, error: ex.Message);
+        }
+    }
+
+    [JSExport]
     public static string ExportPersistentDataVolume(int volumeToken, int archiveToken, bool gzip)
     {
         if (volumeToken <= 0 || archiveToken <= 0 || volumeToken == archiveToken)

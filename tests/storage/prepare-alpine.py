@@ -13,6 +13,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("rootfs", type=Path)
 parser.add_argument("output", type=Path)
 parser.add_argument("--sha256", required=True, help="Official archive SHA-256")
+parser.add_argument("--probe", type=Path, help="Optional statically compiled ARM64 POSIX probe")
 args = parser.parse_args()
 with args.rootfs.open("rb") as source:
     digest = hashlib.file_digest(source, "sha256").hexdigest()
@@ -39,4 +40,13 @@ with tarfile.open(args.rootfs, "r:*") as source, tarfile.open(args.output, "x", 
             member = tarfile.TarInfo(name)
             member.mode = 0o644
             dest.addfile(member, io.BytesIO())
+    if args.probe:
+        name = "bin/podish-storage-probe"
+        if name in paths:
+            raise SystemExit(f"Unexpected existing probe path: {name}")
+        member = tarfile.TarInfo(name)
+        member.mode = 0o755
+        member.size = args.probe.stat().st_size
+        with args.probe.open("rb") as payload:
+            dest.addfile(member, payload)
 print(f"Prepared {args.output} from Alpine SHA-256 {digest}")
