@@ -127,6 +127,12 @@ F/libc: Fatal signal 11 (SIGSEGV), fault addr 0x20 in tid 10 (hwuiTask), pid 9 (
             (root/"boot.log").write_text("")
             self.assertIsNone(host_runtime_failure(root,{"process_exit_before_cleanup":-15},START))
             self.assertEqual(host_runtime_failure(root,{"process_exit_before_cleanup":-11},START)["signal"],11)
+    def test_guest_fatal_trap_and_unexplained_kill_are_distinct(self):
+        guest=f"I/ActivityManager: Start proc 1209:{PKG}/u0a77 for next-top-activity\n"
+        trap="F/libc( 1209): Fatal signal 5 (SIGTRAP), code 1 (TRAP_BRKPT), fault addr 0x1234 in tid 1209 (hwuiTask1), pid 1209 (hwuiTask1)"
+        self.assertEqual(analyze(guest+trap,PKG)["status"],"FAIL_APP_CRASH")
+        killed="I/Zygote: Process 1209 exited due to signal 9 (Killed)"
+        self.assertIsNone(analyze(guest+killed,PKG)["status"])
     def test_anr(self):
         self.assertEqual(analyze(f"ANR in {PKG}",PKG)["status"],"FAIL_APP_ANR")
 

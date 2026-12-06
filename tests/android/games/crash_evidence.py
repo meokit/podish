@@ -9,7 +9,7 @@ import re
 START = re.compile(r"\bStart proc (\d+):([^/\s]+)/")
 SIGNAL = re.compile(r"Fatal signal (\d+) .*?fault addr (0x[0-9a-fA-F]+).*?in tid (\d+).*?, pid (\d+)")
 FAULT = re.compile(r"\[FaultDiag\] TID=(\d+) page fault at (0x[0-9a-fA-F]+).*? PC=([0-9a-fA-F]+).*? LR=([0-9a-fA-F]+)")
-FATAL_SIGNALS = {4,6,7,8,11}
+FATAL_SIGNALS = {4,5,6,7,8,11}  # SIGTRAP can be an explicit fatal native assertion.
 
 def analyze(guest_log, package, engine_lines=()):
     procs={}
