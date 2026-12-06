@@ -305,6 +305,79 @@ static void stress(void) {
     printf("FUSE_STRESS small_files=%d small_seconds=%.6f bulk_bytes=%d bulk_seconds=%.6f\n", FILES, small_seconds,
            CHUNK * BLOCKS, now() - start);
 }
+/* Explicit additional diagnostics; existing default libfuse phases are unchanged. */
+static void metadata_hot(void) {
+    enum { FILES = 128, REPEATS = 5 };
+    char path[PATH_MAX], suffix[64];
+    for (int i = 0; i < FILES; i++) {
+        snprintf(suffix, sizeof(suffix), "metadata-%d", i);
+        int fd = open_file(suffix, O_CREAT | O_EXCL | O_WRONLY);
+        CHECK(write(fd, "x", 1) == 1 && close(fd) == 0);
+    }
+    double start = now();
+    for (int r = 0; r < REPEATS; r++) {
+        for (int i = 0; i < FILES; i++) {
+            snprintf(suffix, sizeof(suffix), "metadata-%d", i);
+            name(path, suffix);
+            struct stat st;
+            CHECK(stat(path, &st) == 0 && st.st_size == 1);
+        }
+        DIR* stream = opendir(root);
+        CHECK(stream != NULL);
+        int count = 0;
+        struct dirent* item;
+        while ((item = readdir(stream)) != NULL)
+            if (!strncmp(item->d_name, "metadata-", 9))
+                count++;
+        CHECK(closedir(stream) == 0 && count == FILES);
+    }
+    printf("FUSE_METADATA stat_ops=%d readdir_ops=%d seconds=%.6f\n", FILES * REPEATS, REPEATS, now() - start);
+    for (int i = 0; i < FILES; i++) {
+        snprintf(suffix, sizeof(suffix), "metadata-%d", i);
+        name(path, suffix);
+        CHECK(unlink(path) == 0);
+    }
+}
+
+static void open_unlink(void) {
+    char first[PATH_MAX], second[PATH_MAX];
+    name(first, "open-first");
+    name(second, "open-second");
+    int fd = open_file("open-first", O_CREAT | O_EXCL | O_RDWR);
+    CHECK(write(fd, "kept", 4) == 4);
+    CHECK(rename(first, second) == 0);
+    expect_contents(fd, "kept");
+    CHECK(unlink(second) == 0);
+    expect_contents(fd, "kept");
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 0);
+    CHECK(close(fd) == 0);
+    CHECK(stat(second, &st) == -1 && errno == ENOENT);
+}
+
+static void large_io(void) {
+    enum { BYTES = 1024 * 1024, BLOCKS = 4 };
+    unsigned char* input = malloc(BYTES);
+    unsigned char* output = malloc(BYTES);
+    CHECK(input && output);
+    for (int i = 0; i < BYTES; i++)
+        input[i] = (unsigned char)(i * 13);
+    int fd = open_file("large-io", O_CREAT | O_EXCL | O_RDWR);
+    double start = now();
+    for (int i = 0; i < BLOCKS; i++)
+        CHECK(pwrite(fd, input, BYTES, (off_t)i * BYTES) == BYTES);
+    CHECK(fsync(fd) == 0);
+    for (int i = 0; i < BLOCKS; i++)
+        CHECK(pread(fd, output, BYTES, (off_t)i * BYTES) == BYTES && !memcmp(input, output, BYTES));
+    CHECK(close(fd) == 0);
+    printf("FUSE_LARGE bytes=%d seconds=%.6f\n", BYTES * BLOCKS, now() - start);
+    char path[PATH_MAX];
+    name(path, "large-io");
+    CHECK(unlink(path) == 0);
+    free(input);
+    free(output);
+}
+
 int main(int argc, char** argv) {
     if (argc != 3)
         return 2;
@@ -328,6 +401,12 @@ int main(int argc, char** argv) {
         stats();
     else if (!strcmp(phase, "stress"))
         stress();
+    else if (!strcmp(phase, "metadata_hot"))
+        metadata_hot();
+    else if (!strcmp(phase, "large_io"))
+        large_io();
+    else if (!strcmp(phase, "open_unlink"))
+        open_unlink();
     else if (!strcmp(phase, "disconnect"))
         disconnected();
     else if (!strcmp(phase, "persist_write"))

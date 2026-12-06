@@ -106,7 +106,7 @@ public class FuseRegressionTests
         SyscallTestEnv env,
         FuseConnection conn,
         LinuxFile devFile,
-        Func<FuseOp, ulong, byte[], (int error, byte[] payload)> responder)
+        Func<FuseOp, ulong, byte[], (int error, byte[] payload)> responder, byte[]? initPayload = null)
     {
         var readIov = new[] { new Iovec { BaseAddr = ReadBufAddr, Len = 4096 } };
         var readTask = conn.Read(env.Engine, env.Task, devFile, new ArraySegment<Iovec>(readIov));
@@ -121,7 +121,8 @@ public class FuseRegressionTests
         var nodeId = BinaryPrimitives.ReadUInt64LittleEndian(req.AsSpan(16));
         var body = req[40..];
 
-        var (err, payload) = op == FuseOp.Init ? (0, MakeInitOut()) : responder(op, nodeId, body);
+        if (op == FuseOp.Forget) return;
+        var (err, payload) = op == FuseOp.Init ? (0, initPayload ?? MakeInitOut()) : responder(op, nodeId, body);
         var replyLen = err != 0 ? 16 : 16 + payload.Length;
         var outPacket = new byte[replyLen];
         BinaryPrimitives.WriteUInt32LittleEndian(outPacket.AsSpan(0), (uint)replyLen);
@@ -299,6 +300,114 @@ public class FuseRegressionTests
             Responder);
         Assert.Contains(3ul, getattrNodes);
         Assert.Equal(-(int)Errno.EACCES, fchdirRc);
+    }
+
+    [Theory]
+    [InlineData(0u, 256, 131072)]
+    [InlineData(1u << 22, 32, 131072)]
+    [InlineData(1u << 22, 128, 524288)]
+    [InlineData(1u << 22, 256, 1048576)]
+    public void InitNegotiatesPagesWithoutExceedingDaemonLimit(uint flags, int pages, int expected)
+    {
+        using var env = new SyscallTestEnv();
+        var (conn, devFile, _) = MountMockFuse(env);
+        var payload = new byte[64];
+        MakeInitOut().CopyTo(payload, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(12), flags | (1u << 5));
+        BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(28), (ushort)pages);
+        PumpOne(env, conn, devFile, (_, _, _) => (-(int)Errno.EIO, []), payload);
+        Assert.Equal(expected, conn.MaxWrite);
+        Assert.Equal(expected, conn.MaxRead);
+    }
+
+    [Fact]
+    public void ExpiredEntryAndAttributeTtlsRefreshExternalChanges()
+    {
+        using var env = new SyscallTestEnv();
+        var (conn, devFile, _) = MountMockFuse(env);
+        ulong size = 1;
+        int lookups = 0;
+        (int, byte[]) Respond(FuseOp op, ulong id, byte[] body)
+        {
+            if (op == FuseOp.Lookup)
+            {
+                lookups++;
+                var entry = MakeEntryOut(2, MakeAttr(2, size, 0x81a4));
+                BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(32), 1);
+                BinaryPrimitives.WriteUInt32LittleEndian(entry.AsSpan(36), 1);
+                return (0, entry);
+            }
+            if (op == FuseOp.Getattr)
+                return (0, MakeAttrOut(MakeAttr(id, id == 1 ? 0 : size, id == 1 ? 0x41edu : 0x81a4u)));
+            return (-(int)Errno.ENOENT, []);
+        }
+        env.PutString(PathAddr, "/mnt/file");
+        int Stat() => RunWithFuseDaemon(env, conn, devFile,
+            () => DispatchQueryAsync(env, X86SyscallNumbers.statx, unchecked((uint)LinuxConstants.AT_FDCWD),
+                PathAddr, 0, LinuxConstants.STATX_BASIC_STATS, StatBufAddr), Respond);
+        Assert.Equal(0, Stat());
+        size = 9;
+        int before = lookups;
+        Assert.Equal(0, Stat());
+        Assert.True(lookups > before);
+        var stat = new byte[256];
+        Assert.True(env.Engine.CopyFromUser(StatBufAddr, stat));
+        Assert.Equal(9ul, BinaryPrimitives.ReadUInt64LittleEndian(stat.AsSpan(0x28)));
+    }
+
+    [Fact]
+    public void PositiveTtlCachesSameCredentialsAndLocalUnlinkInvalidatesEntry()
+    {
+        using var env = new SyscallTestEnv();
+        var (conn, devFile, _) = MountMockFuse(env);
+        var calls = new List<FuseOp>();
+        bool exists = true;
+        byte[] Entry()
+        {
+            var payload = MakeEntryOut(2, MakeAttr(2, 123, 0x81a4));
+            BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(16), 60);
+            BinaryPrimitives.WriteUInt64LittleEndian(payload.AsSpan(24), 60);
+            return payload;
+        }
+        (int, byte[]) Respond(FuseOp op, ulong id, byte[] body)
+        {
+            calls.Add(op);
+            if (op == FuseOp.Lookup)
+                return exists ? (0, Entry()) : (-(int)Errno.ENOENT, []);
+            if (op == FuseOp.Unlink)
+            {
+                exists = false;
+                return (0, []);
+            }
+            if (op == FuseOp.Getattr)
+            {
+                var attr = MakeAttrOut(MakeAttr(id, id == 1 ? 0ul : 123ul, id == 1 ? 0x41edu : 0x81a4u));
+                BinaryPrimitives.WriteUInt64LittleEndian(attr, 60);
+                return (0, attr);
+            }
+            return (-(int)Errno.ENOENT, []);
+        }
+
+        env.PutString(PathAddr, "/mnt/file");
+        int Stat() => RunWithFuseDaemon(env, conn, devFile,
+            () => DispatchQueryAsync(env, X86SyscallNumbers.statx, unchecked((uint)LinuxConstants.AT_FDCWD),
+                PathAddr, 0, LinuxConstants.STATX_BASIC_STATS, StatBufAddr), Respond);
+        Assert.Equal(0, Stat());
+        Assert.Contains(FuseOp.Lookup, calls);
+        calls.Clear();
+        Assert.Equal(0, Stat());
+        Assert.DoesNotContain(FuseOp.Lookup, calls);
+        Assert.DoesNotContain(FuseOp.Getattr, calls);
+
+        env.Process.FSUID = 1000;
+        Assert.Equal(0, Stat());
+        Assert.Contains(FuseOp.Lookup, calls);
+        env.Process.FSUID = 0;
+        Assert.Equal(0, RunWithFuseDaemon(env, conn, devFile,
+            () => DispatchQueryAsync(env, X86SyscallNumbers.unlink, PathAddr), Respond));
+        calls.Clear();
+        Assert.Equal(-(int)Errno.ENOENT, Stat());
+        Assert.Contains(FuseOp.Lookup, calls);
     }
 
     [Fact]

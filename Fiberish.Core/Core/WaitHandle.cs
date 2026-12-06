@@ -18,6 +18,8 @@ public class AsyncWaitQueue
     private long _nextWaiterId;
     private long _signalSequence;
     private KernelScheduler? _ownerScheduler;
+    private readonly bool _urgent;
+    internal bool Urgent => _urgent;
     private PollNotificationQueue? _pollNotifications;
 
     internal IDisposable SubscribePoll(IReadyDispatcher dispatcher, Func<short, bool> notify,
@@ -28,9 +30,10 @@ public class AsyncWaitQueue
         return (_pollNotifications ??= new PollNotificationQueue()).Subscribe(dispatcher, notify, interests, exclusive);
     }
 
-    public AsyncWaitQueue(KernelScheduler ownerScheduler)
+    public AsyncWaitQueue(KernelScheduler ownerScheduler, bool urgent = false)
     {
         _ownerScheduler = ownerScheduler;
+        _urgent = urgent;
     }
 
     public bool IsSignaled
@@ -70,7 +73,7 @@ public class AsyncWaitQueue
         }
 
         foreach (var waiter in toWake)
-            waiter.Schedule();
+            waiter.Schedule(_urgent);
 
         toWake.Clear();
         _pollNotifications?.Signal();
@@ -150,8 +153,13 @@ public class AsyncWaitQueue
         return RegisterCancelable(continuation, null, null, scheduler, wakeImmediatelyIfSignaled: false);
     }
 
+    // Single-queue operation callbacks only settle their operation and enqueue the
+    // actual await continuation. For urgent IPC avoid enqueueing that intermediate callback.
+    internal IDisposable? RegisterOperation(Action complete, FiberTask task, FiberTask.WaitToken token) =>
+        RegisterCancelable(complete, task, token, task.CommonKernel, completeInline: _urgent);
+
     private IDisposable? RegisterCancelable(Action continuation, FiberTask? context, FiberTask.WaitToken? token,
-        KernelScheduler scheduler, bool wakeImmediatelyIfSignaled = true)
+        KernelScheduler scheduler, bool wakeImmediatelyIfSignaled = true, bool completeInline = false)
     {
         AssertSchedulerThread(scheduler);
         lock (_gate)
@@ -160,13 +168,13 @@ public class AsyncWaitQueue
 
             if (_isSignaled && wakeImmediatelyIfSignaled)
             {
-                ScheduleContinuationWithWaitReason(scheduler, continuation, context, token);
+                ScheduleContinuationWithWaitReason(scheduler, continuation, context, token, _urgent);
                 return NoopRegistration.Instance;
             }
 
             var id = ++_nextWaiterId;
             var requiredSignalSequence = wakeImmediatelyIfSignaled ? 0 : _signalSequence + 1;
-            _waiters.Add(new WaiterEntry(id, continuation, context, token, scheduler, requiredSignalSequence));
+            _waiters.Add(new WaiterEntry(id, continuation, context, token, scheduler, requiredSignalSequence, completeInline));
             return new WaitRegistration(this, id);
         }
     }
@@ -175,21 +183,21 @@ public class AsyncWaitQueue
         KernelScheduler scheduler,
         Action continuation,
         FiberTask? context,
-        FiberTask.WaitToken? token)
+        FiberTask.WaitToken? token, bool urgent)
     {
         if (context == null || token == null || token.Value.Owner == null)
         {
             if (context != null)
             {
                 scheduler.NoteInteractiveWake(context);
-                scheduler.ScheduleContinuation(continuation, context);
+                scheduler.ScheduleContinuation(continuation, context, urgent);
             }
             else
-                scheduler.Schedule(continuation, context);
+                scheduler.Schedule(continuation, context, urgent);
             return;
         }
 
-        scheduler.WakeTask(context, token.Value, WakeReason.Event, continuation);
+        scheduler.WakeTask(context, token.Value, WakeReason.Event, continuation, urgent);
     }
 
     private void Unregister(long id)
@@ -249,7 +257,7 @@ public class AsyncWaitQueue
     private readonly struct WaiterEntry
     {
         public WaiterEntry(long id, Action continuation, FiberTask? context, FiberTask.WaitToken? token,
-            KernelScheduler scheduler, long requiredSignalSequence)
+            KernelScheduler scheduler, long requiredSignalSequence, bool completeInline)
         {
             Id = id;
             Continuation = continuation;
@@ -257,6 +265,7 @@ public class AsyncWaitQueue
             Token = token;
             Scheduler = scheduler;
             RequiredSignalSequence = requiredSignalSequence;
+            CompleteInline = completeInline;
         }
 
         public long Id { get; }
@@ -265,10 +274,16 @@ public class AsyncWaitQueue
         public FiberTask.WaitToken? Token { get; }
         public long RequiredSignalSequence { get; }
         public KernelScheduler Scheduler { get; }
+        private bool CompleteInline { get; }
 
-        public void Schedule()
+        public void Schedule(bool urgent)
         {
-            ScheduleContinuationWithWaitReason(Scheduler, Continuation, Context, Token);
+            if (CompleteInline)
+            {
+                Continuation();
+                return;
+            }
+            ScheduleContinuationWithWaitReason(Scheduler, Continuation, Context, Token, urgent);
         }
     }
 }
@@ -321,8 +336,8 @@ public readonly struct WaitQueueAwaiter : INotifyCompletion
         if (!currentTask.TryEnterAsyncOperation(_token, out var operation) || operation == null)
             return;
 
-        var state = new QueueWaitOperation(currentTask, continuation, operation);
-        state.TryRegister(_queue.RegisterCancelable(state.OnQueueSignaled, currentTask, _token));
+        var state = new QueueWaitOperation(continuation, operation, _queue.Urgent);
+        state.TryRegister(_queue.RegisterOperation(state.OnQueueSignaled, currentTask, _token));
         if (_timeoutMs is { } timeoutMs)
             state.TryRegister(currentTask.CommonKernel.ScheduleTimer(timeoutMs, state.OnTimeout));
         if (_interruptOnSignals)
@@ -343,10 +358,12 @@ public readonly struct WaitQueueAwaiter : INotifyCompletion
     private sealed class QueueWaitOperation
     {
         private readonly TaskAsyncOperationHandle _operation;
+        private readonly bool _urgent;
 
-        public QueueWaitOperation(FiberTask task, Action continuation, TaskAsyncOperationHandle operation)
+        public QueueWaitOperation(Action continuation, TaskAsyncOperationHandle operation, bool urgent)
         {
             _operation = operation;
+            _urgent = urgent;
             _operation.TryInitialize(continuation);
         }
 
@@ -357,7 +374,7 @@ public readonly struct WaitQueueAwaiter : INotifyCompletion
 
         public void OnQueueSignaled()
         {
-            _operation.TryComplete(WakeReason.Event);
+            _operation.TryComplete(WakeReason.Event, _urgent);
         }
 
         public void OnSignal()

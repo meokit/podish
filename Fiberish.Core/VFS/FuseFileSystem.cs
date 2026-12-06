@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
@@ -163,6 +166,57 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
     private FuseSuperBlock Sb => (FuseSuperBlock)SuperBlock;
     internal FuseConnection Connection => Sb.Connection;
     private uint? _remoteLinks;
+    private CacheLease _attrLease;
+    private ConditionalWeakTable<Dentry, EntryLease>? _entryLeases;
+
+    private readonly record struct CacheLease(long Until, int Uid, int Gid, int Pid)
+    {
+        internal bool Valid(FiberTask task) => Until > Stopwatch.GetTimestamp() &&
+            Uid == task.Process.FSUID && Gid == task.Process.FSGID && Pid == task.Process.TGID;
+
+        internal static CacheLease From(FiberTask task, long now, ulong seconds, uint nanos)
+        {
+            if ((seconds == 0 && nanos == 0) || nanos >= 1_000_000_000) return default;
+            double ticks = (seconds + nanos / 1_000_000_000.0) * Stopwatch.Frequency;
+            long until = ticks >= long.MaxValue - now ? long.MaxValue : now + (long)ticks;
+            return new CacheLease(until, task.Process.FSUID, task.Process.FSGID, task.Process.TGID);
+        }
+    }
+
+    private sealed record EntryLease(CacheLease Lease);
+
+    private void CacheEntry(FiberTask task, Dentry dentry, FuseReply reply)
+    {
+        var data = reply.Data;
+        _entryLeases?.Remove(dentry);
+        var lease = CacheLease.From(task, reply.ReceivedAt, R64(data, 16), R32(data, 32));
+        if (lease.Until != 0) (_entryLeases ??= new()).Add(dentry, new EntryLease(lease));
+        ((FuseInode)dentry.Inode!).CacheAttr(task, reply, 24, 36);
+    }
+
+    private void CacheAttr(FiberTask task, FuseReply reply, int seconds, int nanos) =>
+        _attrLease = CacheLease.From(task, reply.ReceivedAt, R64(reply.Data, seconds), R32(reply.Data, nanos));
+
+    private bool ApplyAttrOut(FiberTask task, FuseReply reply)
+    {
+        if (reply.Data.Length < 104 || !ApplyAttr(reply.Data.AsSpan(16, 88))) return false;
+        CacheAttr(task, reply, 0, 8);
+        return true;
+    }
+
+    private void InvalidateMetadata() => _attrLease = default;
+
+    private void InvalidateNamespace(FsName name)
+    {
+        InvalidateMetadata();
+        foreach (var parent in Dentries)
+        {
+            if (!parent.TryGetCachedChild(name.Bytes, out var child)) continue;
+            _entryLeases?.Remove(child);
+            (child.Inode as FuseInode)?.InvalidateMetadata();
+        }
+    }
+
     internal ulong NodeId { get; }
     private sealed record Handle(ulong Id, FiberTask Owner);
 
@@ -195,6 +249,7 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
 
     internal void InvalidateRemoteMapping(ulong? newLength)
     {
+        InvalidateMetadata();
         InvalidateAsyncMappingReads();
         var oldLength = Size;
         if (newLength.HasValue) Size = newLength.Value;
@@ -208,6 +263,7 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
     internal bool ApplyAttr(ReadOnlySpan<byte> attr)
     {
         if (attr.Length < 88) return false;
+        InvalidateMetadata();
         var mode = R32(attr, 60);
         var type = (InodeType)(mode & 0xf000);
         if (type is not (InodeType.File or InodeType.Directory or InodeType.Symlink or InodeType.Fifo or
@@ -256,9 +312,10 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         if (inode == null) { SetLookupFailureError(-(int)Errno.EIO); return null; }
         var parent = Dentries.FirstOrDefault(d => d.IsHashed) ?? Dentries.FirstOrDefault();
         if (parent == null) { SetLookupFailureError(-(int)Errno.ENOENT); return null; }
-        if (parent.TryGetCachedChild(name, out var cached) && ReferenceEquals(cached.Inode, inode))
-            return cached;
-        return new Dentry(key, inode, parent, SuperBlock);
+        var child = parent.TryGetCachedChild(name, out var cached) && ReferenceEquals(cached.Inode, inode)
+            ? cached : new Dentry(key, inode, parent, SuperBlock);
+        CacheEntry(task, child, reply);
+        return child;
     }
     public override Dentry? Lookup(ReadOnlySpan<byte> name)
     {
@@ -268,14 +325,19 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
     }
     public bool RevalidateCachedChild(FiberTask task, Dentry parent, ReadOnlySpan<byte> name, Dentry cached)
     {
-        // Revalidate via the daemon for each syscall. No positive/negative
-        // cross-request cache or unsolicited invalidation support is assumed.
         var scope = FuseQueryScope.Current;
         if (scope == null || !Allows(task) || Connection.IsDead) return false;
+        if (cached.Inode is FuseInode known && !known.IsFinalized &&
+            _entryLeases != null && _entryLeases.TryGetValue(cached, out var lease) && lease.Lease.Valid(task) &&
+            known._attrLease.Valid(task))
+            return true;
+        _entryLeases?.Remove(cached);
         var reply = scope.Query(this, FuseOp.Lookup, FsName.FromBytes(name), Z(name));
         if (reply.Error != 0 || reply.Data.Length < 128 || R64(reply.Data, 0) != (cached.Inode as FuseInode)?.NodeId)
             return false;
-        return cached.Inode is FuseInode inode && inode.ApplyAttr(reply.Data.AsSpan(40, 88));
+        if (cached.Inode is not FuseInode inode || !inode.ApplyAttr(reply.Data.AsSpan(40, 88))) return false;
+        CacheEntry(task, cached, reply);
+        return true;
     }
     public override bool RevalidateCachedChild(Dentry parent, ReadOnlySpan<byte> name, Dentry cached) =>
         FuseQueryScope.Current is { } scope && RevalidateCachedChild(scope.Task, parent, name, cached);
@@ -295,11 +357,18 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
     public async ValueTask<int> Refresh(FiberTask task, LinuxFile? file = null)
     {
         if (!Allows(task)) return -(int)Errno.EACCES;
+        if (Connection.IsDead) return -(int)Errno.ENOTCONN;
+        if (file == null && _attrLease.Valid(task)) return 0;
         var body = new byte[16];
         if (file?.PrivateData is Handle h) { U32(body, 0, 1); U64(body, 8, h.Id); }
         var reply = await Connection.Request(FuseOp.Getattr, NodeId, body, task);
         if (reply.Error != 0) return reply.Error;
-        return reply.Data.Length >= 104 && ApplyAttr(reply.Data.AsSpan(16, 88)) ? 0 : -(int)Errno.EIO;
+        if (file != null)
+        {
+            InvalidateMetadata();
+            return reply.Data.Length >= 104 && ApplyAttr(reply.Data.AsSpan(16, 88)) ? 0 : -(int)Errno.EIO;
+        }
+        return ApplyAttrOut(task, reply) ? 0 : -(int)Errno.EIO;
     }
 
     internal async ValueTask<(int Error, LinuxFile? File)> OpenAsync(FiberTask task, Dentry dentry,
@@ -332,12 +401,15 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         byte[] body = new byte[16 + dentry.Name.Length + 1];
         U32(body, 0, (uint)flags); U32(body, 4, (uint)(mode | (int)InodeType.File));
         dentry.Name.Bytes.CopyTo(body.AsSpan(16));
+        InvalidateNamespace(dentry.Name);
         var reply = await Connection.Request(FuseOp.Create, NodeId, body, task);
+        InvalidateNamespace(dentry.Name);
         if (reply.Error != 0) return (reply.Error, null);
         if (reply.Data.Length < 144 || Sb.LoadEntry(reply.Data) is not { } inode)
             return (-(int)Errno.EIO, null);
         dentry.Instantiate(inode);
         dentry.Parent?.CacheChild(dentry, "Fuse.Create");
+        CacheEntry(task, dentry, reply);
         return (0, MakeFile(dentry, mount, flags & ~(FileFlags.O_CREAT | FileFlags.O_EXCL | FileFlags.O_TRUNC),
             R64(reply.Data, 128), task));
     }
@@ -348,12 +420,15 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         var body = new byte[8 + dentry.Name.Length + 1];
         U32(body, 0, (uint)(mode | (int)InodeType.Directory));
         dentry.Name.Bytes.CopyTo(body.AsSpan(8));
+        InvalidateNamespace(dentry.Name);
         var reply = await Connection.Request(FuseOp.Mkdir, NodeId, body, task);
+        InvalidateNamespace(dentry.Name);
         if (reply.Error != 0) return reply.Error;
         var inode = Sb.LoadEntry(reply.Data);
         if (inode == null) return -(int)Errno.EIO;
         dentry.Instantiate(inode);
         dentry.Parent?.CacheChild(dentry, "Fuse.Mkdir");
+        CacheEntry(task, dentry, reply);
         return 0;
     }
 
@@ -363,13 +438,18 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         var body = new byte[16 + dentry.Name.Length + 1];
         U32(body, 0, (uint)(mode | (int)InodeType.File));
         dentry.Name.Bytes.CopyTo(body.AsSpan(16));
-        return InstallEntry(dentry, await Connection.Request(FuseOp.Mknod, NodeId, body, task));
+        InvalidateNamespace(dentry.Name);
+        var reply = await Connection.Request(FuseOp.Mknod, NodeId, body, task);
+        InvalidateNamespace(dentry.Name);
+        return InstallEntry(task, dentry, reply);
     }
 
     internal async ValueTask<int> RemoveAsync(FiberTask task, FsName name, bool dir)
     {
         if (!Allows(task)) return -(int)Errno.EACCES;
+        InvalidateNamespace(name);
         var reply = await Connection.Request(dir ? FuseOp.Rmdir : FuseOp.Unlink, NodeId, Z(name.Bytes), task);
+        InvalidateNamespace(name);
         if (reply.Error == 0)
             foreach (var parent in Dentries.ToList())
                 _ = parent.TryUncacheChild(name.Bytes, "Fuse.Remove", out _);
@@ -385,7 +465,11 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         U64(body, 0, parent.NodeId);
         if (flags != 0) U32(body, 8, flags);
         name.Bytes.CopyTo(body.AsSpan(header)); target.Bytes.CopyTo(body.AsSpan(header + 1 + name.Length));
+        InvalidateNamespace(name);
+        parent.InvalidateNamespace(target);
         var reply = await Connection.Request(flags == 0 ? FuseOp.Rename : FuseOp.Rename2, NodeId, body, task);
+        InvalidateNamespace(name);
+        parent.InvalidateNamespace(target);
         if (flags != 0 && reply.Error == -(int)Errno.ENOSYS) return -(int)Errno.EINVAL;
         if (reply.Error == 0)
         {
@@ -398,10 +482,12 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
     internal int RefreshPath(FiberTask task)
     {
         if (!Allows(task)) return -(int)Errno.EACCES;
-        if (FuseQueryScope.Current is not { } scope) return Connection.IsDead ? -(int)Errno.ENOTCONN : 0;
+        if (Connection.IsDead) return -(int)Errno.ENOTCONN;
+        if (_attrLease.Valid(task)) return 0;
+        if (FuseQueryScope.Current is not { } scope) return 0;
         var reply = scope.Query(this, FuseOp.Getattr, FsName.Empty, new byte[16]);
         if (reply.Error != 0) return reply.Error;
-        return reply.Data.Length >= 104 && ApplyAttr(reply.Data.AsSpan(16, 88)) ? 0 : -(int)Errno.EIO;
+        return ApplyAttrOut(task, reply) ? 0 : -(int)Errno.EIO;
     }
 
     internal async ValueTask<int> LinkAsync(FiberTask task, Dentry dentry, FuseInode target)
@@ -410,8 +496,12 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         if (!ReferenceEquals(SuperBlock, target.SuperBlock)) return -(int)Errno.EXDEV;
         var body = new byte[8 + dentry.Name.Length + 1];
         U64(body, 0, target.NodeId); dentry.Name.Bytes.CopyTo(body.AsSpan(8));
+        InvalidateNamespace(dentry.Name);
+        target.InvalidateMetadata();
         var reply = await Connection.Request(FuseOp.Link, NodeId, body, task);
-        return InstallEntry(dentry, reply);
+        InvalidateNamespace(dentry.Name);
+        target.InvalidateMetadata();
+        return InstallEntry(task, dentry, reply);
     }
 
     internal async ValueTask<int> SymlinkAsync(FiberTask task, Dentry dentry, byte[] target)
@@ -420,17 +510,20 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         var body = new byte[dentry.Name.Length + 1 + target.Length + 1];
         dentry.Name.Bytes.CopyTo(body);
         target.CopyTo(body, dentry.Name.Length + 1);
+        InvalidateNamespace(dentry.Name);
         var reply = await Connection.Request(FuseOp.Symlink, NodeId, body, task);
-        return InstallEntry(dentry, reply);
+        InvalidateNamespace(dentry.Name);
+        return InstallEntry(task, dentry, reply);
     }
 
-    private int InstallEntry(Dentry dentry, FuseReply reply)
+    private int InstallEntry(FiberTask task, Dentry dentry, FuseReply reply)
     {
         if (reply.Error != 0) return reply.Error;
         var inode = Sb.LoadEntry(reply.Data);
         if (inode == null) return -(int)Errno.EIO;
         dentry.Instantiate(inode);
         dentry.Parent?.CacheChild(dentry, "Fuse.InstallEntry");
+        CacheEntry(task, dentry, reply);
         return 0;
     }
 
@@ -475,9 +568,11 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
     {
         if (!Allows(task)) return -(int)Errno.EACCES;
         if (file?.PrivateData is Handle h) { U32(body, 0, R32(body, 0) | 64); U64(body, 8, h.Id); }
+        InvalidateMetadata();
         var reply = await Connection.Request(FuseOp.Setattr, NodeId, body, task);
+        InvalidateMetadata();
         if (reply.Error != 0) return reply.Error;
-        return reply.Data.Length >= 104 && ApplyAttr(reply.Data.AsSpan(16, 88)) ? 0 : -(int)Errno.EIO;
+        return ApplyAttrOut(task, reply) ? 0 : -(int)Errno.EIO;
     }
 
     internal async ValueTask<int> SetXAttrAsync(FiberTask task, byte[] name, byte[] value, int flags)
@@ -487,7 +582,10 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         var body = new byte[8 + name.Length + 1 + value.Length];
         U32(body, 0, (uint)value.Length); U32(body, 4, (uint)flags);
         name.CopyTo(body, 8); value.CopyTo(body, 9 + name.Length);
-        return (await Connection.Request(FuseOp.Setxattr, NodeId, body, task)).Error;
+        InvalidateMetadata();
+        var reply = await Connection.Request(FuseOp.Setxattr, NodeId, body, task);
+        InvalidateMetadata();
+        return reply.Error;
     }
 
     internal async ValueTask<int> GetXAttrAsync(FiberTask task, Engine engine, byte[]? name, ulong address, int length)
@@ -506,8 +604,14 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         return engine.CopyToUser(address, reply.Data) ? reply.Data.Length : -(int)Errno.EFAULT;
     }
 
-    internal async ValueTask<int> RemoveXAttrAsync(FiberTask task, byte[] name) =>
-        !Allows(task) ? -(int)Errno.EACCES : (await Connection.Request(FuseOp.Removexattr, NodeId, Z(name), task)).Error;
+    internal async ValueTask<int> RemoveXAttrAsync(FiberTask task, byte[] name)
+    {
+        if (!Allows(task)) return -(int)Errno.EACCES;
+        InvalidateMetadata();
+        var reply = await Connection.Request(FuseOp.Removexattr, NodeId, Z(name), task);
+        InvalidateMetadata();
+        return reply.Error;
+    }
 
     internal async ValueTask<int> ResizeAsync(FiberTask task, long length, LinuxFile? file = null)
     {
@@ -541,7 +645,75 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
     public override bool SupportsAsyncRead => true;
     public override ValueTask<int> ReadV(Engine engine, LinuxFile file, FiberTask? task, ArraySegment<Iovec> iovs,
         long offset, int flags) => task == null ? ValueTask.FromResult(-(int)Errno.EBADF)
-            : ReadVAsync(engine, file, task, iovs, offset, flags);
+            : ReadVRemoteAsync(engine, file, task, iovs, offset, flags);
+
+    // Request a negotiated contiguous run, but resolve destination pages again
+    // after the daemon reply. A user mapping or the shared file position can
+    // change while the requester is asleep.
+    private async ValueTask<int> ReadVRemoteAsync(Engine engine, LinuxFile file, FiberTask task,
+        ArraySegment<Iovec> iovs, long offset, int flags)
+    {
+        if (file.PrivateData is not Handle h) return -(int)Errno.EBADF;
+        if (!Allows(task)) return -(int)Errno.EACCES;
+        if (Type != InodeType.File) return -(int)Errno.EISDIR;
+        if ((flags & 8) != 0) return -(int)Errno.EAGAIN;
+        if (offset < -1) return -(int)Errno.EINVAL;
+        bool usePosition = offset == -1;
+        long current = usePosition ? file.Position : offset;
+        if (current < 0) return -(int)Errno.EINVAL;
+
+        int total = 0;
+        foreach (var iov in iovs)
+        {
+            uint remaining = iov.Len;
+            ulong address = iov.BaseAddr;
+            while (remaining > 0)
+            {
+                if (usePosition && file.Position != current)
+                {
+                    if (total > 0) return total;
+                    current = file.Position;
+                }
+                var (_, pageError) = await engine.ResolveUserIoPageAsync(address, true, false);
+                if (pageError != 0) return total > 0 ? total : pageError;
+                int length = (int)Math.Min(remaining, (uint)Connection.MaxRead);
+                var reply = await Connection.Request(FuseOp.Read, NodeId,
+                    ReadWriteBody(h.Id, current, length, file.Flags), task);
+                if (reply.Error != 0) return total > 0 ? total : reply.Error;
+                if (usePosition && file.Position != current)
+                {
+                    if (total > 0) return total;
+                    continue;
+                }
+                if (reply.Data.Length > length) return total > 0 ? total : -(int)Errno.EIO;
+                if (reply.Data.Length == 0) return total;
+
+                int copied = 0;
+                while (copied < reply.Data.Length)
+                {
+                    var (destination, copyError) = await engine.ResolveUserIoPageAsync(address, true, false);
+                    if (copyError != 0) return total > 0 ? total : copyError;
+                    if (usePosition && file.Position != current)
+                    {
+                        if (total > 0) return total;
+                        break; // No prefix copied: retry at the current position.
+                    }
+                    int count = Math.Min(reply.Data.Length - copied,
+                        (int)(LinuxConstants.PageSize - (address & LinuxConstants.PageOffsetMask)));
+                    unsafe { reply.Data.AsSpan(copied, count).CopyTo(new Span<byte>((void*)destination, count)); }
+                    copied += count;
+                    total += count;
+                    current += count;
+                    remaining -= (uint)count;
+                    address += (uint)count;
+                    if (usePosition) file.Position = current;
+                }
+                if (copied == reply.Data.Length && copied < length) return total;
+            }
+        }
+        return total;
+    }
+
     public override async ValueTask<int> ReadToHostAsync(FiberTask? task, LinuxFile? file, Memory<byte> buffer,
         long offset, bool noWait)
     {
@@ -549,7 +721,7 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         if (!Allows(task)) return -(int)Errno.EACCES;
         if (noWait) return -(int)Errno.EAGAIN;
         if (Type != InodeType.File) return -(int)Errno.EISDIR;
-        var n = Math.Min(buffer.Length, Connection.MaxWrite);
+        var n = Math.Min(buffer.Length, Connection.MaxRead);
         var reply = await Connection.Request(FuseOp.Read, NodeId, ReadWriteBody(h.Id, offset, n, file.Flags), task);
         if (reply.Error != 0) return reply.Error;
         if (reply.Data.Length > n) return -(int)Errno.EIO;
@@ -581,10 +753,22 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
             while (done < iov.Len)
             {
                 var n = (int)Math.Min(iov.Len - done, (uint)Connection.MaxWrite);
-                var body = ReadWriteBody(h.Id, current, n, file.Flags, n);
-                if (!engine.CopyFromUser(iov.BaseAddr + done, body.AsSpan(40, n)))
-                    return total > 0 ? total : -(int)Errno.EFAULT;
-                var reply = await Connection.Request(FuseOp.Write, NodeId, body, task);
+                FuseReply reply;
+                var body = ArrayPool<byte>.Shared.Rent(40 + n);
+                try
+                {
+                    var header = body.AsSpan(0, 40);
+                    header.Clear();
+                    FillReadWriteBody(header, h.Id, current, n, file.Flags);
+                    if (!engine.CopyFromUser(iov.BaseAddr + done, body.AsSpan(40, n)))
+                        return total > 0 ? total : -(int)Errno.EFAULT;
+                    InvalidateMetadata();
+                    reply = await Connection.RequestMemory(FuseOp.Write, NodeId, body.AsMemory(0, 40 + n), task);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(body);
+                }
                 if (reply.Error != 0) return total > 0 ? total : reply.Error;
                 if (reply.Data.Length < 8 || R32(reply.Data, 0) > n)
                     return total > 0 ? total : -(int)Errno.EIO;
@@ -599,11 +783,16 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         return total;
     }
 
-    private static byte[] ReadWriteBody(ulong fh, long offset, int n, FileFlags flags, int data = 0)
+    private static byte[] ReadWriteBody(ulong fh, long offset, int n, FileFlags flags)
     {
-        byte[] body = new byte[40 + data];
-        U64(body, 0, fh); U64(body, 8, (ulong)offset); U32(body, 16, (uint)n); U32(body, 32, (uint)flags);
+        var body = new byte[40];
+        FillReadWriteBody(body, fh, offset, n, flags);
         return body;
+    }
+
+    private static void FillReadWriteBody(Span<byte> body, ulong fh, long offset, int n, FileFlags flags)
+    {
+        U64(body, 0, fh); U64(body, 8, (ulong)offset); U32(body, 16, (uint)n); U32(body, 32, (uint)flags);
     }
 
     internal async ValueTask<(int Error, byte[] Data)> ReaddirAsync(FiberTask task, LinuxFile file)
@@ -611,7 +800,7 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         if (!Allows(task)) return (-(int)Errno.EACCES, []);
         if (file.PrivateData is not Handle h) return (-(int)Errno.EBADF, []);
         var reply = await Connection.Request(FuseOp.Readdir, NodeId,
-            ReadWriteBody(h.Id, file.Position, 32 * 1024, file.Flags), task);
+            ReadWriteBody(h.Id, file.Position, Math.Min(32 * 1024, Connection.MaxRead), file.Flags), task);
         return (reply.Error, reply.Data);
     }
 

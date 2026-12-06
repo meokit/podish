@@ -238,7 +238,7 @@ internal sealed class TaskAsyncOperationHandle
     internal void CompleteBySignal() => TryComplete(WakeReason.Signal);
     internal void CompleteByTimer() => TryComplete(WakeReason.Timer);
 
-    public bool TryComplete(WakeReason? reason)
+    public bool TryComplete(WakeReason? reason, bool urgent = false)
     {
         if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
             return false;
@@ -248,10 +248,12 @@ internal sealed class TaskAsyncOperationHandle
 
         if (!_scope.IsTaskClosing() && continuation != null)
         {
-            if (reason.HasValue && Token.HasValue)
-                _task.TrySetWaitReason(Token.Value, reason.Value, false);
+            if (reason.HasValue && Token.HasValue &&
+                _task.TrySetWaitReason(Token.Value, reason.Value, false) && urgent &&
+                _task.CommonKernel.IsSchedulerThread)
+                _task.CommonKernel.NoteInteractiveWake(_task);
 
-            _task.CommonKernel.ScheduleContinuation(continuation, _task);
+            _task.CommonKernel.ScheduleContinuation(continuation, _task, urgent);
         }
 
         CompleteCore();

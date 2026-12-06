@@ -92,6 +92,7 @@ public partial class SyscallManager
         var fd = -1;
         var mode = 0x1ed;
         var allowOther = false;
+        var maxRead = FuseConnection.MaxIo;
         foreach (var option in (options ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
         {
             var equal = option.IndexOf('=');
@@ -122,8 +123,11 @@ public partial class SyscallManager
                 case "allow_other":
                     allowOther = true;
                     break;
-                case "default_permissions":
                 case "max_read":
+                    if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out maxRead) || maxRead <= 0)
+                        return -(int)Errno.EINVAL;
+                    break;
+                case "default_permissions":
                 case "blksize":
                 case "subtype":
                     break;
@@ -133,7 +137,7 @@ public partial class SyscallManager
 
         if (GetFD(fd) is not { OpenedInode: FuseDeviceInode, PrivateData: FuseConnection connection })
             return -(int)Errno.EINVAL;
-        if (!connection.Mount(task)) return -(int)Errno.EBUSY;
+        if (!connection.Mount(task, maxRead)) return -(int)Errno.EBUSY;
         var sb = new FuseSuperBlock(DeviceNumbers, MemoryContext, connection, uid, gid, mode, allowOther);
         var mount = CreateDetachedMount(sb, string.IsNullOrEmpty(source) ? "fuse" : source, fsType,
             (flags & MountFlagMask) | LinuxConstants.MS_NODEV | LinuxConstants.MS_NOSUID,

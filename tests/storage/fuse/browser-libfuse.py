@@ -47,7 +47,8 @@ p.add_argument("--image", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
 p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "locks", "statfs", "stress", "concurrent", "disconnect", "persist_write", "persist_read"))
-p.add_argument("--direct", action="store_true", help="Run identical storage stress against backing volume without FUSE")
+p.add_argument("--direct", action="store_true", help="Run identical storage stress through a direct bind mount without FUSE")
+p.add_argument("--profile", action="store_true", help="Log managed FUSE per-op roundtrip profiles")
 p.add_argument("--deadline", type=float, default=60)
 args = p.parse_args()
 if args.direct and args.phase not in (["stress"], ["concurrent"]):
@@ -81,26 +82,7 @@ class Handler(CoopCoepHandler):
         pass
 
 results = []
-guest = (HERE / "guest-phase.sh").read_text()
-if args.direct:
-    guest = """set -eu
-mkdir /data/fuse-backing
-phase=$1
-if [ "$phase" = concurrent ]; then
-    children=""
-    for worker in 0 1 2 3; do
-        mkdir "/data/fuse-backing/worker-$worker"
-        /bin/podish-fuse-client "/data/fuse-backing/worker-$worker" stress &
-        children="$children $!"
-    done
-    for child in $children; do wait "$child"; done
-    echo 'FUSE_CLIENT_PASS phase=concurrent'
-else
-    /bin/podish-fuse-client /data/fuse-backing "$phase"
-fi
-sync
-echo 'DIRECT_PHASE_COMPLETE'
-"""
+guest = (HERE / ("guest-direct.sh" if args.direct else "guest-phase.sh")).read_text()
 
 with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(args.wwwroot))) as server:
     thread = Thread(target=server.serve_forever, daemon=True)
@@ -118,7 +100,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=
                 error = None
                 result = page.locator("pre")
                 try:
-                    page.goto(f"http://127.0.0.1:{server.server_port}/probe?rawwasm=1&imageCache=off", wait_until="domcontentloaded")
+                    page.goto(f"http://127.0.0.1:{server.server_port}/probe?rawwasm=1&imageCache=off" + ("&fuseProfile=1" if args.profile else ""), wait_until="domcontentloaded")
                     page.wait_for_function("typeof window.run === 'function'")
                     cmd = "sh -c " + shlex.quote(guest) + " phase " + shlex.quote(phase) + "; exit $?\n"
                     volume = "fuse-persist" if phase in ("persist_write", "persist_read") else f"fuse-{phase}"

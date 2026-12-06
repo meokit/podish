@@ -894,14 +894,14 @@ public partial class KernelScheduler : IDisposable
             EnqueueWorkItem(item);
     }
 
-    internal void WakeTask(FiberTask task, FiberTask.WaitToken token, WakeReason reason, Action continuation)
+    internal void WakeTask(FiberTask task, FiberTask.WaitToken token, WakeReason reason, Action continuation, bool urgent = false)
     {
         if (IsSchedulerThread)
         {
             if (task.TrySetWaitReason(token, reason, false))
             {
                 NoteInteractiveWake(task);
-                ScheduleContinuation(continuation, task);
+                ScheduleContinuation(continuation, task, urgent);
             }
             return;
         }
@@ -911,12 +911,12 @@ public partial class KernelScheduler : IDisposable
             if (task.TrySetWaitReason(token, reason, false))
             {
                 NoteInteractiveWake(task);
-                ScheduleContinuation(continuation, task);
+                ScheduleContinuation(continuation, task, urgent);
             }
-        }, task, IsForegroundTask(task));
+        }, task, urgent || IsForegroundTask(task));
     }
 
-    internal void ScheduleContinuation(Action continuation, FiberTask task)
+    internal void ScheduleContinuation(Action continuation, FiberTask task, bool urgent = false)
     {
         if (task.IsRetiring)
             return;
@@ -924,7 +924,7 @@ public partial class KernelScheduler : IDisposable
         // Wait/awaiter continuations are scheduler-thread callbacks associated with a task
         // context, not guest instruction slices. Run them through the ingress FIFO so they
         // preserve event order without mutating the task's runnable-slice state machine.
-        Schedule(continuation, task, ShouldScheduleUrgent(task));
+        Schedule(continuation, task, urgent || ShouldScheduleUrgent(task));
     }
 
     internal void PostSynchronizationContext(SendOrPostCallback callback, object? state, FiberTask? context)
