@@ -272,9 +272,22 @@ internal sealed unsafe partial class AngleDevice
                 finally { if (priorError != 0) context.Error = priorError; }
                 return true;
             }
-            case GlTexSubImage2D or GlCopyTexSubImage2D or GlCompressedTexSubImage2D or GlGenerateMipmap:
-                // This opt-in supports full-overwrite FBO output, not
-                // arbitrary mutations of shared EGLImage contents.
+            case GlTexSubImage2D:
+                if (a[0] != Texture2D ||
+                    state.Group.WriterTextures.GetValueOrDefault((uint)GetInteger(TextureBinding2D))?.Image is not { } upload)
+                    return false;
+                // Android HardwareBitmapUploader writes a complete RGBA8
+                // level, then fences the publication. No old backing
+                // contents are imported, so partial updates remain invalid.
+                if (a[1] != 0 || a[2] != 0 || a[3] != 0 ||
+                    a[4] != upload.Buffer.Width || a[5] != upload.Buffer.Height ||
+                    a[6] != 0x1908 || a[7] != 0x1401)
+                { value = Flag(context, InvalidOperation); return true; }
+                value = WriteLinearImage(context, upload, op, a, guest);
+                return true;
+            case GlCopyTexSubImage2D or GlCompressedTexSubImage2D or GlGenerateMipmap:
+                // Arbitrary mutations of shared EGLImage contents are not
+                // supported by the full-overwrite contract.
                 if (a[0] == Texture2D && state.Group.WriterTextures.GetValueOrDefault((uint)GetInteger(TextureBinding2D))?.Image != null)
                 { value = Flag(context, InvalidOperation); return true; }
                 return false;
@@ -283,11 +296,18 @@ internal sealed unsafe partial class AngleDevice
         if (state.WriterFramebuffers.Count == 0 || !IsWriterDraw(op, a) ||
             !state.WriterFramebuffers.TryGetValue((uint)GetInteger(0x8CA6), out var target) || target.Image is not { } image)
             return false;
+        value = WriteLinearImage(context, image, op, a, guest);
+        return true;
+    }
+
+    private int WriteLinearImage(Context context, LinearImage image, uint op, GlesArgs a, GuestMemory guest)
+    {
+        var state = context.LinearReader!;
         var writerState = image.Writer;
         if (!image.Usable || writerState == null || writerState.Failed ||
             (state.DirtyWriter != null && !ReferenceEquals(state.DirtyWriter, image)) ||
             (writerState.DirtyOwner != null && !ReferenceEquals(writerState.DirtyOwner, state)))
-        { value = Flag(context, InvalidOperation); return true; }
+            return Flag(context, InvalidOperation);
 
         var error = (delegate* unmanaged[Cdecl]<uint>)Gl("glGetError");
         SaveNativeErrors(context, error);
@@ -295,16 +315,16 @@ internal sealed unsafe partial class AngleDevice
         context.Error = 0;
         try
         {
-            value = DispatchLinearReaderGlCore(context, op, a, guest, out var result) ? result : DispatchGl(context, op, a, guest);
+            int value = DispatchLinearReaderGlCore(context, op, a, guest, out var result) ? result : DispatchGl(context, op, a, guest);
             if (CheckNativeError(context, error) && context.Error == 0 && state.DirtyWriter == null)
             {
                 image.Retain();
                 state.DirtyWriter = image;
                 writerState.DirtyOwner = state;
             }
+            return value;
         }
         finally { if (saved != 0) context.Error = saved; }
-        return true;
     }
 
     private static bool IsWriterDraw(uint op, GlesArgs a) => op switch

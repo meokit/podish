@@ -53,8 +53,8 @@ if baseline:
 else:
     assert "Host GL retirement observer: shared nonblocking poll pump" in log
 if sys.argv[4] == "1":
-    assert log.count("Host GL writable EGLImage GPU publication 97x63") == 3
-    assert log.count("Host GL submitted asynchronous EGLImage GPU publication 97x63") == 3
+    assert log.count("Host GL writable EGLImage GPU publication 97x63") == 4
+    assert log.count("Host GL submitted asynchronous EGLImage GPU publication 97x63") == 4
     assert log.count("Host GL submitted asynchronous queue fence") >= 2
     assert log.count("Host GL submitted asynchronous glFinish queue fence") >= 3
     assert log.count("Composited a Wayland GPU buffer 97x63") == 3

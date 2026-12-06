@@ -917,6 +917,11 @@ required for its normal GL error semantics.
 
 The first writable profile is **full-overwrite RGBA8888, ordinary
 2D level-zero FBO color output, one dirty image at a time per context**.
+Android's HardwareBitmapUploader additionally requires a complete
+level-zero RGBA/UNSIGNED_BYTE TexSubImage2D upload to the same 2D
+EGLImage texture. This now uses real generated GL upload marshalling,
+then the existing dirty-image GPU copy and completion fence. Partial
+updates remain rejected: previous backing contents are not imported.
 Arbitrary mutable EGLImage uploads, multisampled native buffers,
 renderbuffer import, protected content, and general bidirectional
 read/write storage semantics remain unvalidated. The original Slice 8 fence creation was deliberately synchronous;
@@ -975,6 +980,15 @@ tests (11/11), targeted managed graphics tests (37/37), real Bionic
 split WebGPU EGL wire fixture, and built Wasm/Chrome actual GLES3 probe
 also passed; the latter showed the correct 540x320 red center and
 blue-gray corner, without host Vulkan.
+
+The HardwareBitmapUploader regression extends the same Bionic writer
+test with a partial update rejection, complete asymmetric texture
+upload, KHR fence, GL readback, and exact top-first mapped backing
+rows. ANGLE and Zink each now perform four actual GPU publications and
+three compositor frames. The pre-fix CLI failed at the full upload
+with GL_INVALID_OPERATION; both repaired backends passed. This covers
+the SystemUI uploader error, not the independent early HWUI crash.
+
 
 ## Slice 9: cross-platform asynchronous GPU submission
 

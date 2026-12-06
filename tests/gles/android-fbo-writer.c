@@ -219,6 +219,34 @@ int main(void) {
         }
         CHECK(destroy(d, image));
     }
+    // Android HardwareBitmapUploader uses a full RGBA8 TexSubImage2D
+    // on an imported EGLImage, then fences the publication. Partial writes
+    // remain outside the full-overwrite contract.
+    unsigned char pixels[WIDTH * HEIGHT * 4];
+    for (int i = 0; i < WIDTH * HEIGHT; ++i) {
+        pixels[i * 4] = i < WIDTH ? 19 : 91;
+        pixels[i * 4 + 1] = 47;
+        pixels[i * 4 + 2] = i < WIDTH ? 229 : 173;
+        pixels[i * 4 + 3] = 255;
+    }
+    glBindTexture(GL_TEXTURE_2D, slots[0].texture);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, WIDTH - 1, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(glGetError() == GL_INVALID_OPERATION);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(glGetError() == GL_NO_ERROR);
+    create_completed_fence(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, slots[0].framebuffer);
+    unsigned char uploaded[4] = {0};
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, uploaded);
+    CHECK(glGetError() == GL_NO_ERROR && !memcmp(uploaded, pixels, 4));
+    verify(module, &slots[0], 91, 47, 173);
+    void* uploaded_backing = NULL;
+    CHECK(!module->lock(module, slots[0].handle, GRALLOC_USAGE_SW_READ_OFTEN, 0, 0, WIDTH, HEIGHT, &uploaded_backing));
+    // GL row zero is the bottom row of the top-first PGR1 backing.
+    CHECK(!memcmp((unsigned char*)uploaded_backing + (HEIGHT - 1) * PITCH, pixels, 4));
+    CHECK(!memcmp(uploaded_backing, pixels + (HEIGHT - 1) * WIDTH * 4, 4));
+    CHECK(!module->unlock(module, slots[0].handle));
+    puts("PASS: full EGLImage texture upload, GPU fence, actual texture and asymmetric backing pixels");
     draw(&slots[0], 1, 0, 0);
     glFlush(); // async FBO publication, followed by a fence covering that publication
     create_completed_fence(1);
