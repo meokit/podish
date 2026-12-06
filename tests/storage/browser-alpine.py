@@ -57,6 +57,7 @@ def main():
     p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     p.add_argument("--query", default="rawwasm=1")
     p.add_argument("--posix-probe", action="store_true")
+    p.add_argument("--cache-only", action="store_true", help="Run read-only command with legacy shell and assert zero warm TAR requests")
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     counts = Counter()
@@ -112,7 +113,9 @@ def main():
                         page.wait_for_function("typeof window.runGuest === 'function'")
                         assert page.evaluate("crossOriginIsolated")
                         script = (HERE / f"alpine-{phase}.sh").read_text()
-                        if args.posix_probe:
+                        if args.cache_only:
+                            script = "set -eu; test \"$(cat /etc/alpine-release)\" = 3.22.0; echo ALPINE_CACHE_PASS"
+                        if args.posix_probe and not args.cache_only:
                             script += f"\n/bin/podish-storage-probe {phase}\n"
                         # Interactive guest shell executes a script with its own
                         # exit status; the final control packet is authoritative,
@@ -126,8 +129,9 @@ def main():
                         if result.get_attribute("data-error"):
                             raise RuntimeError(result.get_attribute("data-error"))
                         assert result.get_attribute("data-exit") == "0", output
-                        assert f"ALPINE_STORAGE_{phase.upper()}_PASS" in output, output
-                        if args.posix_probe:
+                        marker = "ALPINE_CACHE_PASS" if args.cache_only else f"ALPINE_STORAGE_{phase.upper()}_PASS"
+                        assert marker in output, output
+                        if args.posix_probe and not args.cache_only:
                             assert f"ALPINE_POSIX_{phase.upper()}_PASS" in output, output
                         print(f"PASS real Browser Alpine {phase}")
                     finally:
@@ -141,11 +145,17 @@ def main():
                             all_counts[phase] = dict(counts)
                             counts.clear()
                             (args.out / "image-http-requests.json").write_text(json.dumps(all_counts, indent=2))
+                if args.cache_only:
+                    cold = sum(n for path, n in all_counts["write"].items() if "/blobs/" in path)
+                    warm = sum(n for path, n in all_counts["read"].items() if "/blobs/" in path)
+                    assert cold > 0 and warm == 0, all_counts
+                    print(f"PASS actual Alpine cold TAR requests={cold}, warm TAR requests={warm}")
                 browser.close()
         finally:
             server.shutdown()
             thread.join()
-    print("PASS two Browser workers, persistent per-device /data, isolated tmpfs and ro root")
+    if not args.cache_only:
+        print("PASS two Browser workers, persistent per-device /data, isolated tmpfs and ro root")
 
 if __name__ == "__main__":
     main()
