@@ -62,16 +62,18 @@ internal sealed unsafe partial class DirectVulkanDevice
     }
 
     // No synthetic guest/native render-pass or framebuffer handles.
-    private sealed record DynamicScope(uint Width, uint Height, uint Samples, uint ViewMask, bool HasDepth, uint Layers, uint[] Formats);
+    private sealed record DynamicScope(uint Width, uint Height, uint Samples, uint ViewMask, uint DepthFormat, uint Layers, uint[] Formats)
+    { internal bool HasDepth => DepthFormat != 0; }
 
     private static bool ReadDynamicPipeline(Device d, FiberTask task, ulong address, Span<byte> node, Span<uint> formats,
-        out uint viewMask, out bool hasDepth, out uint colorCount)
+        out uint viewMask, out uint depthFormat, out uint colorCount)
     {
-        viewMask = colorCount = 0; hasDepth = false;
+        viewMask = colorCount = depthFormat = 0;
         if (!d.DynamicRenderingEnabled || !ReadPromotedInput(task, address, DirectVulkanStruct.PipelineRenderingCreateInfo, node) ||
             U32(node, 20) == 0 || U32(node, 20) > d.Profile.ColorAttachments ||
-            U32(node, 32) != U32(node, 36) || U32(node, 32) is not (0 or DepthStencil)) return false;
-        viewMask = U32(node, 16); hasDepth = U32(node, 32) == DepthStencil;
+            U32(node, 32) != 0 && !DepthFormat(U32(node, 32)) || U32(node, 36) != (U32(node, 32) == DepthStencil ? DepthStencil : 0u)) return false;
+        viewMask = U32(node, 16); depthFormat = U32(node, 32);
+        if (DepthOnlyFormat(depthFormat) && viewMask != 0) return false;
         colorCount = U32(node, 20);
         if (colorCount > 1 && viewMask != 0) return false;
         Read(task, U64(node, 24), System.Runtime.InteropServices.MemoryMarshal.AsBytes(formats[..(int)colorCount]));
@@ -94,7 +96,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (!ReadPromotedInput(task, address, DirectVulkanStruct.RenderingAttachmentInfo, attachment) ||
             !GetGraphics(d, U64(attachment, 16), GraphicsKind.View, out var found) ||
             found.Width != width || found.Height != height ||
-            !d.Images.TryGetValue(found.ParentA, out var actual) || (format == 0 ? !OrdinaryColorFormat(actual.Format) : actual.Format != format) ||
+            !d.Images.TryGetValue(found.ParentA, out var actual) || (format == 0 ? !OrdinaryColorFormat(actual.Format) : format == uint.MaxValue ? !DepthFormat(actual.Format) : actual.Format != format) ||
             !actual.Bound || !AttachmentViewCompatible(actual, found, layers, viewMask) || actual.Tiling != 0 ||
             (found.ViewUsage & (format == 0 ? ColorAttachment : DepthAttachment)) == 0 ||
             (actual.Usage & TransientAttachment) != 0 || actual.Imported != null) return false;
@@ -134,7 +136,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         Span<byte> root = stackalloc byte[72], depth = stackalloc byte[72], stencil = stackalloc byte[72];
         if (!ReadChainedInput(task, address, DirectVulkanStruct.RenderingInfo, root) ||
             U32(root, 16) != 0 || U32(root, 20) != 0 || U32(root, 24) != 0 || U32(root, 36) == 0 || U32(root, 36) > d.Profile.FramebufferLayers ||
-            U32(root, 44) == 0 || U32(root, 44) > d.Profile.ColorAttachments || (U64(root, 56) == 0) != (U64(root, 64) == 0)) return Poison(c);
+            U32(root, 44) == 0 || U32(root, 44) > d.Profile.ColorAttachments || U64(root, 56) == 0 && U64(root, 64) != 0) return Poison(c);
         uint width = U32(root, 28), height = U32(root, 32), mask = U32(root, 40), colorCount = U32(root, 44), layers = U32(root, 36);
         if (mask != 0 && (colorCount > 1 || layers != 1)) return Poison(c);
         Span<byte> colors = stackalloc byte[(int)colorCount * 72];
@@ -174,13 +176,21 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         c.ActiveColorCount = (int)colorCount;
         bool hasDepth = U64(root, 56) != 0;
+        uint depthFormat = 0; bool hasStencil = false;
         if (hasDepth)
         {
-            if (!ReadRenderingView(d, task, U64(root, 56), depth, width, height, layers, mask, DepthStencil, out var depthView, out var depthImage) ||
-                !ReadRenderingView(d, task, U64(root, 64), stencil, width, height, layers, mask, DepthStencil, out _, out _) ||
-                U64(depth, 16) != U64(stencil, 16) || depthImage.Samples != samples ||
-                U32(depth, 24) != DepthLayout || U32(stencil, 24) != DepthLayout ||
-                U32(depth, 44) != 0 || U32(depth, 48) != 0 || U32(stencil, 44) != 0 || U32(stencil, 48) != 0) return Poison(c);
+            if (!ReadRenderingView(d, task, U64(root, 56), depth, width, height, layers, mask, uint.MaxValue, out var depthView, out var depthImage) ||
+                depthImage.Samples != samples || U32(depth, 24) != DepthLayout ||
+                U32(depth, 44) != 0 || U32(depth, 48) != 0) return Poison(c);
+            depthFormat = depthImage.Format; hasStencil = depthFormat == DepthStencil;
+            if (hasStencil)
+            {
+                if (!ReadRenderingView(d, task, U64(root, 64), stencil, width, height, layers, mask, DepthStencil, out _, out _) ||
+                    U64(depth, 16) != U64(stencil, 16) || U32(stencil, 24) != DepthLayout ||
+                    U32(stencil, 44) != 0 || U32(stencil, 48) != 0) return Poison(c);
+            }
+            else if (U64(root, 64) != 0 || mask != 0 || U32(depth, 28) != 0) return Poison(c);
+            else stencil.Clear();
             if (StartAttachmentUses(d, c, depthImage, depthView.ParentA, depthView, layers, mask,
                 DepthLayout, DepthLayout, true, depthReady: true) == null) return Poison(c);
             uint depthMode = U32(depth, 28), stencilMode = U32(stencil, 28);
@@ -202,10 +212,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             Put64(root, 8, 0);
             if (hasGroup) { PutPointer(group, 24, U32(group, 20) == 0 ? null : rect); PutPointer(root, 8, g); }
-            PutPointer(root, 48, col); PutPointer(root, 56, hasDepth ? ds : null); PutPointer(root, 64, hasDepth ? st : null);
+            PutPointer(root, 48, col); PutPointer(root, 56, hasDepth ? ds : null); PutPointer(root, 64, hasStencil ? st : null);
             ((delegate* unmanaged<nint, void*, void>)d.BeginRendering)(c.Handle, r);
         }
-        c.Rendering = new(width, height, samples, mask, hasDepth, layers, formats);
+        c.Rendering = new(width, height, samples, mask, depthFormat, layers, formats);
         c.BoundPipeline = 0; c.ImageOperations++;
         return Success;
     }

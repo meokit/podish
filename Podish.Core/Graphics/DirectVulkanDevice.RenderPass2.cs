@@ -109,7 +109,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                     return InitializationFailed;
             // Depth layout is read from the canonical attachment and then
             // verified by the shared semantic validator below.
-            if (hasDepth && !ReadAttachmentReference2(task, U64(sub, 64), depthReference, colorCount, U32(canonical, (int)colorCount * 36 + 28), 6))
+            if (hasDepth && !ReadAttachmentReference2(task, U64(sub, 64), depthReference, colorCount, U32(canonical, (int)colorCount * 36 + 28), FormatAspect(U32(canonical, (int)colorCount * 36 + 4))))
                 return InitializationFailed;
             if (hasResolve && (!ReadPromotedInput(task, U64(sub, 8), DirectVulkanStruct.SubpassDescriptionDepthStencilResolve, resolve) ||
                 !d.DepthResolveCapability.Supports(U32(resolve, 16), U32(resolve, 20)) ||
@@ -161,7 +161,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return CreateGraphicsObject(s, d, task, output, GraphicsKind.RenderPass, d.CreateRenderPass2, ptr,
                 subpassCount: sc, samples: metadata.Samples, hasDepth: metadata.HasDepth,
                 depthAttachmentLayout: metadata.DepthLayout, viewMask: viewMask, hasDepthResolve: hasResolve,
-                colors: metadata.Colors, colorCount: inputPass ? ac : colorCount, inputAttachmentMap: inputMap);
+                colors: metadata.Colors, colorCount: inputPass ? ac : colorCount, inputAttachmentMap: inputMap, depthFormat: metadata.DepthFormat);
         }
     }
 

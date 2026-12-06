@@ -132,7 +132,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 args[2] = release ? stage : TopStage; args[3] = release ? 0x2000u : stage;
                 return NativePresentBarrier(d, c, image, U64(b, 64), legacy, args);
             }
-            if (!d.Maintenance2Enabled && (MixedDepthLayout(old) || MixedDepthLayout(next)) || !LayoutAccess(old, out uint ss, out uint sa, out uint su) ||
+            if ((!d.Maintenance2Enabled || DepthOnlyFormat(image.Format)) && (MixedDepthLayout(old) || MixedDepthLayout(next)) || !LayoutAccess(old, out uint ss, out uint sa, out uint su) ||
                 !LayoutAccess(next, out uint ds, out uint da, out uint du) ||
                 next == Undefined || (old == next && !AttachmentDepthLayout(old)) ||
                 !LayoutStage2(d, U64(b, 16), U64(b, 24), ss, sa) && !ExtendedAttachmentScope(d, old, U64(b, 16), U64(b, 24)) ||

@@ -2175,3 +2175,24 @@ the first output through the existing fragment draw. Output aliasing
 and partial initialization/oversized dispatch are rejected. Both
 legacy and sync2 pass on the real KosmicKrisp backend without
 changing the memory budget or expanding the shader-coordinate proof.
+
+### Depth-only attachments
+
+D16_UNORM and D32_SFLOAT owned optimal images now use their actual
+depth-only aspect and the native format/image-format capability query.
+Restrict this initial domain to single-sample, one mip/layer, ordinary
+framebuffers (no depth-only resolve, multiview, mixed depth/stencil
+layouts, or stencil tests). Legacy RenderPass and RenderPass2 retain
+the actual depth format in attachment metadata and verify the exact
+framebuffer format. Dynamic rendering additionally distinguishes
+depth-only format / null stencil attachment from combined depth/stencil
+and matches the pipeline against the actual scope.
+
+Real KosmicKrisp Bionic fixtures preclear depth to 1, then clear a 4x4
+in-scope depth patch to 0. The native LESS depth test renders 272
+triangle pixels and rejects precisely the 16 pixels in the patch.
+Both D16 and D32 pass all three render-scope spellings; combined
+depth/stencil, multiview and depth resolve remain unchanged. The
+direct fixture rejects a depth+stencil view and a stencil-enabled
+pipeline for depth-only images. No guest feature/version or budget
+changes.
