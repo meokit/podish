@@ -122,6 +122,14 @@ guest kmsg appears within 180 seconds, the build's observability is
 inadequate and the trial is stopped as `OBSERVABILITY_BLOCKED`, not
 classified as a guest boot failure.
 
+The native runner defaults to `--fs-backend overlay-tmpfs`. For large official
+APKs rejected by Android PackageInstaller for real available storage, use
+`--fs-backend overlay-silkfs` to allocate a separate disk-backed writable
+upper for the disposable clone. This changes the tested configuration; the
+runner records it and logs `df -k /data` before installation. Do not call
+trials using different storage backends a performance comparison or modify
+PackageInstaller's storage decision.
+
 Repeat or batch runs, **serially**, with new artifact directories.
 Pass repeatable `--game` selectors to batch to run only selected catalog
 games within the chosen `--priority` (e.g. `--priority P1 --game stk --game unciv`).

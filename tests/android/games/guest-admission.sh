@@ -24,6 +24,8 @@ getprop ro.hardware.vulkan
 wm size
 wm density
 cat /proc/meminfo | head -5
+# Real available storage, before package manager admission; never alter its gate.
+timeout 8 df -k /data
 # Fresh test device only: ordinary power/wake and dismissal of the non-secure
 # keyguard. No setting DEVICE_PROVISIONED, changing credentials or bypassing
 # setup. Do not claim this is a default-profile comparison.

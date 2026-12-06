@@ -35,10 +35,12 @@ def prepare(fixture, out, apk, guest, vulkan_hal=None):
     volumes += ["--volume", f"{apk}:/system/etc/podish-game.apk:ro"]
     return state, trial, volumes
 
-def command(cli, trial, volumes, compositor, direct_vulkan=False):
+def command(cli, trial, volumes, compositor, direct_vulkan=False, fs_backend="overlay-tmpfs"):
+    if fs_backend not in ("overlay-tmpfs", "overlay-silkfs"):
+        raise ValueError("Unsupported disposable overlay backend")
     return [str(cli), "--log-level", "info", "--log-file", str(trial/"engine.log"),
             "run", "--rm", "--android-binder", "--network", "private",
-            "--fs-backend", "overlay-tmpfs", "--cpu-opt", "JitMode=exact", "--gles",
+            "--fs-backend", fs_backend, "--cpu-opt", "JitMode=exact", "--gles",
             "--wayland-server", "--wayland-desktop-size", "540x320", "--compositor", str(compositor),
             "-v", f"{trial/'init'}:/system/bin/init:ro",
             "-v", f"{trial/'init.rc'}:/system/etc/init/hw/init.rc:ro",

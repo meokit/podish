@@ -56,6 +56,13 @@ class AdmissionParser(unittest.TestCase):
         with self.assertRaises(ValueError):
             guest_script(game,"native-angle",observe_seconds=91)
 
+    def test_storage_configuration_is_explicit(self):
+        cmd=command(Path("cli"),Path("trial"),[],Path("compositor"),fs_backend="overlay-silkfs")
+        self.assertEqual(cmd[cmd.index("--fs-backend")+1],"overlay-silkfs")
+        with self.assertRaises(ValueError):
+            command(Path("cli"),Path("trial"),[],Path("compositor"),fs_backend="unknown")
+        self.assertIn("df -k /data",guest_script(CATALOG["games"][0],"native-angle"))
+
     def test_service_exact_match(self):
         script=guest_script(CATALOG["games"][0],"native-angle")
         self.assertIn("grep -qx 'Service package: found'",script)
