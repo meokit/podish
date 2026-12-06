@@ -220,9 +220,21 @@
         "id": "fixed-route",
         "input_sequence": null
       },
-      "demo_commit": "a82f15448e9b015440d3bbdf5e10801b260c4e9f",
-      "engine_feature": "4.7",
-      "status": "PENDING_COMPATIBLE_STABLE_ENGINE_EXPORT"
+      "demo_commit": "34b6977f3524a0ad513bda0bc06bea27e795c154",
+      "engine_feature": "4.3",
+      "status": "PENDING_LOCAL_EXPORT",
+      "version": "Godot 4.3-stable",
+      "engine_release": "https://github.com/godotengine/godot-builds/releases/tag/4.3-stable",
+      "engine_macos_asset": {
+        "url": "https://github.com/godotengine/godot-builds/releases/download/4.3-stable/Godot_v4.3-stable_macos.universal.zip",
+        "sha512": "8a556637aa6b83a60473decdb43a448b214f31fd13318b6f7ba2ebc4cca4e40d1f7a933330ce40afa8d72273ef6a6f3a0e3b0f0abf8e1be3fe4f03119cae62c2"
+      },
+      "export_templates": {
+        "url": "https://github.com/godotengine/godot-builds/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz",
+        "sha512": "476366caf0fd45a8f24136cf9cf1dc0bc2b96f7c82d53e5f82200b55aefd07b286d283fd6f1ce29e0de70648c5a51d3b12f96c6d4fafd4e8c4878ecda6406d6a"
+      },
+      "demo_archive": "https://codeload.github.com/godotengine/tps-demo/tar.gz/34b6977f3524a0ad513bda0bc06bea27e795c154",
+      "demo_archive_sha256": "def70b0eb2eabfc0db4c48a84756d3d2a19b3c7fecf13e5d062bf2988827ad6b"
     },
     {
       "id": "grid",

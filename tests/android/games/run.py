@@ -19,6 +19,9 @@ from crash_evidence import analyze
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 CATALOG = json.loads((HERE / "games.json").read_text())
+LOCAL_EXPORT_SLUGS = {"godot-squash":"squash", "godot-tps":"tps"}
+# Exact previously audited Squash recipe, retained for its existing local APKs.
+LEGACY_SQUASH_EXPORT_SHA256 = "be30434f7532205524daf76c94d6e35de586ffb88baba09d0d71cae46b8e101f"
 
 def digest(path):
     with path.open("rb") as f:
@@ -59,32 +62,38 @@ def local_export(game, backend, manifest_path, apk):
     have built the APK with export_godot.py. Verify its actual bytes and
     local signer before executing; never use an arbitrary downloaded APK.
     """
-    if game["id"] != "godot-squash" or backend not in ("native-angle", "browser-angle", "native-zink", "native-vulkan"):
+    if game["id"] not in LOCAL_EXPORT_SLUGS or backend not in ("native-angle", "browser-angle", "native-zink", "native-vulkan"):
         raise ValueError("Unsupported local export target")
+    slug = LOCAL_EXPORT_SLUGS[game["id"]]
     data = json.loads(manifest_path.read_text())
     expected = {
         "schema": 1, "game": game["id"], "engine": "4.3.stable.official.77dcf97d8",
         "engine_sha512": game["engine_macos_asset"]["sha512"],
         "templates_sha512": game["export_templates"]["sha512"],
         "demo_commit": game["demo_commit"], "demo_archive_sha256": game["demo_archive_sha256"],
-        "seed": 49301, "export_script_sha256": digest(HERE / "export_godot.py"),
+        "seed": 49301,
     }
-    if any(data.get(k) != v for k, v in expected.items()):
+    recipes = {digest(HERE / "export_godot.py")}
+    if slug == "squash":
+        recipes.add(LEGACY_SQUASH_EXPORT_SHA256)
+    if any(data.get(k) != v for k, v in expected.items()) or data.get("export_script_sha256") not in recipes:
         raise ValueError("Local export provenance does not match pinned recipe")
     variant = "vulkan" if backend == "native-vulkan" else "gles"
     entries = [e for e in data["variants"] if e.get("variant") == variant]
     if len(entries) != 1:
         raise ValueError("Expected one local APK renderer variant")
     entry = entries[0]
-    fields = {"package": "org.podish.tests.squash." + variant, "activity": "com.godot.game.GodotApp",
-              "version": "4.3-stable", "asset": "squash-" + variant + ".apk",
+    fields = {"package": f"org.podish.tests.{slug}.{variant}", "activity": "com.godot.game.GodotApp",
+              "version": "4.3-stable", "asset": f"{slug}-{variant}.apk",
               "status": "APK_PREFLIGHT_PASS_NOT_RUNTIME"}
     if any(entry.get(k) != v for k, v in fields.items()):
         raise ValueError("Local artifact identity does not match recipe")
     if apk is None or apk != (manifest_path.parent / entry["asset"]).resolve():
         raise ValueError("Use the explicit APK from the local export directory")
-    if any(not re.fullmatch(r"[0-9a-f]{64}", entry.get(k, "")) for k in
-           ("sha256", "signer_sha256", "project_sha256", "main_script_sha256")):
+    digests = ("sha256", "signer_sha256", "project_sha256", "main_script_sha256")
+    if slug == "tps":
+        digests += ("settings_script_sha256",)
+    if any(not re.fullmatch(r"[0-9a-f]{64}", entry.get(k, "")) for k in digests):
         raise ValueError("Missing local export artifact digest")
     return {**game, **fields, "asset": entry["asset"], "sha256": entry["sha256"],
             "signer_sha256": entry["signer_sha256"], "local_export": str(manifest_path),
@@ -416,7 +425,7 @@ def main():
     try:
         if backend.get("status")=="NOT_SUPPORTED":
             status="NOT_SUPPORTED"
-        elif args.backend == "native-zink" and game["id"] == "godot-squash" and not args.preflight_only:
+        elif args.backend == "native-zink" and game["id"] in LOCAL_EXPORT_SLUGS and not args.preflight_only:
             status="NOT_SUPPORTED"
             error="Godot Compatibility export requires GLES3; this native Zink bridge currently negotiates GLES2 only"
         elif args.backend == "native-vulkan" and not (

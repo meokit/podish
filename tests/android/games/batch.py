@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-from run import CATALOG, HERE, REPO, write_json
+from run import CATALOG, HERE, REPO, write_json, LOCAL_EXPORT_SLUGS
 
 def stops_backend(result):
     return result["status"] in ("BLOCKED_AT_BOOT", "OBSERVABILITY_BLOCKED", "BLOCKED_AT_HOST_RUNTIME") or bool(result.get("shared_platform_fault"))
@@ -43,6 +43,9 @@ def main():
         parser.error("--out must be outside repository")
     out.mkdir(parents=True,exist_ok=False)
     results=[]
+    export_game=None
+    if args.local_export_manifest:
+        export_game=json.loads(Path(args.local_export_manifest).read_text()).get("game")
     boot_blocker=None
     for game in CATALOG["games"]:
         if game["priority"]>args.priority or (args.game and game["id"] not in args.game):
@@ -50,13 +53,14 @@ def main():
         gid=game["id"]
         backend=CATALOG["backends"][args.backend]
         row={"game":gid,"backend":args.backend,"status":"NOT_RUN","reason":None,"artifacts":None}
-        local = gid == "godot-squash" and args.local_export_manifest
-        apk = (Path(args.local_export_manifest).resolve().parent / ("squash-vulkan.apk" if args.backend=="native-vulkan" else "squash-gles.apk")) if local else args.apk_dir / game.get("asset","")
+        local = gid in LOCAL_EXPORT_SLUGS and gid == export_game
+        variant = "vulkan" if args.backend=="native-vulkan" else "gles"
+        apk = (Path(args.local_export_manifest).resolve().parent / f"{LOCAL_EXPORT_SLUGS[gid]}-{variant}.apk") if local else args.apk_dir / game.get("asset","")
         if backend.get("status")=="NOT_SUPPORTED":
             row["status"]="NOT_SUPPORTED"
         elif args.backend=="native-vulkan" and not local:
             row["reason"]="Direct Vulkan renderer requires the pinned local export"
-        elif args.backend=="native-zink" and gid=="godot-squash" and not args.preflight_only:
+        elif args.backend=="native-zink" and gid in LOCAL_EXPORT_SLUGS and not args.preflight_only:
             row.update(status="NOT_SUPPORTED",reason="Godot Compatibility requires GLES3; native Zink currently negotiates GLES2 only")
         elif boot_blocker:
             row["reason"]=f"Shared backend gate blocked by {boot_blocker}"

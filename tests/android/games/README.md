@@ -173,8 +173,10 @@ templates by SHA512, and the official demo archive by commit and SHA256.
 Download those three exact URLs once to an external cache. The exporter
 verifies them before extracting or running anything. It isolates the
 editor and a generated local test-only signing identity, imports the
-unchanged demo assets, sets the same seed (49301), and creates two
-separate ARM64 APKs. The engine's real RenderingDevice presence and
+unchanged demo assets, sets the same seed (49301), and creates explicit
+ARM64 renderer variants. TPS defaults to GLES only; its pinned original
+FSR2 defaults are replaced with supported bilinear scaling for the
+Compatibility/Mobile profiles, with the modified settings hash recorded. The engine's real RenderingDevice presence and
 adapter version are logged at runtime; the Vulkan variant exits on
 a Compatibility fallback. The runner still requires actual Vulkan
 backend evidence and game pixels, not merely the renderer settings.
@@ -195,27 +197,24 @@ python3 "$games/run.py" --game godot-squash --backend native-angle \
   --preflight-only --local-export-manifest "$out/godot/export-manifest.json" \
   --apk "$out/godot/squash-gles.apk" --build-tools "$bt" --out "$out/gles-apk"
 
-# Trusted mode A only: the explicit host-GL+direct-Vulkan stock profile
-# keeps ANGLE for Android framework rendering and the actual direct
-# KosmicKrisp ICD is selected for the game. No VVL during performance runs.
-python3 graphics/bridge/generate.py "$out/vulkan.podish-direct.so" --full --hal
-python3 "$games/run.py" --game godot-squash --backend native-vulkan \
-  --local-export-manifest "$out/godot/export-manifest.json" \
-  --apk "$out/godot/squash-vulkan.apk" --build-tools "$bt" \
-  --fixture "$native_stock_fixture" --cli "$cli" --dotnet "$dotnet" \
-  --angle-dir "$angle_dir" --compositor "$compositor" \
-  --vulkan-hal "$out/vulkan.podish-direct.so" --vulkan-driver "$kosmickrisp" \
-  --out "$out/godot-vulkan"
+# TPS uses an official fixed 4.3-compatible demo commit, not moving master.
+# Only the GLES variant is requested while direct Vulkan admission is frozen.
+python3 "$games/export_godot.py" --game godot-tps --variant gles \
+  --engine "$godot_cache/Godot_v4.3-stable_macos.universal.zip" \
+  --templates "$godot_cache/Godot_v4.3-stable_export_templates.tpz" \
+  --source "$godot_cache/tps-34b6977f3524a0ad513bda0bc06bea27e795c154.tar.gz" \
+  --sdk "$HOME/Library/Android/sdk" --java "$JAVA_HOME" --build-tools "$bt" \
+  --out "$out/godot-tps"
 ```
 
-Use a stock fixture with the combined host-GL/direct-Vulkan profile
-in its trusted GPU configuration. The runner accepts the locally built
-manifest for Squash only (not a trust attestation for an arbitrary
-APK); STK Vulkan selection and a stable compatible TPS export remain
-separate unvalidated work. Godot 4.3's Vulkan template emits some
+The runner accepts explicitly locally built manifests for the pinned Squash
+and TPS sources, not a trust attestation for an arbitrary APK. The current
+native direct Vulkan game path is `BLOCKED_AT_HOST_RUNTIME` and is **not**
+part of further game trials pending separate defensive review. STK Vulkan
+selection remains unvalidated. Godot 4.3's Vulkan template emits some
 string-valued manifest attributes that legacy AAPT cannot parse;
 AAPT2 reads the original APK metadata without patching the signature
-or feature declarations. Both exported variants passed API33
+or feature declarations. Both Squash variants and the TPS GLES export passed API33
 `apksigner` verification and ARM64 AAPT2 metadata checks. This is
 APK preflight, not proof of runtime compatibility.
 

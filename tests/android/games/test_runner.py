@@ -3,7 +3,7 @@ import unittest
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from run import classify, guest_script, CATALOG, local_export, digest, HERE, host_runtime_failure
+from run import classify, guest_script, CATALOG, local_export, digest, HERE, host_runtime_failure, LEGACY_SQUASH_EXPORT_SHA256
 from native_launch import command
 from frame_metrics import calculate
 from crash_evidence import analyze
@@ -89,10 +89,38 @@ class LocalExportParser(unittest.TestCase):
             self.assertEqual(local_export(game,"browser-angle",path,root/"squash-gles.apk")["local_export_variant"],"gles")
             with self.assertRaises(ValueError):
                 local_export(game,"native-vulkan",path,root/"squash-gles.apk")
+            manifest["export_script_sha256"]=LEGACY_SQUASH_EXPORT_SHA256
+            path.write_text(json.dumps(manifest))
+            self.assertEqual(local_export(game,"native-angle",path,root/"squash-gles.apk")["local_export_variant"],"gles")
             manifest["seed"]=123
             path.write_text(json.dumps(manifest))
             with self.assertRaises(ValueError):
                 local_export(game,"native-vulkan",path,root/"squash-vulkan.apk")
+
+    def test_tps_local_export_uses_own_pinned_recipe(self):
+        game=next(g for g in CATALOG["games"] if g["id"]=="godot-tps")
+        variant="gles"
+        manifest={"schema":1,"game":"godot-tps","engine":"4.3.stable.official.77dcf97d8",
+                  "engine_sha512":game["engine_macos_asset"]["sha512"],
+                  "templates_sha512":game["export_templates"]["sha512"],
+                  "demo_commit":game["demo_commit"],"demo_archive_sha256":game["demo_archive_sha256"],
+                  "seed":49301,"export_script_sha256":digest(HERE/"export_godot.py"),"variants":[
+                  {"variant":variant,"package":"org.podish.tests.tps.gles","asset":"tps-gles.apk",
+                   "activity":"com.godot.game.GodotApp","version":"4.3-stable","status":"APK_PREFLIGHT_PASS_NOT_RUNTIME",
+                   **{k:"0"*64 for k in ("sha256","signer_sha256","project_sha256","main_script_sha256","settings_script_sha256")}}]}
+        with TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            path=root/"export-manifest.json"
+            path.write_text(json.dumps(manifest))
+            self.assertEqual(local_export(game,"native-angle",path,root/"tps-gles.apk")["package"],"org.podish.tests.tps.gles")
+            with self.assertRaises(ValueError):
+                local_export(game,"native-angle",path,root/"squash-gles.apk")
+            with self.assertRaises(ValueError):
+                local_export(game,"native-vulkan",path,root/"tps-gles.apk")
+            manifest["export_script_sha256"]=LEGACY_SQUASH_EXPORT_SHA256
+            path.write_text(json.dumps(manifest))
+            with self.assertRaises(ValueError):
+                local_export(game,"native-angle",path,root/"tps-gles.apk")
 
     def test_native_direct_profile_is_explicit(self):
         args=(Path("cli"),Path("trial"),[],Path("compositor"))
