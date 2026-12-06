@@ -1462,3 +1462,66 @@ float-aligned VBO upload and attribute offsets that are not
 multiples of the interleaved 12-byte stride
 (`indexed-clear-mixed-offset.log/png`, all actual prior pixel
 checks unchanged, process exit zero).
+
+### Fixed: newly active vertex-buffer slots across WebGPU pipeline changes
+
+Direct diagnosis, rather than more component combinations, established
+the root of the normal below-window CLEAR failure. The private
+`browser-clear-backend-trace/` diagnostic Wasm adds bounded logs to
+the real ANGLE backend (no Inspector). The actual
+`browser-surface-order-native-trace/` run shows GPU-read EBO indices
+0,1,2,2,1,3,4,5,6,6,5,7, index range start 0/count 8, correct
+float2 streaming vertices at actual VBO base 48, and actual indexed
+draw count 12/first 0 on the 540×320 viewport. The clear geometry
+was correct on both sides of the bridge.
+
+The separate bounded natural-submit diagnostic
+`browser-surface-order-natural-queue-no-query/` associates real
+parent texture 38, context 6 and actual WebGPU render pass 2.
+It contains the intended indexed CLEAR draw (12 indices, zero
+source/destination factors for both color and alpha, write mask
+15, load/store), immediately followed by a normal indexed draw
+of 288 indices with a different pipeline requiring vertex slots
+0,1,2. The recorded real render pass has bindings for 0 and 1
+but not 2. WebGPU explicitly reports "Vertex buffer slot 2
+required ... was not set" while encoding DrawIndexed(288), then
+rejects the command buffer. The actual four-point GPU copies
+after the existing natural submissions show that neither CLEAR
+pixel becomes transparent; the later independent transparent
+SRC draw succeeds. This is not a SurfaceFlinger blend error.
+The same validation error occurs in older actual non-Inspector
+runs (16–60 raw messages, including duplicate API reports),
+independently of these diagnostic hooks. An initial natural
+trace optional GL uniform-query hook was unavailable in that
+Wasm export and skipped a draw; that contaminated run is
+retained separately and not used as causal evidence.
+
+In the pinned ANGLE implementation, vertex-array dirty tracking
+filters by the *previous* pipeline's active attribute mask.
+`ContextWgpu::handleDirtyRenderPipelineDesc` updates the mask
+when the executable changes but did not mark newly active slots
+to be rebound in an existing render pass. Patch
+`0017-rebind-new-active-vertex-slots.patch` preserves dirty
+currently active slots, adds newly active slots, and schedules
+the actual vertex-buffer binding handler. It does not alter
+capabilities, blend state, surface ordering, or game code.
+
+The actual separately linked fixed module (without native debug
+logs or Inspector) has Wasm SHA256
+`216c893f13dba0a6d5c24a240ad922bf985360c2997c2b80e48e3bdbe27ec69a`.
+Actual full Android `browser-surface-order-slot-fix/` completed
+with status PASS and real canvas Button DOWN/UP/CLICK. The
+parent candidates 40/41 now contain RGBA(0,0,0,0) at the
+default SurfaceView hole and explicit CLEAR (as well as SRC),
+with the correct opaque background controls. The actual final
+composition has exact green (37,173,91) and pink (220,56,144)
+view centers; touched.png shows both real layers and the normal
+Button text. The prior missing-slot validation error is absent.
+One different ordinary index-buffer binding validation error
+was observed during startup and remains a separate issue; do
+not infer zero validation errors or game acceptance from this
+synthetic visual PASS. This before/after is a real fix of the
+default layer-order blocker. Existing actual shift, GLES2
+client-array/readback, GLES3 pack/fence, four Android GPU-only
+window frames and indexed clear mix-offset regressions all
+passed with the new module (`browser-clear-slot-fix/*.log/png`).

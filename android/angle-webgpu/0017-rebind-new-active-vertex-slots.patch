@@ -1,0 +1,24 @@
+diff --git a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+--- a/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
++++ b/src/libANGLE/renderer/wgpu/ContextWgpu.cpp
+@@ -1388,8 +1388,19 @@
+     {
+         dirtyBitsIterator->setLaterBit(DIRTY_BIT_RENDER_PIPELINE_BINDING);
+     }
+-    mCurrentRenderPipelineAllAttributes =
++    const gl::AttributesMask activeAttributes =
+         executable->getExecutable()->getActiveAttribLocationsMask();
++    const gl::AttributesMask newlyActive = activeAttributes & ~mCurrentRenderPipelineAllAttributes;
++    mCurrentRenderPipelineAllAttributes = activeAttributes;
++    mDirtyVertexBuffers &= activeAttributes;
++    // Vertex array synchronization filtered dirty slots against the previous
++    // executable's active mask. A program switch within the same render pass
++    // must bind slots that were not required by the previous pipeline.
++    if (newlyActive.any())
++    {
++        mDirtyVertexBuffers |= newlyActive;
++        dirtyBitsIterator->setLaterBit(DIRTY_BIT_VERTEX_BUFFERS);
++    }
+ 
+     return angle::Result::Continue;
+ }
