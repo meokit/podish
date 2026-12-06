@@ -564,3 +564,24 @@ setting and a second wake request after install; the old timeout was already
 very long. The experiment does not establish the cause of the previous
 sleep event, and the timeout mutation was not committed to the runner.
 The default runner retains the original fresh-profile behavior.
+
+### Mindustry Native ANGLE admission
+
+`mindustry-native-angle/` is a fresh official F-Droid APK admission. The
+actual install succeeded, but the game GLThread raised Java
+`IllegalArgumentException` in Android's EGL JNI create-context method
+(`GLSurfaceView20.ContextFactory`). This is a guest app crash, not a host
+crash; the final host window contains uniform grey, not a game scene.
+The raw game log, launcher evidence and `qa-agent-review.json` are retained.
+
+The pinned APK's configuration requests RGB888 with zero alpha bits,
+depth at least 16, stencil at least 0, and enables GLES3. Its Arc chooser
+filters the enumerated EGL configurations by exact RGBA component sizes;
+no suitable config causes it to return a null selection. The guest bridge
+currently exposes a single RGBA8888 config. Direct host EGL enumeration
+found all ten Metal ANGLE configs had alpha=8; the native Zink EGL driver
+had actual RGB888 alpha=0 depth=24 configs (but the current guest Zink
+profile supports only GLES2). These are separate host capabilities, not
+proof of guest support or presentation. Do not advertise an opaque config
+until actual opaque surface semantics and presentation are implemented and
+verified. The signed game APK was not modified to work around its chooser.
