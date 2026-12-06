@@ -1435,3 +1435,30 @@ and exit zero. The initial `indexed-clear.log` already had
 correct both indexed holes but sampled SRC at the opposite Y.
 This component therefore does not establish a generic indexed
 quad failure; real HWUI geometry/state differences remain.
+
+An additional bounded `--trace-clear-geometry` opt-in decodes a
+few ordinary zero-blend draw vertices and indices from already
+staged, actually initialized test-buffer uploads. It does not
+dereference guest pointers, copy private data or alter GPU calls;
+the fresh synthetic run keeps bounded per-context upload state
+and records only the float2 coordinates of small relevant draws.
+Actual `browser-surface-order-clear-geometry/` confirmed program
+13's indexed draw in app context 6 against host buffer candidates
+35/30/34: indices [0,1,2,2,1,3,4,5,6,6,5,7], actual positions
+[(81,128),(81,257),(254,128),(254,128),(81,257),(254,257),
+(12,204),(12,244),(42,204),(42,204),(12,244),(42,244)].
+These are exactly the two expected synthetic geometry rectangles,
+not missing or incorrect source vertices. Actual tagged source
+35/30 samples still have opaque tag at both CLEAR positions and
+zero alpha at the SRC position. Early nonindexed program 13 draws
+have the correct explicit CLEAR geometry and transparent pixel.
+Both real producers and real Button input completed, overall
+default view visual gate still fails. This excludes incorrect
+guest-provided source geometry in that particular captured batch;
+it does not establish why the normal backend output is wrong.
+
+Separately the ordinary indexed component also passes with legal
+float-aligned VBO upload and attribute offsets that are not
+multiples of the interleaved 12-byte stride
+(`indexed-clear-mixed-offset.log/png`, all actual prior pixel
+checks unchanged, process exit zero).

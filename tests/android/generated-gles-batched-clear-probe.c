@@ -165,22 +165,26 @@ int main(void) {
     gl_ClearColor(tag2[0] / 255.f, tag2[1] / 255.f, tag2[2] / 255.f, 1.f);
     gl_Clear(GL_COLOR_BUFFER_BIT);
     gl_BindBuffer(GL_ARRAY_BUFFER, buffer);
-    gl_BufferData(GL_ARRAY_BUFFER, sizeof(vertices), NULL, GL_STREAM_DRAW);
-    gl_BufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
+    // A mixed-layout streaming VBO can start this subrange at a
+    // float-aligned offset not divisible by its 12-byte stride.
+    enum { PREFIX_BYTES = 4 };
+    gl_BufferData(GL_ARRAY_BUFFER, PREFIX_BYTES + sizeof(vertices), NULL, GL_STREAM_DRAW);
+    gl_BufferSubData(GL_ARRAY_BUFFER, PREFIX_BYTES, sizeof(vertices), vertices);
     const GLushort indices[] = {0, 1, 2, 2, 1, 3, 0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7};
     GLuint ebo;
     gl_GenBuffers(1, &ebo);
     gl_BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
     gl_BufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
-    gl_VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex), (const void*)(8 * sizeof(struct vertex)));
+    gl_VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex),
+                           (const void*)(PREFIX_BYTES + 8 * sizeof(struct vertex)));
     gl_VertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(struct vertex),
-                           (const void*)(8 * sizeof(struct vertex) + 8));
+                           (const void*)(PREFIX_BYTES + 8 * sizeof(struct vertex) + 8));
     gl_Enable(GL_BLEND);
     gl_BlendFunc(GL_ZERO, GL_ZERO);
     gl_DrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_SHORT, (const void*)(6 * sizeof(GLushort)));
     gl_Disable(GL_BLEND);
-    gl_VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex), 0);
-    gl_VertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(struct vertex), (const void*)8);
+    gl_VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct vertex), (const void*)PREFIX_BYTES);
+    gl_VertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(struct vertex), (const void*)(PREFIX_BYTES + 8));
     gl_DrawArrays(GL_TRIANGLE_STRIP, 20, 4);
     gl_DrawArrays(GL_TRIANGLE_STRIP, 16, 4);
     CHECK(gl_GetError() == GL_NO_ERROR && wait_fence(PG(21, surface)));

@@ -218,6 +218,85 @@ def instrument(root,cfg):
         source=source.replace("if (probeBuffer(id)) console.info(","if (probeBuffer(id)) probeViewAllocated=true;\n            if (probeBuffer(id)) console.info(")
         source=source.replace("        async gles(op, current, draw, read, args, payload) {",
                               "        async gles(op, current, draw, read, args, payload) {\n            traceProbeState(op,current,draw,args);")
+    if cfg.get("trace_clear_geometry"):
+        # Fresh synthetic Activity only. Track bounded already-staged
+        # vertex/index uploads, never dereference a guest address. Record
+        # only a few decoded float2 positions from normal zero-blend draws.
+        marker="    function traceProbeState(op,current,draw,args) {"
+        source=source.replace(marker,"""    const geometryContexts=new Map();
+    let geometryEvents=0;
+    function traceClearGeometry(op,current,draw,args,payload) {
+        const b=buffers.get(draw);
+        if (!probeViewAllocated || !b || b.width!==540 || b.height!==320 || geometryEvents>=64)
+            return;
+        if (!geometryContexts.has(current)) {
+            if (geometryContexts.size>=8) return;
+            geometryContexts.set(current,{array:0,vao:0,vaos:new Map(),buffers:new Map(),zero:false,blend:null,program:0});
+        }
+        const s=geometryContexts.get(current), name=commands[op]?.[0];
+        if (name==="glBindVertexArray") s.vao=args[0];
+        if (!s.vaos.has(s.vao)) {
+            if (s.vaos.size>=16) return;
+            s.vaos.set(s.vao,{element:0,position:null});
+        }
+        const vao=s.vaos.get(s.vao);
+        if (name==="glUseProgram") s.program=args[0];
+        if (name==="glEnable" && args[0]===0x0be2) s.blend=true;
+        if (name==="glDisable" && args[0]===0x0be2) s.blend=false;
+        if (name==="glBindBuffer") {
+            if (args[0]===0x8892) s.array=args[1];
+            if (args[0]===0x8893) vao.element=args[1];
+        }
+        const id=args[0]===0x8892?s.array:args[0]===0x8893?vao.element:0;
+        if (name==="glBufferData" && id) {
+            if (args[1]>131072 || (!s.buffers.has(id) && s.buffers.size>=16)) {
+                s.buffers.delete(id);return;
+            }
+            const bytes=new Uint8Array(args[1]), known=new Uint8Array(args[1]);
+            if (payload.length===args[1]) { bytes.set(payload);known.fill(1); }
+            s.buffers.set(id,{bytes,known});
+        }
+        if (name==="glBufferSubData" && id && s.buffers.has(id)) {
+            const target=s.buffers.get(id), offset=args[1], count=args[2];
+            if (payload.length===count && offset+count<=target.bytes.length) {
+                target.bytes.set(payload,offset);target.known.fill(1,offset,offset+count);
+            }
+        }
+        if (name==="glVertexAttribPointer" && args[0]===0)
+            vao.position=(s.array && args[1]===2 && args[2]===0x1406 && args[4]===12 && !args[9])
+                ?{buffer:s.array,offset:args[5],stride:12}:null;
+        if (name==="glBlendFunc") s.zero=args[0]===0 && args[1]===0;
+        if (name==="glBlendFuncSeparate") s.zero=args[0]===0 && args[1]===0 && args[2]===0 && args[3]===0;
+        if (!s.zero || s.blend!==true || !vao.position || !["glDrawArrays","glDrawElements"].includes(name))
+            return;
+        const count=name==="glDrawArrays"?args[2]:args[1];
+        if (!count || count>24) return;
+        const vertices=s.buffers.get(vao.position.buffer);
+        if (!vertices) return;
+        const covered=(entry,offset,length)=>offset+length<=entry.bytes.length &&
+            entry.known.subarray(offset,offset+length).every(x=>x===1);
+        let indices=[];
+        if (name==="glDrawArrays") indices=Array.from({length:count},(_,i)=>args[1]+i);
+        else {
+            const elements=s.buffers.get(vao.element), offset=args[3];
+            if (!elements || args[2]!==0x1403 || !covered(elements,offset,count*2)) return;
+            const view=new DataView(elements.bytes.buffer);
+            indices=Array.from({length:count},(_,i)=>view.getUint16(offset+2*i,true));
+        }
+        const data=new DataView(vertices.bytes.buffer), positions=[];
+        for(const index of indices) {
+            const offset=vao.position.offset+index*vao.position.stride;
+            if (!covered(vertices,offset,8)) return;
+            const xy=[data.getFloat32(offset,true),data.getFloat32(offset+4,true)];
+            if (!xy.every(Number.isFinite)) return;
+            positions.push(xy);
+        }
+        geometryEvents++;
+        console.info(`PROBE_CLEAR_GEOMETRY ctx=${current} draw=${draw} program=${s.program} name=${name} indices=${JSON.stringify(indices)} xy=${JSON.stringify(positions)}`);
+    }
+"""+marker)
+        source=source.replace("traceProbeState(op,current,draw,args);",
+                              "traceProbeState(op,current,draw,args);\n            traceClearGeometry(op,current,draw,args,payload);")
     path.write_text(source)
     cfg["test_layer_trace_sha256"]=digest(path)
 
@@ -262,6 +341,8 @@ def main():
                    help="Bounded public capture pairs around normal GPU operations")
     p.add_argument("--trace-gl-state",action="store_true",
                    help="Bounded ordinary GL state trace, separate from Inspector")
+    p.add_argument("--trace-clear-geometry",action="store_true",
+                   help="Decode bounded synthetic zero-blend draw geometry from already-staged uploads")
     a=p.parse_args()
     if a.canvas_clear_control and not a.sample_layer_colors: p.error("--canvas-clear-control requires --sample-layer-colors")
     if a.inspector_bundle and not a.canvas_clear_control:
@@ -270,6 +351,8 @@ def main():
         p.error("--inspector-rearm requires --inspector-bundle")
     if a.trace_gl_state and (not a.canvas_clear_control or a.inspector_bundle):
         p.error("--trace-gl-state requires synthetic Canvas control and no Inspector")
+    if a.trace_clear_geometry and not a.trace_gl_state:
+        p.error("--trace-clear-geometry requires --trace-gl-state")
     if a.out.is_relative_to(HERE.parents[1]): p.error("Use an external artifact directory")
     a.out.mkdir(parents=True)
     a.apk=build_probe(a.out,a.sdk,PKG,ACT,HERE/"AndroidSurfaceOrderProbe.java","surface-order.apk",landscape=True)
@@ -297,6 +380,7 @@ def main():
     cfg["sample_layer_colors"]=a.sample_layer_colors
     cfg["canvas_clear_control"]=a.canvas_clear_control
     cfg["trace_gl_state"]=a.trace_gl_state
+    cfg["trace_clear_geometry"]=a.trace_clear_geometry
     guest=GUEST if not a.sample_layer_colors else GUEST.replace(
         '-n "$PACKAGE/.AndroidSurfaceOrderProbe"',
         '-n "$PACKAGE/.AndroidSurfaceOrderProbe" --ez tag_background true')
