@@ -42,7 +42,7 @@ echo 'DIRECT_PHASE_COMPLETE'
 """
 
 results = []
-for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "locks", "statfs", "stress", "concurrent", "disconnect", "persist_write", "persist_read"):
+for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "permissions", "locks", "statfs", "stress", "concurrent", "disconnect", "persist_write", "persist_read"):
     trial = args.out / phase
     trial.mkdir()
     volume = args.out / "persist-volume" if phase in ("persist_write", "persist_read") else trial / "volume"

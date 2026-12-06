@@ -40,6 +40,7 @@ multi-scheduler/SMP-safe connection needs further validation and synchronization
 | readiness / daemon descriptors | read/write/readv/writev, nonblocking read, poll/epoll registrations; FUSE_DEV_IOC_CLONE shares connection, last independent open description close disconnects |
 | traversal | LOOKUP, GETATTR, READLINK; cross-syscall revalidation rather than daemon timeout caching; wire NodeId distinct from exported st_ino |
 | regular files | OPEN, CREATE, READ, WRITE, FLUSH on explicit descriptor close, RELEASE, FSYNC; handle-based stat and resize |
+| mappings | Scheduler-aware cold read, private COW and read-only shared mappings with retained daemon file handle; clean local mapped pages invalidated by forwarded data changes; writable shared mapping rejected explicitly |
 | directory | OPENDIR, READDIR into getdents64, MKDIR, RMDIR, RELEASEDIR, FSYNCDIR |
 | namespace | UNLINK, LINK, SYMLINK, RENAME, RENAME2 (noreplace/exchange if supported by daemon), MKNOD for regular files only |
 | metadata | SETATTR for truncate/chmod/chown/timestamps; SET/GET/LIST/REMOVEXATTR; fresh attributes on lookup/stat; STATFS delegated rather than fabricated capacity |
@@ -51,8 +52,9 @@ multi-scheduler/SMP-safe connection needs further validation and synchronization
 This is not a claim of exhaustive Linux FUSE compatibility. The following are
 not implemented or not proven by the above:
 
-- Async mmap, mapped page coherence and writable shared mappings require
-  integration with the mapping subsystem; before that, mmap is unsupported.
+- Read-only shared and private mappings work for the tested local data changes.
+  Writable MAP_SHARED returns EOPNOTSUPP, and daemon-originated mapped page
+  invalidation is not implemented. See [the async mapping writeback boundary](async-file-mapping.md).
 - Cache invalidation notifications, READDIRPLUS, splice, automatic writeback,
   directory notifications, read/write cache hints and all FUSE protocol
   extension capabilities are not negotiated. No daemon poll notification
@@ -83,11 +85,14 @@ not implemented or not proven by the above:
 
 The Alpine ARM64 guest fixture uses actual libfuse3 3.16.2; it manipulates a
 persistentfs-backed directory from guest userspace, not a host passthrough FUSE
-daemon. Native v5 fixture passed basic, namespace, metadata, permissions,
-statfs, stress, concurrent clients, daemon-disconnect, persistence write and
-persistence read phases after the lifecycle changes. The daemon's INIT
-reported protocol 7.31, max_write 131072. Browser verification is separate and
-must be tied to its built artifact. Android was not booted.
+daemon. The integrated v7 fixture passed twelve phases on both Native and Browser,
+including shared read mapping, private COW after closing the original fd,
+permissions, local advisory locks, persistent remount and daemon disconnect.
+A separate seven-phase device/MT suite passed on both platforms, including
+four overlapping real libfuse callbacks. INIT reported protocol 7.31,
+max_write 131072. See [integration results](storage-fuse-stress-integration.md)
+and [device/MT evidence](fuse-device-readiness-multithread.md). Android was
+not booted.
 
 Set host environment variable `PODISH_FUSE_PROFILE=1` before CLI launch to
 emit per-connection `FUSE_PROFILE` lines on disconnect. They report queued

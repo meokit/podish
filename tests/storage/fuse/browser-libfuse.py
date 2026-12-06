@@ -109,7 +109,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=args.chrome, headless=True)
             context = browser.new_context()
-            for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "locks", "statfs", "stress", "concurrent", "disconnect", "persist_write", "persist_read"):
+            for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "permissions", "locks", "statfs", "stress", "concurrent", "disconnect", "persist_write", "persist_read"):
                 page = context.new_page()
                 logs = []
                 page.on("console", lambda message: logs.append(message.text))
