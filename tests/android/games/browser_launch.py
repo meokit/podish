@@ -1,0 +1,146 @@
+"""Use the existing Browser runtime and prepared hardware-display image."""
+import csv
+import functools
+import http.server
+import os
+import json
+import re
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+sys.path.insert(0, str(REPO/"scripts"))
+from serve_browserwasm import CoopCoepHandler
+
+def browser(args, game, out, cfg, guest):
+    from playwright.sync_api import sync_playwright
+    import psutil
+    for option in ("wwwroot", "base_image", "chrome"):
+        if not getattr(args,option):
+            raise ValueError(f"--{option.replace('_','-')} required")
+    from run import CATALOG, digest, write_json
+    # Clone runtime, but do not inherit prior game/image stores or user profiles.
+    root=out/"wwwroot"
+    root.mkdir()
+    for child in args.wwwroot.iterdir():
+        if child.name in ("_framework","angle-webgpu","assets") or child.is_file():
+            if child.is_dir():
+                shutil.copytree(child,root/child.name)
+            else:
+                shutil.copy2(child,root/child.name)
+    script=out/"home-probe.sh"
+    script.write_text(guest)
+    with tarfile.open(out/"game-overlay.tar","w") as tar:
+        for path,name,mode in ((script,"podish-desktop/home-probe.sh",0o755),(args.apk,"system/etc/podish-game.apk",0o644)):
+            info=tar.gettarinfo(str(path),arcname=name)
+            info.uid=info.gid=0;info.uname=info.gname="root";info.mode=mode
+            with path.open("rb") as stream:
+                tar.addfile(info,stream)
+    subprocess.run([sys.executable,str(REPO/"android/append-framework-overlay.py"),str(args.base_image),
+                    str(out/"game-overlay.tar"),str(root/"game-image")],check=True,timeout=120)
+    assets=[root/"index.html",root/"angle-webgpu/angle-webgpu.wasm"]+list((root/"_framework").glob("dotnet.native*.wasm"))
+    cfg.update(runtime_sha256={str(p.relative_to(root)):digest(p) for p in assets if p.is_file()},
+               guest_script_sha256=digest(script),browser_version=subprocess.check_output([str(args.chrome),"--version"],text=True).strip(),
+               base_image=str(args.base_image),base_image_sha256=digest(args.base_image),
+               prepared_image_sha256=digest(root/"game-image/image.json"),wwwroot=str(args.wwwroot),
+               display="legacy ANGLE WebGPU hardware path",browser_runtime_options="rawwasm=1&angleWebGpu=1", browser_observation="requires guest kmsg logger (PodishBootProfile)", chrome_omit_default_args=["--use-angle"],
+               guest_config_from_source=json.loads((REPO/"spec/android/device-v1.json").read_text()),
+               comparable_to_native=False)
+    write_json(out/"config.json",cfg)
+    with (out/"http.log").open("w") as http_log, (out/"console.log").open("w") as console, (out/"host.csv").open("w") as host:
+        class Handler(CoopCoepHandler):
+            def log_message(self,format,*values):
+                http_log.write(format%values+"\n"); http_log.flush()
+        server=http.server.ThreadingHTTPServer(("127.0.0.1",0),functools.partial(Handler,directory=str(root)))
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        started=time.monotonic()
+        deadline=started+(args.timeout or CATALOG["defaults"]["browser_boot_seconds"])
+        markers=[]
+        milestones={}
+        first=False
+        done=False
+        phase="boot"
+        renderer_failed=False
+        images=[]
+        host_writer=csv.writer(host)
+        host_writer.writerow(["elapsed_seconds","chrome_processes","sum_cpu_seconds","sum_rss_bytes"])
+        rootproc=psutil.Process(os.getpid())
+        def log(message):
+            console.write(f"T+{time.monotonic()-started:.3f} {message}\n")
+            console.flush()
+        def receive(msg):
+            nonlocal first, done, renderer_failed
+            value=msg.text
+            log(value)
+            if "ANGLE GPU display initialization failed" in value:
+                renderer_failed=True
+            if "Android displayed its first WebGPU client target" in value:
+                first=True
+            if "[guest kmsg]" in value:
+                # Strip only the logger prefix, never promote browser/UI text into guest evidence.
+                body=value.split("[guest kmsg]",1)[1].lstrip()
+                markers.append(body)
+                for line in body.splitlines():
+                    if line.startswith("GAME_ADMISSION ") and line not in milestones:
+                        milestones[line]=round(time.monotonic()-started,3)
+            if "GAME_ADMISSION DONE" in value:
+                done=True
+        try:
+            with sync_playwright() as p:
+                b=p.chromium.launch(executable_path=str(args.chrome),headless=True,
+                                    ignore_default_args=["--use-angle"],
+                                    args=["--disable-background-networking","--no-first-run"])
+                try:
+                    page=b.new_page(viewport={"width":1440,"height":900},device_scale_factor=1)
+                    page.set_default_timeout(15000)
+                    page.on("console",receive)
+                    page.on("pageerror",lambda exc:log(f"PAGE_ERROR {exc}"))
+                    page.goto(f"http://127.0.0.1:{server.server_port}/?android=/game-image/image.json&rawwasm=1&angleWebGpu=1", timeout=60000)
+                    canvas=page.get_by_label("Android desktop")
+                    next_sample=0
+                    while time.monotonic()<deadline:
+                        if renderer_failed:
+                            cfg["renderer_init_failed"]=True
+                            break
+                        if phase=="boot" and any("GAME_ADMISSION BOOT_READY" in m for m in markers):
+                            phase="app";deadline=time.monotonic()+300
+                        if first and not images:
+                            target=out/"boot-frame.png"
+                            canvas.screenshot(path=str(target),timeout=10000)
+                            images.append(target)
+                        if time.monotonic()-started>=180 and not markers:
+                            cfg["guest_observability_missing"]=True
+                            break
+                        if done or any(re.search(r"GAME_ADMISSION (INSTALL|START)_RC=[1-9]",m) for m in markers):
+                            break
+                        if time.monotonic()>=next_sample:
+                            count=cpu=rss=0
+                            for proc in rootproc.children(recursive=True):
+                                try:
+                                    if "chrome" not in proc.name().lower() and "chromium" not in proc.name().lower():
+                                        continue
+                                    count+=1;times=proc.cpu_times();cpu+=times.user+times.system;rss+=proc.memory_info().rss
+                                except (psutil.NoSuchProcess,psutil.AccessDenied):
+                                    continue
+                            host_writer.writerow([round(time.monotonic()-started,3),count,cpu,rss]);host.flush()
+                            next_sample=time.monotonic()+20
+                        page.wait_for_timeout(2000)
+                    if first:
+                        target=out/("admission.png" if done else "end-boot.png")
+                        canvas.screenshot(path=str(target),timeout=10000)
+                        images.append(target)
+                    log("GAME_HOST trial ended")
+                finally:
+                    b.close()
+        finally:
+            server.shutdown();server.server_close();thread.join()
+            cfg["host_observed_milestone_seconds"]=milestones
+            (out/"guest-markers.log").write_text("\n".join(markers)+"\n")
+    return "\n".join(markers),images

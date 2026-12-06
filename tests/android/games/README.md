@@ -1,0 +1,217 @@
+# Android 13 real-game admission and performance gates
+
+This is an **admission** runner for real, pinned Android APKs. It uses the
+existing Android framework boot fixtures, native CLI, Browser streamed OCI
+image and actual ANGLE hardware display path. It is not a game benchmark
+until the game reaches a reviewed, fixed gameplay scene. Missing evidence
+is not a compatibility failure of the game.
+
+## Inputs and isolation
+
+- macOS ARM64 native stock boot fixture produced by the existing
+  [SurfaceFlinger stock-window test](../../gles/run-android-stock-window.sh):
+  `android-state/.fiberpod/oci/`, `android-trial/{init,init.rc,boringssl.rc,
+  fuse-connections,services/volumes.txt}` and the local volume files. Use a
+  trusted fixture whose init starts `/podish-desktop/home-probe.sh` and
+  logcat. The runner APFS-clones **only the OCI store** into a new workdir,
+  copies trusted init/services, and creates an empty writable diagnostic
+  directory. No original image, data overlay or profile is mutated.
+- Native CLI publish, .NET executable, actual host ANGLE Metal driver
+  directory and compositor binary built for the same revision.
+- Browser **diagnostic** publish, trusted ARM64 Android 13 prepared hardware
+  image (`image.json` with blobs and indexes; init runs
+  `/podish-desktop/home-probe.sh`), Chromium, Playwright and psutil. Use
+  `-p:PodishBootProfile=true` for real guest kmsg evidence. The normal
+  release logger filters guest kmsg at Information; the UI can draw a boot
+  frame without exposing any proof of Android framework readiness.
+- Android SDK build-tools (`aapt`, `apksigner`), Python 3.11+, an external
+  APK cache and external artifact directory. No real accounts or saves.
+  The runner never downloads or installs unpinned APKs. `fetch.py` is an
+  explicit opt-in download from a manifest-pinned official release/F-Droid
+  URL; it checks SHA-256, signer certificate, API33 signature validity,
+  declared version, launch activity, min SDK and ARM64 native ABI.
+- Native boot uses the stock fixture 540×320, dpi 120, requested 60 fps,
+  one vCPU, JIT exact and no explicit memory quota. Browser legacy hardware
+  uses the default Android spec (540×320, dpi 120, requested **30** fps,
+  one vCPU, 1536 MiB, JIT exact + 8 MiB block cache). These are not
+  apples-to-apples configurations. The diagnostic profile adds overhead.
+  Actual guest screen size, density, memory and renderer props are logged
+  after boot gate. An app may choose its own display orientation.
+- A boot-ready clean device uses normal wake and non-secure keyguard
+  dismissal commands. No setup-complete property modification or credential
+  change, no preinstall of an app as a system package, no storage workarounds
+  or renderer feature advertisements. No direct Vulkan in the Browser.
+
+## Commands
+
+```sh
+cd /path/to/repo
+games=tests/android/games
+python3 "$games/run.py" --list
+python3 "$games/run.py" --game shattered --backend native-angle --dry-run
+python3 -m unittest discover -s "$games" -v
+
+cache=/path/to/external/apk-cache
+bt="$HOME/Library/Android/sdk/build-tools/35.0.0"
+python3 "$games/fetch.py" --game shattered --cache "$cache" --build-tools "$bt"
+apk="$cache/ShatteredPD-v3.3.8-Android.apk"
+out=$(mktemp -d /tmp/game-admission.XXXXXX)
+python3 "$games/run.py" --game shattered --backend native-angle \
+    --preflight-only --apk "$apk" --build-tools "$bt" --out "$out/apk"
+
+# Optional: capture only the actual CLI process's own macOS window, not a
+# screenshot of the entire host desktop. Requires macOS screen capture access.
+swiftc tests/gles/surfaceflinger-window.swift -o "$out/window-finder"
+
+python3 "$games/run.py" --game shattered --backend native-angle \
+    --apk "$apk" --build-tools "$bt" --out "$out/native" \
+    --fixture "$native_stock_fixture" --cli "$cli" --dotnet "$dotnet" \
+    --angle-dir "$angle_dir" --compositor "$compositor" \
+    --window-finder "$out/window-finder"
+```
+
+Native framework boot deadline 240 seconds by default. Once actual
+`BOOT_READY` is observed, the app admission gate gets a bounded 300-second
+budget. The per-run shell checks exact PackageManager and ActivityManager
+service responses and RUNNING_UNLOCKED, runs real `pm install` and
+`am start -W`, then repeatedly collects ActivityManager, WindowManager and
+SurfaceFlinger layer evidence. It does not interpret an ActivityRecord,
+`Status: ok` or an Android first frame as a game-rendered frame. The
+scripts terminate only the processes/sessions they own. `--timeout`
+overrides boot deadline within 1–1200 seconds.
+
+For Browser, publish from this revision (the official ANGLE WebGPU build
+assets must also be staged in the publish's `wwwroot/angle-webgpu/` as
+documented in [Direct host GL](../../../docs/direct-host-gl.md)):
+
+```sh
+dotnet publish Podish.Browser -c Release -p:FiberGuestI386=false \
+    -p:FibercpuBakingPreset=1.5m -p:WasmBlockJit=ON \
+    -p:PodishBootProfile=true -o "$out/browser-publish"
+# Stage the matching trusted ANGLE build assets (mjs, wasm, commands).
+cp -R "$angle_webgpu_assets" "$out/browser-publish/wwwroot/angle-webgpu"
+
+python3 "$games/run.py" --game shattered --backend browser-angle \
+    --apk "$apk" --build-tools "$bt" --out "$out/browser" \
+    --wwwroot "$out/browser-publish/wwwroot" \
+    --base-image "$hardware_image_json" \
+    --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+```
+
+The adapter clones the publish, appends a new APK + shell observation
+layer using `android/append-framework-overlay.py`, starts the existing
+range/COOP/COEP server on loopback, launches a fresh Chromium context,
+and uses the legacy `?android=/game-image/image.json&rawwasm=1&angleWebGpu=1`
+hardware path. It omits Playwright's default `--use-angle` (which selected
+`--use-gl=disabled` on this host and made the WebGPU adapter unavailable).
+It does not force a software fallback. Browser boot deadline is 1200
+seconds; once boot is ready, another 300 seconds for admission. If no
+guest kmsg appears within 180 seconds, the build's observability is
+inadequate and the trial is stopped as `OBSERVABILITY_BLOCKED`, not
+classified as a guest boot failure.
+
+Repeat or batch runs, **serially**, with new artifact directories:
+
+```sh
+python3 "$games/batch.py" --priority P0 --backend native-angle \
+    --apk-dir "$cache" --build-tools "$bt" --out "$out/native-batch" \
+    --fixture "$native_stock_fixture" --cli "$cli" --dotnet "$dotnet" \
+    --angle-dir "$angle_dir" --compositor "$compositor" \
+    --window-finder "$out/window-finder"
+
+python3 "$games/batch.py" --priority P0 --backend browser-angle \
+    --apk-dir "$cache" --build-tools "$bt" --out "$out/browser-batch" \
+    --wwwroot "$out/browser-publish/wwwroot" --base-image "$hardware_image_json" \
+    --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+```
+
+A shared framework boot/observability blocker stops subsequent games on
+that backend (NOT_RUN, reason recorded); an app launch blocker is not
+automatically generalized. Native Zink uses the same guest GLES adapter with
+`--backend native-zink --zink-library "$zink" --zink-driver "$kosmickrisp"`
+instead of `--angle-dir`, and a known-good Zink-compatible stock fixture.
+The Zink game-admission test is not yet validated. Direct lightweight
+Vulkan trusted mode A remains NOT_RUN until the game has a reviewed
+Vulkan export and its separate platform fixture is validated. Browser direct Vulkan is
+NOT_SUPPORTED; WebGPU GLES is not Vulkan passthrough. GRID remains
+PENDING_LICENSE (no purchase, DRM bypass or APK). STK's Android APK
+contains GEVulkanDriver and freedreno; the presence of native code does
+not establish which driver actually runs. Verify backend selection and
+no fallback before any Vulkan result.
+
+## Evidence and status
+
+Each new directory contains `config.json`, `manifest.json`, APK
+badging/signature outputs, `summary.json` / CSV, and `qa.json`.
+Native has `boot.log`, `host.csv`, `android-trial/engine.log`,
+`android-trial/output/{runner.log,logcat.txt,admission.png}` (if capture
+succeeds) and optionally real host window capture; Browser has
+`console.log`, `guest-markers.log`, `http.log`, `host.csv` and actual
+canvas PNGs. Host CSV is diagnostic resource sampling (native ps CPU/RSS,
+Browser recursive Chromium CPU/RSS), not a measurement of GPU busy time.
+Raw output and large binaries stay outside git.
+
+| Status | Meaning |
+| --- | --- |
+| APK_PREFLIGHT_PASS | Provenance/metadata verified; no app launch attempted. |
+| BLOCKED_AT_BOOT | Framework admission evidence missing after bounded trial. |
+| BLOCKED_AT_INSTALL | Boot gate passed, no actual successful package install. |
+| BLOCKED_AT_LAUNCH | Install succeeded, no ordered am-start and resumed/focused game Activity evidence. |
+| ADMISSION_ONLY | Focus and resume evidence; game visibility, renderer, gameplay and stability are **not** proven. |
+| CAPTURES_PENDING_QA | Admission evidence plus a mechanically valid PNG, awaiting separate review. |
+| OBSERVABILITY_BLOCKED / RUNNER_ERROR | Evidence transport or host runner failure. |
+| NOT_RUN / NOT_SUPPORTED | Not attempted / impossible backend, not a game failure. |
+
+No default invocation uses AI, remote QA or pixel-based game assertions.
+The PNG header, dimensions and SHA-256 are recorded. A host-window
+capture may include native titlebar/retina scaling; distinguish it from
+the actual guest framebuffer and browser canvas. A boot screenshot is
+never named `first-game-frame.png`. A failed/empty screenshot is preserved
+and identified as failed capture, not as a black game screen. Later review
+the actual files independently (with the scene ID, expected checks, host
+timestamp, backend, dimensions and input step), and write a separate QA
+decision; do not overwrite the raw PNG or promote admission to game PASS.
+
+## Gameplay and performance (gated future stages)
+
+The manifest lists the fixed intended scenes, not observed or validated
+input routes. Do not invent coordinates for a game that never appeared.
+Before recording FPS, pin the exact scene/seed or self-authored offline
+save, orientation and replay steps; require a genuine game menu, gameplay
+checkpoint, successful scripted input and multiple new app-produced
+frames, pause/resume, ordinary exit/save/re-entry and no game-related
+crash/ANR. Check renderer evidence from the app, not only SurfaceFlinger
+or the host device. Save menu, first-game-frame, before/after input and
+scenario checkpoints to files in a separate QA trial. Audio remains
+NOT_TESTED until confirmed.
+
+For comparable performance, use matched device dimensions/dpi/requested
+FPS, CPU/memory budgets, backend versions and identical fresh save/route;
+do three cold starts and three 15s warmup + 60s capture trials, no
+parallel load. Keep APK install/launch, QA capture and warmup outside
+the sampled time window. A baseline trial must be distinct from profiled
+trials (macOS `sample` and/or emulator counters, Chromium CDP/Wasm
+profile). GPU busy requires real GPU timestamps; unavailable otherwise.
+
+`frame_metrics.py` is a strict offline parser for monotonic
+`timestamp_ns` CSV of **unique frames from a named source** (not a
+collector). It rejects zero/pending timestamps, duplicates, reversal and
+out-of-window records. For actual frame samples in [start,end), FPS =
+count / measured duration, percentiles use nearest rank on inter-frame
+intervals, 1% low = reciprocal of mean of the slowest ceil(1%) intervals,
+stall = gap > max(100 ms, three requested frame periods). Dropped frames
+are N/A absent explicit producer/present evidence. Browser canvas
+updates report canvas rate only, not game FPS. SurfaceFlinger layer
+present times must identify the real game layer; deduplicate the
+producer's rolling timestamp buffer before passing to the parser.
+
+```sh
+python3 "$games/frame_metrics.py" /path/to/real-frame-timestamps.csv \
+    --source surfaceflinger_layer_presented --start-ns "$start_ns" \
+    --end-ns "$end_ns" --target-fps 60
+```
+
+No fixed gameplay scene or gameplay-frame collector was validated in the
+admission trials yet. Therefore there are **no real game FPS results**
+and no raw gameplay frame CSV. The unit tests are synthetic parser fixtures,
+not measured evidence. See the [run evidence](../../../docs/android13-game-admission.md).

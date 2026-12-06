@@ -1,0 +1,230 @@
+{
+  "schema": 1,
+  "defaults": {
+    "api": 33,
+    "abi": "arm64-v8a",
+    "width": 540,
+    "height": 320,
+    "dpi": 120,
+    "fps": 60,
+    "native_boot_seconds": 240,
+    "browser_boot_seconds": 1200,
+    "warmup_seconds": 15,
+    "sample_seconds": 60,
+    "repeats": 3
+  },
+  "backends": {
+    "native-angle": {
+      "renderer": "guest GLES / ANGLE Metal",
+      "adapter": "native"
+    },
+    "browser-angle": {
+      "renderer": "guest GLES / ANGLE WebGPU",
+      "adapter": "browser"
+    },
+    "native-zink": {
+      "renderer": "guest GLES / Zink KosmicKrisp",
+      "adapter": "native"
+    },
+    "native-vulkan": {
+      "renderer": "generated lightweight Vulkan / KosmicKrisp, trusted mode A",
+      "adapter": null
+    },
+    "browser-vulkan": {
+      "renderer": "direct Vulkan",
+      "status": "NOT_SUPPORTED",
+      "adapter": null
+    }
+  },
+  "games": [
+    {
+      "id": "shattered",
+      "priority": "P0",
+      "name": "Shattered Pixel Dungeon",
+      "version": "3.3.8",
+      "source": "https://github.com/00-Evan/shattered-pixel-dungeon/releases/tag/v3.3.8",
+      "asset": "ShatteredPD-v3.3.8-Android.apk",
+      "download": "https://github.com/00-Evan/shattered-pixel-dungeon/releases/download/v3.3.8/ShatteredPD-v3.3.8-Android.apk",
+      "sha256": "f4d0323def2790a6709cea2405b0f492ccb23a853232846bbd70b339ac56bcf9",
+      "signer_sha256": "d45f760b89608b4b253a3b160dc2707f1ff4e8dd8ca4d2e8e1b81c2c72d81753",
+      "package": "com.shatteredpixel.shatteredpixeldungeon",
+      "activity": "com.shatteredpixel.shatteredpixeldungeon.android.AndroidLauncher",
+      "renderer_modes": [
+        "gles"
+      ],
+      "scene": {
+        "id": "warrior-first-floor",
+        "description": "Fresh Warrior, first floor, predetermined movement route",
+        "input_sequence": null,
+        "expected_checks": [
+          "game menu instead of Android UI",
+          "Warrior and dungeon visible",
+          "movement after touch",
+          "pause/resume and save/reentry"
+        ]
+      },
+      "min_sdk": 21,
+      "target_sdk": 36
+    },
+    {
+      "id": "mindustry",
+      "priority": "P0",
+      "name": "Mindustry",
+      "source": "https://f-droid.org/packages/io.anuke.mindustry/",
+      "renderer_modes": [
+        "gles"
+      ],
+      "scene": {
+        "id": "offline-map",
+        "description": "Pinned self-authored map and saved simulation",
+        "input_sequence": null
+      },
+      "asset": "io.anuke.mindustry_1116.apk",
+      "download": "https://f-droid.org/repo/io.anuke.mindustry_1116.apk",
+      "sha256": "fca4c9d9d2218eb6f9d0a810abb0f8bf66863abcc5362319882e5a7c3cee0290",
+      "signer_sha256": "fbd07935ef2e2ada5d918aea62ec25dd7dda7407492c6c3d1582b59b6cb84bed",
+      "package": "io.anuke.mindustry",
+      "version": "8-fdroid-160.8",
+      "activity": "mindustry.android.AndroidLauncher",
+      "min_sdk": 21,
+      "target_sdk": 36
+    },
+    {
+      "id": "stk",
+      "priority": "P0",
+      "name": "SuperTuxKart",
+      "source": "https://github.com/supertuxkart/stk-code/releases/tag/1.5",
+      "renderer_modes": [
+        "gles"
+      ],
+      "scene": {
+        "id": "time-trial",
+        "description": "Fixed track and route",
+        "input_sequence": null
+      },
+      "asset": "SuperTuxKart-1.5.apk",
+      "download": "https://github.com/supertuxkart/stk-code/releases/download/1.5/SuperTuxKart-1.5.apk",
+      "sha256": "e1f2f49152abfb8f3ed0ced47981e84096758bff9758563aa3b917111a2a3cbd",
+      "signer_sha256": "326b6dc20bfee3eda6bf25624e164a2a266e3f7a094d6fded99dda29da92f8bb",
+      "package": "org.supertuxkart.stk",
+      "version": "1.5",
+      "activity": "org.supertuxkart.stk.SuperTuxKartActivity",
+      "min_sdk": 21,
+      "target_sdk": 35,
+      "vulkan_android": "COMPILED_IN_APK_NOT_RUNTIME_VERIFIED",
+      "vulkan_evidence": {
+        "apk": "lib/arm64-v8a/libmain.so symbols GEVulkanDriver/createVulkanDriver; libvulkan_freedreno.so",
+        "source": "https://github.com/supertuxkart/stk-code/blob/1.5/src/graphics/irr_driver.cpp",
+        "requires": "Actual guest startup log selects Vulkan (not fallback or bundled freedreno driver); no backend result yet"
+      }
+    },
+    {
+      "id": "luanti",
+      "priority": "P0",
+      "name": "Luanti",
+      "source": "https://github.com/luanti-org/luanti/releases/tag/5.18.1",
+      "renderer_modes": [
+        "gles"
+      ],
+      "scene": {
+        "id": "offline-world",
+        "description": "Pinned world seed and route",
+        "input_sequence": null
+      },
+      "asset": "luanti-5.18.1-arm64-v8a.apk",
+      "download": "https://github.com/luanti-org/luanti/releases/download/5.18.1/luanti-5.18.1-arm64-v8a.apk",
+      "sha256": "c421f0afa5ff25c0473c5df764ec1b38dc76090de58e4a490c633eaa6c1dfdc1",
+      "signer_sha256": "5323d1a1b4f68be97639eec667edf7e4e1741a8cf5223d1792da5d1f1d6e41a7",
+      "package": "net.minetest.minetest",
+      "version": "5.18.1",
+      "activity": "net.minetest.minetest.MainActivity",
+      "min_sdk": 21,
+      "target_sdk": 36
+    },
+    {
+      "id": "godot-squash",
+      "priority": "P0",
+      "name": "Godot Squash the Creeps",
+      "source": "https://github.com/godotengine/godot-demo-projects",
+      "renderer_modes": [
+        "gles",
+        "vulkan"
+      ],
+      "scene": {
+        "id": "fixed-seed",
+        "description": "Same fixed-seed scenario in Compatibility and Mobile exports",
+        "input_sequence": null
+      },
+      "version": "Godot 4.3-stable",
+      "demo_commit": "52e30044658448149b04e8f69b475eebbfbd8f6e",
+      "demo_path": "3d/squash_the_creeps",
+      "status": "PENDING_LOCAL_EXPORT",
+      "engine_release": "https://github.com/godotengine/godot-builds/releases/tag/4.3-stable",
+      "engine_macos_asset": {
+        "url": "https://github.com/godotengine/godot-builds/releases/download/4.3-stable/Godot_v4.3-stable_macos.universal.zip",
+        "sha512": "8a556637aa6b83a60473decdb43a448b214f31fd13318b6f7ba2ebc4cca4e40d1f7a933330ce40afa8d72273ef6a6f3a0e3b0f0abf8e1be3fe4f03119cae62c2"
+      },
+      "export_templates": {
+        "url": "https://github.com/godotengine/godot-builds/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz",
+        "sha512": "476366caf0fd45a8f24136cf9cf1dc0bc2b96f7c82d53e5f82200b55aefd07b286d283fd6f1ce29e0de70648c5a51d3b12f96c6d4fafd4e8c4878ecda6406d6a"
+      },
+      "export_variants": [
+        {
+          "renderer": "gl_compatibility",
+          "driver": "opengl3",
+          "abi": "arm64-v8a"
+        },
+        {
+          "renderer": "mobile",
+          "driver": "vulkan",
+          "abi": "arm64-v8a",
+          "reject_fallback": true
+        }
+      ]
+    },
+    {
+      "id": "unciv",
+      "priority": "P1",
+      "name": "Unciv",
+      "source": "https://github.com/yairm210/Unciv/releases/tag/5.0.5",
+      "renderer_modes": [
+        "gles"
+      ],
+      "scene": {
+        "id": "fixed-map",
+        "input_sequence": null
+      },
+      "asset": "Unciv-signed.apk",
+      "download": "https://github.com/yairm210/Unciv/releases/download/5.0.5/Unciv-signed.apk",
+      "sha256": "f02e11184b4a0e2b22d963c687a6e189e83dc6310fcb7b6660c09d93b5516209",
+      "signer_sha256": "7d6e6bea768161c3d8da8b3fb00def5377effe65dc7268482f8f779bb4fc6e2e",
+      "package": "com.unciv.app",
+      "version": "5.0.5",
+      "activity": "com.unciv.app.AndroidLauncher",
+      "min_sdk": 21,
+      "target_sdk": 36
+    },
+    {
+      "id": "godot-tps",
+      "priority": "P1",
+      "name": "Godot TPS demo",
+      "source": "https://github.com/godotengine/tps-demo",
+      "renderer_modes": [
+        "gles",
+        "vulkan"
+      ],
+      "scene": {
+        "id": "fixed-route",
+        "input_sequence": null
+      }
+    },
+    {
+      "id": "grid",
+      "priority": "P2",
+      "name": "GRID Autosport",
+      "status": "PENDING_LICENSE",
+      "renderer_modes": [],
+      "scene": null
+    }
+  ]
+}

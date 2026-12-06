@@ -75,3 +75,10 @@ Actual pending Wayland acquire and GPU consumer retirement are exercised
 by the stock Vulkan native-color presentation fixture documented in
 [Direct Vulkan WSI](../../docs/direct-vulkan-android-wsi.md). A raw
 unpublished allocation is not a valid GPU frame.
+
+## Real Android game admission
+
+See [the game admission runner](games/README.md) for pinned official APK
+sources, Native ANGLE / Browser ANGLE full-framework admission, isolated
+run artifacts, deferred screenshot QA, and explicit gameplay/performance
+gates.

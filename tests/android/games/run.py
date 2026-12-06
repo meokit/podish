@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Real Android game admission. Never treat boot or synthetic frames as game FPS."""
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import subprocess
+import sys
+import time
+
+from native_launch import prepare, command
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+CATALOG = json.loads((HERE / "games.json").read_text())
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def write_json(path, obj):
+    path.write_text(json.dumps(obj, indent=2) + "\n")
+
+def read(path):
+    return path.read_text(errors="replace") if path.exists() else ""
+
+def inspect_apk(apk, game, tools, out):
+    if digest(apk) != game["sha256"]:
+        raise ValueError("APK SHA-256 does not match the pinned official artifact")
+    for tool, args, name in [
+        ("apksigner", ["verify", "--min-sdk-version", "33", "--max-sdk-version", "33", "--print-certs"], "signature"),
+        ("aapt", ["dump", "badging"], "badging"),
+    ]:
+        proc = subprocess.run([str(tools/tool), *args, str(apk)], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, timeout=60)
+        (out/f"{name}.txt").write_text(proc.stdout)
+        proc.check_returncode()
+    sig, badging = read(out/"signature.txt"), read(out/"badging.txt")
+    if f"certificate SHA-256 digest: {game['signer_sha256']}" not in sig:
+        raise ValueError("Unexpected signer")
+    for expect in (f"name='{game['package']}'", f"versionName='{game['version']}'",
+                   f"launchable-activity: name='{game['activity']}'", "'arm64-v8a'"):
+        if expect not in badging:
+            raise ValueError(f"APK metadata missing {expect}")
+    min_sdk = re.search(r"^sdkVersion:'(\d+)'", badging, re.M)
+    if not min_sdk or int(min_sdk[1]) > 33:
+        raise ValueError("Unsupported min SDK")
+
+def guest_script(game, backend):
+    script = (HERE/"guest-admission.sh").read_text()
+    for key in ("package", "activity"):
+        if not re.fullmatch(r"[a-zA-Z0-9_.]+", game[key]):
+            raise ValueError("Invalid APK component")
+    native = backend.startswith("native-")
+    return (script.replace("@PACKAGE@", game["package"]).replace("@ACTIVITY@", game["activity"])
+            .replace("@OUTPUT@", "exec >> /podish-desktop/runner.log 2>&1" if native else "exec >/dev/kmsg 2>&1")
+            .replace("@CAPTURE@", "timeout 20 screencap -p /podish-desktop/admission.png" if native else "echo 'GAME_ADMISSION CAPTURE_ON_HOST'"))
+
+def classify(log, package):
+    # Stage evidence must be ordered and tied to this launch, not an unrelated
+    # app's "Success" or Android's boot/refresh notification.
+    lines=[re.sub(r"^<\d+>", "", line.strip()) for line in log.splitlines()]
+    def find(line, start=0):
+        return next((i for i in range(start,len(lines)) if lines[i]==line),None)
+    boot=find("GAME_ADMISSION BOOT_READY")
+    if boot is None:
+        return "BLOCKED_AT_BOOT"
+    install=find("GAME_ADMISSION INSTALL_RC=0",boot+1)
+    if install is None or "Success" not in lines[boot+1:install]:
+        return "BLOCKED_AT_INSTALL"
+    start=find("GAME_ADMISSION START_RC=0",install+1)
+    if start is None or "Status: ok" not in lines[install+1:start]:
+        return "BLOCKED_AT_LAUNCH"
+    activity=lines[start+1:]
+    if not any(package + "/" in line and re.search(r"topResumedActivity|mResumedActivity", line) for line in activity):
+        return "BLOCKED_AT_LAUNCH"
+    if not any(package + "/" in line and "mCurrentFocus" in line for line in activity):
+        return "BLOCKED_AT_LAUNCH"
+    return "ADMISSION_ONLY"
+
+def valid_png(img):
+    with img.open("rb") as stream:
+        header=stream.read(24)
+    return len(header)==24 and header[:8]==b"\x89PNG\r\n\x1a\n"
+
+def stop(proc):
+    if proc.poll() is None:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+def capture_manifest(out, game, backend, images, status):
+    import struct
+    captures = []
+    failures=[]
+    for img in images:
+        if not valid_png(img):
+            failures.append({"path":str(img.relative_to(out)), "size_bytes":img.stat().st_size,
+                             "reason":"Not a valid PNG header; capture failed"})
+            continue
+        with img.open("rb") as stream:
+            header=stream.read(24)
+        w,h = struct.unpack(">II",header[16:24])
+        captures.append({"path": str(img.relative_to(out)), "sha256": digest(img), "width": w, "height": h,
+                         "mtime_utc_epoch": img.stat().st_mtime,
+                         "capture_source":"host_window" if img.name=="native-window.png" else
+                            "browser_canvas" if backend=="browser-angle" else "guest_screencap",
+                         "expected_framebuffer":{"width":540,"height":320},
+                         "input_step":None, "scene_id": "boot" if "boot" in img.name else "admission", "status": "needs_review",
+                         "expected_checks": ["Identify whether this is actual game UI, not Android boot or another activity"]})
+    write_json(out/"qa.json", {"game":game["id"],"backend":backend,"captures":captures,
+                               "status":"needs_review" if captures else "not_captured","failed_captures":failures,
+                               "reason":status, "scenario_id":game["scene"]["id"],"scenario_executed":False})
+
+def native_window_capture(pid, out, finder):
+    # Reuse the real SurfaceFlinger/HWC smoke test helper and target only
+    # the PID we launched. Never capture the entire host desktop.
+    output=out/"native-window.png"
+    with (out/"capture.log").open("w") as log:
+        if finder is None:
+            log.write("Optional host window capture not requested\n")
+            return None
+        try:
+            proc=subprocess.run([str(finder),str(pid)],capture_output=True,text=True,timeout=10,check=True)
+            window=proc.stdout.strip()
+            if not window.isdecimal():
+                raise ValueError("No matching Podish window")
+            subprocess.run(["screencapture","-x","-o","-l",window,str(output)],stdout=log,stderr=log,timeout=10,check=True)
+            log.write(f"PID={pid} window={window}\n")
+        except (ValueError,OSError,subprocess.SubprocessError) as exc:
+            log.write(str(exc)+"\n")
+    return output if output.exists() else None
+
+def native(args, game, out, cfg):
+    options=("fixture","cli","dotnet","compositor")+(
+        ("angle_dir",) if args.backend=="native-angle" else ("zink_library","zink_driver"))
+    for option in options:
+        if not getattr(args, option):
+            raise ValueError(f"--{option.replace('_','-')} required")
+    state, trial, volumes = prepare(args.fixture, out, args.apk, guest_script(game,args.backend))
+    env = os.environ.copy()
+    for key in list(env):
+        if key.startswith("PODISH_"):
+            env.pop(key)
+    env.update(DOTNET_ROOT=str(args.dotnet.parent), PODISH_SHARED_GPU="1", PODISH_HOST_GL_ANDROID_READER="1")
+    if args.backend=="native-angle":
+        env.update(PODISH_HOST_GL_BACKEND="angle", PODISH_ANGLE_DIR=str(args.angle_dir))
+    else:
+        env.update(PODISH_HOST_GL_BACKEND="zink",PODISH_HOST_ZINK_LIBRARY=str(args.zink_library),
+                   PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY=str(args.zink_driver))
+    env["PATH"] = str(args.dotnet.parent)+os.pathsep+env["PATH"]
+    cmd = [str(args.dotnet), *command(args.cli, trial, volumes, args.compositor)]
+    cfg.update(command=cmd, cwd=str(state), guest_script_sha256=digest(trial/"output/home-probe.sh"),
+               cli_sha256=digest(args.cli), compositor_sha256=digest(args.compositor),
+               native_config={"width":540,"height":320,"dpi":120,"fps":60,"vcpu":1,
+                              "memory_quota":"unset","jit_mode":"exact","block_cache_size":"native default"},
+               comparable_to_browser=False, env={k:v for k,v in env.items() if k.startswith(("PODISH_","DOTNET_ROOT"))})
+    write_json(out/"config.json", cfg)
+    log = trial/"output/runner.log"
+    started = time.monotonic()
+    deadline = started+(args.timeout or CATALOG["defaults"]["native_boot_seconds"])
+    phase = "boot"
+    milestones={}
+    with (out/"boot.log").open("w") as f, (out/"host.csv").open("w") as sample:
+        p = subprocess.Popen(cmd, env=env, cwd=state, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        writer = csv.writer(sample)
+        writer.writerow(["elapsed_seconds","pid","cpu_percent_ps","rss_kib"])
+        window_image=None
+        try:
+            while time.monotonic() < deadline and p.poll() is None:
+                observed = read(log)
+                for line in observed.splitlines():
+                    if line.startswith("GAME_ADMISSION ") and line not in milestones:
+                        milestones[line]=round(time.monotonic()-started,3)
+                if phase == "boot" and "GAME_ADMISSION BOOT_READY" in observed:
+                    phase = "app"
+                    deadline = time.monotonic()+300
+                if "GAME_ADMISSION DONE" in observed:
+                    break
+                if re.search(r"GAME_ADMISSION (INSTALL|START)_RC=[1-9]", observed):
+                    break
+                ps = subprocess.run(["ps","-p",str(p.pid),"-o","pid=,pcpu=,rss="],capture_output=True,text=True)
+                fields = ps.stdout.split()
+                if len(fields)==3:
+                    writer.writerow([round(time.monotonic()-started,3),*fields]); sample.flush()
+                time.sleep(2)
+            cfg["host_observed_milestone_seconds"]=milestones
+            cfg["process_exit_before_cleanup"] = p.poll()
+            if p.poll() is None:
+                window_image=native_window_capture(p.pid,out,args.window_finder)
+        finally:
+            stop(p)
+            cfg["cleanup_exit_code"] = p.returncode
+    return read(log), list((trial/"output").glob("*.png"))+([window_image] if window_image else [])
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--list",action="store_true")
+    parser.add_argument("--dry-run",action="store_true")
+    parser.add_argument("--preflight-only",action="store_true")
+    parser.add_argument("--game",choices=[g["id"] for g in CATALOG["games"]])
+    parser.add_argument("--backend",choices=CATALOG["backends"])
+    parser.add_argument("--timeout",type=int)
+    for name in ("apk","build-tools","out","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","window-finder","zink-library","zink-driver"):
+        parser.add_argument("--"+name,type=lambda s:Path(s).expanduser().resolve())
+    args=parser.parse_args()
+    if args.timeout is not None and not 1 <= args.timeout <= 1200:
+        parser.error("--timeout must be 1..1200 seconds")
+    if args.list:
+        print(json.dumps(CATALOG,indent=2));return 0
+    if not args.game or not args.backend:
+        parser.error("--game and --backend required")
+    game=next(g for g in CATALOG["games"] if g["id"]==args.game)
+    backend=CATALOG["backends"][args.backend]
+    if args.dry_run:
+        print(json.dumps({"game":game,"backend":backend,"defaults":CATALOG["defaults"]},indent=2));return 0
+    if not args.out:
+        parser.error("--out required (new external artifact directory)")
+    if args.out.is_relative_to(REPO):
+        parser.error("--out must be outside the repository")
+    args.out.mkdir(parents=True,exist_ok=False)
+    cfg={"game":game,"backend":args.backend,"defaults":CATALOG["defaults"],"timeout_override":args.timeout,
+         "git":subprocess.check_output(["git","rev-parse","HEAD"],cwd=REPO,text=True).strip(),
+         "host":platform.platform(),"host_cpu_count":os.cpu_count(),"trial":"admission_only"}
+    status="NOT_RUN"
+    error=None
+    images=[]
+    try:
+        if backend.get("status")=="NOT_SUPPORTED":
+            status="NOT_SUPPORTED"
+        elif not backend["adapter"] or not game.get("sha256"):
+            error="Adapter or pinned official source not prepared"
+        else:
+            if not args.apk or not args.build_tools:
+                raise ValueError("--apk and --build-tools required")
+            inspect_apk(args.apk,game,args.build_tools,args.out)
+            cfg["apk_sha256"]=digest(args.apk)
+            cfg["apk_path"]=str(args.apk)
+            if args.preflight_only:
+                status="APK_PREFLIGHT_PASS"
+            else:
+                if backend["adapter"]=="native":
+                    log,images=native(args,game,args.out,cfg)
+                else:
+                    from browser_launch import browser
+                    log,images=browser(args,game,args.out,cfg,guest_script(game,args.backend))
+                status=classify(log,game["package"])
+                if cfg.get("guest_observability_missing"):
+                    status="OBSERVABILITY_BLOCKED"; error="No guest kmsg evidence; use the existing PodishBootProfile diagnostic build"
+                if status=="ADMISSION_ONLY" and any(valid_png(img) for img in images):
+                    status="CAPTURES_PENDING_QA"
+                if status.startswith("BLOCKED_"):
+                    error={"BLOCKED_AT_BOOT":"No observed framework boot ready marker before deadline/exit",
+                           "BLOCKED_AT_INSTALL":"No ordered pm install Success and zero return code",
+                           "BLOCKED_AT_LAUNCH":"No ordered am start ok and resumed/focused game activity evidence"}[status]
+    except KeyboardInterrupt:
+        status="INTERRUPTED"
+        error="Interrupted by operator"
+    except Exception as exc:
+        status="RUNNER_ERROR"
+        error=str(exc)
+    finally:
+        write_json(args.out/"config.json",cfg)
+        # A partial capture may still be useful if the run throws after it.
+        images=list(dict.fromkeys(images+list(args.out.glob("*.png"))))
+        capture_manifest(args.out,game,args.backend,images,status)
+        result={"game":args.game,"backend":args.backend,"status":status,"error":error,
+                "compatibility_pass":False,"performance":{"status":"N/A","reason":"No validated fixed gameplay scene or real game-frame sample"},"sound":"NOT_TESTED"}
+        write_json(args.out/"summary.json",result)
+        with (args.out/"summary.csv").open("w") as stream:
+            writer=csv.DictWriter(stream,fieldnames=["game","backend","status","compatibility_pass","sound"])
+            writer.writeheader()
+            writer.writerow({k:result[k] for k in writer.fieldnames})
+        write_json(args.out/"manifest.json", {"schema":1,"game":game["id"],"backend":args.backend,
+                 "status":status,"config":"config.json","summary":"summary.json","qa":"qa.json",
+                 "artifacts":[str(p.relative_to(args.out)) for p in sorted(
+                     list(args.out.glob("*"))+list((args.out/"android-trial/output").glob("*"))+
+                     list((args.out/"android-trial").glob("engine.log"))) if p.is_file()]})
+        print(json.dumps(result,indent=2))
+    return 0 if status in ("APK_PREFLIGHT_PASS","CAPTURES_PENDING_QA","ADMISSION_ONLY","NOT_SUPPORTED","NOT_RUN") else 1
+
+if __name__=="__main__":
+    sys.exit(main())

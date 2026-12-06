@@ -1,0 +1,59 @@
+#!/system/bin/sh
+# Substitutions are validated by the host runner.
+# Native: /podish-desktop is the per-run writable bind mount.
+# Browser: diagnostic kmsg is relayed via the existing guest logger.
+@OUTPUT@
+PACKAGE=@PACKAGE@
+ACTIVITY=@ACTIVITY@
+emit() { echo "GAME_ADMISSION $*"; }
+emit PROBE_STARTED
+# Use exact service checks; "not found" is not the ready state.
+while :; do
+    if [ "$(getprop sys.boot_completed)" = 1 ] &&
+        timeout 8 service check package | grep -qx 'Service package: found' &&
+        timeout 8 service check activity | grep -qx 'Service activity: found' &&
+        [ "$(timeout 8 am get-started-user-state 0)" = RUNNING_UNLOCKED ]; then
+        break
+    fi
+    sleep 2
+done
+emit BOOT_READY
+getprop ro.hardware.egl
+getprop ro.hardware.vulkan
+wm size
+wm density
+cat /proc/meminfo | head -5
+# Fresh test device only: ordinary power/wake and dismissal of the non-secure
+# keyguard. No setting DEVICE_PROVISIONED, changing credentials or bypassing
+# setup. Do not claim this is a default-profile comparison.
+timeout 8 dumpsys power | grep -E 'mWakefulness=|Display Power:'
+timeout 8 input keyevent KEYCODE_WAKEUP
+timeout 8 wm dismiss-keyguard
+timeout 8 dumpsys power | grep -E 'mWakefulness=|Display Power:'
+timeout 90 pm install --user 0 /system/etc/podish-game.apk
+rc=$?
+emit INSTALL_RC=$rc
+[ "$rc" = 0 ] || exit "$rc"
+timeout 60 am start -W --user 0 -n "$PACKAGE/$ACTIVITY"
+rc=$?
+emit START_RC=$rc
+[ "$rc" = 0 ] || exit "$rc"
+# am start -W may return Status: ok even when only a Task/ActivityRecord
+# was created. Bound the extra wait for actual resumed and focused state.
+for attempt in $(seq 1 6); do
+    sleep 5
+    emit ACTIVITY_EVIDENCE_BEGIN
+    activities="$(timeout 8 dumpsys activity activities)"
+    windows="$(timeout 8 dumpsys window)"
+    printf '%s\n' "$activities" | grep -E 'ActivityRecord|topResumedActivity|mResumedActivity|mVisibleRequested|visible='
+    printf '%s\n' "$windows" | grep -E 'mCurrentFocus|mFocusedApp|mKeyguardShowing|mShowingLockscreen'
+    emit ACTIVITY_EVIDENCE_END
+    if printf '%s\n' "$activities" | grep -E 'topResumedActivity|mResumedActivity' | grep -F "$PACKAGE/" &&
+       printf '%s\n' "$windows" | grep -F 'mCurrentFocus' | grep -F "$PACKAGE/"; then
+        break
+    fi
+done
+timeout 15 dumpsys SurfaceFlinger --list
+# Captures here are admission diagnostics, not validated gameplay checkpoints.
+@CAPTURE@
+emit DONE
