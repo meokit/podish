@@ -46,7 +46,7 @@ p.add_argument("--wwwroot", type=Path, required=True)
 p.add_argument("--image", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
 p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"))
+p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect", "persist_write", "persist_read"))
 p.add_argument("--direct", action="store_true", help="Run identical storage stress against backing volume without FUSE")
 p.add_argument("--deadline", type=float, default=60)
 args = p.parse_args()
@@ -109,7 +109,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=
         with sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=args.chrome, headless=True)
             context = browser.new_context()
-            for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"):
+            for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect", "persist_write", "persist_read"):
                 page = context.new_page()
                 logs = []
                 page.on("console", lambda message: logs.append(message.text))
@@ -121,7 +121,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=
                     page.goto(f"http://127.0.0.1:{server.server_port}/probe?rawwasm=1&imageCache=off", wait_until="domcontentloaded")
                     page.wait_for_function("typeof window.run === 'function'")
                     cmd = "sh -c " + shlex.quote(guest) + " phase " + shlex.quote(phase) + "; exit $?\n"
-                    page.evaluate("args => window.run(...args)", [f"fuse-{phase}", cmd])
+                    volume = "fuse-persist" if phase in ("persist_write", "persist_read") else f"fuse-{phase}"
+                    page.evaluate("args => window.run(...args)", [volume, cmd])
                     page.wait_for_function("document.querySelector('pre').dataset.exit !== undefined || document.querySelector('pre').dataset.error !== undefined", timeout=int(args.deadline*1000))
                 except Exception as exc:
                     error = str(exc)

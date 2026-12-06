@@ -4,7 +4,7 @@ set -eu
 phase=$1
 test -c /dev/fuse
 test -d /mnt/fuse
-mkdir /data/fuse-backing
+if [ "$phase" = persist_read ]; then test -d /data/fuse-backing; else mkdir /data/fuse-backing; fi
 daemon=/bin/podish-libfuse-daemon
 "$daemon" -f -s -o default_permissions,allow_other /mnt/fuse >/tmp/podish-fuse-daemon.log 2>&1 &
 daemon_pid=$!

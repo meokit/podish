@@ -205,6 +205,20 @@ static void stats(void) {
     CHECK(statvfs(root, &fs) == 0 && fs.f_bsize > 0 && fs.f_blocks >= fs.f_bavail);
     printf("FUSE_STATVFS bsize=%lu blocks=%lu available=%lu\n", fs.f_bsize, fs.f_blocks, fs.f_bavail);
 }
+static void persist_write(void) {
+    int fd = open_file("persisted", O_CREAT | O_EXCL | O_RDWR);
+    CHECK(write(fd, "durable-fuse", 12) == 12);
+    CHECK(fchmod(fd, 0640) == 0 && fsync(fd) == 0);
+    CHECK(close(fd) == 0);
+}
+
+static void persist_read(void) {
+    int fd = open_file("persisted", O_RDONLY);
+    expect_contents(fd, "durable-fuse");
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0640);
+    CHECK(close(fd) == 0);
+}
 static void disconnected(void) {
     char path[PATH_MAX];
     name(path, "after-daemon-loss");
@@ -275,6 +289,10 @@ int main(int argc, char** argv) {
         stress();
     else if (!strcmp(phase, "disconnect"))
         disconnected();
+    else if (!strcmp(phase, "persist_write"))
+        persist_write();
+    else if (!strcmp(phase, "persist_read"))
+        persist_read();
     else
         return 2;
     printf("FUSE_CLIENT_PASS phase=%s\n", phase);

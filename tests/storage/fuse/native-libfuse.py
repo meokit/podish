@@ -12,7 +12,7 @@ p.add_argument("--dotnet", type=Path, required=True)
 p.add_argument("--cli", type=Path, required=True)
 p.add_argument("--image", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
-p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"))
+p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect", "persist_write", "persist_read"))
 p.add_argument("--extra-run-arg", action="append", default=[])
 p.add_argument("--direct", action="store_true", help="Run identical storage stress against backing volume without FUSE")
 p.add_argument("--deadline", type=float, default=50)
@@ -42,11 +42,11 @@ echo 'DIRECT_PHASE_COMPLETE'
 """
 
 results = []
-for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"):
+for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect", "persist_write", "persist_read"):
     trial = args.out / phase
     trial.mkdir()
-    volume = trial / "volume"
-    volume.mkdir()
+    volume = args.out / "persist-volume" if phase in ("persist_write", "persist_read") else trial / "volume"
+    volume.mkdir(exist_ok=phase == "persist_read")
     command = [str(args.dotnet), str(args.cli), "run", "--rm", "--network", "private", "--fs-backend", "layerfs",
                "--data-volume", f"{volume.resolve()}:/data", "--data-volume-format", "persistentfs",
                "--data-quota-bytes", str(64 * 1024 * 1024), "--tmpfs", "/run", "--tmpfs", "/tmp",
