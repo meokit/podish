@@ -23,7 +23,7 @@ cp "$glue/libGLES_podish_host.so" "$root/vendor/lib64/egl/"
 # Deliberately NOT a valid ELF: the actual core must come from the host assembly.
 touch "$root/vendor/lib64/egl/libGLES_podish_thunks.so"
 
-for probe in direct-host es3; do
+for probe in direct-host es3 glyph-alpha; do
     "$cc" -O2 -Wall -Wextra -Werror -I"$repo/graphics/guest/include" \
         "$here/$probe.c" "$glue/libGLES_podish_host.so" "$glue/libGLES_podish_thunks.so" \
         -pthread -ldl -o "$root/$probe"
@@ -37,3 +37,4 @@ else
     "${run[@]}" -e PODISH_EXPECT_RENDERER=ANGLE -- /direct-host
     "${run[@]}" -- /es3
 fi
+"${run[@]}" -- /glyph-alpha
