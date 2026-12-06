@@ -9,7 +9,7 @@ from frame_metrics import calculate
 from crash_evidence import analyze
 from batch import stops_backend
 from qa_retry import approval_matches
-from system_modal import immersive_ok_target
+from system_modal import immersive_ok_target, reviewed_native_tap, write_native_tap
 
 PKG = CATALOG["games"][0]["package"]
 READY = "GAME_ADMISSION BOOT_READY\n"
@@ -156,6 +156,28 @@ class LocalExportParser(unittest.TestCase):
 
 
 class ModalParser(unittest.TestCase):
+    def test_native_modal_requires_exact_operator_review(self):
+        game=CATALOG["games"][0]
+        self.assertNotIn("QA_MODAL_WAIT",guest_script(game,"native-angle"))
+        script=guest_script(game,"native-angle",qa_native_modal=True)
+        self.assertIn("ImmersiveModeConfirmation",script)
+        self.assertIn('input tap "$x" "$y"',script)
+        self.assertIn("Physical size: 540x320",script)
+        request={"png_sha256":"a"*64,"scene":"immersive_confirmation","guest_size":[540,320],"input":"tap"}
+        with TemporaryDirectory() as directory:
+            p=Path(directory)/"review.json"
+            self.assertIsNone(reviewed_native_tap(p,request))
+            for tap in ([540,10],[-1,10],[True,10],[10,4.5]):
+                p.write_text(json.dumps({**request,"tap":tap}))
+                self.assertIsNone(reviewed_native_tap(p,request))
+            p.write_text(json.dumps({**request,"png_sha256":"b"*64,"tap":[10,10]}))
+            self.assertIsNone(reviewed_native_tap(p,request))
+            p.write_text(json.dumps({**request,"tap":[10,10]}))
+            self.assertEqual(reviewed_native_tap(p,request),(10,10))
+            command=Path(directory)/"command.txt"
+            write_native_tap(command,(10,10))
+            self.assertEqual(command.read_bytes(),b"10 10\n")
+
     def test_exact_system_button_only(self):
         node='<node package="android" resource-id="android:id/ok" class="android.widget.Button" enabled="true" clickable="true" bounds="[100,100][200,150]"/>'
         self.assertEqual(immersive_ok_target(f"<hierarchy>{node}</hierarchy>",540,320),(150,125))

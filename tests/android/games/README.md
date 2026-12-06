@@ -114,6 +114,22 @@ no secure setting override, no AI or game image inspection; if the
 node is unavailable the system-dialog gate stays blocked. This is a
 system interaction, not proof of game touch handling or multitouch.
 
+For Native GLES only, `--qa-native-modal --window-finder "$finder"` is an
+explicit operator-reviewed alternative for a fresh system immersive
+confirmation. When the actual 540×320 guest has that window focused and
+the game resumed, the trial pauses up to 60 seconds. Review the actual
+`native-modal-before.png`; only if it clearly shows the normal system
+confirmation, copy `qa-modal-request.json` to `qa-modal-approval.json`
+and add a `"tap": [x, y]` property with the visible confirmation button's
+coordinates in the guest framebuffer (exclude host window titlebar and
+account for capture scale). These must be chosen from the current actual
+capture, not a previous run. The runner verifies the exact PNG hash and
+scene request, bounds the coordinates, rechecks guest window and activity
+and issues one standard Android tap. It captures `native-modal-after.png`.
+Review whether the confirmation actually disappeared; the input command's
+successful return alone is not proof. No approval or a changed focus
+means no input. Default trials neither review the PNG nor issue this tap.
+
 The adapter clones the publish, appends a new APK + shell observation
 layer using `android/append-framework-overlay.py`, starts the existing
 range/COOP/COEP server on loopback, launches a fresh Chromium context,

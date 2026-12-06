@@ -710,3 +710,28 @@ PASS: actual guest root statfs and fstatfs
 The 393216 blocks equal the real configured 1536 MiB quota; a normal
 4 KiB write reduced the reported capacity by one block. This is actual
 Browser guest capacity evidence only, not a full Android/game admission.
+
+### Optional Native visual system-confirmation checkpoint
+
+The native GLES adapter can now capture the actual immersive-confirmation
+window (`--qa-native-modal --window-finder ...`), notify the operator via a
+hash-bound request, and wait for one reviewed guest tap. It requires the
+normal focused Android immersive window, actual resumed game and 540×320
+physical display, and rechecks all three before input. It is strictly opt-in,
+with no automated image QA or guessed coordinates.
+
+Two real SPD trials retained distinct artifacts. In
+`shattered-angle-native-modal-review/`, the actual before PNG shows the
+upright "Viewing full screen / GOT IT" dialog; the reviewed button center
+in that specific current image mapped to guest [350,152]. The first host
+command serializer mistakenly wrote a literal newline escape, so the guest
+rejected the request before input. The serializer was corrected and a unit
+assertion checks the exact command bytes. In the second actual trial
+`shattered-angle-native-modal-review2/`, the game maintained a focused,
+resumed, drawn activity throughout the admission observations; no modal
+request was made and no touch issued. After the bounded 30-second
+observation the actual capture is uniformly black, with neither the
+system confirmation nor game UI. No related fatal was detected.
+Independent per-run `qa-agent-review.json` files contain the actual PNG
+hashes. This is evidence of a remaining native game-frame blocker without a
+visible modal, not delivery of a successful tap or gameplay.

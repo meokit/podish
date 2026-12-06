@@ -16,6 +16,7 @@ import time
 from native_launch import prepare, command, memory_mib, MEMORY_CHOICES
 from crash_evidence import analyze
 from qa_retry import GUEST_RETRY, approval_matches
+from system_modal import GUEST_NATIVE_MODAL, reviewed_native_tap, write_native_tap
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -101,7 +102,7 @@ def local_export(game, backend, manifest_path, apk):
             "local_export_variant": variant}
 
 
-def guest_script(game, backend, dismiss_modal=False, observe_seconds=0, qa_retry=False):
+def guest_script(game, backend, dismiss_modal=False, observe_seconds=0, qa_retry=False, qa_native_modal=False):
     script = (HERE/"guest-admission.sh").read_text()
     for key in ("package", "activity"):
         if not re.fullmatch(r"[a-zA-Z0-9_.]+", game[key]):
@@ -128,6 +129,8 @@ def guest_script(game, backend, dismiss_modal=False, observe_seconds=0, qa_retry
             emit SYSTEM_MODAL_XML_UNAVAILABLE
         fi
     fi"""
+    if qa_native_modal and native:
+        modal=GUEST_NATIVE_MODAL
     profile_check = ":"
     if backend == "native-vulkan":
         profile_check = """if [ "$(getprop ro.hardware.vulkan)" != podish-direct ] ||
@@ -264,15 +267,15 @@ def capture_manifest(out, game, backend, images, status, capture_times=None):
         captures.append({"path": str(img.relative_to(out)), "sha256": digest(img), "width": w, "height": h,
                          "mtime_utc_epoch": img.stat().st_mtime,
                          "host_observed_capture_seconds":(capture_times or {}).get(str(img.relative_to(out))),
-                         "capture_source":"host_window" if img.name in ("native-window.png","qa-retry-before.png","qa-retry-after.png") else
+                         "capture_source":"host_window" if img.name in ("native-window.png","qa-retry-before.png","qa-retry-after.png","native-modal-before.png","native-modal-after.png") else
                             "browser_canvas" if backend=="browser-angle" else "guest_screencap",
                          "expected_framebuffer":{"width":540,"height":320},
-                         "input_step":"before_system_confirmation_touch" if img.name=="system-modal-before.png" else
-                             "after_system_confirmation_touch" if img.name=="system-modal-after.png" else
+                         "input_step":"before_system_confirmation_touch" if img.name in ("system-modal-before.png","native-modal-before.png") else
+                             "after_system_confirmation_touch" if img.name in ("system-modal-after.png","native-modal-after.png") else
                              "before_retry_enter" if img.name=="qa-retry-before.png" else
                              "after_retry_enter" if img.name=="qa-retry-after.png" else None,
-                         "scene_id":"system_modal" if img.name.startswith("system-modal-") else "boot" if img.name=="boot-frame.png" else "retry_prompt" if img.name=="qa-retry-before.png" else "retry_after" if img.name=="qa-retry-after.png" else "admission_attempt", "status": "needs_review",
-                         "expected_checks": (["Actual upright retry prompt and visible arena; approve only if this is the current game retry screen"] if img.name=="qa-retry-before.png" else ["Verify actual change after the Enter action; do not infer input success from exit code"] if img.name=="qa-retry-after.png" else ["Identify whether this is actual game UI, not Android boot or another activity"])})
+                         "scene_id":"system_modal" if img.name.startswith(("system-modal-","native-modal-")) else "boot" if img.name=="boot-frame.png" else "retry_prompt" if img.name=="qa-retry-before.png" else "retry_after" if img.name=="qa-retry-after.png" else "admission_attempt", "status": "needs_review",
+                         "expected_checks": (["Actual upright retry prompt and visible arena; approve only if this is the current game retry screen"] if img.name=="qa-retry-before.png" else ["Verify actual change after the Enter action; do not infer input success from exit code"] if img.name=="qa-retry-after.png" else ["Actual Android immersive confirmation; locate visible ordinary confirmation button in current guest framebuffer"] if img.name=="native-modal-before.png" else ["Check whether the actual confirmation disappeared after touch"] if img.name=="native-modal-after.png" else ["Identify whether this is actual game UI, not Android boot or another activity"])})
     write_json(out/"qa.json", {"game":game["id"],"backend":backend,"captures":captures,
                                "status":"needs_review" if captures else "not_captured","failed_captures":failures,
                                "reason":status, "scenario_id":(game.get("scene") or {}).get("id"),"scenario_executed":False})
@@ -305,7 +308,7 @@ def native(args, game, out, cfg):
     for option in options:
         if not getattr(args, option):
             raise ValueError(f"--{option.replace('_','-')} required")
-    state, trial, volumes = prepare(args.fixture, out, args.apk, guest_script(game,args.backend,observe_seconds=args.observe_after_admission,qa_retry=args.qa_retry),
+    state, trial, volumes = prepare(args.fixture, out, args.apk, guest_script(game,args.backend,observe_seconds=args.observe_after_admission,qa_retry=args.qa_retry,qa_native_modal=args.qa_native_modal),
                                    vulkan_hal=args.vulkan_hal if direct else None)
     env = os.environ.copy()
     for key in list(env):
@@ -348,6 +351,9 @@ def native(args, game, out, cfg):
         window_image=None
         qa_before=qa_after=None
         requested=approved=False
+        modal_before=modal_after=None
+        modal_requested=modal_approved=False
+        modal_request=None
         capture_times={}
         try:
             while time.monotonic() < deadline and p.poll() is None:
@@ -358,6 +364,25 @@ def native(args, game, out, cfg):
                 if phase == "boot" and "GAME_ADMISSION BOOT_READY" in observed:
                     phase = "app"
                     deadline = time.monotonic()+420
+                if args.qa_native_modal and "GAME_ADMISSION QA_MODAL_WAIT" in observed and not modal_requested:
+                    modal_requested=True
+                    modal_before=native_window_capture(p.pid,out,args.window_finder,"native-modal-before.png")
+                    if modal_before and valid_png(modal_before):
+                        capture_times[modal_before.name]=round(time.monotonic()-started,3)
+                        modal_request={"game":game["id"],"backend":args.backend,"scene":"immersive_confirmation",
+                                       "png_sha256":digest(modal_before),"guest_size":[540,320],"input":"tap"}
+                        write_json(out/"qa-modal-request.json",modal_request)
+                if modal_request and not modal_approved and "GAME_ADMISSION QA_MODAL_NOT_APPROVED" not in observed:
+                    tap=reviewed_native_tap(out/"qa-modal-approval.json",modal_request)
+                    if tap is not None and valid_png(modal_before) and digest(modal_before)==modal_request["png_sha256"]:
+                        modal_approved=True
+                        write_native_tap(trial/"output/qa-modal-command.txt",tap)
+                        cfg["operator_reviewed_modal_input"]={**modal_request,"tap":list(tap),
+                            "host_approval_seconds":round(time.monotonic()-started,3)}
+                if args.qa_native_modal and "GAME_ADMISSION QA_MODAL_AFTER" in observed and modal_after is None:
+                    modal_after=native_window_capture(p.pid,out,args.window_finder,"native-modal-after.png")
+                    if modal_after:
+                        capture_times[modal_after.name]=round(time.monotonic()-started,3)
                 if args.qa_retry and "GAME_ADMISSION QA_RETRY_WAIT" in observed and not requested:
                     requested=True
                     if classify(observed,game["package"])=="ADMISSION_ONLY":
@@ -396,7 +421,7 @@ def native(args, game, out, cfg):
         finally:
             stop(p)
             cfg["cleanup_exit_code"] = p.returncode
-    return read(log), list((trial/"output").glob("*.png"))+[img for img in (window_image,qa_before,qa_after) if img]
+    return read(log), list((trial/"output").glob("*.png"))+[img for img in (window_image,qa_before,qa_after,modal_before,modal_after) if img]
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -408,6 +433,7 @@ def main():
     parser.add_argument("--backend",choices=CATALOG["backends"])
     parser.add_argument("--timeout",type=int)
     parser.add_argument("--qa-retry",action="store_true",help="Native ANGLE Squash only: wait for reviewed retry-prompt PNG and exact operator approval")
+    parser.add_argument("--qa-native-modal",action="store_true",help="Native only: wait for reviewed immersive-confirmation PNG and bounded operator-approved guest tap")
     parser.add_argument("--fs-backend",choices=("overlay-tmpfs","overlay-silkfs"),default="overlay-tmpfs",
                         help="Native disposable filesystem backend; record distinct storage configuration")
     parser.add_argument("--native-memory-mib",type=int,choices=MEMORY_CHOICES,
@@ -429,6 +455,8 @@ def main():
         parser.error("--game and --backend required")
     if args.qa_retry and (args.game != "godot-squash" or args.backend != "native-angle" or not args.window_finder or args.preflight_only):
         parser.error("--qa-retry requires a Native ANGLE Squash trial with --window-finder")
+    if args.qa_native_modal and (args.backend not in ("native-angle","native-zink") or not args.window_finder or args.preflight_only):
+        parser.error("--qa-native-modal requires a Native GLES trial with --window-finder")
     if args.fs_backend != "overlay-tmpfs" and not args.backend.startswith("native-"):
         parser.error("--fs-backend is native only")
     if args.native_memory_mib is not None and not args.backend.startswith("native-"):
@@ -444,7 +472,7 @@ def main():
     if args.out.is_relative_to(REPO):
         parser.error("--out must be outside the repository")
     args.out.mkdir(parents=True,exist_ok=False)
-    cfg={"game":game,"backend":args.backend,"defaults":CATALOG["defaults"],"timeout_override":args.timeout,"post_admission_observation_seconds":args.observe_after_admission,"operator_retry_qa":args.qa_retry,
+    cfg={"game":game,"backend":args.backend,"defaults":CATALOG["defaults"],"timeout_override":args.timeout,"post_admission_observation_seconds":args.observe_after_admission,"operator_retry_qa":args.qa_retry,"operator_native_modal_qa":args.qa_native_modal,
          "git":subprocess.check_output(["git","rev-parse","HEAD"],cwd=REPO,text=True).strip(),
          "host":platform.platform(),"host_cpu_count":os.cpu_count(),"trial":"admission_only",
          "runner_sha256":{p.name:digest(p) for p in sorted(HERE.iterdir()) if p.suffix in (".py",".sh",".json")}}
