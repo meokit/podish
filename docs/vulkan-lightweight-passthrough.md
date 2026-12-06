@@ -1,16 +1,24 @@
-# Vulkan lightweight passthrough — Milestone 1
+# Vulkan lightweight passthrough (Mode A)
 
-The new wire personality is **generated but not embedded as the active guest
-driver** in this milestone. The legacy DirectVulkanDevice still handles the
-existing embedded token/HAL resources. Milestone 2 can switch the resources
-and dispatcher together; exposing the full symbols before that would advertise
-commands the legacy host cannot execute.
+Milestones 1–2 replace the former restricted Vulkan implementation with a
+generated Vulkan 1.0–1.4 ABI bridge. The native KosmicKrisp driver owns Vulkan
+semantics, command recording, validation of legal usage, GPU execution and
+synchronization. There is no shadow graphics state machine, SPIR-V subset
+validator, artificial resource budget, or software submission FIFO.
+
+This is a **trusted, process-local** ICD bridge. Valid guest applications are
+the intended clients; it is not a sandbox for arbitrary malicious GPU
+commands. The bridge checks guest memory accesses, handles, structure and
+pointer ABI, capability boundaries and lifetime. Optional host Khronos
+validation is diagnostic, not a security boundary.
 
 ## Generation
 
-The pinned Vulkan-Headers registry is updated explicitly, with the source
-SHA256 enforced by `update_vulkan_registry.py`. Normal builds consume only the
-checked-in JSON and Python standard library.
+The pinned Vulkan-Headers registry is updated explicitly, with its source SHA256
+enforced by `update_vulkan_registry.py`. Normal builds consume only checked-in
+JSON and Python standard library. Native AArch64 MSBuild directly embeds the full
+token and HAL libraries and compiles `PassthroughVulkanGenerated.g.cs`; the old
+generated host operation file and old runtime are gone.
 
 ```sh
 python3 graphics/bridge/generate.py .tmp/libvulkan-podish.so --full \
@@ -18,61 +26,100 @@ python3 graphics/bridge/generate.py .tmp/libvulkan-podish.so --full \
 python3 graphics/bridge/generate.py .tmp/vulkan.podish-direct.so --full --hal
 ```
 
-Native AArch64 MSBuild generates the new ELFs under
-`$(IntermediateOutputPath)graphics/passthrough/` and compiles
-`PassthroughVulkanGenerated.g.cs` alongside the old dispatcher. Browser and
-GLES generation are unchanged.
+The explicit whitelist excludes the blacklist and unreachable conditional
+requirements (e.g. presentation commands in VK_KHR_device_group). Registry
+metadata retains core and promoted structures for ABI auditing, but metadata
+alone is not permission to expose a functionality. Existing wire opcodes
+are retained; distinct core/extension spellings have distinct IDs. ProcAddr
+functions are entirely guest-local. Their sorted relative-offset table is
+searched by a compact AArch64 binary search. Local hits check the appropriate
+instance/device capability and native resolver, without returning host pointers.
 
-- The registry retains the complete core and promoted metadata for ABI audits,
-  separately from the extension eligibility list. The explicit whitelist
-  excludes the blacklist and unreachable conditional requirements (e.g.
-  presentation commands in VK_KHR_device_group). Membership is an upper
-  bound, not a claim that the host supports an extension.
-- Existing opcodes are retained. New symbol spellings use IDs starting at
-  0x200, including distinct IDs for core/extension aliases. ProcAddr functions
-  are entirely guest-local. Their shared sorted table contains relative
-  offsets (no host or absolute virtual addresses), opcode and scope/check
-  flags. The binary search uses unsigned ASCII byte comparisons.
-- The ioctl frame retains operation/result at word 0, descriptor at word 7,
-  and initial arguments at words 1–6. Remaining arguments occupy words 8
-  onward, rounded to an even word count. Existing 8/12/14-word requests are
-  unchanged. The full HAL still exports only HMI with five RELATIVE
-  relocations, and the existing loader-owned wrapper layout is unchanged.
+The ioctl frame has operation/result at word 0, descriptor at word 7, and the
+first six arguments at words 1–6. Remaining arguments occupy words 8 onward,
+rounded to an even word count. The HAL exports only HMI, with five RELATIVE
+relocations and unchanged loader-owned dispatch wrapper layout.
 
-## Host integration boundary
+## Runtime
 
-Mode A: `PassthroughVulkanGenerated` provides command/parameter/extension
-and aggregate metadata, dependency evaluation, typed unmanaged calls, frame
-decoding, recursive field marshalling, and pNext traversal. The generated
-dispatcher selects a manual operation or native call; it does not implement
-guest memory access, driver loading, handle lifetime, capacity/feature
-policy, or asynchronous scheduler integration. Those belong to the small
-Milestone 2 runtime.
+- `DirectVulkanContext` translates generated calls in bounded scratch arenas
+  (stack for synchronous calls; pinned ArrayPool slabs for larger or detached
+  calls). Guest allocations callbacks are never forwarded. It preserves
+  original output pointers and enumeration capacities. Unknown/unavailable
+  input pNext nodes fail closed; unknown/unavailable output nodes are skipped.
+  Chains are depth-limited to 64 and checked for cycles.
+- `DirectVulkanHandleTable` issues 64-bit generation/slot tokens for
+  non-dispatchable handles. The HAL dispatch arena is segmented, DONTFORK,
+  and authoritative by session/address. Physical devices and queues reuse
+  stable wrappers; destroyed command buffers recycle slots only after native
+  retirement. Pool ownership is recorded for native bulk destruction.
+- `DirectVulkanOverrides` negotiates actual API versions, extension dependency
+  closure and enabled extensions. Core feature masking is limited to features
+  without a transport (sparse, protected memory, capture/replay, host image
+  copy, global priority). A requested masked feature returns
+  VK_ERROR_FEATURE_NOT_PRESENT. Limits and remaining feature bits are native.
+- `DirectVulkanMemory` internally enables VK_EXT_external_memory_host.
+  HOST_VISIBLE alone does not imply that a resource can bind an imported
+  host allocation: on KosmicKrisp optimal images cannot. A guest-only alias
+  of an eligible native memory type represents importable memory; the
+  compatible bit is added to requirements only for resources created with
+  the corresponding internal external-memory ABI. Imported memory owns
+  page-aligned anonymous shared backing, retained by the allocation and
+  MappingBackedInode/VMA references. The ordinary type uses staging with
+  explicit flush/invalidate/unmap; its guest HOST_COHERENT bit is cleared
+  rather than promising coherence it cannot provide. An explicitly selected
+  coherent import cannot silently degrade to noncoherent staging on import
+  failure; the ordinary compatible type remains available. On Mesa 26.2.7
+  M5 Max, measured transfer-only SRC|DST host-import buffers corrupted tight
+  image readback after buffer-copy reuse; that exact combination uses the
+  ordinary native/staging route. UBO and transfer-destination-only readback
+  were verified with persistent direct mappings.
+- `DirectVulkanWaits` submits native queue operations directly. Fence and
+  timeline waits use a zero-timeout fast path and bounded native wait slices
+  on a background thread. Queue/device idle calls have no native zero-timeout
+  API and are dispatched to a dedicated background wait. Calls pin native
+  objects; signals cancel the guest wait without allowing native use-after-free.
+  On SMP the scheduler prepares native command-recording snapshots, then
+  separate host workers invoke the ICD; no worker accesses guest MMU state.
+  The ioctl completes only after its own native call returns. Descriptor close
+  retires actual native work and destroys children in dependency order, or
+  quarantines objects and backing after a bounded wait.
+- `DirectVulkanNativeBuffers` is the PGR1 exception. The guest-native
+  Android handle is parsed by the unchanged Pgr1Layout and imported through
+  SharedGpuPrime. Private optimal images are copied to the PGR1 buffer by a
+  native queue command, with PRESENT translated to an internal layout. An
+  epoch is published only after its native fence completes; the virtual
+  sync-file then signals. Reacquisition waits on both guest dependency and
+  actual consumer retirement. The private native_buffer interface reports
+  Android 13-compatible revision 7 (the pinned registry also has revision 8).
+  The host platform WSI and generic foreign handles are not exposed.
 
-`ICallContext` is responsible for resolution and translating the outer call
-arguments, as well as completing output and handle lifetime changes.
-`IFieldTranslator` supplies bounded memory access/allocation, handle mapping,
-input/output and selector decisions, and bookkeeping for original guest
-pointers. The generated field code handles POD copies, handle arrays, nested
-aggregates, local count expressions, multi-level pointers and bounded
-NUL-terminated strings. It never writes a native pointer into a guest
-structure. Output pointer arrays use their original guest addresses and
-capacity. Context-specific opaque buffers without a registry length
-(e.g. descriptor update template data or Android native buffer handles)
-require explicit handling; the generated code does not guess sizes.
+## Configuration
 
-A pNext walk checks both depth and cycles. Unknown or unavailable input nodes
-fail closed; unknown or unavailable output nodes are skipped. Output copying
-uses the original guest addresses and does not overwrite guest pNext links.
-The runtime must use the generated availability data with real host/guest
-capability gates, including core-promoted features that cannot safely cross
-address spaces. Metadata for these core structures is not permission to expose
-their functionality.
+The existing device and library paths and environment variables remain:
+`/dev/podish-vulkan-direct`, `/run/podish-vulkan-direct/`,
+`PODISH_KOSMICKRISP_LIBRARY`, `PODISH_DIRECT_VULKAN_HAL`,
+`PODISH_DIRECT_VULKAN_NATIVE_BUFFER`, `PODISH_KOSMICKRISP_API_CEILING`
+(1.1, 1.2, 1.3, or default 1.4). Explicit ceilings never fabricate a minor
+or patch version. In the validation path, the ICD instance version is
+queried directly in addition to the loader version.
 
-Mode B remains a design-only alternative. This milestone implements and
-validates only the mode A generator; no mode B runtime is introduced.
+`PODISH_VULKAN_VALIDATION=1` uses a temporary explicit ICD manifest, a host
+loader (optional `PODISH_VULKAN_LOADER_LIBRARY`, default Homebrew or
+/usr/local), and the standard Khronos validation layer (optional
+`PODISH_VULKAN_LAYER_PATH`). The selected driver is still identified by
+VK_DRIVER_ID_MESA_KOSMICKRISP; host-only debug-utils messages appear in the
+host log. Validation is off by default.
 
-## Gate 1 checks
+## Mode B (design only)
+
+An untrusted broker would isolate native GPU execution in a separate process
+with independently owned handle/memory tables, policy enforcement, a bounded
+IPC protocol, and failure/restart handling. It cannot simply share host
+pointers or the trusted Mode A arena. No such broker, IPC process, or
+untrusted-mode claim is implemented here.
+
+## Gate checks
 
 ```sh
 (cd graphics/bridge && python3 -m unittest discover -p 'test_*.py' -v)
@@ -80,10 +127,18 @@ python3 tests/vulkan/verify-passthrough-abi.py /path/to/pinned/Vulkan-Headers/in
 python3 tests/vulkan/verify-passthrough-generated.py --dotnet ./.tmp/dotnet12-sdk/dotnet
 python3 graphics/generate.py --check
 ./.tmp/dotnet12-sdk/dotnet build Podish.Cli -c Release -p:FiberishSkipNativeBuild=true
+./.tmp/dotnet12-sdk/dotnet build Podish.Cli -c Release -p:FiberishSkipNativeBuild=true -p:FiberAArch64Smp=true
+./.tmp/dotnet12-sdk/dotnet test Podish.Wayland.Tests -c Release -p:FiberishSkipNativeBuild=true
+./.tmp/dotnet12-sdk/dotnet test Fiberish.Tests -c Release -p:FiberishSkipNativeBuild=true \
+  --filter 'FullyQualifiedName~Pgr1|FullyQualifiedName~SharedGpu|FullyQualifiedName~DirectVulkan'
+tests/vulkan/run-passthrough-acceptance.sh CLI_DLL SMP_CLI_DLL ANDROID13_ROOTFS ICD_LIBRARY VULKAN_HEADERS_INCLUDE
 ```
 
-The ABI check compiles static assertions with both ARM64 Darwin clang and
-AArch64 Android NDK clang. The four private Android native-buffer declarations
-are separately spelled out because Khronos intentionally omits them from the
-public headers. The smoke test exercises the generated C# code directly,
-without loading a Vulkan driver.
+The acceptance script uses the real Android 13 loader and selected ICD,
+asserts 8300 wrapper allocation/reuse, capability and resolver behavior,
+2560x64 rendering, multiple viewports, persistent coherent pixels,
+descriptor templates, push constants, native timeline waits, native SMP
+recording overlap, zero standard VVL errors, abnormal retirement and bounded
+quarantine. PGR1 presentation remains separately exercised using
+`run-android-vulkan-loader.sh` with the native-buffer, color, present and sync2
+flags plus the real gralloc and compositor libraries.

@@ -43,7 +43,8 @@ class GeneratedElfTests(unittest.TestCase):
         for name, op, bit, scope in VULKAN_PROMOTED_POLICY:
             canonical = vulkan_canonical_name(name)
             self.assertIn(name, entries)
-            self.assertNotIn(canonical, entries)  # no core 1.1+ exposure
+            self.assertIn(canonical, entries)
+            self.assertNotEqual(entries[canonical][1], op)  # distinct resolver spellings
             self.assertEqual(entries[name][1], op)
             self.assertEqual(vulkan_argument_locations(name), vulkan_argument_locations(canonical))
             self.assertIn(bit, (1, 2, 4, 8, 64, 128, 256, 512, 1024, 8192, 32768, 131072, 262144, 524288, 1048576, 2097152, 4194304))
@@ -99,13 +100,8 @@ class GeneratedElfTests(unittest.TestCase):
                 self.assertEqual(words[8:11], (0xF90027FF, 0xF9002BFF, 0xF9002FFF))
 
     def test_hal_data_symbol_and_relative_relocations(self):
-        for full in (False, True):
-            with self.subTest(full=full):
-                self.check_hal(full)
-
-    def check_hal(self, full):
-        image = thunks(hal=True, full=full)
-        self.assertEqual(image, thunks(hal=True, full=full))
+        image = thunks(hal=True)
+        self.assertEqual(image, thunks(hal=True))
         _, machine, _, _, phoff, _, _, _, phsize, phnum, *_ = struct.unpack_from("<HHIQQQIHHHHHH", image, 16)
         self.assertEqual(machine, 183)
         ph = [struct.unpack_from("<IIQQQQQQ", image, phoff + i * phsize) for i in range(phnum)]
@@ -132,7 +128,7 @@ class GeneratedElfTests(unittest.TestCase):
         self.assertEqual(image[relas[0][2]:].split(b"\0",1)[0], b"vulkan")
         self.assertEqual(relas[3][2], address + 248)
 
-    def test_shader_fixture_headers_and_validator_pin(self):
+    def test_shader_fixture_headers(self):
         root = pathlib.Path(__file__).resolve().parents[2]
         fixtures = []
         for filename in ("triangle-spirv.h", "validation-spirv.h", "compute-spirv.h", "depth-spirv.h"):
@@ -144,19 +140,9 @@ class GeneratedElfTests(unittest.TestCase):
                 fixtures.append(tuple(words))
         self.assertEqual(len(fixtures), 19)
         self.assertEqual(len(set(fixtures)), 19)
-        host = (root / "Podish.Core/Graphics/DirectVulkanShaderValidator.cs").read_text()
-        script = (root / "scripts/apple/prepare-kosmickrisp.sh").read_text()
-        revision = re.search(r'Revision = "([0-9a-f]{40})"', host).group(1)
-        self.assertIn("SPIRV_TOOLS_REV=" + revision, script)
 
     def test_loader_contract(self):
-        for full in (False, True):
-            with self.subTest(full=full):
-                self.check_loader(full)
-
-    def check_loader(self, full):
-        from abi import VULKAN_FULL
-        image = elf(SONAME, *thunks(full=full))
+        image = elf(SONAME, *thunks())
         self.assertEqual(image[:7], b"\x7fELF\x02\x01\x01")
         _, machine, version, entry, phoff, shoff, _, ehsize, phsize, phnum, shsize, shnum, shstr = (
             struct.unpack_from("<HHIQQQIHHHHHH", image, 16))
@@ -177,7 +163,7 @@ class GeneratedElfTests(unittest.TestCase):
         def string(offset):
             return strings[offset:].split(b"\0", 1)[0].decode()
         self.assertEqual(string(tags[14]), SONAME)
-        expected = [name for name, *_ in (VULKAN_FULL if full else VULKAN)] + ["vkGetInstanceProcAddr", "vkGetDeviceProcAddr"]
+        expected = [name for name, *_ in VULKAN] + ["vkGetInstanceProcAddr", "vkGetDeviceProcAddr"]
         buckets, chains = struct.unpack_from("<II", image, tags[4])
         self.assertEqual((buckets, chains), (1, len(expected) + 1))
         table = struct.unpack_from("<" + "I" * (buckets + chains), image, tags[4] + 8)
@@ -214,50 +200,49 @@ class PassthroughTests(unittest.TestCase):
             self.assertNotIn(n, names)
 
     def test_binary_search_table(self):
-        from abi import VULKAN_FULL, VULKAN_PROMOTED_EXTENSIONS
+        from abi import VULKAN_FULL
         from generate import resolver_rows
-        for full in (False, True):
-            code, symbols = thunks(full=full)
-            entries = VULKAN_FULL if full else VULKAN
-            expected = resolver_rows(entries, full)
-            offsets = {n: (o, size) for n, o, size in symbols}
-            # Decode ADR at resolver +4: table base is PC-relative.
-            at, size = offsets["vkGetInstanceProcAddr"]
-            self.assertLess(size, 256)
-            word, = struct.unpack_from("<I", code, at + 4)
-            delta = ((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3)
-            if delta & (1 << 20):
-                delta -= 1 << 21
-            base = at + 4 + delta
-            rows = []
-            for i in range(len(expected)):
-                string, function, op, flags = struct.unpack_from("<iiII", code, base + 16 * i)
-                n = code[base + string:].split(b"\0", 1)[0].decode()
-                self.assertEqual(base + function, offsets[n][0])
-                rows.append((n, op, flags))
-            self.assertEqual(rows, expected)
-            # Check every key and near misses against the actual emitted table,
-            # including unsigned byte ordering and logarithmic iteration count.
-            def search(key):
-                low, high, steps = 0, len(rows), 0
-                while low < high:
-                    steps += 1
-                    mid = (low + high) // 2
-                    if key < rows[mid][0]:
-                        high = mid
-                    elif key > rows[mid][0]:
-                        low = mid + 1
-                    else:
-                        return rows[mid], steps
-                return None, steps
-            for row in rows:
-                found, steps = search(row[0])
-                self.assertEqual(found, row)
-                self.assertLessEqual(steps, len(rows).bit_length())
-                if row[1] and not row[2] & 1:
-                    self.assertEqual(bool(row[2] & 4), full or row[0] in VULKAN_PROMOTED_EXTENSIONS)
-            for name in ("", "vk", "zzzz", "vkCreateInstanceX", "vkNotAVulkanCommand"):
-                self.assertIsNone(search(name)[0])
+        code, symbols = thunks()
+        entries = VULKAN_FULL
+        expected = resolver_rows(entries)
+        offsets = {n: (o, size) for n, o, size in symbols}
+        # Decode ADR at resolver +4: table base is PC-relative.
+        at, size = offsets["vkGetInstanceProcAddr"]
+        self.assertLess(size, 256)
+        word, = struct.unpack_from("<I", code, at + 4)
+        delta = ((word >> 5) & 0x7ffff) << 2 | ((word >> 29) & 3)
+        if delta & (1 << 20):
+            delta -= 1 << 21
+        base = at + 4 + delta
+        rows = []
+        for i in range(len(expected)):
+            string, function, op, flags = struct.unpack_from("<iiII", code, base + 16 * i)
+            n = code[base + string:].split(b"\0", 1)[0].decode()
+            self.assertEqual(base + function, offsets[n][0])
+            rows.append((n, op, flags))
+        self.assertEqual(rows, expected)
+        # Check every key and near misses against the actual emitted table,
+        # including unsigned byte ordering and logarithmic iteration count.
+        def search(key):
+            low, high, steps = 0, len(rows), 0
+            while low < high:
+                steps += 1
+                mid = (low + high) // 2
+                if key < rows[mid][0]:
+                    high = mid
+                elif key > rows[mid][0]:
+                    low = mid + 1
+                else:
+                    return rows[mid], steps
+            return None, steps
+        for row in rows:
+            found, steps = search(row[0])
+            self.assertEqual(found, row)
+            self.assertLessEqual(steps, len(rows).bit_length())
+            if row[1] and not row[2] & 1:
+                self.assertTrue(row[2] & 4)
+        for name in ("", "vk", "zzzz", "vkCreateInstanceX", "vkNotAVulkanCommand"):
+            self.assertIsNone(search(name)[0])
 
     def test_more_than_twelve_arguments(self):
         locations = [("x", i) for i in range(8)] + [("s", 0), ("d", 1)] + [("stack", i * 8) for i in range(5)]
@@ -289,8 +274,8 @@ class PassthroughTests(unittest.TestCase):
         self.assertIn("translateChain: false", a)
         self.assertIn("Math.Min(pair.Capacity", a)
         self.assertIn("delegate* unmanaged<nint, float, void>", a)
-        self.assertEqual(thunks(full=True), thunks(full=True))
-        self.assertEqual(thunks(hal=True, full=True), thunks(hal=True, full=True))
+        self.assertEqual(thunks(), thunks())
+        self.assertEqual(thunks(hal=True), thunks(hal=True))
 
 
 class GeneratedGlesTests(unittest.TestCase):

@@ -173,7 +173,7 @@ int main(void) {
     VkPhysicalDeviceProperties props = {0};
     vkGetPhysicalDeviceProperties(physical, &props);
     line(props.deviceName);
-    CHECK(props.deviceName[0] && props.apiVersion == VK_API_VERSION_1_0);
+    CHECK(props.deviceName[0] && props.apiVersion >= VK_API_VERSION_1_0);
     uint32_t sparseCount = 99;
     vkGetPhysicalDeviceSparseImageFormatProperties(physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                                                    VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -200,16 +200,15 @@ int main(void) {
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci};
 #ifdef PODISH_VK_STOCK_NATIVE_BUFFER
-    VkExtensionProperties exts[64];
-    count = 64;
+    VkExtensionProperties exts[256];
+    count = 256;
     CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &count, exts) == VK_SUCCESS);
     int hasSwapchain = 0;
     extern int strcmp(const char*, const char*);
     for (uint32_t i = 0; i < count; ++i) {
         CHECK(strcmp(exts[i].extensionName, "VK_ANDROID_native_buffer") != 0);
-        CHECK(strcmp(exts[i].extensionName, "VK_KHR_device_group") != 0);
         if (strcmp(exts[i].extensionName, "VK_KHR_swapchain") == 0) {
-            CHECK(exts[i].specVersion == 68);
+            CHECK(exts[i].specVersion >= 68);
             hasSwapchain = 1;
         }
     }
@@ -237,7 +236,7 @@ int main(void) {
 #endif
     CHECK(hasSwapchain && vkGetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR") &&
           vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
-    line("PASS: stock loader maps private native_buffer v7 to public VK_KHR_swapchain v68 and owns Android surface "
+    line("PASS: stock loader maps private native_buffer to public VK_KHR_swapchain and owns Android surface "
          "procedures");
     const char* swapchainExt[] = {"VK_KHR_swapchain"
 #ifdef PODISH_VK_STOCK_SYNC2_PRESENT

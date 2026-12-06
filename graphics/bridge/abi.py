@@ -378,7 +378,7 @@ def vulkan_entry(policy):
     return name, op, argc, lifetime, scope
 
 
-VULKAN = tuple(map(vulkan_entry, _VULKAN_POLICY)) + tuple(
+_VULKAN_STABLE = tuple(map(vulkan_entry, _VULKAN_POLICY)) + tuple(
     vulkan_entry((name, opcode, "borrow", scope)) for name, opcode, _, scope in VULKAN_PROMOTED_POLICY)
 
 VULKAN_ANDROID = tuple(map(vulkan_entry, (
@@ -387,30 +387,29 @@ VULKAN_ANDROID = tuple(map(vulkan_entry, (
     ("vkAcquireImageANDROID", 139, "borrow", "device"),
     ("vkQueueSignalReleaseImageANDROID", 140, "borrow", "device"),
 )))
-VULKAN_HAL = VULKAN + VULKAN_ANDROID
 
 
-# The new ABI is opt-in until the lightweight host dispatcher replaces the
-# legacy DirectVulkanDevice. Preserve existing wire IDs, assign new IDs away
-# from the HAL control operation range; distinct alias IDs preserve resolver
-# spelling/extension gating.
+# Preserve prior wire IDs, assign new IDs away from the HAL control range.
+# Distinct alias IDs preserve resolver spelling/extension gating.
 def full_vulkan_entries():
     core = {name for v in VULKAN_INVENTORY["core"].values() for name in v["commands"]}
     extension = {name for ext in VULKAN_INVENTORY["extensions"].values()
                  if not ext["private"] for name in ext["commands"]}
-    existing = {e[0]: e for e in VULKAN}
-    entries = list(VULKAN)
+    existing = {e[0]: e for e in _VULKAN_STABLE}
+    entries = list(_VULKAN_STABLE)
     for name in sorted((core | extension) - existing.keys() - {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}):
         typ = VULKAN_REGISTRY[name][1][0][1]
         scope = "instance" if typ in ("VkInstance", "VkPhysicalDevice") else "device" if typ in (
             "VkDevice", "VkQueue", "VkCommandBuffer") else "global"
-        entries.append(vulkan_entry((name, 0x200 + len(entries) - len(VULKAN),
+        entries.append(vulkan_entry((name, 0x200 + len(entries) - len(_VULKAN_STABLE),
                                      "temporary" if scope == "global" else "borrow", scope)))
     return tuple(entries)
 
 
 VULKAN_FULL = full_vulkan_entries()
 VULKAN_FULL_HAL = VULKAN_FULL + VULKAN_ANDROID
+VULKAN = VULKAN_FULL
+VULKAN_HAL = VULKAN_FULL_HAL
 
 
 def vulkan_dispatch_kind(entry):

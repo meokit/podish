@@ -36,21 +36,15 @@
             <_VulkanGuest>$(IntermediateOutputPath)graphics/libvulkan-podish.so</_VulkanGuest>
             <_VulkanHalGuest>$(IntermediateOutputPath)graphics/vulkan.podish-direct.so</_VulkanHalGuest>
             <_PassthroughHost>$(IntermediateOutputPath)graphics/PassthroughVulkanGenerated.g.cs</_PassthroughHost>
-            <_VulkanHost>$(IntermediateOutputPath)graphics/DirectVulkanOperation.g.cs</_VulkanHost>
             <_GlesI386>$(IntermediateOutputPath)graphics/i386/libGLESv2.so.2</_GlesI386>
             <_GlesAarch64>$(IntermediateOutputPath)graphics/aarch64/libGLES_podish_thunks.so</_GlesAarch64>
             <_GlesHost>$(IntermediateOutputPath)graphics/GeneratedGlesAbi.g.cs</_GlesHost>
             <_GenerateVulkan Condition="'$(IsBrowserWasm)' != 'true' And '$(FiberGuestAArch64)' == 'true'">true</_GenerateVulkan>
         </PropertyGroup>
         <Exec Condition="'$(_GenerateVulkan)' == 'true'"
-              Command="&quot;$(GraphicsBridgePython)&quot; &quot;$(MSBuildProjectDirectory)/../graphics/bridge/generate.py&quot; &quot;$(_VulkanGuest)&quot; --host &quot;$(_VulkanHost)&quot;"/>
+              Command="&quot;$(GraphicsBridgePython)&quot; &quot;$(MSBuildProjectDirectory)/../graphics/bridge/generate.py&quot; &quot;$(_VulkanGuest)&quot; --full --passthrough-host &quot;$(_PassthroughHost)&quot;"/>
         <Exec Condition="'$(_GenerateVulkan)' == 'true'"
-              Command="&quot;$(GraphicsBridgePython)&quot; &quot;$(MSBuildProjectDirectory)/../graphics/bridge/generate.py&quot; &quot;$(_VulkanHalGuest)&quot; --hal"/>
-        <Exec Condition="'$(_GenerateVulkan)' == 'true'"
-              Command="&quot;$(GraphicsBridgePython)&quot; &quot;$(MSBuildProjectDirectory)/../graphics/bridge/generate.py&quot; &quot;$(IntermediateOutputPath)graphics/passthrough/libvulkan-podish.so&quot; --full --passthrough-host &quot;$(_PassthroughHost)&quot;"/>
-        <Exec Condition="'$(_GenerateVulkan)' == 'true'"
-              Command="&quot;$(GraphicsBridgePython)&quot; &quot;$(MSBuildProjectDirectory)/../graphics/bridge/generate.py&quot; &quot;$(IntermediateOutputPath)graphics/passthrough/vulkan.podish-direct.so&quot; --full --hal"/>
-
+              Command="&quot;$(GraphicsBridgePython)&quot; &quot;$(MSBuildProjectDirectory)/../graphics/bridge/generate.py&quot; &quot;$(_VulkanHalGuest)&quot; --full --hal"/>
         <Exec Condition="'$(FiberGuestI386)' == 'true'"
               Command="&quot;$(GraphicsBridgePython)&quot; &quot;$(MSBuildProjectDirectory)/../graphics/bridge/generate.py&quot; &quot;$(_GlesI386)&quot; --gles i386 --host &quot;$(_GlesHost)&quot;"/>
         <Exec Condition="'$(FiberGuestAArch64)' == 'true'"
@@ -58,8 +52,8 @@
         <ItemGroup>
             <EmbeddedResource Condition="'$(_GenerateVulkan)' == 'true'" Include="$(_VulkanGuest)" LogicalName="Podish.Graphics.libvulkan-podish.so"/>
             <EmbeddedResource Condition="'$(_GenerateVulkan)' == 'true'" Include="$(_VulkanHalGuest)" LogicalName="Podish.Graphics.vulkan.podish-direct.so"/>
-            <Compile Condition="'$(_GenerateVulkan)' == 'true'" Include="$(_VulkanHost);$(_PassthroughHost)"/>
-            <FileWrites Condition="'$(_GenerateVulkan)' == 'true'" Include="$(_VulkanGuest);$(_VulkanHalGuest);$(_VulkanHost);$(_PassthroughHost);$(IntermediateOutputPath)graphics/passthrough/libvulkan-podish.so;$(IntermediateOutputPath)graphics/passthrough/vulkan.podish-direct.so"/>
+            <Compile Condition="'$(_GenerateVulkan)' == 'true'" Include="$(_PassthroughHost)"/>
+            <FileWrites Condition="'$(_GenerateVulkan)' == 'true'" Include="$(_VulkanGuest);$(_VulkanHalGuest);$(_PassthroughHost)"/>
             <EmbeddedResource Condition="'$(FiberGuestI386)' == 'true'" Include="$(_GlesI386)" LogicalName="Podish.Graphics.i386.libGLESv2.so.2" WithCulture="false"/>
             <EmbeddedResource Condition="'$(FiberGuestAArch64)' == 'true'" Include="$(_GlesAarch64)" LogicalName="Podish.Graphics.aarch64.libGLES_podish_thunks.so"/>
             <Compile Include="$(_GlesHost)"/>

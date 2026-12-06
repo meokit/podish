@@ -250,6 +250,7 @@ internal static unsafe class PassthroughVulkanGenerated
         string? Optional, string? Selector, string? Selection, int? BitWidth, int? BitOffset);
     internal sealed record Aggregate(string Name, int Size, int Align, bool Pod, bool Union,
         bool ReturnedOnly, int? SType, string[] Extends, string[] Core, string[] Extensions, string[] Availability, Field[] Fields);
+    internal sealed record TypeShape(string Canonical, int Size, int Align, FieldKind Kind, bool Dispatchable);
     internal sealed record Parameter(string Name, string Type, int PointerDepth, bool Const,
         string? Length, string? AltLength, string[] Dimensions, string? Optional, FieldKind Kind);
     internal sealed record Command(Operation Op, string Name, string Canonical, string ReturnType,
@@ -268,6 +269,14 @@ internal static unsafe class PassthroughVulkanGenerated
         for m in params:
             lines.append(f"            new({cs(m['name'])}, {cs(m['type'])}, {m['pointer']}, {cs_bool(m['const'])}, {cs(m['len'])}, {cs(m['altlen'])}, {cs_array(m['array'])}, {cs(m['optional'])}, FieldKind.{field_kind(m)}),")
         lines.append("        }),")
+    lines.append("    };\n    internal static readonly Dictionary<string, TypeShape> TypeShapes = new(StringComparer.Ordinal)\n    {")
+    used_types = {m["type"] for n, *_ in VULKAN_FULL_HAL for m in REGISTRY["parameters"][n]}
+    used_types |= {m["type"] for struct in STRUCTURES.values() for m in struct.get("members", [])}
+    for typ in sorted(used_types):
+        canonical = canonical_type(typ)
+        size, alignment = (1, 1) if typ == "void" else scalar_layout(typ, HOST)
+        dispatchable = TYPES.get(canonical, {}).get("dispatchable", False)
+        lines.append(f"        [{cs(typ)}] = new({cs(canonical)}, {size}, {alignment}, FieldKind.{element_kind(typ)}, {cs_bool(dispatchable)}),")
     lines.append("    };\n    internal static readonly Dictionary<string, Extension> Extensions = new(StringComparer.Ordinal)\n    {")
     for name, ext in REGISTRY["extensions"].items():
         lines.append(f"        [{cs(name)}] = new({cs(name)}, {ext['specVersion']}, {cs(ext['type'])}, {cs(ext['depends'])}, {cs(ext['promotedto'])}, {cs_bool(ext['private'])}),")
@@ -372,6 +381,9 @@ internal static unsafe class PassthroughVulkanGenerated
         void RememberPointer(ulong guestSlot, PointerPair pair);
         PointerPair PreparedPointer(ulong guestSlot);
         void TranslateChain(Aggregate layout, ulong guest, nint host, bool output);
+        void BeforeOutput(Aggregate layout, nint host) { }
+        void RememberOutputField(Aggregate layout, Field field, ulong guest, nint host) { }
+        void AfterInput(Aggregate layout, nint host) { }
     }
 
     internal static void MarshalIn(IFieldTranslator translator, Aggregate layout, ulong guest, nint host) =>
@@ -381,11 +393,12 @@ internal static unsafe class PassthroughVulkanGenerated
 
     private static void Marshal(IFieldTranslator translator, Aggregate layout, ulong guest, nint host, bool output, bool translateChain = true)
     {
+        if (output) translator.BeforeOutput(layout, host);
         var buffer = new Span<byte>((void*)host, layout.Size);
         if (layout.Pod)
         {
             if (output) translator.Write(guest, buffer);
-            else translator.Read(guest, buffer);
+            else { translator.Read(guest, buffer); translator.AfterInput(layout, host); }
             return;
         }
         if (layout.Union) throw new NotSupportedException("Union requires selection: " + layout.Name);
@@ -411,11 +424,14 @@ internal static unsafe class PassthroughVulkanGenerated
             {
                 if (!output || !field.Const)
                     MarshalPointer(translator, layout, field, guest, host, address, host + field.Offset, 0, output);
+                if (!output && !field.Const)
+                    translator.RememberOutputField(layout, field, guest, host);
             }
             else if (output || translator.ReadInput(layout, field, guest, host) || field.ElementKind == FieldKind.Aggregate)
                 MarshalElements(translator, field, address, host + field.Offset,
                     field.Size / field.ElementSize, output);
         }
+        if (!output) translator.AfterInput(layout, host);
     }
 
     private static ulong ReadWord(IFieldTranslator translator, ulong guest)
@@ -515,14 +531,27 @@ internal static unsafe class PassthroughVulkanGenerated
             MarshalElements(translator, field, pair.Guest, pair.Host, count, output);
     }
 
+    internal static void CopyOutputField(IFieldTranslator translator, Aggregate layout, Field field, ulong guest, nint host) =>
+        MarshalPointer(translator, layout, field, guest, host, checked(guest + (ulong)field.Offset),
+            host + field.Offset, 0, true);
+
     private static void MarshalElements(IFieldTranslator translator, Field field,
         ulong guest, nint host, int count, bool output)
     {
         if (field.ElementKind == FieldKind.Pod)
         {
             var bytes = new Span<byte>((void*)host, checked(count * field.ElementSize));
-            if (output) translator.Write(guest, bytes);
-            else translator.Read(guest, bytes);
+            bool aggregate = Structures.ContainsKey(field.Type) || StructureAliases.ContainsKey(field.Type);
+            if (output)
+            {
+                if (aggregate) for (int i = 0; i < count; i++) translator.BeforeOutput(Layout(field.Type), host + i * field.ElementSize);
+                translator.Write(guest, bytes);
+            }
+            else
+            {
+                translator.Read(guest, bytes);
+                if (aggregate) for (int i = 0; i < count; i++) translator.AfterInput(Layout(field.Type), host + i * field.ElementSize);
+            }
             return;
         }
         for (int i = 0; i < count; i++)
@@ -634,22 +663,27 @@ internal static unsafe class PassthroughVulkanGenerated
         var command = Commands[operation];
         if (arguments.Length != command.Parameters.Length) throw new ArgumentException("Invalid Vulkan frame");
         if (command.Manual) return context.Manual(command, arguments);
+        return DispatchAutomatic(context, command, arguments);
+    }
+
+    internal static ulong DispatchAutomatic(ICallContext context, Command command, ReadOnlySpan<ulong> arguments)
+    {
         nint function = context.Resolve(command, arguments);
         if (function == 0) throw new NotSupportedException(command.Name);
         Span<ulong> a = stackalloc ulong[arguments.Length];
         for (int i = 0; i < a.Length; ++i) a[i] = context.Prepare(command, i, arguments);
-        ulong result = Invoke(operation, function, a);
+        ulong result = InvokeNative(command.Op, function, a);
         context.Complete(command, result);
         return result;
     }
 
-    private static ulong Invoke(Operation operation, nint function, ReadOnlySpan<ulong> a)
+    internal static ulong InvokeNative(Operation operation, nint function, ReadOnlySpan<ulong> a)
     {
         switch (operation)
         {""")
     for name, *_ in VULKAN_FULL_HAL:
         canonical = REGISTRY["aliases"].get(name, name)
-        if canonical in MANUAL_OVERRIDE_COMMANDS:
+        if name.endswith("ANDROID"):
             continue
         params = [native_type(m) for m in REGISTRY["parameters"][name]]
         ret = native_type({"type": REGISTRY["commands"][name][0], "pointer": 0, "array": []})

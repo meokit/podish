@@ -27,7 +27,7 @@ if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 && ${PODISH_VK_STOCK_COLOR_BUFFER:-0} !
 fi
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/podish-vulkan.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 root="$tmp/root"
 runtime=apex/com.android.runtime
@@ -78,6 +78,14 @@ _start:
     svc #0
 ASM
 extra=()
+probe="$here/android-vulkan-loader-probe.c"
+if [[ ${PODISH_VK_PASSTHROUGH_WORKLOAD:-0} == 1 ]]; then
+    probe="$here/passthrough-workload-probe.c"
+    extra+=("-DPODISH_EXPECT_API_MINOR=${PODISH_VK_EXPECT_API_MINOR:-4}" -mno-outline-atomics)
+    if [[ ${PODISH_VK_ABNORMAL_EXIT:-0} == 1 ]]; then extra+=(-DPODISH_ABNORMAL_EXIT); fi
+    if [[ ${PODISH_VK_ABNORMAL_BLOCKED:-0} == 1 ]]; then extra+=(-DPODISH_ABNORMAL_EXIT -DPODISH_ABNORMAL_BLOCKED); fi
+    if [[ ${PODISH_VK_ARENA_STRESS:-0} == 1 ]]; then extra+=(-DPODISH_ARENA_STRESS); fi
+fi
 if [[ ${PODISH_VK_STOCK_SYNC2_PRESENT:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_SYNC2_PRESENT); fi
 if [[ ${PODISH_VK_STOCK_PROMOTED:-0} == 1 ]]; then extra+=(-DPODISH_VK_STOCK_PROMOTED); fi
 if [[ ${PODISH_VK_LIMITS_PROBE:-0} == 1 ]]; then extra+=(-DPODISH_VK_LIMITS_PROBE); fi
@@ -106,7 +114,7 @@ if [[ ${PODISH_VK_STOCK_DRAW:-0} == 1 ]]; then
     extra+=(-DPODISH_VK_STOCK_DRAW)
 fi
 "${CLANG:-clang}" "${extra[@]}" --target=aarch64-linux-android33 -ffreestanding -fPIE -O2 -Wall -Wextra -Werror -nostdlib -fuse-ld=lld \
-    -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,_start -pie "$tmp/start.S" "$here/android-vulkan-loader-probe.c" "${extra_sources[@]}" \
+    -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,_start -pie "$tmp/start.S" "$probe" "${extra_sources[@]}" \
     "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" "${extra_libs[@]}" -o "$root/probe"
 run_extra=()
 if [[ ${PODISH_VK_STOCK_WINDOW:-0} == 1 && ${PODISH_VK_STOCK_WINDOW_BINDER:-1} == 1 ]]; then
@@ -120,6 +128,9 @@ if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 ]]; then
     if [[ -n "${PODISH_VK_PRESENT_LOG:-}" ]]; then
         run_extra+=(--log-level debug --log-file "$PODISH_VK_PRESENT_LOG")
     fi
+fi
+if [[ -n "${PODISH_VK_PASSTHROUGH_LOG:-}" ]]; then
+    run_extra+=(--log-level info --log-file "$PODISH_VK_PASSTHROUGH_LOG")
 fi
 if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
     run_extra+=(--log-level info --log-file "$PODISH_VK_READY_GRAPHICS_LOG")
