@@ -1,4 +1,5 @@
 import {createTouchQueue} from './desktop-touch.js'
+import {imageCacheOptions, PreparedImageCache} from './image-cache.js'
 import {
     attachQueue,
     createQueueStorage,
@@ -92,6 +93,9 @@ export function createPodishWorkerClient() {
     const openingHttpRequests = new Map()
     const readingHttpRequests = new Set()
     let networkActivityCount = 0
+    let imageCache = null
+    const cacheOptions = imageCacheOptions()
+    const cacheAbort = new AbortController()
     let onNetworkActivityChange = null
     let desktop = null
     let desktopFrameInFlight = null
@@ -243,6 +247,7 @@ export function createPodishWorkerClient() {
         try {
             await streamState.reader.cancel()
         } catch {
+            // The producer may already have closed the stream.
         }
     }
 
@@ -264,7 +269,13 @@ export function createPodishWorkerClient() {
 
             if (request.timeoutMs >= 0)
                 timeoutId = globalThis.setTimeout(() => controller.abort(), request.timeoutMs)
-            const response = await fetch(url, {headers, signal: controller.signal})
+            const cachedResponse = imageCache
+                ? await imageCache.response(new URL(url, globalThis.location.href).href,
+                    request.rangeMode !== HTTP_RPC_RANGE_MODE_NONE
+                        ? {start: Number(rangeStart), length: request.rangeLength, signal: controller.signal}
+                        : {signal: controller.signal})
+                : null
+            const response = cachedResponse ?? await fetch(url, {headers, signal: controller.signal})
             if (!response.ok || !response.body) {
                 void response.body?.cancel().catch(() => {})
                 sabState.httpRpc.completeFailure(slotId, request.requestId, -response.status)
@@ -580,12 +591,45 @@ export function createPodishWorkerClient() {
         else entry.reject(new Error(message.error ?? 'Worker invocation failed.'))
     })
 
-    function invoke(method, args = [], transfer = []) {
-        return ready.then(() => new Promise((resolve, reject) => {
+    async function prepareImageCache(imageUrl) {
+        if (cacheOptions.mode === 'off') return
+        updateNetworkActivity(1)
+        try {
+            imageCache = await PreparedImageCache.prepare(imageUrl, {
+                ...cacheOptions, signal: cacheAbort.signal,
+            })
+            if (!imageCache) {
+                if (cacheOptions.mode === 'preload')
+                    throw new Error('Image predownload requires a prepared image-cache.json sidecar.')
+                return
+            }
+            if (cacheOptions.mode === 'preload') {
+                let previousMiB = -1
+                const result = await imageCache.preload({onProgress: ({completedBytes, totalBytes}) => {
+                    const mib = Math.floor(completedBytes / (1024 * 1024))
+                    if (mib !== previousMiB || completedBytes === totalBytes) {
+                        previousMiB = mib
+                        console.info(`[podish/image-cache] predownload ${completedBytes}/${totalBytes} bytes`)
+                    }
+                }})
+                console.info('[podish/image-cache] predownload verified', result)
+            }
+        } finally {
+            updateNetworkActivity(-1)
+        }
+    }
+
+    async function invoke(method, args = [], transfer = []) {
+        await ready
+        if (['StartStoredImageShell', 'StartAndroidDesktop', 'StartAndroidDesktopWithAngleWebGpuProbe',
+            'StartAndroidDesktopWithWebGpu', 'StartAndroidDevice'].includes(method))
+            await prepareImageCache(args[0])
+        if (terminated) throw new Error('Session stopped.')
+        return new Promise((resolve, reject) => {
             const id = nextRequestId++
             pending.set(id, {resolve, reject})
             worker.postMessage({type: 'invoke', id, method, args}, transfer)
-        }))
+        })
     }
 
     return {
@@ -612,9 +656,12 @@ export function createPodishWorkerClient() {
         stopSession,
         signalSchedulerWake,
         startRunLoop,
+        getImageCacheStats: () => imageCache ? {...imageCache.stats} : null,
         terminate() {
             if (terminated) return
             terminated = true
+            cacheAbort.abort()
+            if (imageCache) console.info('[podish/image-cache] session stats', imageCache.stats)
             touchQueue.dispose()
             worker.terminate()
             rejectReady(new Error('Session stopped.'))

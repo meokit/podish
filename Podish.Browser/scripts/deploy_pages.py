@@ -254,9 +254,13 @@ def upload_rootfs(
     skip_existing: bool,
 ) -> None:
     files = sorted(
-        path
-        for path in rootfs_dir.rglob("*")
-        if path.is_file() and path.name != ".DS_Store" and path.suffix not in {".br", ".gz"}
+        (
+            path
+            for path in rootfs_dir.rglob("*")
+            if path.is_file() and path.name != ".DS_Store" and path.suffix not in {".br", ".gz", ".tmp"}
+        ),
+        # Publish content first, then the metadata and finally its cache sidecar.
+        key=lambda p: (p.name == "image-cache.json", p.name == "image.json", str(p)),
     )
     if not files:
         raise SystemExit(f"No rootfs files found under {rootfs_dir}")
@@ -265,8 +269,9 @@ def upload_rootfs(
         relative_path = path.relative_to(rootfs_dir).as_posix()
         object_key = "/".join(part for part in (r2_prefix, relative_path) if part)
         content_type = guess_content_type(path)
-        cache_control = IMAGE_CACHE if relative_path == "image.json" else STATIC_IMMUTABLE_CACHE
-        should_skip_existing = skip_existing and relative_path != "image.json"
+        mutable_manifest = path.name in {"image.json", "image-cache.json"}
+        cache_control = IMAGE_CACHE if mutable_manifest else STATIC_IMMUTABLE_CACHE
+        should_skip_existing = skip_existing and not mutable_manifest
 
         if should_skip_existing and remote_object_exists(
             wrangler_bin=wrangler_bin,
