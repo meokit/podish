@@ -21,7 +21,7 @@ internal static partial class BrowserAngleGles
         runtime.Syscalls.RegisterVirtualCharacterDevice("podish-gles", sb => new GlesInode(sb));
     }
 
-    private sealed class GlesInode : Inode
+    private sealed class GlesInode : Inode, IAsyncIoctl
     {
         internal GlesInode(SuperBlock superBlock)
         {
@@ -46,6 +46,36 @@ internal static partial class BrowserAngleGles
             base.Release(file);
         }
 
+        ValueTask<int> IAsyncIoctl.IoctlAsync(LinuxFile file, FiberTask task, uint request, ulong address)
+        {
+            if (request != GeneratedGlesAbi.Ioctl64 || file.PrivateData is not Session session)
+                return ValueTask.FromResult(-(int)Errno.ENOTTY);
+            Span<ulong> wire = stackalloc ulong[12];
+            if (address == 0 || !task.CPU.CopyFromUser(address, MemoryMarshal.AsBytes(wire)))
+                return ValueTask.FromResult(-(int)Errno.EFAULT);
+            if (wire[0] == 108 && session.TryStartFinish(task, out int context, out var fence))
+            {
+                if (fence != null) return FinishAsync(task, session, context, fence, address);
+                // A failed queue submission is a GL error, not successful
+                // retirement and not a blocking Atomics.wait fallback.
+                session.FinishFailed(context);
+                ulong result = 0;
+                return ValueTask.FromResult(task.CPU.CopyToUser(address + 8,
+                    MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in result))) ? 0 : -(int)Errno.EFAULT);
+            }
+            return ValueTask.FromResult(DispatchIoctl(session, task, wire, address));
+        }
+
+        private static async ValueTask<int> FinishAsync(FiberTask task, Session session, int context,
+            VirtualGpuFence fence, ulong address)
+        {
+            if (!await fence.WaitForRetirementAsync(task)) return -(int)Errno.EINTR;
+            if (fence.Failed) session.FinishFailed(context);
+            ulong result = 0;
+            return task.CPU.CopyToUser(address + 8, MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in result)))
+                ? 0 : -(int)Errno.EFAULT;
+        }
+
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong address)
         {
             if (request != Podish.Core.Graphics.GeneratedGlesAbi.Ioctl64 || file.PrivateData is not Session session)
@@ -53,6 +83,11 @@ internal static partial class BrowserAngleGles
             Span<ulong> wire = stackalloc ulong[12];
             if (address == 0 || !task.CPU.CopyFromUser(address, MemoryMarshal.AsBytes(wire)))
                 return -(int)Errno.EFAULT;
+            return DispatchIoctl(session, task, wire, address);
+        }
+
+        private static int DispatchIoctl(Session session, FiberTask task, Span<ulong> wire, ulong address)
+        {
             int op = (int)wire[0];
             bool returnsFence = session.ReturnsFence(op, (int)wire[1]);
             int result = session.Dispatch(task, op, wire[1..]);
@@ -96,6 +131,25 @@ internal static partial class BrowserAngleGles
             _asyncFences && (op == GeneratedGlesAbi.CreateGpuFence ||
                 op == 21 && _surfaces.GetValueOrDefault(surface)?.IsWindow == true);
         private readonly Dictionary<FiberTask, Current> _bindings = [];
+        private readonly HashSet<int> _finishErrors = [];
+
+        internal bool TryStartFinish(FiberTask task, out int context, out VirtualGpuFence? fence)
+        {
+            var current = _bindings.GetValueOrDefault(task);
+            context = current.Context;
+            fence = null;
+            if (!ReferenceEquals(_owner, task.Process) || !_contexts.TryGetValue(context, out var native)) return false;
+            fence = BrowserGpuCompletion.SubmitFinish(task, native.Handle,
+                _surfaces.GetValueOrDefault(current.Draw)?.BufferId ?? 0,
+                _surfaces.GetValueOrDefault(current.Read)?.BufferId ?? 0);
+            return true;
+        }
+
+        internal void FinishFailed(int context)
+        {
+            if (_contexts.ContainsKey(context)) _finishErrors.Add(context);
+        }
+
 
         internal int Dispatch(FiberTask task, int op, ReadOnlySpan<ulong> a)
         {
@@ -137,6 +191,7 @@ internal static partial class BrowserAngleGles
                 case 3:
                     if (!_contexts.Remove(first, out var deletedContext))
                         return -0x3006;
+                    _finishErrors.Remove(first);
                     args[0] = (uint)deletedContext.Handle;
                     return Call(op, default, args);
                 case 4:
@@ -216,6 +271,8 @@ internal static partial class BrowserAngleGles
                         return -0x300c;
                     args[1] = (uint)imported.Handle;
                     return Call(op, binding, args);
+                case 124 when _finishErrors.Remove(binding.Context):
+                    return 0x0502; // GL_INVALID_OPERATION
                 default:
                     if (op is < 64 or > 309)
                         return -(int)Errno.ENOTTY;

@@ -102,7 +102,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
         public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg) =>
             MatchesRequest(task, request) && file.PrivateData is Session session
-                ? _device.Invoke(session, task, arg, request != RequestV1, false, out _)
+                ? _device.Invoke(session, task, arg, request != RequestV1, false, out _, out _)
                 : -(int)Errno.ENOTTY;
 
         ValueTask<int> IAsyncIoctl.IoctlAsync(LinuxFile file, FiberTask task, uint request, ulong arg) =>
@@ -162,14 +162,16 @@ internal sealed unsafe partial class AngleDevice : IDisposable
 
     private ValueTask<int> InvokeIoctlAsync(Session session, FiberTask task, ulong address, bool extended)
     {
-        int result = Invoke(session, task, address, extended, true, out var pending);
-        return pending == null ? ValueTask.FromResult(result) : FinishGpuWriteAsync(pending, task, address);
+        int result = Invoke(session, task, address, extended, true, out var pending, out var finish);
+        return pending != null ? FinishGpuWriteAsync(pending, task, address) :
+            finish != null ? FinishGpuFinishAsync(finish, task, address) : ValueTask.FromResult(result);
     }
 
     private int Invoke(Session session, FiberTask task, ulong address, bool extended, bool allowPending,
-        out PendingGpuWrite? pending)
+        out PendingGpuWrite? pending, out PendingGpuFinish? finish)
     {
         pending = null;
+        finish = null;
         var guest = new GuestMemory(task);
         Span<ulong> wire = stackalloc ulong[1 + 11];
         try
@@ -212,10 +214,13 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                         }
                         else if (op >= GlEs3First && (!extended || context.Version < 3))
                             value = UnsupportedGl(context, op);
-                        else if (op == GlFinish && !DrainPublications(context))
-                            value = Flag(context, InvalidOperation);
-                        else if (LinearWriter && op is (GlFinish or GlFlush) && context.LinearReader?.DirtyWriter != null)
-                            value = PrepareImageWrite(session, task, current, context, allowPending, out pending, asyncFlush: op == GlFlush);
+                        else if (op == GlFinish)
+                        {
+                            if (context.Managed != null) DispatchManagedGl(context, op, args, guest, out _);
+                            value = PrepareGlFinish(session, task, current, context, allowPending, out pending, out finish);
+                        }
+                        else if (LinearWriter && op == GlFlush && context.LinearReader?.DirtyWriter != null)
+                            value = PrepareImageWrite(session, task, current, context, allowPending, out pending, asyncFlush: true);
                         else
                             value = context.Managed != null && DispatchManagedGl(context, op, args, guest, out var managed)
                                 ? managed : context.LinearReader != null && DispatchLinearReaderGl(context, op, args, guest, out var read)
@@ -237,7 +242,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                     value = DispatchEgl(session, task, op, args, guest);
             }
 
-            if (pending != null) return 0;
+            if (pending != null || finish != null) return 0;
             return WriteIoctlResult(task, address, value, (_linearWayland && op == (uint)EglOperation.PresentWaylandGpu) ||
                 (LinearAndroid && guest.Wide && op == (uint)EglOperation.FinishAndroidBuffer) ||
                 (LinearWriter && guest.Wide && op == (uint)EglOperation.CreateGpuFence));

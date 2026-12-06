@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.Syscalls;
@@ -19,6 +20,26 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
     private (VirtualGpuFence First, VirtualGpuFence Second)? _dependencies;
     internal AsyncWaitQueue Ready { get; } = new(scheduler);
     internal bool Signaled => _status != 0;
+    // GPU retirement is independent of guest signal delivery. Register with
+    // the task's async scope but deliberately without a signal wait token:
+    // task retirement cancels the scheduler registration, not native work.
+    internal async ValueTask<bool> WaitForRetirementAsync(FiberTask task) =>
+        await new RetirementAwaiter(this, task);
+
+    private readonly struct RetirementAwaiter(VirtualGpuFence fence, FiberTask task) : INotifyCompletion
+    {
+        public RetirementAwaiter GetAwaiter() => this;
+        public bool IsCompleted => fence.Signaled || task.IsRetiring;
+        public bool GetResult() => !task.IsRetiring;
+        public void OnCompleted(Action continuation)
+        {
+            if (!task.TryEnterAsyncOperation(null, out var operation) || operation == null) return;
+            if (operation.TryInitialize(continuation))
+                operation.TryAddRegistration(TaskAsyncRegistration.From(
+                    fence.Ready.RegisterCancelable(operation.CompleteByEvent, task)));
+        }
+    }
+
     internal bool Failed => _status < 0;
     internal int Status => _status;
 

@@ -46,6 +46,8 @@ internal sealed partial class AngleDevice
         protected abstract bool Current { get; }
         protected abstract void Clear();
         internal abstract bool FenceResult { get; }
+        internal PendingGpuFinish? Finish;
+        internal virtual bool FinishAfterWrite => false;
         protected abstract int Fail();
         protected abstract int Complete(FiberTask task);
 
@@ -229,8 +231,16 @@ internal sealed partial class AngleDevice
                 var timer = pending.Write.Ready.Signaled ? null : task.CommonKernel.ScheduleTimer(10_000, pending.Cancel);
                 try
                 {
-                    waited = pending.Write.Ready.Signaled ? AwaitResult.Completed :
-                        await SchedulerUtils.WaitAny(task, pending.Write.Ready.Ready, pending.Canceled);
+                    if (pending.FinishAfterWrite)
+                    {
+                        // CancelLocked disposes the reservation and signals Ready.
+                        // Ordinary guest signals must not finish a GL wait early.
+                        waited = await pending.Write.Ready.WaitForRetirementAsync(task)
+                            ? AwaitResult.Completed : AwaitResult.Interrupted;
+                    }
+                    else
+                        waited = pending.Write.Ready.Signaled ? AwaitResult.Completed :
+                            await SchedulerUtils.WaitAny(task, pending.Write.Ready.Ready, pending.Canceled);
                 }
                 finally { timer?.Cancel(); }
             }
@@ -244,8 +254,10 @@ internal sealed partial class AngleDevice
                     if (pending.FenceResult && result >= 0) task.Process.Syscalls.TryFreeFD(result, task);
                     return -(int)Errno.EINTR;
                 }
-                return WriteIoctlResult(task, address, result, pending.FenceResult);
+                if (pending.Finish == null)
+                    return WriteIoctlResult(task, address, result, pending.FenceResult);
             }
+            return await FinishGpuFinishAsync(pending.Finish!, task, address);
         }
         finally
         {

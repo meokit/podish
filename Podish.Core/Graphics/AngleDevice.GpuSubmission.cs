@@ -28,17 +28,23 @@ internal sealed partial class AngleDevice
                 int result = -1;
                 try { result = wait(); }
                 catch (Exception ex) { logger.LogError(ex, "Native GPU completion failed"); }
-                if (result is not (0 or -2)) uncertain?.Invoke();
                 bool success = publish && result == 0;
                 try
                 {
+                    if (result is not (0 or -2)) uncertain?.Invoke();
                     // Release admitted readers before signaling their completion.
                     retire?.Invoke(result);
                     completion.Complete(success, result is 0 or -2);
                     if (success) onSuccess();
                     else logger.LogError("Host GL asynchronous GPU publication failed ({Result})", result);
                 }
-                catch (Exception ex) { logger.LogError(ex, "Host GL GPU publication ownership failure"); }
+                catch (Exception ex)
+                {
+                    // Even a callback failure must wake fence waiters with
+                    // an error rather than leave a permanently pending fence.
+                    completion.Complete(false, result is 0 or -2);
+                    logger.LogError(ex, "Host GL GPU publication ownership failure");
+                }
             }
             try { _retirement = Task.Run(Retire); }
             catch

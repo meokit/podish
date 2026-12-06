@@ -9,6 +9,7 @@
 #include <hardware/gralloc.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,6 +38,11 @@ static EGLDisplay d;
 static EGLSurface pbuffer;
 static EGLContext context;
 static atomic_int started, completed;
+static volatile sig_atomic_t signal_received;
+static void on_signal(int sig) {
+    (void)sig;
+    signal_received = 1;
+}
 typedef void* Sync;
 static Sync (*create_sync)(EGLDisplay, EGLenum, const EGLint*);
 static EGLBoolean (*destroy_sync)(EGLDisplay, Sync);
@@ -109,7 +115,7 @@ static void* writer(void* unused) {
     CHECK(eglMakeCurrent(d, pbuffer, pbuffer, context));
     draw(&slots[0], 0, 0, 1);
     atomic_store(&started, 1);
-    create_completed_fence(1);
+    glFinish(); // suspend only this guest thread until the FBO publication retires
     CHECK(glGetError() == GL_NO_ERROR);
     atomic_store(&completed, 1);
     CHECK(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
@@ -227,6 +233,9 @@ int main(void) {
     CHECK(podish_wayland_ready() && podish_wayland_has_dmabuf());
     present(&slots[0]);
     CHECK(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    struct sigaction action = {.sa_handler = on_signal};
+    sigemptyset(&action.sa_mask);
+    CHECK(!sigaction(SIGUSR1, &action, NULL));
     pthread_t thread;
     CHECK(!pthread_create(&thread, NULL, writer, NULL));
     for (int i = 0; i < 300 && !atomic_load(&started); ++i)
@@ -234,10 +243,31 @@ int main(void) {
     CHECK(atomic_load(&started));
     usleep(100000);
     CHECK(!atomic_load(&completed));
+    // An ordinary signal must not manufacture GPU completion or interrupt
+    // glFinish's void return. The separate guest thread remains runnable.
+    CHECK(!pthread_kill(thread, SIGUSR1));
+    usleep(100000);
+    CHECK(!atomic_load(&completed));
+    // A distinct guest context can issue and finish its own GPU commands
+    // while the original context waits on the compositor's read lease.
+    EGLSurface peer_surface = eglCreatePbufferSurface(d, cfg, pa);
+    EGLContext peer = eglCreateContext(d, cfg, EGL_NO_CONTEXT, ctx);
+    CHECK(peer_surface && peer && eglMakeCurrent(d, peer_surface, peer_surface, peer));
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
+    unsigned char peer_pixel[4] = {0};
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, peer_pixel);
+    CHECK(glGetError() == GL_NO_ERROR && peer_pixel[1] == 255);
+    CHECK(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
+    CHECK(eglDestroyContext(d, peer) && eglDestroySurface(d, peer_surface));
+    CHECK(!atomic_load(&completed));
     // The actual persistent compositor read of slot 0 blocks the writer.
     // Commit an already published slot 1 from this separate guest thread.
     present(&slots[1]);
     CHECK(!pthread_join(thread, NULL) && atomic_load(&completed));
+    CHECK(signal_received);
+    puts("PASS: glFinish suspended only its guest thread; SIGUSR1 did not finish the GPU wait");
     verify(module, &slots[0], 0, 0, 255);
     present(&slots[0]);
     CHECK(eglMakeCurrent(d, pbuffer, pbuffer, context));

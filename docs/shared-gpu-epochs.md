@@ -72,6 +72,15 @@ success/failure without CLR threadpool dependence, and canceled tickets
 are never reused. Browser GPU objects which do not expose native LINEAR
 pages use the same virtual completion without a PGR1 write epoch.
 
+For a guest API that promises a synchronous return on actual retirement
+(e.g. GL finish), `VirtualGpuFence.WaitForRetirementAsync(task)` registers
+a scheduler continuation with the task's async scope, not a guest signal
+wait token. Only the fence's actual completion resumes the operation;
+task exit unregisters the waiter independently of native work. The caller
+must check `Failed` and revalidate owner/binding after the await, outside
+all display/owner locks. This is distinct from interruptible guest poll
+and timed fence waits, which keep their existing semantics.
+
 Signals occur outside the backing monitor. Cancellation and late retirement
 signal only the exact reserved epoch's completion object. An active native
 import still independently pins the allocation; accepted presentation

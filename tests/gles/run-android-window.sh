@@ -50,6 +50,7 @@ if sys.argv[4] == "1":
     assert log.count("Host GL writable EGLImage GPU publication 97x63") == 3
     assert log.count("Host GL submitted asynchronous EGLImage GPU publication 97x63") == 3
     assert log.count("Host GL submitted asynchronous queue fence") >= 2
+    assert log.count("Host GL submitted asynchronous glFinish queue fence") >= 3
     assert log.count("Composited a Wayland GPU buffer 97x63") == 3
     assert log.count("Host GL imported writable EGLImage 97x63") == 2
     assert "Host GL waiting for shared GPU consumer retirement before EGLImage publication" in log
@@ -68,5 +69,8 @@ assert "failed to retire" not in log
 if sys.argv[2] == "1":
     copies = log.count("Host Zink refreshed shared GPU reader publication")
     assert copies == (8 if sys.argv[3] == "zink" else 0), copies
+    assert log.count("Host Zink submitted asynchronous shared GPU reader refresh") == copies
+    if sys.argv[3] == "angle":
+        assert log.count("Host GL submitted asynchronous alias reader retirement") >= 16
 print("PASS: compositor GPU consumption, matching cached import retirement and no shm relay")
 PY

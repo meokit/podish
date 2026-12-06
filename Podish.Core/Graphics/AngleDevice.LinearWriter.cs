@@ -284,7 +284,7 @@ internal sealed unsafe partial class AngleDevice
             !state.WriterFramebuffers.TryGetValue((uint)GetInteger(0x8CA6), out var target) || target.Image is not { } image)
             return false;
         var writerState = image.Writer;
-        if (image.Uncertain || writerState == null || writerState.Failed ||
+        if (!image.Usable || writerState == null || writerState.Failed ||
             (state.DirtyWriter != null && !ReferenceEquals(state.DirtyWriter, image)) ||
             (writerState.DirtyOwner != null && !ReferenceEquals(writerState.DirtyOwner, state)))
         { value = Flag(context, InvalidOperation); return true; }
@@ -325,12 +325,13 @@ internal sealed unsafe partial class AngleDevice
     }
 
     private sealed class PendingImageWrite(AngleDevice owner, KernelScheduler scheduler, Session session,
-        Binding binding, Context context, LinearImage image, LinearWriterState writer, SharedGpuEpochs.WriteEpoch write, bool fenceResult, bool asyncFlush)
+        Binding binding, Context context, LinearImage image, LinearWriterState writer, SharedGpuEpochs.WriteEpoch write, bool fenceResult, bool asyncFlush, bool finishAfterWrite)
         : PendingGpuWrite(owner, scheduler, write)
     {
         protected override bool Current => ReferenceEquals(context.LinearReader?.PendingWriter, this);
         protected override void Clear() => context.LinearReader!.PendingWriter = null;
         internal override bool FenceResult => fenceResult;
+        internal override bool FinishAfterWrite => finishAfterWrite;
         protected override int Fail() => WriterFailure(context, fenceResult);
         protected override int Complete(FiberTask task)
         {
@@ -338,20 +339,25 @@ internal sealed unsafe partial class AngleDevice
                 session.Bindings.TryGetValue(task, out var current) && current == binding &&
                 session.Contexts.GetValueOrDefault(binding.Context) == context &&
                 context.LinearReader?.DirtyWriter == image && image.Writer == writer &&
-                writer.DirtyOwner == context.LinearReader && !writer.Failed && !image.Uncertain)
-                return Owner.CompleteImageWrite(session, task, context, binding, image, writer, Write, fenceResult, asyncFlush);
+                writer.DirtyOwner == context.LinearReader && !writer.Failed && image.Usable)
+            {
+                int result = Owner.CompleteImageWrite(session, task, context, binding, image, writer, Write, fenceResult, asyncFlush);
+                if (finishAfterWrite)
+                    Owner.PrepareQueueFinish(session, task, binding, context, true, out Finish);
+                return result;
+            }
             Write.Dispose();
             return Fail();
         }
     }
 
     private int PrepareImageWrite(Session session, FiberTask task, Binding binding, Context context, bool allowPending,
-        out PendingGpuWrite? pending, bool fenceResult = false, bool asyncFlush = false)
+        out PendingGpuWrite? pending, bool fenceResult = false, bool asyncFlush = false, bool finishAfterWrite = false)
     {
         pending = null;
         var state = context.LinearReader!;
         if (state.PendingWriter != null || state.DirtyWriter is not { Writer: { } writer } image ||
-            image.Uncertain || writer.Failed || writer.DirtyOwner != state)
+            !image.Usable || writer.Failed || writer.DirtyOwner != state)
             return WriterFailure(context, fenceResult);
         if (writer.InFlight is { } previous)
         {
@@ -364,7 +370,7 @@ internal sealed unsafe partial class AngleDevice
         if (!allowPending) { write.Dispose(); return WriterFailure(context, fenceResult); }
         try
         {
-            var request = new PendingImageWrite(this, task.CommonKernel, session, binding, context, image, writer, write, fenceResult, asyncFlush);
+            var request = new PendingImageWrite(this, task.CommonKernel, session, binding, context, image, writer, write, fenceResult, asyncFlush, finishAfterWrite);
             state.PendingWriter = request;
             pending = request;
         }

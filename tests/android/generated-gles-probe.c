@@ -76,6 +76,7 @@ int main(void) {
     LOAD(PFNGLGETSTRINGIPROC, GetStringi);
     LOAD(PFNGLGETINTEGERVPROC, GetIntegerv);
     LOAD(PFNGLGETERRORPROC, GetError);
+    LOAD(PFNGLFINISHPROC, Finish);
     const GLubyte* vendor = gl_GetString(GL_VENDOR);
     const GLubyte* renderer = gl_GetString(GL_RENDERER);
     const GLubyte* version = gl_GetString(GL_VERSION);
@@ -165,6 +166,9 @@ int main(void) {
     gl_Clear(GL_COLOR_BUFFER_BIT);
     gl_DrawArrays(GL_TRIANGLES, 0, 3);
     CHECK(gl_GetError() == GL_NO_ERROR);
+    gl_Finish(); // actual queue completion, not merely ANGLE command acceptance
+    CHECK(gl_GetError() == GL_NO_ERROR);
+    line("PASS: generated glFinish waited for WebGPU queue retirement");
     line("generated GLES: submitting queue fence");
     int fence = PG(24);
     CHECK(fence >= 0 && PG(25, fence) == 1);

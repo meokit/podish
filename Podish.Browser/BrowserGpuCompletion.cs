@@ -16,12 +16,21 @@ internal static partial class BrowserGpuCompletion
         var completion = new GpuSubmissionCompletion(task.CommonKernel);
         int fd = VirtualGpuSyncFile.CreateFenceFd(task, completion.Fence);
         if (fd < 0) return fd;
+        if (Start(task, completion, op, context, draw, read, buffer)) return fd;
+        task.Process.Syscalls.TryFreeFD(fd, task);
+        return -(int)Errno.EIO;
+    }
+
+    internal static VirtualGpuFence? SubmitFinish(FiberTask task, int context, int draw, int read)
+    {
+        var completion = new GpuSubmissionCompletion(task.CommonKernel);
+        return Start(task, completion, 24, context, draw, read, 0) ? completion.Fence : null;
+    }
+
+    private static bool Start(FiberTask task, GpuSubmissionCompletion completion, int op, int context, int draw, int read, int buffer)
+    {
         int token = SubmitAngleGpuFence(op, context, draw, read, buffer);
-        if (token <= 0)
-        {
-            task.Process.Syscalls.TryFreeFD(fd, task);
-            return -(int)Errno.EIO;
-        }
+        if (token <= 0) return false;
         completion.Advertise();
         var scheduler = task.CommonKernel;
         void Observe()
@@ -34,7 +43,7 @@ internal static partial class BrowserGpuCompletion
         }
         // Do not block the emulator worker waiting for the nested GPU worker.
         scheduler.ScheduleTimer(1, Observe);
-        return fd;
+        return true;
     }
 
     [JSImport("submitAngleGpuFence", "podish-worker.mjs")]

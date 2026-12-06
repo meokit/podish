@@ -21,6 +21,7 @@ internal sealed unsafe partial class AngleDevice
         internal nint Mapping, Native, Image;
         internal ulong Publication;
         internal volatile bool Uncertain;
+        private volatile bool _failed;
         private readonly List<NativePublication> _reads = [];
         private int _references = 1;
 
@@ -35,12 +36,12 @@ internal sealed unsafe partial class AngleDevice
         {
             if (result is 0 or -2)
             {
-                if (result != 0) Uncertain = true;
+                if (result != 0) _failed = true;
                 reader.Release();
             }
             else Quarantine(reader);
         }
-        internal bool Usable => !Uncertain && _references > 0;
+        internal bool Usable => !Uncertain && !_failed && _references > 0;
 
         internal void Release()
         {
@@ -70,7 +71,7 @@ internal sealed unsafe partial class AngleDevice
 
         internal bool EnsureNative()
         {
-            if (Uncertain) return false;
+            if (!Usable) return false;
             if (Native != 0) return true;
             Mapping = SharedGpuMappedInode.Map(Buffer.HostFd, (nuint)Buffer.BackingSize);
             if (Mapping is 0 or -1) { Mapping = 0; return false; }
@@ -474,7 +475,7 @@ internal sealed unsafe partial class AngleDevice
                 }
                 if (texture.Image is { } image && admitted.Add(image))
                 {
-                    if (image.Uncertain || image.Buffer.Epochs.SnapshotPublished() is not { } ticket ||
+                    if (!image.Usable || image.Buffer.Epochs.SnapshotPublished() is not { } ticket ||
                         !image.Buffer.Epochs.TryRead(ticket, out var reader) || reader == null)
                         return Flag(context, InvalidOperation);
                     readers.Add(image, reader);

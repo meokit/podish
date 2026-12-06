@@ -1023,14 +1023,12 @@ Window swaps and writable FBO `glFlush`/EGL fence publication use the
 new asynchronous native entry points when available. Ordinary EGL
 queue fences cover earlier context submissions and pending backing
 publications; sync-file merge retains their error/dependency semantics.
-`glFinish` still waits for actual completion as required. The current
-native implementation uses a managed retirement worker per submitted
-native fence; it is not yet a bounded callback-based retirement pump.
-The conservatively synchronous native external-image reader batches
-(ANGLE alias reads and Zink refresh copies) remain a separate batching
-optimization; same-buffer reuse and explicit synchronous GL calls can
-still impose backpressure. No claim is made that every GL call or
-driver stage is nonblocking.
+`glFinish` still waits for actual completion as required. At this
+slice the native external-image reader batches still waited
+synchronously; Slice 11 moves both reader retirement and explicit
+`glFinish` waits to asynchronous completion. Native fence observation
+still uses a managed retirement worker per submitted native fence;
+it is not yet a bounded callback-based retirement pump.
 
 The WebGPU smoke also uncovered a general browser syscall continuation
 issue: blocking on `poll` saw the signaled fence on the kernel scheduler
@@ -1145,3 +1143,93 @@ Logs: `/tmp/host-gl-merge-vk-acceptance/`,
 `/tmp/host-gl-merge-core-full.log`,
 `/tmp/host-gl-sf-{angle,zink}-merge-dir`,
 `/tmp/host-gl-merge-browser{,-window}-run.log`.
+
+
+## Slice 11: asynchronous EGLImage reader retirement and glFinish
+
+No new guest ABI, explicit feature switch, host GPU context or shared
+allocator is introduced. The guest still sees synchronous GL semantics:
+`glFinish` returns only after its actual queue and context-local pending
+publications retire (or reports GL failure).
+
+- **ANGLE Metal external image:** acquire the exact published consumer
+  lease before binding the alias. Draw normally, submit a real Metal
+  queue fence through the existing Host ANGLE renderer and retain all
+  reader leases for that draw until its actual command-buffer retirement.
+  The native queue submission is immediate, so an idle context cannot
+  strand an unsent reader while a cross-context producer waits to write.
+  All external images sampled by one draw share the same fence.
+- **Zink/KosmicKrisp external image:** the existing optimal texture is
+  populated by a real ordered Vulkan buffer-to-image copy, submitted
+  without waiting in GL dispatch. The copy's Gallium fence owns the
+  backing reader until retirement. A later sample of the private
+  optimal texture needs no backing reader after that copy; multiple
+  siblings of the same EGLImage reuse the exact publication and native
+  texture. No CPU pixel transfer or duplicate upload.
+- A native failure releases a reader only if retirement was proven;
+  uncertain retirement quarantines the exact lease, import and driver.
+  Proven failed retirement prevents future sampling while allowing
+  native cleanup. EGLImage destruction retains the mapped allocation
+  until any outstanding native uses retire.
+- **Native glFinish:** submit an actual queue fence, merge earlier
+  pending writer and reader completions, and return a pending
+  `IAsyncIoctl` instead of waiting on the emulator scheduler or display
+  lock. For dirty FBO output, wait for the previous import write and
+  actual consumer retirement, revalidate the guest binding, submit the
+  copy, then wait for the resulting publication and queue fence.
+- **WebGPU glFinish:** the Browser inode uses the same asynchronous
+  ioctl mechanism. Flush ANGLE, observe the real WebGPU queue Promise
+  using the existing scheduler-polled token, and resume the caller
+  without allocating a guest sync-file. Failed submission/completion
+  reports GL_INVALID_OPERATION; it cannot masquerade as GPU success.
+- `VirtualGpuFence.WaitForRetirementAsync` registers a task-scope
+  scheduler continuation without an interruptible guest signal token.
+  An ordinary guest signal cannot complete the fence; task retirement
+  removes the continuation without canceling submitted native work.
+  No GPU wait holds the display owner lock on the normal async path.
+
+This is safe immediate draw-boundary submission, **not** multi-draw
+coalescing or a unified hardware timeline. The native worker waits
+on actual backend fences; texture destruction/driver teardown may
+still drain in-flight retirement, old native artifacts lacking the
+async entry point retain their synchronous compatibility path, and
+explicit readbacks/other GL synchronization calls can still block.
+A bounded retirement pump and multi-draw coalescing would need their
+own progress and lifetime guarantees; no throughput gain is claimed
+from switching the guest wait alone.
+
+### Verification (Apple M5 Max)
+
+- Native real AArch64 Bionic external-image fixture: exact samples and
+  eight GPU transfers/compositions, two siblings per backing, all
+  native imports retired. ANGLE 17 asynchronous draw retirements;
+  Zink exactly eight asynchronous refresh copies (one per publication).
+- Native real Bionic FBO fixture: actual consumer retirement blocks
+  the writer's glFinish, while the separate guest context completes a
+  separate GPU draw and commits the next frame. SIGUSR1 does not
+  interrupt the GPU wait; the signal is delivered
+  after retirement. Exact mapped GPU pixels, three real GPU publications
+  and three matching compositor frames, real queue fences on both drivers.
+- Native real stock Android service graph, SurfaceFlinger RenderEngine
+  64 shader cache, six stock BufferQueue/AImageReader frames, eight
+  SurfaceControl app transfers and nine actual writable-FBO
+  publications/HWC compositions; valid desktop screenshots on both.
+- i386 direct Wayland eight frames/resize plus actual reader epoch
+  wait/cancel, and stock Weston (1153 ANGLE / 1161 Zink transfers
+  with matching compositions), both pass. A small 10,000 ordinary draw
+  i386 workload bounded by real glFinish completed in 18.466 ms
+  (ANGLE) / 14.463 ms (Zink); not a controlled throughput comparison.
+- Published Wasm + Chrome: real generated GLES3 glFinish returns only
+  after WebGPU completion; queue/window/canvas fence and merge/poll
+  smoke continue to pass. Generated and split Bionic window screenshots
+  have the expected red center and (32,64,128) / blue corners.
+- Native dual Core suite 2520 passed, 1 preexisting skip; Wayland 49
+  passed, including the new task retirement/signal test in Core.
+
+Logs: `/tmp/host-gl-final-{angle,zink}-{WRITER,READER}.log`,
+`/tmp/host-gl-finish-signal-{angle,zink}.log`,
+`/tmp/host-gl-reader-sf-{angle,zink}-dir`,
+`/tmp/host-gl-finish-browser-final2.log`,
+`/tmp/host-gl-finish-browser-window.log`,
+`/tmp/host-gl-finish-wayland-{angle,zink}`,
+`/tmp/host-gl-finish-core-final-retry.log`.
