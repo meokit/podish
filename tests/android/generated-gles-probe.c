@@ -164,6 +164,47 @@ int main(void) {
     gl_Viewport(0, 0, 128, 128);
     gl_ClearColor(0.125f, 0.25f, 0.5f, 1.0f);
     gl_Clear(GL_COLOR_BUFFER_BIT);
+    LOAD(PFNGLREADPIXELSPROC, ReadPixels);
+    LOAD(PFNGLPIXELSTOREIPROC, PixelStorei);
+    GLubyte readback[64];
+    for (int i = 0; i < 64; ++i)
+        readback[i] = 0xa5;
+    gl_PixelStorei(GL_PACK_ALIGNMENT, 8);
+    gl_PixelStorei(GL_PACK_ROW_LENGTH, 3);
+    gl_PixelStorei(GL_PACK_SKIP_ROWS, 1);
+    gl_PixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    gl_ReadPixels(0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, readback);
+    CHECK(gl_GetError() == GL_NO_ERROR);
+    for (int i = 0; i < 64; ++i) {
+        int pixel = (i >= 20 && i < 28) || (i >= 36 && i < 44);
+        const GLubyte rgba[4] = {32, 64, 128, 255};
+        CHECK(readback[i] == (pixel ? rgba[i % 4] : 0xa5));
+    }
+    gl_PixelStorei(GL_PACK_ALIGNMENT, 4);
+    gl_PixelStorei(GL_PACK_ROW_LENGTH, 0);
+    gl_PixelStorei(GL_PACK_SKIP_ROWS, 0);
+    gl_PixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    line("PASS: actual GLES3 RGBA readback with pack row length and skips");
+    LOAD(PFNGLMAPBUFFERRANGEPROC, MapBufferRange);
+    LOAD(PFNGLUNMAPBUFFERPROC, UnmapBuffer);
+    GLuint pack = 0;
+    gl_GenBuffers(1, &pack);
+    gl_BindBuffer(GL_PIXEL_PACK_BUFFER, pack);
+    gl_BufferData(GL_PIXEL_PACK_BUFFER, 16, readback + 44, GL_STREAM_READ);
+    gl_ReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)(uintptr_t)4);
+    // The pinned WebGPU framebuffer backend has no pack-buffer readback.
+    // Require truthful rejection; ordinary client-memory readback above
+    // remains supported. Do not run the unimplemented backend operation.
+    CHECK(gl_GetError() == GL_INVALID_OPERATION);
+    const GLubyte* packed = gl_MapBufferRange(GL_PIXEL_PACK_BUFFER, 0, 16, GL_MAP_READ_BIT);
+    CHECK(packed);
+    for (int i = 0; i < 16; ++i) {
+        CHECK(packed[i] == 0xa5);
+    }
+    CHECK(gl_UnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE);
+    gl_BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    gl_DeleteBuffers(1, &pack);
+    line("PASS: unsupported GLES3 pack-buffer request reports GL error without modifying buffer");
     gl_DrawArrays(GL_TRIANGLES, 0, 3);
     CHECK(gl_GetError() == GL_NO_ERROR);
     gl_Finish(); // actual queue completion, not merely ANGLE command acceptance

@@ -998,3 +998,25 @@ normal readback contract gap: the Browser GLES transport currently
 does not marshal glReadPixels output, and its ANGLE export selection
 omits that entry point. It is not a host fault or proof of the same
 native lifecycle interruption.
+
+### Browser ordinary GLES color readback repair
+
+The normal GLSurfaceView probe's initial readback failure was explained
+by a missing transport command: glReadPixels was not in the Browser
+ANGLE export catalog or output marshalling. The repair adds the actual
+ANGLE export, bounded client-memory color staging, pack alignment and
+GLES3 row/skip semantics, and copies real bytes back to the guest.
+Unused destination padding remains unchanged. A normal GLES3 PBO
+readback trial revealed the pinned backend's unimplemented pack-buffer
+operation; subsequent runs explicitly return a truthful GL error before
+that backend path. Depth/stencil readback is likewise not claimed.
+No host fault occurred or was investigated.
+
+Actual relinked ANGLE and current diagnostic Browser publish succeeded;
+`readback-client-final.log` verified genuine GLES2 RGBA bytes and
+padding plus client-array/EBO regression; `readback-es3-final.log`
+verified real GLES3 pack skips, explicitly unsupported pack-buffer
+request without buffer mutation, queue fences and actual draw/display.
+`readback-window-final.log` verified the existing real dynamic
+Android GLES3 EGL window's four GPU-only submissions. The real
+full-framework GLSurfaceView acceptance remains separate.

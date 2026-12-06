@@ -589,6 +589,32 @@ internal static partial class BrowserAngleGles
                     if (a[5] > uint.MaxValue)
                         return -(int)Errno.EINVAL;
                     break;
+                case 156: // glReadPixels
+                    args[10] = 0;
+                    var packEs3 = _contexts.GetValueOrDefault(current.Context).Version >= 3;
+                    if ((int)args[2] < 0 || (int)args[3] < 0)
+                        return ClientError(current, 0x0501); // GL_INVALID_VALUE
+                    if (packEs3 && GetInteger(current, 0x88ed) != 0) // GL_PIXEL_PACK_BUFFER_BINDING
+                    {
+                        // The pinned WebGPU framebuffer backend does not
+                        // implement a pixel-pack-buffer destination.
+                        return ClientError(current, 0x0502);
+                    }
+                    if (args[4] is 0x1902 or 0x1901 or 0x84f9) // depth/stencil readback not implemented
+                        return ClientError(current, 0x0502);
+                    if (args[2] == 0 || args[3] == 0)
+                        break; // ANGLE still validates the enum arguments.
+                    destination = a[6];
+                    if (destination == 0)
+                        return ClientError(current, 0x0502); // GL_INVALID_OPERATION
+                    size = PixelBytes(current, (int)args[2], (int)args[3], args[4], args[5], packEs3, pack: true);
+                    if (size < 0)
+                        return ClientError(current, 0x0500); // GL_INVALID_ENUM
+                    if (size > MaxTransfer)
+                        return ClientError(current, 0x0505); // GL_OUT_OF_MEMORY
+                    // Retain bytes in skipped rows/pixels and pack-alignment gaps.
+                    source = destination;
+                    break;
                 case 169: case 174: // glTexImage2D, glTexSubImage2D
                     var es3 = _contexts.GetValueOrDefault(current.Context).Version >= 3;
                     if (es3 && GetInteger(current, 0x88ef) != 0) // GL_PIXEL_UNPACK_BUFFER_BINDING
@@ -621,11 +647,13 @@ internal static partial class BrowserAngleGles
             {
                 payload ??= new byte[(int)size];
                 if (source != 0 && !task.CPU.CopyFromUser(source, payload))
-                    return -(int)Errno.EFAULT;
+                    return op == 156 ? ClientError(current, 0x0502) : -(int)Errno.EFAULT;
             }
             (int Group, uint Name) previousKey = default;
             var previousMapping = op == 76 ? BoundBufferMapping(current, args[0], out previousKey) : null;
             var result = Call(op, current, args, payload);
+            if (op == 156 && result < 0)
+                return ClientError(current, 0x0502);
             if (previousMapping != null && GetBufferPointer(current, args[0]) != previousMapping.HostPointer)
                 ReleaseMapping(previousKey);
             if (op == 92 && result >= 0 && payload != null)
@@ -654,7 +682,8 @@ internal static partial class BrowserAngleGles
             if (op == 133)
                 return task.CPU.CopyToUser(destination, payload.AsSpan(0, 8)) &&
                     task.CPU.CopyToUser(a[3], payload.AsSpan(8, 4)) ? result : -(int)Errno.EFAULT;
-            return task.CPU.CopyToUser(destination, payload.AsSpan(0, (int)size)) ? result : -(int)Errno.EFAULT;
+            return task.CPU.CopyToUser(destination, payload.AsSpan(0, (int)size)) ? result
+                : op == 156 ? ClientError(current, 0x0502) : -(int)Errno.EFAULT;
         }
 
         private int DispatchBufferMapping(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
@@ -795,37 +824,39 @@ internal static partial class BrowserAngleGles
             _ => 0,
         };
 
-        private long PixelBytes(Current current, int width, int height, uint format, uint type, bool es3)
+        private long PixelBytes(Current current, int width, int height, uint format, uint type, bool es3,
+            bool pack = false)
         {
             if (width <= 0 || height <= 0)
                 return 0;
             var components = format switch
             {
-                0x1903 or 0x1906 or 0x1909 => 1, // RED, ALPHA, LUMINANCE
-                0x8227 or 0x190a => 2, // RG, LUMINANCE_ALPHA
-                0x1907 => 3, // RGB
-                0x1908 or 0x80e1 => 4, // RGBA, BGRA
+                0x1902 or 0x1903 or 0x1906 or 0x1909 or 0x8d94 or 0x84f9 => 1,
+                0x8227 or 0x190a or 0x8228 => 2,
+                0x1907 or 0x8d98 => 3,
+                0x1908 or 0x80e1 or 0x8d99 => 4,
                 _ => 0,
             };
             var bytes = type switch
             {
-                0x1401 => components,
-                0x140b or 0x8d61 => 2 * components,
-                0x1406 => 4 * components,
-                0x8363 or 0x8033 or 0x8034 => 2,
-                0x8368 => 4,
+                0x1400 or 0x1401 => components,
+                0x1402 or 0x1403 or 0x140b or 0x8d61 => 2 * components,
+                0x1404 or 0x1405 or 0x1406 => 4 * components,
+                0x8363 or 0x8033 or 0x8034 => components == 0 ? 0 : 2,
+                0x84fa or 0x8368 or 0x8c3b or 0x8c3e => components == 0 ? 0 : 4,
+                0x8dad => components == 0 ? 0 : 8,
                 _ => 0,
             };
             if (bytes == 0 || width > 8192 || height > 8192)
                 return -1;
-            var alignment = GetInteger(current, 0x0cf5); // GL_UNPACK_ALIGNMENT
+            var alignment = GetInteger(current, pack ? 0x0d05u : 0x0cf5u);
             if (alignment is not (1 or 2 or 4 or 8))
                 alignment = 4;
             // These unpack queries are core in GLES3. Issuing them in GLES2 would
             // leak GL_INVALID_ENUM into the application's next glGetError.
-            var rowLength = es3 ? GetInteger(current, 0x0cf2) : 0;
-            var skipRows = es3 ? GetInteger(current, 0x0cf3) : 0;
-            var skipPixels = es3 ? GetInteger(current, 0x0cf4) : 0;
+            var rowLength = es3 ? GetInteger(current, pack ? 0x0d02u : 0x0cf2u) : 0;
+            var skipRows = es3 ? GetInteger(current, pack ? 0x0d03u : 0x0cf3u) : 0;
+            var skipPixels = es3 ? GetInteger(current, pack ? 0x0d04u : 0x0cf4u) : 0;
             var stride = ((long)(rowLength > 0 ? rowLength : width) * bytes + alignment - 1) & -alignment;
             if (skipRows < 0 || skipPixels < 0 || stride > int.MaxValue)
                 return -1;

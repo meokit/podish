@@ -376,3 +376,20 @@ are included in these commits.
 The default platform glue and Venus paths are still retained, and full
 browser Bionic split-HAL startup remains unverified. Integration logs and
 screenshots: `/private/tmp/podish-graphics-merge.scwLg0`.
+
+### Browser color readback
+
+The Browser transport now exports ANGLE's actual glReadPixels and stages
+the client-memory color output, using the actual pack alignment and, for
+GLES3, pack row length and skips. Existing bytes in unused padding/skips
+are retained. ANGLE performs the actual GPU readback; the copied result
+is not synthesized from draw calls. The pinned WebGPU framebuffer backend
+does not implement PBO-destination or depth/stencil readback; the bridge
+reports GL_INVALID_OPERATION for those requests instead of silently
+returning unchanged or zero bytes. This does not claim new backend
+capabilities or change the advertised GLES version.
+
+The normal GLES2 client-array and GLES3 Bionic probes now check real RGBA
+output including alignment/row skips, and explicitly check the documented
+unsupported pack-buffer result without submitting that unsupported backend
+operation. Keep their existing real presentation and fence checks.

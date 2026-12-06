@@ -155,6 +155,8 @@ export async function invokeGles(angle, commands, op, args, payload) {
             values[4] = 0;
         else if ((name === 'glTexImage2D' || name === 'glTexSubImage2D') && !args[10])
             values[8] = 0;
+        else if (name === 'glReadPixels')
+            values[6] = 0;
         else if (name.startsWith('glUniform') && name.endsWith('v'))
             values[values.length - 1] = 0;
         else if (name.startsWith('glGen') || name.startsWith('glDelete'))
@@ -243,6 +245,10 @@ export async function invokeGles(angle, commands, op, args, payload) {
                 values[8] = address;
                 await gl(...values);
                 return 0;
+            case 'glReadPixels':
+                values[6] = address;
+                await gl(...values);
+                break;
             default:
                 if (name.startsWith('glUniform')) {
                     values[values.length - 1] = address;

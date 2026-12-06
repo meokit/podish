@@ -92,6 +92,22 @@ int main(void) {
     gl_Viewport(0, 0, 128, 128);
     gl_ClearColor(0.125f, 0.25f, 0.5f, 1);
     gl_Clear(GL_COLOR_BUFFER_BIT);
+    LOAD(PFNGLREADPIXELSPROC, ReadPixels);
+    LOAD(PFNGLPIXELSTOREIPROC, PixelStorei);
+    // Valid GLES2 output with a padded row; preserve the padding.
+    GLubyte readback[16];
+    memset(readback, 0xa5, sizeof(readback));
+    gl_PixelStorei(GL_PACK_ALIGNMENT, 8);
+    gl_ReadPixels(0, 0, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, readback);
+    CHECK(gl_GetError() == GL_NO_ERROR);
+    for (int row = 0; row < 2; ++row) {
+        CHECK(readback[row * 8] == 32 && readback[row * 8 + 1] == 64 && readback[row * 8 + 2] == 128 &&
+              readback[row * 8 + 3] == 255);
+        for (int i = 4; i < 8; ++i)
+            CHECK(readback[row * 8 + i] == 0xa5);
+    }
+    gl_PixelStorei(GL_PACK_ALIGNMENT, 4);
+    puts("PASS: actual GLES2 RGBA readback with pack alignment");
 
     // Client arrays use two interleaved attributes and a high guest address,
     // like game-generated font quads. Deliberately use sparse EBO indices:
