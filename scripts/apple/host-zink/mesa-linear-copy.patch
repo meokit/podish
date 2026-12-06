@@ -7,7 +7,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +#endif
     pipe_resource_reference(&ctx->dummy_vertex_buffer, NULL);
     pipe_resource_reference(&ctx->dummy_xfb_buffer, NULL);
-@@ -5801,3 +5804,485 @@
+@@ -5801,3 +5804,540 @@
     if (emitted)
        VKCTX(CmdEndDebugUtilsLabelEXT)(cmdbuf);
  }
@@ -258,6 +258,44 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   return screen->device_lost ? -2 : 0;
 +}
 +
++/* Nonblocking observation of a submitted, non-deferred Gallium fence.
++ * No queue idle wait here: one slow queue must not stall other completions.
++ * 1=pending, 0=retired success, -2=device lost, -1=unknown/invalid. */
++void podish_zink_begin_timeline_poll(void);
++VkResult podish_zink_end_timeline_poll(void);
++
++static int
++podish_zink_poll_native_fence(struct zink_screen *screen, struct pipe_fence_handle *fence)
++{
++   podish_zink_begin_timeline_poll();
++   bool completed = screen->base.fence_finish(&screen->base, NULL, fence, 0);
++   VkResult status = podish_zink_end_timeline_poll();
++   if (screen->device_lost)
++      return -2;
++   if (completed)
++      return 0;
++   // Gallium exposes a boolean, so preserve the actual native timeline
++   // result. A hard Vulkan error is not an indefinitely pending fence.
++   return status == VK_TIMEOUT || status == VK_NOT_READY ? 1 : -1;
++}
++
++int podish_zink_poll_fence_pipe(void *opaque);
++int
++podish_zink_poll_fence_pipe(void *opaque)
++{
++   struct podish_zink_fence *fence = opaque;
++   if (!fence)
++      return -1;
++   struct zink_screen *screen = fence->screen;
++   struct pipe_screen *pipe = &screen->base;
++   int result = podish_zink_poll_native_fence(screen, fence->fence);
++   if (result == 1 || result == -1)
++      return result;
++   pipe->fence_reference(pipe, &fence->fence, NULL);
++   FREE(fence);
++   return result;
++}
++
 +int podish_zink_finish_context_pipe(struct pipe_context *pipe);
 +int
 +podish_zink_finish_context_pipe(struct pipe_context *pipe)
@@ -292,6 +330,23 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +      completed = podish_zink_wait_linear(screen);
 +   imported->pending = !completed;
 +   return !completed ? -1 : screen->device_lost ? -2 : 0;
++}
++
++int podish_zink_poll_linear_import(void *opaque);
++int
++podish_zink_poll_linear_import(void *opaque)
++{
++   struct podish_linear_buffer *imported = opaque;
++   if (!imported || !imported->pending || !imported->pending_fence)
++      return -1;
++   struct zink_screen *screen = imported->screen;
++   struct pipe_screen *pipe = &screen->base;
++   int result = podish_zink_poll_native_fence(screen, imported->pending_fence);
++   if (result == 1 || result == -1)
++      return result;
++   pipe->fence_reference(pipe, &imported->pending_fence, NULL);
++   imported->pending = false;
++   return result;
 +}
 +
 +int
@@ -695,3 +750,40 @@ diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/
 +      ? podish_zink_screen_linear_read_formats(dri2->dri_screen_render_gpu->base.screen) : 0;
 +}
 +#endif
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -2394,3 +2394,24 @@
++#ifdef __APPLE__
++/* The host bridge polls Gallium fences on a dedicated worker. Gallium's
++ * boolean finish result conflates timeout and native errors; report the
++ * exact result to that caller without changing other fence users. */
++static _Thread_local VkResult podish_zink_timeline_poll_status;
++void podish_zink_begin_timeline_poll(void);
++VkResult podish_zink_end_timeline_poll(void);
++
++void
++podish_zink_begin_timeline_poll(void)
++{
++   podish_zink_timeline_poll_status = VK_TIMEOUT;
++}
++
++VkResult
++podish_zink_end_timeline_poll(void)
++{
++   return podish_zink_timeline_poll_status;
++}
++#endif
++
+ bool
+ zink_screen_timeline_wait(struct zink_screen *screen, uint64_t batch_id, uint64_t timeout)
+ {
+@@ -2407,4 +2428,8 @@
+    if (screen->device_lost)
+       return true;
+    VkResult ret = VKSCR(WaitSemaphores)(screen->dev, &wi, timeout);
++#ifdef __APPLE__
++   if (!timeout)
++      podish_zink_timeline_poll_status = ret;
++#endif
+    success = zink_screen_handle_vkresult(screen, ret);

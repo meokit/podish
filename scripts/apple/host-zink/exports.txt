@@ -43,5 +43,7 @@ _podish_zink_finish_read_linear
 _podish_zink_submit_draw_linear
 _podish_zink_submit_write_linear
 _podish_zink_wait_linear
+_podish_zink_poll_linear
 _podish_zink_submit_fence
 _podish_zink_wait_fence
+_podish_zink_poll_fence

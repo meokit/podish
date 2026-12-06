@@ -46,8 +46,10 @@ PODISH_ZINK_EXPORT int podish_zink_submit_draw_linear(void* imported, uint32_t w
 PODISH_ZINK_EXPORT int podish_zink_submit_write_linear(void* imported, void* source, uint32_t width, uint32_t height,
                                                        uint32_t pitch, uint32_t* format);
 PODISH_ZINK_EXPORT int podish_zink_wait_linear(void* imported);
+PODISH_ZINK_EXPORT int podish_zink_poll_linear(void* imported);
 PODISH_ZINK_EXPORT void* podish_zink_submit_fence(void);
 PODISH_ZINK_EXPORT int podish_zink_wait_fence(void* opaque);
+PODISH_ZINK_EXPORT int podish_zink_poll_fence(void* opaque);
 #ifdef __cplusplus
 }
 #endif

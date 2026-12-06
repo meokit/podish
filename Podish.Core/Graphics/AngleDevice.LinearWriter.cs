@@ -402,7 +402,8 @@ internal sealed unsafe partial class AngleDevice
                 return -0x3002;
             }
             var publication = new NativePublication(completion, () => _angle.WaitFence(nativeFence), true,
-                () => { }, _logger, () => _angle.RetainUnretiredImport(nativeFence));
+                () => { }, _logger, () => _angle.RetainUnretiredImport(nativeFence),
+                poll: _angle.SupportsPollFence ? () => _angle.PollFence(nativeFence) : null);
             TrackPublication(context, publication);
             _logger.LogDebug("Host GL submitted asynchronous queue fence");
             return fenceFd;

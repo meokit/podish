@@ -220,6 +220,24 @@ PODISH_EXPORT int podish_angle_wait_linear(void *opaque)
     }
 }
 
+// Poll ABI: 1=pending, 0=retired success, -2=retired failure,
+// -1=unknown/invalid. A pending observation never changes import state.
+PODISH_EXPORT int podish_angle_poll_linear(void *opaque)
+{
+    @autoreleasepool
+    {
+        auto *import = static_cast<Import *>(opaque);
+        if (!import || !import->pending)
+            return -1;
+        auto status = import->pending.get().status;
+        if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError)
+            return 1;
+        import->uncertain = false;
+        import->pending = nil;
+        return status == MTLCommandBufferStatusCompleted ? 0 : -2;
+    }
+}
+
 PODISH_EXPORT int podish_angle_submit_draw_linear(void *opaque, uint32_t width, uint32_t height,
                                                 uint32_t pitch, uint32_t *format)
 {
@@ -280,6 +298,21 @@ PODISH_EXPORT int podish_angle_wait_fence(void *opaque)
 }
 
 // Retain the actual optimal texture storage, not a guest GLuint token.
+PODISH_EXPORT int podish_angle_poll_fence(void *opaque)
+{
+    @autoreleasepool
+    {
+        auto *fence = static_cast<angle::ObjCPtr<id<MTLCommandBuffer>> *>(opaque);
+        if (!fence)
+            return -1;
+        auto status = fence->get().status;
+        if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError)
+            return 1;
+        delete fence;
+        return status == MTLCommandBufferStatusCompleted ? 0 : -2;
+    }
+}
+
 // EGLImage siblings and pending FBO publication can outlive the source
 // texture name. The native ref is independent of guest object names.
 struct WriteSource

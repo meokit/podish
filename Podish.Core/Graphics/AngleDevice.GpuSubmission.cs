@@ -16,18 +16,16 @@ internal sealed partial class AngleDevice
 
         internal NativePublication(HostGlLibrary library, nint imported, GpuSubmissionCompletion completion,
             bool publish, Action onSuccess, ILogger logger)
-            : this(completion, () => library.WaitLinear(imported), publish, onSuccess, logger) { }
+            : this(completion, () => library.WaitLinear(imported), publish, onSuccess, logger,
+                poll: library.SupportsPollLinear ? () => library.PollLinear(imported) : null) { }
 
         internal NativePublication(GpuSubmissionCompletion completion, Func<int> wait,
-            bool publish, Action onSuccess, ILogger logger, Action? uncertain = null, Action<int>? retire = null)
+            bool publish, Action onSuccess, ILogger logger, Action? uncertain = null, Action<int>? retire = null, Func<int>? poll = null)
         {
             Completion = completion;
             completion.Advertise();
-            void Retire()
+            void Retire(int result)
             {
-                int result = -1;
-                try { result = wait(); }
-                catch (Exception ex) { logger.LogError(ex, "Native GPU completion failed"); }
                 bool success = publish && result == 0;
                 try
                 {
@@ -46,12 +44,27 @@ internal sealed partial class AngleDevice
                     logger.LogError(ex, "Host GL GPU publication ownership failure");
                 }
             }
-            try { _retirement = Task.Run(Retire); }
+            void WaitAndRetire()
+            {
+                int result = -1;
+                try { result = wait(); }
+                catch (Exception ex) { logger.LogError(ex, "Native GPU completion failed"); }
+                Retire(result);
+            }
+
+            try
+            {
+                _retirement = poll != null
+                    ? NativeGpuRetirementPump.Shared.Enqueue(poll, Retire)
+                    // Old native artifacts lacking the poll ABI keep their
+                    // real retirement wait rather than pretend to complete.
+                    : Task.Run(WaitAndRetire);
+            }
             catch
             {
                 // Submission already happened. Even if scheduling a
                 // waiter fails, native retirement cannot be skipped.
-                Retire();
+                WaitAndRetire();
                 _retirement = Task.CompletedTask;
             }
         }

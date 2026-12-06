@@ -75,8 +75,12 @@ internal sealed unsafe class HostGlLibrary
     private readonly delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int> _submitDrawLinear;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, uint, uint, uint, uint*, int> _submitWriteLinear;
     private readonly delegate* unmanaged[Cdecl]<nint, int> _waitLinear;
+    private readonly delegate* unmanaged[Cdecl]<nint, int> _pollLinear;
     private readonly delegate* unmanaged[Cdecl]<nint> _submitFence;
     private readonly delegate* unmanaged[Cdecl]<nint, int> _waitFence;
+    private readonly delegate* unmanaged[Cdecl]<nint, int> _pollFence;
+    internal bool SupportsPollLinear => _pollLinear != null;
+    internal bool SupportsPollFence => _pollFence != null;
     internal bool SupportsAsyncFence => _submitFence != null && _waitFence != null;
     internal bool SupportsAsyncDraw => _submitDrawLinear != null && _waitLinear != null;
     internal bool SupportsAsyncWriter => _submitWriteLinear != null && _waitLinear != null;
@@ -291,10 +295,14 @@ internal sealed unsafe class HostGlLibrary
                     _submitWriteLinear = (delegate* unmanaged[Cdecl]<nint, nint, uint, uint, uint, uint*, int>)submitWrite;
                 if (NativeLibrary.TryGetExport(native, prefix + "wait_linear", out var wait))
                     _waitLinear = (delegate* unmanaged[Cdecl]<nint, int>)wait;
+                if (NativeLibrary.TryGetExport(native, prefix + "poll_linear", out var pollLinear))
+                    _pollLinear = (delegate* unmanaged[Cdecl]<nint, int>)pollLinear;
                 if (NativeLibrary.TryGetExport(native, prefix + "submit_fence", out var queueFence))
                     _submitFence = (delegate* unmanaged[Cdecl]<nint>)queueFence;
                 if (NativeLibrary.TryGetExport(native, prefix + "wait_fence", out var waitFence))
                     _waitFence = (delegate* unmanaged[Cdecl]<nint, int>)waitFence;
+                if (NativeLibrary.TryGetExport(native, prefix + "poll_fence", out var pollFence))
+                    _pollFence = (delegate* unmanaged[Cdecl]<nint, int>)pollFence;
                 if (!zink && NativeLibrary.TryGetExport(native, prefix + "reset_linear_cache", out var reset))
                     _resetLinearCache = (delegate* unmanaged[Cdecl]<void>)reset;
                 LinearCopyAlignment = zink ? ((delegate* unmanaged[Cdecl]<ulong>)alignment)()
@@ -417,8 +425,10 @@ internal sealed unsafe class HostGlLibrary
     }
 
     internal int WaitLinear(nint imported) => _waitLinear(imported);
+    internal int PollLinear(nint imported) => _pollLinear(imported);
     internal nint SubmitFence() => _submitFence();
     internal int WaitFence(nint fence) => _waitFence(fence);
+    internal int PollFence(nint fence) => _pollFence(fence);
 
     internal nint ImportLinearReader(nint pointer, LinearPrimeScanoutBuffer buffer) =>
         IsZink ? _importZinkRead(pointer, buffer.BackingSize) :

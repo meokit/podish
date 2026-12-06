@@ -495,7 +495,8 @@ internal sealed unsafe partial class AngleDevice
                             // Only the copy, not subsequent samples, owns this read.
                             var publication = new NativePublication(new GpuSubmissionCompletion(guest.Scheduler),
                                 () => _angle.WaitLinear(image.Native), true, () => { }, _logger,
-                                retire: result => image.RetireRead(reader, result));
+                                retire: result => image.RetireRead(reader, result),
+                                poll: _angle.SupportsPollLinear ? () => _angle.PollLinear(image.Native) : null);
                             image.TrackRead(publication);
                             TrackPublication(context, publication);
                             readers.Remove(image);
@@ -537,7 +538,7 @@ internal sealed unsafe partial class AngleDevice
                         result =>
                         {
                             foreach (var (image, reader) in batch) image.RetireRead(reader, result);
-                        });
+                        }, poll: _angle.SupportsPollFence ? () => _angle.PollFence(nativeFence) : null);
                     foreach (var (image, _) in batch) image.TrackRead(publication);
                     TrackPublication(context, publication);
                     readers.Clear();

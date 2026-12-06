@@ -44,7 +44,8 @@ internal sealed partial class AngleDevice
         }
         var completion = new GpuSubmissionCompletion(task.CommonKernel);
         var publication = new NativePublication(completion, () => _angle.WaitFence(nativeFence), true,
-            () => { }, _logger, () => _angle.RetainUnretiredImport(nativeFence));
+            () => { }, _logger, () => _angle.RetainUnretiredImport(nativeFence),
+            poll: _angle.SupportsPollFence ? () => _angle.PollFence(nativeFence) : null);
         TrackPublication(context, publication);
         var fence = MergeContextPublications(context, completion.Fence);
         _logger.LogDebug("Host GL submitted asynchronous glFinish queue fence");

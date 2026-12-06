@@ -54,6 +54,9 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         {
             if (_linearWayland && !_angle.SupportsLinearCopy)
                 throw new InvalidOperationException("The selected Host GL backend lacks the shared linear GPU copy ABI or capability.");
+            if (_angle.SupportsAsyncFence || _angle.SupportsAsyncDraw)
+                _logger.LogDebug("Host GL retirement observer: {Mode}",
+                    _angle.SupportsPollFence && _angle.SupportsPollLinear ? "shared nonblocking poll pump" : "native blocking compatibility waits");
             HasKmsOutput = kmsWindow != null;
             _kms = HasKmsOutput ? new KmsEglOutput(_angle, kmsWindow, logger) : compositorTextures;
         }
