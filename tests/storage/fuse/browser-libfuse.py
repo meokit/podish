@@ -47,8 +47,11 @@ p.add_argument("--image", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
 p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"))
+p.add_argument("--direct", action="store_true", help="Run identical storage stress against backing volume without FUSE")
 p.add_argument("--deadline", type=float, default=60)
 args = p.parse_args()
+if args.direct and args.phase not in (["stress"], ["concurrent"]):
+    p.error("--direct requires exactly --phase stress or --phase concurrent")
 args.out.mkdir(parents=True, exist_ok=False)
 
 class Handler(CoopCoepHandler):
@@ -79,6 +82,26 @@ class Handler(CoopCoepHandler):
 
 results = []
 guest = (HERE / "guest-phase.sh").read_text()
+if args.direct:
+    guest = """set -eu
+mkdir /data/fuse-backing
+phase=$1
+if [ "$phase" = concurrent ]; then
+    children=""
+    for worker in 0 1 2 3; do
+        mkdir "/data/fuse-backing/worker-$worker"
+        /bin/podish-fuse-client "/data/fuse-backing/worker-$worker" stress &
+        children="$children $!"
+    done
+    for child in $children; do wait "$child"; done
+    echo 'FUSE_CLIENT_PASS phase=concurrent'
+else
+    /bin/podish-fuse-client /data/fuse-backing "$phase"
+fi
+sync
+echo 'DIRECT_PHASE_COMPLETE'
+"""
+
 with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(args.wwwroot))) as server:
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -111,8 +134,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=
                 lines = {line.strip() for line in text.splitlines()}
                 row = dict(phase=phase, code=code, error=error, seconds=time.monotonic()-start,
                            passed=code == "0" and not error and f"FUSE_CLIENT_PASS phase={phase}" in lines and
-                                  "FUSE_ACTUAL_MOUNT_OK" in lines and "FUSE_UNMOUNT_OK" in lines and
-                                  "FUSE_PHASE_COMPLETE" in lines and any(line.startswith("LIBFUSE_INIT") for line in lines))
+                                  ("DIRECT_PHASE_COMPLETE" in lines if args.direct else
+                                   "FUSE_ACTUAL_MOUNT_OK" in lines and "FUSE_UNMOUNT_OK" in lines and
+                                   "FUSE_PHASE_COMPLETE" in lines and any(line.startswith("LIBFUSE_INIT") for line in lines)))
                 results.append(row)
                 print(json.dumps(row), flush=True)
                 (args.out / "results.json").write_text(json.dumps(results, indent=2))

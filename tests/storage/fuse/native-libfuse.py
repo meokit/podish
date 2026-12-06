@@ -14,10 +14,33 @@ p.add_argument("--image", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
 p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"))
 p.add_argument("--extra-run-arg", action="append", default=[])
+p.add_argument("--direct", action="store_true", help="Run identical storage stress against backing volume without FUSE")
 p.add_argument("--deadline", type=float, default=50)
 args = p.parse_args()
+if args.direct and args.phase not in (["stress"], ["concurrent"]):
+    p.error("--direct requires exactly --phase stress or --phase concurrent")
 args.out.mkdir(parents=True, exist_ok=False)
 guest = (Path(__file__).parent / "guest-phase.sh").read_text()
+if args.direct:
+    guest = """set -eu
+mkdir /data/fuse-backing
+phase=$1
+if [ "$phase" = concurrent ]; then
+    children=""
+    for worker in 0 1 2 3; do
+        mkdir "/data/fuse-backing/worker-$worker"
+        /bin/podish-fuse-client "/data/fuse-backing/worker-$worker" stress &
+        children="$children $!"
+    done
+    for child in $children; do wait "$child"; done
+    echo 'FUSE_CLIENT_PASS phase=concurrent'
+else
+    /bin/podish-fuse-client /data/fuse-backing "$phase"
+fi
+sync
+echo 'DIRECT_PHASE_COMPLETE'
+"""
+
 results = []
 for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"):
     trial = args.out / phase
@@ -44,8 +67,9 @@ for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "ma
                   user_seconds=after.ru_utime-before.ru_utime,
                   sys_seconds=after.ru_stime-before.ru_stime,
                   passed=code == 0 and f"FUSE_CLIENT_PASS phase={phase}" in text and
-                         "FUSE_ACTUAL_MOUNT_OK" in text and "FUSE_UNMOUNT_OK" in text and
-                         "LIBFUSE_INIT" in text and "FUSE_PHASE_COMPLETE" in text)
+                         ("DIRECT_PHASE_COMPLETE" in text if args.direct else
+                          "FUSE_ACTUAL_MOUNT_OK" in text and "FUSE_UNMOUNT_OK" in text and
+                          "LIBFUSE_INIT" in text and "FUSE_PHASE_COMPLETE" in text))
     print(json.dumps(result), flush=True)
     results.append(result)
     (args.out / "results.json").write_text(json.dumps(results, indent=2))
