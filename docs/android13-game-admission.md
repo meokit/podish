@@ -1367,3 +1367,33 @@ shader-translation failure. The final source uses the same
 previously verified VBO sampling shader, so the test isolates the
 intended shared-image contract; no claim that the unrelated
 shift translator limitation is fixed.
+
+### Independent Browser WGSL signed shift-count compatibility fix
+
+The separate normal shader failure above is reproducible with
+`tests/android/generated-gles-shift-probe.c`, which exercises a
+standard gl_VertexID full-screen triangle, signed and unsigned
+scalar/vector shifts, scalar-to-vector shift counts, and compound
+assignment (including expression form) with ordinary uniform
+counts. The original real Browser backend
+(`shift-probe-before.log`) rejected WGSL i32/i32 shift and compound
+shift operands and returned zero pixels. GLSL permits signed shift
+counts; WGSL requires unsigned counts of the appropriate shape.
+The fixed ANGLE source patch
+`0016-lower-wgsl-unsigned-shift-counts.patch` normalizes the RHS
+before the existing mixed-type lowering (including unsigned vector
+splat where needed); it preserves the left operand type and
+operation. It is included in the standard WebGPU Wasm build.
+
+Actual independent recompilation of that translator source and
+relink with the pinned ANGLE 3a08fe158c95 object graph (no shared
+source modification) produced Wasm SHA256
+`2cd8aefd2cd5c8afc24d43847d1d1b3ecdc61005a1c4d1be1d540a51d08bcdc1`.
+The same APK-free Bionic probe in the new private publish returned
+SHIFT_PIXEL(37,173,91,255), GL error zero and process exit zero
+(`shift-probe-after.log/png`). Actual GLES2 client arrays and
+readback, GLES3 pack row/skip/fences, Android GLES3 four GPU-only
+window frames, and fenced shared batch regression also passed
+in `browser-shift-source/*.log/png`. This is a genuine independent
+GLSL compatibility repair, not a fix for the below-window
+SurfaceView failure.
