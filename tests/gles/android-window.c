@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <system/window.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(x)                                                                                                       \
@@ -217,10 +218,23 @@ static void sample(GLuint prog, GLuint tex, int red, int bind) {
     glBindBuffer(GL_ARRAY_BUFFER, sample_vbo);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glEnableVertexAttribArray(0);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    // Repeated draws reuse the publication and native texture. No explicit
+    // flush or readback between them: the bridge may coalesce retirement.
+    // The final idle draw sequence also crosses the maximum batch size.
+    struct timespec begin, end;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &begin));
+    for (int i = 0; i < (bind ? 32 : 130); ++i)
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (!bind)
+        usleep(5000); // an idle context must submit by the scheduler deadline
     CHECK(glGetError() == GL_NO_ERROR);
     unsigned char pixel[4] = {0};
     glReadPixels(WIDTH / 2, HEIGHT / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &end));
+    if (bind) {
+        long long ns = (end.tv_sec - begin.tv_sec) * 1000000000ll + end.tv_nsec - begin.tv_nsec;
+        printf("READER_TIMING_NS=%lld\n", ns);
+    }
     CHECK(glGetError() == GL_NO_ERROR && pixel[0] == (red ? 255 : 0) && pixel[1] == 64 && pixel[2] == 128 &&
           pixel[3] == 255);
 }

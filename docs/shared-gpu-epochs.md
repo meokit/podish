@@ -81,6 +81,15 @@ must check `Failed` and revalidate owner/binding after the await, outside
 all display/owner locks. This is distinct from interruptible guest poll
 and timed fence waits, which keep their existing semantics.
 
+A live `ConsumerLease.TryAdmitAgain(ticket)` can admit an additional
+command into the same retained GPU batch without creating an extra
+lease. It atomically verifies the original publication remains current
+and no writer is reserved. Unlike `Fork`, this is new command
+admission, never authority to extend the batch after a write reservation.
+The caller must guarantee all admitted commands are included in the
+same actual retirement boundary and flush an idle batch independently
+of further guest calls.
+
 Signals occur outside the backing monitor. Cancellation and late retirement
 signal only the exact reserved epoch's completion object. An active native
 import still independently pins the allocation; accepted presentation

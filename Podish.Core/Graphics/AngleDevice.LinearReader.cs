@@ -442,7 +442,7 @@ internal sealed unsafe partial class AngleDevice
         var previous = new List<(uint Unit, uint Texture)>();
         var readers = new Dictionary<LinearImage, SharedGpuEpochs.ConsumerLease>();
         var admitted = new HashSet<LinearImage>();
-        bool drawSubmitted = false;
+        bool drawSubmitted = false, reusedAliasReader = false;
         try
         {
             foreach (uint unit in units)
@@ -475,12 +475,24 @@ internal sealed unsafe partial class AngleDevice
                 }
                 if (texture.Image is { } image && admitted.Add(image))
                 {
-                    if (!image.Usable || image.Buffer.Epochs.SnapshotPublished() is not { } ticket ||
-                        !image.Buffer.Epochs.TryRead(ticket, out var reader) || reader == null)
+                    if (!image.Usable || image.Buffer.Epochs.SnapshotPublished() is not { } ticket)
                         return Flag(context, InvalidOperation);
-                    readers.Add(image, reader);
+                    if (!_angle.IsZink && _aliasBatch?.Readers.TryGetValue(image, out var previousReader) == true)
+                    {
+                        // Re-admit the draw atomically, without allocating
+                        // another lease for the same still-open batch.
+                        if (!previousReader.TryAdmitAgain(ticket)) return Flag(context, InvalidOperation);
+                        reusedAliasReader = true;
+                    }
+                    else
+                    {
+                        if (!image.Buffer.Epochs.TryRead(ticket, out var reader) || reader == null)
+                            return Flag(context, InvalidOperation);
+                        readers.Add(image, reader);
+                    }
                     if (_angle.IsZink && image.Publication != ticket)
                     {
+                        var reader = readers[image];
                         bool async = _angle.SupportsAsyncRead;
                         if (!(async ? _angle.SubmitLinearRead(image.Native, texture.Native, image.Buffer) :
                             _angle.RefreshLinearImage(image.Native, texture.Native, image.Buffer)))
@@ -523,27 +535,10 @@ internal sealed unsafe partial class AngleDevice
         }
         finally
         {
-            // Submit at the draw boundary so another guest can reserve the
-            // backing even if this context goes idle without glFlush.
-            // All alias images sampled by this draw share one real fence.
-            if (drawSubmitted && readers.Count > 0)
+            if (drawSubmitted && (readers.Count > 0 || reusedAliasReader))
             {
-                nint nativeFence = _angle.SupportsAsyncRead ? _angle.SubmitFence() : 0;
-                if (nativeFence != 0)
-                {
-                    var batch = readers.ToArray();
-                    var publication = new NativePublication(new GpuSubmissionCompletion(guest.Scheduler),
-                        () => _angle.WaitFence(nativeFence), true, () => { }, _logger,
-                        () => _angle.RetainUnretiredImport(nativeFence),
-                        result =>
-                        {
-                            foreach (var (image, reader) in batch) image.RetireRead(reader, result);
-                        }, poll: _angle.SupportsPollFence ? () => _angle.PollFence(nativeFence) : null);
-                    foreach (var (image, _) in batch) image.TrackRead(publication);
-                    TrackPublication(context, publication);
-                    readers.Clear();
-                    _logger.LogDebug("Host GL submitted asynchronous alias reader retirement");
-                }
+                if (_angle.SupportsAsyncRead)
+                    QueueAliasReaders(context, guest.Scheduler, readers);
                 else if (!_angle.RetireLinearReadBatch())
                 {
                     foreach (var (image, reader) in readers) image.Quarantine(reader);

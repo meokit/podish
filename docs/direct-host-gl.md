@@ -1188,15 +1188,12 @@ publications retire (or reports GL failure).
   removes the continuation without canceling submitted native work.
   No GPU wait holds the display owner lock on the normal async path.
 
-This is safe immediate draw-boundary submission, **not** multi-draw
-coalescing or a unified hardware timeline. The native worker waits
-on actual backend fences; texture destruction/driver teardown may
-still drain in-flight retirement, old native artifacts lacking the
-async entry point retain their synchronous compatibility path, and
-explicit readbacks/other GL synchronization calls can still block.
-A bounded retirement pump and multi-draw coalescing would need their
-own progress and lifetime guarantees; no throughput gain is claimed
-from switching the guest wait alone.
+At Slice 11 this was immediate draw-boundary submission, not
+multi-draw coalescing or a unified hardware timeline. Slice 12 adds
+bounded alias batches and a shared nonblocking native retirement pump.
+Texture destruction/driver teardown may still drain in-flight
+retirement, old native artifacts retain their compatibility path,
+and explicit readbacks/other GL synchronization calls can still block.
 
 ### Verification (Apple M5 Max)
 
@@ -1233,3 +1230,106 @@ Logs: `/tmp/host-gl-final-{angle,zink}-{WRITER,READER}.log`,
 `/tmp/host-gl-finish-browser-window.log`,
 `/tmp/host-gl-finish-wayland-{angle,zink}`,
 `/tmp/host-gl-finish-core-final-retry.log`.
+
+
+## Slice 12: bounded alias batches and shared native retirement pump
+
+**Batching on the existing context.** ANGLE Metal now keeps exactly one
+open alias-reader batch on its current host binding. The batch retains
+each unique image and its exact consumer lease. Each subsequent draw
+must still be admitted against the same published ticket, using
+`ConsumerLease.TryAdmitAgain(ticket)`; this does not allocate another
+lease and cannot admit a late reader across a writer reservation.
+No native texture, GPU device or context is created for batching.
+
+A batch submits one real queue fence at the earliest of:
+
+- 64 accepted draws or 64 distinct retained images;
+- the 1 ms kernel scheduler deadline (scheduler tick resolution, not a
+  hard real-time guarantee);
+- a host binding switch/unbind, EGL operation, explicit GL flush/finish,
+  readback or GL fence/wait operation.
+
+The deadline is necessary even if no further GL calls arrive: a
+Vulkan/GL producer can reserve a backing while the current context is
+idle. The exact previously admitted reader survives until actual
+native retirement, and a new writer never waits for an unsubmitted
+batch indefinitely. Pending texture sibling deletion retains the image
+and its mapped pages through the batch; publication records are
+installed before dropping the open batch's references. Zink continues
+to submit exactly one optimal-texture refresh per new publication;
+it does not retain a backing reader for repeated private-texture draws.
+
+**One native observer, not a blocking wait/task per fence.** The updated
+native artifacts expose `poll_linear` and `poll_fence`:
+
+- Metal checks the retained MTLCommandBuffer status without waiting.
+- Zink polls the actual submitted Gallium/Vulkan timeline fence with
+  timeout zero. Its bridge also retains the actual VkResult from the
+  timeline wait to distinguish a hard native failure from timeout.
+- Both return 1=pending, 0=retired success, -2=proven retired failure,
+  -1=unproven/invalid; only terminal proven retirement consumes the
+  corresponding native token or clears the import's pending state.
+
+`NativeGpuRetirementPump.Shared` uses one active process-wide poll
+worker. It scans every outstanding fence independently, wakes immediately
+on new work, uses a 1 ms wait between pending-fence scans,
+and exits after 25 ms idle. There is no blocking per-fence wait on
+this worker, nor a submission-order completion dependency between
+unrelated fences. Each retirement callback releases its exact reader
+or publishes its write before signaling the virtual fence. Device loss
+or unproven retirement cannot authorize early reuse. The pump bounds
+active observer workers, not the number of GPU commands that a guest
+can submit; a hard in-flight queue quota would be separate asynchronous
+backpressure. Older artifacts lacking the poll entry points retain
+their actual blocking-wait compatibility path. Browser WebGPU already
+uses its existing Promise and kernel timer observation, unchanged.
+
+### Verification and measured reduction (Apple M5 Max)
+
+The same real Bionic 97x63 reader fixture now makes 32 consecutive draws
+per normal sample, plus 130 draws before an idle wait, for 642 draws
+over eight publications and sibling texture lifetimes. It checks
+exact pixels, distinct contexts, deadline progress and the batch
+size cap. The baseline CLI is Slice 11 (`67cd899a`), using the same
+new native driver artifacts but its original wait entry points.
+Three alternating baseline/optimized runs:
+
+| Metric | Slice 11 | Slice 12 |
+| --- | ---: | ---: |
+| Bridge-injected Metal queue fences for 642 alias draws | 642 | 19 |
+| Largest alias batch | 1 draw | 64 draws |
+| 32-draw sample plus diagnostic readback, median of run medians (first sample excluded) | 2.278 ms | 1.018 ms |
+
+This is 97% fewer bridge-injected retirement fences and approximately
+55% lower median elapsed time for this small workload, not a claim about
+all GLES applications. Each run still renders exactly the same pixels;
+Zink performs eight GPU refresh copies for all 642 draws. For
+reproduction, use `tests/gles/run-android-window.sh` with
+`PODISH_TEST_READER=1`. The **test-only** option
+`PODISH_TEST_READER_BASELINE=1` accepts the Slice 11 ANGLE CLI and
+asserts its per-draw fence count. The fixture emits `READER_TIMING_NS`;
+exclude the first sample of each run for pipeline warmup. It does not
+change production behavior.
+
+- Pump unit tests: one still-pending fence does not block 256
+  independent completions; one worker, exact retirement callbacks,
+  poll/callback failure isolation. Shared epoch test ensures repeated
+  admission cannot cross a writer reservation or use a stale ticket.
+- Native ANGLE and Zink real Bionic FBO fixture: three publications,
+  exact pixels, SIGUSR1 and separate guest-context glFinish progress.
+- Both stock Android SurfaceFlinger/RenderEngine/HWC scenarios,
+  actual GPU producer/reader/FBO presentation and screenshot passed.
+- i386 direct Wayland resize and epoch wait/cancel; stock Weston
+  1367/1354 transfers and matching GPU compositions in the short run
+  (prior smoke 1153/1161). Not a controlled general frame-rate benchmark.
+- Native dual Core 2523 passed, 1 preexisting skip; Wayland 49 passed.
+  Native host artifacts rebuilt; Wasm publish and real Chrome GLES3
+  glFinish/queue/canvas fence and dynamic split EGL four-frame smoke
+  passed, with expected screenshot pixels.
+
+Logs: `/tmp/host-gl-batch-{baseline,optimized}-{1,2,3}.stdout`,
+`/tmp/host-gl-batch-final-{angle,zink}-{READER,WRITER}.log`,
+`/tmp/host-gl-batch-final-sf-{angle,zink}-dir`,
+`/tmp/host-gl-pump-wayland-{angle,zink}`,
+`/tmp/host-gl-batch-core.log`, `/tmp/host-gl-batch-browser.log`.

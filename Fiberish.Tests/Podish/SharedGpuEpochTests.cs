@@ -7,6 +7,35 @@ namespace Fiberish.Tests.Podish;
 public sealed class SharedGpuEpochTests
 {
     [Fact]
+    public void RepeatedReadBatchAdmissionCannotExtendAcrossWriterReservation()
+    {
+        using var scheduler = new KernelScheduler();
+        var backing = new SharedGpuEpochs();
+        using (var first = backing.ReserveWrite(scheduler)!)
+        {
+            Assert.True(first.TryBegin());
+            first.Publish();
+        }
+        ulong ticket = backing.SnapshotPublished()!.Value;
+        Assert.True(backing.TryRead(ticket, out var reader));
+        Assert.True(reader!.TryAdmitAgain(ticket));
+        Assert.False(reader.TryAdmitAgain(ticket + 1));
+        using (var writer = backing.ReserveWrite(scheduler)!)
+        {
+            Assert.False(reader.TryAdmitAgain(ticket));
+            Assert.False(writer.Ready.Signaled);
+            writer.Dispose();
+        }
+        Assert.True(reader.TryAdmitAgain(ticket));
+        reader.Release();
+        Assert.False(reader.TryAdmitAgain(ticket));
+        using var next = backing.ReserveWrite(scheduler)!;
+        Assert.True(next.Ready.Signaled);
+        Assert.True(next.TryBegin());
+        next.Publish();
+    }
+
+    [Fact]
     public void PublicationRejectsUninitializedActiveAndStaleReads()
     {
         using var scheduler = new KernelScheduler();

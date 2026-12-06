@@ -200,11 +200,19 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                 session.Owner ??= task.Process;
                 if (!ReferenceEquals(session.Owner, task.Process)) return -(int)Errno.EPERM;
                 bool stringAddress = extended && op is GeneratedGlesAbi.StringAddress or GeneratedGlesAbi.StringIndexAddress;
-                if (stringAddress || op >= GlFirst && op - GlFirst < GlNames.Length)
+                bool glCall = stringAddress || op >= GlFirst && op - GlFirst < GlNames.Length;
+                // EGL presentation, image lifetime and queue fence operations
+                // may consume or publish the backing on the current binding.
+                if (!glCall) FlushAliasBatch("egl");
+                if (glCall)
                 {
                     if (!session.Bindings.TryGetValue(task, out var current) || !Bind(session, current))
                         return -(int)Errno.ENXIO;
                     var context = session.Contexts[current.Context];
+                    // Explicit synchronization must cover all accepted reads.
+                    // 156=glReadPixels, 276=glFenceSync, 280=glWaitSync.
+                    if (op is GlFinish or GlFlush or 156 or 276 or GlClientWaitSync or 280)
+                        FlushAliasBatch("sync");
                     try
                     {
                         if (stringAddress)
@@ -537,6 +545,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     {
         if (_hostSession == session && _hostBinding == binding) return true;
         if (binding.Context == 0) return Unbind();
+        FlushAliasBatch("binding");
         var draw = binding.Draw == 0 ? 0 : session.Surfaces[binding.Draw].Handle;
         var read = binding.Read == 0 ? 0 : session.Surfaces[binding.Read].Handle;
         if (_angle.MakeCurrent(_angle.Display, draw, read, session.Contexts[binding.Context].Handle) == 0)
@@ -549,6 +558,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private bool Unbind()
     {
         if (_hostSession == null) return true;
+        FlushAliasBatch("unbind");
         if (_angle.MakeCurrent(_angle.Display, 0, 0, 0) == 0) return false;
         _hostSession = null;
         _hostBinding = default;

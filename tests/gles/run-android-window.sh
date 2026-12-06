@@ -43,9 +43,15 @@ expected=ANGLE
 "${DOTNET:-dotnet}" "$cli" run --rm --network private --gles --wayland-server --wayland-desktop-size 160x160 \
     --compositor "$compositor" --log-level debug --log-file "$log" --rootfs "$root" \
     -e LD_LIBRARY_PATH=/vendor/lib64/egl -e PODISH_EXPECT_RENDERER="$expected" -e PODISH_EXPECT_RGBA=1 "${extra[@]}" -- /probe
-python3 - "$log" "${PODISH_TEST_READER:-0}" "${PODISH_HOST_GL_BACKEND:-angle}" "${PODISH_TEST_WRITER:-0}" <<'PY'
+python3 - "$log" "${PODISH_TEST_READER:-0}" "${PODISH_HOST_GL_BACKEND:-angle}" "${PODISH_TEST_WRITER:-0}" "${PODISH_TEST_READER_BASELINE:-0}" <<'PY'
 import re, sys
 log = open(sys.argv[1]).read()
+baseline = sys.argv[5] == "1"
+if baseline:
+    # Test-only performance comparison against the pre-batching CLI.
+    assert sys.argv[2:5] == ["1", "angle", "0"]
+else:
+    assert "Host GL retirement observer: shared nonblocking poll pump" in log
 if sys.argv[4] == "1":
     assert log.count("Host GL writable EGLImage GPU publication 97x63") == 3
     assert log.count("Host GL submitted asynchronous EGLImage GPU publication 97x63") == 3
@@ -70,7 +76,15 @@ if sys.argv[2] == "1":
     copies = log.count("Host Zink refreshed shared GPU reader publication")
     assert copies == (8 if sys.argv[3] == "zink" else 0), copies
     assert log.count("Host Zink submitted asynchronous shared GPU reader refresh") == copies
-    if sys.argv[3] == "angle":
-        assert log.count("Host GL submitted asynchronous alias reader retirement") >= 16
+    if sys.argv[3] == "angle" and baseline:
+        assert log.count("Host GL submitted asynchronous alias reader retirement") == 16 * 32 + 130
+        print("PASS: baseline per-draw retirement")
+    elif sys.argv[3] == "angle":
+        batches = [int(n) for n in re.findall(r"Host GL submitted asynchronous alias reader retirement draws=(\d+)", log)]
+        assert sum(batches) == 16 * 32 + 130, batches
+        assert max(batches) > 1 and max(batches) <= 64, batches
+        assert len(batches) < sum(batches), batches
+        assert re.search(r"alias reader retirement .*boundary=deadline", log)
+        print(f"PASS: {sum(batches)} alias draws retired by {len(batches)} actual queue fences; largest batch {max(batches)}")
 print("PASS: compositor GPU consumption, matching cached import retirement and no shm relay")
 PY

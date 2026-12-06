@@ -56,6 +56,15 @@ internal sealed class SharedGpuEpochs
     {
         private bool _disposed;
 
+        // Admit an additional GPU command to the same still-retained reader
+        // batch. This changes no ownership count, but must exclude a new
+        // writer reservation exactly as TryRead would.
+        internal bool TryAdmitAgain(ulong ticket)
+        {
+            lock (owner._gate)
+                return !_disposed && owner._writer == null && ticket != 0 && ticket == owner._published;
+        }
+
         // Transfer an already accepted read to another independent holder
         // (queued frame, imported texture). This is not a late new read.
         internal ConsumerLease Fork()
