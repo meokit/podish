@@ -366,8 +366,9 @@ def vulkan_argument_locations(name):
 
 
 def vulkan_frame_words(argc):
-    assert 0 <= argc <= 12
-    return VULKAN_FRAME_WORDS if argc <= 6 else VULKAN_EXTENDED_FRAME_WORDS if argc <= 10 else VULKAN_LONG_FRAME_WORDS
+    # Frame keeps the descriptor at word 7; longer frames append arguments.
+    assert 0 <= argc <= 60
+    return VULKAN_FRAME_WORDS if argc <= 6 else VULKAN_EXTENDED_FRAME_WORDS if argc <= 10 else max(VULKAN_LONG_FRAME_WORDS, (argc + 3) & ~1)
 
 
 def vulkan_entry(policy):
@@ -387,6 +388,29 @@ VULKAN_ANDROID = tuple(map(vulkan_entry, (
     ("vkQueueSignalReleaseImageANDROID", 140, "borrow", "device"),
 )))
 VULKAN_HAL = VULKAN + VULKAN_ANDROID
+
+
+# The new ABI is opt-in until the lightweight host dispatcher replaces the
+# legacy DirectVulkanDevice. Preserve existing wire IDs, assign new IDs away
+# from the HAL control operation range; distinct alias IDs preserve resolver
+# spelling/extension gating.
+def full_vulkan_entries():
+    core = {name for v in VULKAN_INVENTORY["core"].values() for name in v["commands"]}
+    extension = {name for ext in VULKAN_INVENTORY["extensions"].values()
+                 if not ext["private"] for name in ext["commands"]}
+    existing = {e[0]: e for e in VULKAN}
+    entries = list(VULKAN)
+    for name in sorted((core | extension) - existing.keys() - {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}):
+        typ = VULKAN_REGISTRY[name][1][0][1]
+        scope = "instance" if typ in ("VkInstance", "VkPhysicalDevice") else "device" if typ in (
+            "VkDevice", "VkQueue", "VkCommandBuffer") else "global"
+        entries.append(vulkan_entry((name, 0x200 + len(entries) - len(VULKAN),
+                                     "temporary" if scope == "global" else "borrow", scope)))
+    return tuple(entries)
+
+
+VULKAN_FULL = full_vulkan_entries()
+VULKAN_FULL_HAL = VULKAN_FULL + VULKAN_ANDROID
 
 
 def vulkan_dispatch_kind(entry):
