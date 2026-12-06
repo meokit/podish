@@ -127,6 +127,10 @@ F/libc: Fatal signal 11 (SIGSEGV), fault addr 0x20 in tid 10 (hwuiTask), pid 9 (
             (root/"boot.log").write_text("")
             self.assertIsNone(host_runtime_failure(root,{"process_exit_before_cleanup":-15},START))
             self.assertEqual(host_runtime_failure(root,{"process_exit_before_cleanup":-11},START)["signal"],11)
+            (root/"boot.log").write_text(".NET Crash Report v1.0.0\nBuild: test\nsignal 11 (SIGSEGV)\n\n--- thread 0x1 (crashed) ---\n  #00 [0] Test.Main + 0x0 (token=0x1)\n")
+            report=host_runtime_failure(root,{"process_exit_before_cleanup":-11},START)
+            self.assertEqual(report["managed_reports"],["boot.log"])
+            self.assertEqual(report["managed_top_frame"],"Test.Main")
     def test_guest_fatal_trap_and_unexplained_kill_are_distinct(self):
         guest=f"I/ActivityManager: Start proc 1209:{PKG}/u0a77 for next-top-activity\n"
         trap="F/libc( 1209): Fatal signal 5 (SIGTRAP), code 1 (TRAP_BRKPT), fault addr 0x1234 in tid 1209 (hwuiTask1), pid 1209 (hwuiTask1)"

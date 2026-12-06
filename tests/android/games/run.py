@@ -207,12 +207,21 @@ def host_runtime_failure(out, cfg, log):
     code = cfg.get("process_exit_before_cleanup")
     if code is None or code == 0 or "GAME_ADMISSION DONE" in log:
         return None
-    match = re.search(r"\[CRASH\] Signal (\d+) caught", read(out / "boot.log"))
-    reports = list(out.glob("host-crash*.crashreport.json"))
+    boot_log = read(out / "boot.log")
+    match = re.search(r"\[CRASH\] Signal (\d+) caught", boot_log)
+    reports = sorted(p.name for p in out.glob("host-crash*.crashreport.json"))
+    # .NET 12 in-process crash-report mode on macOS prints named managed
+    # frames to stderr; no createdump JSON is necessarily produced.
+    managed = re.search(r"\.NET Crash Report v[^\n]+\n.*?^signal (\d+) \([^\n]+\)\n.*?^--- thread [^\n]+ \(crashed\) ---\n",
+                        boot_log, re.MULTILINE | re.DOTALL)
+    if managed:
+        reports.append("boot.log")
+    frame = re.match(r"\s+#00 \[\d+\] (.+?) \+", boot_log[managed.end():]) if managed else None
     fatal_signals = (signal.SIGILL, signal.SIGABRT, signal.SIGBUS, signal.SIGFPE, signal.SIGSEGV)
     if match or -code in fatal_signals or reports:
-        return {"exit_code": code, "signal": int(match[1]) if match else -code if code < 0 else None,
-                "log": "boot.log", "managed_reports": [p.name for p in reports]}
+        return {"exit_code": code, "signal": int(match[1]) if match else int(managed[1]) if managed else -code if -code in fatal_signals else None,
+                "log": "boot.log", "managed_reports": reports,
+                "managed_top_frame": frame[1] if frame else None}
     return None
 
 
