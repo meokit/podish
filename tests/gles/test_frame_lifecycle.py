@@ -12,6 +12,47 @@ browser_spec.loader.exec_module(browser_module)
 
 
 class FrameLifecycleParser(TestCase):
+    def test_native_requires_systemui_health(self):
+        runner = "\n".join(f"FRAME_TRIAL SYSTEMUI_PID {stage} 390\n"
+                           f"FRAME_TRIAL LOGCAT_STATE {stage} running"
+                           for stage in module.HEALTH_CHECKPOINTS)
+        start = ("I/am_proc_start(  202): [0,390,10061,com.android.systemui,"
+                 "service,{com.android.systemui/com.android.systemui.SystemUIService}]")
+        self.assertEqual(module.systemui_health(runner, start)["status"], "PASS")
+        for failure in (
+            "I/am_anr  (  202): [0,390,com.android.systemui,818462221,executing service]",
+            "I/am_kill (  202): [0,390,com.android.systemui,-800,user request after error]",
+            "I/am_proc_died(  202): [0,390,com.android.systemui,-800,0]",
+            "I/am_crash(  202): [390,0,com.android.systemui,818462221,error]",
+            "D/ConnectivityService(  202): binderDied(uid/pid:10061/390, RequestorPkg: com.android.systemui)",
+            "W/KeyguardServiceWrapper(  202): android.os.DeadObjectException",
+            "E/TaskOrganizerController(  202): at com.android.server.policy.keyguard.KeyguardServiceDelegate$1.lambda$onServiceDisconnected$0(KeyguardServiceDelegate.java:218)",
+        ):
+            report = module.systemui_health(runner, start+"\n"+failure)
+            self.assertEqual(report["status"], "FAIL_OR_UNESTABLISHED")
+            self.assertEqual(report["failure_events"], [failure])
+        for incomplete_runner, incomplete_log in (
+            (runner.replace("final 390", "final 405"), start),
+            (runner.replace("final 390", "final 390 405"), start),
+            (runner.replace("final 390", "final "), start),
+            (runner.replace("final running", "final stopped"), start),
+            (runner, ""),
+            (runner, start+"\n"+start.replace(",390,", ",405,")),
+        ):
+            self.assertEqual(module.systemui_health(incomplete_runner, incomplete_log)["status"],
+                             "FAIL_OR_UNESTABLISHED")
+
+    def test_native_script_health_checkpoints_are_read_only(self):
+        script = module.native_guest()
+        self.assertIn("systemui_pid boot", script)
+        self.assertIn('systemui_pid "$stage"', script)
+        self.assertIn("systemui_pid final", script)
+        self.assertIn("ps -A -o PID,NAME", script)
+        self.assertIn("dumpsys activity processes", script)
+        self.assertIn("/\\*(APP|PERS)\\*/", script)
+        self.assertIn("collect_anr; emit", script)
+        self.assertNotIn("systemui_pid", browser_module.browser_guest())
+
     def test_only_verified_consecutive_readbacks(self):
         lines = []
         ns=0

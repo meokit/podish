@@ -56,6 +56,8 @@
 
 P01–P03 是当前共同门禁。P04 可并行做正常镜像／制品复验；S02/S03 应由 storage 专项协调；G11 可与普通 GPU 功能回归独立推进。其余游戏特定项等共同平台稳定以后按真实依赖顺序推进，避免同一旧 fixture 反复启动没有新信息的游戏。
 
+P02 专项证据与源码制品部署门禁见 [Native SystemUI lifecycle](android13-native-systemui-lifecycle.md)。该调查记录实际 ANR、框架 SIGKILL 和 LMKD 等待持锁证据；在可信源码构建的 framework 实测通过前，P02 仍保持开放。
+
 ## 4. 游戏矩阵（本轮末尾实际已知状态，不作新测试推断）
 
 | 游戏 | Native ANGLE | Native Zink | Browser GLES | Native direct Vulkan |

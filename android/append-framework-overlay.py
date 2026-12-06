@@ -9,14 +9,20 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-def append_overlay(base: Path, overlay: Path, output: Path):
+def append_overlay(base: Path, overlay: Path, output: Path, *,
+                   allow_legacy_native_import=False):
     base = base.resolve(strict=True)
     overlay = overlay.resolve(strict=True)
     output = output.resolve()
     if output.exists() or output.is_relative_to(base.parent):
         raise ValueError("Choose a new store directory outside the existing image store")
     metadata = json.loads(base.read_text())
-    if metadata.get("Architecture") not in ("arm64", "aarch64"):
+    # The legacy Native stock tar import records no Architecture field.
+    # Only the Native runner, which selects that known ARM64 fixture,
+    # may opt into this exception. Do not infer or rewrite image metadata.
+    legacy = (allow_legacy_native_import and metadata.get("Architecture") is None
+              and metadata.get("ImageReference") == "localhost/podish-redroid13:stock")
+    if metadata.get("Architecture") not in ("arm64", "aarch64") and not legacy:
         raise ValueError("Expected an ARM64 base image")
     if not metadata.get("Layers"):
         raise ValueError("No base layers")
