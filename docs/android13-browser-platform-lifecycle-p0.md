@@ -251,8 +251,9 @@ also found no usable pinned build tree on its small ARM64 Linux
 host. Do not replace a verified framework with ad-hoc ODEX edits,
 a fake reserved socket/LMKD response or a test timeout change.
 
-The next supported path is to use a suitable already-synced
-Linux x86-64 build host with the pinned AOSP/ReDroid revisions,
+The next supported path, once a suitable authorized local
+Linux x86-64 build environment with the pinned AOSP/ReDroid revisions
+is available, is to
 apply the repository patch series (including the eager-preload
 change), build an actual services overlay and validate stock
 bootclasspath compatibility:
@@ -268,6 +269,9 @@ python3 android/append-framework-overlay.py \
   /path/to/verified/framework-overlay.tar /new/external/lmkd-image
 ```
 
+This is a prospective command sequence, not an executed build.
+The architecture decision below forbids LMKD enablement and remote
+build/provisioning for the current follow-up.
 See [build requirements and instructions](../android/README.md#smaller-framework-only-diagnostic-build);
 record source and artifact hashes and use a fresh guest. If the
 module-only overlay is incompatible, build the full pinned system
@@ -420,3 +424,124 @@ blocked independently of the KeyChain crash. Until the framework
 and Launcher lifecycle gates are actually addressed and re-tested,
 there is no basis to update the complete gameplay or FPS matrix.
 All raw run artifacts, images and APKs remain external.
+
+## LMKD architecture and fixture audit
+
+The subsequent product architecture decision is explicit: **do not run
+LMKD in Podish Android**. No daemon enablement, unsupported kernel
+pressure/OOM dependency implementation to accommodate it, reserved
+socket/response/statistics emulation, ODEX edits, or remote build/
+provisioning is authorized for this follow-up. This decision does not
+change the completed run results above.
+
+A read-only audit of the actual eager-Zygote image
+`/private/tmp/podish-p0-browser.XUbkZu/eager-zygote/image/image.json`
+resolves these effective files from the last matching indexed layer:
+
+| File | Effective layer | Size |
+| --- | --- | --- |
+| /system/etc/init/lmkd.rc | `0d25b9c755baf28145a243be280f28c8527c45b7bdd8b0fba4af33d4d8834336` | 1979 |
+| /system/etc/init/hw/init.rc | `ae808b9da937b62a374e56260d13ac7de206b8d3d3d58e05a83f06b9115fc734` | 57202 |
+| /system/bin/init | `0d25b9c755baf28145a243be280f28c8527c45b7bdd8b0fba4af33d4d8834336` | 2085760 |
+| /system/bin/lmkd | `ea535815ad56e91ee068cebedbeb1d9c5b2d8df5e831f05229083190e717d9da` | 71040 |
+| /system/framework/services.jar | `ea535815ad56e91ee068cebedbeb1d9c5b2d8df5e831f05229083190e717d9da` | 17695348 |
+| /system/framework/oat/arm64/services.odex | `0d25b9c755baf28145a243be280f28c8527c45b7bdd8b0fba4af33d4d8834336` | 48140392 |
+
+The effective lmkd.rc's service stanza is exactly:
+
+```text
+service lmkd /system/bin/lmkd
+    class core
+    disabled
+    user lmkd
+    group lmkd system readproc
+    critical
+    socket lmkd seqpacket+passcred 0660 system system
+    task_profiles ServiceCapacityLow
+```
+
+Effective init.rc lines 455–460 retain a stock comment about starting
+lmkd and legacy kernel parameter writes/ownership changes, but contain
+no `start lmkd` command. The effective init configuration does **not**
+launch the daemon via its core class. The executable and some stock
+configuration remain present; in particular, lmkd.rc still contains
+the reinitialization action:
+
+```text
+on property:lmkd.reinit=1
+    exec_background /system/bin/lmkd --reinit
+
+on property:sys.boot_completed=1 && property:lmkd.reinit=0
+    setprop lmkd.reinit 1
+```
+
+It also retains the stock `persist.device_config.lmkd_native.*`
+property triggers. These are residual configuration, not observed
+daemon starts. A read-only extraction of the effective init
+executable (SHA-256
+`f0e869be6dd3fdee9dea1c6fd784c8a5ed9dee79ff4b325095b868d3fb3be060`)
+has no literal diagnostic `lmkd is disabled in the Podish guest`,
+nor `ro.boot.podish` or `/system/bin/lmkd` strings. Thus the
+effective legacy binary cannot be credited as a verified deployment
+of the current source init guard. The historical services.odex
+came from a compatibility layer, not a trusted new source build.
+
+Across the three retained `guest-markers.log` files, none contains
+init starting the LMKD service, running LMKD reinit, or reporting a
+successful LMKD connection. The only matching init LMKD startup-related
+line is parsing lmkd.rc (line 92 in each). SystemServer repeatedly
+requests the absent LMKD service:
+
+| Trial | Failed connection messages | Slow OOM adjustment warnings |
+| --- | ---: | ---: |
+| lifecycle | 23083 | 118 |
+| shattered | 16541 | 100 |
+| unciv | 19365 | 109 |
+
+These are exact counts of log lines starting with the ActivityManager
+failed-connection and `SLOW OOM ADJ` messages, not independent LMKD
+calls or proof of exclusive wall time. For P03, the 52 warnings
+during the HOME gate remain the specific measured candidate delay
+reported above. No evidence links the retained reinit actions to
+the P03 timeout. The actual boot profile's
+`Podish.Core/AndroidDeviceConfig.cs:101` supplies
+`androidboot.podish=1`, but none of the retained runs independently
+reads out `ro.boot.podish` or `init.svc.lmkd`. Do not claim an
+actual guest property readback from the configuration alone.
+
+The smallest trustworthy source deployment follows the existing two
+patches:
+
+- `system/core/0006-skip-lmkd-on-podish.patch` changes init's
+  `Service::Start` to reject the LMKD executable under the Podish
+  property and skips LMKD registration/unregistration for Podish
+  services. On Android 13 r83,
+  [init/builtins.cpp](https://android.googlesource.com/platform/system/core/+/refs/tags/android-13.0.0_r83/init/builtins.cpp)
+  routes `exec_background` through temporary service `Start()`,
+  so the guard also covers the stock reinit action.
+  [init/Android.bp](https://android.googlesource.com/platform/system/core/+/refs/tags/android-13.0.0_r83/init/Android.bp)
+  builds `init_second_stage` with the installed stem `init`.
+  A verified build must produce `/system/bin/init` and retain
+  compatible linked dependencies.
+- `frameworks/base/0003-skip-unavailable-lmkd-on-podish.patch`
+  changes ProcessList's reconnect and write paths. Build `services`
+  with dexpreopt disabled; package the actual executable-dex
+  `/system/framework/services.jar`, removing old dependent
+  services.art, ODEX, VDEX and profile artifacts via the existing
+  overlay helper. The source patch's failure return is intentional,
+  not fake LMKD success.
+
+The existing fixture is an adequate disabled-startup control for
+a future framework-only P03 experiment; the actual missing
+`services` build cannot be supplied by another init rc change.
+A formally released source-built rootfs must demonstrate both
+patched binaries. If a legacy stock-derived migration is used in
+future, residual reinit triggers must be audited explicitly; do not
+enable the daemon to test them. The next source-build gate needs a
+suitable local pinned AOSP/Soong build environment, which remains
+unavailable. Record exact module hashes and compatible dependencies,
+fresh guest property reads, actual daemon/process/socket absence,
+init logs, absent connection retry storm and repeated slow OOM wait,
+plus the original complete P03 lifecycle result before
+claiming closure. No build or further runtime trial was performed
+in this read-only architecture audit.
