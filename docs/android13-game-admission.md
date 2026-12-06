@@ -1397,3 +1397,26 @@ window frames, and fenced shared batch regression also passed
 in `browser-shift-source/*.log/png`. This is a genuine independent
 GLSL compatibility repair, not a fix for the below-window
 SurfaceView failure.
+
+### Bounded uninstrumented GL state trace
+
+The optional `--trace-gl-state` (synthetic Canvas CLEAR/SRC control,
+no Inspector) records at most 6000 selected ordinary GL calls on
+full-window buffers after a test view allocation, without guest
+pointer/payload logging. Actual `browser-surface-order-gl-state/`
+using the shift-fixed publish produced 583 trace events, correct
+both producer colors and actual Button input, with the default
+view and CLEAR rectangle still failing. In the actual app HWUI
+context 7, early buffers 44 and 48 use program 13,
+`glBlendFunc(0,0)`, float2 + normalized RGBA8 stride 12 and
+`glDrawArrays(GL_TRIANGLE_STRIP,287,4)` for the explicit CLEAR.
+The corresponding early (non-tagged) source sample 48 has both
+explicit rectangles transparent. The later actual tagged parent
+candidate 49 uses the same program and zero blend but issues
+`glDrawElements(GL_TRIANGLES,12,GL_UNSIGNED_SHORT)` for the
+two CLEAR rectangles (trace n124–176 and repeat n298 onward).
+The actual tagged samples remain opaque at the default view and
+explicit CLEAR, whereas transparent SRC still works. This is a
+specific normal indexed-versus-nonindexed HWUI batch difference;
+it is not proof of an underlying indexed draw bug until a separate
+controlled normal test confirms it.

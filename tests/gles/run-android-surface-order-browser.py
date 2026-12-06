@@ -187,6 +187,37 @@ def instrument(root,cfg):
             "const points = [[16,160],[16,159],[167,192],[167,127],[368,192],[368,127]];",
             "const points = [[16,160],[16,159],[167,192],[167,127],[368,192],[368,127],"
             "[27,224],[27,95],[513,224],[513,95]];")
+    if cfg.get("trace_gl_state"):
+        # Record only selected ordinary GL state/operation arguments on
+        # synthetic-size full-window surfaces. Never log pointer payloads.
+        marker="    const probeImages = new Set();"
+        source=source.replace(marker,marker+"""
+    let probeViewAllocated=false, probeStateCount=0;
+    const probeStateArgs={
+        glEnable:[0], glDisable:[0], glBlendFunc:[0,1],
+        glBlendFuncSeparate:[0,1,2,3], glBlendEquation:[0], glBlendEquationSeparate:[0,1],
+        glColorMask:[0,1,2,3], glClear:[0], glClearColor:[0,1,2,3],
+        glScissor:[0,1,2,3], glViewport:[0,1,2,3], glBindFramebuffer:[0,1],
+        glUseProgram:[0], glDrawArrays:[0,1,2], glDrawElements:[0,1,2],
+        glDrawArraysInstanced:[0,1,2,3], glDrawElementsInstanced:[0,1,2,4],
+        glBindBuffer:[0,1], glBufferData:[0,1,3], glBufferSubData:[0,1,2],
+        glMapBufferRange:[0,1,2,3], glFlushMappedBufferRange:[0,1,2],
+        glUnmapBuffer:[0], glVertexAttribPointer:[0,1,2,3,4],
+        glEnableVertexAttribArray:[0], glDisableVertexAttribArray:[0],
+        glFlush:[], glFinish:[], glInvalidateFramebuffer:[0,1]
+    };
+    function traceProbeState(op,current,draw,args) {
+        const b=buffers.get(draw);
+        if (!probeViewAllocated || !b || b.width!==540 || b.height!==320 || probeStateCount>=6000)
+            return;
+        const name=commands[op]?.[0], fields=probeStateArgs[name];
+        if (!fields) return;
+        const values=name==="glClearColor" ? new Float32Array(args.buffer,args.byteOffset,args.length) : args;
+        console.info(`PROBE_GL_STATE n=${++probeStateCount} ctx=${current} draw=${draw} name=${name} args=${JSON.stringify(fields.map(i=>values[i]))}`);
+    }""")
+        source=source.replace("if (probeBuffer(id)) console.info(","if (probeBuffer(id)) probeViewAllocated=true;\n            if (probeBuffer(id)) console.info(")
+        source=source.replace("        async gles(op, current, draw, read, args, payload) {",
+                              "        async gles(op, current, draw, read, args, payload) {\n            traceProbeState(op,current,draw,args);")
     path.write_text(source)
     cfg["test_layer_trace_sha256"]=digest(path)
 
@@ -229,12 +260,16 @@ def main():
                    help="Opt in to pinned local Inspector, synthetic diagnostic only")
     p.add_argument("--inspector-rearm",action="store_true",
                    help="Bounded public capture pairs around normal GPU operations")
+    p.add_argument("--trace-gl-state",action="store_true",
+                   help="Bounded ordinary GL state trace, separate from Inspector")
     a=p.parse_args()
     if a.canvas_clear_control and not a.sample_layer_colors: p.error("--canvas-clear-control requires --sample-layer-colors")
     if a.inspector_bundle and not a.canvas_clear_control:
         p.error("--inspector-bundle requires --sample-layer-colors --canvas-clear-control")
     if a.inspector_rearm and not a.inspector_bundle:
         p.error("--inspector-rearm requires --inspector-bundle")
+    if a.trace_gl_state and (not a.canvas_clear_control or a.inspector_bundle):
+        p.error("--trace-gl-state requires synthetic Canvas control and no Inspector")
     if a.out.is_relative_to(HERE.parents[1]): p.error("Use an external artifact directory")
     a.out.mkdir(parents=True)
     a.apk=build_probe(a.out,a.sdk,PKG,ACT,HERE/"AndroidSurfaceOrderProbe.java","surface-order.apk",landscape=True)
@@ -261,6 +296,7 @@ def main():
     cfg={"backend":"browser-angle","apk_sha256":digest(a.apk),"diagnostic_only":True}
     cfg["sample_layer_colors"]=a.sample_layer_colors
     cfg["canvas_clear_control"]=a.canvas_clear_control
+    cfg["trace_gl_state"]=a.trace_gl_state
     guest=GUEST if not a.sample_layer_colors else GUEST.replace(
         '-n "$PACKAGE/.AndroidSurfaceOrderProbe"',
         '-n "$PACKAGE/.AndroidSurfaceOrderProbe" --ez tag_background true')
