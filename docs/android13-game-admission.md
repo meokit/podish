@@ -1270,3 +1270,30 @@ whole-canvas presents or a 10-second deadline, and cap individual
 resource captures and the total output. Save the separate actual
 screenshots and raw metadata; do not turn on Inspector for game
 benchmarks. The receiver is opt-in only; no remote upload.
+
+The first full capture `browser-surface-order-inspector/target.wgpuc`
+was saved successfully (2,397,320 bytes), and both real GPU
+producers, the actual canvas input, and the same CLEAR/SRC split
+were observed. The actual capture contained only 17 recorded
+commands and one earlier canvas render pass, not the desired HWUI
+render pass. Inspector's pinned `src/webgpu_inspector.js` implements
+an automatic inferred frame-end after a queue submit in a
+message-driven worker, which can stop a single Local Capture pair
+before the intended series of guest messages completes. It also
+records 810 garbage-collection lifetime advisories (777 buffers,
+33 textures) accumulated since initialization; these are not
+evidence of actual WebGPU shader validation failures in the target
+pass. This capture is insufficient to identify the CLEAR pipeline.
+
+Offline analysis is available without loading any remote tool:
+```sh
+python3 tests/gles/analyze-webgpu-inspector.py /tmp/run/target.wgpuc \
+  --out /tmp/run/analysis.json
+```
+It resolves actual attachment and sampled texture IDs, draw
+pipeline blend/write mask, viewport/scissor and load/store state,
+and decodes a few known synthetic RGBA points from WGPUCAP v1
+payloads using the documented 8-byte alignment and WebGPU padded
+row pitch. Its real 96×64 smoke analysis separately reads both the
+source texture and canvas colors correctly. Inspector pass-data IDs
+are preserved as supplied, not assumed equal to command indices.
