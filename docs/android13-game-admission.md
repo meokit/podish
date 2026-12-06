@@ -823,3 +823,29 @@ a CSV with desired/actual/ready timestamp columns, and diagnostic-only
 summary. Actual raw output is retained; no counts from refresh or
 desired timestamps are used for gameplay FPS. Independent QA files have
 the PNG hashes and actual observations.
+
+### Native GLES2 text-component regressions
+
+The actual Bionic headless `glyph-alpha` regression exercises ordinary
+GL_ALPHA, GL_LUMINANCE_ALPHA and GL_RGBA texture definition/subimage,
+indexed VBO draw, alpha blending and real readback. Both native ANGLE Metal
+and Zink passed coverage RGB 0,128,255 for all three with GL_NO_ERROR;
+the regular headless/direct-host and ANGLE ES3 checks also passed
+(`glyph-alpha-angle.log`, `glyph-alpha-zink.log`).
+
+Unciv 5.0.5 official source archive SHA-256
+`dcd552d0ce90909378b770da208e0616df881f5c033410d1bea58bc4f8a2feb2`
+([release](https://github.com/yairm210/Unciv/releases/tag/5.0.5))
+uses Android Canvas text into an ARGB bitmap, RGBA byte conversion and
+a mipmapped glyph atlas. A standalone app_process diagnostic was not a
+normal Activity and encountered a guest Typeface initialization assertion;
+that route was stopped without further fault investigation. Instead a
+normal locally generated signed synthetic Activity used public Android
+Bitmap/Canvas and GLES2 APIs. On actual Native Zink it passed
+BOOT_READY/install/start, CPU bitmap 407 covered pixels / 3671 clear
+pixels, big-endian direct ByteBuffer conversion and actual GLES2
+mipmapped texture draw readback of 407 covered pixels. This is a
+component regression, not game text or gameplay PASS. Raw artifacts
+`bitmap-glyph-activity-zink/`, including APK hash, guest logs and
+synthetic test key (external only). The test is reproducible using
+`tests/gles/run-android-bitmap-glyph.py --help`.
