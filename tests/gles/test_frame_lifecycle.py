@@ -33,7 +33,9 @@ class FrameLifecycleParser(TestCase):
 
     def test_browser_uses_real_canvas_touch_and_tagged_stage_logs(self):
         script=browser_module.browser_guest()
-        self.assertNotIn('input tap "$x" "$y"',script)
+        self.assertNotIn('input tap "$x" "$y"',script.split("emit TOUCH_GUEST_CONTROL_BEGIN")[0])
+        self.assertIn('emit TOUCH_CANVAS_UNDELIVERED',script)
+        self.assertIn('emit TOUCH_GUEST_CONTROL_DELIVERED',script)
         self.assertIn('exec >/dev/kmsg',script)
         self.assertIn('APP_LOG_BEGIN',script)
         self.assertIn('emit DONE',script)

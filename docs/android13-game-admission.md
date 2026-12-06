@@ -1052,3 +1052,31 @@ queue fences. Both actual producer/reader colors matched 24,180,72 and
 This component passes; it does not explain the full Android
 SurfaceView layer's black final composition, which needs actual layer/
 input state evidence rather than an arbitrary EGLImage workaround.
+
+The targeted full-framework state trial
+`frame-lifecycle-browser-layer-state/` then captured exact app layer
+and input state. It genuinely completed the synthetic Activity's
+60+1+60 consecutive GPU-readback sequence, normal Home pause/stop,
+foreground/resume and Back/Destroy with guest COMPLETE. The actual
+Browser canvas click was not received; a separately labeled normal
+Android input control at the same still-confirmed current app-view
+target delivered DOWN/UP and produced the touch frame. This is
+successful app-side Android input handling, **not** Browser pointer
+delivery or full acceptance. All actual GL-view canvas checkpoints
+remain black. The display's actual whole-target queue recorded
+474 submissions and 474 completions. App layer history snapshots
+contain 60, 61, and 59 actual-present rows at the three render
+checkpoints; these finite histories are not deduplicated canvas
+frame rates.
+
+Actual SurfaceFlinger state shows the app SurfaceView BLAST active
+257×193 buffer, visible region [141,72,398,265] and CLIENT
+composition. Its parent app window is PREMULTIPLIED, with the
+transparent-region hint covering this same hole and the visible
+nontransparent parent region excluding it. The actual app is the
+focused/touchable InputDispatcher window; the standalone SurfaceView
+has no separate input channel as expected. The normal direct Android
+input succeeds, so do not blame the game's touch handling or blindly
+retap a game screen. Raw SF_STATE and INPUT_STATE lines are in the
+guest markers. The actual final screenshots and QA hashes remain
+independent evidence.

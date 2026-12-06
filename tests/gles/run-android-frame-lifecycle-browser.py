@@ -35,6 +35,12 @@ def browser_guest():
 snapshot() {
     stage="$1"
     dump_app "$stage"
+    # Actual full framework layer details, bounded and limited to the
+    # fresh synthetic package. No untrusted/real-user process data.
+    timeout 15 dumpsys SurfaceFlinger | grep -F -A 12 -B 3 "$PACKAGE" | head -100 |
+        while IFS= read -r line; do emit "SF_STATE $stage $line"; done
+    timeout 10 dumpsys input | grep -Ei 'FocusedApplication|FocusedWindow|TouchStates|podish|frameprobe' |
+        head -80 | while IFS= read -r line; do emit "INPUT_STATE $stage $line"; done
     timeout 8 dumpsys SurfaceFlinger --list |
         grep -F "SurfaceView[$PACKAGE/" | grep -F '(BLAST)' | head -4 |
         while IFS= read -r layer; do
@@ -52,6 +58,38 @@ snapshot() {
 }'''+script[b:]
     script=script.replace('timeout 8 input tap "$x" "$y" || fail TOUCH_COMMAND',
                           '# The Browser host sends one real canvas pointer at this reported current view target.')
+    script=script.replace('wait_marker TOUCH_DOWN && wait_marker TOUCH_UP && wait_marker "PHASE_READY phase=2 frames=1" || fail TOUCH_DELIVERY',
+                          '''# First test the actual Browser pointer. A separately labeled
+# normal Android input control is allowed only if no event reached this
+# same focused synthetic Activity.
+delivered=false
+for tick in $(seq 1 10); do
+    evidence="$(logs)"
+    if printf '%s\\n' "$evidence" | grep -F TOUCH_DOWN >/dev/null &&
+       printf '%s\\n' "$evidence" | grep -F TOUCH_UP >/dev/null; then
+        delivered=true
+        break
+    fi
+    sleep 2
+done
+if $delivered; then
+    emit TOUCH_CANVAS_DELIVERED
+else
+    emit TOUCH_CANVAS_UNDELIVERED
+    timeout 10 dumpsys input | grep -Ei 'FocusedApplication|FocusedWindow|TouchStates|podish|frameprobe' |
+        head -80 | while IFS= read -r line; do emit "INPUT_STATE after_canvas $line"; done
+    # Never send another action if the first pointer partially arrived.
+    printf '%s\\n' "$evidence" | grep -E 'TOUCH_DOWN|TOUCH_UP' && fail PARTIAL_CANVAS_TOUCH
+    focus || fail CONTROL_FOCUS
+    [ "$(wm size)" = 'Physical size: 540x320' ] || fail CONTROL_GEOMETRY
+    latest="$(logs | grep -F TOUCH_TARGET | tail -1)"
+    case "$latest" in "TOUCH_TARGET x=$x y=$y "*) ;; *) fail CONTROL_TARGET_CHANGED ;; esac
+    emit TOUCH_GUEST_CONTROL_BEGIN
+    timeout 8 input tap "$x" "$y" || fail GUEST_TOUCH_COMMAND
+    wait_marker TOUCH_DOWN && wait_marker TOUCH_UP || fail GUEST_TOUCH_DELIVERY
+    emit TOUCH_GUEST_CONTROL_DELIVERED
+fi
+wait_marker "PHASE_READY phase=2 frames=1" || fail TOUCH_FRAME''')
     script=script.replace("logs > /podish-desktop/final-app.log\nemit COMPLETE\necho 0 > /podish-desktop/probe.exit",
                           "dump_app final\nemit COMPLETE\nemit DONE")
     return script
@@ -191,8 +229,11 @@ def main():
     complete="GAME_ADMISSION COMPLETE" in markers and "GAME_ADMISSION DONE" in markers
     producer=all(v["consecutive"] and v["strict_monotonic"] for v in counts.values())
     pixels=all(captures.get(s,{}).get("pixel_qa",{}).get("status")=="PASS" for s in ("phase1","touch","phase3"))
-    status="PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS" if complete and producer and lifecycle and pixels else "BLOCKED_OR_FAILED"
+    canvas_delivered="GAME_ADMISSION TOUCH_CANVAS_DELIVERED" in markers
+    guest_control="GAME_ADMISSION TOUCH_GUEST_CONTROL_DELIVERED" in markers
+    status="PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS" if complete and producer and lifecycle and pixels and canvas_delivered else "BLOCKED_OR_FAILED"
     report={"status":status,"guest_complete":complete,"producer":counts,"lifecycle":lifecycle,"captures":captures,
+            "input":{"canvas_delivered":canvas_delivered,"guest_control_delivered":guest_control},
             "display":{"submitted":len(submits),"completed":len(completes&submits),"scope":"whole-display queue, not distinct app frames"},
             "surface_history":histories,"continuous_presented_frames":"NOT_ESTABLISHED","gameplay":False,"performance":"N/A"}
     write_json(a.out/"config.json",cfg);write_json(a.out/"summary.json",report);print(report)
