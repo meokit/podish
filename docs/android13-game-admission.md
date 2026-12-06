@@ -13,7 +13,8 @@ root for these trials is:
 See [runner instructions](../tests/android/games/README.md) and
 [the versioned APK catalog](../tests/android/games/games.json).
 These are single diagnostic admissions, not performance comparisons.
-There is no gameplay FPS or compatibility PASS.
+There is no gameplay FPS or compatibility PASS. See the
+[current admission matrix](#current-admission-matrix) below for later trials.
 
 ## APK preflight
 
@@ -414,7 +415,7 @@ input. The system modal is normal Android UI; do not label the game
 incompatible or conclude that every other Browser game would
 encounter it.
 
-## Final matrix
+## Initial admission matrix (historical)
 
 APK preflight is distinct from real app admission. The complete
 40-pair structured matrix is in
@@ -864,3 +865,40 @@ confirmed focused game. The real final window is black. There was no
 language request, approval, or tap. This is a safe negative input guard
 result, not proof of input delivery. The earlier partial game screen
 remains a separate actual observation and is not yet reproducible.
+
+## Current admission matrix
+
+All five externally sourced games and both fixed local GLES demos have
+legal pinned API33-compatible ARM64 APK preflight. The table distinguishes
+a verified install from a working game. The original historical result
+matrix above remains intact for its initial revision. The subsequent
+artifact root is `/private/tmp/podish-game-hwui-debug.qswy0C/`.
+
+| Game | Native ANGLE | Native Zink | Browser ANGLE WebGPU |
+|---|---|---|---|
+| SPD 3.3.8 | install + activity + actual GLES2; visual black or system modal | install + activity + actual GLES2; visual black | install; last actual run BLOCKED_AT_LAUNCH after app exited; earlier system modal |
+| Mindustry 160.8 | FAIL_APP_CRASH: exact EGL config not available | FAIL_APP_CRASH: EGL context creation | BLOCKED_AT_LAUNCH: clean process exit |
+| STK 1.5 | real disk storage install + renderer successful; guest SDLTimer SIGILL | NOT_RUN after observed same guest app fault on two other backends | real default capacity install; guest SDLTimer SIGILL |
+| Luanti 5.18.1 | FAIL_APP_CRASH: app external directory null on stock vold fixture | NOT_RUN: same stock image lacks source-built vold storage fix | NOT_RUN: same stock-image storage prerequisite not verified |
+| Godot Squash GLES | actual ES3 renderer and previous inverted game frame; orientation component fixed, later app lifecycle/guest failure before renderer | NOT_SUPPORTED: guest Zink GLES3 unavailable | FAIL_APP_CRASH: guest AudioTrack fatal before renderer |
+| Unciv 5.0.5 | BLOCKED_AT_LAUNCH | actual partial language selector (flags visible, labels missing); retry launch timeout | actual GLES2 renderer and activity; visual black |
+| Godot TPS GLES | actual ES3 renderer and activity, visual grey | NOT_SUPPORTED: guest Zink GLES3 unavailable | BLOCKED_AT_INSTALL: real default quota / insufficient staging storage |
+| GRID Autosport | PENDING_LICENSE | PENDING_LICENSE | PENDING_LICENSE |
+
+Native direct Vulkan remains BLOCKED_AT_HOST_RUNTIME from the prior
+trusted Godot attempt; no further reproduction or diagnostic runs.
+Other Native Vulkan games remain NOT_RUN on that closed path; STK's
+built-in Vulkan code is not runtime verified. Browser direct Vulkan is
+NOT_SUPPORTED, not WebGPU emulation of Vulkan.
+
+**Zero games have established all gameplay gates.** In every case the
+fixed-scene input, consecutive game frame times, pause/resume, save/
+re-entry, exit, sound and comparable 15s warmup + 60s × 3 benchmark
+remain not established; no game FPS is reported. Captured actual game
+content is distinct from image QA success. The normal Android glyph
+and EGL component regressions do not establish a correctly running game.
+
+The next independent cut should establish a true ordinary Activity +
+GLSurfaceView lifecycle and reproducible frame production/retirement/
+presentation and ordinary input before attributing the common remaining
+black-frame observations to a specific graphics or application cause.
