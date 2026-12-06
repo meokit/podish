@@ -28,13 +28,64 @@ python3 "$podish/android/apply-patches.py" "$build_root/source" "$build_root/red
 
 The patch tool verifies the pinned manifest and ReDroid commits, then checks the entire series in temporary Git indexes before changing source files. To apply the series a second time, start from a clean checkout at the pinned revisions.
 
+## LMKD is intentionally disabled in Podish Android
+
+The source-built Podish Android product does **not** run Android's low-memory
+killer daemon (LMKD). Keep the product's existing emulator memory/quota
+behavior; do not enable the stock critical LMKD service, add unsupported
+kernel pressure/OOM-management dependencies merely to run it, or fabricate
+its reserved socket, protocol responses, or kill statistics. The two
+existing source patches implement complementary parts of this contract
+when `ro.boot.podish=1` is inherited from `androidboot.podish=1`:
+
+- [system/core/0006](patches/system/core/0006-skip-lmkd-on-podish.patch)
+  rejects init service starts for the LMKD executable, including the
+  stock rc's init-managed reinitialization command, and omits init's
+  LMKD registration/unregistration in the Podish service lifecycle.
+  The compiled module is `init_second_stage` (installed as
+  `/system/bin/init`; the `init` phony target requires it).
+- [frameworks/base/0003](patches/frameworks/base/0003-skip-unavailable-lmkd-on-podish.patch)
+  makes ProcessList fail unavailable LMKD operations immediately and
+  skip LMKD reconnect processing. The compiled module is `services`
+  (installed as `/system/framework/services.jar`). This is not a
+  synthetic success or an alternative low-memory-killer implementation.
+
+Both patched binaries must be actually built and deployed in the formal
+source-built rootfs. Repository source patches alone do not prove that
+an older stock-derived fixture contains the new code. For example, the
+eager-Zygote P01/P03 fixture has `disabled` on the LMKD init service and
+no explicit `start lmkd` in its effective init.rc, but retains stock rc
+reinit/property triggers. Its three measured Browser runs showed no
+daemon/reinit startup; the effective init executable lacks the source
+guard's diagnostic string. See the
+[read-only fixture audit](../docs/android13-browser-platform-lifecycle-p0.md#lmkd-architecture-and-fixture-audit).
+This is evidence of disabled startup in those runs, not proof of the
+source-built guard or of all possible later property-trigger behavior.
+Future source-built verification should read `getprop ro.boot.podish`
+and `getprop init.svc.lmkd`, and inspect the actual daemon/process and
+init logs, OOM-adjust latency, and absence of LMKD reconnect storms
+without starting LMKD or writing its properties for the test.
+
+For a future authorized build with a suitable local x86-64 Linux Android
+build environment and the already-synced pinned source, the smallest
+credible module set is `m init_second_stage` and
+`m WITH_DEXPREOPT=false services` in separate clean output directories.
+The framework-only experiment below isolates the missing ProcessList
+artifact on the existing disabled-startup fixture; it does not replace
+the formal two-module deployment requirement. Keep executable/JAR,
+bootclasspath and dependent libraries compatible; rebuild the full
+pinned system/vendor images if the narrow overlays cannot meet that
+requirement. Do not patch ODEX/DEX binaries or substitute an
+unverified old modified ODEX for source-built artifacts. Remote
+build/provisioning is not authorized for the current P03 follow-up.
+
 ## Smaller framework-only diagnostic build
 
 For a controlled experiment against a prepared stock-derived ARM64 Browser
 image, the existing `0003-skip-unavailable-lmkd-on-podish.patch` must actually
 be compiled into Android framework code. Run on the **same pinned external
 Android source tree** after the sync and patch instructions above, on a
-Linux x86-64 Android build host:
+suitable local Linux x86-64 Android build environment, when available:
 
 ```bash
 bash "$podish/android/build-framework-lmkd-overlay.sh" \
