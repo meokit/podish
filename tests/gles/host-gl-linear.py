@@ -5,6 +5,9 @@ import sys
 import tempfile
 
 angle = sys.argv[1] == "--angle"
+es3_blit = "--es3-blit" in sys.argv
+if es3_blit and not angle:
+    raise SystemExit("ES3 blit test requires the actual ES3-capable host ANGLE profile")
 if angle:
     from pathlib import Path
     directory = Path(sys.argv[2])
@@ -34,7 +37,7 @@ alignment = (bind(f"podish_{backend}_linear_alignment", u64, ptr)(display) if an
              else bind(f"podish_{backend}_linear_alignment", u64)())
 assert alignment and alignment <= mmap.PAGESIZE
 assert bind("eglBindAPI", u, u)(0x30a0)
-attributes = (i * 17)(0x3033, 1, 0x3040, 4, 0x3024, 8, 0x3023, 8,
+attributes = (i * 17)(0x3033, 1, 0x3040, 0x40 if es3_blit else 4, 0x3024, 8, 0x3023, 8,
                        0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, 0x3038)
 config, count = ptr(), i()
 assert bind("eglChooseConfig", u, ptr, ptr, ptr, i, ptr)(
@@ -43,7 +46,7 @@ android_format = (bind(f"podish_{backend}_linear_android_format", u, ptr, ptr)(d
                   else bind(f"podish_{backend}_linear_android_format", u, ptr)(config))
 assert android_format == 1, android_format
 context = bind("eglCreateContext", ptr, ptr, ptr, ptr, ptr)(
-    display, config, None, (i * 3)(0x3098, 2, 0x3038))
+    display, config, None, (i * 3)(0x3098, 3 if es3_blit else 2, 0x3038))
 surface = bind("eglCreatePbufferSurface", ptr, ptr, ptr, ptr)(
     display, config, (i * 5)(0x3057, 64, 0x3056, 64, 0x3038))
 make = bind("eglMakeCurrent", u, ptr, ptr, ptr, ptr)
@@ -103,6 +106,46 @@ with tempfile.TemporaryFile() as backing:
                 assert data[:64 * 32 * 4] == bytes([0, 255, 0, 255]) * (64 * 32)
                 assert data[64 * 32 * 4:64 * 64 * 4] == bottom_bytes * (64 * 32)
                 assert error() == 0
+
+            if es3_blit:
+                # GLES3 games normally render to an offscreen target and use
+                # a reversed destination rectangle to flip it for the window.
+                # Validate both the GL default framebuffer and actual shared
+                # presentation rows, not just GL state or a uniform clear.
+                fb, texture = u(), u()
+                gl("glGenFramebuffers", None, i, ptr)(1, C.byref(fb))
+                gl("glGenTextures", None, i, ptr)(1, C.byref(texture))
+                gl("glBindTexture", None, u, u)(0xde1, texture)
+                gl("glTexImage2D", None, u, i, i, i, i, i, u, u, ptr)(0xde1, 0, 0x8058, 64, 64, 0, 0x1908, 0x1401, None)
+                gl("glTexParameteri", None, u, u, i)(0xde1, 0x2801, 0x2600)
+                gl("glBindFramebuffer", None, u, u)(0x8d40, fb)
+                gl("glFramebufferTexture2D", None, u, u, u, u, i)(0x8d40, 0x8ce0, 0xde1, texture, 0)
+                assert gl("glCheckFramebufferStatus", u, u)(0x8d40) == 0x8cd5
+                clear_color(0, 1, 0, 1)
+                clear(0x4000)
+                enable(0xc11)
+                scissor(0, 0, 64, 32)
+                clear_color(1, 0, 0, 1)
+                clear(0x4000)
+                disable(0xc11)
+                gl("glBindFramebuffer", None, u, u)(0x8ca9, 0) # GL_DRAW_FRAMEBUFFER
+                gl("glBlitFramebuffer", None, *([i] * 8), u, u)(0, 0, 64, 64, 0, 64, 64, 0, 0x4000, 0x2600)
+                assert error() == 0
+                gl("glBindFramebuffer", None, u, u)(0x8ca8, 0) # GL_READ_FRAMEBUFFER
+                pixel = (C.c_ubyte * 4)()
+                read = gl("glReadPixels", None, i, i, i, i, u, u, ptr)
+                read(1, 1, 1, 1, 0x1908, 0x1401, pixel)
+                assert bytes(pixel) == bytes([0, 255, 0, 255]), ("GL bottom", bytes(pixel))
+                read(1, 62, 1, 1, 0x1908, 0x1401, pixel)
+                assert bytes(pixel) == bytes([255, 0, 0, 255]), ("GL top", bytes(pixel))
+                format_.value = 0x34325258
+                assert copy(imported, 64, 64, 256, C.byref(format_)) == 0
+                assert data[:4] == bytes([0, 0, 255, 255]), ("shared top", data[:4])
+                assert data[-4:] == bytes([0, 255, 0, 255]), ("shared bottom", data[-4:])
+                assert error() == 0
+                gl("glDeleteFramebuffers", None, i, ptr)(1, C.byref(fb))
+                gl("glDeleteTextures", None, i, ptr)(1, C.byref(texture))
+                print("PASS: actual ES3 reversed blit and top-first shared presentation")
 
             format_.value = 0x34325241
             clear_color(0.25, 0.5, 0.75, 0.5)

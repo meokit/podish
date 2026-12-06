@@ -253,6 +253,40 @@ static void share_objects(EGLDisplay display, EGLConfig config, EGLSurface surfa
     CHECK(!glIsSync(fence) && eglDestroyContext(display, shared));
 }
 
+// Standard GLES3 reversed-destination blit used by offscreen-rendered games.
+static void reversed_blit_orientation(void) {
+    GLuint texture, fbo;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 8, 4);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, 8, 8, 0, 8, 8, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    unsigned char pixel[4];
+    glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    CHECK(glGetError() == GL_NO_ERROR && pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0);
+    glReadPixels(1, 6, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    CHECK(glGetError() == GL_NO_ERROR && pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &texture);
+    CHECK(glGetError() == GL_NO_ERROR);
+    puts("PASS: GLES3 reversed blit default framebuffer orientation");
+}
+
 static void check_framebuffer(void) {
     int fd = open("/dev/fb0", O_RDONLY);
     struct fb_fix_screeninfo fixed;
@@ -294,6 +328,7 @@ int main(void) {
     CHECK(eglGetProcAddress("glTexSubImage3D") && eglGetProcAddress("glFenceSync"));
     CHECK(glGetStringi(GL_EXTENSIONS, 0) == NULL && glGetError() == GL_INVALID_VALUE);
 
+    reversed_blit_orientation();
     draw();
     pixel_buffer_and_mapping();
     sync_objects();
