@@ -902,3 +902,62 @@ The next independent cut should establish a true ordinary Activity +
 GLSurfaceView lifecycle and reproducible frame production/retirement/
 presentation and ordinary input before attributing the common remaining
 black-frame observations to a specific graphics or application cause.
+
+## Standalone normal GLSurfaceView Activity regression
+
+Rather than infer game frames from a screenshot or a privileged
+app_process SurfaceControl test, `tests/gles/run-android-frame-lifecycle.py`
+builds a fresh signed ordinary Activity APK, using public Android
+GLSurfaceView and GLES2 APIs. The fixed 257×193 view is intentionally
+distinct from the 540×320 display, making its actual host transfer logs
+identifiable. A requested render loop draws 60 unique colors and
+six-bit frame-number strips. Every app frame verifies actual GLES
+readback and logs a monotonic timestamp at readback completion (before
+GLSurfaceView's swap). The guest waits for exact foreground/focus
+evidence, captures the final frame, performs the normal Android
+touch at the app-reported current view center, captures the new
+color/number, sends HOME, waits for actual pause/stop, re-enters the
+same normal Activity, requires another 60 frames, and exits with BACK.
+All steps are individually bounded. No app or framework power policy
+is bypassed; the test Activity requests the normal foreground
+KEEP_SCREEN_ON flag and the runner sends ordinary wake before reentry.
+
+Actual first Native Zink trial `frame-lifecycle-zink/` on the stock
+Android fixture achieved all 60 initial sequential GPU-readback
+frames and the separate real touch frame. The host logged 61 unique
+257×193 shared GPU transfers and 61 asynchronous transfer submissions,
+and 164 whole-display GPU compositions (the latter include Android
+UI). The actual app BLAST layer history had 60 desired timestamps
+before touch and 61 afterwards; actual-present/ready fields were zero
+and therefore unavailable, not a measured present FPS. The real
+phase1 and touch screenshots have the correct background color
+and frame-number strips when checked against each stage's actual
+view location (`stage-pixel-review.json`). Touch delivered app DOWN
+and UP (guest 269,168; app-local 128,96) and changed the rendered
+color and sequence. Actual HOME caused onPause and onStop; ordinary
+reentry produced onResume phase3 followed immediately by a sleep
+pause, with no resumed frames. The complete lifecycle is blocked,
+not PASS.
+
+The next independent Native Zink trial with normal foreground screen-on
+and wake (`frame-lifecycle-zink-awake/`) got three verified initial
+readback frames and three real transfer submissions, then was paused
+and stopped by the framework. The actual stock log shows SystemUI
+binder death and KeyguardService disconnect, then
+`wm_set_keyguard_shown`, TOP_SLEEPING and the app's
+`wm_pause_activity ... sleep`. This is a genuine ordinary Activity
+lifecycle interruption even with a normal screen-on flag, not evidence
+of a GL draw defect or a reason to change lock/security semantics.
+No further fault reproduction or diagnosis was attempted. The prior
+60+1 render/actual-touch evidence remains valid but the end-to-end
+lifecycle is not repeatably established.
+
+Reproduce with `run-android-frame-lifecycle.py --help`, using the
+same existing native fixture/CLI/backend/compositor and window finder.
+External artifacts contain `app-frame-readback.csv`, raw engine
+and app logs, app layer timestamp snapshots, actual capture hashes
+and pixel QA. The current runner also saves a host event CSV with its
+separate logger clock domain, final capture and explicit per-stage
+lifecycle gates. No game FPS or continuous presented frame sequence is
+inferred. Synthetic parser tests are separate:
+`python3 -m unittest discover -s tests/gles -p test_frame_lifecycle.py`.
