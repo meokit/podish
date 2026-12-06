@@ -1,5 +1,6 @@
 using Fiberish.Core;
 using Fiberish.Native;
+using Fiberish.SilkFS;
 using Fiberish.Syscalls;
 using Fiberish.VFS;
 
@@ -97,12 +98,12 @@ internal static class ContainerStorageMounts
         return sb;
     });
 
-    internal static ContainerFileSystemMount SilkFs(NativeDataVolume volume) =>
+    internal static ContainerFileSystemMount SilkFs(NativeDataVolume volume, long quotaBytes) =>
         new(volume.GuestPath, "data-volume", runtime =>
         {
             var type = FileSystemRegistry.Get("silkfs") ?? throw new InvalidOperationException("silkfs not registered.");
             return type.CreateFileSystem(runtime.DeviceNumbers, runtime.MemoryContext)
-                .ReadSuper(type, 0, volume.StorePath, null);
+                .ReadSuper(type, 0, volume.StorePath, SilkFsOptions.FromSource(volume.StorePath, quotaBytes));
         });
 
     internal static ContainerFileSystemMount PersistentFs(NativeDataVolume volume, long quotaBytes) =>

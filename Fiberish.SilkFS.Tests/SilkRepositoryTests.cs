@@ -285,7 +285,38 @@ public class SilkRepositoryTests
             var repo = new SilkRepository(options);
             var ex = Assert.Throws<InvalidOperationException>(() => repo.Initialize());
             Assert.Contains("schema v2", ex.Message);
-            Assert.Contains("expected v3", ex.Message);
+            Assert.Contains("expected v4", ex.Message);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+    [Fact]
+    public void Initialize_MigratesV3WithoutChangingExternalPayloads()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"silkfs-v3-{Guid.NewGuid():N}");
+        try
+        {
+            var repo = new SilkRepository(SilkFsOptions.FromSource(root));
+            repo.Initialize();
+            long ino;
+            using (var session = repo.OpenMetadataSession())
+            {
+                ino = session.CreateInode(SilkInodeKind.File, 0x1A4);
+                session.UpsertDentry(1, "external"u8, ino);
+                repo.WriteLiveInodeData(ino, "old"u8);
+            }
+            using (var conn = new SilkSqliteConnection(repo.Options.MetadataPath))
+            {
+                conn.ExecuteNonQuery("DROP TABLE inode_inline"u8);
+                conn.ExecuteNonQuery("UPDATE meta SET v = '3' WHERE k = 'schema_version'"u8);
+            }
+            repo.Initialize();
+            using var migrated = repo.OpenMetadataSession();
+            Assert.Equal(ino, migrated.LookupDentry(1, "external"u8));
+            Assert.Null(migrated.GetInlineData(ino));
+            Assert.Equal("old"u8.ToArray(), repo.ReadLiveInodeData(ino));
         }
         finally
         {

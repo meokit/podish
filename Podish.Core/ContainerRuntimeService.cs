@@ -426,8 +426,8 @@ public sealed class ContainerRuntimeService
                 if (request.DataVolumeFormat is not ("silkfs" or "persistentfs"))
                     throw new ContainerConfigurationException("Data volume format must be silkfs or persistentfs.");
                 if (request.DataQuotaBytes is <= 0 ||
-                    (request.DataQuotaBytes.HasValue && (request.DataVolume == null || request.DataVolumeFormat != "persistentfs")))
-                    throw new ContainerConfigurationException("A positive data quota requires a persistentfs data volume.");
+                    (request.DataQuotaBytes.HasValue && request.DataVolume == null))
+                    throw new ContainerConfigurationException("A positive data quota requires a data volume.");
                 if (request.DataVolume != null)
                 {
                     if (request.DataVolumeFormat == "persistentfs" && request.AArch64VirtualCpuCount != 1)
@@ -435,7 +435,7 @@ public sealed class ContainerRuntimeService
                     nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
                     managedMounts.Add(request.DataVolumeFormat == "persistentfs"
                         ? ContainerStorageMounts.PersistentFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault())
-                        : ContainerStorageMounts.SilkFs(nativeVolume.Value));
+                        : ContainerStorageMounts.SilkFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault()));
                 }
 
                 ContainerStorageMounts.ValidateTargets(managedMounts.Select(mount => mount.GuestPath));

@@ -3470,12 +3470,15 @@ public abstract class MappingBackedInode : Inode
     {
     }
 
+    protected virtual bool UseHostBufferVectorRead => false;
+    protected virtual bool UseHostBufferVectorWrite => false;
+
     public override ValueTask<int> ReadV(Engine engine, LinuxFile file, FiberTask? task, ArraySegment<Iovec> iovs,
         long offset, int flags)
     {
         if (SupportsAsyncRead && task != null)
             return ReadVAsync(engine, file, task, iovs, offset, flags);
-        if (OperatingSystem.IsBrowser() && task != null)
+        if (UseHostBufferVectorRead || (OperatingSystem.IsBrowser() && task != null))
             return ReadVViaHostBuffer(engine, file, task, iovs, offset, flags);
         _ = task;
         _ = flags;
@@ -3498,7 +3501,7 @@ public abstract class MappingBackedInode : Inode
     public override ValueTask<int> WriteV(Engine engine, LinuxFile file, FiberTask? task,
         ArraySegment<Iovec> iovs, long offset, int flags)
     {
-        if (OperatingSystem.IsBrowser() && task != null)
+        if (UseHostBufferVectorWrite || (OperatingSystem.IsBrowser() && task != null))
             return WriteVViaHostBuffer(engine, file, task, iovs, offset, flags);
         _ = flags;
         if (offset < -1)

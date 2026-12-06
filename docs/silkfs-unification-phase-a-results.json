@@ -1,0 +1,162 @@
+{
+  "synthetic": [
+    {
+      "threshold": 0,
+      "mode": "HostMapped",
+      "smallCount": 1024,
+      "smallSeconds": 8.2242707,
+      "smallFilesPerSecond": 124.5095203395968,
+      "smallLiveFiles": 1024,
+      "bulkMiB": 32,
+      "bulkSeconds": 0.0988999,
+      "bulkMiBPerSecond": 323.55947781544774,
+      "totalLiveFiles": 1025
+    },
+    {
+      "threshold": 4096,
+      "mode": "HostMapped",
+      "smallCount": 1024,
+      "smallSeconds": 0.2110451,
+      "smallFilesPerSecond": 4852.043473172322,
+      "smallLiveFiles": 0,
+      "bulkMiB": 32,
+      "bulkSeconds": 0.1016283,
+      "bulkMiBPerSecond": 314.87292417564794,
+      "totalLiveFiles": 1
+    },
+    {
+      "threshold": 4096,
+      "mode": "Software",
+      "smallCount": 1024,
+      "smallSeconds": 0.1877625,
+      "smallFilesPerSecond": 5453.698155915053,
+      "smallLiveFiles": 0,
+      "bulkMiB": 32,
+      "bulkSeconds": 0.4424382,
+      "bulkMiBPerSecond": 72.32648537129027,
+      "totalLiveFiles": 1
+    },
+    {
+      "threshold": 0,
+      "mode": "Software",
+      "smallCount": 1024,
+      "smallSeconds": 4.3117837,
+      "smallFilesPerSecond": 237.488721894839,
+      "smallLiveFiles": 1024,
+      "bulkMiB": 32,
+      "bulkSeconds": 0.4062859,
+      "bulkMiBPerSecond": 78.76227060796352,
+      "totalLiveFiles": 1025
+    }
+  ],
+  "alpine": [
+    {
+      "threshold": 0,
+      "mode": "HostMapped",
+      "case": "small",
+      "seconds": 2.8351099169813097,
+      "live_files": 512,
+      "pass": true,
+      "files_per_second": 180.5926454326516
+    },
+    {
+      "threshold": 0,
+      "mode": "HostMapped",
+      "case": "bulk",
+      "seconds": 0.34098091698251665,
+      "live_files": 513,
+      "pass": true,
+      "end_to_end_mib_per_second": 93.84689408187836,
+      "guest_dd_mib_per_second": 923.8141978694534
+    },
+    {
+      "threshold": 0,
+      "mode": "HostMapped",
+      "case": "verify",
+      "seconds": 0.24602983298245817,
+      "live_files": 513,
+      "pass": true
+    },
+    {
+      "threshold": 4096,
+      "mode": "HostMapped",
+      "case": "small",
+      "seconds": 0.39394679199904203,
+      "live_files": 0,
+      "pass": true,
+      "files_per_second": 1299.6679003321979
+    },
+    {
+      "threshold": 4096,
+      "mode": "HostMapped",
+      "case": "bulk",
+      "seconds": 0.37085687508806586,
+      "live_files": 1,
+      "pass": true,
+      "end_to_end_mib_per_second": 86.28665706251526,
+      "guest_dd_mib_per_second": 813.9801083611019
+    },
+    {
+      "threshold": 4096,
+      "mode": "HostMapped",
+      "case": "verify",
+      "seconds": 0.24494975002016872,
+      "live_files": 1,
+      "pass": true
+    },
+    {
+      "threshold": 4096,
+      "mode": "Software",
+      "case": "small",
+      "seconds": 0.39043749996926636,
+      "live_files": 0,
+      "pass": true,
+      "files_per_second": 1311.349447838137
+    },
+    {
+      "threshold": 4096,
+      "mode": "Software",
+      "case": "bulk",
+      "seconds": 1.450063250027597,
+      "live_files": 1,
+      "pass": true,
+      "end_to_end_mib_per_second": 22.068002895315768,
+      "guest_dd_mib_per_second": 1114.3225267263294
+    },
+    {
+      "threshold": 4096,
+      "mode": "Software",
+      "case": "verify",
+      "seconds": 0.25121666595805436,
+      "live_files": 1,
+      "pass": true
+    },
+    {
+      "threshold": 0,
+      "mode": "Software",
+      "case": "small",
+      "seconds": 2.4313243749784306,
+      "live_files": 512,
+      "pass": true,
+      "files_per_second": 210.58481758714
+    },
+    {
+      "threshold": 0,
+      "mode": "Software",
+      "case": "bulk",
+      "seconds": 0.8848672080785036,
+      "live_files": 513,
+      "pass": true,
+      "end_to_end_mib_per_second": 36.16361834617904,
+      "guest_dd_mib_per_second": 1260.7359546135058
+    },
+    {
+      "threshold": 0,
+      "mode": "Software",
+      "case": "verify",
+      "seconds": 0.2476049578981474,
+      "live_files": 513,
+      "pass": true
+    }
+  ]
+}

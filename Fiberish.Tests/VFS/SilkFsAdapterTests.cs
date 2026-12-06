@@ -511,7 +511,7 @@ public class SilkFsAdapterTests
                 root.CacheChild(mntDentry, "test");
             }
 
-            var fsCtx = sm.BuildFsContextFromLegacyMount("silkfs", silkRoot, 0, null);
+            var fsCtx = sm.BuildFsContextFromLegacyMount("silkfs", silkRoot, 0, "inline_threshold_bytes=0");
             Assert.Equal(0, sm.CreateDetachedMountFromFsContext(fsCtx, 0, out var mount));
             var target = sm.PathWalkWithFlags("/mnt", LookupFlags.FollowSymlink);
             Assert.Equal(0, sm.AttachDetachedMount(mount!, target));
@@ -703,7 +703,7 @@ public class SilkFsAdapterTests
                 root.CacheChild(mntDentry, "test");
             }
 
-            var fsCtx = sm.BuildFsContextFromLegacyMount("silkfs", silkRoot, 0, null);
+            var fsCtx = sm.BuildFsContextFromLegacyMount("silkfs", silkRoot, 0, "inline_threshold_bytes=0");
             Assert.Equal(0, sm.CreateDetachedMountFromFsContext(fsCtx, 0, out var mount));
             var target = sm.PathWalkWithFlags("/mnt", LookupFlags.FollowSymlink);
             Assert.Equal(0, sm.AttachDetachedMount(mount!, target));
@@ -765,7 +765,7 @@ public class SilkFsAdapterTests
                 root.CacheChild(mntDentry, "test");
             }
 
-            var fsCtx = sm.BuildFsContextFromLegacyMount("silkfs", silkRoot, 0, null);
+            var fsCtx = sm.BuildFsContextFromLegacyMount("silkfs", silkRoot, 0, "inline_threshold_bytes=0");
             Assert.Equal(0, sm.CreateDetachedMountFromFsContext(fsCtx, 0, out var mount));
             var target = sm.PathWalkWithFlags("/mnt", LookupFlags.FollowSymlink);
             Assert.Equal(0, sm.AttachDetachedMount(mount!, target));

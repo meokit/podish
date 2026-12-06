@@ -604,7 +604,7 @@ public class PageCacheConsistencyTests
         try
         {
             using var engine = runtime.CreateEngine();
-            var repo = new SilkRepository(SilkFsOptions.FromSource(silkRoot));
+            var repo = new SilkRepository(new SilkFsOptions { RootPath = silkRoot, InlineThresholdBytes = 0 });
             repo.Initialize();
 
             using var sb = new SilkSuperBlock(new FileSystemType { Name = "silkfs" }, repo, new DeviceNumberManager(),

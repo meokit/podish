@@ -415,12 +415,12 @@ public partial class SyscallManager
     }
 
     public void MountRootOverlayWithLower(SuperBlock lowerSb, string upperFsType, string upperSource,
-        string options = "rw,relatime,lowerdir=/,upperdir=/overlay_upper,workdir=/work")
+        string options = "rw,relatime,lowerdir=/,upperdir=/overlay_upper,workdir=/work", object? upperFileSystemData = null)
     {
         var upperType = FileSystemRegistry.Get(upperFsType) ??
                         throw new Exception($"Upper filesystem not registered: {upperFsType}");
         var overlayFsType = FileSystemRegistry.Get("overlay")!;
-        var upperSb = upperType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(upperType, 0, upperSource, null);
+        var upperSb = upperType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(upperType, 0, upperSource, upperFileSystemData);
 
         var overlayOptions = new OverlayMountOptions { Lower = lowerSb, Upper = upperSb };
         var overlaySb = overlayFsType.CreateFileSystem(DeviceNumbers, MemoryContext)

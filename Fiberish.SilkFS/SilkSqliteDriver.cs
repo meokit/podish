@@ -26,6 +26,8 @@ internal sealed class SilkSqliteConnection : IDisposable
         ThrowIfError(raw.sqlite3_extended_result_codes(db, 1));
         using var foreignKeys = Prepare("PRAGMA foreign_keys=ON"u8, persistent: false);
         foreignKeys.ExecuteNonQuery();
+        // Inline payload durability uses the same WAL transaction as metadata.
+        ExecuteNonQuery("PRAGMA synchronous=FULL"u8);
     }
 
     internal sqlite3 Handle => _db ?? throw new ObjectDisposedException(nameof(SilkSqliteConnection));

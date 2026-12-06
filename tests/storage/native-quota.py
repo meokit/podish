@@ -9,13 +9,14 @@ p.add_argument("--dotnet", type=Path, required=True)
 p.add_argument("--cli", type=Path, required=True)
 p.add_argument("--image", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
+p.add_argument("--format", choices=("silkfs", "persistentfs"), default="persistentfs")
 args = p.parse_args()
 args.out.mkdir(parents=True, exist_ok=False)
 volume = (args.out / "volume").resolve()
 volume.mkdir()
 common = [str(args.dotnet.resolve()), str(args.cli.resolve()), "run", "--rm", "--network", "private",
           "--fs-backend", "layerfs", "--data-volume", f"{volume}:/data",
-          "--data-volume-format", "persistentfs", "--tmpfs", "/tmp", "--tmpfs", "/run"]
+          "--data-volume-format", args.format, "--tmpfs", "/tmp", "--tmpfs", "/run"]
 cases = [
     (4096, "initial", """set -eu
 if dd if=/dev/zero of=/data/q bs=1024 count=8; then exit 1; fi

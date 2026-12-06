@@ -21,7 +21,8 @@ public class SilkOverlayFailureRecoveryTests
             {
                 var sm = new SyscallManager(engine, _runtime.CreateAddressSpace(), 0);
                 var lowerSb = CreateEmptyTmpfsLower();
-                sm.MountRootOverlayWithLower(lowerSb, "silkfs", silkRoot);
+                sm.MountRootOverlayWithLower(lowerSb, "silkfs", silkRoot,
+                    upperFileSystemData: new SilkFsOptions { RootPath = silkRoot, InlineThresholdBytes = 0 });
 
                 var livePath = Path.Combine(silkRoot, "live");
                 Directory.Delete(livePath, true);
@@ -48,7 +49,8 @@ public class SilkOverlayFailureRecoveryTests
             {
                 var sm = new SyscallManager(engine, _runtime.CreateAddressSpace(), 0);
                 var lowerSb = CreateEmptyTmpfsLower();
-                sm.MountRootOverlayWithLower(lowerSb, "silkfs", silkRoot);
+                sm.MountRootOverlayWithLower(lowerSb, "silkfs", silkRoot,
+                    upperFileSystemData: new SilkFsOptions { RootPath = silkRoot, InlineThresholdBytes = 0 });
 
                 var root = Assert.IsType<OverlayInode>(sm.RootMount!.Root.Inode);
                 Assert.Null(root.Lookup("ghost"));
@@ -72,7 +74,8 @@ public class SilkOverlayFailureRecoveryTests
             using var engine = _runtime.CreateEngine();
             var sm = new SyscallManager(engine, _runtime.CreateAddressSpace(), 0);
             var lowerSb = CreateEmptyTmpfsLower();
-            sm.MountRootOverlayWithLower(lowerSb, "silkfs", silkRoot);
+            sm.MountRootOverlayWithLower(lowerSb, "silkfs", silkRoot,
+                    upperFileSystemData: new SilkFsOptions { RootPath = silkRoot, InlineThresholdBytes = 0 });
 
             var root = Assert.IsType<OverlayInode>(sm.RootMount!.Root.Inode);
             var ghost = new Dentry(FsName.FromString("ghost"), null, sm.RootMount.Root, sm.RootMount.SB);

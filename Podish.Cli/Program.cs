@@ -108,7 +108,7 @@ internal class Program
         var dataVolumeFormatOption = new Option<string>("--data-volume-format", () => "silkfs",
             "Storage format: silkfs (default) or persistentfs");
         var dataQuotaOption = new Option<long?>("--data-quota-bytes",
-            "Logical persistentfs file-size quota (bytes; adjustable at next launch)");
+            "Logical data-volume file-size quota (bytes; adjustable at next launch)");
         var tmpfsMountOption = new Option<string[]>("--tmpfs", "Mount tmpfs on an existing guest directory")
         {
             AllowMultipleArgumentsPerToken = false
