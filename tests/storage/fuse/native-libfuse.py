@@ -12,14 +12,14 @@ p.add_argument("--dotnet", type=Path, required=True)
 p.add_argument("--cli", type=Path, required=True)
 p.add_argument("--image", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
-p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped", "permissions", "statfs", "stress"))
+p.add_argument("--phase", action="append", choices=("basic", "namespace", "metadata", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"))
 p.add_argument("--extra-run-arg", action="append", default=[])
 p.add_argument("--deadline", type=float, default=50)
 args = p.parse_args()
 args.out.mkdir(parents=True, exist_ok=False)
 guest = (Path(__file__).parent / "guest-phase.sh").read_text()
 results = []
-for phase in args.phase or ("basic", "namespace", "metadata", "mapped", "permissions", "statfs", "stress"):
+for phase in args.phase or ("basic", "namespace", "metadata", "mapped", "permissions", "statfs", "stress", "concurrent", "disconnect"):
     trial = args.out / phase
     trial.mkdir()
     volume = trial / "volume"

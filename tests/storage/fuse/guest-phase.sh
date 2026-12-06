@@ -29,7 +29,23 @@ for n in $(seq 1 80); do
 done
 mounted
 echo 'FUSE_ACTUAL_MOUNT_OK'
-/bin/podish-fuse-client /mnt/fuse "$phase"
+if [ "$phase" = concurrent ]; then
+    children=""
+    for worker in 0 1 2 3; do
+        mkdir "/mnt/fuse/worker-$worker"
+        /bin/podish-fuse-client "/mnt/fuse/worker-$worker" stress &
+        children="$children $!"
+    done
+    for child in $children; do wait "$child"; done
+    echo 'FUSE_CLIENT_PASS phase=concurrent'
+elif [ "$phase" = disconnect ]; then
+    # Real guest daemon abrupt death, not a host process or another session.
+    kill -KILL "$daemon_pid"
+    wait "$daemon_pid" || true
+    /bin/podish-fuse-client /mnt/fuse disconnect
+else
+    /bin/podish-fuse-client /mnt/fuse "$phase"
+fi
 sync
 timeout 5 umount /mnt/fuse
 echo 'FUSE_UNMOUNT_OK'
@@ -42,5 +58,5 @@ if kill -0 "$daemon_pid" 2>/dev/null; then
     echo 'FUSE_DAEMON_DID_NOT_EXIT'
     exit 1
 fi
-wait "$daemon_pid"
+if [ "$phase" != disconnect ]; then wait "$daemon_pid"; fi
 echo 'FUSE_PHASE_COMPLETE'

@@ -184,6 +184,12 @@ static void stats(void) {
     CHECK(statvfs(root, &fs) == 0 && fs.f_bsize > 0 && fs.f_blocks >= fs.f_bavail);
     printf("FUSE_STATVFS bsize=%lu blocks=%lu available=%lu\n", fs.f_bsize, fs.f_blocks, fs.f_bavail);
 }
+static void disconnected(void) {
+    char path[PATH_MAX];
+    name(path, "after-daemon-loss");
+    int fd = open(path, O_RDONLY);
+    CHECK(fd < 0 && (errno == ENOTCONN || errno == EIO || errno == ENODEV));
+}
 static double now(void) {
     struct timespec time;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &time) == 0);
@@ -244,6 +250,8 @@ int main(int argc, char** argv) {
         stats();
     else if (!strcmp(phase, "stress"))
         stress();
+    else if (!strcmp(phase, "disconnect"))
+        disconnected();
     else
         return 2;
     printf("FUSE_CLIENT_PASS phase=%s\n", phase);
