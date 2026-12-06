@@ -3,6 +3,7 @@ import { createGpuDisplay } from './angle-webgpu-display.mjs';
 
 let modulePromise;
 let display;
+let runtimeFailed = false;
 
 async function loadAngle() {
     if (!navigator.gpu || typeof WebAssembly.promising !== 'function') {
@@ -21,6 +22,10 @@ async function loadAngle() {
 self.onmessage = async ({ data: { prepare, canvas, displayOp, id, first, second, glesOp, context, draw, read,
                                   esMajor, foreground, background, response, fenceOp, completion } }) => {
     if (prepare) {
+        if (runtimeFailed) {
+            self.postMessage({ ready: false });
+            return;
+        }
         try {
             const angle = await (modulePromise ??= loadAngle());
             if (angle && canvas)
@@ -36,6 +41,10 @@ self.onmessage = async ({ data: { prepare, canvas, displayOp, id, first, second,
     const state = new Int32Array(response, 0, 1);
     let status = ProbeStatus.Failed;
     try {
+        // Reject fresh calls after a fatal Wasm trap. Previously submitted
+        // queue promises retain their real completion/timeout ownership.
+        if (runtimeFailed)
+            return;
         if (fenceOp) {
             if (!display || !completion)
                 return;
@@ -98,7 +107,12 @@ self.onmessage = async ({ data: { prepare, canvas, displayOp, id, first, second,
             angle._free(address);
         }
     } catch (error) {
-        console.warn('ANGLE WebGPU draw failed', error);
+        if (error instanceof WebAssembly.RuntimeError) {
+            runtimeFailed = true;
+            console.error('ANGLE WebGPU runtime failed', { glesOp, displayOp, context, draw, read }, error);
+        } else {
+            console.warn('ANGLE WebGPU draw failed', error);
+        }
     } finally {
         Atomics.store(state, 0, status);
         Atomics.notify(state, 0);
