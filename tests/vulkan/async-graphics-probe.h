@@ -1,13 +1,19 @@
 // Two ordinary owned offscreen frames, actual native fence retirement.
 // No imported backing, binary semaphore, guest-mapped GPU resource or
 // indexed/indirect snapshot is present in either graphics submission.
+#include "shaders/async-textured-mesh-spirv.h"
 #include "shaders/validation-spirv.h"
+#include <string.h>
 
 static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
-                                uint32_t family) {
+                                uint32_t family, bool mesh) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetDeviceProcAddr);
     LOAD(vkCreateImage);
+    LOAD(vkCreateSampler);
+    LOAD(vkDestroySampler);
+    LOAD(vkCmdCopyBufferToImage);
+    LOAD(vkCmdBindVertexBuffers);
     LOAD(vkDestroyImage);
     LOAD(vkGetImageMemoryRequirements);
     LOAD(vkBindImageMemory);
@@ -76,12 +82,19 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
     enum { Side = 512, Pixels = Side * Side, Bytes = Pixels * 4 };
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    const uint32_t palette[2][4] = {{0xff0000ffu, 0xff00ff00u, 0xff00ffffu, 0xffff00ffu},
+                                    {0xffff00ffu, 0xff00ffffu, 0xff00ff00u, 0xff0000ffu}};
+    const float vertices[12] = {-.75f, -.75f, 0, 0, .75f, -.75f, 1, 0, 0, .75f, .5f, 1};
+    VkImage textures[2] = {0};
+    VkImageView textureViews[2] = {0};
+    VkDeviceMemory textureMemory[2] = {0};
+    VkSampler samplers[2] = {0};
     VkImage images[2];
     VkImageView views[2];
     VkDeviceMemory imageMemory[2];
-    VkBuffer buffers[2][2];
-    VkDeviceMemory memories[2][2];
-    VkMemoryPropertyFlags memFlags[2][2];
+    VkBuffer buffers[2][3];
+    VkDeviceMemory memories[2][3];
+    VkMemoryPropertyFlags memFlags[2][3];
     for (unsigned i = 0; i < 2; i++) {
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                 .imageType = VK_IMAGE_TYPE_2D,
@@ -109,11 +122,40 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                                     .format = ci.format,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         CHECK(vkCreateImageView(device, &vi, NULL, &views[i]) == VK_SUCCESS);
-        for (unsigned j = 0; j < 2; j++) {
+        if (mesh) {
+            ci.extent = (VkExtent3D){2, 2, 1};
+            ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            CHECK(vkCreateImage(device, &ci, NULL, &textures[i]) == VK_SUCCESS);
+            vkGetImageMemoryRequirements(device, textures[i], &req);
+            type = 0;
+            while (type < mp.memoryTypeCount &&
+                   (!(req.memoryTypeBits & (1u << type)) || (mp.memoryTypes[type].propertyFlags & ~0xfu)))
+                ++type;
+            CHECK(type < mp.memoryTypeCount);
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = type;
+            CHECK(vkAllocateMemory(device, &ai, NULL, &textureMemory[i]) == VK_SUCCESS);
+            CHECK(vkBindImageMemory(device, textures[i], textureMemory[i], 0) == VK_SUCCESS);
+            vi.image = textures[i];
+            CHECK(vkCreateImageView(device, &vi, NULL, &textureViews[i]) == VK_SUCCESS);
+            VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+            CHECK(vkCreateSampler(device, &si, NULL, &samplers[i]) == VK_SUCCESS);
+        }
+
+        for (unsigned j = 0; j < (mesh ? 3u : 2u); j++) {
             VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                     .size = j ? Bytes : 16,
+                                     .size = j == 1   ? Bytes
+                                             : j == 2 ? 16
+                                             : mesh   ? 64
+                                                      : 16,
                                      .usage =
-                                         j ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+                                         j == 1   ? VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                                         : j == 2 ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+                                         : mesh ? (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+                                                : VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
             CHECK(vkCreateBuffer(device, &bi, NULL, &buffers[i][j]) == VK_SUCCESS);
             vkGetBufferMemoryRequirements(device, buffers[i][j], &req);
             type = 0;
@@ -130,10 +172,15 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
         }
         float* data;
         CHECK(vkMapMemory(device, memories[i][0], 0, VK_WHOLE_SIZE, 0, (void**)&data) == VK_SUCCESS);
-        data[0] = i ? 0 : 1;
-        data[1] = i ? 1 : 0;
-        data[2] = 0;
-        data[3] = 1;
+        if (mesh) {
+            memcpy(data, vertices, sizeof(vertices));
+            memcpy((uint8_t*)data + sizeof(vertices), palette[i], sizeof(palette[i]));
+        } else {
+            data[0] = i ? 0 : 1;
+            data[1] = i ? 1 : 0;
+            data[2] = 0;
+            data[3] = 1;
+        }
         if (!(memFlags[i][0] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
             VkMappedMemoryRange mr = {
                 .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = memories[i][0], .size = VK_WHOLE_SIZE};
@@ -141,13 +188,14 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
         }
         vkUnmapMemory(device, memories[i][0]);
     }
-    VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
-                                            NULL};
+    VkDescriptorSetLayoutBinding binding = {
+        0, mesh ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+        VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
     VkDescriptorSetLayoutCreateInfo dli = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding};
     VkDescriptorSetLayout setLayout;
     CHECK(vkCreateDescriptorSetLayout(device, &dli, NULL, &setLayout) == VK_SUCCESS);
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2};
+    VkDescriptorPoolSize ps = {binding.descriptorType, 2};
     VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                       .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
                                       .maxSets = 2,
@@ -163,14 +211,17 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                                        .pSetLayouts = setLayouts};
     CHECK(vkAllocateDescriptorSets(device, &dai, sets) == VK_SUCCESS);
     VkDescriptorBufferInfo infos[2] = {{buffers[0][0], 0, 16}, {buffers[1][0], 0, 16}};
+    VkDescriptorImageInfo imageInfos[2] = {{samplers[0], textureViews[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                           {samplers[1], textureViews[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet writes[2];
     for (unsigned i = 0; i < 2; i++)
         writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                            .dstSet = sets[i],
                                            .dstBinding = 0,
                                            .descriptorCount = 1,
-                                           .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                           .pBufferInfo = &infos[i]};
+                                           .descriptorType = binding.descriptorType,
+                                           .pBufferInfo = mesh ? NULL : &infos[i],
+                                           .pImageInfo = mesh ? &imageInfos[i] : NULL};
     vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
     VkPipelineLayoutCreateInfo li = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &setLayout};
@@ -212,13 +263,19 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                                                   .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
                                                   .pName = "main"}};
     VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                   .pCode = triangle_vert,
-                                   .codeSize = sizeof(triangle_vert)};
+                                   .pCode = mesh ? async_textured_mesh_vert : triangle_vert,
+                                   .codeSize = mesh ? sizeof(async_textured_mesh_vert) : sizeof(triangle_vert)};
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
-    sm.pCode = uniform_color_frag;
-    sm.codeSize = sizeof(uniform_color_frag);
+    sm.pCode = mesh ? async_textured_mesh_frag : uniform_color_frag;
+    sm.codeSize = mesh ? sizeof(async_textured_mesh_frag) : sizeof(uniform_color_frag);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
-    VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkVertexInputBindingDescription vb = {0, 16, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription va[2] = {{0, 0, VK_FORMAT_R32G32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32_SFLOAT, 8}};
+    VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                                                .vertexBindingDescriptionCount = mesh ? 1 : 0,
+                                                .pVertexBindingDescriptions = mesh ? &vb : NULL,
+                                                .vertexAttributeDescriptionCount = mesh ? 2 : 0,
+                                                .pVertexAttributeDescriptions = mesh ? va : NULL};
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                   .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     VkViewport vp = {.width = Side, .height = Side, .maxDepth = 1};
@@ -258,6 +315,38 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
     CHECK(vkCreateCommandPool(device, &pi, NULL, &pool) == VK_SUCCESS);
     VkCommandBufferAllocateInfo cai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+    if (mesh)
+        for (unsigned i = 0; i < 2; i++) {
+            VkCommandBuffer upload;
+            CHECK(vkAllocateCommandBuffers(device, &cai, &upload) == VK_SUCCESS);
+            VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            CHECK(vkBeginCommandBuffer(upload, &begin) == VK_SUCCESS);
+            VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                            .image = textures[i],
+                                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            vkCmdPipelineBarrier(upload, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL,
+                                 0, NULL, 1, &barrier);
+            VkBufferImageCopy copy = {.bufferOffset = sizeof(vertices),
+                                      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                      .imageExtent = {2, 2, 1}};
+            vkCmdCopyBufferToImage(upload, buffers[i][0], textures[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(upload, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                 NULL, 0, NULL, 1, &barrier);
+            CHECK(vkEndCommandBuffer(upload) == VK_SUCCESS);
+            VkSubmitInfo submit = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &upload};
+            CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS && vkQueueWaitIdle(queue) == VK_SUCCESS);
+            vkFreeCommandBuffers(device, pool, 1, &upload);
+        }
     VkCommandBuffer cmds[2];
     for (unsigned i = 0; i < 2; i++)
         CHECK(vkAllocateCommandBuffers(device, &cai, &cmds[i]) == VK_SUCCESS);
@@ -302,6 +391,13 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
             vkCmdBeginRenderPass(cmds[i], &rbi, VK_SUBPASS_CONTENTS_INLINE);
             vkCmdBindPipeline(cmds[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             vkCmdBindDescriptorSets(cmds[i], VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[i], 0, NULL);
+            if (mesh) {
+                VkBuffer vb[2] = {buffers[i][0], buffers[i][2]};
+                VkDeviceSize off[2] = {0, 0};
+                // Binding 1 is unused by the pipeline, but its native
+                // recorded object must still be retained until retirement.
+                vkCmdBindVertexBuffers(cmds[i], 0, 2, vb, off);
+            }
             for (unsigned draw = 0; draw < 8; draw++)
                 vkCmdDraw(cmds[i], 3, 1, 0, 0);
             vkCmdEndRenderPass(cmds[i]);
@@ -351,7 +447,17 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                 CHECK(vkMapMemory(device, memories[0][0], 0, VK_WHOLE_SIZE, 0, &blocked) != VK_SUCCESS);
                 CHECK(vkMapMemory(device, memories[0][1], 0, VK_WHOLE_SIZE, 0, &blocked) != VK_SUCCESS);
                 VkWriteDescriptorSet wrong = writes[0];
-                wrong.pBufferInfo = &infos[1];
+                if (mesh)
+                    wrong.pImageInfo = &imageInfos[1];
+                else
+                    wrong.pBufferInfo = &infos[1];
+                if (mesh) {
+                    CHECK(vkMapMemory(device, memories[0][2], 0, VK_WHOLE_SIZE, 0, &blocked) != VK_SUCCESS);
+                    vkDestroyBuffer(device, buffers[0][2], NULL);
+                    vkDestroyBuffer(device, buffers[0][0], NULL);
+                    vkDestroyImageView(device, textureViews[0], NULL);
+                    vkDestroySampler(device, samplers[0], NULL);
+                }
                 vkUpdateDescriptorSets(device, 1, &wrong, 0, NULL); // must not mutate reserved set
                 vkDestroyPipeline(device, pipeline, NULL);          // must not destroy reserved native pipeline
                 vkDestroyFramebuffer(device, frames[0], NULL);      // same rule for framebuffer
@@ -383,7 +489,10 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                     float px = x + .5f, py = y + .5f;
                     bool inside = py >= Side / 8 && py < 7 * Side / 8 && px >= Side / 8 + (py - Side / 8) * .5f &&
                                   px < 7 * Side / 8 - (py - Side / 8) * .5f;
-                    CHECK(pixels[y * Side + x] == (inside ? (i ? 0xff00ff00u : 0xff0000ffu) : 0xffff0000u));
+                    uint32_t expected = mesh ? palette[i][(y >= Side / 2 ? 2 : 0) + (x >= Side / 2 ? 1 : 0)]
+                                        : i  ? 0xff00ff00u
+                                             : 0xff0000ffu;
+                    CHECK(pixels[y * Side + x] == (inside ? expected : 0xffff0000u));
                     drawn += inside;
                 }
             CHECK(drawn == Side * Side * 288 / 1024);
@@ -406,11 +515,17 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
     vkDestroyDescriptorPool(device, dp, NULL);
     vkDestroyDescriptorSetLayout(device, setLayout, NULL);
     for (unsigned i = 0; i < 2; i++) {
+        if (mesh) {
+            vkDestroySampler(device, samplers[i], NULL);
+            vkDestroyImageView(device, textureViews[i], NULL);
+            vkDestroyImage(device, textures[i], NULL);
+            vkFreeMemory(device, textureMemory[i], NULL);
+        }
         vkDestroyFramebuffer(device, frames[i], NULL);
         vkDestroyImageView(device, views[i], NULL);
         vkDestroyImage(device, images[i], NULL);
         vkFreeMemory(device, imageMemory[i], NULL);
-        for (unsigned j = 0; j < 2; j++) {
+        for (unsigned j = 0; j < (mesh ? 3u : 2u); j++) {
             vkDestroyBuffer(device, buffers[i][j], NULL);
             vkFreeMemory(device, memories[i][j], NULL);
         }
@@ -420,7 +535,10 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
         line("PASS: ready native graphics fence observed NOT_READY before wait");
     else
         line("INFO: ready graphics completed before guest fence polling");
-    if (promoted)
+    if (mesh)
+        line("PASS: ready textured non-indexed native graphics, distinct vertex+texture resources, per-pixel UV oracle "
+             "and pending guards");
+    else if (promoted)
         line("PASS: ready legacy/submit2 graphics, two native frames plus FIFO reservation, exact red/green pixel "
              "oracles, per-set retirement");
     else

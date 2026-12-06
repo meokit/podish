@@ -247,3 +247,27 @@ Set `PODISH_VK_READY_GRAPHICS_LOG=/tmp/unique-engine.log` when running
 the stock or direct bridge scripts to independently require a native
 NOT_READY observation and matched native fence retirement for the same
 opaque queue token. No mock delay or CPU pixel generation.
+
+### Ready textured non-indexed mesh
+
+The ready domain now also admits validated ordinary unmapped vertex
+streams and fragment RGBA8 2D noncompare sampling with one visible
+mip/layer per view. Reflected vertex/UBO reads remain the exact validated
+ranges. A separate full-buffer lifetime record for each bound vertex
+buffer (including rebound or unused streams) protects the original native
+binding and allocation until actual fence retirement. It does not pretend
+that the entire buffer was read. The existing exact typed descriptor-set,
+view, sampler, and independently projected image-cell checks are reused.
+Indexed/indirect staging snapshots, mapped allocations, shadow/array
+sampling, storage, push/dynamic state and complex scopes still use the
+restricted synchronous path.
+
+The Bionic fixture now also uploads a genuine nonuniform 2x2 RGBA8
+texture and interleaved position/UV stream for each offscreen frame.
+The upload allocation is unmapped before ready submission; each
+512x512 native triangle is checked against its independent UV/color
+quadrant oracle. A second unused vertex binding is reserved too.
+Pending texture descriptors, view/sampler lifetime, vertex buffer and
+even unused-bound allocation mutation are checked before actual FIFO
+retirement. The host fence observation audit distinguishes the original
+procedural domain (0) from the textured mesh domain (1).

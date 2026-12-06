@@ -12,7 +12,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources, DeferredImageUse[] Images, ulong[] Graphics, DescriptorSet[] DescriptorSets, bool ExplicitGroup, bool ReadyGraphics)
     {
         internal ulong NativeFence;
-        internal bool Submitted;
+        internal bool Submitted, ObservedNotReady;
     }
 
     private readonly record struct DeferredImageUse(ulong Token, ulong MemoryToken, Image Image, int Subresource, uint Layout, bool Defined);
@@ -26,7 +26,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal ulong DeferredCloseToken;
         internal long RetirementGeneration;
         internal bool DeferredUnknown;
-        internal bool ObservedGraphicsNotReady, ObservedGraphicsRetirement;
+        internal uint ObservedGraphicsNotReady, ObservedGraphicsRetirement;
         internal bool ExtensionQueueBusy => DeferredSubmits.Count != 0;
     }
 
@@ -81,7 +81,8 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool AsyncCommandOperationAllowed(ulong operation) =>
         DeferredTransferOperation(operation) || (DirectVulkanOperation)operation is
         DirectVulkanOperation.CmdBeginRenderPass or DirectVulkanOperation.CmdEndRenderPass or
-        DirectVulkanOperation.CmdBindPipeline or DirectVulkanOperation.CmdBindDescriptorSets or DirectVulkanOperation.CmdDraw;
+        DirectVulkanOperation.CmdBindPipeline or DirectVulkanOperation.CmdBindDescriptorSets or
+        DirectVulkanOperation.CmdBindVertexBuffers or DirectVulkanOperation.CmdDraw;
 
     private static int RejectDeferredCommand(CommandBuffer command)
     {
@@ -197,10 +198,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         return false;
     }
 
-    private static ResourceRange[] DeferredResources(CommandBuffer? command)
+    private static ResourceRange[] DeferredResources(Device d, CommandBuffer? command, bool readyGraphics)
     {
         if (command == null) return [];
-        int count = command.BarrierRanges.Count;
+        int count = command.BarrierRanges.Count + (readyGraphics ? command.UsedBoundBuffers.Count : 0);
         foreach (var transfer in command.Transfers)
             count += (transfer.Read != null ? 1 : 0) + (transfer.Write != null ? 1 : 0);
         var refs = new ResourceRange[count];
@@ -211,6 +212,16 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (transfer.Write is { } write) refs[i++] = write;
         }
         command.BarrierRanges.CopyTo(refs, i);
+        i += command.BarrierRanges.Count;
+        // A native vertex bind retains the object even if a particular
+        // stream was rebound before draw or not used by the shader. Full
+        // bound-buffer references are lifetime-only, not GPU read ranges.
+        if (readyGraphics)
+            foreach (ulong token in command.UsedBoundBuffers)
+            {
+                var buffer = d.Buffers[token];
+                refs[i++] = new ResourceRange(token, buffer.MemoryToken, buffer.MemoryOffset, buffer.Size);
+            }
         return refs;
     }
 
@@ -238,7 +249,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (c.Level != 0 || c.State != CommandState.Executable || c.NativeRecording ||
             c.ExecutedSecondary != null || c.QueryActions.Count != 0 || c.EventActions.Count != 0 ||
             c.ComputeRecorded || c.IndexReads.Count != 0 || c.Indirect != null ||
-            c.UsedBoundBuffers.Any(token => !c.BarrierRanges.Any(range => range.BufferToken == token)))
+            !readyGraphics && c.UsedBoundBuffers.Any(token => !c.BarrierRanges.Any(range => range.BufferToken == token)))
             return false;
         if (readyGraphics)
         {
@@ -251,6 +262,10 @@ internal sealed unsafe partial class DirectVulkanDevice
             // The synchronous path excludes intra-command writes overlapping
             // statically reflected shader reads. Preserve that same contract.
             if (!ValidateShaderReadRanges(c)) return false;
+            foreach (ulong token in c.UsedBoundBuffers)
+                if (!d.Buffers.TryGetValue(token, out var buffer) ||
+                    !ValidResource(d, new ResourceRange(token, buffer.MemoryToken, buffer.MemoryOffset, buffer.Size)) ||
+                    d.Allocations[buffer.MemoryToken].Map != null) return false;
         }
         else if (!c.DeferredTransferOnly || c.UsedGraphics.Count != 0 ||
             c.UsedDescriptorSets.Count != 0 || c.ShaderReads.Count != 0) return false;
@@ -308,7 +323,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var item in d.DeferredSubmits)
             if (fence != 0 && item.Fence == fence) return InitializationFailed;
         var record = new DeferredSubmit(command, fence, waitTokens.ToArray(), waitValues.ToArray(), waitStages.ToArray(),
-            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(command), DeferredImages(d, command),
+            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(d, command, readyGraphics), DeferredImages(d, command),
             command?.UsedGraphics.ToArray() ?? [], command?.UsedDescriptorSets.ToArray() ?? [], explicitGroup, readyGraphics);
         // Allocate the retirement capability before admitting native work.
         // A timer allocation failure cannot strand an already-submitted
@@ -447,10 +462,15 @@ internal sealed unsafe partial class DirectVulkanDevice
             int status = ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, item.NativeFence);
             if (status == NotReady)
             {
-                if (item.ReadyGraphics && !d.ObservedGraphicsNotReady)
+                if (item.ReadyGraphics)
                 {
-                    d.ObservedGraphicsNotReady = true;
-                    _logger.LogInformation("Direct Vulkan ready graphics native fence NOT_READY; retirement scheduled (queue {QueueToken})", d.QueueToken);
+                    item.ObservedNotReady = true;
+                    uint domain = item.Command!.ReadyGraphicsDomain, bit = 1u << (int)domain;
+                    if ((d.ObservedGraphicsNotReady & bit) == 0)
+                    {
+                        d.ObservedGraphicsNotReady |= bit;
+                        _logger.LogInformation("Direct Vulkan ready graphics native fence NOT_READY; retirement scheduled (queue {QueueToken}) domain={Domain}", d.QueueToken, domain);
+                    }
                 }
                 ScheduleRetirement(d); break;
             }
@@ -462,10 +482,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             if (item.Fence == 0) DestroyNativeSync(d, SyncKind.Fence, item.NativeFence);
             d.DeferredSubmits.Dequeue();
-            if (status == Success && item.ReadyGraphics && d.ObservedGraphicsNotReady && !d.ObservedGraphicsRetirement)
+            if (status == Success && item.ReadyGraphics && item.ObservedNotReady)
             {
-                d.ObservedGraphicsRetirement = true;
-                _logger.LogInformation("Direct Vulkan ready graphics retired by actual native fence (queue {QueueToken})", d.QueueToken);
+                uint domain = item.Command!.ReadyGraphicsDomain, bit = 1u << (int)domain;
+                if ((d.ObservedGraphicsRetirement & bit) == 0)
+                {
+                    d.ObservedGraphicsRetirement |= bit;
+                    _logger.LogInformation("Direct Vulkan ready graphics retired by actual native fence (queue {QueueToken}) domain={Domain}", d.QueueToken, domain);
+                }
             }
             if (status == Success)
                 foreach (var use in item.Images)

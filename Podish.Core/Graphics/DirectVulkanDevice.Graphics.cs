@@ -1104,12 +1104,14 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (pipeline.DynamicRendering || !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
             pipeline.ParentB != frame.ParentA || pipeline.SubpassIndex != c.ActiveSubpass ||
             pipeline.LayerIndex is uint frameLayer && frameLayer >= frame.FrameLayers) return Poison(c);
-        // The initial native asynchronous graphics domain is a procedural
-        // draw with static state and optional UBOs. Other validated pipelines
-        // retain the synchronous submit path until their own retirement tests.
-        if (pipeline.Vertex != null || pipeline.TextureSamples.Length != 0 || pipeline.Storages.Length != 0 ||
+        // Owned non-indexed vertex streams and ordinary fragment 2D
+        // sampling may use ready retirement; complex shader/state
+        // domains remain synchronous until their own acceptance.
+        if (pipeline.TextureSamples.Any(t => t.ViewType != 1 || t.Compare || t.Stages != 16) || pipeline.Storages.Length != 0 ||
             !pipeline.PushCoverage.IsEmpty || pipeline.DynamicMask != 0)
             c.DeferredGraphicsOnly = false;
+        if (pipeline.Vertex != null && pipeline.TextureSamples.Length != 0)
+            c.ReadyGraphicsDomain |= 1u;
         ((delegate* unmanaged<nint, uint, ulong, void>)d.BindPipeline)(c.Handle, 0, pipeline.Handle);
         UseGraphics(c, token); c.BoundPipeline = token; c.DynamicSet &= pipeline.DynamicMask; c.ImageOperations++;
         return Success;

@@ -112,8 +112,8 @@ fi
 
 if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
     # Native observation and retirement must refer to the same actual queue.
-    sed -n 's/.*ready graphics native fence NOT_READY.*(queue \([0-9]*\)).*/\1/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-running"
-    sed -n 's/.*ready graphics retired by actual native fence (queue \([0-9]*\)).*/\1/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-retired"
+    sed -n 's/.*ready graphics native fence NOT_READY.*(queue \([0-9]*\)) domain=\([0-9]*\).*/\1 \2/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-running"
+    sed -n 's/.*ready graphics retired by actual native fence (queue \([0-9]*\)) domain=\([0-9]*\).*/\1 \2/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-retired"
     test -s "$tmp/graphics-running"
     diff -u "$tmp/graphics-running" "$tmp/graphics-retired"
     grep 'Direct Vulkan ready graphics native fence NOT_READY' "$PODISH_VK_READY_GRAPHICS_LOG"

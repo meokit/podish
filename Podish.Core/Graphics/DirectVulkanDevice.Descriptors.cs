@@ -766,6 +766,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             // the same authoritative layout/content as transfers/attachments.
             var selection = view.ViewSelection;
             if (selection.Layers == 0 || selection.Levels == 0) return false;
+            if (!compute && (image.Format != Rgba8 || selection.Layers != 1 || selection.Levels != 1))
+                c.DeferredGraphicsOnly = false;
             for (uint mip = selection.Mip; mip < selection.Mip + selection.Levels; mip++)
             for (uint layer = selection.Layer; layer < selection.Layer + selection.Layers; layer++)
             {

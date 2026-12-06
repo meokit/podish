@@ -126,6 +126,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly ActiveColor[] ActiveColors = new ActiveColor[DirectVulkanPhysicalProfile.ColorAttachmentCap];
         internal int ActiveColorCount;
         internal CommandState State;
+        internal uint ReadyGraphicsDomain;
         internal bool NativeRecording, OneTime, DeferredTransferOnly, DeferredGraphicsOnly, ReadyGraphicsScope, ActiveRenderPass2;
     }
 
@@ -268,6 +269,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveRenderPass2 = false; command.Rendering = null;
         command.ReadyGraphicsScope = command.DeferredGraphicsOnly = command.DeferredTransferOnly = false;
+        command.ReadyGraphicsDomain = 0;
         command.ActiveSubpass = command.SubpassContents = 0;
         command.ExecutedSecondaryToken = 0; command.ExecutedSecondary = null;
         Array.Clear(command.ActiveColors); command.ActiveColorCount = 0;
