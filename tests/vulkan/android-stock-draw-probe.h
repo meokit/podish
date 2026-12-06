@@ -126,8 +126,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int vertexSample = viewportMode == vertexResourceBase + 8 || viewportMode == vertexResourceBase + 9;
     const int vertexSampleSync2 = viewportMode == vertexResourceBase + 9;
     const int vertexResources = vertexUniform || vertexPush || vertexSample;
-    const int storageSample = viewportMode == vertexResourceBase + 10 || viewportMode == vertexResourceBase + 11;
-    const int storageSync2 = viewportMode == vertexResourceBase + 11;
+    const int computeSample = viewportMode == vertexResourceBase + 20 || viewportMode == vertexResourceBase + 21;
+    const int storageSample =
+        viewportMode == vertexResourceBase + 10 || viewportMode == vertexResourceBase + 11 || computeSample;
+    const int storageSync2 = viewportMode == vertexResourceBase + 11 || viewportMode == vertexResourceBase + 21;
     const int wideVertex = viewportMode == vertexResourceBase + 12;
     const int wideStride = viewportMode == vertexResourceBase + 14;
     const int sparseVertex = viewportMode == vertexResourceBase + 13 || wideStride;
@@ -352,8 +354,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             memcpy(compressedWords + slots[i] * blockBytes, compressed->block[i], blockBytes);
     }
     if (storageSample) {
-        CHECK(storage_image_probe(loader, physical, device, queue, pool, readback, memory, flags, storageSync2, texels,
-                                  &texture, &textureMemory, &textureView) == 0);
+        CHECK(storage_image_probe(loader, physical, device, queue, pool, readback, memory, flags, storageSync2,
+                                  computeSample, texels, &texture, &textureMemory, &textureView) == 0);
     }
     if (sampled && !storageSample) {
         VkFormatProperties fp;
@@ -2662,6 +2664,9 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
              : sharedIndices
                  ? "PASS: two native indexed draws, shared coherent indices and independent rebound streams"
                  : "PASS: two native indexed draws, distinct index ranges/base and independent rebound streams");
+    else if (computeSample)
+        line(storageSync2 ? "PASS: compute textureLod -> native storage image -> fragment sampling, sync2"
+                          : "PASS: compute textureLod -> native storage image -> fragment sampling, legacy barrier");
     else if (storageSample)
         line("PASS: compute-produced RGBA8 image sampled by native fragment shader, 288 foreground pixels");
     else if (vertexSample)

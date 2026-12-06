@@ -40,6 +40,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!ShaderDescriptorCompatible(d, layout, resource.Address, 1, 3, 32)) return InitializationFailed;
         foreach (var resource in shader.Uniforms)
             if (!ShaderDescriptorCompatible(d, layout, resource.Address, resource.DeclaredCount, 6, 32)) return InitializationFailed;
+        foreach (var texture in shader.Samples)
+            if (!ShaderDescriptorCompatible(d, layout, texture.Image, texture.ImageCount,
+                texture.Sampler.HasValue ? 2u : 1u, 32) ||
+                texture.Sampler is { } sampler && !ShaderDescriptorCompatible(d, layout, sampler, 1, 0, 32))
+                return InitializationFailed;
         Put64(info, 72, layout.Handle);
         WriteToken(task, f[6], 0);
         ulong token = Token((uint)s.Token), handle = 0;
@@ -56,7 +61,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return rc;
         }
         return SaveGraphics(d, task, token, f[6], GraphicsKind.ComputePipeline, handle, layoutToken, 0,
-            0, 0, shader, uniform: shader.Uniforms, storage: shader.Storages, pushCoverage: DirectVulkanPushCoverage.ForStages(32, shader.PushMask), dispatchBase: flags == DispatchBaseFlag);
+            0, 0, shader, uniform: shader.Uniforms, storage: shader.Storages, pushCoverage: DirectVulkanPushCoverage.ForStages(32, shader.PushMask), dispatchBase: flags == DispatchBaseFlag, textureSamples: shader.Samples);
     }
 
     private static bool CanComputeRecord(Device d, CommandBuffer c) => (d.QueueFlags & 2) != 0 &&
@@ -109,6 +114,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (a.Write is { } aw && b.Read is { } br && RangesOverlap(aw, br) ||
                     b.Write is { } bw && a.Read is { } ar && RangesOverlap(bw, ar)) return false;
             }
+        if (!RecordTextureReads(d, c, pipeline, compute: true)) return false;
         c.ComputeCount = c.Transfers.Count - c.ComputeStart; c.ComputeRecorded = true;
         return true;
     }

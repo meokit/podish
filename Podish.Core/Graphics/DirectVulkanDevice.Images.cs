@@ -553,12 +553,13 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const uint ResolveDepthStage = DepthStage | ColorStage, ResolveDepthAccess = DepthAccess | 0x180u;
     private static bool ResolveDepthBarrier(Device d, uint layout) =>
         layout == DepthLayout && d.DepthResolveCapability.Path != NativeDepthResolvePath.None;
-    private const uint SampledGraphicsStages = 0x8u | 0x80u;
-    private static bool SampledGraphicsScope(ulong stage) => stage != 0 && (stage & ~((ulong)SampledGraphicsStages)) == 0;
+    private static uint SampledStages(Device d) =>
+        ((d.QueueFlags & 1) != 0 ? 0x8u | 0x80u : 0u) | ((d.QueueFlags & 2) != 0 ? ComputeStage : 0u);
+    private static bool SampledScope(Device d, ulong stage) => stage != 0 && (stage & ~((ulong)SampledStages(d))) == 0;
     private static bool ExtendedAttachmentScope(Device d, uint layout, ulong stage, ulong access) =>
         ResolveDepthBarrier(d, layout) && stage == ResolveDepthStage && access == ResolveDepthAccess ||
         layout == ColorLayout && stage == ColorStage && access == 0x180u ||
-        layout == ShaderReadLayout && SampledGraphicsScope(stage) && access == 0x20u ||
+        layout == ShaderReadLayout && SampledScope(d, stage) && access == 0x20u ||
         layout == GeneralLayout && stage == ComputeStage && access != 0 && (access & ~(ulong)(ShaderRead | ShaderWrite)) == 0;
 
     private static int ImageBarrier(Device d, CommandBuffer c, FiberTask task, ReadOnlySpan<ulong> f)
@@ -578,10 +579,12 @@ internal sealed unsafe partial class DirectVulkanDevice
             U32(b, 32) != IgnoredFamily || U32(b, 36) != IgnoredFamily || !d.Images.TryGetValue(token, out var image) || !image.Bound || !ReadImageSelection(b[48..], image, out var selected) ||
             (image.Usage & (srcUsage | dstUsage)) != (srcUsage | dstUsage) ||
             ((old == GeneralLayout || next == GeneralLayout) && (d.QueueFlags & 2) == 0) ||
-            ((old is ColorLayout or ShaderReadLayout || next is ColorLayout or ShaderReadLayout || AttachmentDepthLayout(old) || AttachmentDepthLayout(next)) && (d.QueueFlags & 1) == 0)) return Poison(c);
+            ((old == ColorLayout || next == ColorLayout || AttachmentDepthLayout(old) || AttachmentDepthLayout(next)) && (d.QueueFlags & 1) == 0) ||
+            old == ShaderReadLayout && !SampledScope(d, (uint)f[2]) ||
+            next == ShaderReadLayout && !SampledScope(d, (uint)f[3])) return Poison(c);
         if (!TrackImageSelection(d, c, image, token, old, selected, next: next)) return Poison(c);
-        if (old == ShaderReadLayout) srcStage = SampledGraphicsStages;
-        if (next == ShaderReadLayout) dstStage = SampledGraphicsStages;
+        if (old == ShaderReadLayout) srcStage = SampledStages(d);
+        if (next == ShaderReadLayout) dstStage = SampledStages(d);
         if (old == ColorLayout) srcAccess = 0x180u;
         if (next == ColorLayout) dstAccess = 0x180u;
         if (ResolveDepthBarrier(d, old)) { srcStage = ResolveDepthStage; srcAccess = ResolveDepthAccess; }

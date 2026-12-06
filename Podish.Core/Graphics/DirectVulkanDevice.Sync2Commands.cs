@@ -41,7 +41,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool ValidBarrier2(Device d, ReadOnlySpan<byte> b) =>
         ValidStageAccess2(d, U64(b, 16), U64(b, 24)) && ValidStageAccess2(d, U64(b, 32), U64(b, 40));
 
-    private static bool LayoutStage2(ulong stage, ulong access, uint expectedStage, uint expectedAccess)
+    private static bool LayoutStage2(Device d, ulong stage, ulong access, uint expectedStage, uint expectedAccess)
     {
         if (expectedStage == TopStage && expectedAccess == 0) return access == 0 && stage is 0 or TopStage;
         if (expectedStage == TransferStage)
@@ -49,7 +49,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (expectedStage == ComputeStage && expectedAccess == (ShaderRead | ShaderWrite))
             return stage == ComputeStage && access != 0 && (access & ~((ulong)(ShaderRead | ShaderWrite) | StorageRead2 | StorageWrite2)) == 0;
         if (expectedStage == 0x80 && expectedAccess == 0x20)
-            return SampledGraphicsScope(stage) && access is 0x20 or SampledRead2;
+            return SampledScope(d, stage) && access is 0x20 or SampledRead2;
         return stage == expectedStage && access == expectedAccess;
     }
 
@@ -120,7 +120,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 bool release = next == PresentLayout;
                 uint other = release ? old : next;
                 if (!LayoutAccess(other, out uint stage, out uint access, out _) ||
-                    !LayoutStage2(release ? U64(b, 16) : U64(b, 32), release ? U64(b, 24) : U64(b, 40), stage, access) ||
+                    !LayoutStage2(d, release ? U64(b, 16) : U64(b, 32), release ? U64(b, 24) : U64(b, 40), stage, access) ||
                     (release ? U64(b, 40) != 0 || U64(b, 32) is not (0 or 0x2000) :
                         U64(b, 24) != 0 || U64(b, 16) is not (0 or TopStage))) return Poison(c);
                 Span<byte> legacy = stackalloc byte[72]; InitHeader(legacy, 45);
@@ -135,14 +135,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!d.Maintenance2Enabled && (MixedDepthLayout(old) || MixedDepthLayout(next)) || !LayoutAccess(old, out uint ss, out uint sa, out uint su) ||
                 !LayoutAccess(next, out uint ds, out uint da, out uint du) ||
                 next == Undefined || (old == next && !AttachmentDepthLayout(old)) ||
-                !LayoutStage2(U64(b, 16), U64(b, 24), ss, sa) && !ExtendedAttachmentScope(d, old, U64(b, 16), U64(b, 24)) ||
-                !LayoutStage2(U64(b, 32), U64(b, 40), ds, da) && !ExtendedAttachmentScope(d, next, U64(b, 32), U64(b, 40)) ||
+                !LayoutStage2(d, U64(b, 16), U64(b, 24), ss, sa) && !ExtendedAttachmentScope(d, old, U64(b, 16), U64(b, 24)) ||
+                !LayoutStage2(d, U64(b, 32), U64(b, 40), ds, da) && !ExtendedAttachmentScope(d, next, U64(b, 32), U64(b, 40)) ||
                 (image.Usage & (su | du)) != (su | du)) return Poison(c);
             if (!TrackImageSelection(d, c, image, U64(b, 64), old, selected, next: next)) return Poison(c);
             if (old == GeneralLayout) Put64(b, 24, ShaderRead | ShaderWrite);
             if (next == GeneralLayout) Put64(b, 40, ShaderRead | ShaderWrite);
-            if (old == ShaderReadLayout) Put64(b, 16, SampledGraphicsStages);
-            if (next == ShaderReadLayout) Put64(b, 32, SampledGraphicsStages);
+            if (old == ShaderReadLayout) Put64(b, 16, SampledStages(d));
+            if (next == ShaderReadLayout) Put64(b, 32, SampledStages(d));
             if (old == ColorLayout) Put64(b, 24, 0x180u);
             if (next == ColorLayout) Put64(b, 40, 0x180u);
             if (ResolveDepthBarrier(d, old)) { Put64(b, 16, ResolveDepthStage); Put64(b, 24, ResolveDepthAccess); }

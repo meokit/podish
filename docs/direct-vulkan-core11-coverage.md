@@ -210,9 +210,9 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxBoundDescriptorSets | 4 | 32 | 4 | PASS | Query + CreateLayout |
 | limits.maxPerStageDescriptorUniformBuffers | 12 | 1048576 | 72 | PASS | native 12/24/72 compute, plus 36 vertex and 36 fragment ranges |
 | limits.maxDescriptorSetUniformBuffers | 72 | 1048576 | 72 | PASS | all 72 distinct ranges consumed in native compute and graphics |
-| limits.maxPerStageDescriptorSamplers | 16 | 1048576 | 48 | PASS | 48 combined static elements per graphics stage; 16 separate sampler descriptors |
+| limits.maxPerStageDescriptorSamplers | 16 | 1048576 | 48 | PASS | 48 combined static elements per graphics stage; 16 separate; scalar compute explicit LOD |
 | limits.maxDescriptorSetSamplers | 96 | 1048576 | 96 | PASS | 96 actual combined static elements across vertex and fragment |
-| limits.maxPerStageDescriptorSampledImages | 16 | 1048576 | 48 | PASS | 48 combined static elements per graphics stage; 16 separate sampled-image descriptors |
+| limits.maxPerStageDescriptorSampledImages | 16 | 1048576 | 48 | PASS | 48 combined static elements per graphics stage; 16 separate; scalar compute explicit LOD |
 | limits.maxDescriptorSetSampledImages | 96 | 1048576 | 96 | PASS | 96 actual combined static elements across vertex and fragment |
 | limits.maxPerStageDescriptorStorageImages | 4 | 1048576 | 2 | BLOCKER | two typed compute storage images |
 | limits.maxDescriptorSetStorageImages | 24 | 1048576 | 2 | BLOCKER | two typed compute storage images |

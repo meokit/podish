@@ -500,6 +500,37 @@ public sealed class DirectVulkanShaderTargetTests
     }
 
     [Fact]
+    public void PinnedValidatorReflectsComputeSamplerAndDistinctStorageWrite()
+    {
+        string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);
+        if (string.IsNullOrEmpty(path)) return;
+        using var validator = DirectVulkanShaderValidator.TryLoad(path, NullLogger.Instance);
+        Assert.NotNull(validator);
+        using var source = new StreamReader(typeof(DirectVulkanShaderTargetTests).Assembly.GetManifestResourceStream("ComputeSampledImageShaderFixtures")!);
+        int accepted = 0;
+        foreach (Match module in Regex.Matches(source.ReadToEnd(), @"static const uint32_t (\w+)\[\] = \{([^}]+)\};"))
+        {
+            var words = Regex.Matches(module.Groups[2].Value, @"0x([\da-fA-F]{8})u").Select(m => Convert.ToUInt32(m.Groups[1].Value, 16)).ToArray();
+            int rc = validator!.Check(MemoryMarshal.AsBytes(words.AsSpan()), false, false, false, ShaderTarget.Vulkan10, false, out var shader);
+            if (module.Groups[1].Value.Contains("unsupported"))
+            {
+                Assert.Equal(-8, rc);
+                Assert.Null(shader);
+                continue;
+            }
+            Assert.Equal(0, rc);
+            Assert.Equal(32u, shader!.Stage);
+            Assert.Equal(new DirectVulkanShaderValidator.SampleRequirement(new(0, 0, 0), null, 1, 32),
+                Assert.Single(shader.Samples));
+            Assert.Equal(new DirectVulkanShaderValidator.StorageImageRequirement(new(0, 1, 0), true, false, true),
+                Assert.Single(shader.StorageImages!));
+            Assert.True(shader.ComputeDomain!.Allows(2, 2, 1));
+            ++accepted;
+        }
+        Assert.Equal(1, accepted);
+    }
+
+    [Fact]
     public void PinnedValidatorReflectsScalarSubpassInputAndRejectsUnsupportedIndex()
     {
         string? path = Environment.GetEnvironmentVariable(DirectVulkanShaderValidator.LibraryEnvironment);

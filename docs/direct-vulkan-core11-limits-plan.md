@@ -2058,3 +2058,24 @@ are rejected in the direct fixture. Multisample/depth or layered
 inputs, input arrays, feedback, arbitrary attachment graphs and
 dynamic-rendering local read remain unsupported (minimum 4 input
 attachments still a blocker).
+
+### Compute sampled image
+
+The compute profile now reflects a scalar 2D combined sampler
+with explicit constant finite LOD (0..3), independently from
+storage-image load/store metadata. It uses the same typed bound
+descriptor/view/sampler and per-cell shader-read validation as
+graphics, with the compute binding point and stage. The combined
+graphics/compute native queue widens image barrier stage scopes
+only to stages supported by the queue, for both legacy and sync2.
+Aliasing the sampled image with the GENERAL-layout storage output
+or sampling undefined/untransitioned cells fails before recording
+a native dispatch. The four-workgroup 4x4 native compute fixture
+samples the uploaded 8x8 texture at different invocation-dependent
+UVs, writes a distinct permuted RGBA8 storage image, checks all 64
+GPU output texels, then uses the result as a real fragment texture
+(288-pixel rendering oracle). Legacy and high-bit sync2 sampled
+barriers are both exercised. The old imageLoad path still passes.
+Dynamic compute LOD, separate compute samplers, compute opaque
+arrays and wider compute sampling domains remain outside this
+slice; descriptor capacity and feature bits are unchanged.

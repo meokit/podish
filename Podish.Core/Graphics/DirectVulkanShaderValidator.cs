@@ -725,7 +725,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 _inputAttachmentReads.Add(input);
                 return true;
             }
-            if (MultiCompute && (opaqueResult || op is Op.ImageRead or Op.ImageWrite))
+            if (MultiCompute && (opaqueResult && _storageImageTypes.Contains(typeId) || op is Op.ImageRead or Op.ImageWrite))
             {
                 if (op == Op.Load && opaqueResult && _storageImageTypes.Contains(typeId) && w.Length == 4 &&
                     _variables[w[3]] is { TypeId: not 0, Storage: UniformConstant } variable && _types[variable.TypeId].A == typeId)
@@ -748,11 +748,11 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             }
             if (opaqueResult || op is Op.SampledImage or Op.ImageSampleImplicitLod or Op.ImageSampleExplicitLod)
             {
-                if (_model is not (Vertex or Fragment)) return false;
+                if (_model is not (Vertex or Fragment or Compute)) return false;
                 switch (op)
                 {
                     case Op.Load:
-                        if (!opaqueResult || w.Length != 4) return false;
+                        if (!opaqueResult || w.Length != 4 || _storageImageTypes.Contains(typeId)) return false;
                         if (_opaquePointers.TryGetValue(w[3], out var pointer))
                         {
                             if (_types[typeId].Kind != Op.TypeSampledImage ||
@@ -783,7 +783,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         // Initial vertex profile: reviewed 2D views and
                         // explicit finite constant LOD, never derivatives
                         // or opaque descriptor indexing in vertex shaders.
-                        if (_model == Vertex && (!explicitLod || sample.Sampler != 0 || viewType != 1 || w.Length != 7 || w[5] != 2 ||
+                        if (_model is Vertex or Compute && (!explicitLod || sample.Sampler != 0 || viewType != 1 || w.Length != 7 || w[5] != 2 ||
                             !_floatConstants.TryGetValue(w[6], out float vertexLod) || !float.IsFinite(vertexLod) || vertexLod < 0 || vertexLod > 3))
                             return false;
                         if (FloatInterfaceComponents(_valueTypes[w[4]]) != (viewType == 1 ? 2u : 3u) ||
@@ -1345,13 +1345,16 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         opaqueCount = arrayCount;
                         opaqueType = _types[opaqueType].A;
                     }
-                    if ((_model is not (Vertex or Fragment) && !(MultiCompute && opaqueCount == 1 && _storageImageTypes.Contains(opaqueType))) || !OpaqueType(opaqueType) ||
+                    bool storageImage = _storageImageTypes.Contains(opaqueType);
+                    if ((_model is not (Vertex or Fragment or Compute) ||
+                        storageImage && (!MultiCompute || opaqueCount != 1) ||
+                        _model == Compute && (opaqueCount != 1 || _inputAttachmentTypes.Contains(opaqueType))) || !OpaqueType(opaqueType) ||
                         !_descriptorSets.TryGetValue(id, out uint sampleSet) || sampleSet >= DirectVulkanPhysicalProfile.DescriptorSetsCap ||
                         !_bindings.TryGetValue(id, out uint sampleBinding) || sampleBinding >= 32 ||
                         declaredBindings.Count >= bindingCap || !declaredBindings.Add((sampleSet, sampleBinding))) return null;
                     var address = new DescriptorAddress(sampleSet, sampleBinding, 0);
                     if (!resources.Add(address)) return null;
-                    if (MultiCompute ? ++storageResources > storageCap : (opaqueResources += opaqueCount) > opaqueCap) return null;
+                    if (storageImage ? ++storageResources > storageCap : (opaqueResources += opaqueCount) > opaqueCap) return null;
                     if (_inputAttachmentTypes.Contains(opaqueType))
                     {
                         if (_model != Fragment || opaqueCount != 1 || inputAttachments.Count != 0 ||
@@ -1359,7 +1362,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             !_inputAttachmentReads.Contains(id)) return null;
                         inputAttachments.Add(new(address, index));
                     }
-                    else if (MultiCompute)
+                    else if (storageImage)
                     {
                         if (!_storageImageAccesses.TryGetValue(id, out var access) ||
                             _nonWritableImages.Contains(id) == _nonReadableImages.Contains(id)) return null;
@@ -1544,7 +1547,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 }
                 uint imageType = image.ValueType;
                 if (_types[imageType].Kind == Op.TypeSampledImage) imageType = _types[imageType].A;
-                samples.Add(new SampleRequirement(image.Address with { Element = sample.Element }, sampler, _types[imageType].B, _model == Vertex ? 1u : 16u, image.Count));
+                samples.Add(new SampleRequirement(image.Address with { Element = sample.Element }, sampler, _types[imageType].B, _model == Vertex ? 1u : _model == Fragment ? 16u : 32u, image.Count));
             }
             if (_inputAttachmentCapability != (inputAttachments.Count != 0) ||
                 inputAttachments.Count != _inputAttachmentIndices.Count || inputAttachments.Count != _inputAttachmentReads.Count ||
