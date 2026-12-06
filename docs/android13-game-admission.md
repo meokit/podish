@@ -1020,3 +1020,25 @@ request without buffer mutation, queue fences and actual draw/display.
 `readback-window-final.log` verified the existing real dynamic
 Android GLES3 EGL window's four GPU-only submissions. The real
 full-framework GLSurfaceView acceptance remains separate.
+
+On the same exact locally generated Activity APK, the complete Browser
+readback-repair trial `frame-lifecycle-browser-readback/` reached 60
+consecutive correct app GPU-readback colors with strictly monotonic
+completion timestamps. The actual app BLAST SurfaceFlinger history
+contains 60 desired, 60 real actual-present and 60 ready timestamp
+rows; there are 59 distinct actual-present times, so do not count
+all rows as unique presented frames. Despite that producer and
+SurfaceFlinger progress, the actual 540×320 canvas shows the synthetic
+title/navigation UI but the entire expected GL view is black. Its
+central RGB and six-bit expected frame number both fail mechanical
+QA. The whole-display queue recorded 195 actual submissions and 195
+GPU completions, not distinct application frames. The single actual
+Browser canvas click at the current app-provided guest target (269,168)
+was issued, but no app DOWN/UP receipt was established and the bounded
+TOUCH_DELIVERY gate failed. No further input or pause/resume was run.
+The final logcat snapshot was empty, so the extraction now preserves
+the earlier actual phase snapshot; `summary-reanalyzed.json` and
+`app-frame-readback-reanalyzed.csv` retain the 60 verified rows without
+changing the original trial artifacts. This is a specific remaining
+producer-to-final-composition content blocker, not a failure to execute
+the GL draw or a gameplay benchmark.

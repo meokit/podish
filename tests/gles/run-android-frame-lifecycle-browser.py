@@ -96,6 +96,19 @@ def stage_app_logs(markers):
     return {key:"\n".join(value)+"\n" for key,value in logs.items()}
 
 
+def combine_app_logs(app_logs, actual_tagged):
+    # logcat is a finite buffer. A later empty snapshot must not erase
+    # earlier real stage evidence. Deduplicate exact timestamped messages,
+    # retaining different attempts/frames that have distinct timestamps.
+    events={}
+    for text in [actual_tagged,*app_logs.values()]:
+        for line in text.splitlines():
+            match=re.search(r" ns=(\d+)$",line)
+            if match:
+                events[line]=int(match[1])
+    return "\n".join(sorted(events,key=events.get))+"\n"
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("out","native-probe-out","wwwroot","base-image","chrome"):
@@ -142,7 +155,7 @@ def main():
     for stage,value in app_logs.items():
         (a.out/(stage+"-app.log")).write_text(value)
     actual_tagged="\n".join(m.group(1) for m in re.finditer(r"^I/PodishFrameProbe\(\s*\d+\): (.*)$",log,re.M))
-    app=app_logs.get("final") or max([actual_tagged,*app_logs.values()],key=len)
+    app=combine_app_logs(app_logs,actual_tagged)
     (a.out/"app-extracted.log").write_text(app)
     rows=evidence.decoded_frames(app)
     with (a.out/"app-frame-readback.csv").open("w") as f:

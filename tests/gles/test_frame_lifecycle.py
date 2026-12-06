@@ -45,3 +45,7 @@ class FrameLifecycleParser(TestCase):
             "GAME_ADMISSION APP_LOG_END=phase1",
         ])
         self.assertEqual(stage,{"phase1":"FRAME phase=1 seq=1\n"})
+        earlier="LIFECYCLE CREATE ns=10\nFRAME phase=1 seq=1 ns=20\n"
+        later="FRAME phase=1 seq=1 ns=20\nLIFECYCLE PAUSED phase=1 ns=30\n"
+        self.assertEqual(browser_module.combine_app_logs({"phase1":earlier,"final":"\n"},later),
+                         earlier+"LIFECYCLE PAUSED phase=1 ns=30\n")
