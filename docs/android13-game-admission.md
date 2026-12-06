@@ -961,3 +961,15 @@ separate logger clock domain, final capture and explicit per-stage
 lifecycle gates. No game FPS or continuous presented frame sequence is
 inferred. Synthetic parser tests are separate:
 `python3 -m unittest discover -s tests/gles -p test_frame_lifecycle.py`.
+
+The independent Native ANGLE Metal run `frame-lifecycle-angle/` with
+the normal foreground screen-on flag also installed/launched, produced
+four consecutive actual GPU-readback frames and four real 257×193
+transfer submissions. The end host image shows the earlier visible
+barcode 3, not proof of all four completed presents. The same normal
+framework event sequence occurred: stock SystemUI binder death,
+keyguard shown, TOP_SLEEPING, then app pause reason sleep. The trial
+was bounded and blocked at phase1. This confirms a common native
+Activity interruption on both ANGLE and Zink without attributing it
+to the GL backend. No host fault occurred. Further identical native
+app runs should wait for a platform lifecycle stability fix.
