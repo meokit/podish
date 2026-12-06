@@ -434,6 +434,20 @@ internal sealed class PersistentIndexedInode(ulong ino, PersistentIndexedSuperBl
         return base.GetReadableSegments(file, offset, length);
     }
 
+    // MappingBackedInode's host-vector fast path batches writes without calling
+    // WriteFromHost. Use the shared bounded guest-buffer path on every host so
+    // the same growth check applies to write(2), pwrite(2), and writev(2).
+    public override ValueTask<int> WriteV(Engine engine, LinuxFile file, FiberTask? task,
+        ArraySegment<Iovec> iovs, long offset, int flags) =>
+        WriteVViaHostBuffer(engine, file, task, iovs, offset, flags);
+
+    protected override int PrepareHostMappedWrite(LinuxFile? file, long length, long offset)
+    {
+        if (length < 0 || offset < 0 || offset > long.MaxValue - length)
+            return -(int)Errno.EINVAL;
+        return length == 0 ? 0 : sb.CanResize(this, Math.Max((long)Size, offset + length));
+    }
+
     public override int WriteFromHost(FiberTask? task, LinuxFile file, ReadOnlySpan<byte> buffer, long offset)
     {
         if (Type != InodeType.File) return -(int)Errno.EINVAL;

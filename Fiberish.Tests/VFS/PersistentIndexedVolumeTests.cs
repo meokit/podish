@@ -1,3 +1,4 @@
+using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.VFS;
@@ -109,6 +110,33 @@ public class PersistentIndexedVolumeTests
             Assert.Equal(0, sb.UsedBytes);
             mount.Put();
         }
+    }
+
+    [Fact]
+    public async Task GuestVectorWrite_StopsAtQuota_OnNativeMappedHost()
+    {
+        using var memory = new MemoryRuntimeContext();
+        var runtime = new TestRuntimeFactory(memory);
+        using var engine = runtime.CreateEngine();
+        var vma = runtime.CreateAddressSpace();
+        const uint address = 0x51000;
+        vma.Mmap(address, 8192, Protection.Read | Protection.Write,
+            MapFlags.Private | MapFlags.Fixed | MapFlags.Anonymous, null, 0, "[quota-test]", engine);
+        Assert.True(vma.HandleFault(address, true, engine));
+        Assert.True(vma.HandleFault(address + 4096, true, engine));
+        Assert.True(engine.CopyToUser(address, new byte[8192]));
+
+        var sb = Open(memory, new TestStorage(), quota: 4096);
+        var mount = new Mount(sb, sb.Root);
+        var file = File(sb.Root, "data"u8);
+        var fd = new LinuxFile(file, FileFlags.O_RDWR, mount);
+        var iov = new ArraySegment<Iovec>([new Iovec { BaseAddr = address, Len = 8192 }]);
+        Assert.Equal(4096, await file.Inode!.WriteV(engine, fd, null, iov, 0, 0));
+        Assert.Equal(4096UL, file.Inode.Size);
+        Assert.Equal(-(int)Errno.ENOSPC, await file.Inode.WriteV(engine, fd, null, iov, 4096, 0));
+        Assert.Equal(0, sb.Commit());
+        fd.Close();
+        mount.Put();
     }
 
     [Fact]
