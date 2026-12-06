@@ -735,3 +735,21 @@ system confirmation nor game UI. No related fatal was detected.
 Independent per-run `qa-agent-review.json` files contain the actual PNG
 hashes. This is evidence of a remaining native game-frame blocker without a
 visible modal, not delivery of a successful tap or gameplay.
+
+### Browser Mindustry on the actual capacity build
+
+Full framework trial `browser-games-capacity/mindustry/` on the new
+Browser WebGPU publish reached BOOT_READY after about 205 host seconds.
+The genuine default guest MemTotal and /data filesystem capacity both
+reported 1,572,864 KiB total, with 488,424 KiB used and 1,084,440 KiB
+available before installation. Unmodified pm install returned Success,
+and am start -W returned zero. Zygote started the real game process
+1202; it loaded `libGLES_podish_webgpu.so`, then exited cleanly (0) before
+the required same-snapshot focused/resumed/drawn activity. There is
+no confirmed Mindustry renderer or EGL config error in this particular
+Browser run; do not extrapolate the Native exact RGB888 error to it.
+The separate KeyChain exception and stock DefaultDispatch fatal were
+not the game's process. The reviewed final actual 540×320 canvas is
+uniform pale grey, no game scene. Status BLOCKED_AT_LAUNCH, no input
+or game FPS. Raw guest markers, console, host metrics and independent
+capture review are retained.
