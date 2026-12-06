@@ -7,6 +7,7 @@ from run import classify, guest_script, CATALOG, local_export, digest, HERE, hos
 from native_launch import command
 from frame_metrics import calculate
 from crash_evidence import analyze
+from batch import stops_backend
 from system_modal import immersive_ok_target
 
 PKG = CATALOG["games"][0]["package"]
@@ -137,6 +138,11 @@ F/libc: Fatal signal 11 (SIGSEGV), fault addr 0x20 in tid 10 (hwuiTask), pid 9 (
         self.assertEqual(analyze(guest+trap,PKG)["status"],"FAIL_APP_CRASH")
         killed="I/Zygote: Process 1209 exited due to signal 9 (Killed)"
         self.assertIsNone(analyze(guest+killed,PKG)["status"])
+    def test_batch_stops_backend_after_spontaneous_host_crash(self):
+        self.assertTrue(stops_backend({"status":"BLOCKED_AT_HOST_RUNTIME"}))
+        self.assertTrue(stops_backend({"status":"BLOCKED_AT_BOOT"}))
+        self.assertFalse(stops_backend({"status":"FAIL_APP_CRASH"}))
+        self.assertFalse(stops_backend({"status":"BLOCKED_AT_LAUNCH"}))
     def test_anr(self):
         self.assertEqual(analyze(f"ANR in {PKG}",PKG)["status"],"FAIL_APP_ANR")
 

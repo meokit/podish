@@ -123,6 +123,8 @@ inadequate and the trial is stopped as `OBSERVABILITY_BLOCKED`, not
 classified as a guest boot failure.
 
 Repeat or batch runs, **serially**, with new artifact directories.
+Pass repeatable `--game` selectors to batch to run only selected catalog
+games within the chosen `--priority` (e.g. `--priority P1 --game stk --game unciv`).
 For metadata-only verification of all available pinned APKs,
 `batch.py --priority P1 --backend native-angle --preflight-only
 --apk-dir "$cache" --build-tools "$bt" --out "$out/apk-batch"`
@@ -141,6 +143,8 @@ python3 "$games/batch.py" --priority P0 --backend browser-angle \
     --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 ```
 
+A spontaneous native host runtime crash closes the current backend sweep; remaining
+selected games are `NOT_RUN` rather than repeating that path.
 A shared framework boot/observability blocker or an actual app and stock
 process fault with identical signal, address, PC and LR stops subsequent
 games on that backend (NOT_RUN, reason recorded). An unrelated stock

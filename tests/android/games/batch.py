@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serial admission sweep; a common framework boot blocker stops that backend."""
+"""Serial admission sweep; a common platform blocker stops that backend."""
 import argparse
 import csv
 import json
@@ -8,12 +8,17 @@ import subprocess
 import sys
 from run import CATALOG, HERE, REPO, write_json
 
+def stops_backend(result):
+    return result["status"] in ("BLOCKED_AT_BOOT", "OBSERVABILITY_BLOCKED", "BLOCKED_AT_HOST_RUNTIME") or bool(result.get("shared_platform_fault"))
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend",choices=CATALOG["backends"],required=True)
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--apk-dir",type=Path,required=True)
     parser.add_argument("--priority",choices=["P0","P1","P2"],default="P0")
+    parser.add_argument("--game",action="append",choices=[g["id"] for g in CATALOG["games"]],
+                        help="Limit the sweep to selected game(s) within --priority")
     parser.add_argument("--preflight-only",action="store_true")
     parser.add_argument("--dismiss-system-dialog",action="store_true")
     for name in ("build-tools","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","timeout","window-finder","observe-after-admission","zink-library","zink-driver","vulkan-driver","vulkan-hal","local-export-manifest"):
@@ -39,7 +44,7 @@ def main():
     results=[]
     boot_blocker=None
     for game in CATALOG["games"]:
-        if game["priority"]>args.priority:
+        if game["priority"]>args.priority or (args.game and game["id"] not in args.game):
             continue
         gid=game["id"]
         backend=CATALOG["backends"][args.backend]
@@ -53,7 +58,7 @@ def main():
         elif args.backend=="native-zink" and gid=="godot-squash" and not args.preflight_only:
             row.update(status="NOT_SUPPORTED",reason="Godot Compatibility requires GLES3; native Zink currently negotiates GLES2 only")
         elif boot_blocker:
-            row["reason"]=f"Shared framework gate blocked by {boot_blocker}"
+            row["reason"]=f"Shared backend gate blocked by {boot_blocker}"
         elif not backend["adapter"] or (not game.get("sha256") and not local):
             row["reason"]=game.get("status","Adapter or pinned APK not prepared")
         elif not apk.is_file():
@@ -80,8 +85,8 @@ def main():
             if summary.exists():
                 result=json.loads(summary.read_text())
                 row.update(status=result["status"],reason=result["error"])
-                if result["status"] in ("BLOCKED_AT_BOOT","OBSERVABILITY_BLOCKED") or result.get("shared_platform_fault"):
-                    boot_blocker=gid
+                if stops_backend(result):
+                    boot_blocker=f"{gid} ({result['status']})"
             else:
                 row.update(status="RUNNER_ERROR",reason=f"runner exited {p.returncode} without summary")
         results.append(row)
