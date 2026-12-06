@@ -216,6 +216,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 (d.Native, (ulong)handle.Native, offset, size, flags, &pointer);
             if (rc != 0) return Result(rc);
             VmArea? area = null;
+            LinuxFile? mmapFile = null;
             var memory = c.Task.Process.Mem;
             try
             {
@@ -227,6 +228,9 @@ internal sealed unsafe partial class DirectVulkanDevice
                     ulong delta = offset - pageOffset;
                     ulong mapSize = RoundUp(checked(length + delta), 4096);
                     if (mapSize > allocation.BackingSize - pageOffset) throw new VkFailure(-5);
+                    // The allocation owns its open file; each guest VMA owns a separate mapping hold.
+                    mmapFile = new LinuxFile(allocation.File.LivePath, allocation.File.Flags,
+                        LinuxFile.ReferenceKind.MmapHold, allocation.File.OpenedInode);
                     using (ProcessAddressSpaceSync.EnterAddressSpaceScope(c.Task.CPU))
                     {
                         ulong alignment = Math.Max(4096ul, d.MapAlignment);
@@ -235,7 +239,8 @@ internal sealed unsafe partial class DirectVulkanDevice
                         ulong hint = checked(gap + (unchecked(pageOffset - gap) & (alignment - 1)));
                         ulong address = memory.Mmap(hint, mapSize, Protection.Read | Protection.Write,
                             MapFlags.Shared | MapFlags.FixedNoReplace,
-                            allocation.File, checked((long)pageOffset), "Vulkan imported host memory", c.Task.CPU);
+                            mmapFile, checked((long)pageOffset), "Vulkan imported host memory", c.Task.CPU);
+                        mmapFile = null; // ownership transferred to VMA
                         area = memory.FindVmArea(address)!; area.DontFork = true;
                         guest = address + delta;
                     }
@@ -258,6 +263,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             catch
             {
+                mmapFile?.Close();
                 if (area != null) memory.UnmapDeviceStaging(c.Task.CPU, area, area.Start, area.Length);
                 ((delegate* unmanaged<nint, ulong, void>)RequireProc(d, "vkUnmapMemory"))(d.Native, (ulong)handle.Native);
                 throw;

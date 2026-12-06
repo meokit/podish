@@ -237,3 +237,18 @@ recording overlap, zero standard VVL errors, abnormal retirement and bounded
 quarantine. PGR1 presentation remains separately exercised using
 `run-android-vulkan-loader.sh` with the native-buffer, color, present and sync2
 flags plus the real gralloc and compositor libraries.
+
+### Imported backing ownership
+
+An imported Vulkan allocation keeps its own open-file reference for the
+allocation lifetime. Each direct guest mapping transfers a separate
+`MmapHold` reference to the VMA. Releasing a mapping does not close the
+allocation's owner file. The shared anonymous GPU backing removes its
+aliases on the final open-file close, not on a mapping-hold close; mapping
+references continue to protect the backing until normal teardown.
+
+`SharedGpuMappedInodeTests` checks ordinary repeated map/unmap ownership
+and owner-close-before-unmap ordering. This fix is intentionally separate
+from experimental native mapping diagnostics and deferred allocation
+retirement. Neither of those experimental mechanisms is required by the
+ownership contract above.

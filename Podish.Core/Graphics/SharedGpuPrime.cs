@@ -80,7 +80,11 @@ internal sealed class SharedGpuMappedInode : MappingBackedInode
     public override void Release(LinuxFile file)
     {
         base.Release(file);
-        AnonymousInodeLifecycle.CloseAliasesAndFinalize(this, "GPU shared backing close");
+        // Only finalize the anonymous inode when its last open-file reference closes.
+        // An MmapHold release must not tear down the backing dentry/link while the
+        // owning allocation (or PRIME backing) file is still alive and may be re-mapped.
+        if (file.Kind != LinuxFile.ReferenceKind.MmapHold && FileOpenRefCount <= 1)
+            AnonymousInodeLifecycle.CloseAliasesAndFinalize(this, "GPU shared backing close");
     }
 
     protected override void OnFinalizeDelete()
