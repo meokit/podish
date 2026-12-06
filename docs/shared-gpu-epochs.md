@@ -14,8 +14,7 @@ guest's retire fence or on a guest receiving `wl_buffer.release`.
   returns an epoch with an emulator-owned `Ready` completion. Duplicate
   reservations fail. A reservation closes admission of new consumers.
   Wait for Ready **outside** the device/owner or display locks, together
-  with any legitimate guest acquire fence. The ready fast path is
-  synchronous. After revalidating the owner/native import, `TryBegin()`
+  with any legitimate guest acquire fence. The ready fast path does not need a scheduler wait. After revalidating the owner/native import, `TryBegin()`
   atomically checks there are no consumers and begins the epoch. Never
   submit GPU writes to the backing without a successful begin.
 * `write.Publish()` is permitted only after actual native GPU completion
@@ -29,10 +28,14 @@ guest's retire fence or on a guest receiving `wl_buffer.release`.
   after GPU retirement; quarantine on uncertain native completion. Disposing
   the import also cancels its epoch after native retirement. No stale
   epoch can begin, publish, or cancel a newer reservation.
-* Consumers sample the backing's `SnapshotPublished()` before waiting
-  on external readiness and atomically `TryRead(ticket, out reader)`
-  before handing the frame to a presenter. A missing/stale publication
-  or active/reserved writer rejects the attachment. A concurrent writer
+* Synchronous consumers may sample the backing's `SnapshotPublished()`.
+  Explicit-sync consumers sample `SnapshotForAcquire(acquire)` before
+  waiting, and atomically `TryRead(ticket, out reader)` before handing
+  the frame to a presenter. An active, actually submitted writer can
+  expose exactly its pending ticket, only when the acquire fence is
+  that write's completion or a merge containing it. A reader cannot
+  enter until actual publication. A missing/stale ticket or unrelated
+  acquire fence rejects the attachment. A concurrent writer
   cannot pass `TryBegin` while any read is held. The ticket is a host
   sequence for that backing, not an untrusted guest fence sequence.
   A neutral guest fence alone cannot grant access to an active write.
@@ -51,11 +54,23 @@ State transitions (all under a small per-backing monitor):
 ```
 unpublished/published -- reserve --> reserved -- readers=0, begin --> writing
 reserved -- cancel --> previous publication
+writing -- actual submit, advertise exact completion fence --> writing(pending ticket)
 writing -- GPU complete, publish --> published(new sequence)
 writing -- retired, cancel --> unpublished
 published -- read(ticket) --> published + N readers
 reader retirement -- last reference --> signal reserved writer Ready
 ```
+
+`GpuSubmissionCompletion` is the common GPU-completion boundary.
+After a successful native submission, `Advertise()` assigns the active
+write a unique pending ticket. On actual GPU retirement, success
+publishes before signaling its virtual fence. Retired failure abandons
+the write, invalidating its ticket; unproven retirement leaves the active
+epoch with the import owner. A failed virtual fence wakes waiters with
+an error and may not authorize a consumer. Fence merges propagate
+success/failure without CLR threadpool dependence, and canceled tickets
+are never reused. Browser GPU objects which do not expose native LINEAR
+pages use the same virtual completion without a PGR1 write epoch.
 
 Signals occur outside the backing monitor. Cancellation and late retirement
 signal only the exact reserved epoch's completion object. An active native

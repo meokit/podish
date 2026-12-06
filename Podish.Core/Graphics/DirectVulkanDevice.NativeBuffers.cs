@@ -366,7 +366,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             try
             {
                 ready = VirtualGpuSyncFile.GetFence(file);
-                if (!syscalls.TryFreeMatchingFD(fd, file, task) || ready == null) return InvalidExternalHandle;
+                if (!syscalls.TryFreeMatchingFD(fd, file, task) || ready == null || ready.Failed) return InvalidExternalHandle;
             }
             finally { file.Close(); }
         }
@@ -379,6 +379,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         SharedGpuEpochs.WriteEpoch? write = null;
         if (ready is not { Signaled: false })
         {
+            if (ready?.Failed == true) return InvalidExternalHandle;
             write = imported!.Lease.ReserveWrite(task.CommonKernel);
             if (write == null) return InitializationFailed;
             ready = write.Ready;

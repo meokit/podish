@@ -382,7 +382,7 @@ internal sealed class WlSurfaceResource : WaylandResource
     {
         var attachedBuffer = _pendingAttachment ? _pending.Buffer : null;
         var epochs = (attachedBuffer?.Gpu as LinearPrimeScanoutBuffer)?.Epochs;
-        ulong? published = epochs?.SnapshotPublished();
+        ulong? published = epochs?.SnapshotForAcquire(ExplicitSync?.Acquire);
         if (attachedBuffer is { RequiresAcquireFence: true, Destroyed: true })
             throw new WaylandProtocolException(ObjectId, 0, "The attached PRIME buffer was destroyed before commit.");
         var release = PendingExplicitRelease;

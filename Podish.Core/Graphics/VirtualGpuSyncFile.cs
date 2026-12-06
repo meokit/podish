@@ -14,11 +14,39 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
     private readonly object? _timeline = timeline;
     private readonly uint _ring = ring;
     private readonly ulong _sequence = sequence;
-    private volatile bool _signaled = signaled;
-    private TaskCompletionSource? _completion;
+    private volatile int _status = signaled ? 1 : 0;
+    private List<WeakReference<VirtualGpuFence>>? _dependents;
     private (VirtualGpuFence First, VirtualGpuFence Second)? _dependencies;
     internal AsyncWaitQueue Ready { get; } = new(scheduler);
-    internal bool Signaled => _signaled;
+    internal bool Signaled => _status != 0;
+    internal bool Failed => _status < 0;
+    internal int Status => _status;
+
+    // A pending write may be admitted only by its own real completion
+    // dependency (including a sync_file merge). Never trust a guest's
+    // unrelated signaled fd as authority for a new publication.
+    internal bool Covers(VirtualGpuFence target)
+    {
+        if (ReferenceEquals(this, target)) return true;
+        lock (_gate)
+            if (_dependencies == null) return false;
+        var pending = new Stack<VirtualGpuFence>();
+        var visited = new HashSet<VirtualGpuFence>();
+        pending.Push(this);
+        while (pending.TryPop(out var next))
+        {
+            if (ReferenceEquals(next, target)) return true;
+            if (!visited.Add(next)) continue;
+            if (visited.Count > 4096) return false;
+            lock (next._gate)
+                if (next._dependencies is { } inputs)
+                {
+                    pending.Push(inputs.First);
+                    pending.Push(inputs.Second);
+                }
+        }
+        return false;
+    }
 
     internal bool TryMerge(VirtualGpuFence other, out VirtualGpuFence merged)
     {
@@ -28,43 +56,74 @@ internal sealed class VirtualGpuFence(KernelScheduler scheduler, object? timelin
 
     internal VirtualGpuFence Merge(VirtualGpuFence other)
     {
-        if (ReferenceEquals(this, other) || other.Signaled) return this;
-        if (Signaled) return other;
-        if (TryMerge(other, out var later)) return later;
+        if (ReferenceEquals(this, other) || other.Status == 1) return this;
+        if (Status == 1) return other;
+        if (!Failed && !other.Failed && TryMerge(other, out var later)) return later;
 
         var merged = new VirtualGpuFence(scheduler) { _dependencies = (this, other) };
-        _ = Task.WhenAll(Completion(), other.Completion()).ContinueWith(static (_, state) =>
-        {
-            if (((WeakReference<VirtualGpuFence>)state!).TryGetTarget(out var fence) &&
-                fence._dependencies is { } inputs && inputs.First.Signaled && inputs.Second.Signaled)
-                fence.Signal();
-        }, new WeakReference<VirtualGpuFence>(merged), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
+        var weak = new WeakReference<VirtualGpuFence>(merged);
+        RegisterDependent(weak);
+        other.RegisterDependent(weak);
         return merged;
     }
 
-    private Task Completion()
+    private void RegisterDependent(WeakReference<VirtualGpuFence> dependent)
     {
-        lock (_gate)
-            return _signaled ? Task.CompletedTask : (_completion ??= new TaskCompletionSource()).Task;
-    }
-
-    internal void Signal()
-    {
-        TaskCompletionSource? completion;
         lock (_gate)
         {
-            if (_signaled) return;
-            _signaled = true;
-            completion = _completion;
-            _completion = null;
-            _dependencies = null;
+            if (!Signaled)
+            {
+                _dependents ??= [];
+                if (_dependents.Count >= 128)
+                    _dependents.RemoveAll(weak => !weak.TryGetTarget(out _));
+                _dependents.Add(dependent);
+                return;
+            }
         }
-        completion?.SetResult();
-        if (scheduler.IsSchedulerThread) Ready.Set();
-        else scheduler.ScheduleFromAnyThread(Ready.Set);
+        if (dependent.TryGetTarget(out var merged) && merged.MergeStatus() is int status)
+            merged.Complete(status);
     }
 
+    private int? MergeStatus()
+    {
+        lock (_gate)
+            return _dependencies is { } inputs && inputs.First.Signaled && inputs.Second.Signaled
+                ? inputs.First.Failed || inputs.Second.Failed ? -(int)Errno.EIO : 1
+                : null;
+    }
+
+    internal void Signal() => Complete(1);
+    internal void Fail() => Complete(-(int)Errno.EIO);
+
+    private void Complete(int status)
+    {
+        // No CLR ThreadPool or browser event loop is needed to propagate
+        // fence merges. Iterative propagation avoids guest-built deep
+        // dependency chains recursively exhausting the native stack.
+        var pending = new Stack<(VirtualGpuFence Fence, int Status)>();
+        pending.Push((this, status));
+        while (pending.TryPop(out var item))
+        {
+            var fence = item.Fence;
+            List<WeakReference<VirtualGpuFence>>? dependents;
+            lock (fence._gate)
+            {
+                if (fence.Signaled) continue;
+                fence._status = item.Status;
+                dependents = fence._dependents;
+                fence._dependents = null;
+                fence._dependencies = null;
+            }
+            if (fence.Scheduler.IsSchedulerThread) fence.Ready.Set();
+            else fence.Scheduler.ScheduleFromAnyThread(fence.Ready.Set);
+            if (dependents == null) continue;
+            foreach (var weak in dependents)
+                if (weak.TryGetTarget(out var merged) && merged.MergeStatus() is int result)
+                    pending.Push((merged, result));
+        }
+    }
+
+    private KernelScheduler Scheduler => scheduler;
 
 }
 
@@ -118,6 +177,14 @@ internal static class VirtualGpuSyncFile
         return Fault;
     }
 
+    internal static bool IsFenceFd(FiberTask task, int fd)
+    {
+        var file = task.Process.Syscalls.PinFD(fd, task);
+        if (file == null) return false;
+        try { return GetFence(file) != null; }
+        finally { file.Close(); }
+    }
+
     internal static VirtualGpuFence? GetFence(LinuxFile? file) => (file?.OpenedInode as FenceInode)?.Fence;
 
     private sealed class FenceInode : Inode, ITaskWaitSource, IPollNotificationSource
@@ -144,7 +211,8 @@ internal static class VirtualGpuSyncFile
             AnonymousInodeLifecycle.CloseAliasesAndFinalize(this, "GPU sync file close");
         }
 
-        public override short Poll(LinuxFile file, short events) => Fence.Signaled ? (short)(events & PollEvents.POLLIN) : (short)0;
+        public override short Poll(LinuxFile file, short events) =>
+            Fence.Failed ? PollEvents.POLLERR : Fence.Signaled ? (short)(events & PollEvents.POLLIN) : (short)0;
 
         public bool RegisterWait(LinuxFile file, FiberTask task, Action callback, short events) =>
             RegisterWaitHandle(file, task, callback, events) != null;
@@ -185,7 +253,7 @@ internal static class VirtualGpuSyncFile
             if (!Read(task.CPU, arg, data)) return Fault;
             if (U32(data, 36) != 0 || U32(data, 44) != 0) return Invalid;
 
-            var status = Fence.Signaled ? 1u : 0u;
+            var status = unchecked((uint)Fence.Status);
             if (U32(data, 40) != 0)
             {
                 Span<byte> detail = stackalloc byte[80];

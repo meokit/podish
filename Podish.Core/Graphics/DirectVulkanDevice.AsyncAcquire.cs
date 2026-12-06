@@ -90,7 +90,7 @@ internal sealed partial class DirectVulkanDevice
                     // an earlier legitimate surface commit from acquiring its
                     // consumer lease. Guest readiness is not write authority.
                     waited = await WaitNativeAcquireDependency(pending, task, pending.Ready);
-                    if (waited == AwaitResult.Completed && pending.Ready.Signaled)
+                    if (waited == AwaitResult.Completed && pending.Ready.Status == 1)
                     {
                         lock (_gate)
                         {
@@ -119,7 +119,7 @@ internal sealed partial class DirectVulkanDevice
                     // Resolve the exact original session, device, image
                     // identity and epoch again. All native handles are
                     // looked up only now; no guest frame re-read.
-                    if (waited == AwaitResult.Completed && pending.Ready.Signaled && valid &&
+                    if (waited == AwaitResult.Completed && pending.Ready.Status == 1 && valid &&
                         pending.Write is { Ready.Signaled: true } writeEpoch)
                     {
                         var device = pending.Device;

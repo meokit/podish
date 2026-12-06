@@ -181,6 +181,7 @@ internal sealed class SharedGpuBackingDevice : Inode
             return offset >= 0 && (ulong)offset <= Size && length <= Size - (ulong)offset ? 0 : -(int)Errno.EINVAL;
         }
         public override short Poll(LinuxFile file, short events) =>
+            _resource.LastFence is { Failed: true } ? PollEvents.POLLERR :
             _resource.LastFence is { Signaled: false } ? (short)0 : (short)(events & (PollEvents.POLLIN | PollEvents.POLLOUT));
         public bool RegisterWait(LinuxFile file, FiberTask task, Action callback, short events) =>
             RegisterWaitHandle(file, task, callback, events) != null;
@@ -198,7 +199,8 @@ internal sealed class SharedGpuBackingDevice : Inode
                 if ((flags & ~7UL) != 0 || (flags & 3) == 0) return -(int)Errno.EINVAL;
                 // Coherent pages; pending explicit imports require the caller
                 // to wait via poll rather than block the emulator syscall owner.
-                return _resource.LastFence is { Signaled: false } ? -(int)Errno.EBUSY : 0;
+                return _resource.LastFence is { Failed: true } ? -(int)Errno.EIO :
+                    _resource.LastFence is { Signaled: false } ? -(int)Errno.EBUSY : 0;
             }
             if (BinaryPrimitives.ReadUInt32LittleEndian(data) is 0 or > 3) return -(int)Errno.EINVAL;
             if (request == 0xc0086202)

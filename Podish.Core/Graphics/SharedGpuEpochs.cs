@@ -18,6 +18,17 @@ internal sealed class SharedGpuEpochs
             return _writer != null || _published == 0 ? null : _published;
     }
 
+    // Snapshot before the explicit acquire wait. Only a submitted writer
+    // advertising this exact fence can nominate its future ticket.
+    internal ulong? SnapshotForAcquire(VirtualGpuFence? acquire)
+    {
+        lock (_gate)
+        {
+            if (_writer == null) return _published == 0 ? null : _published;
+            return acquire != null ? _writer.PendingTicket(acquire) : null;
+        }
+    }
+
     internal bool TryRead(ulong ticket, out ConsumerLease? reader)
     {
         lock (_gate)
@@ -74,6 +85,24 @@ internal sealed class SharedGpuEpochs
     internal sealed class WriteEpoch(SharedGpuEpochs owner, VirtualGpuFence ready, ulong priorPublished) : IDisposable
     {
         private bool _active;
+        private ulong _ticket;
+        private VirtualGpuFence? _completion;
+
+        // Caller has actually submitted native work and retains all imports
+        // until retirement; exposing this pending ticket never admits a read.
+        internal void Advertise(VirtualGpuFence completion)
+        {
+            lock (owner._gate)
+            {
+                if (!ReferenceEquals(owner._writer, this) || !_active || _completion != null || completion.Signaled)
+                    throw new InvalidOperationException("No active pending GPU write epoch.");
+                _ticket = checked(++owner._sequence);
+                _completion = completion;
+            }
+        }
+
+        internal ulong? PendingTicket(VirtualGpuFence acquire) =>
+            _completion != null && acquire.Covers(_completion) ? _ticket : null;
         internal VirtualGpuFence Ready { get; } = ready;
         // Immutable publication captured at reservation; only the active
         // producer may read those bytes after all existing readers retire.
@@ -96,7 +125,7 @@ internal sealed class SharedGpuEpochs
             {
                 if (!ReferenceEquals(owner._writer, this) || !_active)
                     throw new InvalidOperationException("No active GPU write epoch.");
-                owner._published = checked(++owner._sequence);
+                owner._published = _ticket != 0 ? _ticket : checked(++owner._sequence);
                 owner._writer = null;
             }
         }

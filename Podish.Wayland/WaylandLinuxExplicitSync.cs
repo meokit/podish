@@ -31,6 +31,7 @@ internal sealed class LinuxSurfaceSyncResource(
     : WaylandResource(client, objectId, version, ZwpLinuxSurfaceSynchronizationV1Protocol.InterfaceName)
 {
     private VirtualGpuFence? _acquire;
+    internal VirtualGpuFence? Acquire => _acquire;
 
     public override IReadOnlyList<WaylandMessageMetadata> Requests =>
         ZwpLinuxSurfaceSynchronizationV1Protocol.Requests;
@@ -78,6 +79,7 @@ internal sealed class LinuxSurfaceSyncResource(
 
         if (fence == null && requireFence)
             throw Error(ZwpLinuxSurfaceSynchronizationV1Error.InvalidFence, "This PRIME buffer requires an acquire fence.");
+        if (fence?.Failed == true) throw new IOException("GPU acquire fence failed.");
         if (fence == null || fence.Signaled)
             return;
         var task = Client.ConnectionTask
@@ -89,7 +91,7 @@ internal sealed class LinuxSurfaceSyncResource(
         Client.Disconnecting += OnDisconnecting;
         try
         {
-            if (!await ready.Task || Client.IsDisconnecting)
+            if (!await ready.Task || Client.IsDisconnecting || fence.Failed)
                 throw new IOException("GPU acquire fence did not signal.");
         }
         finally

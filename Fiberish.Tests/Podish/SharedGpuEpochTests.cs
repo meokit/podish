@@ -132,4 +132,97 @@ public sealed class SharedGpuEpochTests
         using var next = backing.ReserveWrite(scheduler)!;
         Assert.Equal(0UL, next.PriorPublished);
     }
+
+    [Fact]
+    public void PendingPublicationRequiresMatchingFenceAndCannotBeReadUntilNativeRetirement()
+    {
+        using var scheduler = new KernelScheduler();
+        var backing = new SharedGpuEpochs();
+        using var write = backing.ReserveWrite(scheduler)!;
+        var completion = new VirtualGpuFence(scheduler);
+        var unrelated = new VirtualGpuFence(scheduler, signaled: true);
+        Assert.Null(backing.SnapshotForAcquire(completion));
+        Assert.True(write.TryBegin());
+        write.Advertise(completion);
+        var dependency = new VirtualGpuFence(scheduler);
+        var merged = completion.Merge(dependency);
+        ulong ticket = backing.SnapshotForAcquire(merged)!.Value;
+        Assert.Equal(ticket, backing.SnapshotForAcquire(completion));
+        Assert.Null(backing.SnapshotForAcquire(unrelated));
+        Assert.Null(backing.SnapshotPublished());
+        Assert.False(backing.TryRead(ticket, out _));
+        write.Publish();
+        completion.Signal();
+        Assert.True(backing.TryRead(ticket, out var reader));
+        reader!.Release();
+        dependency.Signal();
+        Assert.True(merged.Signaled && !merged.Failed);
+    }
+
+    [Fact]
+    public void FailedOrCanceledPendingTicketCannotBeReused()
+    {
+        using var scheduler = new KernelScheduler();
+        var backing = new SharedGpuEpochs();
+        var completion = new VirtualGpuFence(scheduler);
+        using var write = backing.ReserveWrite(scheduler)!;
+        Assert.True(write.TryBegin());
+        write.Advertise(completion);
+        ulong rejected = backing.SnapshotForAcquire(completion)!.Value;
+        write.Dispose();
+        completion.Fail();
+        Assert.True(completion.Signaled && completion.Failed);
+        Assert.Null(backing.SnapshotForAcquire(completion));
+        using var next = backing.ReserveWrite(scheduler)!;
+        Assert.True(next.TryBegin());
+        next.Publish();
+        Assert.False(backing.TryRead(rejected, out _));
+    }
+
+    [Fact]
+    public void MergedCompletionPropagatesFailureWithoutThreadPool()
+    {
+        using var scheduler = new KernelScheduler();
+        var first = new VirtualGpuFence(scheduler);
+        var second = new VirtualGpuFence(scheduler);
+        var merged = first.Merge(second);
+        first.Fail();
+        Assert.False(merged.Signaled);
+        second.Signal();
+        Assert.True(merged.Signaled && merged.Failed);
+    }
+
+    [Fact]
+    public void SubmissionCompletionPublishesBeforeSignalAndQuarantinesUnretiredFailure()
+    {
+        using var scheduler = new KernelScheduler();
+        var backing = new SharedGpuEpochs();
+        using (var write = backing.ReserveWrite(scheduler)!)
+        {
+            Assert.True(write.TryBegin());
+            var completion = new GpuSubmissionCompletion(scheduler, write);
+            completion.Advertise();
+            ulong ticket = backing.SnapshotForAcquire(completion.Fence)!.Value;
+            Assert.False(completion.Fence.Signaled);
+            completion.Complete(true, true);
+            Assert.True(completion.Fence.Signaled);
+            Assert.True(backing.TryRead(ticket, out var reader));
+            reader!.Release();
+            completion.Complete(false, true); // duplicate late notification
+            Assert.False(completion.Fence.Failed);
+        }
+        using (var write = backing.ReserveWrite(scheduler)!)
+        {
+            Assert.True(write.TryBegin());
+            var completion = new GpuSubmissionCompletion(scheduler, write);
+            completion.Advertise();
+            completion.Complete(false, false);
+            Assert.True(completion.Fence.Failed);
+            Assert.Null(backing.ReserveWrite(scheduler)); // native import still owns it
+            Assert.Null(backing.SnapshotPublished());
+            // Only the native owner may dispose after proven retirement.
+        }
+        using var next = backing.ReserveWrite(scheduler);
+        Assert.NotNull(next);
+    }
 }
