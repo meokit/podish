@@ -412,3 +412,14 @@ premultiplied blending over a distinct blue lower layer. Actual
 producer transparency and independent reader blue/opaque pixels pass;
 this rules out a generic single-context or external-image alpha
 failure, not the full Android layer-composition issue.
+
+A separate-process shared-image regression is also provided by
+`tests/android/generated-gles-cross-process-image-probe.c`. The
+producer renders a real GPU color and waits its actual queue fence;
+a normally forked/exec'd independent process inherits its legitimate
+graphics file descriptors and opens its own GLES session/context.
+It imports and samples the shared EGLImage into a distinct target,
+checks actual RGBA and presents to canvas. Actual output
+`cross-process-image.log`: reader RGB 37,173,91 alpha 255, PASS.
+This tests independent GLES sessions and normal inherited descriptors,
+not Binder-specific transfer or full SurfaceFlinger composition.
