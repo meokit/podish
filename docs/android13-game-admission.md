@@ -773,3 +773,12 @@ shows the Android launcher wallpaper and search widget. The explicit
 game renderer and gameplay gates are not established. Status
 FAIL_APP_CRASH; no host runtime failure was observed. No further fault
 reproduction or analysis was performed.
+
+Browser Unciv (`browser-games-capacity/unciv/`) installed and reached
+the actual focused/resumed/drawn gate, sustained the 30-second diagnostic
+observation and reported its own GLES2 ANGLE WebGPU renderer along
+with managed mesh, texture and shader counts. Its actual final
+540×320 Canvas capture is uniformly black. Independent screenshot review
+is NO_GAME_FRAME; do not convert CAPTURES_PENDING_QA into gameplay PASS.
+The install capacity was genuine (1,062,600 KiB available out of
+1,572,864 KiB). No related fatal or host runtime failure was detected.
