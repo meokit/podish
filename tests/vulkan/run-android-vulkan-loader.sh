@@ -121,4 +121,18 @@ if [[ ${PODISH_VK_STOCK_PRESENT:-0} == 1 ]]; then
         run_extra+=(--log-level debug --log-file "$PODISH_VK_PRESENT_LOG")
     fi
 fi
+if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
+    run_extra+=(--log-level info --log-file "$PODISH_VK_READY_GRAPHICS_LOG")
+fi
 PODISH_DIRECT_VULKAN_HAL=1 PODISH_KOSMICKRISP_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private "${run_extra[@]}" --env LD_LIBRARY_PATH=/vendor/lib64/hw --rootfs "$root" -- /probe
+
+
+if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
+    # Native observation and retirement must refer to the same actual queue.
+    sed -n 's/.*ready graphics native fence NOT_READY.*(queue \([0-9]*\)).*/\1/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-running"
+    sed -n 's/.*ready graphics retired by actual native fence (queue \([0-9]*\)).*/\1/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-retired"
+    test -s "$tmp/graphics-running"
+    diff -u "$tmp/graphics-running" "$tmp/graphics-retired"
+    grep 'Direct Vulkan ready graphics native fence NOT_READY' "$PODISH_VK_READY_GRAPHICS_LOG"
+    grep 'Direct Vulkan ready graphics retired by actual native fence' "$PODISH_VK_READY_GRAPHICS_LOG"
+fi

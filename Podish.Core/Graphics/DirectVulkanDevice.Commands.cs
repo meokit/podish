@@ -126,7 +126,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal readonly ActiveColor[] ActiveColors = new ActiveColor[DirectVulkanPhysicalProfile.ColorAttachmentCap];
         internal int ActiveColorCount;
         internal CommandState State;
-        internal bool NativeRecording, OneTime, DeferredTransferOnly, ActiveRenderPass2;
+        internal bool NativeRecording, OneTime, DeferredTransferOnly, DeferredGraphicsOnly, ReadyGraphicsScope, ActiveRenderPass2;
     }
 
     private sealed partial class Device
@@ -230,7 +230,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             InvalidateSecondaryReferences(d, d.Commands[key]);
             d.Commands.Remove(key);
         }
-        // No pending command buffer survives the synchronous submit gate.
+        // Public pool mutation checks pending reservations; close runs after native retirement.
         ((delegate* unmanaged<nint, ulong, void*, void>)d.DestroyPool)(d.Handle, pool.Handle, null);
     }
 
@@ -267,6 +267,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         command.DynamicSet = command.ViewportRight = command.ViewportBottom = command.ScissorRight = command.ScissorBottom = 0;
         command.ActiveFramebuffer = command.BoundPipeline = 0;
         command.ActiveRenderPass2 = false; command.Rendering = null;
+        command.ReadyGraphicsScope = command.DeferredGraphicsOnly = command.DeferredTransferOnly = false;
         command.ActiveSubpass = command.SubpassContents = 0;
         command.ExecutedSecondaryToken = 0; command.ExecutedSecondary = null;
         Array.Clear(command.ActiveColors); command.ActiveColorCount = 0;
@@ -351,8 +352,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (d.Lost || d.Pending) return DeviceLost;
         if (command.State == CommandState.Pending) return InitializationFailed;
         var op = (DirectVulkanOperation)f[0];
-        if (!AsyncCommandOperationAllowed(f[0]))
-            command.DeferredTransferOnly = false;
+        if (!DeferredTransferOperation(f[0])) command.DeferredTransferOnly = false;
+        if (!AsyncCommandOperationAllowed(f[0]) ||
+            (op is DirectVulkanOperation.CmdBindPipeline or DirectVulkanOperation.CmdBindDescriptorSets) && f[2] != 0)
+            command.DeferredGraphicsOnly = false;
         // Secondary profile is a genuine inherited render pass draw,
         // intentionally excluding resource/descriptor/compute/event/query
         // or state commands. No nested secondary or implicit inheritance.
@@ -372,7 +375,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                     (uint)f[5], (uint)f[6], (uint)f[8]);
             case DirectVulkanOperation.BeginCommandBuffer:
                 int beginResult = Begin(d, command, task, f[2]);
-                if (beginResult == Success) command.DeferredTransferOnly = true;
+                if (beginResult == Success) command.DeferredTransferOnly = command.DeferredGraphicsOnly = true;
                 return beginResult;
             case DirectVulkanOperation.EndCommandBuffer:
                 return End(d, command);
@@ -714,11 +717,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         int futureResult = FutureWait(d, waitTokens, waitValues, out bool future);
         if (futureResult != Success) return futureResult;
-        if (future || d.ExtensionQueueBusy)
+        bool readyGraphics = !future && CanDeferReadyGraphics(d, command, fence, (int)waitCount, (int)signalCount, hasGroup);
+        if (future || d.ExtensionQueueBusy || readyGraphics)
         {
             Span<ulong> stages = stackalloc ulong[(int)waitCount];
             for (int i = 0; i < waitCount; i++) stages[i] = waitStages[i];
-            return AdmitDeferred(d, command, fence, waitTokens, waitValues, stages, signalTokens, signalValues, [], false, hasGroup);
+            return AdmitDeferred(d, command, fence, waitTokens, waitValues, stages, signalTokens, signalValues, [], false, hasGroup, readyGraphics);
         }
         var submit = new SubmitInfo
         {
@@ -759,6 +763,15 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
+    private static bool ValidateShaderReadRanges(CommandBuffer command)
+    {
+        foreach (var read in command.ShaderReads)
+            foreach (var transfer in command.Transfers)
+                if (transfer.Write is { } write && read.MemoryToken == write.MemoryToken &&
+                    Overlap(read.Offset, read.Length, write.Offset, write.Length)) return false;
+        return true;
+    }
+
     private static int SubmitCommand(Device d, FiberTask task, CommandBuffer? command, ulong nativeFence,
         ReadOnlySpan<ulong> waitTokens, ReadOnlySpan<ulong> signalTokens, void* submit, bool sync2)
     {
@@ -778,12 +791,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                     (use.InitialLayout != Undefined && (image.State(use.Subresource) != new ImageState(use.InitialLayout, use.InitialDefined))))
                     return Poison(command);
 
-            foreach (var read in command.ShaderReads)
-                foreach (var transfer in command.Transfers)
-                    if (transfer.Write is { } write && read.MemoryToken == write.MemoryToken &&
-                        Overlap(read.Offset, read.Length, write.Offset, write.Length)) return Poison(command);
-
-            if (!ValidateComputeRanges(command)) return Poison(command);
+            if (!ValidateShaderReadRanges(command) || !ValidateComputeRanges(command)) return Poison(command);
 
             // Validate all recorded resources and guest mapping identities before
             // entering the ordinary synchronous native submission path.

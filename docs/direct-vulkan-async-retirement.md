@@ -38,11 +38,11 @@ owner gate would prevent the host signal itself.
   device; max 8 typed waits/signals per submission. Pending commands are
   immutable. An explicit guest fence is reserved until native retirement.
   Referenced allocations must be unmapped; admission still excludes any
-  imported PGR1 image on that device. Ordinary ready submissions on an
-  otherwise idle device retain the synchronous path. Graphics, shader,
-  descriptor, event/query, imported-image epochs, referenced mapped staging,
-  binary semaphore projections and independent queues remain outside this
-  async domain.
+  imported PGR1 image on that device. Ordinary ready transfer work on an
+  otherwise idle device retains the synchronous path. A restricted ready
+  graphics domain is now available (below); event/query, imported-image
+  epochs, mapped staging, general graphics/compute, binary semaphore
+  projections and independent queues remain outside the async domain.
 * Fence/idle waits suspend the guest scheduler outside the owner gate. Task
   cancellation cancels only the waiter, not accepted GPU work. Owner close
   discards not-yet-dispatched work; submitted native work must retire before
@@ -58,8 +58,8 @@ owner gate would prevent the host signal itself.
   already-signaled or reserved fences (unsignaled unrelated fences are not
   supported in this restricted pending-wait domain).
 * Further expansion requires projected query/event/binary state, staging
-  leases and epoch retirement tied to GPU completion before graphics/compute
-  or mixed binary work is admitted.
+  leases and epoch retirement tied to GPU completion before complex
+  graphics/compute or mixed binary work is admitted.
 
 ## Next capability gates
 
@@ -181,3 +181,69 @@ retained opaque device token. Pending resource scans do not allocate
 closures on ordinary synchronous API calls. Native/SMP token and HAL,
 stock SMP, actual host API ceiling 1.1 KHR, old graphics/data plane and
 stock three-frame PGR1 Sync2 Wayland release/retire/reacquire all passed.
+
+
+## Ready offscreen graphics (first slice)
+
+Admission now also selects a real ready graphics submission with a guest
+fence, no wait/signal semaphores or explicit device-group chain, on the
+ordinary owned-image device. It requires one primary inline legacy render
+pass, one subpass, one RGBA8 single-sample nonlayered color attachment,
+static pipeline state, direct procedural draw and optional UBOs. The
+ordinary translation and recording validations remain authoritative.
+Mapped allocations, imported images (even unrelated imports on this
+device), vertex/index/indirect snapshots, texture sampling, graphics
+storage reads, push/dynamic state, compute, depth, multiview, MSAA,
+secondary, query/event and RP2/dynamic scopes remain outside this first
+async slice.
+
+Both vkQueueSubmit and vkQueueSubmit2 use the existing native fence FIFO.
+No host queue idle is taken for an admitted ready graphics item; native
+VK_NOT_READY schedules retirement. A second independently recorded ready
+frame may enter the FIFO while the first is pending. One native item is
+in flight at a time; this is guest/GPU overlap, not simultaneous native
+queue execution or independent queues. The ready legacy path does not
+attach a timeline submit structure when no timeline semaphore is present,
+including a Vulkan 1.0 device with no enabled timeline extension.
+
+The existing image-use projection and validated transfer/range records
+are shared, including the recorded UBO intervals. The new reservation
+adds immutable arrays of graphics tokens and exact descriptor-set object
+identities. A descriptor set's native contents remain immutable from
+admission through actual retirement. Pending set writes, copies, template
+writes, free/reset/destroy of its pool, graphics object destruction,
+map/free of referenced allocations, and command/fence reset are guarded
+before any native mutation. Parent graphics dependencies and descriptor
+references retain views, samplers, layout, render pass, memory and buffers.
+Unrelated object creation, descriptor changes, recording and mapping
+may proceed through the same owner gate. FIFO removal releases only that
+item's refs and commits its actual final image states; the close/cancel/
+quarantine mechanism remains the existing native retirement path. No
+guest pointer or staging map is retained in the async record.
+
+Unsupported submits on an idle device still use the old synchronous
+submit path. While the restricted FIFO is active, incompatible
+submissions remain rejected rather than block the owner gate on a
+possible future guest dependency; wait for retirement first.
+
+### Native graphics acceptance
+
+`tests/vulkan/async-graphics-probe.h` renders two independent 512x512
+offscreen frames (red/green UBOs, blue background, eight native draws
+each), records the second after submitting the first, and checks every
+pixel after actual fence waits. A separate pass reserves both ready
+frames behind an earlier actual timeline dependency for deterministic
+pending-identity tests: pending set/pool/fence/command/map and invalid
+pipeline/framebuffer destruction are blocked, an unrelated UBO and
+descriptor set can be updated, and the original red/green GPU pixels
+prove the pending descriptor was not changed. After real host signal
+the two native fences retire and the sets can be freed individually,
+commands reset, and images/readback allocations released. Invalid
+pending API calls are tested only in the direct fixture; the stock loader
+runs the legal path. The legacy-only stock loader variant executes both
+ready frames on an actual 1.0 device without timeline enabled.
+
+Set `PODISH_VK_READY_GRAPHICS_LOG=/tmp/unique-engine.log` when running
+the stock or direct bridge scripts to independently require a native
+NOT_READY observation and matched native fence retirement for the same
+opaque queue token. No mock delay or CPU pixel generation.

@@ -87,6 +87,9 @@ ASM
     -nostdlib -fuse-ld=lld "${extra[@]}" -I"$headers" -Wl,--dynamic-linker=/system/bin/linker64 \
     -Wl,-e,_start -pie "$tmp/start.S" "$here/$probe" \
     "$root/$runtime/lib64/bionic/libdl.so" "$root/$runtime/lib64/bionic/libc.so" -o "$root/probe"
+if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
+    run_extra+=(--log-level info --log-file "$PODISH_VK_READY_GRAPHICS_LOG")
+fi
 PODISH_KOSMICKRISP_LIBRARY="$driver" "${DOTNET:-dotnet}" "$cli" run --rm --network private \
     "${run_extra[@]}" --rootfs "$root" -- /probe
 
@@ -104,4 +107,15 @@ if [[ ${PODISH_VK_INFLIGHT_CLOSE:-0} == 1 ]]; then
     diff -u "$tmp/closed" "$tmp/charged"
     sed -n 's/.*deferred native device retired and destroyed (device \([0-9]*\)); native memory objects=0 bytes=0.*/\1/p' "$tmp/engine.log" | sort > "$tmp/retired"
     diff -u "$tmp/closed" "$tmp/retired"
+fi
+
+
+if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
+    # Native observation and retirement must refer to the same actual queue.
+    sed -n 's/.*ready graphics native fence NOT_READY.*(queue \([0-9]*\)).*/\1/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-running"
+    sed -n 's/.*ready graphics retired by actual native fence (queue \([0-9]*\)).*/\1/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-retired"
+    test -s "$tmp/graphics-running"
+    diff -u "$tmp/graphics-running" "$tmp/graphics-retired"
+    grep 'Direct Vulkan ready graphics native fence NOT_READY' "$PODISH_VK_READY_GRAPHICS_LOG"
+    grep 'Direct Vulkan ready graphics retired by actual native fence' "$PODISH_VK_READY_GRAPHICS_LOG"
 fi

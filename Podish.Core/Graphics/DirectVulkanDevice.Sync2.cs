@@ -242,13 +242,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             waitValues[..(int)wc], signalValues[..(int)sc])) return InitializationFailed;
         int futureResult = FutureWait(d, waitTokens[..(int)wc], waitValues[..(int)wc], out bool future);
         if (futureResult != Success) return futureResult;
-        if (future || d.ExtensionQueueBusy)
+        bool readyGraphics = !future && CanDeferReadyGraphics(d, command, f[4], (int)wc, (int)sc);
+        if (future || d.ExtensionQueueBusy || readyGraphics)
         {
             Span<ulong> ws = stackalloc ulong[(int)wc], ss = stackalloc ulong[(int)sc];
             for (int i = 0; i < wc; i++) ws[i] = U64(waits, i * 48 + 32);
             for (int i = 0; i < sc; i++) ss[i] = U64(signals, i * 48 + 32);
             return AdmitDeferred(d, command, f[4], waitTokens[..(int)wc], waitValues[..(int)wc], ws,
-                signalTokens[..(int)sc], signalValues[..(int)sc], ss, true);
+                signalTokens[..(int)sc], signalValues[..(int)sc], ss, true, readyGraphics: readyGraphics);
         }
         fixed (byte* p = info, cmd = commandInfo, w = waits, sig = signals)
         {

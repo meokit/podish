@@ -1,5 +1,6 @@
 #if PODISH_NATIVE_VULKAN
 using Fiberish.Core;
+using Microsoft.Extensions.Logging;
 
 namespace Podish.Core.Graphics;
 
@@ -8,7 +9,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxDeferredSubmits = 16;
     private sealed record DeferredSubmit(CommandBuffer? Command, ulong Fence,
         ulong[] WaitTokens, ulong[] WaitValues, ulong[] WaitStages,
-        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources, DeferredImageUse[] Images, ulong[] Graphics, DescriptorSet[] DescriptorSets, bool ExplicitGroup)
+        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources, DeferredImageUse[] Images, ulong[] Graphics, DescriptorSet[] DescriptorSets, bool ExplicitGroup, bool ReadyGraphics)
     {
         internal ulong NativeFence;
         internal bool Submitted;
@@ -25,13 +26,13 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal ulong DeferredCloseToken;
         internal long RetirementGeneration;
         internal bool DeferredUnknown;
+        internal bool ObservedGraphicsNotReady, ObservedGraphicsRetirement;
         internal bool ExtensionQueueBusy => DeferredSubmits.Count != 0;
     }
 
-    // Resource mutation is admitted by the ordinary per-object validators
-    // below. Graphics/image/descriptor management is still outside the
-    // async domain, so the queue cannot acquire new shared backing or
-    // execute commands with unprojected layout, event or shader state.
+    // Ordinary object mutation is admitted by the per-object pending
+    // validators. Shared backing, complex extension state and unrelated
+    // mutable command domains remain excluded while this FIFO is active.
     private static bool AsyncDeviceOperationAllowed(ulong operation) =>
         (DirectVulkanOperation)operation is DirectVulkanOperation.DestroyDevice or
         DirectVulkanOperation.GetSemaphoreCounterValue or DirectVulkanOperation.SignalSemaphore or
@@ -52,9 +53,20 @@ internal sealed unsafe partial class DirectVulkanDevice
         DirectVulkanOperation.ResetCommandPool or DirectVulkanOperation.AllocateCommandBuffers or
         DirectVulkanOperation.FreeCommandBuffers or DirectVulkanOperation.CreateFence or
         DirectVulkanOperation.DestroyFence or DirectVulkanOperation.ResetFences or
-        DirectVulkanOperation.CreateSemaphore or DirectVulkanOperation.DestroySemaphore;
+        DirectVulkanOperation.CreateSemaphore or DirectVulkanOperation.DestroySemaphore or
+        DirectVulkanOperation.CreateImageView or DirectVulkanOperation.DestroyImageView or
+        DirectVulkanOperation.CreateShaderModule or DirectVulkanOperation.DestroyShaderModule or
+        DirectVulkanOperation.CreateRenderPass or DirectVulkanOperation.DestroyRenderPass or
+        DirectVulkanOperation.CreateFramebuffer or DirectVulkanOperation.DestroyFramebuffer or
+        DirectVulkanOperation.CreatePipelineLayout or DirectVulkanOperation.DestroyPipelineLayout or
+        DirectVulkanOperation.CreateGraphicsPipelines or DirectVulkanOperation.DestroyPipeline or
+        DirectVulkanOperation.CreateSampler or DirectVulkanOperation.DestroySampler or
+        DirectVulkanOperation.CreateDescriptorSetLayout or DirectVulkanOperation.DestroyDescriptorSetLayout or
+        DirectVulkanOperation.CreateDescriptorPool or DirectVulkanOperation.DestroyDescriptorPool or
+        DirectVulkanOperation.ResetDescriptorPool or DirectVulkanOperation.AllocateDescriptorSets or
+        DirectVulkanOperation.FreeDescriptorSets or DirectVulkanOperation.UpdateDescriptorSets;
 
-    private static bool AsyncCommandOperationAllowed(ulong operation) =>
+    private static bool DeferredTransferOperation(ulong operation) =>
         (DirectVulkanOperation)operation is DirectVulkanOperation.BeginCommandBuffer or
         DirectVulkanOperation.EndCommandBuffer or DirectVulkanOperation.ResetCommandBuffer or DirectVulkanOperation.CmdSetDeviceMask or
         DirectVulkanOperation.CmdFillBuffer or DirectVulkanOperation.CmdUpdateBuffer or
@@ -65,6 +77,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         DirectVulkanOperation.CmdCopyImage or DirectVulkanOperation.CmdBlitImage or DirectVulkanOperation.CmdResolveImage or
         DirectVulkanOperation.CmdCopyImageToBuffer2 or DirectVulkanOperation.CmdCopyBufferToImage2 or
         DirectVulkanOperation.CmdCopyImage2 or DirectVulkanOperation.CmdBlitImage2 or DirectVulkanOperation.CmdResolveImage2;
+
+    private static bool AsyncCommandOperationAllowed(ulong operation) =>
+        DeferredTransferOperation(operation) || (DirectVulkanOperation)operation is
+        DirectVulkanOperation.CmdBeginRenderPass or DirectVulkanOperation.CmdEndRenderPass or
+        DirectVulkanOperation.CmdBindPipeline or DirectVulkanOperation.CmdBindDescriptorSets or DirectVulkanOperation.CmdDraw;
 
     private static int RejectDeferredCommand(CommandBuffer command)
     {
@@ -215,19 +232,30 @@ internal sealed unsafe partial class DirectVulkanDevice
         return Success;
     }
 
-    private static bool ValidDeferredCommand(Device d, CommandBuffer? c)
+    private static bool ValidDeferredCommand(Device d, CommandBuffer? c, bool readyGraphics = false)
     {
-        if (c == null) return true;
-        // Only ordinary owned transfers and their barriers, without
-        // guest mapping, imported backing, shader, query, event or
-        // secondary state. Image layouts are projected at admission.
-        if (!c.DeferredTransferOnly || c.Level != 0 || c.State != CommandState.Executable || c.NativeRecording ||
+        if (c == null) return !readyGraphics;
+        if (c.Level != 0 || c.State != CommandState.Executable || c.NativeRecording ||
             c.ExecutedSecondary != null || c.QueryActions.Count != 0 || c.EventActions.Count != 0 ||
-            c.UsedGraphics.Count != 0 ||
-            c.UsedDescriptorSets.Count != 0 || c.ShaderReads.Count != 0 || c.ComputeRecorded ||
-            c.IndexReads.Count != 0 || c.Indirect != null ||
+            c.ComputeRecorded || c.IndexReads.Count != 0 || c.Indirect != null ||
             c.UsedBoundBuffers.Any(token => !c.BarrierRanges.Any(range => range.BufferToken == token)))
             return false;
+        if (readyGraphics)
+        {
+            if (!c.DeferredGraphicsOnly || !c.ReadyGraphicsScope || !c.UsedImages.Any(use => use.Rendered))
+                return false;
+            foreach (ulong token in c.UsedGraphics)
+                if (!d.Graphics.ContainsKey(token)) return false;
+            foreach (var set in c.UsedDescriptorSets)
+                if (!d.DescriptorSets.Values.Contains(set)) return false;
+            // The synchronous path excludes intra-command writes overlapping
+            // statically reflected shader reads. Preserve that same contract.
+            if (!ValidateShaderReadRanges(c)) return false;
+        }
+        else if (!c.DeferredTransferOnly || c.UsedGraphics.Count != 0 ||
+            c.UsedDescriptorSets.Count != 0 || c.ShaderReads.Count != 0) return false;
+        // No guest mappings, native imported backing, or CPU-side indexed/
+        // indirect snapshots in flight. Every GPU buffer range is retained.
         foreach (var transfer in c.Transfers)
         {
             if (transfer.Read is { } read && (!ValidResource(d, read) || d.Allocations[read.MemoryToken].Map != null) ||
@@ -240,13 +268,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         {
             if (!d.Images.TryGetValue(use.Token, out var image) || image.Imported != null ||
                 !d.Allocations.TryGetValue(image.MemoryToken, out var memory) || memory.Map != null ||
-                use.Rendered) return false;
+                !readyGraphics && use.Rendered) return false;
             var projected = ProjectImage(d, image, use.Token, use.Subresource);
             if (use.InitialLayout != Undefined &&
                 (use.InitialLayout != projected.Layout || use.InitialDefined != projected.Defined)) return false;
         }
         return true;
     }
+
+    private static bool CanDeferReadyGraphics(Device d, CommandBuffer? command, ulong fence, int waits, int signals, bool explicitGroup = false) =>
+        fence != 0 && waits == 0 && signals == 0 && !explicitGroup && command is { ReadyGraphicsScope: true } &&
+        !d.Images.Values.Any(image => image.Imported != null) && ValidDeferredCommand(d, command, readyGraphics: true);
 
     private static bool ValidateDeferredValue(Device d, ulong token, ulong value, bool signal, bool hostSignal)
     {
@@ -263,9 +295,10 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private int AdmitDeferred(Device d, CommandBuffer? command, ulong fence,
         ReadOnlySpan<ulong> waitTokens, ReadOnlySpan<ulong> waitValues, ReadOnlySpan<ulong> waitStages,
-        ReadOnlySpan<ulong> signalTokens, ReadOnlySpan<ulong> signalValues, ReadOnlySpan<ulong> signalStages, bool sync2, bool explicitGroup = false)
+        ReadOnlySpan<ulong> signalTokens, ReadOnlySpan<ulong> signalValues, ReadOnlySpan<ulong> signalStages, bool sync2, bool explicitGroup = false, bool readyGraphics = false)
     {
-        if (d.DeferredSubmits.Count >= MaxDeferredSubmits || !ValidDeferredCommand(d, command) ||
+        if (readyGraphics && (fence == 0 || waitTokens.Length != 0 || signalTokens.Length != 0 || explicitGroup) ||
+            d.DeferredSubmits.Count >= MaxDeferredSubmits || !ValidDeferredCommand(d, command, readyGraphics) ||
             d.Images.Values.Any(image => image.Imported != null))
             return FeatureNotPresent;
         foreach (ulong token in waitTokens)
@@ -276,7 +309,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (fence != 0 && item.Fence == fence) return InitializationFailed;
         var record = new DeferredSubmit(command, fence, waitTokens.ToArray(), waitValues.ToArray(), waitStages.ToArray(),
             signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(command), DeferredImages(d, command),
-            command?.UsedGraphics.ToArray() ?? [], command?.UsedDescriptorSets.ToArray() ?? [], explicitGroup);
+            command?.UsedGraphics.ToArray() ?? [], command?.UsedDescriptorSets.ToArray() ?? [], explicitGroup, readyGraphics);
         // Allocate the retirement capability before admitting native work.
         // A timer allocation failure cannot strand an already-submitted
         // native command. Future-only queues keep this timer disarmed.
@@ -322,7 +355,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             {
                 Put32(extension, 16, (uint)wc); Put32(extension, 32, (uint)sc);
                 PutPointer(extension, 24, w); PutPointer(extension, 40, s);
-                var info = new SubmitInfo { SType = 4, Next = e, Count = cmd == 0 ? 0u : 1u,
+                var info = new SubmitInfo { SType = 4, Next = wc != 0 || sc != 0 ? e : null, Count = cmd == 0 ? 0u : 1u,
                     Commands = cmd == 0 ? null : &cmd, WaitCount = (uint)wc, WaitSemaphores = wh, WaitStages = ws,
                     SignalCount = (uint)sc, SignalSemaphores = sh };
                 if (item.ExplicitGroup)
@@ -412,7 +445,15 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (result != Success) { MarkDeviceLost(d); CancelUnsubmitted(d); break; }
             }
             int status = ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, item.NativeFence);
-            if (status == NotReady) { ScheduleRetirement(d); break; }
+            if (status == NotReady)
+            {
+                if (item.ReadyGraphics && !d.ObservedGraphicsNotReady)
+                {
+                    d.ObservedGraphicsNotReady = true;
+                    _logger.LogInformation("Direct Vulkan ready graphics native fence NOT_READY; retirement scheduled (queue {QueueToken})", d.QueueToken);
+                }
+                ScheduleRetirement(d); break;
+            }
             if (status != Success)
             {
                 // Only a native DEVICE_LOST proves no later GPU accesses.
@@ -421,6 +462,11 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             if (item.Fence == 0) DestroyNativeSync(d, SyncKind.Fence, item.NativeFence);
             d.DeferredSubmits.Dequeue();
+            if (status == Success && item.ReadyGraphics && d.ObservedGraphicsNotReady && !d.ObservedGraphicsRetirement)
+            {
+                d.ObservedGraphicsRetirement = true;
+                _logger.LogInformation("Direct Vulkan ready graphics retired by actual native fence (queue {QueueToken})", d.QueueToken);
+            }
             if (status == Success)
                 foreach (var use in item.Images)
                 {

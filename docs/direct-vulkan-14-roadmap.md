@@ -508,8 +508,11 @@ FIFO timeline-only legacy/Submit2 submissions with commandless or unmapped
 owned buffer/image transfer work, per-resource pending references, and
 projected image layout/definition. The actual native fence drives retirement; future waits
 remain in the managed queue until the real native counter satisfies them.
-General mixed binary, graphics, mapped staging, and independent queue streams
-are not yet supported asynchronously. The guest still reports restricted
+A first ready offscreen graphics path (single ordinary render pass,
+static procedural draw and unmapped UBOs) shares native fence retirement
+and exact descriptor/graphics reservations. General mixed binary,
+complex graphics/compute, mapped staging and independent queue streams
+remain unsupported asynchronously. The guest still reports restricted
 Vulkan 1.0, not a complete conformant promoted feature set.
 
 ### Acceptance

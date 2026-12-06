@@ -245,7 +245,7 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             WaitDevice(device);
             if (device.Pending) return false;
         }
-        // All successful submissions complete before leaving the lifetime gate.
+        // All accepted native submissions are retired before teardown.
         // Command pools own the native command buffers: destroy before resources.
         CloseCommandPools(device);
         CloseSyncObjects(device);

@@ -5,12 +5,16 @@
 // unmodified Android loader. The loader itself owns dispatch-word setup.
 #ifdef PODISH_VK_STOCK_DRAW
 #include "android-stock-draw-probe.h"
+#ifndef PODISH_VK_STOCK_PROMOTED
+#include "async-graphics-probe.h"
+#endif
 #ifdef PODISH_VK_STOCK_PROMOTED
 #include "mrt-probe.h"
 #endif
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
 #include "array-image-probe.h"
+#include "async-graphics-probe.h"
 #include "depth-resolve-probe.h"
 #include "descriptor-array-probe.h"
 #include "descriptor-template-probe.h"
@@ -641,6 +645,9 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     }
 #endif
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 0, 32) == 0);
+#ifndef PODISH_VK_STOCK_PROMOTED
+    CHECK(async_graphics_probe(loader, physical, device, queue, family) == 0);
+#endif
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 1, 32) == 0);
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 2, 32) == 0);
@@ -703,6 +710,7 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(timeline_probe(loader, device, queue, pool, buffers, memory[1], flags[1]) == 0);
     CHECK(pending_resources_probe(loader, physical, device, queue, pool, buffers, memory, flags) == 0);
     CHECK(pending_images_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1]) == 0);
+    CHECK(async_graphics_probe(loader, physical, device, queue, family) == 0);
     CHECK(array_image_probe(loader, physical, device, queue, pool, 6) == 0);
     CHECK(array_image_probe(loader, physical, device, queue, pool, 16) == 0);
     CHECK(multiview_probe(loader, physical, device, queue, pool, 0) == 0);

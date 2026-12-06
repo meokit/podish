@@ -982,6 +982,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         bool hasGroup = U64(b, 8) != 0;
         if (hasGroup && !ReadGroupRenderBegin(d, task, U64(b, 8), group, groupRect, frame.Width, frame.Height))
             return Poison(c);
+        if (c.ReadyGraphicsScope || renderPass2 || hasGroup || contents != 0 || pass.SubpassCount != 1 ||
+            pass.ColorCount != 1 || pass.HasDepth || pass.Samples != 1 || pass.ViewMask != 0 ||
+            frame.FrameLayers != 1 || pass.InputAttachmentPass || pass.Colors[0].Format != Rgba8)
+            c.DeferredGraphicsOnly = false;
+        else c.ReadyGraphicsScope = true;
         uint clearCount = U32(b, 48);
         if (clearCount > pass.ColorCount) return Poison(c);
         Span<byte> color = stackalloc byte[(int)pass.ColorCount * 16]; color.Clear();
@@ -1099,6 +1104,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         else if (pipeline.DynamicRendering || !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
             pipeline.ParentB != frame.ParentA || pipeline.SubpassIndex != c.ActiveSubpass ||
             pipeline.LayerIndex is uint frameLayer && frameLayer >= frame.FrameLayers) return Poison(c);
+        // The initial native asynchronous graphics domain is a procedural
+        // draw with static state and optional UBOs. Other validated pipelines
+        // retain the synchronous submit path until their own retirement tests.
+        if (pipeline.Vertex != null || pipeline.TextureSamples.Length != 0 || pipeline.Storages.Length != 0 ||
+            !pipeline.PushCoverage.IsEmpty || pipeline.DynamicMask != 0)
+            c.DeferredGraphicsOnly = false;
         ((delegate* unmanaged<nint, uint, ulong, void>)d.BindPipeline)(c.Handle, 0, pipeline.Handle);
         UseGraphics(c, token); c.BoundPipeline = token; c.DynamicSet &= pipeline.DynamicMask; c.ImageOperations++;
         return Success;
