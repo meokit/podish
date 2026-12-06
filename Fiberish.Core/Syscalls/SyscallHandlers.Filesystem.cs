@@ -56,6 +56,9 @@ public partial class SyscallManager
         if (dirLoc.Mount != null && dirLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
 
         var newDentry = new Dentry(name, null, dirLoc.Dentry, dirLoc.Dentry.SuperBlock);
+        if (dirLoc.Dentry.Inode is FuseInode fuseDir && oldLoc.Dentry.Inode is FuseInode fuseTarget &&
+            engine.Owner is FiberTask fuseTask)
+            return await fuseDir.LinkAsync(fuseTask, newDentry, fuseTarget);
         return dirLoc.Dentry.Inode.Link(newDentry, oldLoc.Dentry.Inode);
     }
 
@@ -116,6 +119,9 @@ public partial class SyscallManager
         if (dirLoc.Mount != null && dirLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
 
         var newDentry = new Dentry(name, null, dirLoc.Dentry, dirLoc.Dentry.SuperBlock);
+        if (dirLoc.Dentry.Inode is FuseInode fuseDir && oldLoc.Dentry.Inode is FuseInode fuseTarget &&
+            engine.Owner is FiberTask fuseTask)
+            return await fuseDir.LinkAsync(fuseTask, newDentry, fuseTarget);
         return dirLoc.Dentry.Inode.Link(newDentry, oldLoc.Dentry.Inode);
     }
 
@@ -221,6 +227,8 @@ public partial class SyscallManager
         // TODO: Permission Check
 
         var inode = loc.Dentry.Inode;
+        if (inode is FuseInode fuse && engine.Owner is FiberTask task)
+            return fuse.ResizeAsync(task, length);
         if (length != 0 && inode is OverlayInode { SupportsAsyncRead: true } && engine.Owner is FiberTask)
         {
             using var file = new LinuxFile(loc, FileFlags.O_RDONLY);
@@ -245,6 +253,8 @@ public partial class SyscallManager
         if (inode.Type != InodeType.File || (file.Flags & FileFlags.O_ACCMODE) == FileFlags.O_RDONLY)
             return ValueTask.FromResult(-(int)Errno.EINVAL);
 
+        if (inode is FuseInode fuse && engine.Owner is FiberTask task)
+            return fuse.ResizeAsync(task, length, file);
         return TruncateOpenFile(engine, file, inode, length, false);
     }
 
@@ -496,6 +506,11 @@ public partial class SyscallManager
 
         var readErr = ReadUserBuffer(engine, a3, (int)a4, out var valueBytes);
         if (readErr != 0) return readErr;
+        if (f.OpenedInode is FuseInode fuse && engine.Owner is FiberTask task)
+        {
+            if (f.Mount?.IsReadOnly == true) return -(int)Errno.EROFS;
+            return await fuse.SetXAttrAsync(task, name.ToArray(), valueBytes, (int)a5);
+        }
         return f.OpenedInode.SetXAttr(name.Span, valueBytes, (int)a5);
     }
 
@@ -522,6 +537,8 @@ public partial class SyscallManager
 
         var f = GetIoFD(fd);
         if (f == null || f.OpenedInode == null) return -(int)Errno.EBADF;
+        if (f.OpenedInode is FuseInode fuse && engine.Owner is FiberTask task)
+            return await fuse.GetXAttrAsync(task, engine, name.ToArray(), valueAddr, size);
         return CopyXAttrToUser(engine, f.OpenedInode, name.Span, valueAddr, size);
     }
 
@@ -546,6 +563,8 @@ public partial class SyscallManager
 
         var f = GetIoFD(fd);
         if (f == null || f.OpenedInode == null) return -(int)Errno.EBADF;
+        if (f.OpenedInode is FuseInode fuse && engine.Owner is FiberTask task)
+            return await fuse.GetXAttrAsync(task, engine, null, listAddr, size);
         return CopyXAttrListToUser(engine, f.OpenedInode, listAddr, size);
     }
 
@@ -572,6 +591,11 @@ public partial class SyscallManager
 
         var f = GetIoFD(fd);
         if (f == null || f.OpenedInode == null) return -(int)Errno.EBADF;
+        if (f.OpenedInode is FuseInode fuse && engine.Owner is FiberTask task)
+        {
+            if (f.Mount?.IsReadOnly == true) return -(int)Errno.EROFS;
+            return await fuse.RemoveXAttrAsync(task, name.ToArray());
+        }
         return f.OpenedInode.RemoveXAttr(name.Span);
     }
 
@@ -594,6 +618,8 @@ public partial class SyscallManager
 
         var readErr = ReadUserBuffer(sm.CurrentSyscallEngine, valuePtr, (int)sizeRaw, out var valueBytes);
         if (readErr != 0) return new ValueTask<int>(readErr);
+        if (loc.Dentry.Inode is FuseInode fuse && sm.CurrentTask is FiberTask task)
+            return fuse.SetXAttrAsync(task, name.ToArray(), valueBytes, (int)flags);
         return new ValueTask<int>(loc.Dentry.Inode.SetXAttr(name.Span, valueBytes, (int)flags));
     }
 
@@ -612,6 +638,8 @@ public partial class SyscallManager
 
         var loc = sm.PathWalker.PathWalk(path.UnsafeBuffer, path.Length, lookupFlags);
         if (!loc.IsValid || loc.Dentry?.Inode == null) return new ValueTask<int>(-(int)Errno.ENOENT);
+        if (loc.Dentry.Inode is FuseInode fuse && sm.CurrentTask is FiberTask task)
+            return fuse.GetXAttrAsync(task, sm.CurrentSyscallEngine, name.ToArray(), valuePtr, (int)sizeRaw);
         return new ValueTask<int>(CopyXAttrToUser(sm.CurrentSyscallEngine, loc.Dentry.Inode, name.Span, valuePtr,
             (int)sizeRaw));
     }
@@ -626,6 +654,8 @@ public partial class SyscallManager
 
         var loc = sm.PathWalker.PathWalk(path.UnsafeBuffer, path.Length, lookupFlags);
         if (!loc.IsValid || loc.Dentry?.Inode == null) return new ValueTask<int>(-(int)Errno.ENOENT);
+        if (loc.Dentry.Inode is FuseInode fuse && sm.CurrentTask is FiberTask task)
+            return fuse.GetXAttrAsync(task, sm.CurrentSyscallEngine, null, listPtr, (int)sizeRaw);
         return new ValueTask<int>(CopyXAttrListToUser(sm.CurrentSyscallEngine, loc.Dentry.Inode, listPtr,
             (int)sizeRaw));
     }
@@ -644,6 +674,8 @@ public partial class SyscallManager
         var loc = sm.PathWalker.PathWalk(path.UnsafeBuffer, path.Length, lookupFlags);
         if (!loc.IsValid || loc.Dentry?.Inode == null) return new ValueTask<int>(-(int)Errno.ENOENT);
         if (loc.Mount != null && loc.Mount.IsReadOnly) return new ValueTask<int>(-(int)Errno.EROFS);
+        if (loc.Dentry.Inode is FuseInode fuse && sm.CurrentTask is FiberTask task)
+            return fuse.RemoveXAttrAsync(task, name.ToArray());
         return new ValueTask<int>(loc.Dentry.Inode.RemoveXAttr(name.Span));
     }
 
@@ -962,6 +994,9 @@ LocResolvedUtimens32:
             var permissionRc = CheckUtimensPermissions(engine, loc, true);
             if (permissionRc < 0) return permissionRc;
             var resolved = ResolveRequestedTimes(loc.Dentry.Inode.ATime, loc.Dentry.Inode.MTime, true);
+            if (loc.Dentry.Inode is FuseInode fuse && engine.Owner is FiberTask task)
+                return await fuse.SetTimesAsync(task, resolved.Atime, resolved.Mtime,
+                    a2 == 0 ? GetFD(dirfd) : null);
             var rc = loc.Dentry.Inode.UpdateTimes(resolved.Atime, resolved.Mtime, resolved.Ctime);
             if (rc == 0) RaiseAttrib(loc);
             return rc;
@@ -975,7 +1010,8 @@ LocResolvedUtimens32:
         var mtimeSec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(0, 4));
         var mtimeNsec = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(4, 4));
 
-        return DoUtimensAtResolveTimes(engine, loc, atimeSec, atimeNsec, mtimeSec, mtimeNsec);
+        return await DoUtimensAtResolveTimes(engine, loc, atimeSec, atimeNsec, mtimeSec, mtimeNsec,
+            a2 == 0 ? GetFD(dirfd) : null);
     }
 
     /// <summary>
@@ -1046,6 +1082,9 @@ LocResolvedUtimens64:
             var permissionRc = CheckUtimensPermissions(engine, loc, true);
             if (permissionRc < 0) return permissionRc;
             var resolved = ResolveRequestedTimes(loc.Dentry.Inode.ATime, loc.Dentry.Inode.MTime, true);
+            if (loc.Dentry.Inode is FuseInode fuse && engine.Owner is FiberTask task)
+                return await fuse.SetTimesAsync(task, resolved.Atime, resolved.Mtime,
+                    a2 == 0 ? GetFD(dirfd) : null);
             var rc = loc.Dentry.Inode.UpdateTimes(resolved.Atime, resolved.Mtime, resolved.Ctime);
             if (rc == 0) RaiseAttrib(loc);
             return rc;
@@ -1060,11 +1099,12 @@ LocResolvedUtimens64:
         var mtimeSec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(0, 8));
         var mtimeNsec = BinaryPrimitives.ReadInt64LittleEndian(buf.AsSpan(8, 8));
 
-        return DoUtimensAtResolveTimes(engine, loc, atimeSec, (int)atimeNsec, mtimeSec, (int)mtimeNsec);
+        return await DoUtimensAtResolveTimes(engine, loc, atimeSec, (int)atimeNsec, mtimeSec, (int)mtimeNsec,
+            a2 == 0 ? GetFD(dirfd) : null);
     }
 
-    private int DoUtimensAtResolveTimes(Engine engine, PathLocation loc, long atimeSec, int atimeNsec, long mtimeSec,
-        int mtimeNsec)
+    private async ValueTask<int> DoUtimensAtResolveTimes(Engine engine, PathLocation loc, long atimeSec, int atimeNsec, long mtimeSec,
+        int mtimeNsec, LinuxFile? file)
     {
         var permissionRc = CheckUtimensPermissions(
             engine,
@@ -1085,6 +1125,8 @@ LocResolvedUtimens64:
             mtimeSec,
             mtimeNsec);
         if (requested.Error.HasValue) return requested.Error.Value;
+        if (inode is FuseInode fuse && engine.Owner is FiberTask task)
+            return await fuse.SetTimesAsync(task, requested.Atime, requested.Mtime, file);
         var rc = inode.UpdateTimes(requested.Atime, requested.Mtime, requested.Ctime);
         if (rc == 0)
             RaiseAttrib(loc);
@@ -1155,6 +1197,11 @@ LocResolvedUtimens64:
         RefreshHostfsProjectionForCaller(this, loc.Dentry.Inode);
         var allowed = DacPolicy.CanChown(task.Process, loc.Dentry.Inode, uid, gid);
         if (allowed != 0) return allowed;
+        if (loc.Dentry.Inode is FuseInode fuse)
+        {
+            if (loc.Mount?.IsReadOnly == true) return -(int)Errno.EROFS;
+            return await fuse.SetOwnershipAsync(task, uid, gid);
+        }
         var rc = ApplyOwnershipChange(loc.Dentry.Inode, uid, gid);
         if (rc == 0) RaiseAttrib(loc);
         return rc;
@@ -1192,6 +1239,11 @@ LocResolvedUtimens64:
         RefreshHostfsProjectionForCaller(this, loc.Dentry.Inode);
         var allowed = DacPolicy.CanChmod(task.Process, loc.Dentry.Inode);
         if (allowed != 0) return allowed;
+        if (loc.Dentry.Inode is FuseInode fuse)
+        {
+            if (loc.Mount?.IsReadOnly == true) return -(int)Errno.EROFS;
+            return await fuse.SetModeAsync(task, DacPolicy.NormalizeChmodMode(task.Process, fuse, (int)mode));
+        }
         var rc = ApplyModeChange(loc.Dentry.Inode, (int)mode, task.Process);
         if (rc == 0) RaiseAttrib(loc);
         return rc;
@@ -1263,7 +1315,7 @@ LocResolvedUtimens64:
         if (newPathErr != 0) return newPathErr;
         using var newPathLease = newPath;
 
-        return ImplRename(this, -100, oldPath, -100, newPath, 0);
+        return await ImplRename(this, -100, oldPath, -100, newPath, 0);
     }
 
     private async ValueTask<int> SysRenameAt(Engine engine, uint a1, ulong a2, uint a3, ulong a4, uint a5, uint a6)
@@ -1275,7 +1327,7 @@ LocResolvedUtimens64:
         if (newPathErr != 0) return newPathErr;
         using var newPathLease = newPath;
         LogRenameAt(oldPath.Span, (int)a1, newPath.Span, (int)a3);
-        return ImplRename(this, (int)a1, oldPath, (int)a3, newPath, 0);
+        return await ImplRename(this, (int)a1, oldPath, (int)a3, newPath, 0);
     }
 
     private async ValueTask<int> SysRenameAt2(Engine engine, uint a1, ulong a2, uint a3, ulong a4, uint a5, uint a6)
@@ -1287,10 +1339,10 @@ LocResolvedUtimens64:
         if (newPathErr != 0) return newPathErr;
         using var newPathLease = newPath;
         LogRenameAt2(oldPath.Span, (int)a1, newPath.Span, (int)a3, a5);
-        return ImplRename(this, (int)a1, oldPath, (int)a3, newPath, a5);
+        return await ImplRename(this, (int)a1, oldPath, (int)a3, newPath, a5);
     }
 
-    private static int ImplRename(SyscallManager sm, int oldDirFd, RentedUserBytes oldPath, int newDirFd,
+    private static async ValueTask<int> ImplRename(SyscallManager sm, int oldDirFd, RentedUserBytes oldPath, int newDirFd,
         RentedUserBytes newPath,
         uint flags)
     {
@@ -1395,6 +1447,13 @@ LocResolvedUtimens64:
         if ((flags & LinuxConstants.RENAME_NOREPLACE) != 0)
             if (targetExists)
                 return -(int)Errno.EEXIST;
+
+        if (oldParentLoc.Dentry?.Inode is FuseInode fuseDir && sm.CurrentTask is FiberTask fuseTask)
+        {
+            if (flags != 0) return -(int)Errno.EOPNOTSUPP;
+            if (newParentLoc.Dentry?.Inode is not FuseInode newFuse) return -(int)Errno.EXDEV;
+            return await fuseDir.RenameAsync(fuseTask, oldName, newFuse, newName);
+        }
 
         if ((flags & LinuxConstants.RENAME_EXCHANGE) != 0)
         {
@@ -1697,6 +1756,11 @@ LocResolvedUtimens64:
         var allowed = DacPolicy.CanChmod(t.Process, loc.Dentry.Inode);
         if (allowed != 0) return allowed;
 
+        if (loc.Dentry.Inode is FuseInode fuse)
+        {
+            if (loc.Mount?.IsReadOnly == true) return -(int)Errno.EROFS;
+            return await fuse.SetModeAsync(t, DacPolicy.NormalizeChmodMode(t.Process, fuse, (int)mode));
+        }
         var chmodRc = ApplyModeChange(loc.Dentry.Inode, (int)mode, t.Process);
         if (chmodRc == 0)
         {
@@ -1721,6 +1785,11 @@ LocResolvedUtimens64:
         var allowed = DacPolicy.CanChmod(t.Process, f.OpenedInode);
         if (allowed != 0) return allowed;
 
+        if (f.OpenedInode is FuseInode fuse)
+        {
+            if (f.Mount?.IsReadOnly == true) return -(int)Errno.EROFS;
+            return await fuse.SetModeAsync(t, DacPolicy.NormalizeChmodMode(t.Process, fuse, (int)mode), f);
+        }
         var fchmodRc = ApplyModeChange(f.OpenedInode, (int)mode, t.Process);
         if (fchmodRc == 0)
         {
@@ -1749,7 +1818,11 @@ LocResolvedUtimens64:
         if (t == null) return -(int)Errno.EPERM;
         var allowed = DacPolicy.CanChown(t.Process, loc.Dentry.Inode, uid, gid);
         if (allowed != 0) return allowed;
-
+        if (loc.Dentry.Inode is FuseInode fuse)
+        {
+            if (loc.Mount?.IsReadOnly == true) return -(int)Errno.EROFS;
+            return await fuse.SetOwnershipAsync(t, uid, gid);
+        }
         var rc = ApplyOwnershipChange(loc.Dentry.Inode, uid, gid);
         if (rc == 0) RaiseAttrib(loc);
         return rc;
@@ -1769,7 +1842,11 @@ LocResolvedUtimens64:
         if (t == null) return -(int)Errno.EPERM;
         var allowed = DacPolicy.CanChown(t.Process, f.OpenedInode, uid, gid);
         if (allowed != 0) return allowed;
-
+        if (f.OpenedInode is FuseInode fuse)
+        {
+            if (f.Mount?.IsReadOnly == true) return -(int)Errno.EROFS;
+            return await fuse.SetOwnershipAsync(t, uid, gid, f);
+        }
         var rc = ApplyOwnershipChange(f.OpenedInode, uid, gid);
         if (rc == 0) RaiseAttrib(f);
         return rc;
@@ -1793,7 +1870,11 @@ LocResolvedUtimens64:
         if (t == null) return -(int)Errno.EPERM;
         var allowed = DacPolicy.CanChown(t.Process, loc.Dentry.Inode, uid, gid);
         if (allowed != 0) return allowed;
-
+        if (loc.Dentry.Inode is FuseInode fuse)
+        {
+            if (loc.Mount?.IsReadOnly == true) return -(int)Errno.EROFS;
+            return await fuse.SetOwnershipAsync(t, uid, gid);
+        }
         var rc = ApplyOwnershipChange(loc.Dentry.Inode, uid, gid);
         if (rc == 0) RaiseAttrib(loc);
         return rc;
@@ -2328,6 +2409,8 @@ LocResolvedUtimens64:
         var loc = PathWalker.PathWalk(path.UnsafeBuffer, path.Length, LookupFlags.FollowSymlink);
         if (!loc.IsValid || loc.Dentry?.Inode == null) return -(int)Errno.ENOENT;
 
+        if (loc.Dentry.Inode is FuseInode fuse && engine.Owner is FiberTask task)
+            return await FuseStatfs(engine, a2, fuse, task, engine.IsAArch64 ? 64 : 32);
         if (engine.IsAArch64)
             return WriteAArch64Statfs(engine, a2, loc.Dentry) ? 0 : -(int)Errno.EFAULT;
         WriteStatfs32(engine, a2, loc.Dentry);
@@ -2340,6 +2423,8 @@ LocResolvedUtimens64:
         var file = GetFD(fd);
         if (file?.OpenedInode == null) return -(int)Errno.EBADF;
 
+        if (file.OpenedInode is FuseInode fuse && engine.Owner is FiberTask task)
+            return await FuseStatfs(engine, a2, fuse, task, engine.IsAArch64 ? 64 : 32);
         if (engine.IsAArch64)
             return WriteAArch64Statfs(engine, a2, file.Dentry) ? 0 : -(int)Errno.EFAULT;
         WriteStatfs32(engine, a2, file.Dentry);
@@ -2357,6 +2442,8 @@ LocResolvedUtimens64:
         var loc = PathWalker.PathWalk(path.UnsafeBuffer, path.Length, LookupFlags.FollowSymlink);
         if (!loc.IsValid || loc.Dentry?.Inode == null) return -(int)Errno.ENOENT;
 
+        if (loc.Dentry.Inode is FuseInode fuse && engine.Owner is FiberTask task)
+            return await FuseStatfs(engine, a3, fuse, task, 84);
         WriteStatfs64(engine, a3, loc.Dentry);
         return 0;
     }
@@ -2371,6 +2458,8 @@ LocResolvedUtimens64:
         var file = GetFD(fd);
         if (file?.OpenedInode == null) return -(int)Errno.EBADF;
 
+        if (file.OpenedInode is FuseInode fuse && engine.Owner is FiberTask task)
+            return await FuseStatfs(engine, a3, fuse, task, 84);
         WriteStatfs64(engine, a3, file.Dentry);
         return 0;
     }
@@ -2411,6 +2500,11 @@ LocResolvedUtimens64:
         var f = GetFD(fd);
         if (f == null || f.OpenedInode == null) return -(int)Errno.EBADF;
 
+        if (f.OpenedInode is FuseInode fuse && engine.Owner is FiberTask task)
+        {
+            var rc = await fuse.Refresh(task, f);
+            if (rc != 0) return rc;
+        }
         RefreshHostfsProjectionForCaller(this, f.OpenedInode);
         if (engine.IsAArch64)
             return WriteAArch64Stat(engine, a2, f.OpenedInode) ? 0 : -(int)Errno.EFAULT;
@@ -2434,6 +2528,8 @@ LocResolvedUtimens64:
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             0, false);
+        if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+            return await fuseDir.SymlinkAsync(fuseTask, dentry, target.ToArray());
         return parentLoc.Dentry.Inode!.Symlink(dentry, target.ToArray(), create.Uid, create.Gid);
     }
 
@@ -2560,6 +2656,8 @@ LocResolvedUtimens64:
         var dentry2 = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             0, false);
+        if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+            return await fuseDir.SymlinkAsync(fuseTask, dentry2, target.ToArray());
         return parentLoc.Dentry.Inode!.Symlink(dentry2, target.ToArray(), create.Uid, create.Gid);
     }
 

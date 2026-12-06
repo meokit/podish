@@ -304,6 +304,8 @@ public class PathWalker
 
         if (currentTask != null)
         {
+            if (current.Inode is FuseInode fuse && !fuse.Allows(currentTask))
+                return nd.SetError(-(int)Errno.EACCES);
             if (current.Inode is HostInode hostInode)
                 hostInode.RefreshProjectedMetadata(currentTask.Process.EUID, currentTask.Process.EGID);
 
@@ -378,6 +380,16 @@ public class PathWalker
 #if FIBER_AARCH64_SMP
         if (nd.CachedOnly && !IsStableCachedPathInode(next.Inode)) return nd.DeferToOwner();
 #endif
+        if (next.Inode is FuseInode fuseNext && currentTask != null)
+        {
+            if (!fuseNext.Allows(currentTask)) return nd.SetError(-(int)Errno.EACCES);
+            if (fuseNext.NodeId == 1 && FuseQueryScope.Current != null)
+            {
+                var rc = fuseNext.RefreshPath(currentTask);
+                if (rc != 0) return nd.SetError(rc);
+            }
+        }
+
         if (next.Inode?.Type == InodeType.Symlink)
         {
             var shouldFollow = (nd.Flags & LookupFlags.FollowSymlink) != 0 &&

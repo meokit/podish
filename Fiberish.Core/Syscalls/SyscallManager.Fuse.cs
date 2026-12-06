@@ -21,7 +21,15 @@ public partial class SyscallManager
         X86SyscallNumbers.mkdir or X86SyscallNumbers.mkdirat or
         X86SyscallNumbers.unlink or X86SyscallNumbers.unlinkat or X86SyscallNumbers.rmdir or
         X86SyscallNumbers.rename or X86SyscallNumbers.renameat or X86SyscallNumbers.renameat2 or
-        X86SyscallNumbers.truncate or X86SyscallNumbers.truncate64;
+        X86SyscallNumbers.truncate or X86SyscallNumbers.truncate64 or
+        X86SyscallNumbers.link or X86SyscallNumbers.linkat or X86SyscallNumbers.symlink or X86SyscallNumbers.symlinkat or
+        X86SyscallNumbers.chmod or X86SyscallNumbers.chown or X86SyscallNumbers.lchown or
+        X86SyscallNumbers.chown32 or X86SyscallNumbers.lchown32 or X86SyscallNumbers.fchmodat or
+        X86SyscallNumbers.fchmodat2 or X86SyscallNumbers.fchownat or
+        X86SyscallNumbers.utimensat or X86SyscallNumbers.utimensat_time64 or
+        X86SyscallNumbers.setxattr or X86SyscallNumbers.lsetxattr or X86SyscallNumbers.getxattr or
+        X86SyscallNumbers.lgetxattr or X86SyscallNumbers.listxattr or X86SyscallNumbers.llistxattr or
+        X86SyscallNumbers.removexattr or X86SyscallNumbers.lremovexattr;
 
     private async ValueTask<int> DispatchFuseQuerySyscall(uint number, uint operation, Engine engine,
         ulong[] args, uint sizes, FiberTask task)
@@ -176,5 +184,44 @@ public partial class SyscallManager
             position += (24 + (int)nameLength + 7) & ~7;
         }
         return written;
+    }
+    private static async ValueTask<int> FuseStatfs(Engine engine, ulong address, FuseInode inode, FiberTask task, int abi)
+    {
+        if (!inode.Allows(task)) return -(int)Errno.EACCES;
+        var reply = await inode.StatfsAsync(task);
+        if (reply.Error != 0) return reply.Error;
+        if (reply.Data.Length < 80) return -(int)Errno.EIO;
+        var data = reply.Data;
+        var size = FuseConnection.R32(data, 40);
+        var nameLen = FuseConnection.R32(data, 44);
+        var fragment = FuseConnection.R32(data, 48);
+        if (size == 0 || fragment == 0) return -(int)Errno.EIO;
+        Span<byte> output = stackalloc byte[abi == 64 ? 120 : abi == 84 ? 84 : 64];
+        output.Clear();
+        const uint magic = 0x65735546; // FUSE_SUPER_MAGIC
+        if (abi == 64)
+        {
+            FuseConnection.U64(output, 0, magic); FuseConnection.U64(output, 8, size);
+            for (int index = 0; index < 5; index++)
+                FuseConnection.U64(output, 16 + index * 8, FuseConnection.R64(data, index * 8));
+            FuseConnection.U64(output, 64, nameLen); FuseConnection.U64(output, 72, fragment);
+        }
+        else
+        {
+            FuseConnection.U32(output, 0, magic); FuseConnection.U32(output, 4, size);
+            for (int index = 0; index < 5; index++)
+            {
+                var value = FuseConnection.R64(data, index * 8);
+                if (abi == 84) FuseConnection.U64(output, 8 + index * 8, value);
+                else
+                {
+                    if (value > uint.MaxValue) return -(int)Errno.EOVERFLOW;
+                    FuseConnection.U32(output, 8 + index * 4, (uint)value);
+                }
+            }
+            FuseConnection.U32(output, abi == 84 ? 56 : 36, nameLen);
+            FuseConnection.U32(output, abi == 84 ? 60 : 40, fragment);
+        }
+        return engine.CopyToUser(address, output) ? 0 : -(int)Errno.EFAULT;
     }
 }
