@@ -11,7 +11,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "android/games"))
-from native_launch import prepare, command
+from native_launch import prepare, command, validate_framework_overlay
 from run import stop, read, write_json, digest, native_window_capture, valid_png
 from android_probe_apk import build_probe
 
@@ -20,6 +20,80 @@ ACTIVITY = PKG + ".AndroidFrameLifecycleProbe"
 STAGES = ("phase1", "touch", "background", "phase3")
 LIMITS = {1:60, 2:1, 3:60}
 FRAME_RE = re.compile(r"^FRAME phase=(\d+) seq=(\d+) rgb=(\d+),(\d+),(\d+) expected=(\d+),(\d+),(\d+) ns=(\d+)$", re.M)
+SYSTEMUI = "com.android.systemui"
+HEALTH_CHECKPOINTS = ("boot", *STAGES, "final")
+
+
+def native_guest():
+    # The Browser runner uses the shared, unmodified guest script. These
+    # additional observations are specific to the Native framework gate.
+    script = (HERE/"guest-frame-lifecycle.sh").read_text()
+    script = script.replace('fail() { emit "BLOCKED $*";',
+                            'fail() { collect_anr; emit "BLOCKED $*";')
+    script = script.replace("logs() {", r'''# Read-only evidence from the actual fresh guest.
+systemui_pid() {
+    # Android pidof depends on procfs cmdline support, which can be
+    # incomplete in this guest. Use exact process names, then actual
+    # ActivityManager ProcessRecords as a fallback (no inferred PID).
+    pid="$(timeout 5 ps -A -o PID,NAME | awk '$2 == "com.android.systemui" {print $1}')"
+    if [ -z "$pid" ]; then
+        timeout 8 dumpsys activity processes com.android.systemui > "/podish-desktop/$1-systemui-processes.txt"
+        pid="$(awk '
+            /\*(APP|PERS)\*/ {
+                for (i=1; i<=NF; i++) if ($i ~ /^[1-9][0-9]*:com\.android\.systemui\//) {
+                    sub(/:.*/, "", $i); print $i
+                }
+            }' "/podish-desktop/$1-systemui-processes.txt" | sort -u)"
+    fi
+    emit "SYSTEMUI_PID $1 $(printf '%s' "$pid" | tr '\n' ' ')"
+    emit "LOGCAT_STATE $1 $(getprop init.svc.podish_logcat)"
+}
+collect_anr() {
+    mkdir -p /podish-desktop/anr
+    for trace in $(ls -t /data/anr/anr_* 2>/dev/null | head -5); do
+        timeout 5 cp "$trace" /podish-desktop/anr/ || emit "ANR_COPY_FAILED $trace"
+    done
+}
+logs() {''')
+    script = script.replace("    stage=\"$1\"\n", '    stage="$1"\n    systemui_pid "$stage"\n')
+    script = script.replace("$ready || fail BOOT\n", "$ready || fail BOOT\nsystemui_pid boot\n")
+    script = script.replace("emit COMPLETE\n", "systemui_pid final\ncollect_anr\nemit COMPLETE\n")
+    return script
+
+
+def systemui_health(runner, logcat):
+    """Require positive PID continuity plus absence of actual failure events."""
+    pids = {}
+    logcat_states = {}
+    for stage in HEALTH_CHECKPOINTS:
+        observations = re.findall(rf"^FRAME_TRIAL SYSTEMUI_PID {stage} (.*)$", runner, re.M)
+        pids[stage] = (int(observations[0]) if len(observations) == 1
+                       and re.fullmatch(r"[1-9][0-9]*", observations[0]) else None)
+        states = re.findall(rf"^FRAME_TRIAL LOGCAT_STATE {stage} (.*)$", runner, re.M)
+        logcat_states[stage] = states[0] if len(states) == 1 else None
+    failures = []
+    starts = []
+    for line in logcat.splitlines():
+        if re.search(r"\bam_proc_start\(\s*\d+\): \[\d+,\d+,\d+,com\.android\.systemui,", line):
+            starts.append(line)
+        elif SYSTEMUI in line and (
+            re.search(r"\bam_(?:anr|kill|proc_died|crash)\s*\(\s*\d+\): \[\d+,\d+,com\.android\.systemui,", line)
+            or "Process com.android.systemui (pid " in line and "has died" in line
+            or "binderDied" in line
+        ):
+            failures.append(line)
+        elif ("KeyguardServiceDelegate" in line and "onServiceDisconnected" in line
+              or "KeyguardServiceWrapper" in line and "DeadObjectException" in line):
+            failures.append(line)
+    # A missing or incomplete log isn't proof of health; establish an actual
+    # system process start and nonempty checkpoint PIDs throughout the test.
+    continuous = None not in pids.values() and len(set(pids.values())) == 1
+    expected_start = any(re.search(rf"\[\d+,{pids['boot']},\d+,", line) for line in starts)
+    return {"status": "PASS" if continuous and expected_start and not failures
+            and all(state == "running" for state in logcat_states.values())
+            and len(starts) == 1 else "FAIL_OR_UNESTABLISHED",
+            "checkpoint_pids": pids, "logcat_states": logcat_states,
+            "process_starts": starts, "failure_events": failures}
 
 
 def colors(phase, seq):
@@ -84,15 +158,23 @@ def main():
         p.add_argument("--"+name, type=lambda s:Path(s).expanduser().resolve(),
                        required=name not in ("angle-dir","zink-library","zink-driver"))
     p.add_argument("--backend", choices=("native-angle","native-zink"), required=True)
+    p.add_argument("--framework-overlay", type=lambda s:Path(s).expanduser().resolve(),
+                   help="Trusted source-built services overlay from android/build-framework-lmkd-overlay.sh")
+    p.add_argument("--framework-overlay-sha256", help="SHA256 from the trusted build's manifest")
     a = p.parse_args()
     if a.backend == "native-angle" and not a.angle_dir or a.backend == "native-zink" and not (a.zink_library and a.zink_driver):
         p.error("Backend libraries required")
     if a.out.is_relative_to(HERE.parents[1]):
         p.error("Use a new external artifact directory")
+    if bool(a.framework_overlay) != bool(a.framework_overlay_sha256):
+        p.error("A framework overlay and its trusted SHA256 are required together")
+    if a.framework_overlay:
+        validate_framework_overlay(a.framework_overlay, a.framework_overlay_sha256)
     a.out.mkdir(parents=True)
     apk = build_probe(a.out, a.sdk, PKG, ACTIVITY, HERE/"AndroidFrameLifecycleProbe.java", "frame-probe.apk", landscape=True)
-    script = (HERE/"guest-frame-lifecycle.sh").read_text()
-    state, trial, volumes = prepare(a.fixture, a.out/"trial", apk, script)
+    script = native_guest()
+    state, trial, volumes = prepare(a.fixture, a.out/"trial", apk, script,
+                                    framework_overlay=a.framework_overlay)
     output = trial/"output"
     cmd = [str(a.dotnet), *command(a.cli, trial, volumes, a.compositor)]
     cmd[cmd.index("--log-level")+1] = "debug"
@@ -105,6 +187,8 @@ def main():
                    PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY=str(a.zink_driver))
     cfg = {"backend":a.backend,"command":cmd,"apk_sha256":digest(apk),
            "guest_script_sha256":digest(output/"home-probe.sh"),
+           "framework_overlay": {"path":str(a.framework_overlay), "sha256":a.framework_overlay_sha256}
+               if a.framework_overlay else None,
            "view":[257,193],"expected_frames":LIMITS,"diagnostic_only":True}
     write_json(a.out/"config.json",cfg)
     captures={}
@@ -192,9 +276,13 @@ def main():
     complete=early is None and read(output/"probe.exit").strip()=="0" and "FRAME_TRIAL COMPLETE" in log
     producer=all(v["consecutive"] and v["strict_monotonic"] for v in counts.values())
     pixels=all(captures.get(s,{}).get("pixel_qa",{}).get("status")=="PASS" for s in ("phase1","touch","phase3"))
-    status="PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS" if complete and producer and lifecycle and pixels else "BLOCKED_OR_FAILED"
+    health=systemui_health(log, read(output/"logcat.txt"))
+    status="PRODUCER_LIFECYCLE_AND_HOST_CHECKPOINTS_PASS" if complete and producer and lifecycle and pixels and health["status"]=="PASS" else "BLOCKED_OR_FAILED"
     blockers=re.findall(r"FRAME_TRIAL BLOCKED (.*)",log)
+    if health["status"] != "PASS":
+        blockers.append("SYSTEMUI_HEALTH")
     report={"status":status,"blockers":blockers,"guest_complete":complete,"producer":counts,"lifecycle":lifecycle,"lifecycle_details":lifecycle_details,"captures":captures,
+            "systemui_health":health,
             "gpu":gpu,"surface_history":histories,"frame_source":"actual app GL readback completion, not presentation",
             "continuous_presented_frames":"NOT_ESTABLISHED","gameplay":False,"performance":"N/A","process_exit_before_cleanup":early}
     write_json(a.out/"summary.json",report)
