@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Real browser Alpine persistent volume probe against a published WASM bundle.
+
+Mount configuration is supplied by the tested browser's diagnostic launch
+entrypoint. The script creates its own loopback origin and browser profile.
+It records TAR HTTP requests at the server, with HTTP caching disabled.
+"""
+import argparse
+from collections import Counter
+from functools import partial
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import shlex
+import sys
+from threading import Thread, Lock
+from urllib.parse import urlsplit
+
+from playwright.sync_api import sync_playwright
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from serve_browserwasm import CoopCoepHandler
+
+PAGE = """<!doctype html><meta charset="utf-8"><pre></pre>
+<script type="module">
+import {createPodishWorkerClient} from '/src/worker-client.js';
+const result = document.querySelector('pre');
+const decoder = new TextDecoder();
+const client = createPodishWorkerClient();
+window.runGuest = async (method, args, script) => {
+  client.onOutput((_, data) => result.textContent += decoder.decode(data, {stream:true}));
+  client.onControl(data => {
+    if (data[0] === 2 && data.length >= 5)
+      result.dataset.exit = new DataView(data.buffer, data.byteOffset).getInt32(1, true);
+  });
+  client.onError(error => result.dataset.error = String(error));
+  try {
+    const session = JSON.parse(await client.invoke(method, args));
+    if (!session.ok) throw Error(session.error);
+    client.startRunLoop();
+    const bytes = new TextEncoder().encode(script);
+    if (await client.writeInput(bytes) <= 0) throw Error('input was not accepted');
+  } catch (error) { result.dataset.error = error.message; }
+};
+window.endGuest = () => client.terminate();
+</script>"""
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--wwwroot", required=True, type=Path)
+    p.add_argument("--image", required=True, type=Path)
+    p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--method", required=True, help="Browser export launching volume-mounted Alpine shell")
+    p.add_argument("--args", required=True, help="JSON argument array; IMAGE is replaced with absolute image URL")
+    p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    p.add_argument("--query", default="rawwasm=1")
+    p.add_argument("--posix-probe", action="store_true")
+    args = p.parse_args()
+    args.out.mkdir(parents=True, exist_ok=False)
+    counts = Counter()
+    lock = Lock()
+
+    class Handler(CoopCoepHandler):
+        def translate_path(self, raw):
+            path = urlsplit(raw).path
+            if path.startswith("/fixture/"):
+                return str(args.image / path.removeprefix("/fixture/"))
+            if path.startswith("/src/"):
+                return str(ROOT / "Podish.Browser/frontend/src" / path.removeprefix("/src/"))
+            if path.startswith("/public/"):
+                return super().translate_path(path.removeprefix("/public"))
+            return super().translate_path(path)
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/probe":
+                payload = PAGE.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if path.startswith("/fixture/"):
+                with lock:
+                    counts[path] += 1
+            try:
+                super().do_GET()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+        def log_message(self, format, *values):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(args.wwwroot))) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{server.server_port}"
+        config = [origin + "/fixture/image.json" if a == "IMAGE" else a for a in json.loads(args.args)]
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(executable_path=args.chrome, headless=True)
+                context = browser.new_context()
+                all_counts = {}
+                for phase in ("write", "read"):
+                    page = context.new_page()
+                    logs = []
+                    page.on("console", lambda message: logs.append(f"{message.type}: {message.text}"))
+                    page.on("pageerror", lambda error: logs.append(f"PAGE ERROR: {error}"))
+                    try:
+                        page.goto(f"{origin}/probe?{args.query}", wait_until="domcontentloaded")
+                        page.wait_for_function("typeof window.runGuest === 'function'")
+                        assert page.evaluate("crossOriginIsolated")
+                        script = (HERE / f"alpine-{phase}.sh").read_text()
+                        if args.posix_probe:
+                            script += f"\n/bin/podish-storage-probe {phase}\n"
+                        # Interactive guest shell executes a script with its own
+                        # exit status; the final control packet is authoritative,
+                        # rather than text echoed by the terminal.
+                        cmd = "sh -c " + shlex.quote(script) + "; exit $?\n"
+                        page.evaluate("args => window.runGuest(...args)", [args.method, config, cmd])
+                        page.wait_for_function("document.querySelector('pre').dataset.exit !== undefined || document.querySelector('pre').dataset.error !== undefined", timeout=120000)
+                        result = page.locator("pre")
+                        output = result.inner_text()
+                        (args.out / f"{phase}.log").write_text(output)
+                        if result.get_attribute("data-error"):
+                            raise RuntimeError(result.get_attribute("data-error"))
+                        assert result.get_attribute("data-exit") == "0", output
+                        assert f"ALPINE_STORAGE_{phase.upper()}_PASS" in output, output
+                        if args.posix_probe:
+                            assert f"ALPINE_POSIX_{phase.upper()}_PASS" in output, output
+                        print(f"PASS real Browser Alpine {phase}")
+                    finally:
+                        try:
+                            page.evaluate("window.endGuest?.()")
+                        except Exception:
+                            pass
+                        page.close()
+                        (args.out / f"{phase}-console.log").write_text("\n".join(logs))
+                        with lock:
+                            all_counts[phase] = dict(counts)
+                            counts.clear()
+                            (args.out / "image-http-requests.json").write_text(json.dumps(all_counts, indent=2))
+                browser.close()
+        finally:
+            server.shutdown()
+            thread.join()
+    print("PASS two Browser workers, persistent per-device /data, isolated tmpfs and ro root")
+
+if __name__ == "__main__":
+    main()
