@@ -22,7 +22,7 @@ rm /data/persist/unlinked
 read -r held <&9
 test "$held" = held-fd
 exec 9<&-
-mkdir -p /tmp
+test -d /tmp
 printf 'temporary\n' > /tmp/storage-transient
 sync
 echo 'ALPINE_STORAGE_WRITE_PASS'
