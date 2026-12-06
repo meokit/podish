@@ -1,8 +1,10 @@
 // Normal producer and independent GLES3 reader share a real WebGPU
 // gralloc-backed EGLImage, with ordinary queue fences between uses.
 #include "generated-gles-static-loader.h"
-#include <GLES2/gl2ext.h>
+// clang-format off
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+// clang-format on
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -54,6 +56,10 @@ int main(void) {
     LOAD(PFNGLGETERRORPROC, GetError);
     LOAD(PFNGLCLEARCOLORPROC, ClearColor);
     LOAD(PFNGLCLEARPROC, Clear);
+    LOAD(PFNGLENABLEPROC, Enable);
+    LOAD(PFNGLDISABLEPROC, Disable);
+    LOAD(PFNGLSCISSORPROC, Scissor);
+    LOAD(PFNGLBLENDFUNCPROC, BlendFunc);
     LOAD(PFNGLVIEWPORTPROC, Viewport);
     LOAD(PFNGLREADPIXELSPROC, ReadPixels);
     LOAD(PFNGLGENBUFFERSPROC, GenBuffers);
@@ -79,15 +85,28 @@ int main(void) {
     LOAD(PFNGLUNIFORM1IPROC, Uniform1i);
     int image = 0;
     GLuint texture = 0, program = 0;
-    const GLubyte expected[2][4] = {{24, 180, 72, 255}, {220, 56, 144, 255}};
-    for (int frame = 0; frame < 2; ++frame) {
+    const GLubyte expected[3][4] = {{24, 180, 72, 255}, {220, 56, 144, 255}, {220, 56, 144, 255}};
+    const GLubyte transparent[4] = {0, 0, 0, 0}, blue[4] = {0, 0, 255, 255};
+    for (int frame = 0; frame < 3; ++frame) {
         CHECK(PG(6, producer, src_surface, src_surface) == 0);
         gl_Viewport(0, 0, 96, 64);
+        if (frame == 2) {
+            gl_ClearColor(0, 0, 0, 0);
+            gl_Clear(GL_COLOR_BUFFER_BIT);
+            gl_Enable(GL_SCISSOR_TEST);
+            gl_Scissor(48, 0, 48, 64);
+        }
         gl_ClearColor(expected[frame][0] / 255.f, expected[frame][1] / 255.f, expected[frame][2] / 255.f, 1.f);
         gl_Clear(GL_COLOR_BUFFER_BIT);
+        gl_Disable(GL_SCISSOR_TEST);
         GLubyte pixels[4] = {0};
-        gl_ReadPixels(48, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        gl_ReadPixels(72, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
         CHECK(gl_GetError() == GL_NO_ERROR && !memcmp(pixels, expected[frame], 4));
+        if (frame == 2) {
+            gl_ReadPixels(24, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            CHECK(gl_GetError() == GL_NO_ERROR && !memcmp(pixels, transparent, 4));
+            puts("PASS: producer actual transparent hole");
+        }
         CHECK(wait_fence(PG(21, src_surface)));
         printf("Producer frame %d true color %u,%u,%u\n", frame + 1, pixels[0], pixels[1], pixels[2]);
 
@@ -139,15 +158,25 @@ int main(void) {
             gl_EnableVertexAttribArray(0);
         }
         gl_Viewport(0, 0, 96, 64);
-        gl_ClearColor(0, 0, 0, 1);
+        gl_ClearColor(0, 0, frame == 2 ? 1 : 0, 1);
         gl_Clear(GL_COLOR_BUFFER_BIT);
+        if (frame == 2) {
+            gl_Enable(GL_BLEND);
+            gl_BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        }
         gl_DrawArrays(GL_TRIANGLES, 0, 3);
         memset(pixels, 0, sizeof(pixels));
-        gl_ReadPixels(48, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        gl_ReadPixels(72, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
         GLenum error = gl_GetError();
         printf("Independent EGLImage reader frame %d color %u,%u,%u,%u GL error=%#x\n", frame + 1, pixels[0], pixels[1],
                pixels[2], pixels[3], error);
         CHECK(error == GL_NO_ERROR && !memcmp(pixels, expected[frame], 4));
+        if (frame == 2) {
+            gl_ReadPixels(24, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            CHECK(gl_GetError() == GL_NO_ERROR && !memcmp(pixels, blue, 4));
+            gl_Disable(GL_BLEND);
+            puts("PASS: independent external reader preserves source transparency over lower layer");
+        }
         CHECK(wait_fence(PG(21, dst_surface)));
     }
     uint32_t present[6] = {1, 5, 0, 0, 0, 0};

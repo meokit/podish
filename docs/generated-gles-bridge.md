@@ -405,3 +405,10 @@ same static Bionic fixture instructions and set
 `GLES_PROBE_EXPECTED='PASS: actual shared EGLImage producer and independent GLES3 external reader'`.
 This exercises image sharing across contexts without claiming full
 Android SurfaceFlinger layer composition.
+
+The shared-image component also checks a third ordinary RGBA source
+frame containing a transparent half and opaque half, sampled with
+premultiplied blending over a distinct blue lower layer. Actual
+producer transparency and independent reader blue/opaque pixels pass;
+this rules out a generic single-context or external-image alpha
+failure, not the full Android layer-composition issue.
