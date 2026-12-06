@@ -23,6 +23,13 @@ for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
                   f'_Static_assert({constant} == {stype}, "{name} sType");',
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 lines.append('_Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");')
+# Native-only VkFormatProperties3 chain used by depth comparison policy.
+lines.extend([
+    '_Static_assert(sizeof(VkFormatProperties3) == 40, "native format properties3 LP64");',
+    '_Static_assert(offsetof(VkFormatProperties3, optimalTilingFeatures) == 24, "native format properties3 optimal flags");',
+    '_Static_assert(VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 == 1000360000, "native format properties3 sType");',
+])
+
 for name, member, offset in [
     ("VkPhysicalDeviceIDProperties", "deviceUUID", 16), ("VkPhysicalDeviceIDProperties", "driverUUID", 32),
     ("VkPhysicalDeviceIDProperties", "deviceLUID", 48), ("VkPhysicalDeviceIDProperties", "deviceNodeMask", 56),

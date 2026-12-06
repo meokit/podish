@@ -138,6 +138,17 @@ public sealed class DirectVulkanTextureCopyLayoutTests
     }
 
     [Fact]
+    public void Float16RgbaFootprintUsesEightBytesAndCheckedRanges()
+    {
+        Assert.True(DirectVulkanTextureCopyLayout.TryLayout(97, out var layout));
+        Assert.Equal((1u, 1u, 8u), (layout.Width, layout.Height, layout.Bytes));
+        Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(97, 7, 5, 2, 8, 0, 0, false, out var bytes));
+        Assert.Equal(560ul, bytes);
+        Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(97, 7, 5, 2, 4, 0, 0, false, out _));
+        Assert.False(DirectVulkanTextureCopyLayout.TryFootprint(97, 7, 5, 2, ulong.MaxValue - 7, 0, 0, true, out _));
+    }
+
+    [Fact]
     public void OrdinaryFormatsStayTightlyPacked()
     {
         Assert.True(DirectVulkanTextureCopyLayout.TryFootprint(50, 7, 5, 2, 4, 0, 0, false, out var bytes));

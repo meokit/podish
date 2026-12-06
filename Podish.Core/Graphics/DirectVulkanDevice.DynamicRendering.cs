@@ -153,7 +153,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (!ReadRenderingView(d, task, GuestOffset(U64(root, 48), (ulong)i * 72), color, width, height, layers, mask, 0,
                     out var colorView, out var colorImage) ||
                 U32(color, 24) != ColorLayout || U32(color, 44) > 1 || U32(color, 48) > 1 ||
-                U32(color, 44) == 1 && !ColorValue(color[52..68]) ||
+                U32(color, 44) == 1 && !ColorValue(color[52..68], colorImage.Format) ||
                 (colorCount > 1 || layers > 1) && (colorImage.Samples != 1 || U32(color, 28) != 0)) return Poison(c);
             formats[i] = colorImage.Format;
             if (i == 0) samples = colorImage.Samples;

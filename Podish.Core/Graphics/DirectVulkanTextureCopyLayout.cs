@@ -5,7 +5,7 @@ namespace Podish.Core.Graphics;
 // A final edge block is present even when the mip is smaller than one block.
 internal static class DirectVulkanTextureCopyLayout
 {
-    internal const uint Rgba8 = 37, Rgba8Srgb = 43, Bgra8 = 44, Bgra8Srgb = 50,
+    internal const uint Rgba8 = 37, Rgba8Srgb = 43, Bgra8 = 44, Bgra8Srgb = 50, Rgba16Float = 97,
         Etc2Rgb8 = 147; // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
 
     // Explicit reviewed format inventory; never infer support from adjacent
@@ -16,7 +16,7 @@ internal static class DirectVulkanTextureCopyLayout
     }
     private static readonly FormatLayout[] ExtraLayouts =
     [
-        new(Rgba8Srgb, 1, 1, 4), new(Bgra8, 1, 1, 4), new(Bgra8Srgb, 1, 1, 4),
+        new(Rgba8Srgb, 1, 1, 4), new(Bgra8, 1, 1, 4), new(Bgra8Srgb, 1, 1, 4), new(Rgba16Float, 1, 1, 8),
         new(147, 4, 4, 8),  // ETC2 RGB8 UNORM
         new(148, 4, 4, 8),  // ETC2 RGB8 sRGB
         new(149, 4, 4, 8),  // ETC2 RGB8 A1 UNORM

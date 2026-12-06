@@ -925,12 +925,15 @@ internal sealed unsafe partial class DirectVulkanDevice
             !ScopeExtent(d, c, out uint width, out uint height)) return Poison(c);
         bool hasDepth;
         uint depthLayout, colorCount, layers, depthFormat;
-        if (c.Rendering is { } scope) { hasDepth = scope.HasDepth; depthFormat = scope.DepthFormat; depthLayout = DepthLayout; colorCount = (uint)c.ActiveColorCount; layers = scope.Layers; }
+        Span<uint> formats = stackalloc uint[(int)DirectVulkanPhysicalProfile.ColorAttachmentCap];
+        if (c.Rendering is { } scope) { hasDepth = scope.HasDepth; depthFormat = scope.DepthFormat; depthLayout = DepthLayout; colorCount = (uint)c.ActiveColorCount; layers = scope.Layers; scope.Formats.CopyTo(formats); }
         else if (GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame))
         {
             if (!GetGraphics(d, frame.ParentA, GraphicsKind.RenderPass, out var pass)) return Poison(c);
             hasDepth = frame.HasDepth; depthFormat = frame.DepthFormat; depthLayout = frame.DepthAttachmentLayout;
             colorCount = pass.SubpassColorCount(c.ActiveSubpass); layers = frame.FrameLayers;
+            for (int i = 0; i < colorCount; i++)
+                formats[i] = pass.Colors[pass.InputAttachmentPass && c.ActiveSubpass == 1 ? pass.InputAttachmentMap.Length : i].Format;
         }
         else return Poison(c);
         Span<byte> attachments = stackalloc byte[(int)count * 24], rectangle = stackalloc byte[24];
@@ -942,7 +945,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             uint aspect = U32(attachment, 0), color = U32(attachment, 4);
             if (aspect == 1)
             {
-                if (color >= colorCount || (colorMask & (1u << (int)color)) != 0 || !ColorValue(attachment[8..])) return Poison(c);
+                if (color >= colorCount || (colorMask & (1u << (int)color)) != 0 || !ColorValue(attachment[8..], formats[(int)color])) return Poison(c);
                 colorMask |= 1u << (int)color;
             }
             else
@@ -986,7 +989,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         for (int i = 0; i < pass.ColorCount; i++)
         {
             var metadata = pass.Colors[i];
-            if (!metadata.Load && (i >= clearCount || !ColorValue(color.Slice(i * 16, 16))) ||
+            if (!metadata.Load && (i >= clearCount || !ColorValue(color.Slice(i * 16, 16), metadata.Format)) ||
                 !GetGraphics(d, frame.ColorViews[i], GraphicsKind.View, out var view) ||
                 !d.Images.TryGetValue(view.ParentA, out var image) || !image.Bound) return Poison(c);
             if (metadata.Load) color.Slice(i * 16, 16).Clear();

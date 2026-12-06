@@ -79,6 +79,7 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
           (layers == 1 || layers >= 16 && count == 2 && !independent));
     const bool depthOnly = depthFormat != VK_FORMAT_D32_SFLOAT_S8_UINT;
     const VkImageAspectFlags depthAspect = VK_IMAGE_ASPECT_DEPTH_BIT | (depthOnly ? 0 : VK_IMAGE_ASPECT_STENCIL_BIT);
+    const bool hdr = extraFormat == VK_FORMAT_R16G16B16A16_SFLOAT;
     const bool extraAttachment = extraFormat != VK_FORMAT_R8G8B8A8_UNORM;
     const bool extraSrgb = extraFormat == VK_FORMAT_R8G8B8A8_SRGB || extraFormat == VK_FORMAT_B8G8R8A8_SRGB;
     const bool extraBgra = extraFormat == VK_FORMAT_B8G8R8A8_UNORM || extraFormat == VK_FORMAT_B8G8R8A8_SRGB;
@@ -87,6 +88,8 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(physical, extraFormat, &fp);
         CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+        if (hdr)
+            CHECK(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
     }
     if (depthOnly) {
         VkFormatProperties fp;
@@ -127,7 +130,7 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
             .arrayLayers = layers,
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .usage = i < count ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | (i == 1 && hdr ? VK_IMAGE_USAGE_SAMPLED_BIT : 0)
                                : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                      (depthOnly ? VK_IMAGE_USAGE_SAMPLED_BIT : 0)};
         CHECK(vkCreateImage(device, &ci, NULL, &images[i]) == VK_SUCCESS);
@@ -183,6 +186,10 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
                 background[i] = 0xff786555u;
                 patch[i] = 0xff6389bdu;
             }
+            if (i == 1 && hdr) {
+                clear[i].color = (VkClearColorValue){.float32 = {2, -1, .5, 1}};
+                rectClear[i].clearValue.color = (VkClearColorValue){.float32 = {-1, 3, 0, .5}};
+            }
             if (i == 1 && extraBgra) {
                 background[i] = mrt_swap_rb(background[i]);
                 patch[i] = mrt_swap_rb(patch[i]);
@@ -193,7 +200,7 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
     VkBuffer buffer;
     VkDeviceMemory memory;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                             .size = (VkDeviceSize)count * Slice * layers,
+                             .size = (VkDeviceSize)(count + (hdr ? 1 : 0)) * Slice * layers,
                              .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     CHECK(vkCreateBuffer(device, &bi, NULL, &buffer) == VK_SUCCESS);
     VkMemoryRequirements req;
@@ -332,8 +339,8 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
     sm.pCode = count == 2 ? mrt_2_frag : count == 4 ? mrt_4_frag : mrt_8_frag;
     sm.codeSize = count == 2 ? sizeof(mrt_2_frag) : count == 4 ? sizeof(mrt_4_frag) : sizeof(mrt_8_frag);
     if (extraAttachment) {
-        sm.pCode = mrt_format_frag;
-        sm.codeSize = sizeof(mrt_format_frag);
+        sm.pCode = hdr ? hdr_output_frag : mrt_format_frag;
+        sm.codeSize = hdr ? sizeof(hdr_output_frag) : sizeof(mrt_format_frag);
     }
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -601,6 +608,21 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
         CHECK(vkInvalidateMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
     }
     for (unsigned i = 0; i < count; i++) {
+        if (hdr && i == 1) {
+            const uint16_t* half = (const uint16_t*)((const uint8_t*)map + Slice);
+            const uint16_t drawnHalf[4] = {0x4200, 0x3800, 0xbc00, 0x3a00};
+            const uint16_t clearHalf[4] = {0x4000, 0xbc00, 0x3800, 0x3c00};
+            const uint16_t patchHalf[4] = {0xbc00, 0x4200, 0, 0x3800};
+            for (unsigned y = 0; y < Side; y++)
+                for (unsigned x = 0; x < Side; x++) {
+                    float px = x + .5f, py = y + .5f;
+                    bool inside = py >= 4 && py < 28 && px >= 4 + (py - 4) * .5f && px < 28 - (py - 4) * .5f;
+                    const uint16_t* expected = inside ? drawnHalf : x < 4 && y < 4 ? patchHalf : clearHalf;
+                    for (unsigned ch = 0; ch < 4; ch++)
+                        CHECK(half[(y * Side + x) * 4 + ch] == expected[ch]);
+                }
+            continue;
+        }
         for (unsigned layer = 0; layer < layers; layer++) {
             const uint32_t* pixels = (const uint32_t*)map + (i * layers + layer) * Pixels;
             bool drawLayer = layerOutput ? layer == 3 : layer == 0 || layer == layers - 1;
@@ -629,8 +651,13 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
     }
     vkUnmapMemory(device, memory);
     if (depthOnly)
-        CHECK(depth_shadow_sample(loader, device, queue, pool, images[count], views[count], images[0], views[0], buffer,
-                                  memory, flags) == 0);
+        CHECK(sample_rendered_image(loader, device, queue, pool, images[count], views[count], images[0], views[0],
+                                    buffer, memory, flags, false) == 0);
+    if (hdr) {
+        CHECK(sample_rendered_image(loader, device, queue, pool, images[1], views[1], images[0], views[0], buffer,
+                                    memory, flags, true) == 0);
+        line("PASS: native RGBA16F all 4096 half-float channel words, negative and above-one values");
+    }
     vkDestroyPipeline(device, pipeline, NULL);
     vkDestroyPipelineLayout(device, layout, NULL);
     if (singleFrame)
@@ -654,6 +681,8 @@ static int mrt_probe_depth(void* loader, VkPhysicalDevice physical, VkDevice dev
         line(mode == 0   ? "PASS: depth-only RenderPass, 272 drawn + 16 depth-rejected"
              : mode == 1 ? "PASS: depth-only RenderPass2, 272 drawn + 16 depth-rejected"
                          : "PASS: depth-only dynamic rendering, 272 drawn + 16 depth-rejected");
+    } else if (hdr) {
+        line(mode == 0 ? "PASS: HDR RenderPass" : mode == 1 ? "PASS: HDR RenderPass2" : "PASS: HDR dynamic rendering");
     } else if (extraAttachment) {
         line(extraFormat == VK_FORMAT_R8G8B8A8_SRGB ? "PASS: RGBA8 sRGB native attachment transfer/clear/draw encoding"
              : extraFormat == VK_FORMAT_B8G8R8A8_SRGB

@@ -1,11 +1,12 @@
-// Sample the actual depth image produced by the previous native render scope.
-// Two typed descriptors share the depth view, not the sampler.
+// Sample an actual color or depth image produced by the previous native scope.
+// In the depth case two typed descriptors share the view, not the sampler.
 #include "shaders/depth-shadow-spirv.h"
+#include "shaders/hdr-spirv.h"
 #include "shaders/input-attachment-spirv.h"
 
-static int depth_shadow_sample(void* loader, VkDevice device, VkQueue queue, VkCommandPool pool, VkImage depth,
-                               VkImageView depthView, VkImage output, VkImageView outputView, VkBuffer readback,
-                               VkDeviceMemory memory, VkMemoryPropertyFlags flags) {
+static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, VkCommandPool pool, VkImage depth,
+                                 VkImageView depthView, VkImage output, VkImageView outputView, VkBuffer readback,
+                                 VkDeviceMemory memory, VkMemoryPropertyFlags flags, bool hdr) {
     LOAD(vkCreateSampler);
     LOAD(vkDestroySampler);
     LOAD(vkCreateDescriptorSetLayout);
@@ -45,19 +46,21 @@ static int depth_shadow_sample(void* loader, VkDevice device, VkQueue queue, VkC
                               .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                               .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                               .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                              .compareEnable = VK_TRUE,
+                              .compareEnable = !hdr,
                               .compareOp = VK_COMPARE_OP_LESS};
     CHECK(vkCreateSampler(device, &si, NULL, &samplers[0]) == VK_SUCCESS);
-    si.compareEnable = VK_FALSE;
+    si.compareEnable = hdr;
     CHECK(vkCreateSampler(device, &si, NULL, &samplers[1]) == VK_SUCCESS);
     VkDescriptorSetLayoutBinding bindings[2] = {
         {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
-    VkDescriptorSetLayoutCreateInfo dli = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bindings};
+    unsigned bindingCount = hdr ? 1 : 2;
+    VkDescriptorSetLayoutCreateInfo dli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .bindingCount = bindingCount,
+                                           .pBindings = bindings};
     VkDescriptorSetLayout dsl;
     CHECK(vkCreateDescriptorSetLayout(device, &dli, NULL, &dsl) == VK_SUCCESS);
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, bindingCount};
     VkDescriptorPoolCreateInfo dpi = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
     VkDescriptorPool dp;
@@ -71,7 +74,7 @@ static int depth_shadow_sample(void* loader, VkDevice device, VkQueue queue, VkC
     VkDescriptorImageInfo infos[2] = {{samplers[0], depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                       {samplers[1], depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet writes[2];
-    for (unsigned i = 0; i < 2; i++)
+    for (unsigned i = 0; i < bindingCount; i++)
         writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                            .dstSet = set,
                                            .dstBinding = bindings[i].binding,
@@ -119,8 +122,8 @@ static int depth_shadow_sample(void* loader, VkDevice device, VkQueue queue, VkC
                                    .pCode = input_attachment_vert,
                                    .codeSize = sizeof(input_attachment_vert)};
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
-    sm.pCode = depth_shadow_frag;
-    sm.codeSize = sizeof(depth_shadow_frag);
+    sm.pCode = hdr ? hdr_sample_frag : depth_shadow_frag;
+    sm.codeSize = hdr ? sizeof(hdr_sample_frag) : sizeof(depth_shadow_frag);
     CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[1].module) == VK_SUCCESS);
     VkPipelineVertexInputStateCreateInfo vsi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo asi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -162,7 +165,7 @@ static int depth_shadow_sample(void* loader, VkDevice device, VkQueue queue, VkC
     for (unsigned attempt = 0; attempt < attempts; attempt++) {
         bool bad = attempt + 1 < attempts;
         infos[0].sampler = bad ? samplers[1] : samplers[0];
-        vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
+        vkUpdateDescriptorSets(device, bindingCount, writes, 0, NULL);
         VkCommandBufferAllocateInfo cai = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
         VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -179,8 +182,15 @@ static int depth_shadow_sample(void* loader, VkDevice device, VkQueue queue, VkC
                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                    .image = depth,
                                    .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+        if (hdr) {
+            ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        }
         vkCmdPipelineBarrier(cmd,
-                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                             hdr ? VK_PIPELINE_STAGE_TRANSFER_BIT
+                                 : VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
         VkClearValue clear = {.color.float32 = {1, 0, 1, 1}};
         VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -228,7 +238,15 @@ static int depth_shadow_sample(void* loader, VkDevice device, VkQueue queue, VkC
             float px = x + .5f, py = y + .5f;
             bool inside = py >= 4 && py < 28 && px >= 4 + (py - 4) * .5f && px < 28 - (py - 4) * .5f;
             bool patch = x >= 12 && x < 16 && y >= 12 && y < 16;
-            CHECK(pixels[y * 32 + x] == (inside ? (patch ? 0xff000000u : 0xff000040u) : 0xff00ffffu));
+            if (hdr) {
+                bool corner = x < 4 && y < 4;
+                uint32_t expect = inside ? 0xbf0060ffu : corner ? 0x8040ff00u : 0xff6000bfu;
+                for (unsigned ch = 0; ch < 4; ch++) {
+                    int diff = (int)((pixels[y * 32 + x] >> (ch * 8)) & 255) - (int)((expect >> (ch * 8)) & 255);
+                    CHECK(diff >= -1 && diff <= 1);
+                }
+            } else
+                CHECK(pixels[y * 32 + x] == (inside ? (patch ? 0xff000000u : 0xff000040u) : 0xff00ffffu));
             occluded += inside;
         }
     CHECK(occluded == 288);
@@ -241,6 +259,7 @@ static int depth_shadow_sample(void* loader, VkDevice device, VkQueue queue, VkC
     vkDestroyDescriptorSetLayout(device, dsl, NULL);
     for (unsigned i = 0; i < 2; i++)
         vkDestroySampler(device, samplers[i], NULL);
-    line("PASS: actual depth attachment -> raw depth and compare sampler, 288 occluded / 736 lit pixels");
+    line(hdr ? "PASS: native RGBA16F rendered values sampled into RGBA8, 1024 HDR-to-color pixels"
+             : "PASS: actual depth attachment -> raw depth and compare sampler, 288 occluded / 736 lit pixels");
     return 0;
 }

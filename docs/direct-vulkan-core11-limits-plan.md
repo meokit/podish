@@ -2225,3 +2225,26 @@ direct fixture rejects a noncompare sampler at the compare binding;
 pinned SPIRV-Tools tests reject otherwise legal explicit-Dref
 modules outside this domain. No PCF, cube/array shadow, shadow
 vertex/compute or broader depth feature is advertised.
+
+### Owned RGBA16F HDR attachment and sampling
+
+VK_FORMAT_R16G16B16A16_SFLOAT is explicitly added to the reviewed
+ordinary texture table with an eight-byte texel and native format
+feature intersection. The existing checked buffer/image footprint,
+typed per-cell state, native image query and actual memory accounting
+apply; no new format is accepted through enum adjacency. Color
+clear validation is format-specific: RGBA16F permits finite values
+in the half-float representable range, while UNORM formats and blend
+constants preserve their previous [0,1] restrictions. The normal
+render, transfer and fragment sampled-image paths are otherwise
+shared; this is not a storage, presentation or MSAA format change.
+
+The native mixed-color fixture renders RGBA8 plus RGBA16F using
+RenderPass, RP2 and dynamic rendering. It checks each of 4096 raw
+half-float channel words (including negative and above-one clear
+and shader results), then samples the same HDR image into RGBA8
+using a native fragment shader and checks all 1024 output pixels.
+The tests also reject a compare sampler for the ordinary HDR sample.
+The actual native per-format sampled/color capability is required.
+The native LP64 format-properties3 snapshot for the preceding
+shadow slice is additionally audited against the pinned header.

@@ -72,12 +72,14 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static void Put32(Span<byte> b, int offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(b[offset..], value);
     private static void Put64(Span<byte> b, int offset, ulong value) => BinaryPrimitives.WriteUInt64LittleEndian(b[offset..], value);
     private static float F32(ReadOnlySpan<byte> b, int offset) => BitConverter.UInt32BitsToSingle(U32(b, offset));
-    private static bool ColorValue(ReadOnlySpan<byte> b)
+    private static bool ColorValue(ReadOnlySpan<byte> b, uint format = Rgba8)
     {
+        float min = format == DirectVulkanTextureCopyLayout.Rgba16Float ? -65504f : 0;
+        float max = format == DirectVulkanTextureCopyLayout.Rgba16Float ? 65504f : 1;
         for (int i = 0; i < 16; i += 4)
         {
             float v = F32(b, i);
-            if (!float.IsFinite(v) || v < 0 || v > 1) return false;
+            if (!float.IsFinite(v) || v < min || v > max) return false;
         }
         return true;
     }
@@ -662,7 +664,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return Poison(c);
         Span<byte> color = stackalloc byte[16]; Span<byte> range = stackalloc byte[20];
         Read(task, f[4], color); Read(task, f[6], range);
-        if (!ColorValue(color) || !ReadImageSelection(range, image, out var selected) ||
+        if (!ColorValue(color, image.Format) || !ReadImageSelection(range, image, out var selected) ||
             !TrackImageSelection(d, c, image, f[2], TransferDstLayout, selected, define: true)) return Poison(c);
         WriteImageSelection(range, image, selected);
         fixed (byte* clr = color, sub = range)
