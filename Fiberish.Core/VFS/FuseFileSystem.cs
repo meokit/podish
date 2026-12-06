@@ -58,6 +58,7 @@ internal sealed class FuseSuperBlock : SuperBlock
 {
     private readonly Dictionary<ulong, FuseInode> _nodes = new();
     private readonly Dictionary<ulong, ulong> _lookupRefs = new();
+    private readonly HashSet<FuseInode> _mappedNodes = new();
     internal FuseConnection Connection { get; }
     private readonly int _ownerUid;
     private readonly bool _allowOther;
@@ -107,6 +108,7 @@ internal sealed class FuseSuperBlock : SuperBlock
         var id = inode.NodeId;
         if (id <= 1 || !_nodes.TryGetValue(id, out var current) || !ReferenceEquals(current, inode)) return;
         _nodes.Remove(id);
+        _mappedNodes.Remove(inode);
         ReturnLookups(id, _lookupRefs.GetValueOrDefault(id));
     }
 
@@ -126,16 +128,34 @@ internal sealed class FuseSuperBlock : SuperBlock
         return inode;
     }
 
+    // Local daemon-backed changes invalidate clean mappings for known
+    // hardlink aliases without discarding their materialized private CoW pages.
+    internal void NoteMapped(FuseInode inode) => _mappedNodes.Add(inode);
+
+    internal void InvalidateMappedAliases(FuseInode source, ulong? newLength = null)
+    {
+        source.InvalidateRemoteMapping(newLength);
+        if (_mappedNodes.Count == 0) return;
+        // Unmapping clean pages can release cache references; avoid enumerating
+        // a live inode table while doing so, and don't scan every looked-up inode.
+        foreach (var inode in _mappedNodes.ToArray())
+        {
+            if (ReferenceEquals(inode, source) || inode.Ino != source.Ino) continue;
+            inode.InvalidateRemoteMapping(newLength);
+        }
+    }
+
     protected override void Shutdown()
     {
         Connection.Disconnect();
         _nodes.Clear();
         _lookupRefs.Clear();
+        _mappedNodes.Clear();
         base.Shutdown();
     }
 }
 
-internal sealed class FuseInode : Inode, IContextualDirectoryInode
+internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
 {
     private FuseSuperBlock Sb => (FuseSuperBlock)SuperBlock;
     internal FuseConnection Connection => Sb.Connection;
@@ -151,6 +171,37 @@ internal sealed class FuseInode : Inode, IContextualDirectoryInode
         SetInitialLinkCount(1);
     }
 
+    public override bool SupportsMmap => Type == InodeType.File;
+    public override bool SupportsAsyncMappingRead => Type == InodeType.File;
+    public override bool RequiresAsyncMappingRead => true;
+    public override bool RequiresMmapIoFile => true;
+    // No synchronous callback may wait on a guest FUSE daemon. Shared writable
+    // mappings require an asynchronous dirty-page writeback and retirement
+    // contract; do not silently accept them yet.
+    public override bool SupportsWritableSharedMmap => false;
+
+    public override FilePageIdentity GetFilePageIdentity(uint pageIndex) =>
+        new(SuperBlock.Dev, NodeId, pageIndex);
+
+    internal override AddressSpace AcquireMappingRef()
+    {
+        var mapping = base.AcquireMappingRef();
+        Sb.NoteMapped(this);
+        return mapping;
+    }
+
+    internal void InvalidateRemoteMapping(ulong? newLength)
+    {
+        InvalidateAsyncMappingReads();
+        var oldLength = Size;
+        if (newLength.HasValue) Size = newLength.Value;
+        if (Mapping == null) return;
+        UnmapMappingRange(0, long.MaxValue, false);
+        InvalidateInodePages2Range(0, uint.MaxValue);
+        if (newLength.HasValue && newLength.Value < oldLength && newLength.Value <= long.MaxValue)
+            ProcessAddressSpaceSync.NotifyInodeTruncated(this, (long)newLength.Value);
+    }
+
     internal bool ApplyAttr(ReadOnlySpan<byte> attr)
     {
         if (attr.Length < 88) return false;
@@ -158,12 +209,19 @@ internal sealed class FuseInode : Inode, IContextualDirectoryInode
         var type = (InodeType)(mode & 0xf000);
         if (type is not (InodeType.File or InodeType.Directory or InodeType.Symlink or InodeType.Fifo or
             InodeType.Socket or InodeType.CharDev or InodeType.BlockDev)) return false;
-        Type = type; Mode = (int)(mode & 0xfff); Size = R64(attr, 8);
+        var oldLength = Size;
+        var oldMtime = MTime;
+        var newLength = R64(attr, 8);
+        var newMtime = Time(attr, 32, 52);
+        bool invalidate = Type == InodeType.File && (oldLength != newLength || oldMtime != newMtime);
+        Type = type; Mode = (int)(mode & 0xfff);
         Ino = R64(attr, 0); // exported st_ino, not the protocol node ID
         Uid = unchecked((int)R32(attr, 68)); Gid = unchecked((int)R32(attr, 72));
         Rdev = R32(attr, 76);
         _remoteLinks = R32(attr, 64);
-        ATime = Time(attr, 24, 48); MTime = Time(attr, 32, 52); CTime = Time(attr, 40, 56);
+        ATime = Time(attr, 24, 48); MTime = newMtime; CTime = Time(attr, 40, 56);
+        if (invalidate) Sb.InvalidateMappedAliases(this, newLength);
+        else Size = newLength;
         return true;
     }
     private static DateTime Time(ReadOnlySpan<byte> attr, int sec, int nsec)
@@ -257,7 +315,7 @@ internal sealed class FuseInode : Inode, IContextualDirectoryInode
         var reply = await Connection.Request(Type == InodeType.Directory ? FuseOp.Opendir : FuseOp.Open, NodeId, body, task);
         if (reply.Error != 0) return (reply.Error, null);
         if (reply.Data.Length < 16) return (-(int)Errno.EIO, null);
-        if ((flags & FileFlags.O_TRUNC) != 0) Size = 0;
+        if ((flags & FileFlags.O_TRUNC) != 0) Sb.InvalidateMappedAliases(this, 0);
         return (0, MakeFile(dentry, mount, flags, R64(reply.Data, 0), task));
     }
 
@@ -518,7 +576,8 @@ internal sealed class FuseInode : Inode, IContextualDirectoryInode
                 var written = (int)R32(reply.Data, 0);
                 current += written; total += written; done += (uint)written;
                 if (offset == -1) file.Position = current;
-                Size = Math.Max(Size, (ulong)current);
+                if (written > 0)
+                    Sb.InvalidateMappedAliases(this, Math.Max(Size, (ulong)current));
                 if (written < n) return total;
             }
         }
