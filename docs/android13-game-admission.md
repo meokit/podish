@@ -849,3 +849,10 @@ component regression, not game text or gameplay PASS. Raw artifacts
 `bitmap-glyph-activity-zink/`, including APK hash, guest logs and
 synthetic test key (external only). The test is reproducible using
 `tests/gles/run-android-bitmap-glyph.py --help`.
+
+The headless glyph test additionally draws a normal mixed sprite/font-atlas
+indexed batch in one draw, two texture slots, sampler and float uniform
+arrays, mipmap regeneration after a subimage upload and separate LOD
+bias. Actual Zink and ANGLE returned blue (0,0,255) for the sprite and
+glyph coverage (0,128,255), GL_NO_ERROR (`glyph-mixed-{zink,angle}.log`).
+The small test does not establish the game's more complex font sequence.
