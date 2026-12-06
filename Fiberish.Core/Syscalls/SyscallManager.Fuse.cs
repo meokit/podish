@@ -19,6 +19,7 @@ public partial class SyscallManager
         X86SyscallNumbers.readlink or X86SyscallNumbers.readlinkat or
         X86SyscallNumbers.chdir or
         X86SyscallNumbers.mkdir or X86SyscallNumbers.mkdirat or
+        X86SyscallNumbers.mknod or X86SyscallNumbers.mknodat or
         X86SyscallNumbers.unlink or X86SyscallNumbers.unlinkat or X86SyscallNumbers.rmdir or
         X86SyscallNumbers.rename or X86SyscallNumbers.renameat or X86SyscallNumbers.renameat2 or
         X86SyscallNumbers.truncate or X86SyscallNumbers.truncate64 or

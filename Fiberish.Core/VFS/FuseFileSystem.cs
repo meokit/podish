@@ -159,7 +159,7 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
 {
     private FuseSuperBlock Sb => (FuseSuperBlock)SuperBlock;
     internal FuseConnection Connection => Sb.Connection;
-    private uint _remoteLinks;
+    private uint? _remoteLinks;
     internal ulong NodeId { get; }
     private sealed record Handle(ulong Id, FiberTask Owner);
 
@@ -234,7 +234,7 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         Sb.Evict(this);
         base.OnEvictCache();
     }
-    public override uint GetLinkCountForStat() => _remoteLinks != 0 ? _remoteLinks : base.GetLinkCountForStat();
+    public override uint GetLinkCountForStat() => _remoteLinks ?? base.GetLinkCountForStat();
 
     internal bool Allows(FiberTask task) => Sb.Allows(task);
 
@@ -354,6 +354,15 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         return 0;
     }
 
+    internal async ValueTask<int> MknodAsync(FiberTask task, Dentry dentry, int mode)
+    {
+        if (!Allows(task)) return -(int)Errno.EACCES;
+        var body = new byte[16 + dentry.Name.Length + 1];
+        U32(body, 0, (uint)(mode | (int)InodeType.File));
+        dentry.Name.Bytes.CopyTo(body.AsSpan(16));
+        return InstallEntry(dentry, await Connection.Request(FuseOp.Mknod, NodeId, body, task));
+    }
+
     internal async ValueTask<int> RemoveAsync(FiberTask task, FsName name, bool dir)
     {
         if (!Allows(task)) return -(int)Errno.EACCES;
@@ -364,14 +373,17 @@ internal sealed class FuseInode : MappingBackedInode, IContextualDirectoryInode
         return reply.Error;
     }
 
-    internal async ValueTask<int> RenameAsync(FiberTask task, FsName name, FuseInode parent, FsName target)
+    internal async ValueTask<int> RenameAsync(FiberTask task, FsName name, FuseInode parent, FsName target, uint flags = 0)
     {
         if (!Allows(task) || !parent.Allows(task)) return -(int)Errno.EACCES;
         if (!ReferenceEquals(SuperBlock, parent.SuperBlock)) return -(int)Errno.EXDEV;
-        var body = new byte[8 + name.Length + 1 + target.Length + 1];
+        int header = flags == 0 ? 8 : 16;
+        var body = new byte[header + name.Length + 1 + target.Length + 1];
         U64(body, 0, parent.NodeId);
-        name.Bytes.CopyTo(body.AsSpan(8)); target.Bytes.CopyTo(body.AsSpan(9 + name.Length));
-        var reply = await Connection.Request(FuseOp.Rename, NodeId, body, task);
+        if (flags != 0) U32(body, 8, flags);
+        name.Bytes.CopyTo(body.AsSpan(header)); target.Bytes.CopyTo(body.AsSpan(header + 1 + name.Length));
+        var reply = await Connection.Request(flags == 0 ? FuseOp.Rename : FuseOp.Rename2, NodeId, body, task);
+        if (flags != 0 && reply.Error == -(int)Errno.ENOSYS) return -(int)Errno.EINVAL;
         if (reply.Error == 0)
         {
             foreach (var d in Dentries.ToList()) _ = d.TryUncacheChild(name.Bytes, "Fuse.Rename", out _);

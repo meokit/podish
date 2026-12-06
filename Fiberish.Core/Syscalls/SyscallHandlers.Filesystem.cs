@@ -462,6 +462,11 @@ public partial class SyscallManager
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
             mode & 0x0FFF, false);
 
+        if (parentLoc.Dentry.Inode is FuseInode fuseDir && engine.Owner is FiberTask fuseTask)
+            return fileType is 0 or S_IFREG
+                ? await fuseDir.MknodAsync(fuseTask, dentry, create.Mode)
+                : -(int)Errno.EOPNOTSUPP;
+
         switch (fileType)
         {
             case S_IFREG:
@@ -1450,9 +1455,8 @@ LocResolvedUtimens64:
 
         if (oldParentLoc.Dentry?.Inode is FuseInode fuseDir && sm.CurrentTask is FiberTask fuseTask)
         {
-            if (flags != 0) return -(int)Errno.EOPNOTSUPP;
             if (newParentLoc.Dentry?.Inode is not FuseInode newFuse) return -(int)Errno.EXDEV;
-            return await fuseDir.RenameAsync(fuseTask, oldName, newFuse, newName);
+            return await fuseDir.RenameAsync(fuseTask, oldName, newFuse, newName, flags);
         }
 
         if ((flags & LinuxConstants.RENAME_EXCHANGE) != 0)
@@ -2690,6 +2694,12 @@ LocResolvedUtimens64:
         if ((flags & LinuxConstants.MS_REMOUNT) != 0)
         {
             if (targetMount == null) return -(int)Errno.EINVAL;
+            if (targetMount.SB is FuseSuperBlock)
+            {
+                if (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin))
+                    return -(int)Errno.EPERM;
+                flags |= LinuxConstants.MS_NODEV | LinuxConstants.MS_NOSUID;
+            }
 
             var remountSet = flags & MountFlagMask;
             var remountClear = ~flags & MountFlagMask;
@@ -2719,6 +2729,13 @@ LocResolvedUtimens64:
 
             var srcDentry = srcLoc.Dentry;
             var srcMount = srcLoc.Mount!;
+            if (srcMount.SB is FuseSuperBlock || targetMount.SB is FuseSuperBlock)
+            {
+                if (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin))
+                    return -(int)Errno.EPERM;
+                if (srcMount.SB is FuseSuperBlock)
+                    flags |= srcMount.Flags & (LinuxConstants.MS_RDONLY | LinuxConstants.MS_NODEV | LinuxConstants.MS_NOSUID | LinuxConstants.MS_NOEXEC);
+            }
 
             // Create a bind mount - clone the source mount with the specific dentry as root
             var bindMount = srcMount.Clone(srcDentry);
@@ -3146,6 +3163,13 @@ LocResolvedUtimens64:
 
         var setMask = MapMountAttrToMountFlags(attrSet);
         var clearMask = MapMountAttrToMountFlags(attrClr);
+        if (mount.SB is FuseSuperBlock)
+        {
+            if (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin))
+                return -(int)Errno.EPERM;
+            setMask |= LinuxConstants.MS_NODEV | LinuxConstants.MS_NOSUID;
+            clearMask &= ~(LinuxConstants.MS_NODEV | LinuxConstants.MS_NOSUID);
+        }
         mount.Flags = ApplyMountFlagUpdate(mount.Flags, setMask, clearMask);
         RefreshMountOptions(mount);
 

@@ -13,7 +13,7 @@ internal enum FuseOp : uint
     Open = 14, Read = 15, Write = 16, Statfs = 17, Release = 18, Fsync = 20,
     Setxattr = 21, Getxattr = 22, Listxattr = 23, Removexattr = 24, Flush = 25,
     Init = 26, Opendir = 27, Readdir = 28, Releasedir = 29, Fsyncdir = 30,
-    Access = 34, Create = 35, Destroy = 38,
+    Access = 34, Create = 35, Destroy = 38, Rename2 = 45,
 }
 
 internal readonly record struct FuseReply(int Error, byte[] Data)
