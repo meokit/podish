@@ -6,7 +6,7 @@
 #include <string.h>
 
 static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
-                                uint32_t family, bool mesh) {
+                                uint32_t family, bool mesh, bool dynamic) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetDeviceProcAddr);
     LOAD(vkCreateImage);
@@ -73,6 +73,11 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
     LOAD(vkQueueWaitIdle);
     PFN_vkQueueSubmit2KHR submit2 = (PFN_vkQueueSubmit2KHR)vkGetDeviceProcAddr(device, "vkQueueSubmit2KHR");
     PFN_vkSignalSemaphoreKHR signalHost = (PFN_vkSignalSemaphoreKHR)vkGetDeviceProcAddr(device, "vkSignalSemaphoreKHR");
+    PFN_vkCmdBeginRenderingKHR beginRendering =
+        (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(device, "vkCmdBeginRenderingKHR");
+    PFN_vkCmdEndRenderingKHR endRendering =
+        (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(device, "vkCmdEndRenderingKHR");
+    CHECK(!dynamic || (mesh && beginRendering && endRendering));
     bool promoted = submit2 && signalHost;
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(promoted);
@@ -243,18 +248,20 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                                   .pAttachments = &att,
                                   .subpassCount = 1,
                                   .pSubpasses = &sub};
-    VkRenderPass pass;
-    CHECK(vkCreateRenderPass(device, &rpi, NULL, &pass) == VK_SUCCESS);
-    VkFramebuffer frames[2];
-    for (unsigned i = 0; i < 2; i++) {
-        VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                                      .renderPass = pass,
-                                      .attachmentCount = 1,
-                                      .pAttachments = &views[i],
-                                      .width = Side,
-                                      .height = Side,
-                                      .layers = 1};
-        CHECK(vkCreateFramebuffer(device, &fi, NULL, &frames[i]) == VK_SUCCESS);
+    VkRenderPass pass = VK_NULL_HANDLE;
+    VkFramebuffer frames[2] = {0};
+    if (!dynamic) {
+        CHECK(vkCreateRenderPass(device, &rpi, NULL, &pass) == VK_SUCCESS);
+        for (unsigned i = 0; i < 2; i++) {
+            VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                                          .renderPass = pass,
+                                          .attachmentCount = 1,
+                                          .pAttachments = &views[i],
+                                          .width = Side,
+                                          .height = Side,
+                                          .layers = 1};
+            CHECK(vkCreateFramebuffer(device, &fi, NULL, &frames[i]) == VK_SUCCESS);
+        }
     }
     VkPipelineShaderStageCreateInfo stages[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                   .stage = VK_SHADER_STAGE_VERTEX_BIT,
@@ -292,7 +299,12 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
     VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 15};
     VkPipelineColorBlendStateCreateInfo cbi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba};
+    VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                        .colorAttachmentCount = 1,
+                                        .pColorAttachmentFormats = &rgba};
     VkGraphicsPipelineCreateInfo gpi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                        .pNext = dynamic ? &ri : NULL,
                                         .stageCount = 2,
                                         .pStages = stages,
                                         .pVertexInputState = &vsi,
@@ -388,7 +400,31 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                                          .renderArea = sc,
                                          .clearValueCount = 1,
                                          .pClearValues = &clear};
-            vkCmdBeginRenderPass(cmds[i], &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            if (dynamic) {
+                VkImageMemoryBarrier initial = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                                .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                                .image = images[i],
+                                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                vkCmdPipelineBarrier(cmds[i], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &initial);
+                VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                                .imageView = views[i],
+                                                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                                .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                                .clearValue = clear};
+                VkRenderingInfo rendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                             .renderArea = sc,
+                                             .layerCount = 1,
+                                             .colorAttachmentCount = 1,
+                                             .pColorAttachments = &ca};
+                beginRendering(cmds[i], &rendering);
+            } else
+                vkCmdBeginRenderPass(cmds[i], &rbi, VK_SUBPASS_CONTENTS_INLINE);
             vkCmdBindPipeline(cmds[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             vkCmdBindDescriptorSets(cmds[i], VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[i], 0, NULL);
             if (mesh) {
@@ -400,7 +436,10 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
             }
             for (unsigned draw = 0; draw < 8; draw++)
                 vkCmdDraw(cmds[i], 3, 1, 0, 0);
-            vkCmdEndRenderPass(cmds[i]);
+            if (dynamic)
+                endRendering(cmds[i]);
+            else
+                vkCmdEndRenderPass(cmds[i]);
             VkImageMemoryBarrier ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
@@ -460,7 +499,10 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                 }
                 vkUpdateDescriptorSets(device, 1, &wrong, 0, NULL); // must not mutate reserved set
                 vkDestroyPipeline(device, pipeline, NULL);          // must not destroy reserved native pipeline
-                vkDestroyFramebuffer(device, frames[0], NULL);      // same rule for framebuffer
+                if (dynamic)
+                    vkDestroyImageView(device, views[0], NULL); // directly referenced attachment, no framebuffer
+                else
+                    vkDestroyFramebuffer(device, frames[0], NULL); // same rule for framebuffer
 #endif
                 // An unrelated descriptor/UBO may be updated and recorded now.
                 void* map = NULL;
@@ -521,7 +563,8 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
             vkDestroyImage(device, textures[i], NULL);
             vkFreeMemory(device, textureMemory[i], NULL);
         }
-        vkDestroyFramebuffer(device, frames[i], NULL);
+        if (frames[i])
+            vkDestroyFramebuffer(device, frames[i], NULL);
         vkDestroyImageView(device, views[i], NULL);
         vkDestroyImage(device, images[i], NULL);
         vkFreeMemory(device, imageMemory[i], NULL);
@@ -530,12 +573,15 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
             vkFreeMemory(device, memories[i][j], NULL);
         }
     }
-    vkDestroyRenderPass(device, pass, NULL);
+    if (pass)
+        vkDestroyRenderPass(device, pass, NULL);
     if (observedPending)
         line("PASS: ready native graphics fence observed NOT_READY before wait");
     else
         line("INFO: ready graphics completed before guest fence polling");
-    if (mesh)
+    if (dynamic)
+        line("PASS: ready textured dynamic rendering, exact UV pixels and pending attachment view");
+    else if (mesh)
         line("PASS: ready textured non-indexed native graphics, distinct vertex+texture resources, per-pixel UV oracle "
              "and pending guards");
     else if (promoted)

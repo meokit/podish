@@ -646,8 +646,8 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
 #endif
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 0, 32) == 0);
 #ifndef PODISH_VK_STOCK_PROMOTED
-    CHECK(async_graphics_probe(loader, physical, device, queue, family, false) == 0);
-    CHECK(async_graphics_probe(loader, physical, device, queue, family, true) == 0);
+    CHECK(async_graphics_probe(loader, physical, device, queue, family, false, false) == 0);
+    CHECK(async_graphics_probe(loader, physical, device, queue, family, true, false) == 0);
 #endif
 #ifdef PODISH_VK_STOCK_PROMOTED
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 1, 32) == 0);
@@ -711,8 +711,9 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(timeline_probe(loader, device, queue, pool, buffers, memory[1], flags[1]) == 0);
     CHECK(pending_resources_probe(loader, physical, device, queue, pool, buffers, memory, flags) == 0);
     CHECK(pending_images_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1]) == 0);
-    CHECK(async_graphics_probe(loader, physical, device, queue, family, false) == 0);
-    CHECK(async_graphics_probe(loader, physical, device, queue, family, true) == 0);
+    CHECK(async_graphics_probe(loader, physical, device, queue, family, false, false) == 0);
+    CHECK(async_graphics_probe(loader, physical, device, queue, family, true, false) == 0);
+    CHECK(async_graphics_probe(loader, physical, device, queue, family, true, true) == 0);
     CHECK(array_image_probe(loader, physical, device, queue, pool, 6) == 0);
     CHECK(array_image_probe(loader, physical, device, queue, pool, 16) == 0);
     CHECK(multiview_probe(loader, physical, device, queue, pool, 0) == 0);

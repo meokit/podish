@@ -271,3 +271,14 @@ Pending texture descriptors, view/sampler lifetime, vertex buffer and
 even unused-bound allocation mutation are checked before actual FIFO
 retirement. The host fence observation audit distinguishes the original
 procedural domain (0) from the textured mesh domain (1).
+
+### Single-color dynamic rendering
+
+The same ready graphics domain accepts a single nonlayered RGBA8 owned
+attachment, sample count one, without view masks, depth/stencil or resolve.
+The native dynamic rendering attachment view itself is retained, with
+the exact image subresource layout and defined state committed only at
+retirement. The textured mesh oracle runs also with KHR begin/end rendering
+and explicit initial layout barrier; the direct pending-view destruction
+attempt must not change the actual native image. Native observation
+domain 3 distinguishes this path from legacy textured rendering.

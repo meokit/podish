@@ -81,6 +81,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private static bool AsyncCommandOperationAllowed(ulong operation) =>
         DeferredTransferOperation(operation) || (DirectVulkanOperation)operation is
         DirectVulkanOperation.CmdBeginRenderPass or DirectVulkanOperation.CmdEndRenderPass or
+        DirectVulkanOperation.CmdBeginRendering or DirectVulkanOperation.CmdEndRendering or
         DirectVulkanOperation.CmdBindPipeline or DirectVulkanOperation.CmdBindDescriptorSets or
         DirectVulkanOperation.CmdBindVertexBuffers or DirectVulkanOperation.CmdDraw;
 

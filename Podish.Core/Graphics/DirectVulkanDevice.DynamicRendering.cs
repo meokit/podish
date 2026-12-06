@@ -209,6 +209,14 @@ internal sealed unsafe partial class DirectVulkanDevice
             Put64(depth, 16, depthView.Handle); Put64(stencil, 16, depthView.Handle);
             depth[52..].Clear(); stencil[52..].Clear();
         }
+        if (c.ReadyGraphicsScope || hasGroup || colorCount != 1 || mask != 0 ||
+            layers != 1 || samples != 1 || hasDepth || formats[0] != Rgba8 || c.ActiveColors[0].Resolves != null)
+            c.DeferredGraphicsOnly = false;
+        else
+        {
+            c.ReadyGraphicsScope = true;
+            c.ReadyGraphicsDomain |= 2u;
+        }
         fixed (byte* r = root, col = colors, ds = depth, st = stencil, g = group, rect = groupRect)
         {
             Put64(root, 8, 0);
