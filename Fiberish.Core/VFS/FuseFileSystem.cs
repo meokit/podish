@@ -498,7 +498,7 @@ internal sealed class FuseInode : Inode, IContextualDirectoryInode
         if (task == null || file?.PrivateData is not Handle h) return -(int)Errno.EBADF;
         var body = new byte[16]; U64(body, 0, h.Id);
         var reply = await Connection.Request(Type == InodeType.Directory ? FuseOp.Fsyncdir : FuseOp.Fsync,
-            Ino, body, task);
+            NodeId, body, task);
         return reply.Error;
     }
 
