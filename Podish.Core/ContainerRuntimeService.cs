@@ -37,6 +37,11 @@ public sealed class ContainerRunRequest
     public string[] ExeArgs { get; init; } = Array.Empty<string>();
     public string? WorkingDir { get; init; }
     public string[] Volumes { get; init; } = Array.Empty<string>();
+    public string? DataVolume { get; init; }
+    public string DataVolumeFormat { get; init; } = "silkfs";
+    public long? DataQuotaBytes { get; init; }
+    public string[] TmpfsMounts { get; init; } = [];
+    public ContainerFileSystemMount[] FileSystemMounts { get; init; } = [];
     public string[] GuestEnvs { get; init; } = Array.Empty<string>();
     public string[] DnsServers { get; init; } = Array.Empty<string>();
     public string? User { get; init; }
@@ -91,7 +96,8 @@ public enum ContainerFileSystemBackend
     Tmpfs,
     Silkfs,
     OverlayTmpfs,
-    OverlaySilkfs
+    OverlaySilkfs,
+    Layerfs
 }
 
 public sealed class ContainerRuntimeService
@@ -125,6 +131,8 @@ public sealed class ContainerRuntimeService
 
         TtyDiscipline? ttyDiag = null;
         KernelRuntime? runtime = null;
+        IDisposable? immutableLayerProvider = null;
+        IDisposable? dataVolumeLease = null;
         Stream? stdinStream = null;
         CancellationTokenSource? inputCts = null;
         Task? inputTask = null;
@@ -311,6 +319,11 @@ public sealed class ContainerRuntimeService
                 : request.FileSystemBackend == ContainerFileSystemBackend.Hostfs && request.UseOverlay
                     ? ContainerFileSystemBackend.OverlaySilkfs
                     : request.FileSystemBackend;
+            var separatedAndroid = request.EnableAndroidBinder &&
+                (request.DataVolume?.EndsWith(":/data", StringComparison.Ordinal) == true ||
+                 request.FileSystemMounts.Any(m => m.GuestPath == "/data"));
+            if (separatedAndroid && !hasRootFileSystemFactory && fsBackend != ContainerFileSystemBackend.Layerfs)
+                throw new ContainerConfigurationException("Persistent Android /data requires an immutable layerfs root.");
             if (fsBackend is ContainerFileSystemBackend.OverlaySilkfs or ContainerFileSystemBackend.OverlayTmpfs)
             {
                 if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
@@ -361,6 +374,17 @@ public sealed class ContainerRuntimeService
                     fsType = rootSb.Type?.Name ?? "tmpfs";
                     source = request.RootfsPath;
                 }
+                else if (fsBackend == ContainerFileSystemBackend.Layerfs)
+                {
+                    if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
+                            out immutableLayerProvider, out var layerError, repairIndexes: false,
+                            memoryContext: runtime.MemoryContext, androidBootStorage: separatedAndroid))
+                        throw new ContainerConfigurationException(layerError);
+
+                    rootSb = layerLowerSb!;
+                    fsType = "layerfs";
+                    source = request.RootfsPath;
+                }
                 else if (fsBackend is ContainerFileSystemBackend.Tmpfs or ContainerFileSystemBackend.Silkfs)
                 {
                     rootSb = CreateMaterializedImageRoot(runtime, request, fsBackend);
@@ -377,16 +401,75 @@ public sealed class ContainerRuntimeService
                     source = request.RootfsPath;
                 }
 
+                if (separatedAndroid && fsType != "layerfs")
+                    throw new ContainerConfigurationException("Persistent Android /data requires an immutable layerfs root.");
+
                 request.TestSuperBlockObserver?.Invoke(rootSb);
                 runtime.Syscalls.MountRoot(rootSb, new SyscallManager.RootMountOptions
                 {
                     Source = source,
                     FsType = fsType,
-                    Options = "rw,relatime"
+                    Options = fsType == "layerfs" ? "ro,relatime" : "rw,relatime"
                 });
-                runtime.Syscalls.MountStandardDev(ttyDiag);
-                runtime.Syscalls.MountStandardProc();
+                if (fsType == "layerfs")
+                {
+                    _ = ContainerStorageMounts.ResolveMountTarget(runtime, "/dev");
+                    _ = ContainerStorageMounts.ResolveMountTarget(runtime, "/proc");
+                }
+                runtime.Syscalls.MountStandardDev(ttyDiag, ensureMountPoint: fsType != "layerfs");
+                runtime.Syscalls.MountStandardProc(ensureMountPoint: fsType != "layerfs");
                 runtime.Syscalls.MountStandardShm();
+            }
+
+            startupPhase = "mount-storage";
+            // Independent persistent stores and temporary filesystems are mounted
+            // after the root but before explicit host shares or guest execution.
+            // Runtime supplied SuperBlocks permit a browser storage adapter without
+            // exposing host paths to the browser.
+            try
+            {
+                var managedMounts = new List<ContainerFileSystemMount>(request.FileSystemMounts);
+                managedMounts.AddRange(request.TmpfsMounts.Select(ContainerStorageMounts.Tmpfs));
+                if (separatedAndroid)
+                    managedMounts.AddRange(AndroidBootStorage.Mounts(runtime));
+                NativeDataVolume? nativeVolume = null;
+                if (request.DataVolumeFormat != "silkfs")
+                    throw new ContainerConfigurationException("Data volume format must be silkfs.");
+                if (request.DataQuotaBytes is <= 0 ||
+                    (request.DataQuotaBytes.HasValue && request.DataVolume == null))
+                    throw new ContainerConfigurationException("A positive data quota requires a data volume.");
+                if (request.DataVolume != null)
+                {
+                    nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
+                    managedMounts.Add(ContainerStorageMounts.SilkFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault()));
+                }
+
+                ContainerStorageMounts.ValidateTargets(managedMounts.Select(mount => mount.GuestPath));
+                foreach (var mount in managedMounts)
+                    _ = ContainerStorageMounts.ResolveMountTarget(runtime, mount.GuestPath);
+                if (request.MountRunTmpfs && managedMounts.Any(mount =>
+                        ContainerStorageMounts.TargetsOverlap(mount.GuestPath, "/run")))
+                    throw new ContainerConfigurationException("Duplicate /run tmpfs mount.");
+                if (managedMounts.Count != 0)
+                    foreach (var hostVolume in request.Volumes)
+                    {
+                        var parts = hostVolume.Split(':');
+                        if (parts.Length < 2) continue;
+                        var hostMountTarget = ContainerStorageMounts.ValidateGuestPath(parts[1]);
+                        if (managedMounts.Any(mount =>
+                                ContainerStorageMounts.TargetsOverlap(mount.GuestPath, hostMountTarget)))
+                            throw new ContainerConfigurationException("A host share must be separate from managed mounts.");
+                    }
+
+                if (nativeVolume is { } volume)
+                    dataVolumeLease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath);
+
+                foreach (var mount in managedMounts)
+                    ContainerStorageMounts.Mount(runtime, mount);
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or PlatformNotSupportedException)
+            {
+                throw new ContainerConfigurationException(ex.Message);
             }
 
             if (request.EnableAndroidBinder)
@@ -650,6 +733,11 @@ public sealed class ContainerRuntimeService
                 return 1;
             }
 
+            // Do not report a successful guest stop before its data volume is durable.
+            foreach (var volume in runtime.Syscalls.Mounts.Select(m => m.SB)
+                         .OfType<SilkSuperBlock>().Distinct())
+                volume.FlushVolume();
+
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
                 request.Image,
                 mainTask.ExitStatus));
@@ -817,6 +905,8 @@ public sealed class ContainerRuntimeService
                 _logger.LogWarning(ex, "Failed to dispose scheduler during container teardown");
             }
 
+            immutableLayerProvider?.Dispose();
+            dataVolumeLease?.Dispose();
             _logger.LogDebugDeferred("Container teardown finished containerId={ContainerId}", $"{request.ContainerId}");
         }
     }
@@ -934,7 +1024,7 @@ public sealed class ContainerRuntimeService
 
     private bool TryCreateLayerLower(DeviceNumberManager devNumbers, string ociStoreDir, out SuperBlock? lowerSb,
         out IDisposable? provider,
-        out string error)
+        out string error, bool repairIndexes = true, MemoryRuntimeContext? memoryContext = null, bool androidBootStorage = false)
     {
         lowerSb = null;
         provider = null;
@@ -993,7 +1083,7 @@ public sealed class ContainerRuntimeService
                 return false;
             }
 
-            if (!File.Exists(indexPath))
+            if (!File.Exists(indexPath) && repairIndexes)
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(indexPath) ?? ociStoreDir);
@@ -1050,7 +1140,7 @@ public sealed class ContainerRuntimeService
             normalizedLayers.Add(layer with { BlobPath = storedBlobPath, IndexPath = storedIndexPath });
         }
 
-        if (metadataChanged)
+        if (metadataChanged && repairIndexes)
             try
             {
                 var repaired = storedImage with
@@ -1066,6 +1156,8 @@ public sealed class ContainerRuntimeService
             }
 
         var merged = OciLayerIndexMerger.Merge(layerIndexes);
+        if (androidBootStorage)
+            AndroidBootStorage.PrepareIndex(merged);
         var layerType = FileSystemRegistry.Get("layerfs");
         if (layerType == null)
         {
@@ -1074,7 +1166,10 @@ public sealed class ContainerRuntimeService
         }
 
         provider = new TarBlobLayerContentProvider(digestToBlobPath);
-        lowerSb = layerType.CreateFileSystem(devNumbers).ReadSuper(layerType, 0, "layer-lower",
+        var layerFileSystem = memoryContext != null
+            ? layerType.CreateFileSystem(devNumbers, memoryContext)
+            : layerType.CreateFileSystem(devNumbers);
+        lowerSb = layerFileSystem.ReadSuper(layerType, 0, "layer-lower",
             new LayerMountOptions { Index = merged, ContentProvider = (ILayerContentProvider)provider });
         return true;
     }

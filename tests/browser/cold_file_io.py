@@ -23,7 +23,8 @@ from serve_browserwasm import CoopCoepHandler
 PAGE = """
 <!doctype html><meta charset="utf-8"><pre></pre>
 <script type="module">
-import {podishWorker, writeSessionInput} from "/src/worker-client.js";
+import {createPodishWorkerClient} from "/src/worker-client.js";
+const podishWorker = createPodishWorkerClient();
 const result = document.querySelector("pre");
 const decoder = new TextDecoder();
 podishWorker.onOutput((_, data) => result.textContent += decoder.decode(data));
@@ -36,7 +37,7 @@ try {
     const session = JSON.parse(await podishWorker.invoke("StartStoredImageShell", [image.href]));
     if (!session.ok) throw Error(session.error);
     podishWorker.startRunLoop();
-    window.advanceGuest = () => writeSessionInput(new TextEncoder().encode("\\n"));
+    window.advanceGuest = () => podishWorker.writeInput(new TextEncoder().encode("\\n"));
 } catch (error) {
     result.dataset.error = error.message;
 }
@@ -68,8 +69,8 @@ def handler_for(fixture, requested, release):
     class Handler(CoopCoepHandler):
         def translate_path(self, path):
             path = urlsplit(path).path
-            if path == "/src/worker-client.js":
-                return str(ROOT / "Podish.Browser/frontend/src/worker-client.js")
+            if path in ("/src/worker-client.js", "/src/desktop-touch.js", "/src/image-cache.js"):
+                return str(ROOT / "Podish.Browser/frontend/src" / Path(path).name)
             if path.startswith("/fixture/"):
                 return str(fixture / Path(path).name)
             if path.startswith("/public/"):
@@ -109,9 +110,13 @@ def run_case(browser, options, case):
         guest_object = fixture / "guest.o"
         guest_elf = fixture / "guest.elf"
         define = [] if case == "read" else [f"-DTEST_{case.upper()}"]
-        subprocess.run([options.clang, "--target=i386-linux-gnu", *define, "-c", HERE / "cold_file_guest.S",
+        target, machine, source = {
+            "i386": ("i386-linux-gnu", "elf_i386", "cold_file_guest.S"),
+            "aarch64": ("aarch64-linux-gnu", "aarch64linux", "cold_file_guest_aarch64.S"),
+        }[options.arch]
+        subprocess.run([options.clang, f"--target={target}", *define, "-c", HERE / source,
                         "-o", guest_object], check=True)
-        subprocess.run([options.linker, "-m", "elf_i386", guest_object, "-o", guest_elf], check=True)
+        subprocess.run([options.linker, "-m", machine, guest_object, "-o", guest_elf], check=True)
         write_fixture(fixture, guest_elf.read_bytes())
         requested = Event()
         release = Event()
@@ -120,6 +125,9 @@ def run_case(browser, options, case):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             page = browser.new_page()
+            page.on("pageerror", lambda error: print(f"page error: {error}", file=sys.stderr))
+            page.on("console", lambda msg: print(f"browser {msg.type}: {msg.text}", file=sys.stderr)
+                    if msg.type == "error" else None)
             try:
                 page.goto(f"http://127.0.0.1:{server.server_port}/probe")
                 page.wait_for_function("window.advanceGuest || document.querySelector('pre').dataset.error")
@@ -145,6 +153,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wwwroot", type=Path)
     parser.add_argument("--chromium", type=Path, help="use an installed Chromium instead of Playwright's download")
+    parser.add_argument("--arch", choices=("i386", "aarch64"), default="i386")
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--linker", default="ld.lld")
     options = parser.parse_args()

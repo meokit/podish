@@ -3,8 +3,10 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
 import fs from 'fs'
+import {fileURLToPath} from 'node:url'
 
-const repoRoot = path.resolve(__dirname, '../..')
+const configDir = path.dirname(fileURLToPath(import.meta.url))
+const repoRoot = path.resolve(configDir, '../..')
 
 export default defineConfig({
     plugins: [
@@ -14,7 +16,7 @@ export default defineConfig({
             name: 'copy-third-party-notices',
             closeBundle() {
                 const src = path.join(repoRoot, 'THIRD_PARTY_NOTICES.md')
-                const dest = path.join(__dirname, 'dist', 'THIRD_PARTY_NOTICES.md')
+                const dest = path.join(configDir, 'dist', 'THIRD_PARTY_NOTICES.md')
                 if (fs.existsSync(src)) {
                     fs.mkdirSync(path.dirname(dest), { recursive: true })
                     fs.copyFileSync(src, dest)

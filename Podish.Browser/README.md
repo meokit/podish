@@ -33,11 +33,16 @@ default streamed rootfs, use `build-rootfs.sh` to prepare `image.json`,
 
 Visit `?devices=android` to create and save a local Android 13 ARM64
 profile, select a prepared same-origin `image.json`, adjust the guest
-budget/display, and explicitly start a temporary software-rendered
-session. The profile can be exported as JSON for the native CLI.
+budget/display, and explicitly start a software-rendered session. Temporary
+guest storage remains the default. Enter a unique persistent data volume ID
+and optionally a byte quota to use a read-only prepared image, boot tmpfs and
+independent OPFS SilkFS /data. Reopening that ID after a session stops reuses
+its data; deleting a profile does not delete the volume. Profiles can be
+exported as JSON for the native CLI (which requires an explicit host store).
 The legacy `?android=...` and Linux console/import routes remain.
-No APK installation, touch input, pause, persistent guest storage or
-hardware rendering is exposed in this preview. The guest's first
+APK installation, pause and production hardware rendering are not exposed
+in this preview. The external storage preference is a boot property honored
+only by a compatible rebuilt vold; see [storage Phase C](../docs/silkfs-unification-phase-c.md). The guest's first
 Wayland frame is not proof that Android has finished booting.
 
 See the [product design](../docs/android-emulator-product.md) and
@@ -100,3 +105,55 @@ Set `PODISH_WASM_APP_DIR` to the published `wwwroot` directory when using a
 custom publish location. It must contain `_framework/dotnet.js`.
 
 See the [CoreMark benchmark results](../benchmark/coreclr-wasm-v8.md).
+
+## Optional verified persistent TAR cache
+
+Create the cache sidecar **after** preparing the image and indexes (the default
+`build-rootfs.sh` also does this):
+
+```sh
+python3 Podish.Browser/scripts/build_image_cache_manifest.py /path/to/store/image.json
+```
+
+Serve the generated `image-cache.json` adjacent to `image.json` together with
+the existing local store-relative indexes and TAR files. The generator hashes
+the **actual served uncompressed TAR**, not the OCI registry descriptor (which
+can refer to compressed bytes), and emits 1 MiB block hashes plus exact lengths
+and image/index hashes. A trusted same-origin server must serve this sidecar;
+it is an integrity manifest, not a signature or a way to trust arbitrary
+images. Publish content before updating metadata and sidecar; use immutable
+versioned store paths if replacing substantial contents concurrently.
+
+By default (`?imageCache=on`), a prepared store with this sidecar caches
+verified aligned blocks, metadata and indexes in OPFS across guest sessions
+and page reloads. Missing sidecars preserve the legacy HTTP range path.
+The browser still revalidates the sidecar when selecting an image; this is
+**not** an offline app shell or an offline-start contract.
+
+- `?imageCache=preload` requests bounded parallel complete download of all
+  referenced TAR blocks and index/metadata objects before guest creation.
+  Progress and verified totals are logged to browser console. Completed
+  blocks are reusable after cancellation or failure. The mode fails if
+  the image cannot fit or OPFS is unavailable. Verification is point-in-time;
+  it does not pin the cache against other tabs/browser eviction.
+- `?imageCacheMiB=2048` controls the cache payload budget (1–16384 MiB;
+  default 2048 MiB). Unneeded oldest-written entries are evicted first; actual
+  OPFS quota exhaustion can cause additional eviction. This is **not** guest
+  `/data` quota. No writable device storage is in this cache directory.
+- `?imageCache=off` retains the original direct HTTP behavior.
+
+Reads use fixed-size content-keyed chunks, in-flight deduplication per client,
+and verify cached as well as downloaded bytes. Genuine range responses must
+match the exact expected `Content-Range`, size and SHA-256. A server ignoring
+Range for a multi-block blob fails rather than repeatedly consuming its whole
+body. Caching uses asynchronous OPFS file publication, Web Locks for
+cross-tab mutation and best-effort storage; cache objects can disappear at
+any time. If storage is unavailable or a demand write fails, the guest can
+still consume verified network blocks. OPFS budget scans and SHA verification
+cost time; no optimal throughput or boot-time gain is claimed yet.
+
+The implementation is page-side HTTP RPC plumbing and is independent of the
+guest filesystem mount layout. It does not cache mutable guest user data.
+A VFS/provider-level working-set prefetch manifest, contiguous multi-block
+range coalescing, pinning across active images, cache management UI and
+service-worker/app-shell offline support are future work.

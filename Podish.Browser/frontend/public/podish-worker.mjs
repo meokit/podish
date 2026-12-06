@@ -13,6 +13,7 @@ import {
     HTTP_RPC_RESULT_PENDING,
 } from './http-rpc-shared.mjs';
 import {dotnet} from './_framework/dotnet.js';
+import {openDataVolume, closeDataVolume, dataVolumeImports, createVolumeExport, discardVolumeExport, openVolumeUpload, sqliteIo} from './podish-data-volume.mjs';
 
 let browserExportsPromise = null;
 let runtimeInstance = null;
@@ -263,9 +264,10 @@ async function getBrowserExports() {
         return browserExportsPromise;
 
     browserExportsPromise = (async () => {
-        const runtime = await dotnet
-            .withResourceLoader(resolveBootResource)
-            .create();
+        const builder = dotnet.withResourceLoader(resolveBootResource);
+        if (new URL(self.location.href).searchParams.get('fuseProfile') === '1')
+            builder.withEnvironmentVariable('PODISH_FUSE_PROFILE', '1');
+        const runtime = await builder.create();
         runtimeInstance = runtime;
 
         runtime.setModuleImports('podish-worker.mjs', {
@@ -299,6 +301,9 @@ async function getBrowserExports() {
             httpRpcCloseRequest,
         });
 
+        globalThis.podishSqliteIo = sqliteIo;
+        runtime.setModuleImports('podish-data-volume', dataVolumeImports(() => runtimeInstance.Module.HEAPU8));
+
         // Start the .NET Main (which now stays alive via Task.Delay(-1))
         void runtime.runMain();
 
@@ -311,11 +316,79 @@ async function getBrowserExports() {
 
 async function invoke(method, args) {
     const browserExports = await getBrowserExports();
+    if (method === 'ImportPersistentDataVolumeFile') {
+        const [volumeId, quota, name, stagingName] = args;
+        if (!Number.isSafeInteger(quota) || quota < 0)
+            throw new Error('Invalid data volume quota');
+        const destination = await openDataVolume(volumeId, false);
+        let source;
+        try {
+            source = await openVolumeUpload(stagingName);
+            return await browserExports.ImportPersistentDataVolumeFile(destination, source, quota, name);
+        } finally {
+            if (source) closeDataVolume(source);
+            closeDataVolume(destination);
+        }
+    }
+    if (method === 'ExportPersistentDataVolume') {
+        const [volumeId, gzip = false] = args;
+        if (typeof gzip !== 'boolean') throw new Error('Invalid archive compression flag');
+        const source = await openDataVolume(volumeId, false);
+        let archive;
+        try {
+            archive = await createVolumeExport(gzip);
+            const result = JSON.parse(await browserExports.ExportPersistentDataVolume(source, archive.token, gzip));
+            if (!result.ok) throw new Error(result.error || 'Data export failed');
+            closeDataVolume(archive.token);
+            return JSON.stringify({ok: true, archiveName: archive.name});
+        } catch (error) {
+            if (archive) {
+                closeDataVolume(archive.token);
+                await discardVolumeExport(archive.name).catch(() => {});
+            }
+            throw error;
+        } finally {
+            closeDataVolume(source);
+        }
+    }
+    if (method === 'StartPersistentStoredImageShell') {
+        const [imageUrl, volumeId, quotaBytes, rows, cols] = args;
+        if (new URL(imageUrl).origin !== self.location.origin)
+            throw new Error('Persistent shell image must be served from the same origin');
+        if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 0)
+            throw new Error('Invalid data volume quota');
+        const token = await openDataVolume(volumeId);
+        try {
+            const result = await browserExports.StartPersistentStoredImageShell(imageUrl, token, quotaBytes, rows, cols);
+            if (!JSON.parse(result).ok) closeDataVolume(token);
+            return result;
+        } catch (error) {
+            closeDataVolume(token);
+            throw error;
+        }
+    }
+    if (method === 'StartPersistentAndroidDevice')
+        throw new Error('Use StartAndroidDevice to lease persistent storage');
+    if (method === 'StartAndroidDevice') {
+        const [imageUrl, configJson, rows, cols] = args;
+        if (new URL(imageUrl).origin !== self.location.origin)
+            throw new Error('Device image must be served from the same origin');
+        const config = JSON.parse(configJson);
+        if (config.dataVolumeId != null) {
+            const token = await openDataVolume(config.dataVolumeId);
+            try {
+                const result = await browserExports.StartPersistentAndroidDevice(imageUrl, configJson, token, rows, cols);
+                if (!JSON.parse(result).ok) closeDataVolume(token);
+                return result;
+            } catch (error) {
+                closeDataVolume(token);
+                throw error;
+            }
+        }
+    }
     const fn = browserExports[method];
     if (typeof fn !== 'function')
         throw new Error(`Unknown BrowserExports method: ${method}`);
-    if (method === 'StartAndroidDevice' && new URL(args[0]).origin !== self.location.origin)
-        throw new Error('Device image must be served from the same origin');
     if (method === 'StartAndroidDesktopWithWebGpu') {
         if (!desktopGpuCanvas || !await prepareAngleWebGpuProbe(desktopGpuCanvas))
             throw new Error('Android WebGPU display initialization failed');

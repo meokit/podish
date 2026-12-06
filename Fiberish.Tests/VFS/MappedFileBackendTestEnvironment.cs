@@ -2,6 +2,7 @@ using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.Syscalls;
+using Fiberish.SilkFS;
 using Fiberish.VFS;
 using Xunit;
 
@@ -37,7 +38,13 @@ internal sealed class MappedFileBackendTestEnvironment : IDisposable
             {
                 Assert.Equal("silkfs", backend);
                 var type = FileSystemRegistry.Get("silkfs")!;
-                var sb = type.CreateFileSystem(Syscalls.DeviceNumbers, Context).ReadSuper(type, 0, _scratch, null);
+                var options = new SilkFsOptions
+                {
+                    RootPath = _scratch,
+                    InlineThresholdBytes = 0,
+                    PageCacheMode = buffered ? SilkFsPageCacheMode.Software : SilkFsPageCacheMode.HostMapped
+                };
+                var sb = type.CreateFileSystem(Syscalls.DeviceNumbers, Context).ReadSuper(type, 0, _scratch, options);
                 Syscalls.MountRoot(sb, new SyscallManager.RootMountOptions { FsType = "silkfs", Source = _scratch });
                 var root = Syscalls.Root.Dentry!;
                 var child = new Dentry(FsName.FromString("data.bin"), null, root, root.SuperBlock);

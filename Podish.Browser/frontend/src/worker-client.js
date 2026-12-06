@@ -1,4 +1,5 @@
 import {createTouchQueue} from './desktop-touch.js'
+import {imageCacheOptions, PreparedImageCache} from './image-cache.js'
 import {
     attachQueue,
     createQueueStorage,
@@ -67,7 +68,10 @@ export function createPodishWorkerClient() {
     const workerUrl = new URL('/podish-worker.mjs', globalThis.location?.href ?? 'http://localhost/')
     const pageSearch = globalThis.location?.search
     if (pageSearch) {
-        const rawWasm = new URLSearchParams(pageSearch).get('rawwasm')
+        const search = new URLSearchParams(pageSearch)
+        const rawWasm = search.get('rawwasm')
+        if (search.get('fuseProfile') === '1')
+            workerUrl.searchParams.set('fuseProfile', '1')
         if (rawWasm === '1' || rawWasm === 'true')
             workerUrl.searchParams.set('rawwasm', rawWasm)
     }
@@ -92,6 +96,9 @@ export function createPodishWorkerClient() {
     const openingHttpRequests = new Map()
     const readingHttpRequests = new Set()
     let networkActivityCount = 0
+    let imageCache = null
+    const cacheOptions = imageCacheOptions()
+    const cacheAbort = new AbortController()
     let onNetworkActivityChange = null
     let desktop = null
     let desktopFrameInFlight = null
@@ -243,6 +250,7 @@ export function createPodishWorkerClient() {
         try {
             await streamState.reader.cancel()
         } catch {
+            // The producer may already have closed the stream.
         }
     }
 
@@ -264,7 +272,13 @@ export function createPodishWorkerClient() {
 
             if (request.timeoutMs >= 0)
                 timeoutId = globalThis.setTimeout(() => controller.abort(), request.timeoutMs)
-            const response = await fetch(url, {headers, signal: controller.signal})
+            const cachedResponse = imageCache
+                ? await imageCache.response(new URL(url, globalThis.location.href).href,
+                    request.rangeMode !== HTTP_RPC_RANGE_MODE_NONE
+                        ? {start: Number(rangeStart), length: request.rangeLength, signal: controller.signal}
+                        : {signal: controller.signal})
+                : null
+            const response = cachedResponse ?? await fetch(url, {headers, signal: controller.signal})
             if (!response.ok || !response.body) {
                 void response.body?.cancel().catch(() => {})
                 sabState.httpRpc.completeFailure(slotId, request.requestId, -response.status)
@@ -580,17 +594,88 @@ export function createPodishWorkerClient() {
         else entry.reject(new Error(message.error ?? 'Worker invocation failed.'))
     })
 
-    function invoke(method, args = [], transfer = []) {
-        return ready.then(() => new Promise((resolve, reject) => {
+    async function prepareImageCache(imageUrl) {
+        if (cacheOptions.mode === 'off') return
+        updateNetworkActivity(1)
+        try {
+            imageCache = await PreparedImageCache.prepare(imageUrl, {
+                ...cacheOptions, signal: cacheAbort.signal,
+            })
+            if (!imageCache) {
+                if (cacheOptions.mode === 'preload')
+                    throw new Error('Image predownload requires a prepared image-cache.json sidecar.')
+                return
+            }
+            if (cacheOptions.mode === 'preload') {
+                let previousMiB = -1
+                const result = await imageCache.preload({onProgress: ({completedBytes, totalBytes}) => {
+                    const mib = Math.floor(completedBytes / (1024 * 1024))
+                    if (mib !== previousMiB || completedBytes === totalBytes) {
+                        previousMiB = mib
+                        console.info(`[podish/image-cache] predownload ${completedBytes}/${totalBytes} bytes`)
+                    }
+                }})
+                console.info('[podish/image-cache] predownload verified', result)
+            }
+        } finally {
+            updateNetworkActivity(-1)
+        }
+    }
+
+    async function invoke(method, args = [], transfer = []) {
+        await ready
+        if (['StartStoredImageShell', 'StartPersistentStoredImageShell', 'StartAndroidDesktop', 'StartAndroidDesktopWithAngleWebGpuProbe',
+            'StartAndroidDesktopWithWebGpu', 'StartAndroidDevice'].includes(method))
+            await prepareImageCache(args[0])
+        if (terminated) throw new Error('Session stopped.')
+        return new Promise((resolve, reject) => {
             const id = nextRequestId++
             pending.set(id, {resolve, reject})
             worker.postMessage({type: 'invoke', id, method, args}, transfer)
-        }))
+        })
+    }
+
+    async function importDataVolumeFile(volumeId, quotaBytes, file) {
+        if (!(file instanceof File)) throw new Error('Select a file to upload')
+        const root = await navigator.storage.getDirectory()
+        const directory = await root.getDirectoryHandle('podish-data-uploads-v1', {create: true})
+        const stagingName = crypto.randomUUID()
+        try {
+            const handle = await directory.getFileHandle(stagingName, {create: true})
+            await file.stream().pipeTo(await handle.createWritable())
+            const result = JSON.parse(await invoke('ImportPersistentDataVolumeFile',
+                [volumeId, quotaBytes, file.name, stagingName]))
+            if (!result.ok) throw new Error(result.error || 'File import failed')
+        } finally {
+            await directory.removeEntry(stagingName).catch(() => {})
+        }
+    }
+
+    async function exportDataVolume(volumeId, gzip = false) {
+        const result = JSON.parse(await invoke('ExportPersistentDataVolume', [volumeId, gzip]))
+        if (!result.ok || !/^[0-9a-f-]{36}\.tar(?:\.gz)?$/.test(result.archiveName))
+            throw new Error(result.error || 'Invalid volume archive response')
+        const root = await navigator.storage.getDirectory()
+        const directory = await root.getDirectoryHandle('podish-data-exports-v1')
+        try {
+            const handle = await directory.getFileHandle(result.archiveName)
+            const file = await handle.getFile()
+            return {
+                file,
+                // Wait until a save/download consumer has finished reading.
+                dispose: () => directory.removeEntry(result.archiveName),
+            }
+        } catch (error) {
+            await directory.removeEntry(result.archiveName).catch(() => {})
+            throw error
+        }
     }
 
     return {
         ready,
         invoke,
+        exportDataVolume,
+        importDataVolumeFile,
         attachDesktop(canvas, hardwareDisplay = false) {
             desktopHasFrame = false
             if (hardwareDisplay) {
@@ -612,9 +697,12 @@ export function createPodishWorkerClient() {
         stopSession,
         signalSchedulerWake,
         startRunLoop,
+        getImageCacheStats: () => imageCache ? {...imageCache.stats} : null,
         terminate() {
             if (terminated) return
             terminated = true
+            cacheAbort.abort()
+            if (imageCache) console.info('[podish/image-cache] session stats', imageCache.stats)
             touchQueue.dispose()
             worker.terminate()
             rejectReady(new Error('Session stopped.'))
@@ -660,6 +748,8 @@ const podishWorker = {
     get ready() { return getLegacyWorker().ready },
     onOutput: cb => getLegacyWorker().onOutput(cb),
     onControl: cb => getLegacyWorker().onControl(cb),
+    exportDataVolume: (...args) => getLegacyWorker().exportDataVolume(...args),
+    importDataVolumeFile: (...args) => getLegacyWorker().importDataVolumeFile(...args),
 }
 
 export function attachDesktop(canvas, hardwareDisplay) {

@@ -5,6 +5,7 @@ using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
 using Fiberish.Syscalls;
+using Fiberish.SilkFS;
 using Fiberish.VFS;
 using Xunit;
 
@@ -122,10 +123,15 @@ public class InodeOrphanLifecycleSyscallTests
         Assert.True(inode.IsFinalized);
     }
 
-    [Fact]
-    public async Task Mremap_Move_FileBackedMapping_PreservesMmapRefAndContent()
+    [Theory]
+    [InlineData(-1, SilkFsPageCacheMode.Auto)]
+    [InlineData(0, SilkFsPageCacheMode.HostMapped)]
+    [InlineData(0, SilkFsPageCacheMode.Software)]
+    [InlineData(4096, SilkFsPageCacheMode.HostMapped)]
+    [InlineData(4096, SilkFsPageCacheMode.Software)]
+    public async Task Mremap_Move_FileBackedMapping_PreservesMmapRefAndContent(int threshold, SilkFsPageCacheMode mode)
     {
-        using var env = new TestEnv();
+        using var env = new TestEnv(threshold, mode);
         env.MapUserPage(0x50000);
         env.MapUserPage(0x51000);
         env.MapUserPage(0x52000);
@@ -172,10 +178,15 @@ public class InodeOrphanLifecycleSyscallTests
         Assert.Equal(0, await env.Call("SysMunmap", oldMapAddr + LinuxConstants.PageSize, LinuxConstants.PageSize));
     }
 
-    [Fact]
-    public async Task Mremap_Move_FilePrivateCow_PreservesPrivateDirtyData()
+    [Theory]
+    [InlineData(-1, SilkFsPageCacheMode.Auto)]
+    [InlineData(0, SilkFsPageCacheMode.HostMapped)]
+    [InlineData(0, SilkFsPageCacheMode.Software)]
+    [InlineData(4096, SilkFsPageCacheMode.HostMapped)]
+    [InlineData(4096, SilkFsPageCacheMode.Software)]
+    public async Task Mremap_Move_FilePrivateCow_PreservesPrivateDirtyData(int threshold, SilkFsPageCacheMode mode)
     {
-        using var env = new TestEnv();
+        using var env = new TestEnv(threshold, mode);
         env.MapUserPage(0x54000);
         env.MapUserPage(0x55000);
         env.MapUserPage(0x56000);
@@ -313,19 +324,28 @@ public class InodeOrphanLifecycleSyscallTests
     {
         private readonly TestRuntimeFactory _runtime = new();
 
-        public TestEnv()
+        private readonly string? _silkRoot;
+
+        public TestEnv(int threshold = -1, SilkFsPageCacheMode mode = SilkFsPageCacheMode.Auto)
         {
             Engine = _runtime.CreateEngine();
             Vma = _runtime.CreateAddressSpace();
             Engine.PageFaultResolver = (addr, isWrite) => Vma.HandleFault(addr, isWrite, Engine);
             SyscallManager = new SyscallManager(Engine, Vma, 0);
 
-            var tmpfsType = FileSystemRegistry.Get("tmpfs")!;
-            var sb = tmpfsType.CreateAnonymousFileSystem().ReadSuper(tmpfsType, 0, "orphan-tmpfs", null);
+            var fsName = threshold < 0 ? "tmpfs" : "silkfs";
+            var fsType = FileSystemRegistry.Get(fsName)!;
+            _silkRoot = threshold < 0 ? null : Path.Combine(Path.GetTempPath(), $"silk-orphan-{Guid.NewGuid():N}");
+            var options = _silkRoot == null ? null : new SilkFsOptions
+            {
+                RootPath = _silkRoot, InlineThresholdBytes = threshold, PageCacheMode = mode
+            };
+            var sb = fsType.CreateFileSystem(SyscallManager.DeviceNumbers, SyscallManager.MemoryContext)
+                .ReadSuper(fsType, 0, _silkRoot ?? "orphan-tmpfs", options);
             var mount = new Mount(sb, sb.Root)
             {
-                Source = "tmpfs",
-                FsType = "tmpfs",
+                Source = fsName,
+                FsType = fsName,
                 Options = "rw"
             };
             SyscallManager.InitializeRoot(sb.Root, mount);
@@ -338,6 +358,8 @@ public class InodeOrphanLifecycleSyscallTests
         public void Dispose()
         {
             SyscallManager.Close();
+            if (_silkRoot != null && Directory.Exists(_silkRoot))
+                Directory.Delete(_silkRoot, true);
         }
 
         public Inode LookupInode(string path)

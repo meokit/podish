@@ -78,6 +78,33 @@ public sealed class AndroidDeviceConfigTests
         Assert.ThrowsAny<ArgumentException>(() => AndroidDeviceConfig.Parse(DefaultJson.Replace(original, replacement)));
 
     [Fact]
+    public void PersistentProfileUsesExplicitNativeStoreAndOptionalGuestMode()
+    {
+        var device = AndroidDeviceConfig.Parse(DefaultJson.Replace("\"fps\":30",
+            "\"fps\":30,\"dataVolumeId\":\"device-one\",\"dataQuotaBytes\":8192,\"externalStorage\":\"fuse\""));
+        Assert.Equal("device-one", device.DataVolumeId);
+        Assert.Equal(8192L, device.DataQuotaBytes);
+        Assert.Throws<ArgumentException>(() => device.NativeSoftwareRunArguments("image"));
+        Assert.Throws<ArgumentException>(() => device.NativeSoftwareRunArguments("image", "/host:/other"));
+        var path = Path.GetFullPath("volume") + ":/data";
+        var args = device.NativeSoftwareRunArguments("image", path);
+        Assert.Contains("layerfs", args);
+        Assert.Contains(path, args);
+        Assert.Contains("silkfs", args);
+        Assert.Contains("8192", args);
+        Assert.Contains("androidboot.podish_external_storage=fuse", args);
+    }
+
+    [Theory]
+    [InlineData("\"dataVolumeId\":\"../volume\"")]
+    [InlineData("\"dataQuotaBytes\":1")]
+    [InlineData("\"dataVolumeId\":\"valid\",\"dataQuotaBytes\":-1")]
+    [InlineData("\"externalStorage\":\"unknown\"")]
+    [InlineData("\"dataVolumeId\":null,\"dataVolumeId\":\"duplicate\"")]
+    public void RejectsInvalidOptionalStorageFields(string fields) =>
+        Assert.Throws<ArgumentException>(() => AndroidDeviceConfig.Parse(DefaultJson.TrimEnd()[..^1] + "," + fields + "}"));
+
+    [Fact]
     public void RejectsNativeImageOptionInjection() =>
         Assert.ThrowsAny<ArgumentException>(() => AndroidDeviceConfig.Default.NativeSoftwareRunArguments("--rootfs"));
 }

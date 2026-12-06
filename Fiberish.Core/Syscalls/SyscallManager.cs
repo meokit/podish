@@ -366,6 +366,7 @@ public partial class SyscallManager
     {
         options ??= new RootMountOptions();
         var flags = options.Flags ?? ParseMountFlagsFromOptions(options.Options);
+        if (sb is LayerSuperBlock) flags |= LinuxConstants.MS_RDONLY;
         var mountRoot = options.Root ?? sb.Root;
         var mount = new Mount(sb, mountRoot)
         {
@@ -415,12 +416,12 @@ public partial class SyscallManager
     }
 
     public void MountRootOverlayWithLower(SuperBlock lowerSb, string upperFsType, string upperSource,
-        string options = "rw,relatime,lowerdir=/,upperdir=/overlay_upper,workdir=/work")
+        string options = "rw,relatime,lowerdir=/,upperdir=/overlay_upper,workdir=/work", object? upperFileSystemData = null)
     {
         var upperType = FileSystemRegistry.Get(upperFsType) ??
                         throw new Exception($"Upper filesystem not registered: {upperFsType}");
         var overlayFsType = FileSystemRegistry.Get("overlay")!;
-        var upperSb = upperType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(upperType, 0, upperSource, null);
+        var upperSb = upperType.CreateFileSystem(DeviceNumbers, MemoryContext).ReadSuper(upperType, 0, upperSource, upperFileSystemData);
 
         var overlayOptions = new OverlayMountOptions { Lower = lowerSb, Upper = upperSb };
         var overlaySb = overlayFsType.CreateFileSystem(DeviceNumbers, MemoryContext)
@@ -468,6 +469,7 @@ public partial class SyscallManager
             var attachRc = AttachDetachedMount(devptsMount, ptsLoc);
             if (attachRc != 0)
                 Logger.LogWarningDeferred("Failed to mount devpts at /dev/pts: rc={Rc}", $"{attachRc}");
+            RegisterVirtualCharacterDevice("fuse", sb => new FuseDeviceInode(sb));
         }
         else
         {
@@ -943,7 +945,7 @@ public partial class SyscallManager
             : $"{sourceMount.Source}:{relativePath}";
         bindMount.FsType = "none";
         bindMount.Flags = sourceMount.Flags & (LinuxConstants.MS_NOSUID | LinuxConstants.MS_NODEV |
-                                               LinuxConstants.MS_NOEXEC);
+                                               LinuxConstants.MS_NOEXEC | LinuxConstants.MS_RDONLY);
         if (readOnly)
             bindMount.Flags |= LinuxConstants.MS_RDONLY;
         bindMount.Options = BuildMountOptions(bindMount.Flags);
@@ -1004,6 +1006,7 @@ public partial class SyscallManager
     public Mount CreateDetachedMount(SuperBlock sb, string source, string fsType, uint flags,
         string? extraOptions = null)
     {
+        if (sb is LayerSuperBlock) flags |= LinuxConstants.MS_RDONLY;
         return new Mount(sb, sb.Root)
         {
             Source = source,
@@ -1616,6 +1619,12 @@ public partial class SyscallManager
                 {
                     handled = true;
                     immediate = true;
+                }
+                else if (fiberTask != null && IsFuseQuerySyscall(operation) &&
+                         Mounts.Any(m => m.SB is FuseSuperBlock))
+                {
+                    handled = true;
+                    retTask = DispatchFuseQuerySyscall(number, operation, engine, args.ToArray(), sizes, fiberTask);
                 }
                 else
                     retTask = isAArch64

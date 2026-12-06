@@ -6,7 +6,7 @@ export const storageKey = 'podish.android.devices.v1'
 
 export function validateDevice(device) {
     if (!device || typeof device !== 'object' || Array.isArray(device)
-        || Object.keys(device).length !== Object.keys(contract.defaults).length
+        || !Object.keys(device).every(key => Object.hasOwn(contract.defaults, key) || Object.hasOwn(contract.optional, key))
         || !Object.keys(contract.defaults).every(key => Object.hasOwn(device, key))
         || device.version !== contract.version)
         return 'Unsupported device configuration. Expected a complete version 1 profile.'
@@ -21,6 +21,14 @@ export function validateDevice(device) {
     if (typeof device.orientation !== 'string' || !Object.hasOwn(policy.orientations, device.orientation))
         return 'Choose landscape or portrait.'
     if (!policy.fps.includes(device.fps)) return 'Choose a supported frame rate.'
+    if (device.dataVolumeId != null && (typeof device.dataVolumeId !== 'string'
+        || !/^[a-zA-Z0-9_-]{1,80}$/u.test(device.dataVolumeId) || /[\r\n]/u.test(device.dataVolumeId)))
+        return 'Use a volume ID of 1–80 letters, digits, hyphens or underscores.'
+    const quota = Object.hasOwn(device, 'dataQuotaBytes') ? device.dataQuotaBytes : 0
+    if (!Number.isSafeInteger(quota) || quota < 0 || (quota !== 0 && !device.dataVolumeId))
+        return 'A nonnegative integer quota requires a persistent volume ID.'
+    if (Object.hasOwn(device, 'externalStorage') && !['guest', 'bind', 'fuse'].includes(device.externalStorage))
+        return 'Choose a supported external storage mode.'
     return ''
 }
 

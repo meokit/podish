@@ -3117,6 +3117,10 @@ public partial class VMAManager
         var inode = ResolveCurrentFileMappingBacking(vma.FileMapping);
         if (inode == null)
             return FaultResult.Segv;
+        // The restartable fault path first fills the page asynchronously.
+        // A non-restartable cold fallback may not block on a guest daemon.
+        if (inode.RequiresAsyncMappingRead && !inode.HasResidentMappingPage(pageIndex))
+            return FaultResult.BusError;
 
         if (!TryGetVmMapping(vma, out var mapping))
             return FaultResult.Segv;
@@ -3482,14 +3486,15 @@ public partial class VMAManager
         return true;
     }
 
-    internal readonly record struct FilePageRead(LayerInode Inode, uint PageIndex, long Offset, int Length);
+    internal readonly record struct FilePageRead(MappingBackedInode Inode, VmaFileMapping Mapping,
+        uint PageIndex, long Offset, int Length, long Version);
 
     internal bool TryGetFilePageRead(ulong addr, NativeFaultAccess access, out FilePageRead read)
     {
         read = default;
         var vma = FindVmArea(addr);
-        if (vma is not { IsFileBacked: true } ||
-            ResolveCurrentFileMappingBacking(vma.FileMapping) is not LayerInode { SupportsAsyncRead: true } inode ||
+        if (vma is not { IsFileBacked: true, FileMapping: { } mapping } ||
+            ResolveCurrentFileMappingBacking(mapping) is not { SupportsAsyncMappingRead: true } inode ||
             WantsWritableMappedFilePage(vma))
             return false;
 
@@ -3508,20 +3513,70 @@ public partial class VMAManager
         if (bytesLeft <= 0)
             return false;
 
-        read = new FilePageRead(inode, pageIndex, vma.GetAbsoluteFileOffsetForPageIndex(pageIndex),
-            (int)Math.Min(LinuxConstants.PageSize, bytesLeft));
+        read = new FilePageRead(inode, mapping, pageIndex, vma.GetAbsoluteFileOffsetForPageIndex(pageIndex),
+            (int)Math.Min(LinuxConstants.PageSize, bytesLeft), inode.MappingReadVersion);
         return true;
     }
 
-    // Prepare one cache page without retaining a guest mapping or pointer
-    // across the wait. The caller still resolves permissions and CoW.
+    // Retain only the file mapping reference, not guest pointers or native
+    // mappings. Read into caller-owned managed memory, then replan on resume.
+    // A suspended backend continuation may be discarded during task retirement,
+    // so register its mapping hold in the same cancellation scope as other I/O.
+    internal async ValueTask<int> ReadFilePageDataAsync(FiberTask task, ulong address, NativeFaultAccess access,
+        FilePageRead request, Memory<byte> data, bool noWait = false)
+    {
+        if (task.IsRetiring || task.Exited || !ReferenceEquals(task.Process.Mem, this))
+            return -(int)Errno.EFAULT;
+        if (!TryGetFilePageRead(address, access, out var current) || current != request)
+            return -(int)Errno.EAGAIN;
+
+        var mapping = request.Mapping.AddRef();
+        var ownsMapping = true;
+        try
+        {
+            var operation = request.Inode.ReadMappingPageAsync(task, mapping.File, data, request.Offset, noWait);
+            if (operation.IsCompleted)
+                return await operation;
+
+            var pending = new PendingMappingRead(mapping);
+            ownsMapping = false;
+            TaskAsyncOperationHandle? cleanup = null;
+            try
+            {
+                if (!task.TryEnterAsyncOperation(null, out cleanup) || cleanup == null ||
+                    !cleanup.TryAddRegistration(pending))
+                    return -(int)Errno.EFAULT;
+                return await operation;
+            }
+            finally
+            {
+                cleanup?.TryCompleteWithoutScheduling();
+                pending.Dispose();
+            }
+        }
+        finally
+        {
+            if (ownsMapping) mapping.Release();
+        }
+    }
+
+    private sealed class PendingMappingRead(VmaFileMapping mapping) : ITaskAsyncRegistration
+    {
+        private VmaFileMapping? _mapping = mapping;
+        public bool IsActive => _mapping != null;
+        public void Cancel() => Dispose();
+        public void Dispose() => Interlocked.Exchange(ref _mapping, null)?.Release();
+    }
+
+    // Prepare one cache page without retaining a guest pointer across the wait.
+    // The caller still resolves permissions and CoW.
     internal async ValueTask<int> PrepareFilePageAsync(FiberTask task, ulong address, NativeFaultAccess access,
         bool noWait = false)
     {
         while (TryGetFilePageRead(address, access, out var request))
         {
             var data = new byte[request.Length];
-            var result = await request.Inode.ReadToHostAsync(task, null, data, request.Offset, noWait);
+            var result = await ReadFilePageDataAsync(task, address, access, request, data, noWait);
             if (task.IsRetiring || task.Exited || !ReferenceEquals(task.Process.Mem, this))
                 return -(int)Errno.EFAULT;
             if (result == -(int)Errno.ERESTARTSYS) return result;
@@ -3588,7 +3643,7 @@ public partial class VMAManager
             if (TryGetFilePageRead(address, access, out var read))
             {
                 var bytes = new byte[read.Length];
-                var count = await read.Inode.ReadToHostAsync(task, null, bytes, read.Offset);
+                var count = await ReadFilePageDataAsync(task, address, access, read, bytes);
                 if (task.IsRetiring || task.Exited || !ReferenceEquals(FindVmArea(address), mappedArea))
                     return;
                 if (count == -(int)Errno.ERESTARTSYS)

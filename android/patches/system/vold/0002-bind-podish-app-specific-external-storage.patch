@@ -50,12 +50,13 @@ index a7d39c1..d1424a7 100644
 +
  int VolumeManager::setupAppDir(const std::string& path, int32_t appUid, bool fixupExistingOnly,
          bool skipIfDirExists) {
-@@ -1047,4 +1090,10 @@ int VolumeManager::setupAppDir(const std::string& path, int32_t appUid, bool fix
+@@ -1047,4 +1090,11 @@ int VolumeManager::setupAppDir(const std::string& path, int32_t appUid, bool fix
      const std::string volumeRoot = volume->getRootPath();  // eg /data/media/0
 
 +    if (volumeRoot == "/data/media/0" && volume->getPath() == "/storage/emulated" &&
 +        (volume->getMountFlags() & VolumeBase::MountFlags::kPrimary) &&
-+        GetBoolProperty("ro.boot.podish", false)) {
++        GetBoolProperty("ro.boot.podish", false) &&
++        android::base::GetProperty("ro.boot.podish_external_storage", "bind") == "bind") {
 +        return PreparePodishAppDir(lowerPath, volumeRoot, appUid, fixupExistingOnly);
 +    }
 +
@@ -65,13 +66,15 @@ diff --git a/model/EmulatedVolume.cpp b/model/EmulatedVolume.cpp
 index 270d097..f767230 100644
 --- a/model/EmulatedVolume.cpp
 +++ b/model/EmulatedVolume.cpp
-@@ -259,4 +259,31 @@ status_t EmulatedVolume::doMount() {
+@@ -259,4 +259,48 @@ status_t EmulatedVolume::doMount() {
      setPath(StringPrintf("/storage/%s", label.c_str()));
 
 +    if (isVisibleForWrite() && getMountUserId() == 0 && mRawPath == "/data/media" &&
-+        (getMountFlags() & MountFlags::kPrimary) && base::GetBoolProperty("ro.boot.podish", false)) {
++        (getMountFlags() & MountFlags::kPrimary) && base::GetBoolProperty("ro.boot.podish", false) &&
++        base::GetProperty("ro.boot.podish_external_storage", "bind") == "bind") {
 +        const std::string root = getRootPath();
 +        const std::string userPath = getPath() + "/0";
++        const std::string userMount = "/mnt/user/0/" + label + "/0";
 +        // The guest has one mount namespace. Only allow traversal of storage
 +        // parents; application directories are provisioned by UID in VolumeManager.
 +        if (fs_prepare_dir("/storage", 0711, AID_ROOT, AID_ROOT) ||
@@ -91,16 +94,36 @@ index 270d097..f767230 100644
 +        const status_t aliasResult = Symlink(userPath, "/storage/self/primary");
 +        if (aliasResult != OK) return aliasResult;
 +        const status_t result = BindMount(root, userPath);
-+        mPodishStorageMounted = (result == OK);
-+        return result;
++        if (result != OK) return result;
++
++        // Android init binds /mnt/user/0 onto /storage. Some kernels
++        // propagate submounts; Podish attaches aliases independently.
++        // Avoid a second mount if the user alias already resolves to root.
++        struct stat rootStat {}, userStat {};
++        if (stat(root.c_str(), &rootStat) != 0 || stat(userMount.c_str(), &userStat) != 0 ||
++            rootStat.st_dev != userStat.st_dev || rootStat.st_ino != userStat.st_ino) {
++            const status_t userResult = BindMount(root, userMount);
++            if (userResult != OK) {
++                UnmountTree(userPath);
++                return userResult;
++            }
++            mPodishUserStorageMounted = true;
++        }
++        mPodishStorageMounted = true;
++        return OK;
 +    }
 +
      if (fs_prepare_dir(mSdcardFsDefault.c_str(), 0700, AID_ROOT, AID_ROOT) ||
          fs_prepare_dir(mSdcardFsRead.c_str(), 0700, AID_ROOT, AID_ROOT) ||
-@@ -402,4 +429,10 @@ status_t EmulatedVolume::doMount() {
+@@ -402,4 +446,15 @@ status_t EmulatedVolume::doMount() {
 
  status_t EmulatedVolume::doUnmount() {
 +    if (mPodishStorageMounted) {
++        if (mPodishUserStorageMounted) {
++            const status_t userResult = UnmountTree("/mnt/user/0/" + getLabel() + "/0");
++            if (userResult != OK) return userResult;
++            mPodishUserStorageMounted = false;
++        }
 +        const status_t result = UnmountTree(getPath() + "/0");
 +        if (result == OK) mPodishStorageMounted = false;
 +        return result;
@@ -112,10 +135,11 @@ diff --git a/model/EmulatedVolume.h b/model/EmulatedVolume.h
 index 0f39fbd..b33689d 100644
 --- a/model/EmulatedVolume.h
 +++ b/model/EmulatedVolume.h
-@@ -65,4 +65,6 @@ class EmulatedVolume : public VolumeBase {
+@@ -65,4 +65,7 @@ class EmulatedVolume : public VolumeBase {
      bool mFuseMounted;
 
 +    bool mPodishStorageMounted = false;
++    bool mPodishUserStorageMounted = false;
 +
      /* Whether the FUSE BPF feature is enabled */
      bool mFuseBpfEnabled;

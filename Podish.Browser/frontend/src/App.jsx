@@ -179,10 +179,17 @@ export default function App() {
     const [selectedImportFile, setSelectedImportFile] = useState(null)
     const [importFallbackPending, setImportFallbackPending] = useState(false)
     const [networkActive, setNetworkActive] = useState(false)
+    const [volumeBusy, setVolumeBusy] = useState(false)
+    const [preparedBackup, setPreparedBackup] = useState(null)
 
     const searchParams = useMemo(() => new URLSearchParams(globalThis.location?.search || ''), [])
     const importMode = searchParams.get('import') === '1'
     const androidImage = importMode ? null : searchParams.get('android')
+    // Opt-in generic Linux diagnostic mode; Android's device library still
+    // uses its existing temporary launch path.
+    const volumeId = importMode || androidImage ? null : searchParams.get('dataVolume')
+    const volumeQuotaBytes = searchParams.has('dataQuotaBytes')
+        ? Number(searchParams.get('dataQuotaBytes')) : 1024 * 1024 * 1024
     const angleWebGpuProbe = Boolean(androidImage) && searchParams.get('angleWebGpuProbe') === '1'
     const hardwareDisplay = Boolean(androidImage) && searchParams.get('angleWebGpu') === '1'
     const isBusy = status === 'downloading' || status === 'booting'
@@ -244,9 +251,15 @@ export default function App() {
             const imageJsonUrl = androidImage
                 ? new URL(androidImage, globalThis.location.href).toString()
                 : getDefaultImageJsonUrl()
-            const imageResp = await trackNetworkRequest(() => fetch(imageJsonUrl))
-            if (!imageResp.ok)
-                throw new Error(`HTTP ${imageResp.status}: ${imageResp.statusText}`)
+            if (volumeId !== null) {
+                if (!/^[a-zA-Z0-9_-]{1,80}$/.test(volumeId) ||
+                    !Number.isSafeInteger(volumeQuotaBytes) || volumeQuotaBytes < 0)
+                    throw new Error('Invalid Linux dataVolume or dataQuotaBytes parameter')
+            } else {
+                const imageResp = await trackNetworkRequest(() => fetch(imageJsonUrl))
+                if (!imageResp.ok)
+                    throw new Error(`HTTP ${imageResp.status}: ${imageResp.statusText}`)
+            }
 
             setStatus('booting')
             failureMessage = 'Boot failed'
@@ -259,7 +272,10 @@ export default function App() {
                 method = 'StartAndroidDesktopWithWebGpu'
             else if (androidImage)
                 method = angleWebGpuProbe ? 'StartAndroidDesktopWithAngleWebGpuProbe' : 'StartAndroidDesktop'
-            const result = JSON.parse(await callWorker(method, [imageJsonUrl, rows, cols]))
+            if (volumeId !== null) method = 'StartPersistentStoredImageShell'
+            const args = volumeId === null ? [imageJsonUrl, rows, cols]
+                : [imageJsonUrl, volumeId, volumeQuotaBytes, rows, cols]
+            const result = JSON.parse(await callWorker(method, args))
             if (!result.ok)
                 throw new Error(result.error || 'Boot failed')
 
@@ -273,7 +289,45 @@ export default function App() {
             setStatus('error')
             setSessionMessage(failureMessage)
         }
-    }, [androidImage, angleWebGpuProbe, hardwareDisplay, settleTerminalLayout, trackNetworkRequest])
+    }, [androidImage, angleWebGpuProbe, hardwareDisplay, settleTerminalLayout, trackNetworkRequest, volumeId, volumeQuotaBytes])
+
+    const uploadVolumeFile = async event => {
+        const file = event.target.files?.[0]
+        event.target.value = ''
+        if (!file || status !== 'stopped' || volumeBusy) return
+        setVolumeBusy(true)
+        try {
+            await podishWorker.importDataVolumeFile(volumeId, volumeQuotaBytes, file)
+            setSessionMessage('File uploaded to /data/inbox; reload to start again')
+        } catch (error) {
+            setSessionMessage(`Upload failed: ${error.message}`)
+        } finally { setVolumeBusy(false) }
+    }
+
+    const prepareVolumeBackup = async () => {
+        if (status !== 'stopped' || volumeBusy || preparedBackup) return
+        setVolumeBusy(true)
+        try {
+            const archive = await podishWorker.exportDataVolume(volumeId, true)
+            setPreparedBackup({url: URL.createObjectURL(archive.file), dispose: archive.dispose})
+            setSessionMessage('Stopped data volume backup ready')
+        } catch (error) {
+            setSessionMessage(`Export failed: ${error.message}`)
+        } finally { setVolumeBusy(false) }
+    }
+
+    const discardVolumeBackup = async () => {
+        if (!preparedBackup) return
+        setVolumeBusy(true)
+        try {
+            await preparedBackup.dispose()
+            URL.revokeObjectURL(preparedBackup.url)
+            setPreparedBackup(null)
+            setSessionMessage('Prepared backup removed; device data unchanged')
+        } catch (error) {
+            setSessionMessage(`Could not remove prepared backup: ${error.message}`)
+        } finally { setVolumeBusy(false) }
+    }
 
     const openImportTab = useCallback(() => {
         const importUrl = new URL(globalThis.location.href)
@@ -336,11 +390,13 @@ export default function App() {
                     try {
                         webglAddon?.dispose()
                     } catch {
+                        // The browser has already lost the WebGL context.
                     }
                     webglAddon = null
                     fitAddon.fit()
                 })
             } catch {
+                // Keep the terminal's default renderer if WebGL is unavailable.
             }
         }
 
@@ -400,7 +456,8 @@ export default function App() {
         globalThis.addEventListener('focus', onWindowFocus)
         globalThis.addEventListener('pageshow', onPageShow)
         globalThis.document?.addEventListener('visibilitychange', onVisibilityChange)
-        terminalRef.current?.addEventListener('pointerdown', onPointerDown)
+        const terminalElement = terminalRef.current
+        terminalElement?.addEventListener('pointerdown', onPointerDown)
 
         const onData = data => {
             const bytes = encoder.encode(data)
@@ -436,13 +493,14 @@ export default function App() {
             globalThis.removeEventListener('focus', onWindowFocus)
             globalThis.removeEventListener('pageshow', onPageShow)
             globalThis.document?.removeEventListener('visibilitychange', onVisibilityChange)
-            terminalRef.current?.removeEventListener('pointerdown', onPointerDown)
+            terminalElement?.removeEventListener('pointerdown', onPointerDown)
             dataDisposable.dispose()
             resizeDisposable.dispose()
             onWorkerNetworkActivityChange(null)
             try {
                 webglAddon?.dispose()
             } catch {
+                // The terminal is being disposed regardless.
             }
             terminal.dispose()
             xtermRef.current = null
@@ -518,6 +576,32 @@ export default function App() {
                 </div>
             </header>
 
+            {volumeId !== null && (
+                <section className="glass flex flex-wrap items-center gap-3 px-4 py-2 text-xs">
+                    <span className="text-theme-primary">Linux data volume (SilkFS): {volumeId} · {volumeQuotaBytes === 0 ? "unlimited" : `${volumeQuotaBytes} bytes quota`}</span>
+                    {status === 'stopped' && (
+                        <>
+                            <label className="import-link">
+                                Upload file to /data/inbox
+                                <input aria-label="Upload file to data volume" type="file"
+                                       disabled={volumeBusy} onChange={uploadVolumeFile}/>
+                            </label>
+                            {!preparedBackup ? (
+                                <button type="button" className="import-link underline" disabled={volumeBusy}
+                                        onClick={prepareVolumeBackup}>Prepare /data backup</button>
+                            ) : (
+                                <>
+                                    <a className="import-link underline" href={preparedBackup.url}
+                                       download={`${volumeId}-data.tar.gz`}>Download backup</a>
+                                    <button type="button" className="import-link underline" disabled={volumeBusy}
+                                            onClick={discardVolumeBackup}>Remove prepared backup</button>
+                                </>
+                            )}
+                        </>
+                    )}
+                    <span className="text-theme-muted" role="status">{volumeBusy ? 'Working…' : sessionMessage}</span>
+                </section>
+            )}
             <main className="flex min-h-0 flex-1 flex-col px-0 pb-0 pt-0 sm:px-4 sm:pb-4 sm:pt-3">
                 {androidImage && (
                     <canvas ref={desktopRef} width={540} height={320} aria-label="Android desktop"

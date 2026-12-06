@@ -69,6 +69,11 @@ with sync_playwright() as p:
     expect(page.get_by_role("alert")).to_contain_text("same-origin")
     expect(button("Save device")).to_be_disabled()
     page.get_by_label("Prepared image path").fill("/missing/image.json")
+    page.get_by_label("Persistent data volume ID").fill("invalid/id")
+    expect(page.get_by_role("alert")).to_contain_text("volume ID")
+    page.get_by_label("Persistent data volume ID").fill("pocket-arcade")
+    page.get_by_label("Data quota (bytes, 0 = unlimited)").fill("67108864")
+    page.get_by_label("External storage mode").select_option("fuse")
     page.get_by_role("button", name="Portrait").click()
     button("2 GiB").click()
     page.get_by_text("Advanced preferences").click()
@@ -77,6 +82,9 @@ with sync_playwright() as p:
     page.reload()
     expect(page.get_by_label("Device name")).to_have_value("Pocket Arcade")
     expect(page.get_by_label("Prepared image path")).to_have_value("/missing/image.json")
+    expect(page.get_by_label("Persistent data volume ID")).to_have_value("pocket-arcade")
+    expect(page.get_by_label("Data quota (bytes, 0 = unlimited)")).to_have_value("67108864")
+    expect(page.get_by_label("External storage mode")).to_have_value("fuse")
     expect(page.get_by_role("button", name="Portrait")).to_have_attribute("aria-pressed", "true")
     expect(button("2 GiB")).to_have_attribute("aria-pressed", "true")
     page.get_by_text("Advanced preferences").click()
@@ -86,7 +94,17 @@ with sync_playwright() as p:
         button("Export JSON").click()
     exported = args.out / "exported-profile.json"
     download.value.save_as(exported)
-    assert json.loads(exported.read_text())["memoryMiB"] == 2048
+    config = json.loads(exported.read_text())
+    assert config["memoryMiB"] == 2048
+    assert config["dataVolumeId"] == "pocket-arcade"
+    assert config["dataQuotaBytes"] == 67108864
+    assert config["externalStorage"] == "fuse"
+    # The tiny legacy display fixture needs a temporary root; the real
+    # separated-storage Android boot is covered by browser-separated-storage.py.
+    page.get_by_label("Persistent data volume ID").fill("")
+    page.get_by_label("External storage mode").select_option("guest")
+    button("Save changes").click()
+    print("PASS persistent profile settings, quota, mode, export and reload", flush=True)
     page.set_viewport_size({"width": 390, "height": 844})
     assert page.evaluate('document.querySelector(".android-app").scrollWidth <= 390')
     assert page.locator(".android-workspace").evaluate("(element) => getComputedStyle(element).display") == "block"

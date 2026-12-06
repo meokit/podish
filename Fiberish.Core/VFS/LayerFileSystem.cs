@@ -493,6 +493,7 @@ public class LayerInode : MappingBackedInode
 #endif
 
     public override bool SupportsAsyncRead => ((LayerSuperBlock)SuperBlock).ContentProvider is IAsyncLayerContentProvider;
+    public override bool SupportsAsyncMappingRead => SupportsAsyncRead;
 
     public override ValueTask<int> ReadToHostAsync(FiberTask? task, LinuxFile? file, Memory<byte> buffer, long offset,
         bool noWait = false)

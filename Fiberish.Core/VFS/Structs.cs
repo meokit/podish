@@ -738,6 +738,10 @@ public abstract class Inode : IAddressSpaceOperations, IBackingPageHandleRelease
     /// </summary>
     public virtual bool SupportsMmap => false;
 
+    // An asynchronous filesystem may expose private and read-only shared
+    // mappings before it has a scheduler-aware shared-writeback protocol.
+    public virtual bool SupportsWritableSharedMmap => true;
+
     public virtual int ResolveMmapBacking(LinuxFile file, ulong length, ref long offset, out LinuxFile backing)
     {
         backing = file;
@@ -2185,6 +2189,33 @@ public abstract class MappingBackedInode : Inode
     private readonly Lock _mappingPageLock = new();
     private readonly Dictionary<uint, InodePageRecord> _mappingPages = [];
 
+    private long _mappingReadVersion;
+
+    /// <summary>Opt in to scheduler-aware cold mapped page reads. The operation
+    /// receives a managed buffer and must not retain guest pointers while waiting.</summary>
+    public virtual bool SupportsAsyncMappingRead => false;
+
+    /// <summary>When true, cold synchronous fault resolution must fail instead of
+    /// issuing a blocking backend read (e.g. a userspace filesystem daemon).</summary>
+    public virtual bool RequiresAsyncMappingRead => false;
+
+    /// <summary>Retain the resolved open description for the mapping's I/O
+    /// lifetime, including after close(fd). Immutable layer reads do not need it.</summary>
+    public virtual bool RequiresMmapIoFile => false;
+
+    /// <summary>Called only with a live retained mapping. The mapping-owned LinuxFile
+    /// may contain its retained originating open description in MmapIoFile.</summary>
+    public virtual ValueTask<int> ReadMappingPageAsync(FiberTask task, LinuxFile mappingFile,
+        Memory<byte> buffer, long offset, bool noWait = false) =>
+        ReadToHostAsync(task, mappingFile.MmapIoFile ?? mappingFile, buffer, offset, noWait);
+
+    internal long MappingReadVersion => Interlocked.Read(ref _mappingReadVersion);
+
+    /// <summary>Mutable async backends call this on backing mutation/invalidation
+    /// to discard pending page fills. Installed cached pages must also be coherently
+    /// updated/invalidated by that backend's usual page-cache protocol.</summary>
+    protected void InvalidateAsyncMappingReads() => Interlocked.Increment(ref _mappingReadVersion);
+
     public virtual FilePageIdentity GetFilePageIdentity(uint pageIndex) => new(SuperBlock?.Dev ?? 0, Ino, pageIndex);
 
     protected ValueTask<int> FlushBlockingHostOperationAsync(FiberTask? task, SafeFileHandle? handle,
@@ -3444,12 +3475,15 @@ public abstract class MappingBackedInode : Inode
     {
     }
 
+    protected virtual bool UseHostBufferVectorRead => false;
+    protected virtual bool UseHostBufferVectorWrite => false;
+
     public override ValueTask<int> ReadV(Engine engine, LinuxFile file, FiberTask? task, ArraySegment<Iovec> iovs,
         long offset, int flags)
     {
         if (SupportsAsyncRead && task != null)
             return ReadVAsync(engine, file, task, iovs, offset, flags);
-        if (OperatingSystem.IsBrowser() && task != null)
+        if (UseHostBufferVectorRead || (OperatingSystem.IsBrowser() && task != null))
             return ReadVViaHostBuffer(engine, file, task, iovs, offset, flags);
         _ = task;
         _ = flags;
@@ -3472,7 +3506,7 @@ public abstract class MappingBackedInode : Inode
     public override ValueTask<int> WriteV(Engine engine, LinuxFile file, FiberTask? task,
         ArraySegment<Iovec> iovs, long offset, int flags)
     {
-        if (OperatingSystem.IsBrowser() && task != null)
+        if (UseHostBufferVectorWrite || (OperatingSystem.IsBrowser() && task != null))
             return WriteVViaHostBuffer(engine, file, task, iovs, offset, flags);
         _ = flags;
         if (offset < -1)
@@ -4854,6 +4888,12 @@ public class LinuxFile : IDisposable
 #endif
 
     private int _refCount = 1;
+    private LinuxFile? _mmapIoFile;
+
+    /// <summary>Optional originating open description for a mapping-backed file.
+    /// Its own reference remains alive until the final mapping hold is closed.</summary>
+    public LinuxFile? MmapIoFile => _mmapIoFile;
+
 
     // Weak watch ownership: epoll must unregister before the last open-file reference is released,
     // not keep the target alive forever and not remove the watch when only one dup is closed.
@@ -4862,6 +4902,7 @@ public class LinuxFile : IDisposable
 
     public LinuxFile(PathLocation livePath, FileFlags flags, ReferenceKind referenceKind = ReferenceKind.Normal,
         Inode? openedInode = null,
+        LinuxFile? mmapIoFile = null,
         [CallerMemberName] string callerMember = "",
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0)
@@ -4871,6 +4912,8 @@ public class LinuxFile : IDisposable
         Flags = flags;
         Mount = livePath.Mount;
         Kind = referenceKind;
+        if (mmapIoFile != null && (Kind != ReferenceKind.MmapHold || !ReferenceEquals(OpenedInode, mmapIoFile.OpenedInode)))
+            throw new ArgumentException("A retained open description must match the mapped inode.", nameof(mmapIoFile));
 #if VFS_FILE_HOLDER_TRACKING
         DebugId = Interlocked.Increment(ref _nextDebugId);
         DebugOrigin = FormatDebugOrigin(callerMember, callerFile, callerLine);
@@ -4888,15 +4931,23 @@ public class LinuxFile : IDisposable
             holderRegistered = true;
             OpenedInode?.AcquireRef(refKind, "LinuxFile.ctor");
             inodeRefAcquired = OpenedInode != null;
-            if (!IsPathOnly)
+            if (mmapIoFile != null)
+            {
+                // This mapping owns a reference to the actual open description;
+                // do not create a second backend open or a second daemon fh.
+                mmapIoFile.Get();
+                _mmapIoFile = mmapIoFile;
+            }
+            else if (!IsPathOnly)
                 OpenedInode?.Open(this);
         }
         catch
         {
             try
             {
-                if (!IsPathOnly)
+                if (mmapIoFile == null && !IsPathOnly)
                     OpenedInode?.Release(this);
+                Interlocked.Exchange(ref _mmapIoFile, null)?.Close();
             }
             catch
             {
@@ -4925,7 +4976,7 @@ public class LinuxFile : IDisposable
         [CallerMemberName] string callerMember = "",
         [CallerFilePath] string callerFile = "",
         [CallerLineNumber] int callerLine = 0)
-        : this(new PathLocation(dentry, mount), flags, referenceKind, openedInode, callerMember, callerFile, callerLine)
+        : this(new PathLocation(dentry, mount), flags, referenceKind, openedInode, null, callerMember, callerFile, callerLine)
     {
     }
 
@@ -5108,6 +5159,13 @@ public class LinuxFile : IDisposable
     {
         if (Interlocked.Decrement(ref _refCount) != 0) return;
 
+        var mmapIoFile = Interlocked.Exchange(ref _mmapIoFile, null);
+        try { CloseFinal(mmapIoFile != null); }
+        finally { mmapIoFile?.Close(); }
+    }
+
+    private void CloseFinal(bool hasRetainedIoFile)
+    {
         // IN_CLOSE is tied to the open file description, not to an individual fd:
         // report it once, on the final close, including CLOEXEC/dup2/exit paths.
         // An mmap hold is not a close(2); a shared barrier defers the event until the
@@ -5142,7 +5200,7 @@ public class LinuxFile : IDisposable
         OpenedInode?.ReleaseFileDescriptorLocks(this);
         if (!IsPathOnly && (((int)Flags & 3) != 0))
             OpenedInode?.RemoveWritableOpenFile();
-        if (!IsPathOnly)
+        if (!IsPathOnly && !hasRetainedIoFile)
             OpenedInode?.Release(this);
         var refKind = Kind == ReferenceKind.MmapHold ? InodeRefKind.FileMmap : InodeRefKind.FileOpen;
         OpenedInode?.ReleaseRef(refKind, "LinuxFile.Close");

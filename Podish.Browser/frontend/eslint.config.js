@@ -7,6 +7,15 @@ import {defineConfig, globalIgnores} from 'eslint/config'
 export default defineConfig([
     globalIgnores(['dist']),
     {
+        files: ['public/podish-data-volume.mjs', 'public/podish-opfs-payload-worker.mjs'],
+        extends: [js.configs.recommended],
+        languageOptions: {
+            ecmaVersion: 'latest',
+            globals: {...globals.browser, ...globals.worker},
+            sourceType: 'module',
+        },
+    },
+    {
         files: ['**/*.{js,jsx}'],
         extends: [
             js.configs.recommended,

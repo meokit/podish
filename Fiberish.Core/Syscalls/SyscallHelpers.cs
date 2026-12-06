@@ -706,6 +706,13 @@ public partial class SyscallManager
 
         foreach (var sb in superblocks)
         {
+            if (sb is SilkSuperBlock silk)
+            {
+                try { silk.FlushVolume(); }
+                catch (Exception ex) { Logger.LogWarning(ex, "SilkFS volume sync failed"); }
+                continue;
+            }
+
             List<Inode> inodes;
             lock (sb.Lock)
             {

@@ -16,6 +16,37 @@ The [Android Binder smoke test](../tests/android/README.md) exercises the Bionic
 
 Boot diagnostics with the pinned ReDroid OCI image and temporary compatibility overlays activated the flattened APEX packages, finished ART preload in Zygote, and started `system_server`. PackageManager scanned the system packages, including Launcher3 QuickStep. Android reached `sys.boot_completed=1`, unlocked user 0, and completed the stock provisioning activity. Launcher3 then resumed as the default HOME activity, gained window focus, and drew its desktop. Boot from a freshly built source image and installation of a test APK remain to be verified. [Image build and launch](../android/README.md)
 
+## Separated Android storage (opt-in)
+
+For an indexed prepared Android image, select the read-only `layerfs` backend
+and a distinct native SilkFS store:
+
+```sh
+podish android-run --config device.json --image /absolute/prepared-image \
+  --data-volume /absolute/device-data:/data --data-quota-bytes 8589934592
+```
+
+A native build supporting the profile's exact JIT options is required for
+`android-run`. The equivalent general `run` command uses
+`--android-binder --fs-backend layerfs --data-volume /absolute/device-data:/data`
+and the usual ReDroid boot arguments. Without an explicit volume, the legacy
+temporary overlay launch remains available. Browser device profiles may opt in
+by specifying their own persistent volume ID and optional logical quota; each
+volume is exclusively leased by its worker and stored in OPFS SilkFS.
+
+`/system`, `/vendor`, and the image root remain immutable. The runtime
+pre-attaches ephemeral boot mounts (including `/apex` for activation of
+flattened packages from `/system/apex`), while `/data` is independent of the
+image and survives a stopped session. Nonempty image directories are not
+silently obscured. The storage diagnostics in
+[Phase C](silkfs-unification-phase-c.md) verify two real ReDroid early boots,
+the `/data/media/0` bind aliases, and a Bionic FUSE probe. The stock fixture
+does not establish a full rebuilt vold/MediaProvider or APK lifecycle gate.
+The optional `externalStorage` preference supplies
+`ro.boot.podish_external_storage=bind|fuse` to an image built with the updated
+vold patch; it is not an emulator-level permission bypass or a guarantee that
+an unpatched image honors the preference.
+
 ## Graphics and input
 
 The initial diagnostic boot uses ReDroid’s software graphics stack. SurfaceFlinger brings up the default display using ANGLE over SwiftShader. A 320 × 540 image from Android’s `screencap` showed the Launcher3 wallpaper, search widget, app icons, and navigation bar. The AArch64 runtime handles `UHADD` in libpng, `FCVTL`, indexed `UMULL` and `FMLA`, and `FCVTNU` in `libhwui`, and indexed `SMLAL` and `SMLAL2` in libjpeg. Host touch delivery still needs verification.

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.JavaScript;
@@ -7,6 +8,7 @@ using System.Runtime.Versioning;
 using System.Text;
 using Fiberish.Core;
 using Fiberish.Core.Net;
+using Fiberish.Memory;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Podish.Core;
@@ -155,6 +157,81 @@ public static partial class BrowserExports
         StartStoredImage(imageJsonUrl, rows, cols, android: false);
 
     [JSExport]
+    public static Task<string> StartPersistentStoredImageShell(string imageJsonUrl, int volumeToken,
+        double quotaBytes, int rows = 24, int cols = 80)
+    {
+        if (volumeToken <= 0 || !double.IsFinite(quotaBytes) || quotaBytes < 0 ||
+            quotaBytes != Math.Truncate(quotaBytes) || quotaBytes > 9007199254740991d)
+            return Task.FromResult(Json(false, error: "Invalid persistent volume token or quota."));
+        return StartStoredImage(imageJsonUrl, rows, cols, android: false,
+            volumeToken: volumeToken, volumeQuota: (long)quotaBytes);
+    }
+
+    [JSExport]
+    public static string ImportPersistentDataVolumeFile(int volumeToken, int uploadToken, double quotaBytes, string name)
+    {
+        if (volumeToken <= 0 || uploadToken <= 0 || volumeToken == uploadToken ||
+            !double.IsFinite(quotaBytes) || quotaBytes < 0 || quotaBytes != Math.Truncate(quotaBytes) ||
+            quotaBytes > 9007199254740991d)
+            return Json(false, error: "Invalid file import handles or quota.");
+        using var storage = new BrowserOpfsVolume(volumeToken);
+        using var source = new BrowserOpfsStagingStream(uploadToken, FileAccess.Read);
+        try
+        {
+            using var memory = new MemoryRuntimeContext();
+            var volume = storage.Open(new DeviceNumberManager(), memory, (long)quotaBytes);
+            volume.Get();
+            try { DataVolumeInbox.ImportFile(volume, name, source); }
+            finally { volume.Put(); }
+            return Json(true);
+        }
+        catch (Exception ex)
+        {
+            return Json(false, error: ex.Message);
+        }
+    }
+
+    [JSExport]
+    public static string ExportPersistentDataVolume(int volumeToken, int archiveToken, bool gzip)
+    {
+        if (volumeToken <= 0 || archiveToken <= 0 || volumeToken == archiveToken)
+            return Json(false, error: "Invalid export handles.");
+        // The worker acquires the exclusive source OPFS handle before this call.
+        // The archive is written incrementally into a distinct staging handle.
+        using var source = new BrowserOpfsVolume(volumeToken);
+        using var destination = new BrowserOpfsStagingStream(archiveToken, FileAccess.Write);
+        try
+        {
+            if (destination.Length != 0)
+                throw new IOException("Expected an existing volume and a fresh export file.");
+            using var memory = new MemoryRuntimeContext();
+            var superBlock = source.Open(new DeviceNumberManager(), memory);
+            superBlock.Get();
+            try
+            {
+                var output = destination;
+                if (gzip)
+                {
+                    using var compressor = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: true);
+                    DataVolumeArchive.WriteTar(superBlock, compressor);
+                }
+                else
+                    DataVolumeArchive.WriteTar(superBlock, output);
+                output.Flush();
+            }
+            finally
+            {
+                superBlock.Put();
+            }
+            return Json(true);
+        }
+        catch (Exception ex)
+        {
+            return Json(false, error: ex.Message);
+        }
+    }
+
+    [JSExport]
     public static Task<string> StartAndroidDesktop(string imageJsonUrl, int rows, int cols) =>
         StartStoredImage(imageJsonUrl, rows, cols, android: true);
 
@@ -167,7 +244,16 @@ public static partial class BrowserExports
         StartStoredImage(imageJsonUrl, rows, cols, android: true, hardwareDisplay: true);
 
     [JSExport]
-    public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols)
+    public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols) =>
+        StartAndroidDeviceCore(imageJsonUrl, configJson, 0, rows, cols);
+
+    [JSExport]
+    public static Task<string> StartPersistentAndroidDevice(string imageJsonUrl, string configJson,
+        int volumeToken, int rows, int cols) =>
+        StartAndroidDeviceCore(imageJsonUrl, configJson, volumeToken, rows, cols);
+
+    private static Task<string> StartAndroidDeviceCore(string imageJsonUrl, string configJson,
+        int volumeToken, int rows, int cols)
     {
         try
         {
@@ -176,7 +262,10 @@ public static partial class BrowserExports
             if (uri.Scheme is not ("http" or "https") || uri.AbsolutePath != config.ImagePath ||
                 uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0)
                 return Task.FromResult(Json(false, error: "Image URL does not match the device profile."));
-            return StartStoredImage(imageJsonUrl, rows, cols, android: true, config: config);
+            if ((config.DataVolumeId != null) != (volumeToken > 0) || volumeToken < 0)
+                return Task.FromResult(Json(false, error: "Persistent profile requires a leased OPFS data volume."));
+            return StartStoredImage(imageJsonUrl, rows, cols, android: true, config: config,
+                volumeToken: volumeToken, volumeQuota: config.DataQuotaBytes);
         }
         catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
         {
@@ -185,7 +274,8 @@ public static partial class BrowserExports
     }
 
     private static async Task<string> StartStoredImage(string imageJsonUrl, int rows, int cols, bool android,
-        bool angleWebGpuProbe = false, bool hardwareDisplay = false, AndroidDeviceConfig? config = null)
+        bool angleWebGpuProbe = false, bool hardwareDisplay = false, AndroidDeviceConfig? config = null,
+        int volumeToken = 0, long volumeQuota = 0)
     {
         if (string.IsNullOrWhiteSpace(imageJsonUrl))
             return Json(false, error: "imageJsonUrl is required");
@@ -206,15 +296,18 @@ public static partial class BrowserExports
         var context = new PodishContext(new PodishContextOptions
         {
             WorkDir = workDir,
-            LogLevel = "warn"
+            LogLevel = android && Environment.GetEnvironmentVariable("PODISH_FUSE_PROFILE") == "1" ? "info" : "warn"
         });
 
         context.SetLogObserver(EmitManagedLog);
 
         var touchscreen = android ? new VirtualConsoleInput() : null;
+        var dataVolume = volumeToken != 0 ? new BrowserOpfsVolume(volumeToken) : null;
         try
         {
             var device = android ? config ?? AndroidDeviceConfig.Default : null;
+            var dataMount = dataVolume == null ? null : new ContainerFileSystemMount("/data", "browser-data",
+                runtime => dataVolume.Open(runtime.DeviceNumbers, runtime.MemoryContext, volumeQuota));
             var spec = device is not null
                 ? device.CreateBrowserSpec(imageJsonUrl, (ushort)rows, (ushort)cols, (runtime, scheduler, uts, ownerPid) =>
                 {
@@ -225,7 +318,7 @@ public static partial class BrowserExports
                         BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay);
                     if (hardwareDisplay)
                         BrowserAngleGles.Register(runtime);
-                }, hardwareDisplay)
+                }, hardwareDisplay, dataMount)
                 : new PodishRunSpec
                 {
                     Name = "browser-layer-shell",
@@ -236,14 +329,17 @@ public static partial class BrowserExports
                     Tty = true,
                     TerminalRows = (ushort)rows,
                     TerminalCols = (ushort)cols,
-                    NetworkMode = NetworkMode.Host
+                    NetworkMode = NetworkMode.Host,
+                    TmpfsMounts = volumeToken == 0 ? [] : ["/tmp", "/run"],
+                    FileSystemMounts = dataMount == null ? [] : [dataMount]
                 };
             var session = await context.StartWithRootFileSystemAsync(spec,
-                BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl),
+                BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl, readOnlyRoot: volumeToken != 0,
+                    androidBootStorage: android && volumeToken != 0),
                 "browserwasm",
                 imageJsonUrl);
 
-            var state = new BrowserSessionState(context, session);
+            var state = new BrowserSessionState(context, session, dataVolume);
             state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventInputBytes, payload =>
             {
                 if (payload.IsEmpty)
@@ -293,7 +389,8 @@ public static partial class BrowserExports
         }
         catch (Exception ex)
         {
-            context.Dispose();
+            try { context.Dispose(); }
+            finally { dataVolume?.Dispose(); }
             return Json(false, error: ex.ToString());
         }
     }
@@ -362,7 +459,8 @@ public static partial class BrowserExports
         }
         finally
         {
-            session.Context.Dispose();
+            try { session.Context.Dispose(); }
+            finally { session.DataVolume?.Dispose(); }
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
@@ -555,12 +653,14 @@ public static partial class BrowserExports
         return sb.ToString();
     }
 
-    private sealed class BrowserSessionState(PodishContext context, PodishContainerSession session)
+    private sealed class BrowserSessionState(PodishContext context, PodishContainerSession session,
+        BrowserOpfsVolume? dataVolume = null)
     {
         private readonly Lock _outputLock = new();
         private readonly Queue<(int EventType, byte[] Payload)> _pendingOutputPackets = [];
 
         public PodishContext Context { get; } = context;
+        public BrowserOpfsVolume? DataVolume { get; } = dataVolume;
         public PodishContainerSession Session { get; } = session;
         public BrowserEventDispatcher Dispatcher { get; } = new();
         public int? ExitCode { get; private set; }
@@ -632,6 +732,11 @@ public static partial class BrowserExports
             {
                 ExitCode = -1;
                 EmitExitPacket(-1);
+            }
+            finally
+            {
+                // Also releases the OPFS lease if kernel startup failed before mounting /data.
+                DataVolume?.Dispose();
             }
         }
 

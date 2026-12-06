@@ -11,13 +11,16 @@ public sealed class AndroidDeviceConfig
     private static readonly JsonElement Contract = LoadContract();
     private static JsonElement Policy => Contract.GetProperty("browser");
 
-    private AndroidDeviceConfig(string name, string imagePath, int memoryMiB, string orientation, int fps)
+    private AndroidDeviceConfig(string name, string imagePath, int memoryMiB, string orientation, int fps, string? dataVolumeId, long dataQuotaBytes, string externalStorage)
     {
         Name = name;
         ImagePath = imagePath;
         MemoryMiB = memoryMiB;
         Orientation = orientation;
         Fps = fps;
+        DataVolumeId = dataVolumeId;
+        DataQuotaBytes = dataQuotaBytes;
+        ExternalStorage = externalStorage;
     }
 
     public string Name { get; }
@@ -25,6 +28,9 @@ public sealed class AndroidDeviceConfig
     public int MemoryMiB { get; }
     public string Orientation { get; }
     public int Fps { get; }
+    public string? DataVolumeId { get; }
+    public long DataQuotaBytes { get; }
+    public string ExternalStorage { get; }
     public int Width => Policy.GetProperty("orientations").GetProperty(Orientation).GetProperty("width").GetInt32();
     public int Height => Policy.GetProperty("orientations").GetProperty(Orientation).GetProperty("height").GetInt32();
     public int Dpi => Policy.GetProperty("dpi").GetInt32();
@@ -39,12 +45,14 @@ public sealed class AndroidDeviceConfig
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object)
             throw new ArgumentException("Device configuration must be a JSON object.");
-        var allowed = Contract.GetProperty("defaults").EnumerateObject()
-            .Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+        var required = Contract.GetProperty("defaults").EnumerateObject()
+            .Select(p => p.Name).ToArray();
+        var allowed = required.Concat(Contract.GetProperty("optional").EnumerateObject()
+            .Select(p => p.Name)).ToHashSet(StringComparer.Ordinal);
         foreach (var property in root.EnumerateObject())
             if (!allowed.Remove(property.Name))
                 throw new ArgumentException($"Unknown or duplicate device field: {property.Name}");
-        if (allowed.Count != 0)
+        if (required.Any(allowed.Contains))
             throw new ArgumentException("Missing required device fields.");
         if (root.GetProperty("version").GetInt32() != Contract.GetProperty("version").GetInt32())
             throw new ArgumentException("Unsupported Android device configuration version.");
@@ -64,7 +72,17 @@ public sealed class AndroidDeviceConfig
         var fps = root.GetProperty("fps").GetInt32();
         if (!Policy.GetProperty("fps").EnumerateArray().Any(x => x.GetInt32() == fps))
             throw new ArgumentException("Unsupported requested frame rate.");
-        return new AndroidDeviceConfig(name, path, memory, orientation, fps);
+        var id = root.TryGetProperty("dataVolumeId", out var idValue) ? idValue.GetString() : null;
+        if (id != null && (id.Length is < 1 or > 80 || !id.All(IsPathCharacter)))
+            throw new ArgumentException("Invalid data volume ID.");
+        var quota = root.TryGetProperty("dataQuotaBytes", out var quotaValue) ? quotaValue.GetInt64() : 0;
+        if (quota < 0 || quota > 9007199254740991L || (quota != 0 && id == null))
+            throw new ArgumentException("A data quota requires a persistent data volume ID and a nonnegative safe integer.");
+        var external = root.TryGetProperty("externalStorage", out var externalValue)
+            ? externalValue.GetString() : "guest";
+        if (external is not ("guest" or "bind" or "fuse"))
+            throw new ArgumentException("Unsupported external storage mode.");
+        return new AndroidDeviceConfig(name, path, memory, orientation, fps, id, quota, external);
     }
 
     // The browser's trimmed CoreCLR build need not carry the regex engine
@@ -102,6 +120,7 @@ public sealed class AndroidDeviceConfig
         if (browser) args.Add("androidboot.podish_wasm=1");
         args.AddRange(["androidboot.use_memfd=1", "androidboot.redroid_gpu_mode=guest", "androidboot.podish_wayland=1"]);
         if (browser) args.Add($"androidboot.podish_webgpu={(hardwareDisplay ? 1 : 0)}");
+        if (ExternalStorage != "guest") args.Add($"androidboot.podish_external_storage={ExternalStorage}");
         args.AddRange([
             $"androidboot.redroid_width={Width}", $"androidboot.redroid_height={Height}",
             $"androidboot.redroid_dpi={Dpi}", $"androidboot.redroid_fps={Fps}"
@@ -110,7 +129,8 @@ public sealed class AndroidDeviceConfig
     }
 
     internal PodishRunSpec CreateBrowserSpec(string imageUrl, ushort rows, ushort cols,
-        Action<KernelRuntime, KernelScheduler, UTSNamespace?, int> configureDaemons, bool hardwareDisplay = false)
+        Action<KernelRuntime, KernelScheduler, UTSNamespace?, int> configureDaemons, bool hardwareDisplay = false,
+        ContainerFileSystemMount? dataMount = null)
     {
         return new PodishRunSpec
         {
@@ -120,6 +140,7 @@ public sealed class AndroidDeviceConfig
             Exe = "/init",
             ExeArgs = BootArguments(browser: true, hardwareDisplay),
             AndroidBinder = true,
+            FileSystemMounts = dataMount == null ? [] : [dataMount],
             MemoryQuotaBytes = MemoryMiB * 1024L * 1024L,
             AArch64VirtualCpuCount = Policy.GetProperty("vcpus").GetInt32(),
             CpuOptions = Policy.GetProperty("cpuOptions").EnumerateArray().Select(x => x.GetString()!).ToArray(),
@@ -136,18 +157,30 @@ public sealed class AndroidDeviceConfig
     }
 
     /// <summary>Structured arguments to the existing native CLI run handler. Never a host shell string.</summary>
-    public string[] NativeSoftwareRunArguments(string image)
+    public string[] NativeSoftwareRunArguments(string image, string? dataVolume = null, long? quotaBytes = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(image);
         if (image.StartsWith('-') || image.Any(char.IsControl))
             throw new ArgumentException("Specify a trusted native image reference or prepared OCI store directory.");
+        if (dataVolume == null && (DataVolumeId != null || quotaBytes.HasValue))
+            throw new ArgumentException("Specify --data-volume HOST_DIRECTORY:/data for a persistent native device.");
+        if (dataVolume != null && (!dataVolume.EndsWith(":/data", StringComparison.Ordinal) ||
+                                   !Path.IsPathFullyQualified(dataVolume[..^6])))
+            throw new ArgumentException("Android data volume must be an absolute HOST_DIRECTORY:/data.");
+        var quota = quotaBytes ?? DataQuotaBytes;
+        if (quota < 0) throw new ArgumentException("Data quota must be nonnegative.");
         List<string> args = [
             "run", "--rm", "--android-binder", "--network", "private", "--platform", "linux/arm64",
-            "--fs-backend", "overlay-tmpfs", "--wayland-server",
+            "--fs-backend", dataVolume == null ? "overlay-tmpfs" : "layerfs", "--wayland-server",
             "--wayland-desktop-size", FormattableString.Invariant($"{Width}x{Height}"),
             "--memory", MemoryMiB.ToString(CultureInfo.InvariantCulture) + "M",
             "--vcpus", Policy.GetProperty("vcpus").GetInt32().ToString(CultureInfo.InvariantCulture)
         ];
+        if (dataVolume != null)
+        {
+            args.AddRange(["--data-volume", dataVolume, "--data-volume-format", "silkfs"]);
+            if (quota > 0) args.AddRange(["--data-quota-bytes", quota.ToString(CultureInfo.InvariantCulture)]);
+        }
         foreach (var option in Policy.GetProperty("cpuOptions").EnumerateArray())
             args.AddRange(["--cpu-opt", option.GetString()!]);
         args.AddRange([image, "/init", .. BootArguments(browser: false, hardwareDisplay: false)]);

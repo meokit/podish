@@ -698,9 +698,10 @@ public partial class FiberTask
         var count = 0;
         try
         {
-            // The backing layer is immutable and reads by inode and offset.
-            // No guest pointer or VMA attachment is retained during the wait.
-            count = await fault.Read.Inode.ReadToHostAsync(this, null, bytes, fault.Read.Offset);
+            // The helper retains the backing open description where required,
+            // using managed memory only while the guest task is suspended.
+            count = await fault.Memory.ReadFilePageDataAsync(this, fault.Address, fault.Access,
+                fault.Read, bytes);
         }
         catch (Exception ex)
         {

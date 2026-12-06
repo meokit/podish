@@ -147,6 +147,11 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
             created = new Dentry(childName, new ProcMountsFileInode(_sb, null, false), root, _sb);
         else if (name.SequenceEqual("mountinfo"u8))
             created = new Dentry(childName, new ProcMountsFileInode(_sb, null, true), root, _sb);
+        else if (name.SequenceEqual("filesystems"u8))
+            created = CreateFile(root, childName, 0x124, _ =>
+                string.Concat(FileSystemRegistry.GetAll().Select(fs => fs.Name).Append("fuse")
+                    .Distinct(StringComparer.Ordinal).OrderBy(name => name, StringComparer.Ordinal)
+                    .Select(name => $"nodev\t{name}\n")));
         else if (name.SequenceEqual("cpuinfo"u8))
             created = CreateFile(root, childName, 0x124,
                 ctx => ProcFsManager.GenerateCpuInfo(ctx.Task?.CPU.IsAArch64 == true,
@@ -207,6 +212,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
 
         entries.Add(new DirectoryEntry { Name = FsName.FromString("mounts"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("mountinfo"), Ino = 0, Type = InodeType.File });
+        entries.Add(new DirectoryEntry { Name = FsName.FromString("filesystems"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("cpuinfo"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("meminfo"), Ino = 0, Type = InodeType.File });
         entries.Add(new DirectoryEntry { Name = FsName.FromString("version"), Ino = 0, Type = InodeType.File });
@@ -243,6 +249,7 @@ file sealed class ProcRootInode : Inode, IContextualDirectoryInode
             new DirectoryEntry { Name = FsName.FromString(".."), Ino = Ino, Type = InodeType.Directory },
             new DirectoryEntry { Name = FsName.FromString("mounts"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("mountinfo"), Ino = 0, Type = InodeType.File },
+            new DirectoryEntry { Name = FsName.FromString("filesystems"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("cpuinfo"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("meminfo"), Ino = 0, Type = InodeType.File },
             new DirectoryEntry { Name = FsName.FromString("version"), Ino = 0, Type = InodeType.File },
