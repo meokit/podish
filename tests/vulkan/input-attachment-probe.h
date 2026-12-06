@@ -3,7 +3,9 @@
 #include "shaders/input-attachment-spirv.h"
 static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
                                   VkCommandPool pool, VkBuffer readback, VkDeviceMemory readbackMemory,
-                                  VkMemoryPropertyFlags readbackFlags, bool rp2) {
+                                  VkMemoryPropertyFlags readbackFlags, bool rp2, unsigned count) {
+    unsigned map[4] = {count == 4 ? 2 : 0, 0, 3, 1};
+    unsigned bindings[4] = {3, 7, 1, 5};
     LOAD(vkGetPhysicalDeviceProperties);
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetPhysicalDeviceImageFormatProperties);
@@ -58,7 +60,8 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
     CHECK(!rp2 || (create2 && begin2 && next2 && end2));
     VkPhysicalDeviceProperties pp;
     vkGetPhysicalDeviceProperties(physical, &pp);
-    CHECK(pp.limits.maxPerStageDescriptorInputAttachments >= 1 && pp.limits.maxDescriptorSetInputAttachments >= 1);
+    CHECK(pp.limits.maxPerStageDescriptorInputAttachments >= count &&
+          pp.limits.maxDescriptorSetInputAttachments >= count);
     VkImageFormatProperties fp;
     CHECK(vkGetPhysicalDeviceImageFormatProperties(
               physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -66,19 +69,20 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
     CHECK(fp.sampleCounts == VK_SAMPLE_COUNT_1_BIT && fp.maxArrayLayers == 1);
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(physical, &mp);
-    VkImage images[2];
-    VkDeviceMemory memories[2];
-    VkImageView views[2], altView = VK_NULL_HANDLE;
-    for (unsigned i = 0; i < 2; ++i) {
-        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                                .imageType = VK_IMAGE_TYPE_2D,
-                                .format = VK_FORMAT_R8G8B8A8_UNORM,
-                                .extent = {32, 32, 1},
-                                .mipLevels = 1,
-                                .arrayLayers = 1,
-                                .samples = VK_SAMPLE_COUNT_1_BIT,
-                                .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                         (i ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)};
+    VkImage images[5];
+    VkDeviceMemory memories[5];
+    VkImageView views[5], altView = VK_NULL_HANDLE;
+    for (unsigned i = 0; i <= count; ++i) {
+        VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {32, 32, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     (i == count ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)};
         CHECK(vkCreateImage(device, &ci, NULL, &images[i]) == VK_SUCCESS);
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(device, images[i], &req);
@@ -98,12 +102,12 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         CHECK(vkCreateImageView(device, &vi, NULL, &views[i]) == VK_SUCCESS);
 #ifdef PODISH_VK_DIRECT_PROMOTED
-        if (!i)
+        if (i == map[0])
             CHECK(vkCreateImageView(device, &vi, NULL, &altView) == VK_SUCCESS);
 #endif
     }
-    VkAttachmentDescription att[2];
-    for (unsigned i = 0; i < 2; ++i)
+    VkAttachmentDescription att[5];
+    for (unsigned i = 0; i <= count; ++i)
         att[i] = (VkAttachmentDescription){.format = VK_FORMAT_R8G8B8A8_UNORM,
                                            .samples = VK_SAMPLE_COUNT_1_BIT,
                                            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -112,9 +116,11 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
                                            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                                            .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkAttachmentReference color[2] = {{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
-                                      {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
-    VkAttachmentReference input = {0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkAttachmentReference color[5], input[4];
+    for (unsigned i = 0; i <= count; ++i)
+        color[i] = (VkAttachmentReference){i, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    for (unsigned i = 0; i < count; ++i)
+        input[i] = (VkAttachmentReference){map[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkSubpassDependency dep = {0,
                                1,
                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -125,15 +131,15 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
     VkRenderPass pass;
     if (!rp2) {
         VkSubpassDescription sub[2] = {{.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                        .colorAttachmentCount = 1,
+                                        .colorAttachmentCount = count,
                                         .pColorAttachments = &color[0]},
                                        {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                        .inputAttachmentCount = 1,
-                                        .pInputAttachments = &input,
+                                        .inputAttachmentCount = count,
+                                        .pInputAttachments = input,
                                         .colorAttachmentCount = 1,
-                                        .pColorAttachments = &color[1]}};
+                                        .pColorAttachments = &color[count]}};
         VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-                                     .attachmentCount = 2,
+                                     .attachmentCount = count + 1,
                                      .pAttachments = att,
                                      .subpassCount = 2,
                                      .pSubpasses = sub,
@@ -144,19 +150,26 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
         dep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         CHECK(vkCreateRenderPass(device, &ci, NULL, &bad) != VK_SUCCESS && !bad);
         dep.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
-        input.attachment = 1;
+        input[0].attachment = count;
         CHECK(vkCreateRenderPass(device, &ci, NULL, &bad) != VK_SUCCESS && !bad);
-        input.attachment = 0;
+        input[0].attachment = map[0];
+        if (count == 4) {
+            input[1].attachment = map[0];
+            CHECK(vkCreateRenderPass(device, &ci, NULL, &bad) != VK_SUCCESS && !bad);
+            input[1].attachment = map[1];
+        }
 #endif
         CHECK(vkCreateRenderPass(device, &ci, NULL, &pass) == VK_SUCCESS);
     } else {
-        VkAttachmentDescription2 at2[2];
-        VkAttachmentReference2 cr2[2], ir2 = {.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
-                                              .attachment = 0,
-                                              .layout = input.layout,
+        VkAttachmentDescription2 at2[5];
+        VkAttachmentReference2 cr2[5], ir2[4];
+        for (unsigned i = 0; i < count; ++i)
+            ir2[i] = (VkAttachmentReference2){.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+                                              .attachment = map[i],
+                                              .layout = input[i].layout,
                                               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
         VkSubpassDescription2 sub2[2];
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i <= count; ++i) {
             at2[i] = (VkAttachmentDescription2){.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
                                                 .format = att[i].format,
                                                 .samples = att[i].samples,
@@ -170,13 +183,14 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
                                               .attachment = i,
                                               .layout = color[i].layout,
                                               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+        }
+        for (unsigned i = 0; i < 2; ++i)
             sub2[i] = (VkSubpassDescription2){.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
                                               .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                              .inputAttachmentCount = i,
-                                              .pInputAttachments = i ? &ir2 : NULL,
-                                              .colorAttachmentCount = 1,
-                                              .pColorAttachments = &cr2[i]};
-        }
+                                              .inputAttachmentCount = i ? count : 0,
+                                              .pInputAttachments = i ? ir2 : NULL,
+                                              .colorAttachmentCount = i ? 1 : count,
+                                              .pColorAttachments = &cr2[i ? count : 0]};
         VkSubpassDependency2 d2 = {.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
                                    .srcSubpass = 0,
                                    .dstSubpass = 1,
@@ -186,7 +200,7 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
                                    .dstAccessMask = dep.dstAccessMask,
                                    .dependencyFlags = dep.dependencyFlags};
         VkRenderPassCreateInfo2 ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
-                                      .attachmentCount = 2,
+                                      .attachmentCount = count + 1,
                                       .pAttachments = at2,
                                       .subpassCount = 2,
                                       .pSubpasses = sub2,
@@ -197,31 +211,38 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
         d2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         CHECK(create2(device, &ci, NULL, &bad) != VK_SUCCESS && !bad);
         d2.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
-        ir2.attachment = 1;
+        ir2[0].attachment = count;
         CHECK(create2(device, &ci, NULL, &bad) != VK_SUCCESS && !bad);
-        ir2.attachment = 0;
-        ir2.aspectMask = 0;
+        ir2[0].attachment = map[0];
+        if (count == 4) {
+            ir2[1].attachment = map[0];
+            CHECK(create2(device, &ci, NULL, &bad) != VK_SUCCESS && !bad);
+            ir2[1].attachment = map[1];
+        }
+        ir2[0].aspectMask = 0;
         CHECK(create2(device, &ci, NULL, &bad) != VK_SUCCESS && !bad);
-        ir2.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ir2[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 #endif
         CHECK(create2(device, &ci, NULL, &pass) == VK_SUCCESS);
     }
     VkFramebufferCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
                                    .renderPass = pass,
-                                   .attachmentCount = 2,
+                                   .attachmentCount = count + 1,
                                    .pAttachments = views,
                                    .width = 32,
                                    .height = 32,
                                    .layers = 1};
     VkFramebuffer frame;
     CHECK(vkCreateFramebuffer(device, &fci, NULL, &frame) == VK_SUCCESS);
-    VkDescriptorSetLayoutBinding binding = {3, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
-                                            NULL};
+    VkDescriptorSetLayoutBinding binding[4];
+    for (unsigned i = 0; i < count; ++i)
+        binding[i] = (VkDescriptorSetLayoutBinding){bindings[i], VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1,
+                                                    VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
     VkDescriptorSetLayoutCreateInfo dl = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding};
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = count, .pBindings = binding};
     VkDescriptorSetLayout setLayout;
     CHECK(vkCreateDescriptorSetLayout(device, &dl, NULL, &setLayout) == VK_SUCCESS);
-    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1};
+    VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, count};
     VkDescriptorPoolCreateInfo dpi = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size};
     VkDescriptorPool dp;
@@ -232,13 +253,17 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
                                        .pSetLayouts = &setLayout};
     VkDescriptorSet set;
     CHECK(vkAllocateDescriptorSets(device, &dai, &set) == VK_SUCCESS);
-    VkDescriptorImageInfo imageInfo = {VK_NULL_HANDLE, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                  .dstSet = set,
-                                  .dstBinding = 3,
-                                  .descriptorCount = 1,
-                                  .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
-                                  .pImageInfo = &imageInfo};
+    VkDescriptorImageInfo imageInfo[4];
+    VkWriteDescriptorSet write[4];
+    for (unsigned i = 0; i < count; ++i) {
+        imageInfo[i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, views[map[i]], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        write[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                          .dstSet = set,
+                                          .dstBinding = bindings[i],
+                                          .descriptorCount = 1,
+                                          .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+                                          .pImageInfo = &imageInfo[i]};
+    }
     VkPipelineLayout layouts[2];
     for (unsigned i = 0; i < 2; ++i) {
         VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -260,9 +285,10 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
                                                   .lineWidth = 1};
     VkPipelineMultisampleStateCreateInfo msi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                                                 .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 15};
+    VkPipelineColorBlendAttachmentState cba[4] = {
+        {.colorWriteMask = 15}, {.colorWriteMask = 15}, {.colorWriteMask = 15}, {.colorWriteMask = 15}};
     VkPipelineColorBlendStateCreateInfo cbi = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba};
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = cba};
     VkPipelineShaderStageCreateInfo stages[2] = {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                   .stage = VK_SHADER_STAGE_VERTEX_BIT,
                                                   .pName = "main"},
@@ -288,6 +314,11 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
         CHECK(vkCreateShaderModule(device, &sm, NULL, &stages[0].module) == VK_SUCCESS);
         sm.pCode = i ? input_attachment_frag : triangle_frag;
         sm.codeSize = i ? sizeof(input_attachment_frag) : sizeof(triangle_frag);
+        if (count == 4) {
+            sm.pCode = i ? gbuffer_composite_frag : gbuffer_outputs_frag;
+            sm.codeSize = i ? sizeof(gbuffer_composite_frag) : sizeof(gbuffer_outputs_frag);
+        }
+        cbi.attachmentCount = i ? 1 : count;
 #ifdef PODISH_VK_DIRECT_PROMOTED
         if (i) {
             VkShaderModuleCreateInfo unsupported = sm;
@@ -312,19 +343,25 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
         for (unsigned j = 0; j < 2; ++j)
             vkDestroyShaderModule(device, stages[j].module, NULL);
     }
-    VkClearValue clear[2] = {{{.float32 = {0, 0, 1, 1}}}, {{.float32 = {1, 0, 1, 1}}}};
+    VkClearValue clear[5] = {{{.float32 = {0, 0, 1, 1}}}, {{.float32 = {1, 0, 1, 1}}}};
+    if (count == 4) {
+        for (unsigned i = 0; i < count; ++i)
+            for (unsigned c = 0; c < 4; ++c)
+                clear[i].color.float32[c] = (5 + 11 * i + 10 * c) / 255.0f;
+        clear[count] = (VkClearValue){.color.float32 = {1, 0, 1, 1}};
+    }
     VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                                  .renderPass = pass,
                                  .framebuffer = frame,
                                  .renderArea = {.extent = {32, 32}},
-                                 .clearValueCount = 2,
+                                 .clearValueCount = count + 1,
                                  .pClearValues = clear};
     VkSubpassBeginInfo sb = {.sType = VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, .contents = VK_SUBPASS_CONTENTS_INLINE};
     VkSubpassEndInfo se = {.sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
     for (unsigned attempt = 0; attempt < (altView ? 2u : 1u); ++attempt) {
         bool bad = altView && attempt == 0;
-        imageInfo.imageView = bad ? altView : views[0];
-        vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+        imageInfo[0].imageView = bad ? altView : views[map[0]];
+        vkUpdateDescriptorSets(device, count, write, 0, NULL);
         VkCommandBufferAllocateInfo ai = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
         VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -366,13 +403,13 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
                                         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                        .image = images[1],
+                                        .image = images[count],
                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                              NULL, 0, NULL, 1, &barrier);
         VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                     .imageExtent = {32, 32, 1}};
-        vkCmdCopyImageToBuffer(cmd, images[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+        vkCmdCopyImageToBuffer(cmd, images[count], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
         VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                               .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                               .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
@@ -394,7 +431,8 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
             for (unsigned x = 0; x < 32; ++x) {
                 float px = x + .5f, py = y + .5f;
                 bool inside = py >= 4 && py < 28 && px >= 4 + (py - 4) * .5f && px < 28 - (py - 4) * .5f;
-                uint32_t expected = inside ? 0xff00ff00u : 0xff0000ffu;
+                uint32_t expected =
+                    count == 4 ? (inside ? 0x80f02090u : 0x2e3a0f1bu) : (inside ? 0xff00ff00u : 0xff0000ffu);
                 CHECK(pixels[y * 32 + x] == expected);
                 if (inside)
                     ++green;
@@ -415,12 +453,16 @@ static int input_attachment_probe(void* loader, VkPhysicalDevice physical, VkDev
     vkDestroyRenderPass(device, pass, NULL);
     if (altView)
         vkDestroyImageView(device, altView, NULL);
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i <= count; ++i) {
         vkDestroyImageView(device, views[i], NULL);
         vkDestroyImage(device, images[i], NULL);
         vkFreeMemory(device, memories[i], NULL);
     }
-    line(rp2 ? "PASS: RenderPass2 native subpassInput, per-pixel 288 green / 736 red"
-             : "PASS: RenderPass native subpassInput, per-pixel 288 green / 736 red");
+    if (count == 4)
+        line(rp2 ? "PASS: RenderPass2 native four-input G-buffer, permuted attachment/index/binding, 288+736 pixels"
+                 : "PASS: RenderPass native four-input G-buffer, permuted attachment/index/binding, 288+736 pixels");
+    else
+        line(rp2 ? "PASS: RenderPass2 native subpassInput, per-pixel 288 green / 736 red"
+                 : "PASS: RenderPass native subpassInput, per-pixel 288 green / 736 red");
     return 0;
 }

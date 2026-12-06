@@ -76,7 +76,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             dc != sc - 1 && !(sc == 1 && dc == 1) || cc > DirectVulkanCapabilityPolicy.MultiviewMinimumViews) return InitializationFailed;
         Span<byte> attachment = stackalloc byte[(int)ac * 56], canonical = stackalloc byte[(int)ac * 36],
             subpass = stackalloc byte[(int)sc * 88], colorReferences = stackalloc byte[(int)sc * (int)DirectVulkanPhysicalProfile.ColorAttachmentCap * 32],
-            inputReference = stackalloc byte[32], depthReference = stackalloc byte[32], resolveReference = stackalloc byte[32], resolve = stackalloc byte[32], dependency = stackalloc byte[48];
+            inputReference = stackalloc byte[(int)DirectVulkanPhysicalProfile.InputAttachmentCap * 32], depthReference = stackalloc byte[32], resolveReference = stackalloc byte[32], resolve = stackalloc byte[32], dependency = stackalloc byte[48];
         Span<uint> masks = stackalloc uint[(int)sc], correlations = stackalloc uint[(int)cc];
         Span<int> offsets = stackalloc int[(int)dc];
         for (int i = 0; i < ac; i++)
@@ -91,19 +91,21 @@ internal sealed unsafe partial class DirectVulkanDevice
         uint colorCount = U32(subpass, 40);
         bool inputPass = sc == 2 && U32(subpass, 88 + 28) != 0;
         bool hasDepth = false, hasResolve = false;
-        if (inputPass ? ac != 2 || colorCount != 1 || cc != 0 :
+        if (inputPass ? colorCount == 0 || colorCount > DirectVulkanPhysicalProfile.InputAttachmentCap || ac != colorCount + 1 || cc != 0 :
             !AttachmentShape(d, ac, colorCount, sc, true, out hasDepth, out hasResolve)) return InitializationFailed;
+        uint[] inputMap = inputPass ? new uint[colorCount] : [];
         for (int i = 0; i < sc; i++)
         {
             var sub = subpass.Slice(i * 88, 88);
+            uint subColors = inputPass && i == 1 ? 1u : colorCount;
             if (U32(sub, 0) != 1000109002 || (U64(sub, 8) != 0) != hasResolve ||
-                U32(sub, 16) != 0 || U32(sub, 20) != 0 || U32(sub, 28) != (inputPass && i == 1 ? 1u : 0u) || U32(sub, 40) != colorCount ||
+                U32(sub, 16) != 0 || U32(sub, 20) != 0 || U32(sub, 28) != (inputPass && i == 1 ? colorCount : 0u) || U32(sub, 40) != subColors ||
                 U64(sub, 56) != 0 || (U64(sub, 64) != 0) != hasDepth || U32(sub, 72) != 0)
                 return InitializationFailed;
             masks[i] = U32(sub, 24);
-            for (uint color = 0; color < colorCount; color++)
+            for (uint color = 0; color < subColors; color++)
                 if (!ReadAttachmentReference2(task, GuestOffset(U64(sub, 48), color * 32u),
-                    colorReferences.Slice((i * (int)colorCount + (int)color) * 32, 32), inputPass ? (uint)i : color, ColorLayout, 1))
+                    colorReferences.Slice((i * (int)colorCount + (int)color) * 32, 32), inputPass && i == 1 ? colorCount : color, ColorLayout, 1))
                     return InitializationFailed;
             // Depth layout is read from the canonical attachment and then
             // verified by the shared semantic validator below.
@@ -113,10 +115,23 @@ internal sealed unsafe partial class DirectVulkanDevice
                 !d.DepthResolveCapability.Supports(U32(resolve, 16), U32(resolve, 20)) ||
                 !ReadAttachmentReference2(task, U64(resolve, 24), resolveReference, colorCount + 1, DepthLayout, 6)))
                 return InitializationFailed;
-            if (inputPass && (masks[i] != 0 || i == 1 &&
-                (!ReadAttachmentReference2(task, U64(sub, 32), inputReference, 0, ShaderReadLayout, 1) || U32(inputReference, 24) != 1))) return InitializationFailed;
-            InitHeader(sub, 1000109002); Put32(sub, 24, masks[i]); Put32(sub, 40, colorCount);
-            if (inputPass && i == 1) Put32(sub, 28, 1);
+            if (inputPass)
+            {
+                if (masks[i] != 0) return InitializationFailed;
+                if (i == 1)
+                    for (int index = 0; index < colorCount; index++)
+                    {
+                        var input = inputReference.Slice(index * 32, 32);
+                        if (!ReadPromotedInput(task, GuestOffset(U64(sub, 32), (ulong)index * 32),
+                            DirectVulkanStruct.AttachmentReference2, input)) return InitializationFailed;
+                        uint source = U32(input, 16);
+                        if (source >= colorCount || U32(input, 20) != ShaderReadLayout || U32(input, 24) != 1 ||
+                            inputMap.AsSpan(0, index).Contains(source)) return InitializationFailed;
+                        inputMap[index] = source;
+                    }
+            }
+            InitHeader(sub, 1000109002); Put32(sub, 24, masks[i]); Put32(sub, 40, subColors);
+            if (inputPass && i == 1) Put32(sub, 28, colorCount);
         }
         if (dc != 0)
         {
@@ -146,7 +161,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             return CreateGraphicsObject(s, d, task, output, GraphicsKind.RenderPass, d.CreateRenderPass2, ptr,
                 subpassCount: sc, samples: metadata.Samples, hasDepth: metadata.HasDepth,
                 depthAttachmentLayout: metadata.DepthLayout, viewMask: viewMask, hasDepthResolve: hasResolve,
-                colors: metadata.Colors, colorCount: inputPass ? 2u : colorCount, inputAttachmentPass: inputPass);
+                colors: metadata.Colors, colorCount: inputPass ? ac : colorCount, inputAttachmentMap: inputMap);
         }
     }
 

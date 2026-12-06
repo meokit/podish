@@ -1065,7 +1065,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         case 24: return MultiCompute && _nonWritableImages.Add(w[1]);
                         case 25: return MultiCompute && _nonReadableImages.Add(w[1]);
                         case 34: return _descriptorSets.TryAdd(w[1], w[3]); // DescriptorSet
-                        case 43: return w.Length == 4 && w[3] == 0 && _inputAttachmentIndices.TryAdd(w[1], w[3]);
+                        case 43: return w.Length == 4 && w[3] < DirectVulkanPhysicalProfile.InputAttachmentCap && _inputAttachmentIndices.TryAdd(w[1], w[3]);
                         case 13: return _interpolation.TryAdd(w[1], Interpolation.NoPerspective);
                         case 14: return _interpolation.TryAdd(w[1], Interpolation.Flat);
                         case 0: case 18: case 42: return true; // precision/invariant/no contraction
@@ -1374,8 +1374,9 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                     if (storageImage ? ++storageResources > storageCap : (opaqueResources += opaqueCount) > opaqueCap) return null;
                     if (_inputAttachmentTypes.Contains(opaqueType))
                     {
-                        if (_model != Fragment || opaqueCount != 1 || inputAttachments.Count != 0 ||
-                            !_inputAttachmentIndices.TryGetValue(id, out uint index) || index != 0 ||
+                        if (_model != Fragment || opaqueCount != 1 || inputAttachments.Count >= DirectVulkanPhysicalProfile.InputAttachmentCap ||
+                            !_inputAttachmentIndices.TryGetValue(id, out uint index) ||
+                            inputAttachments.Any(prior => prior.Index == index) ||
                             !_inputAttachmentReads.Contains(id)) return null;
                         inputAttachments.Add(new(address, index));
                     }

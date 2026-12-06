@@ -654,8 +654,12 @@ static int stock_gpu(void* loader, VkPhysicalDevice physical, VkDevice device, u
     CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], 10, 32) == 0);
     for (unsigned mode = 11; mode < 71 + 2 * sizeof(compressedFixtures) / sizeof(compressedFixtures[0]); ++mode)
         CHECK(stock_draw(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], mode, 32) == 0);
-    CHECK(input_attachment_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], false) == 0);
-    CHECK(input_attachment_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], true) == 0);
+    CHECK(input_attachment_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], false, 1) ==
+          0);
+    CHECK(input_attachment_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], true, 1) == 0);
+    CHECK(input_attachment_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], false, 4) ==
+          0);
+    CHECK(input_attachment_probe(loader, physical, device, queue, pool, buffers[1], memory[1], flags[1], true, 4) == 0);
     for (unsigned mode = 0; mode < 3; ++mode)
         CHECK(mrt_probe(loader, physical, device, queue, pool, 2, mode, false, 1, false, VK_FORMAT_R8G8B8A8_UNORM) ==
               0);

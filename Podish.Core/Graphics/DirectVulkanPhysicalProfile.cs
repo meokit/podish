@@ -9,7 +9,7 @@ internal sealed class DirectVulkanPhysicalProfile
     internal const uint ImageSideCap = 2048, CubeSideCap = 512, ArrayLayerCap = 256, AllocationCountCap = 2048,
         PushBytesCap = 128, DescriptorSlotsCap = 1024, DescriptorSetsCap = 4, ColorAttachmentCap = 8;
     internal const uint VertexAttributeCap = 16, VertexBindingCap = 16, VertexStrideCap = 2048, VertexOffsetCap = 2047;
-    internal const uint UniformDescriptorCap = 72;
+    internal const uint UniformDescriptorCap = 72, InputAttachmentCap = 4;
     internal const uint VaryingLocationCap = 16, VaryingComponentCap = 64;
     internal const uint VertexElementsCap = 1024, IndexElementsCap = 3072;
     internal const ulong AllocationBytesCap = 32UL * 1024 * 1024, BufferBytesCap = 16UL * 1024 * 1024;
@@ -70,9 +70,9 @@ internal sealed class DirectVulkanPhysicalProfile
         Clamp(376, Math.Min(48u, pipelineSlots)); Clamp(412, Math.Min(96u, pipelineSlots));
         Clamp(372, Math.Min(1025u, pipelineSlots)); uint storageTotal = Clamp(404, Math.Min(1025u, pipelineSlots));
         Clamp(380, Math.Min(2u, pipelineSlots)); Clamp(416, Math.Min(2u, pipelineSlots));
-        uint inputCap = U32(properties, 688) >= 2 && U32(properties, 500) >= 2 &&
-            U32(properties, 508) >= 2 && ArrayLayers != 0 ? Math.Min(1u, pipelineSlots) : 0;
-        Clamp(384, inputCap); Clamp(420, inputCap); // reviewed two-color framebuffer, one input
+        uint inputCap = Math.Min(InputAttachmentCap, Math.Min(pipelineSlots,
+            Math.Min(U32(properties, 688), Math.Min(U32(properties, 500), U32(properties, 508)))));
+        Clamp(384, inputCap); Clamp(420, inputCap); // N color outputs -> N input attachments, then one independent output
         Clamp(388, Math.Min(1025u, pipelineSlots + ColorAttachmentCap));
         DynamicUniforms = Clamp(400, Math.Min(8, Math.Min(DescriptorSlots, uniformTotal)));
         DynamicStorages = Clamp(408, Math.Min(4, Math.Min(DescriptorSlots, storageTotal)));

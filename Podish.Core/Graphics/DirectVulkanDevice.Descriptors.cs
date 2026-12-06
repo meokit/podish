@@ -688,15 +688,17 @@ internal sealed unsafe partial class DirectVulkanDevice
         if (c.ActiveSubpass != 1 || c.Level != 0 ||
             !GetGraphics(d, c.ActiveFramebuffer, GraphicsKind.Framebuffer, out var frame) ||
             !GetGraphics(d, frame.ParentA, GraphicsKind.RenderPass, out var pass) || !pass.InputAttachmentPass ||
-            c.ActiveColorCount != 2 || c.ActiveColors[0].Uses.Length != 1) return false;
+            c.ActiveColorCount != pass.InputAttachmentMap.Length + 1) return false;
         foreach (var input in pipeline.InputAttachments)
         {
-            if (input.Index != 0 ||
+            if (input.Index >= pass.InputAttachmentMap.Length) return false;
+            uint source = pass.InputAttachmentMap[input.Index];
+            if (c.ActiveColors[source].Uses.Length != 1 ||
                 !TryBoundDescriptor(d, c, pipeline, false, input.Address, 1, 10, 16, out var reference) ||
-                reference.A != frame.ColorViews[0] || !InputAttachmentView(d, reference.A, out var view, out var image))
+                reference.A != frame.ColorViews[source] || !InputAttachmentView(d, reference.A, out var view, out var image))
                 return false;
             var use = UseImage(d, c, image, view.ParentA, ShaderReadLayout, image.Subresource(0, 0));
-            if (use == null || !use.Defined || !ReferenceEquals(use, c.ActiveColors[0].Uses[0])) return false;
+            if (use == null || !use.Defined || !ReferenceEquals(use, c.ActiveColors[source].Uses[0])) return false;
             UseGraphics(c, reference.A);
         }
         return true;

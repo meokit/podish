@@ -96,10 +96,9 @@ public sealed class DirectVulkanDescriptorBudgetTests
     [Fact]
     public void InputAttachmentHasIndependentFragmentAndAggregateLimit()
     {
-        var profile = Profile(stageResources: 4);
+        var profile = Profile(stageResources: 5);
         var budget = new DirectVulkanDescriptorBudget(profile);
-        Assert.True(budget.Add(10, 1, 16));
-        Assert.True(budget.Add(6, 2, 16));
+        Assert.True(budget.Add(10, 4, 16));
         Assert.True(budget.FragmentColorsFit(1));
         Assert.False(budget.FragmentColorsFit(2));
         Assert.False(budget.Add(10, 1, 16));

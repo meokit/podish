@@ -2056,8 +2056,8 @@ permutation. All 1024 pixels match an independent geometric oracle
 unsupported index, wrong subpass and another view of the same image
 are rejected in the direct fixture. Multisample/depth or layered
 inputs, input arrays, feedback, arbitrary attachment graphs and
-dynamic-rendering local read remain unsupported (minimum 4 input
-attachments still a blocker).
+dynamic-rendering local read remain unsupported. The scalar limit
+has since been superseded by the four-input G-buffer domain below.
 
 ### Compute sampled image
 
@@ -2111,3 +2111,27 @@ matrix/LP64 ABI/38 compressed format audits pass. Original
 token draw/compute/transfer/synchronization and stock three-frame
 PGR1 presentation regressions pass with actual retirement/reacquire.
 No core version, byte budget or PGR1 ABI changes.
+
+
+### Four-input native G-buffer
+
+The color-input topology now supports N independent scalar descriptors,
+N=1..4, with N RGBA8 single-sample first-subpass outputs and one
+independent second-subpass output. The second subpass's input-reference
+array is an explicit permutation of the first N attachments, not a
+descriptor-binding-order assumption. Both RenderPass spellings retain the
+native input index -> framebuffer attachment map; pipeline reflection and
+command recording resolve each input to its exact typed framebuffer view,
+with separate defined/layout cells. The same native by-region dependency
+is required. Limits are intersected with native input, color and fragment
+capacities and existing descriptor budgets (numeric input minimum 4 on
+KosmicKrisp). No depth, multisampled, layered, arbitrary input graph,
+descriptor arrays, feedback-loop or dynamic local-read support is claimed.
+
+The real Bionic direct-token probe renders four distinct first-subpass
+outputs then composites four different channels with permuted indices,
+attachment references and descriptor binding numbers. RenderPass and
+RenderPass2 each check all 1024 output pixels (288 geometry and 736
+background); duplicate/output references, wrong dependency, index 4 and
+nonidentical views are rejected. Scalar regression also passes. No core
+version, allocation budget or shared backing ABI change.

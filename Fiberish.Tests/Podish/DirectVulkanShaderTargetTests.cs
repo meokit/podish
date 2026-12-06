@@ -591,17 +591,24 @@ public sealed class DirectVulkanShaderTargetTests
                 continue;
             }
             Assert.Equal(0, rc);
-            if (fixture.EndsWith("_vert")) Assert.Empty(shader!.InputAttachments!);
+            if (fixture.EndsWith("_vert") || fixture == "gbuffer_outputs_frag") Assert.Empty(shader!.InputAttachments!);
             else
             {
                 Assert.Equal(16u, shader!.Stage);
-                Assert.Equal(new DirectVulkanShaderValidator.InputAttachmentRequirement(new(0, 3, 0), 0), Assert.Single(shader.InputAttachments!));
+                if (fixture == "gbuffer_composite_frag")
+                {
+                    var expected = new uint[] {3, 7, 1, 5};
+                    Assert.Equal(4, shader.InputAttachments!.Length);
+                    foreach (var i in Enumerable.Range(0, 4))
+                        Assert.Contains(new DirectVulkanShaderValidator.InputAttachmentRequirement(new(0, expected[i], 0), (uint)i), shader.InputAttachments);
+                }
+                else Assert.Equal(new DirectVulkanShaderValidator.InputAttachmentRequirement(new(0, 3, 0), 0), Assert.Single(shader.InputAttachments!));
                 Assert.Empty(shader.Samples);
                 Assert.Empty(shader.StorageImages!);
             }
             ++accepted;
         }
-        Assert.Equal(2, accepted);
+        Assert.Equal(4, accepted);
     }
 
     [Fact]
