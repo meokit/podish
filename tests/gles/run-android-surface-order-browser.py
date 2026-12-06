@@ -177,6 +177,11 @@ def instrument(root,cfg):
         source=source.replace(
             "                    return image;\n                }",
             "                    void sampleProbeColor(args[0]);\n                    return image;\n                }")
+    if cfg.get("canvas_clear_control"):
+        source=source.replace(
+            "const points = [[16,160],[16,159],[167,192],[167,127],[368,192],[368,127]];",
+            "const points = [[16,160],[16,159],[167,192],[167,127],[368,192],[368,127],"
+            "[27,224],[27,95],[513,224],[513,95]];")
     path.write_text(source)
     cfg["test_layer_trace_sha256"]=digest(path)
 
@@ -185,6 +190,7 @@ def instrument(root,cfg):
 # system textures, and no orientation claim based on one candidate pixel.
 LAYER_POINTS=[[16,160],[16,159],[167,192],[167,127],[368,192],[368,127]]
 LAYER_TAG=[19,43,79,255]
+CANVAS_CLEAR_POINTS=LAYER_POINTS+[[27,224],[27,95],[513,224],[513,95]]
 
 
 def parse_layer_samples(console):
@@ -196,7 +202,7 @@ def parse_layer_samples(console):
             points,rgba=map(json.loads,match.groups()[2:])
         except json.JSONDecodeError:
             continue
-        if points!=LAYER_POINTS or not isinstance(rgba,list) or len(rgba)!=len(points):
+        if points not in (LAYER_POINTS,CANVAS_CLEAR_POINTS) or not isinstance(rgba,list) or len(rgba)!=len(points):
             continue
         if not all(isinstance(p,list) and len(p)==4 and all(type(v)==int and 0<=v<=255 for v in p)
                    for p in rgba):
@@ -213,7 +219,9 @@ def main():
         p.add_argument("--"+name,type=lambda s:Path(s).expanduser().resolve(),required=True)
     p.add_argument("--sample-layer-colors",action="store_true",
                    help="Separate synthetic GPU color diagnostic; not a benchmark")
+    p.add_argument("--canvas-clear-control",action="store_true",help="Add separate public Canvas CLEAR/SRC draws")
     a=p.parse_args()
+    if a.canvas_clear_control and not a.sample_layer_colors: p.error("--canvas-clear-control requires --sample-layer-colors")
     if a.out.is_relative_to(HERE.parents[1]): p.error("Use an external artifact directory")
     a.out.mkdir(parents=True)
     a.apk=build_probe(a.out,a.sdk,PKG,ACT,HERE/"AndroidSurfaceOrderProbe.java","surface-order.apk",landscape=True)
@@ -239,9 +247,12 @@ def main():
                 break
     cfg={"backend":"browser-angle","apk_sha256":digest(a.apk),"diagnostic_only":True}
     cfg["sample_layer_colors"]=a.sample_layer_colors
+    cfg["canvas_clear_control"]=a.canvas_clear_control
     guest=GUEST if not a.sample_layer_colors else GUEST.replace(
         '-n "$PACKAGE/.AndroidSurfaceOrderProbe"',
         '-n "$PACKAGE/.AndroidSurfaceOrderProbe" --ez tag_background true')
+    if a.canvas_clear_control:
+        guest=guest.replace("--ez tag_background true","--ez tag_background true --ez canvas_clear true")
     log,_=browser(a,{"id":"surface-order"},a.out,cfg,guest,probe_prepare=instrument,probe_hook=hook)
     markers=log.splitlines();app_logs=lifecycle.stage_app_logs(markers)
     app=lifecycle.combine_app_logs(app_logs,"")
@@ -274,7 +285,8 @@ def main():
         write_json(a.out/"layer-color-samples.json",samples)
         result["layer_color_samples"]={"count":len(samples),"tagged_parent_candidates":
             sum(s["tagged_parent_candidate"] for s in samples),"path":"layer-color-samples.json",
-            "geometry_matches_points":view=={"below":(81,128,173,129),"above":(278,127,181,131)}}
+            "geometry_matches_points":view=={"below":(81,128,173,129),"above":(278,127,181,131)},
+            "canvas_clear_root":re.findall(r"CANVAS_CLEAR hw=(\w+) root=(\d+,\d+) size=(\d+,\d+)",app)}
     write_json(a.out/"config.json",cfg);write_json(a.out/"summary.json",result);print(result)
     return 0 if result["status"]=="PASS" else 1
 

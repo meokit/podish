@@ -1205,3 +1205,21 @@ process exit 0; `shared-image-blend-clear.png` is the canvas capture.
 The usual basic draw-based PorterDuff CLEAR operation therefore
 works in this component too. The full Activity HWUI hole failure
 cannot yet be attributed to generic GLES zero-factor blending.
+
+A separate optional `--canvas-clear-control` (requires
+`--sample-layer-colors`) adds two ordinary public Canvas draws away
+from either SurfaceView: a left CLEAR rectangle and a right
+transparent SRC rectangle. The actual `browser-surface-order-canvas-clear/`
+confirmed `CANVAS_CLEAR hw=true root=0,54 size=540,230`; both target
+coordinates are interior points of their corresponding rectangles.
+Of 23 GPU sample sets, 20 matched the synthetic background tag.
+Settled source candidates 33/37/38 have opaque tag at the CLEAR
+coordinate (27,224), transparent RGBA(0,0,0,0) at SRC coordinate
+(513,224), and opaque tag at both reversed-Y controls. The normal
+default-layer hole is also opaque, while the on-top view and actual
+Button input still work. This isolates a CLEAR-specific HWUI
+rendering difference within the same actual surface, not a general
+loss of alpha, and does not change any game or substitute SRC as a
+workaround. Raw capture and parsed evidence are in console.log,
+layer-color-samples.json and summary.json; overall remains
+BLOCKED_OR_FAILED.

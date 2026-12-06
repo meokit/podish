@@ -3,6 +3,9 @@ package org.podish.tests.surfaceorder;
 
 import android.app.Activity;
 import android.graphics.Color;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.BlendMode;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
@@ -23,7 +26,24 @@ public final class AndroidSurfaceOrderProbe extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        LinearLayout root=new LinearLayout(this);
+        final boolean canvasClear=getIntent().getBooleanExtra("canvas_clear",false);
+        LinearLayout root=new LinearLayout(this){
+            @Override protected void dispatchDraw(Canvas canvas) {
+                super.dispatchDraw(canvas);
+                if(!canvasClear)return;
+                Paint clear=new Paint();
+                clear.setBlendMode(BlendMode.CLEAR);
+                // Two explicit ordinary Canvas draws, away from the two
+                // test SurfaceViews; do not punch a hole for either view.
+                canvas.drawRect(12,150,42,190,clear);
+                clear.setBlendMode(BlendMode.SRC);
+                clear.setColor(Color.TRANSPARENT);
+                canvas.drawRect(498,150,528,190,clear);
+                int[] xy=new int[2];getLocationOnScreen(xy);
+                note("CANVAS_CLEAR hw="+canvas.isHardwareAccelerated()+" root="+xy[0]+","+xy[1]+
+                        " size="+getWidth()+","+getHeight());
+            }
+        };
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
         root.setBackgroundColor(getIntent().getBooleanExtra("tag_background",false) ?
