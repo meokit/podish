@@ -84,8 +84,10 @@ Scope limits to address before large production devices:
   mmap+quota under concurrent writers, power-loss stress, and a complete
   POSIX differential suite) remain unqualified. Guest permissions remain
   implemented by the common VFS rather than OPFS.
-- This is not a guest export UI, Android APK importer, FUSE implementation,
-  shared host directory, snapshot service, or browser tarfs image cache.
+- At the component stage this was not an export UI, Android APK importer,
+  FUSE implementation, shared host directory, snapshot service, or cache.
+  The integrated Linux prototype adds stopped-volume tar export/upload and
+  an independent Browser image cache; see [integrated verification](storage-alpine-integration.md).
   Browser origin eviction and user clearing site data can still delete
   the backing file.
 
