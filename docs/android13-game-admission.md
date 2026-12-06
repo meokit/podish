@@ -653,3 +653,17 @@ regressions. An earlier broad run with an AArch64-only native binary was
 invalid for i386 instruction tests and aborted; it is not used as successful
 evidence. Raw test logs are `statfs-tests-mixed.log`,
 `statfs-vfs-syscalls-mixed.log`, and `statfs-core-mixed.log`.
+
+### Godot TPS GLES actual admission
+
+The pinned 466 MiB official demo local export was installed with the actual
+disk-backed overlay and unchanged PackageInstaller check in
+`tps-native-angle-real-capacity/`. Its framework/install/launch and focused,
+resumed, drawn activity gates succeeded; guest logs identify Godot 4.3
+Compatibility, OpenGL ES 3.0 ANGLE Metal and `PODISH_GAME_RENDERER rd=false`.
+No app fatal or host runtime failure was reported in the bounded 30-second
+observation. Independent QA of the saved actual 1080×704 native host-window
+capture shows a uniform grey content area, no scene or controls; the guest
+screencap file was invalid (zero bytes). `qa-agent-review.json` records the
+actual capture hash and NO_GAME_FRAME. This is admission only, not gameplay,
+input, or performance PASS.
