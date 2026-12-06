@@ -87,6 +87,8 @@ internal sealed unsafe class HostGlLibrary
     private readonly delegate* unmanaged[Cdecl]<int> _finishNativeContext;
     private readonly delegate* unmanaged[Cdecl]<nint, ulong, nint> _importZinkRead;
     private readonly delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint, uint, int> _copyZinkRead;
+    private readonly delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint, uint, int> _submitZinkRead;
+    internal bool SupportsAsyncRead => IsZink ? _submitZinkRead != null && _waitLinear != null : SupportsAsyncFence;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, uint, nint, int*, nint> _createImage;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, uint> _destroyImage;
     private readonly delegate* unmanaged[Cdecl]<uint, nint, void> _bindImage;
@@ -345,6 +347,8 @@ internal sealed unsafe class HostGlLibrary
                         _importZinkRead = (delegate* unmanaged[Cdecl]<nint, ulong, nint>)read;
                     if (NativeLibrary.TryGetExport(native, prefix + "copy_linear_to_texture", out var refresh))
                         _copyZinkRead = (delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint, uint, int>)refresh;
+                    if (NativeLibrary.TryGetExport(native, prefix + "submit_linear_to_texture", out var submitRead))
+                        _submitZinkRead = (delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint, uint, int>)submitRead;
                     if (NativeLibrary.TryGetExport(native, prefix + "finish_read_linear", out var finish))
                         _finishNativeContext = (delegate* unmanaged[Cdecl]<int>)finish;
                 }
@@ -437,6 +441,9 @@ internal sealed unsafe class HostGlLibrary
 
     internal bool DestroyLinearImage(nint image) => _destroyImage(Display, image) != 0;
     internal void BindLinearImage(nint image) => _bindImage(0x0de1, image);
+    internal bool SubmitLinearRead(nint native, uint texture, LinearPrimeScanoutBuffer buffer) =>
+        _submitZinkRead(native, texture, buffer.Width, buffer.Height, buffer.Pitch, buffer.PrimeFormat) == 0;
+
     internal bool RefreshLinearImage(nint native, uint texture, LinearPrimeScanoutBuffer buffer) =>
         _copyZinkRead(native, texture, buffer.Width, buffer.Height, buffer.Pitch, buffer.PrimeFormat) == 0;
     internal bool RetireLinearReadBatch() => _finishNativeContext() == 0;

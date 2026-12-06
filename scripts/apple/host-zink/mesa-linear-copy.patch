@@ -7,7 +7,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +#endif
     pipe_resource_reference(&ctx->dummy_vertex_buffer, NULL);
     pipe_resource_reference(&ctx->dummy_xfb_buffer, NULL);
-@@ -5801,3 +5801,492 @@
+@@ -5801,3 +5804,485 @@
     if (emitted)
        VKCTX(CmdEndDebugUtilsLabelEXT)(cmdbuf);
  }
@@ -435,9 +435,8 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   return 0;
 +}
 +
-+/* Reader: use the existing optimal GL texture and ordered Zink batch.
-+ * The host only calls this with a live reader epoch; completion is proven
-+ * before returning zero, allowing the backing producer to proceed. */
++/* Reader: submit the copy to the existing optimal texture and ordered
++ * Zink batch. The host retains its reader epoch until wait_linear_import. */
 +int
 +podish_zink_copy_linear_to_texture_pipe(struct pipe_context *pipe, struct pipe_resource *resource,
 +                                  void *opaque, uint32_t width, uint32_t height,
@@ -490,14 +489,8 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   imported->pending = true;
 +   VKCTX(CmdCopyBufferToImage)(command, imported->buffer, dst->obj->image, dst->layout, 1, &copy);
 +   ctx->no_reorder = no_reorder;
-+   struct pipe_fence_handle *fence = NULL;
-+   pipe->flush(pipe, &fence, 0);
-+   bool completed = fence && pipe->screen->fence_finish(pipe->screen, pipe, fence, UINT64_MAX);
-+   pipe->screen->fence_reference(pipe->screen, &fence, NULL);
-+   if (!completed)
-+      completed = podish_zink_wait_linear(screen);
-+   imported->pending = !completed;
-+   return completed && !screen->device_lost ? 0 : -6;
++   pipe->flush(pipe, &imported->pending_fence, 0);
++   return imported->pending_fence ? 0 : -1;
 +}
 +#endif
 diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
@@ -515,7 +508,7 @@ diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zi
 diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 --- a/src/mesa/main/texobj.c
 +++ b/src/mesa/main/texobj.c
-@@ -2502,3 +2502,134 @@
+@@ -2502,3 +2502,135 @@
     return object ? object->pt : NULL;
  }
  #endif
@@ -528,7 +521,7 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +                                      uint32_t, uint32_t, uint32_t, uint32_t);
 +void *podish_mesa_import_read_linear(void *pointer, uint64_t size);
 +int podish_mesa_copy_linear_to_texture(void *opaque, uint32_t texture, uint32_t width,
-+                                      uint32_t height, uint32_t pitch, uint32_t format);
++                                      uint32_t height, uint32_t pitch, uint32_t format, bool async);
 +int podish_zink_submit_linear(struct pipe_context *, struct pipe_resource *, void *,
 +                            uint32_t, uint32_t, uint32_t, uint32_t *, bool);
 +int podish_zink_wait_linear_import(void *opaque);
@@ -572,7 +565,7 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +
 +int
 +podish_mesa_copy_linear_to_texture(void *opaque, uint32_t texture, uint32_t width,
-+                                   uint32_t height, uint32_t pitch, uint32_t format)
++                                   uint32_t height, uint32_t pitch, uint32_t format, bool async)
 +{
 +   GET_CURRENT_CONTEXT(ctx);
 +   struct gl_texture_object *object = ctx && texture ? _mesa_lookup_texture(ctx, texture) : NULL;
@@ -582,7 +575,8 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +   struct pipe_context *pipe = st_context(ctx)->pipe;
 +   if (!st_finalize_texture(ctx, pipe, object, 0) || !object->pt)
 +      return -1;
-+   return podish_zink_copy_linear_to_texture_pipe(pipe, object->pt, opaque, width, height, pitch, format);
++   int result = podish_zink_copy_linear_to_texture_pipe(pipe, object->pt, opaque, width, height, pitch, format);
++   return result || async ? result : podish_zink_wait_linear_import(opaque);
 +}
 +
 +void *podish_mesa_capture_write_texture(uint32_t texture, uint32_t width, uint32_t height);

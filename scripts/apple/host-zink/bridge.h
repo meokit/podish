@@ -28,6 +28,9 @@ PODISH_ZINK_EXPORT void* podish_zink_import_read_linear(void* pointer, uint64_t 
 PODISH_ZINK_EXPORT int podish_zink_copy_linear_to_texture(void* opaque, uint32_t texture, uint32_t width,
                                                           uint32_t height, uint32_t pitch, uint32_t format);
 
+PODISH_ZINK_EXPORT int podish_zink_submit_linear_to_texture(void* opaque, uint32_t texture, uint32_t width,
+                                                            uint32_t height, uint32_t pitch, uint32_t format);
+
 PODISH_ZINK_EXPORT void* podish_zink_capture_write_texture(uint32_t texture, uint32_t width, uint32_t height);
 PODISH_ZINK_EXPORT void podish_zink_destroy_write_texture(void* source);
 PODISH_ZINK_EXPORT int podish_zink_copy_write_linear(void* import, void* source, uint32_t width, uint32_t height,

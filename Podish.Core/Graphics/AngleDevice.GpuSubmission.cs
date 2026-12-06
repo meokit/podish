@@ -19,7 +19,7 @@ internal sealed partial class AngleDevice
             : this(completion, () => library.WaitLinear(imported), publish, onSuccess, logger) { }
 
         internal NativePublication(GpuSubmissionCompletion completion, Func<int> wait,
-            bool publish, Action onSuccess, ILogger logger, Action? uncertain = null)
+            bool publish, Action onSuccess, ILogger logger, Action? uncertain = null, Action<int>? retire = null)
         {
             Completion = completion;
             completion.Advertise();
@@ -32,6 +32,8 @@ internal sealed partial class AngleDevice
                 bool success = publish && result == 0;
                 try
                 {
+                    // Release admitted readers before signaling their completion.
+                    retire?.Invoke(result);
                     completion.Complete(success, result is 0 or -2);
                     if (success) onSuccess();
                     else logger.LogError("Host GL asynchronous GPU publication failed ({Result})", result);

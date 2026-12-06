@@ -10,6 +10,7 @@ internal sealed class GuestMemory(FiberTask task)
 {
     internal const int MaxTransfer = 64 * 1024 * 1024;
     internal const int MaxString = 1024 * 1024;
+    internal KernelScheduler Scheduler => task.CommonKernel;
     internal bool Wide => task.CPU.IsAArch64;
     internal int PointerSize => Wide ? sizeof(ulong) : sizeof(uint);
 

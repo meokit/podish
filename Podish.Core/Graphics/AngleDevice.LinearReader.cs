@@ -20,16 +20,34 @@ internal sealed unsafe partial class AngleDevice
         internal LinearWriterState? Writer;
         internal nint Mapping, Native, Image;
         internal ulong Publication;
-        internal bool Uncertain;
+        internal volatile bool Uncertain;
+        private readonly List<NativePublication> _reads = [];
         private int _references = 1;
 
         internal void Retain() => _references++;
+        internal void TrackRead(NativePublication retirement)
+        {
+            _reads.RemoveAll(p => p.Ready && !p.Failed);
+            _reads.Add(retirement);
+        }
+
+        internal void RetireRead(SharedGpuEpochs.ConsumerLease reader, int result)
+        {
+            if (result is 0 or -2)
+            {
+                if (result != 0) Uncertain = true;
+                reader.Release();
+            }
+            else Quarantine(reader);
+        }
         internal bool Usable => !Uncertain && _references > 0;
 
         internal void Release()
         {
             if (--_references != 0) return;
             onReleased();
+            foreach (var read in _reads) read.Drain();
+            _reads.Clear();
             if (Uncertain) return;
             if (Writer != null && !Writer.Retire())
             {
@@ -422,6 +440,7 @@ internal sealed unsafe partial class AngleDevice
         var previousUnit = (uint)GetInteger(ActiveTexture);
         var previous = new List<(uint Unit, uint Texture)>();
         var readers = new Dictionary<LinearImage, SharedGpuEpochs.ConsumerLease>();
+        var admitted = new HashSet<LinearImage>();
         bool drawSubmitted = false;
         try
         {
@@ -453,7 +472,7 @@ internal sealed unsafe partial class AngleDevice
                     texture.Native = NewReadTexture(state.Group);
                     if (texture.Native == 0) return Flag(context, 0x0505);
                 }
-                if (texture.Image is { } image && !readers.ContainsKey(image))
+                if (texture.Image is { } image && admitted.Add(image))
                 {
                     if (image.Uncertain || image.Buffer.Epochs.SnapshotPublished() is not { } ticket ||
                         !image.Buffer.Epochs.TryRead(ticket, out var reader) || reader == null)
@@ -461,13 +480,25 @@ internal sealed unsafe partial class AngleDevice
                     readers.Add(image, reader);
                     if (_angle.IsZink && image.Publication != ticket)
                     {
-                        if (!_angle.RefreshLinearImage(image.Native, texture.Native, image.Buffer))
+                        bool async = _angle.SupportsAsyncRead;
+                        if (!(async ? _angle.SubmitLinearRead(image.Native, texture.Native, image.Buffer) :
+                            _angle.RefreshLinearImage(image.Native, texture.Native, image.Buffer)))
                         {
-                            // The native copy failure cannot prove actual
-                            // retirement. Conservatively quarantine.
                             image.Quarantine(reader);
                             readers.Remove(image);
                             return Flag(context, InvalidOperation);
+                        }
+                        if (async)
+                        {
+                            // A Zink sample uses the private optimal texture.
+                            // Only the copy, not subsequent samples, owns this read.
+                            var publication = new NativePublication(new GpuSubmissionCompletion(guest.Scheduler),
+                                () => _angle.WaitLinear(image.Native), true, () => { }, _logger,
+                                retire: result => image.RetireRead(reader, result));
+                            image.TrackRead(publication);
+                            TrackPublication(context, publication);
+                            readers.Remove(image);
+                            _logger.LogDebug("Host Zink submitted asynchronous shared GPU reader refresh");
                         }
                         image.Publication = ticket;
                         _logger.LogDebug("Host Zink refreshed shared GPU reader publication {Publication} {Width}x{Height}", ticket, image.Buffer.Width, image.Buffer.Height);
@@ -478,8 +509,8 @@ internal sealed unsafe partial class AngleDevice
                 BindTexture2D(texture.Native);
                 if (texture.SamplerDirty) { SetReadSampler(texture); texture.SamplerDirty = false; }
             }
-            // Zink has completed all backing reads (or reused an optimal
-            // copy); sampling that private storage needs no backing epoch.
+            // Zink backing reads belong to their submitted copies.
+            // Sampling the private texture needs no additional backing epoch.
             if (_angle.IsZink)
             {
                 foreach (var reader in readers.Values) reader.Release();
@@ -490,14 +521,33 @@ internal sealed unsafe partial class AngleDevice
         }
         finally
         {
-            // For the alias path keep every read until native GPU retirement.
-            // Initial conservative batch is a synchronous draw; never
-            // authorize producer reuse from guest glFlush alone.
-            if (drawSubmitted && readers.Count > 0 && !_angle.RetireLinearReadBatch())
+            // Submit at the draw boundary so another guest can reserve the
+            // backing even if this context goes idle without glFlush.
+            // All alias images sampled by this draw share one real fence.
+            if (drawSubmitted && readers.Count > 0)
             {
-                foreach (var (image, reader) in readers) image.Quarantine(reader);
-                readers.Clear();
-                Flag(context, InvalidOperation);
+                nint nativeFence = _angle.SupportsAsyncRead ? _angle.SubmitFence() : 0;
+                if (nativeFence != 0)
+                {
+                    var batch = readers.ToArray();
+                    var publication = new NativePublication(new GpuSubmissionCompletion(guest.Scheduler),
+                        () => _angle.WaitFence(nativeFence), true, () => { }, _logger,
+                        () => _angle.RetainUnretiredImport(nativeFence),
+                        result =>
+                        {
+                            foreach (var (image, reader) in batch) image.RetireRead(reader, result);
+                        });
+                    foreach (var (image, _) in batch) image.TrackRead(publication);
+                    TrackPublication(context, publication);
+                    readers.Clear();
+                    _logger.LogDebug("Host GL submitted asynchronous alias reader retirement");
+                }
+                else if (!_angle.RetireLinearReadBatch())
+                {
+                    foreach (var (image, reader) in readers) image.Quarantine(reader);
+                    readers.Clear();
+                    Flag(context, InvalidOperation);
+                }
             }
             foreach (var reader in readers.Values) reader.Release();
             foreach (var (unit, texture) in previous)
