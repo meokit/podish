@@ -82,6 +82,7 @@ egl_exports='["_main","_podish_angle_webgpu_draw","_podish_angle_webgpu_device",
 exports="$("${EMSDK_PYTHON:-python3}" -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]) + ["_" + n for n in json.loads(sys.argv[2])]))' "$egl_exports" "$gl_exports")"
 async_exports="$("${EMSDK_PYTHON:-python3}" -c 'import json,sys; print(json.dumps(["main","podish_angle_webgpu_draw","podish_angle_webgpu_device","podish_angle_webgpu_render_surface"] + json.loads(sys.argv[1])))' "$gl_exports")"
 em++ -O1 -sJSPI=1 -sMODULARIZE=1 -sINVOKE_RUN=0 -sENVIRONMENT=web,worker -sUSE_ZLIB=1 \
+    -sSTACK_SIZE=1MB -sALLOW_MEMORY_GROWTH=1 \
     "-sJSPI_EXPORTS=$async_exports" "-sEXPORTED_FUNCTIONS=$exports" \
     '-sEXPORTED_RUNTIME_METHODS=["HEAPU8","WebGPU","UTF8ToString"]' \
     host-probe.o @angle-objects.rsp "$emdawn_out/src/emdawnwebgpu/libemdawnwebgpu_c.a" \
