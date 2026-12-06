@@ -51,3 +51,14 @@ class FrameLifecycleParser(TestCase):
         later="FRAME phase=1 seq=1 ns=20\nLIFECYCLE PAUSED phase=1 ns=30\n"
         self.assertEqual(browser_module.combine_app_logs({"phase1":earlier,"final":"\n"},later),
                          earlier+"LIFECYCLE PAUSED phase=1 ns=30\n")
+
+    def test_browser_home_diagnostics_preserve_guest_lifecycle_gates(self):
+        script=browser_module.browser_guest()
+        self.assertIn('timeout 740 logcat -b main -v brief -s PodishFrameProbe:V &',script)
+        self.assertLess(script.index('APP_STREAM_BEGIN'),script.index('am start -W'))
+        self.assertLess(script.index('HOME_STATE_PRE_BEGIN'),script.index('focus || fail PRE_HOME_FOCUS'))
+        self.assertIn('timeout 8 input keyevent KEYCODE_HOME || fail HOME',script)
+        self.assertLess(script.index('HOME_COMMAND_RETURNED'),script.index('home_state after &'))
+        self.assertIn('wait_marker "LIFECYCLE PAUSED phase=2" && wait_marker "LIFECYCLE STOP phase=2" || fail PAUSE',script)
+        self.assertIn('wait_marker BACK_EXIT && wait_marker "LIFECYCLE DESTROY phase=3" || fail EXIT',script)
+        self.assertIn('dump_app final\nemit COMPLETE\nemit DONE',script)

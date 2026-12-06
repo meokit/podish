@@ -24,13 +24,25 @@ def browser_guest():
     script=script.replace("exec >> /podish-desktop/runner.log 2>&1","exec >/dev/kmsg 2>&1")
     script=script.replace('echo "FRAME_TRIAL $*"','echo "GAME_ADMISSION $*"')
     script=script.replace('fail() { emit "BLOCKED $*"; echo 1 > /podish-desktop/probe.exit; exit 1; }',
-                          'fail() { emit "BLOCKED $*"; dump_app final; emit DONE; exit 1; }')
+                          'fail() { emit "BLOCKED $*"; dump_app final; [ "$1" != PAUSE ] || home_state failed; emit DONE; exit 1; }')
     a=script.index("snapshot() {")
     b=script.index("\nemit PROBE_STARTED",a)
     script=script[:a]+'''dump_app() {
     emit "APP_LOG_BEGIN=$1"
     logs | while IFS= read -r line; do emit "APP $line"; done
     emit "APP_LOG_END=$1"
+}
+home_state() {
+    # Diagnostics only; no state change or gate decision. Report the
+    # dumpsys return code even if no matching state was returned.
+    state="$(timeout 4 dumpsys window windows)"
+    emit "HOME_STATE $1 window_rc=$?"
+    printf '%s\\n' "$state" | grep -E 'mCurrentFocus|mFocusedApp' |
+        head -8 | while IFS= read -r line; do emit "HOME_STATE $1 $line"; done
+    state="$(timeout 4 dumpsys activity activities)"
+    emit "HOME_STATE $1 activity_rc=$?"
+    printf '%s\\n' "$state" | grep -E 'topResumedActivity|mResumedActivity|mPausingActivity|Hist #.*(frameprobe|launcher3)' |
+        head -16 | while IFS= read -r line; do emit "HOME_STATE $1 $line"; done
 }
 snapshot() {
     stage="$1"
@@ -90,6 +102,24 @@ else
     emit TOUCH_GUEST_CONTROL_DELIVERED
 fi
 wait_marker "PHASE_READY phase=2 frames=1" || fail TOUCH_FRAME''')
+    # Retain actual tagged callbacks continuously, independently of finite
+    # logcat snapshots. The guest wait_marker/PAUSE/COMPLETE gates are unchanged.
+    launch='timeout 180 am start -W --user 0 -n "$ACTIVITY"'
+    script=script.replace(launch,'''emit APP_STREAM_BEGIN
+timeout 740 logcat -b main -v brief -s PodishFrameProbe:V &
+probe_logger_pid=$!
+trap 'kill "$probe_logger_pid" 2>/dev/null || :' EXIT
+'''+launch,1)
+    script=script.replace('focus || fail PRE_HOME_FOCUS\ntimeout 8 input keyevent KEYCODE_HOME || fail HOME',
+                          '''emit HOME_STATE_PRE_BEGIN
+focus || fail PRE_HOME_FOCUS
+emit HOME_STATE_PRE_END
+emit HOME_COMMAND_BEGIN
+timeout 8 input keyevent KEYCODE_HOME || fail HOME
+emit HOME_COMMAND_RETURNED
+home_state after &
+home_state_pid=$!''')
+    script=script.replace('|| fail PAUSE\nsleep 3','|| fail PAUSE\nwait "$home_state_pid"\nsleep 3')
     script=script.replace("logs > /podish-desktop/final-app.log\nemit COMPLETE\necho 0 > /podish-desktop/probe.exit",
                           "dump_app final\nemit COMPLETE\nemit DONE")
     return script
@@ -185,7 +215,8 @@ def main():
                     "host_elapsed_seconds":round(time.monotonic()-started,3)}
                 break
     cfg={"backend":"browser-angle","apk_sha256":digest(a.apk),"same_apk_as":str(a.native_probe_out),
-         "diagnostic_only":True}
+         "diagnostic_only":True,
+         "guest_lifecycle_observation":"continuous tagged app log and bounded HOME state diagnostics; guest lifecycle gates unchanged"}
     log,images=browser(a,{"id":"frame-lifecycle"},a.out,cfg,browser_guest(),
                        probe_prepare=instrument_display,probe_hook=hook,app_seconds=720)
     markers=log.splitlines()
@@ -193,6 +224,7 @@ def main():
     for stage,value in app_logs.items():
         (a.out/(stage+"-app.log")).write_text(value)
     actual_tagged="\n".join(m.group(1) for m in re.finditer(r"^I/PodishFrameProbe\(\s*\d+\): (.*)$",log,re.M))
+    (a.out/"live-app.log").write_text(actual_tagged+"\n")
     app=combine_app_logs(app_logs,actual_tagged)
     (a.out/"app-extracted.log").write_text(app)
     rows=evidence.decoded_frames(app)
