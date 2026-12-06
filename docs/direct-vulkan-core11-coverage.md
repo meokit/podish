@@ -214,8 +214,8 @@ Protected memory and YCbCr are optional; return explicit false and implement leg
 | limits.maxDescriptorSetSamplers | 96 | 1048576 | 96 | PASS | 96 actual combined static elements across vertex and fragment |
 | limits.maxPerStageDescriptorSampledImages | 16 | 1048576 | 48 | PASS | 48 combined static elements per graphics stage; 16 separate; scalar compute explicit LOD |
 | limits.maxDescriptorSetSampledImages | 96 | 1048576 | 96 | PASS | 96 actual combined static elements across vertex and fragment |
-| limits.maxPerStageDescriptorStorageImages | 4 | 1048576 | 2 | BLOCKER | two typed compute storage images |
-| limits.maxDescriptorSetStorageImages | 24 | 1048576 | 2 | BLOCKER | two typed compute storage images |
+| limits.maxPerStageDescriptorStorageImages | 4 | 1048576 | 4 | PASS | four independent typed compute storage images, two read/two write |
+| limits.maxDescriptorSetStorageImages | 24 | 1048576 | 4 | BLOCKER | four independent typed compute storage images, two read/two write |
 | limits.maxPerStageDescriptorInputAttachments | 4 | 1048576 | 4 | PASS | four independent native RGBA8 color inputs, RenderPass/RenderPass2 |
 | limits.maxDescriptorSetInputAttachments | 4 | 1048576 | 4 | PASS | four independent scalar input descriptors; wider format/graph domain pending |
 | limits.maxPerStageDescriptorStorageBuffers | 4 | 1048576 | 1025 | PASS | layout cap 1025; 4/25/56 actual native compute descriptors; bounded graphics read-only |
@@ -267,7 +267,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxPerStageDescriptorUniformBuffers | 1048576 | minimum 12, implemented cap 72 |
 | maxPerStageDescriptorStorageBuffers | 1048576 | minimum 4, implemented cap 1025 |
 | maxPerStageDescriptorSampledImages | 1048576 | minimum 16, implemented cap 48 |
-| maxPerStageDescriptorStorageImages | 1048576 | minimum 4, implemented cap 2 |
+| maxPerStageDescriptorStorageImages | 1048576 | minimum 4, implemented cap 4 |
 | maxPerStageDescriptorInputAttachments | 1048576 | minimum 4, implemented cap 4 |
 | maxPerStageResources | 4294967295 | minimum 128, implemented cap 1025 |
 | maxDescriptorSetSamplers | 1048576 | minimum 96, implemented cap 96 |
@@ -276,7 +276,7 @@ Every field in fixed-registry VkPhysicalDeviceLimits must have a disposition. Un
 | maxDescriptorSetStorageBuffers | 1048576 | minimum 24, implemented cap 1025 |
 | maxDescriptorSetStorageBuffersDynamic | 32 | minimum 4, implemented cap 4 |
 | maxDescriptorSetSampledImages | 1048576 | minimum 96, implemented cap 96 |
-| maxDescriptorSetStorageImages | 1048576 | minimum 24, implemented cap 2 |
+| maxDescriptorSetStorageImages | 1048576 | minimum 24, implemented cap 4 |
 | maxDescriptorSetInputAttachments | 1048576 | minimum 4, implemented cap 4 |
 | maxVertexInputAttributes | 32 | minimum 16, implemented cap 16 |
 | maxVertexInputBindings | 32 | minimum 16, implemented cap 16 |

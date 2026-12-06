@@ -2155,3 +2155,23 @@ subsequent fragment sampling checks the rendered pixels. Both legacy
 and synchronization2 image scopes pass, with ordinary combined sampler
 and scalar input-attachment paths retained. No capacity or version
 advertisement changes.
+
+### Four independent native compute storage images
+
+The per-stage and aggregate storage-image count is clamped to four
+and the actual host limits; the core per-stage numeric minimum
+is now reached on the verified host, but aggregate 24 is still a
+blocker. The existing typed descriptor/GENERAL-layout contract
+retains each independent source and output, prohibits duplicate
+parent image identities, and verifies that the single dispatch
+proves complete output initialization. This is still compute-only
+RGBA8 UNORM single-cell storage, not general storage image support.
+
+The stock probe dispatches 4x4 local size over 2x2 workgroups.
+Two distinct native source textures (quadrant upload and a different
+GPU clear) feed two native outputs with different channel mixes.
+It verifies 128 raw texels at disjoint buffer offsets, then samples
+the first output through the existing fragment draw. Output aliasing
+and partial initialization/oversized dispatch are rejected. Both
+legacy and sync2 pass on the real KosmicKrisp backend without
+changing the memory budget or expanding the shader-coordinate proof.

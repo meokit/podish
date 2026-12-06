@@ -69,7 +69,7 @@ internal sealed class DirectVulkanPhysicalProfile
         Clamp(364, Math.Min(48u, pipelineSlots)); Clamp(392, Math.Min(96u, pipelineSlots));
         Clamp(376, Math.Min(48u, pipelineSlots)); Clamp(412, Math.Min(96u, pipelineSlots));
         Clamp(372, Math.Min(1025u, pipelineSlots)); uint storageTotal = Clamp(404, Math.Min(1025u, pipelineSlots));
-        Clamp(380, Math.Min(2u, pipelineSlots)); Clamp(416, Math.Min(2u, pipelineSlots));
+        Clamp(380, Math.Min(4u, pipelineSlots)); Clamp(416, Math.Min(4u, pipelineSlots));
         uint inputCap = Math.Min(InputAttachmentCap, Math.Min(pipelineSlots,
             Math.Min(U32(properties, 688), Math.Min(U32(properties, 500), U32(properties, 508)))));
         Clamp(384, inputCap); Clamp(420, inputCap); // N color outputs -> N input attachments, then one independent output

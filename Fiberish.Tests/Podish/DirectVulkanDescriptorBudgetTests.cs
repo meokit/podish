@@ -94,6 +94,21 @@ public sealed class DirectVulkanDescriptorBudgetTests
     }
 
     [Fact]
+    public void StorageImagesRespectNativeStageAndAggregateCounts()
+    {
+        var profile = Profile();
+        var budget = new DirectVulkanDescriptorBudget(profile);
+        Assert.True(budget.Add(3, 4, 32));
+        Assert.False(budget.Add(3, 1, 32));
+        var native = profile.NativeProperties.ToArray();
+        BinaryPrimitives.WriteUInt32LittleEndian(native.AsSpan(380), 2);
+        Assert.True(DirectVulkanPhysicalProfile.TryCreate(native, profile.NativeMemoryProperties, 1024, 1UL << 30, out var lower));
+        budget = new(lower);
+        Assert.True(budget.Add(3, 2, 32));
+        Assert.False(budget.Add(3, 1, 32));
+    }
+
+    [Fact]
     public void InputAttachmentHasIndependentFragmentAndAggregateLimit()
     {
         var profile = Profile(stageResources: 5);

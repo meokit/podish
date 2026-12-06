@@ -136,10 +136,11 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int computeArraySeparate = viewportMode == vertexResourceBase + 26 || viewportMode == vertexResourceBase + 27;
     const int computeSample =
         viewportMode == vertexResourceBase + 20 || viewportMode == vertexResourceBase + 21 || computeArraySeparate;
-    const int storageSample =
-        viewportMode == vertexResourceBase + 10 || viewportMode == vertexResourceBase + 11 || computeSample;
+    const int fourStorage = viewportMode == vertexResourceBase + 28 || viewportMode == vertexResourceBase + 29;
+    const int storageSample = viewportMode == vertexResourceBase + 10 || viewportMode == vertexResourceBase + 11 ||
+                              computeSample || fourStorage;
     const int storageSync2 = viewportMode == vertexResourceBase + 11 || viewportMode == vertexResourceBase + 21 ||
-                             viewportMode == vertexResourceBase + 27;
+                             viewportMode == vertexResourceBase + 27 || viewportMode == vertexResourceBase + 29;
     const int wideVertex = viewportMode == vertexResourceBase + 12;
     const int wideStride = viewportMode == vertexResourceBase + 14;
     const int sparseVertex = viewportMode == vertexResourceBase + 13 || wideStride;
@@ -371,7 +372,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     }
     if (storageSample) {
         CHECK(storage_image_probe(loader, physical, device, queue, pool, readback, memory, flags, storageSync2,
-                                  computeSample, computeArraySeparate, texels, &texture, &textureMemory,
+                                  computeSample, computeArraySeparate, fourStorage, texels, &texture, &textureMemory,
                                   &textureView) == 0);
     }
     if (sampled && !storageSample) {
@@ -2821,6 +2822,10 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     else if (computeSample)
         line(storageSync2 ? "PASS: compute textureLod -> native storage image -> fragment sampling, sync2"
                           : "PASS: compute textureLod -> native storage image -> fragment sampling, legacy barrier");
+    else if (fourStorage)
+        line(storageSync2
+                 ? "PASS: four independent storage images, two native reads/two writes, 128 texels + fragment, sync2"
+                 : "PASS: four independent storage images, two native reads/two writes, 128 texels + fragment, legacy");
     else if (storageSample)
         line("PASS: compute-produced RGBA8 image sampled by native fragment shader, 288 foreground pixels");
     else if (vertexArraySeparate)

@@ -163,9 +163,14 @@ public sealed class DirectVulkanShaderTargetTests
             Assert.True(shader.ComputeDomain.Allows(2, 2, 1));
             Assert.False(shader.ComputeDomain.Allows(3, 2, 1));
             var images = shader.StorageImages!.OrderBy(i => i.Address.Binding).ToArray();
-            Assert.Equal(2, images.Length);
+            Assert.Equal(m.Groups[1].Value.Contains("four") ? 4 : 2, images.Length);
             Assert.Equal(new DirectVulkanShaderValidator.StorageImageRequirement(new(0, 0, 0), true, true, false), images[0]);
             Assert.Equal(new DirectVulkanShaderValidator.StorageImageRequirement(new(0, 1, 0), true, false, true), images[1]);
+            if (images.Length == 4)
+            {
+                Assert.Equal(new DirectVulkanShaderValidator.StorageImageRequirement(new(0, 2, 0), true, true, false), images[2]);
+                Assert.Equal(new DirectVulkanShaderValidator.StorageImageRequirement(new(0, 3, 0), true, false, true), images[3]);
+            }
         }
     }
 
