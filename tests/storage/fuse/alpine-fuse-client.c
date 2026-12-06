@@ -147,6 +147,17 @@ static void mapped_read(void) {
     CHECK(pwrite(fd, "mapping", 7, 4093) == 7);
     CHECK(fsync(fd) == 0 && close(fd) == 0);
     fd = open_file("mapped-read", O_RDONLY);
+    char* shared = mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(shared != MAP_FAILED && close(fd) == 0);
+    CHECK(!memcmp(shared + 4093, "mapping", 7));
+    // Same guest FUSE file is changed through normal daemon-mediated write.
+    // Clean mapped pages must refault, not return stale backing bytes.
+    fd = open_file("mapped-read", O_RDWR);
+    CHECK(pwrite(fd, "changed", 7, 4093) == 7);
+    CHECK(!memcmp(shared + 4093, "changed", 7));
+    CHECK(pwrite(fd, "mapping", 7, 4093) == 7 && close(fd) == 0);
+    CHECK(munmap(shared, 8192) == 0);
+    fd = open_file("mapped-read", O_RDONLY);
     char* mapping = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     CHECK(mapping != MAP_FAILED);
     // Force both cold mapped pages after the original guest FD is closed.
