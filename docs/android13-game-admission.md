@@ -763,3 +763,13 @@ ANGLE too. Status FAIL_APP_CRASH, no host crash, no confirmed game
 renderer in this Browser run. The actual final canvas is pale grey;
 no game frame or input was verified. This is an observed normal app
 failure, not a reproduction or investigation of any host runtime fault.
+
+Browser Godot Squash GLES (`browser-games-capacity/godot-squash/`)
+reached BOOT_READY (201 seconds) and actual install/start success.
+The game loaded the guest WebGPU GLES library but a guest-process
+fatal signal 11 (PID 1132, AudioTrack) was recorded before the renderer
+guard or drawn/focused/resumed activity. The final 540×320 canvas
+shows the Android launcher wallpaper and search widget. The explicit
+game renderer and gameplay gates are not established. Status
+FAIL_APP_CRASH; no host runtime failure was observed. No further fault
+reproduction or analysis was performed.
