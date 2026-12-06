@@ -1525,3 +1525,31 @@ default layer-order blocker. Existing actual shift, GLES2
 client-array/readback, GLES3 pack/fence, four Android GPU-only
 window frames and indexed clear mix-offset regressions all
 passed with the new module (`browser-clear-slot-fix/*.log/png`).
+
+### Independent normal deferred EBO binding fix
+
+The fixed dual-view run exposed one separate ordinary WebGPU
+"Index buffer was not set" validation message. In the pinned
+ANGLE `setupDraw`, the nonindexed draw path explicitly intends
+to preserve a deferred index-buffer dirty bit, but previously
+reset that bit and then reset all dirty bits. Patch
+`0018-preserve-deferred-index-binding.patch` resets handled bits
+first, then sets the deferred index-binding bit for the next
+indexed draw.
+
+The focused normal
+`tests/android/generated-gles-index-binding-probe.c` keeps the
+same EBO and ushort index type bound across a legitimate pass
+boundary; the next pass draws a green nonindexed quad followed
+by a pink indexed quad. On the actual prior 0017 module
+(`index-binding-before.log`) WebGPU rejects the missing EBO and
+both expected colors fail. On the actual 0018 module, both
+pixels are exact (37,173,91,255) and (220,56,144,255), GL error
+zero, process exit zero and actual canvas capture
+(`index-binding-after.log/png`). The independently linked
+module SHA256 is
+`26798850c38dac1bdb54f64fb81f832b275fc51e60a06f396cb84a2d71f47c64`.
+The five existing real Browser graphics regressions also pass
+(`browser-index-dirty-fix/*.log/png`). This is a separate
+functional state repair, not a change to the verified 0017
+SurfaceView root cause.
