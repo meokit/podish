@@ -3,6 +3,7 @@
 #include "generated-gles-static-loader.h"
 // clang-format off
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 // clang-format on
 #include <poll.h>
 #include <stdint.h>
@@ -86,6 +87,11 @@ int main(void) {
     LOAD(PFNGLGETPROGRAMIVPROC, GetProgramiv);
     LOAD(PFNGLUSEPROGRAMPROC, UseProgram);
     LOAD(PFNGLDRAWARRAYSPROC, DrawArrays);
+    LOAD(PFNGLGENTEXTURESPROC, GenTextures);
+    LOAD(PFNGLBINDTEXTUREPROC, BindTexture);
+    LOAD(PFNGLTEXPARAMETERIPROC, TexParameteri);
+    LOAD(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation);
+    LOAD(PFNGLUNIFORM1IPROC, Uniform1i);
     const GLchar* strings[2] = {
         "#version 300 es\nlayout(location=0) in vec2 p; layout(location=1) in vec4 c; out vec4 color; "
         "void main(){gl_Position=vec4(p,0.,1.);color=c;}",
@@ -147,9 +153,82 @@ int main(void) {
     CHECK(error == GL_NO_ERROR && !memcmp(left, transparent, 4) && !memcmp(right, transparent, 4) &&
           !memcmp(center, green, 4) && !memcmp(outside, tag, 4));
     CHECK(wait_fence(PG(21, surface)));
+    // A second batch changes the background, submits the actual writer
+    // fence without any writer readback, and is sampled only by a new
+    // independent GLES3 reader of the shared GPU image.
+    CHECK(PG(6, ctx, surface, surface) == 0);
+    const GLubyte tag2[4] = {48, 79, 113, 255};
+    gl_ClearColor(tag2[0] / 255.f, tag2[1] / 255.f, tag2[2] / 255.f, 1.f);
+    gl_Clear(GL_COLOR_BUFFER_BIT);
+    gl_Enable(GL_BLEND);
+    gl_BlendFuncSeparate(GL_ZERO, GL_ZERO, GL_ZERO, GL_ZERO);
+    gl_DrawArrays(GL_TRIANGLE_STRIP, 8, 4);
+    gl_Disable(GL_BLEND);
+    gl_DrawArrays(GL_TRIANGLE_STRIP, 12, 4);
+    gl_DrawArrays(GL_TRIANGLE_STRIP, 16, 4);
+    CHECK(gl_GetError() == GL_NO_ERROR && wait_fence(PG(21, surface)));
+
+    int reader = PG(2, 0, 0, 3, 0), dstfd = open("/dev/podish-angle-webgpu", O_RDWR);
+    uint32_t dstalloc[6] = {1, 1, 0, W, H, 1};
+    CHECK(reader > 0 && dstfd >= 0 && ioctl(dstfd, 0xc0185049ul, dstalloc) == 0);
+    int dst = PG(18, W, H);
+    CHECK(dst > 0 && PG(19, dst, dstfd) == 0 && PG(6, reader, dst, dst) == 0);
+    int image = PG(20, fd);
+    CHECK(image > 0);
+    GLuint texture;
+    gl_GenTextures(1, &texture);
+    gl_BindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+    gl_TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    gl_TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    gl_TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl_TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    CHECK(PG(16, GL_TEXTURE_EXTERNAL_OES, image) == 0);
+    const GLchar* sample_sources[2] = {
+        "#version 300 es\nlayout(location=0) in vec2 p; out vec2 uv;"
+        "void main(){uv=(p+1.)*.5;gl_Position=vec4(p,0.,1.);}",
+        "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\n"
+        "precision mediump float; in vec2 uv; uniform samplerExternalOES t; out vec4 pixel;"
+        "void main(){pixel=texture(t,uv);}"};
+    GLuint sample = gl_CreateProgram();
+    for (int i = 0; i < 2; ++i) {
+        GLuint shader = gl_CreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        gl_ShaderSource(shader, 1, &sample_sources[i], NULL);
+        gl_CompileShader(shader);
+        GLint ok = 0;
+        gl_GetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+        CHECK(ok);
+        gl_AttachShader(sample, shader);
+    }
+    gl_LinkProgram(sample);
+    gl_GetProgramiv(sample, GL_LINK_STATUS, &linked);
+    CHECK(linked);
+    gl_UseProgram(sample);
+    gl_Uniform1i(gl_GetUniformLocation(sample, "t"), 0);
+    const GLfloat triangle[] = {-1, -1, 3, -1, -1, 3};
+    GLuint reader_vertices;
+    gl_GenBuffers(1, &reader_vertices);
+    gl_BindBuffer(GL_ARRAY_BUFFER, reader_vertices);
+    gl_BufferData(GL_ARRAY_BUFFER, sizeof(triangle), triangle, GL_STATIC_DRAW);
+    gl_VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    gl_EnableVertexAttribArray(0);
+    gl_Viewport(0, 0, W, H);
+    gl_DrawArrays(GL_TRIANGLES, 0, 3);
+    gl_ReadPixels(20, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, left);
+    gl_ReadPixels(76, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, right);
+    gl_ReadPixels(48, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, center);
+    gl_ReadPixels(48, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outside);
+    error = gl_GetError();
+    printf("FENCED_READER CLEAR=%u,%u,%u,%u SRC=%u,%u,%u,%u CENTER=%u,%u,%u,%u OUTSIDE=%u,%u,%u,%u GL error=%#x\n",
+           left[0], left[1], left[2], left[3], right[0], right[1], right[2], right[3], center[0], center[1], center[2],
+           center[3], outside[0], outside[1], outside[2], outside[3], error);
+    CHECK(error == GL_NO_ERROR && !memcmp(left, transparent, 4) && !memcmp(right, transparent, 4) &&
+          !memcmp(center, green, 4) && !memcmp(outside, tag2, 4));
+    CHECK(wait_fence(PG(21, dst)));
     uint32_t present[6] = {1, 5, 0, 0, 0, 0};
-    CHECK(ioctl(fd, 0xc0185049ul, present) == 0 && wait_fence((int)present[2]));
-    CHECK(PG(6, 0, 0, 0) == 0 && PG(5, surface) == 0 && PG(3, ctx) == 0);
+    CHECK(ioctl(dstfd, 0xc0185049ul, present) == 0 && wait_fence((int)present[2]));
+    CHECK(PG(6, 0, 0, 0) == 0 && PG(14, image) == 0 && PG(5, dst) == 0 && PG(5, surface) == 0 && PG(3, ctx) == 0 &&
+          PG(3, reader) == 0);
+    close(dstfd);
     close(fd);
     dlclose(library);
     puts("PASS: actual batched interleaved CLEAR and transparent SRC rectangles");

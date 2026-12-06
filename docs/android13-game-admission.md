@@ -1348,3 +1348,22 @@ error zero, real GPU fence/presentation and process exit zero.
 `batched-clear.png` is actual canvas. Thus this basic ordinary
 interleaved/nonzero-first batch shape works outside the full
 HWUI path. It does not establish normal Activity or game PASS.
+
+The follow-up uninstrumented batch draws a second scene with a
+new background (48,79,113) and no writer readback before the
+actual producer fence. A new independent GLES3 EGLImage external
+reader samples the shared source. Actual
+`batched-clear-fence-vbo.log` returned both transparent rectangles,
+the correct green center and the changed background, GL error
+zero and process exit zero; `batched-clear-fence-vbo.png` is the
+actual reader's presented canvas. Basic producer fence/readback
+ordering is therefore not the common failure in this component.
+
+An initial incidental ordinary GLSL reader shader used
+`gl_VertexID << 1`; the pinned WGSL translator produced an invalid
+signed shift-count operand, rejected by WebGPU. The raw
+`batched-clear-fence.log` preserves that separate functional
+shader-translation failure. The final source uses the same
+previously verified VBO sampling shader, so the test isolates the
+intended shared-image contract; no claim that the unrelated
+shift translator limitation is fixed.
