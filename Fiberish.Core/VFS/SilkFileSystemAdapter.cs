@@ -1106,7 +1106,10 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    private int CreateLocal(Dentry dentry, int mode, int uid, int gid)
+    private bool EntryExists(SilkMetadataSession session, FsName name) =>
+        SilkSb.ContainsDentry(Ino, name.Bytes) || session.LookupDentry((long)Ino, name.Bytes).HasValue;
+
+    private int CreateLocal(SilkMetadataSession session, Dentry dentry, int mode, int uid, int gid)
     {
         lock (Lock)
         {
@@ -1114,7 +1117,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (Dentries.Count == 0) return -(int)Errno.ENOENT;
 
             var primaryDentry = Dentries[0];
-            if (SilkSb.ContainsDentry(Ino, dentry.Name.Bytes)) return -(int)Errno.EEXIST;
+            if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
 
             var inode = (SilkInode)SilkSb.AllocInode();
             inode.Type = InodeType.File;
@@ -1134,7 +1137,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    private int MkdirLocal(Dentry dentry, int mode, int uid, int gid)
+    private int MkdirLocal(SilkMetadataSession session, Dentry dentry, int mode, int uid, int gid)
     {
         lock (Lock)
         {
@@ -1142,7 +1145,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (Dentries.Count == 0) return -(int)Errno.ENOENT;
 
             var primaryDentry = Dentries[0];
-            if (SilkSb.ContainsDentry(Ino, dentry.Name.Bytes)) return -(int)Errno.EEXIST;
+            if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
 
             var inode = (SilkInode)SilkSb.AllocInode();
             inode.Type = InodeType.Directory;
@@ -1162,7 +1165,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    private int MknodLocal(Dentry dentry, int mode, int uid, int gid, InodeType type, uint rdev)
+    private int MknodLocal(SilkMetadataSession session, Dentry dentry, int mode, int uid, int gid, InodeType type, uint rdev)
     {
         lock (Lock)
         {
@@ -1173,7 +1176,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (Dentries.Count == 0) return -(int)Errno.ENOENT;
 
             var primaryDentry = Dentries[0];
-            if (SilkSb.ContainsDentry(Ino, dentry.Name.Bytes)) return -(int)Errno.EEXIST;
+            if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
 
             var inode = (SilkInode)SilkSb.AllocInode();
             inode.Type = type;
@@ -1193,7 +1196,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    private int SymlinkLocal(Dentry dentry, byte[] target, int uid, int gid)
+    private int SymlinkLocal(SilkMetadataSession session, Dentry dentry, byte[] target, int uid, int gid)
     {
         lock (Lock)
         {
@@ -1201,7 +1204,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (Dentries.Count == 0) return -(int)Errno.ENOENT;
 
             var primaryDentry = Dentries[0];
-            if (SilkSb.ContainsDentry(Ino, dentry.Name.Bytes)) return -(int)Errno.EEXIST;
+            if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
 
             var inode = (SilkInode)SilkSb.AllocInode();
             inode.Type = InodeType.Symlink;
@@ -1223,7 +1226,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    private int LinkLocal(Dentry dentry, Inode oldInode)
+    private int LinkLocal(SilkMetadataSession session, Dentry dentry, Inode oldInode)
     {
         lock (Lock)
         {
@@ -1231,7 +1234,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (Dentries.Count == 0) return -(int)Errno.ENOENT;
 
             var primaryDentry = Dentries[0];
-            if (SilkSb.ContainsDentry(Ino, dentry.Name.Bytes)) return -(int)Errno.EEXIST;
+            if (EntryExists(session, dentry.Name)) return -(int)Errno.EEXIST;
 
             dentry.Instantiate(oldInode);
             NamespaceOps.OnLinkAdded(oldInode, "SilkInode.LinkLocal");
@@ -1272,7 +1275,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    private int RmdirLocal(ReadOnlySpan<byte> name)
+    private int RmdirLocal(SilkMetadataSession session, ReadOnlySpan<byte> name)
     {
         lock (Lock)
         {
@@ -1284,7 +1287,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             if (dentry.Inode?.Type != InodeType.Directory)
                 return -(int)Errno.ENOTDIR;
 
-            if (dentry.Children.Count > 0)
+            if (dentry.Children.Count > 0 || session.HasDentries((long)dentry.Inode.Ino))
                 return -(int)Errno.ENOTEMPTY;
 
             _ = SilkSb.RemoveDentry(Ino, name, out _);
@@ -1302,7 +1305,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         }
     }
 
-    private int RenameLocal(ReadOnlySpan<byte> oldName, SilkInode targetParent, ReadOnlySpan<byte> newName)
+    private int RenameLocal(SilkMetadataSession session, ReadOnlySpan<byte> oldName, SilkInode targetParent, ReadOnlySpan<byte> newName)
     {
         var oldNameFs = FsName.FromBytes(oldName);
         var newNameFs = FsName.FromBytes(newName);
@@ -1323,15 +1326,15 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
             {
                 lock (second.Lock)
                 {
-                    return RenameLocalLocked(oldName, targetParent, newName);
+                    return RenameLocalLocked(session, oldName, targetParent, newName);
                 }
             }
 
-            return RenameLocalLocked(oldName, targetParent, newName);
+            return RenameLocalLocked(session, oldName, targetParent, newName);
         }
     }
 
-    private int RenameLocalLocked(ReadOnlySpan<byte> oldName, SilkInode targetParent, ReadOnlySpan<byte> newName)
+    private int RenameLocalLocked(SilkMetadataSession session, ReadOnlySpan<byte> oldName, SilkInode targetParent, ReadOnlySpan<byte> newName)
     {
         if (Dentries.Count == 0) return -(int)Errno.ENOENT;
         var oldPrimary = Dentries[0];
@@ -1374,9 +1377,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
             if (targetIsDirectory)
             {
-                if (existingDentry.Children.Count > 0)
-                    return -(int)Errno.ENOTEMPTY;
-                var rmdirRc = targetParent.RmdirLocal(newName);
+                var rmdirRc = targetParent.RmdirLocal(session, newName);
                 if (rmdirRc < 0)
                     return rmdirRc;
             }
@@ -1413,7 +1414,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     public override int Create(Dentry dentry, int mode, int uid, int gid)
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
-        var rc = CreateLocal(dentry, mode, uid, gid);
+        var rc = CreateLocal(session, dentry, mode, uid, gid);
         if (rc < 0)
             return rc;
 
@@ -1487,7 +1488,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     public override int Mkdir(Dentry dentry, int mode, int uid, int gid)
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
-        var rc = MkdirLocal(dentry, mode, uid, gid);
+        var rc = MkdirLocal(session, dentry, mode, uid, gid);
         if (rc < 0)
             return rc;
 
@@ -1505,7 +1506,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     public override int Mknod(Dentry dentry, int mode, int uid, int gid, InodeType type, uint rdev)
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
-        var rc = MknodLocal(dentry, mode, uid, gid, type, rdev);
+        var rc = MknodLocal(session, dentry, mode, uid, gid, type, rdev);
         if (rc < 0)
             return rc;
 
@@ -1530,7 +1531,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     public override int Symlink(Dentry dentry, byte[] target, int uid, int gid)
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
-        var rc = SymlinkLocal(dentry, target, uid, gid);
+        var rc = SymlinkLocal(session, dentry, target, uid, gid);
         if (rc < 0)
             return rc;
 
@@ -1559,7 +1560,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     public override int Link(Dentry dentry, Inode oldInode)
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
-        var rc = LinkLocal(dentry, oldInode);
+        var rc = LinkLocal(session, dentry, oldInode);
         if (rc < 0)
             return rc;
 
@@ -1664,7 +1665,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
         var victim = Lookup(name)?.Inode;
-        var rc = RmdirLocal(name);
+        var rc = RmdirLocal(session, name);
         if (rc < 0)
             return rc;
         if (IsNamespaceMutationSuppressed)
@@ -1693,15 +1694,18 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
     public override int Rename(ReadOnlySpan<byte> oldName, Inode newParent, ReadOnlySpan<byte> newName)
     {
         using var metadataScope = EnterMetadataSessionScope(out var session);
-        if (Lookup(oldName)?.Inode == null)
+        var sourceInode = Lookup(oldName)?.Inode;
+        if (sourceInode == null)
             return -(int)Errno.ENOENT;
         if (newParent is not SilkInode targetParent)
             return -(int)Errno.EXDEV;
 
         var overwrittenInode = newParent.Lookup(newName)?.Inode;
+        // POSIX rename of two names for the same inode is a no-op.
+        if (ReferenceEquals(sourceInode, overwrittenInode)) return 0;
         using (SuppressNamespaceMetadataMutations())
         {
-            var rc = RenameLocal(oldName, targetParent, newName);
+            var rc = RenameLocal(session, oldName, targetParent, newName);
             if (rc < 0)
                 return rc;
         }

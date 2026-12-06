@@ -262,6 +262,7 @@ public sealed class SilkMetadataSession : IDisposable
     private SilkSqliteStatement? _inodeExistsCmd;
     private SilkSqliteStatement? _isOpaqueCmd;
     private SilkSqliteStatement? _listDentriesByParentCmd;
+    private SilkSqliteStatement? _hasDentriesCmd;
     private SilkSqliteStatement? _listDentriesCmd;
     private SilkSqliteStatement? _listInodesCmd;
     private SilkSqliteStatement? _listOrphanInodesCmd;
@@ -400,6 +401,14 @@ public sealed class SilkMetadataSession : IDisposable
         _listDentriesByParentCmd ??= PrepareCommand(SilkMetadataSql.ListDentriesByParent);
         _listDentriesByParentCmd.BindInt64(1, parentIno);
         return ReadDentries(_listDentriesByParentCmd);
+    }
+
+    public bool HasDentries(long parentIno)
+    {
+        _hasDentriesCmd ??= PrepareCommand(SilkMetadataSql.HasDentries);
+        _hasDentriesCmd.BindInt64(1, parentIno);
+        try { return _hasDentriesCmd.Step(); }
+        finally { _hasDentriesCmd.Reset(); }
     }
 
     public void RemoveDentry(long parentIno, ReadOnlySpan<byte> name)
@@ -572,6 +581,7 @@ public sealed class SilkMetadataSession : IDisposable
         DisposeCommand(ref _inodeExistsCmd);
         DisposeCommand(ref _isOpaqueCmd);
         DisposeCommand(ref _listDentriesByParentCmd);
+        DisposeCommand(ref _hasDentriesCmd);
         DisposeCommand(ref _listDentriesCmd);
         DisposeCommand(ref _listInodesCmd);
         DisposeCommand(ref _listOrphanInodesCmd);
@@ -808,6 +818,9 @@ internal static class SilkMetadataSql
                                                         INSERT INTO whiteouts(parent_ino, name, opaque) VALUES (?1, ?2, 0)
                                                         ON CONFLICT(parent_ino, name) DO UPDATE SET opaque = 0
                                                         """u8;
+
+    internal static ReadOnlySpan<byte> HasDentries =>
+        "SELECT 1 FROM dentries WHERE parent_ino = ?1 LIMIT 1"u8;
 
     internal static ReadOnlySpan<byte> RemoveDentry => "DELETE FROM dentries WHERE parent_ino = ?1 AND name = ?2"u8;
 

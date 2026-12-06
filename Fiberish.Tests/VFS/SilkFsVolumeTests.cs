@@ -112,6 +112,59 @@ public sealed class SilkFsVolumeTests : IDisposable
     }
 
     [Fact]
+    public void ColdNestedNamespaceNeverReplacesExistingOrNonemptyDirectories()
+    {
+        using var memory = new MemoryRuntimeContext();
+        ulong directoryIno, markerIno;
+        using (var sb = Open(memory))
+        {
+            var media = new Dentry(FsName.FromString("media"), null, sb.Root, sb);
+            Assert.Equal(0, sb.Root.Inode!.Mkdir(media, 0x1ed, 0, 0));
+            var zero = new Dentry(FsName.FromString("0"), null, media, sb);
+            Assert.Equal(0, media.Inode!.Mkdir(zero, 0x1ed, 0, 0));
+            var marker = new Dentry(FsName.FromString("marker"), null, zero, sb);
+            Assert.Equal(0, zero.Inode!.Create(marker, 0x1a4, 0, 0));
+            using (var file = new LinuxFile(marker, FileFlags.O_RDWR, null))
+                Assert.Equal(5, marker.Inode!.WriteFromHost(null, file, "kept!"u8, 0));
+            directoryIno = zero.Inode.Ino;
+            markerIno = marker.Inode!.Ino;
+        }
+
+        using (var reopened = Open(memory))
+        {
+            var media = reopened.Root.Inode!.Lookup("media")!;
+            var dir = media.Inode!;
+            Dentry Duplicate() => new(FsName.FromString("0"), null, media, reopened);
+            Assert.Equal(-(int)Errno.EEXIST, dir.Mkdir(Duplicate(), 0x1ed, 0, 0));
+            Assert.Equal(-(int)Errno.EEXIST, dir.Create(Duplicate(), 0x1a4, 0, 0));
+            Assert.Equal(-(int)Errno.EEXIST, dir.Symlink(Duplicate(), "elsewhere", 0, 0));
+            Assert.Equal(-(int)Errno.EEXIST, dir.Mknod(Duplicate(), 0x1a4, 0, 0, InodeType.Fifo, 0));
+            var zero = dir.Lookup("0")!;
+            Assert.Equal(directoryIno, zero.Inode!.Ino);
+            Assert.Equal(-(int)Errno.ENOTEMPTY, dir.Rmdir("0"));
+            var sibling = new Dentry(FsName.FromString("sibling"), null, media, reopened);
+            Assert.Equal(0, dir.Mkdir(sibling, 0x1ed, 0, 0));
+            Assert.Equal(-(int)Errno.ENOTEMPTY, dir.Rename("sibling", dir, "0"));
+            var marker = zero.Inode.Lookup("marker")!;
+            Assert.Equal(markerIno, marker.Inode!.Ino);
+            Assert.Equal(-(int)Errno.EEXIST, dir.Link(Duplicate(), marker.Inode));
+            using var fd = new LinuxFile(marker, FileFlags.O_RDONLY, null);
+            var actual = new byte[5];
+            Assert.Equal(5, marker.Inode.ReadToHost(null, fd, actual, 0));
+            Assert.Equal("kept!"u8.ToArray(), actual);
+            var alias = new Dentry(FsName.FromString("alias"), null, zero, reopened);
+            Assert.Equal(0, zero.Inode.Link(alias, marker.Inode));
+            Assert.Equal(0, zero.Inode.Rename("marker", zero.Inode, "alias"));
+            Assert.Equal(markerIno, zero.Inode.Lookup("marker")!.Inode!.Ino);
+            Assert.Equal(markerIno, zero.Inode.Lookup("alias")!.Inode!.Ino);
+        }
+        using var final = Open(memory);
+        var finalDir = final.Root.Inode!.Lookup("media")!.Inode!.Lookup("0")!.Inode!;
+        Assert.Equal(markerIno, finalDir.Lookup("marker")!.Inode!.Ino);
+        Assert.Equal(markerIno, finalDir.Lookup("alias")!.Inode!.Ino);
+    }
+
+    [Fact]
     public void ContainerSyncPersistsNamespaceWithoutOpenFilesOrPages()
     {
         using var memory = new MemoryRuntimeContext();
