@@ -119,7 +119,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         if (allocator != 0) return InitializationFailed;
         if (token == 0) return Success;
-        if (!GetGraphics(d, token, kind, out var obj) || ReferencedByGraphics(d, token) || ReferencedByDescriptors(d, token)) return InitializationFailed;
+        if (PendingGraphics(d, token) || !GetGraphics(d, token, kind, out var obj) || ReferencedByGraphics(d, token) || ReferencedByDescriptors(d, token)) return InitializationFailed;
         d.Graphics.Remove(token);
         foreach (var command in d.Commands.Values)
             if (command.UsedGraphics.Contains(token)) command.State = CommandState.Invalid;

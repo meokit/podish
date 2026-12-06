@@ -8,7 +8,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     private const int MaxDeferredSubmits = 16;
     private sealed record DeferredSubmit(CommandBuffer? Command, ulong Fence,
         ulong[] WaitTokens, ulong[] WaitValues, ulong[] WaitStages,
-        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources, DeferredImageUse[] Images, bool ExplicitGroup)
+        ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources, DeferredImageUse[] Images, ulong[] Graphics, DescriptorSet[] DescriptorSets, bool ExplicitGroup)
     {
         internal ulong NativeFence;
         internal bool Submitted;
@@ -95,6 +95,28 @@ internal sealed unsafe partial class DirectVulkanDevice
             foreach (var use in item.Images)
                 if (use.MemoryToken == token) return true;
         }
+        return false;
+    }
+
+    private static bool PendingGraphics(Device d, ulong token)
+    {
+        foreach (var item in d.DeferredSubmits)
+            if (item.Graphics.AsSpan().Contains(token)) return true;
+        return false;
+    }
+
+    private static bool PendingDescriptorSet(Device d, DescriptorSet set)
+    {
+        foreach (var item in d.DeferredSubmits)
+            if (Array.IndexOf(item.DescriptorSets, set) >= 0) return true;
+        return false;
+    }
+
+    private static bool PendingDescriptorPool(Device d, ulong pool)
+    {
+        foreach (var item in d.DeferredSubmits)
+            foreach (var set in item.DescriptorSets)
+                if (set.Pool == pool) return true;
         return false;
     }
 
@@ -253,7 +275,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         foreach (var item in d.DeferredSubmits)
             if (fence != 0 && item.Fence == fence) return InitializationFailed;
         var record = new DeferredSubmit(command, fence, waitTokens.ToArray(), waitValues.ToArray(), waitStages.ToArray(),
-            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(command), DeferredImages(d, command), explicitGroup);
+            signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(command), DeferredImages(d, command),
+            command?.UsedGraphics.ToArray() ?? [], command?.UsedDescriptorSets.ToArray() ?? [], explicitGroup);
         // Allocate the retirement capability before admitting native work.
         // A timer allocation failure cannot strand an already-submitted
         // native command. Future-only queues keep this timer disarmed.

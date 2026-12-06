@@ -124,7 +124,7 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static int UpdateDescriptorTemplate(Device d, FiberTask task, ulong setToken, ulong templateToken, ulong address)
     {
-        if (!d.DescriptorSets.TryGetValue(setToken, out var set) ||
+        if (!d.DescriptorSets.TryGetValue(setToken, out var set) || PendingDescriptorSet(d, set) ||
             !d.DescriptorTemplates.TryGetValue(templateToken, out var template) || !CompatibleTemplateLayout(template.Definition, set.Layout))
             return InitializationFailed;
         Span<byte> payload = new byte[template.NativeSize];

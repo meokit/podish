@@ -160,7 +160,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.DestroyDescriptorPool:
                 if (f[3] != 0) return InitializationFailed;
                 if (f[2] == 0) return Success;
-                if (!d.DescriptorPools.Remove(f[2], out var pool)) return InitializationFailed;
+                if (PendingDescriptorPool(d, f[2]) || !d.DescriptorPools.Remove(f[2], out var pool)) return InitializationFailed;
                 DestroyDescriptorNative(d, d.DestroyDescriptorPool, pool.Handle);
                 RemovePoolSets(d, f[2]);
                 return Success;
@@ -173,7 +173,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             case DirectVulkanOperation.CreateDescriptorPool:
                 return f[3] == 0 ? CreateDescriptorPool(s, d, task, f[2], f[4]) : InitializationFailed;
             case DirectVulkanOperation.ResetDescriptorPool:
-                if (f[3] != 0 || !d.DescriptorPools.TryGetValue(f[2], out var resetPool)) return InitializationFailed;
+                if (f[3] != 0 || PendingDescriptorPool(d, f[2]) || !d.DescriptorPools.TryGetValue(f[2], out var resetPool)) return InitializationFailed;
                 int rc = ((delegate* unmanaged<nint, ulong, uint, int>)d.ResetDescriptorPool)(d.Handle, resetPool.Handle, 0);
                 if (rc == Success) { RemovePoolSets(d, f[2]); resetPool.Sets = 0; Array.Clear(resetPool.Used); }
                 return rc;
@@ -371,7 +371,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         for (int i = 0; i < count; i++)
         {
             if (tokens[i] == 0) { handles[i] = 0; continue; }
-            if (tokens[..i].Contains(tokens[i]) || !d.DescriptorSets.TryGetValue(tokens[i], out var set) || set.Pool != poolToken)
+            if (tokens[..i].Contains(tokens[i]) || !d.DescriptorSets.TryGetValue(tokens[i], out var set) || set.Pool != poolToken || PendingDescriptorSet(d, set))
                 return InitializationFailed;
             handles[i] = set.Handle;
         }
@@ -468,7 +468,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 var w = writes.Slice(i * 64, 64);
                 uint binding = U32(w, 24), first = U32(w, 28), count = U32(w, 32), type = U32(w, 36);
                 if (!Header(w, 35) || !d.DescriptorSets.TryGetValue(U64(w, 16), out var set) ||
-                    !set.Layout.Find(binding, first, count, out var b) || b.Type != type) return InitializationFailed;
+                    PendingDescriptorSet(d, set) || !set.Layout.Find(binding, first, count, out var b) || b.Type != type) return InitializationFailed;
                 int field = type is 6 or 7 or 8 or 9 ? 48 : type is 4 or 5 ? 56 : 40, size = field == 56 ? 8 : 24;
                 var data = payload.Slice(cursor, (int)count * size);
                 Read(task, U64(w, field), data);
@@ -487,7 +487,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 uint srcBinding = U32(c, 24), srcFirst = U32(c, 28), dstBinding = U32(c, 40), dstFirst = U32(c, 44), count = U32(c, 48);
                 if (!Header(c, 36) || !d.DescriptorSets.TryGetValue(U64(c, 16), out var src) ||
                     !d.DescriptorSets.TryGetValue(U64(c, 32), out var dst) ||
-                    !src.Layout.Find(srcBinding, srcFirst, count, out var sb) || !dst.Layout.Find(dstBinding, dstFirst, count, out var db) ||
+                    PendingDescriptorSet(d, src) || PendingDescriptorSet(d, dst) || !src.Layout.Find(srcBinding, srcFirst, count, out var sb) || !dst.Layout.Find(dstBinding, dstFirst, count, out var db) ||
                     sb.Type != db.Type || ReferenceEquals(src, dst) && srcBinding == dstBinding && Overlap(srcFirst, count, dstFirst, count))
                     return InitializationFailed;
                 for (int j = 0; j < count; j++)
