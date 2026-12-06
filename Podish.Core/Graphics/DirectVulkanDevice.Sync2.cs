@@ -242,7 +242,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             waitValues[..(int)wc], signalValues[..(int)sc])) return InitializationFailed;
         int futureResult = FutureWait(d, waitTokens[..(int)wc], waitValues[..(int)wc], out bool future);
         if (futureResult != Success) return futureResult;
-        bool readyGraphics = !future && CanDeferReadyGraphics(d, command, f[4], (int)wc, (int)sc);
+        bool readyGraphics = !future && CanDeferReadyGraphics(d, command, (int)wc, (int)sc);
         if (future || d.ExtensionQueueBusy || readyGraphics)
         {
             Span<ulong> ws = stackalloc ulong[(int)wc], ss = stackalloc ulong[(int)sc];

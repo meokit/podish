@@ -719,7 +719,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         int futureResult = FutureWait(d, waitTokens, waitValues, out bool future);
         if (futureResult != Success) return futureResult;
-        bool readyGraphics = !future && CanDeferReadyGraphics(d, command, fence, (int)waitCount, (int)signalCount, hasGroup);
+        bool readyGraphics = !future && CanDeferReadyGraphics(d, command, (int)waitCount, (int)signalCount, hasGroup);
         if (future || d.ExtensionQueueBusy || readyGraphics)
         {
             Span<ulong> stages = stackalloc ulong[(int)waitCount];

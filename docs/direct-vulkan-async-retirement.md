@@ -282,3 +282,14 @@ retirement. The textured mesh oracle runs also with KHR begin/end rendering
 and explicit initial layout barrier; the direct pending-view destruction
 attempt must not change the actual native image. Native observation
 domain 3 distinguishes this path from legacy textured rendering.
+
+### Fence-less ready submissions
+
+A ready graphics submit may omit its guest fence. The same native
+retirement record then owns a private, unsignaled native fence, created
+before native submission, destroyed after actual retirement (or failed
+native submission), and never exposed to the guest. Queue/device-idle
+waits use the existing scheduler path, with no native blocking wait in the
+owner gate. Pending resources remain reserved even without a guest fence.
+The textured fixture exercises both idle APIs and the future timeline
+reservation. Audit domains have bit 2 set for private fences.

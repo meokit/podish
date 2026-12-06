@@ -13,6 +13,7 @@ internal sealed unsafe partial class DirectVulkanDevice
     {
         internal ulong NativeFence;
         internal bool Submitted, ObservedNotReady;
+        internal uint GraphicsDomain => Command!.ReadyGraphicsDomain | (Fence == 0 ? 4u : 0u);
     }
 
     private readonly record struct DeferredImageUse(ulong Token, ulong MemoryToken, Image Image, int Subresource, uint Layout, bool Defined);
@@ -292,8 +293,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         return true;
     }
 
-    private static bool CanDeferReadyGraphics(Device d, CommandBuffer? command, ulong fence, int waits, int signals, bool explicitGroup = false) =>
-        fence != 0 && waits == 0 && signals == 0 && !explicitGroup && command is { ReadyGraphicsScope: true } &&
+    private static bool CanDeferReadyGraphics(Device d, CommandBuffer? command, int waits, int signals, bool explicitGroup = false) =>
+        waits == 0 && signals == 0 && !explicitGroup && command is { ReadyGraphicsScope: true } &&
         !d.Images.Values.Any(image => image.Imported != null) && ValidDeferredCommand(d, command, readyGraphics: true);
 
     private static bool ValidateDeferredValue(Device d, ulong token, ulong value, bool signal, bool hostSignal)
@@ -313,7 +314,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         ReadOnlySpan<ulong> waitTokens, ReadOnlySpan<ulong> waitValues, ReadOnlySpan<ulong> waitStages,
         ReadOnlySpan<ulong> signalTokens, ReadOnlySpan<ulong> signalValues, ReadOnlySpan<ulong> signalStages, bool sync2, bool explicitGroup = false, bool readyGraphics = false)
     {
-        if (readyGraphics && (fence == 0 || waitTokens.Length != 0 || signalTokens.Length != 0 || explicitGroup) ||
+        if (readyGraphics && (waitTokens.Length != 0 || signalTokens.Length != 0 || explicitGroup) ||
             d.DeferredSubmits.Count >= MaxDeferredSubmits || !ValidDeferredCommand(d, command, readyGraphics) ||
             d.Images.Values.Any(image => image.Imported != null))
             return FeatureNotPresent;
@@ -466,7 +467,7 @@ internal sealed unsafe partial class DirectVulkanDevice
                 if (item.ReadyGraphics)
                 {
                     item.ObservedNotReady = true;
-                    uint domain = item.Command!.ReadyGraphicsDomain, bit = 1u << (int)domain;
+                    uint domain = item.GraphicsDomain, bit = 1u << (int)domain;
                     if ((d.ObservedGraphicsNotReady & bit) == 0)
                     {
                         d.ObservedGraphicsNotReady |= bit;
@@ -485,7 +486,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             d.DeferredSubmits.Dequeue();
             if (status == Success && item.ReadyGraphics && item.ObservedNotReady)
             {
-                uint domain = item.Command!.ReadyGraphicsDomain, bit = 1u << (int)domain;
+                uint domain = item.GraphicsDomain, bit = 1u << (int)domain;
                 if ((d.ObservedGraphicsRetirement & bit) == 0)
                 {
                     d.ObservedGraphicsRetirement |= bit;

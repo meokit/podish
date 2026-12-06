@@ -6,9 +6,10 @@
 #include <string.h>
 
 static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
-                                uint32_t family, bool mesh, bool dynamic) {
+                                uint32_t family, bool mesh, bool dynamic, bool privateFence) {
     LOAD(vkGetPhysicalDeviceMemoryProperties);
     LOAD(vkGetDeviceProcAddr);
+    LOAD(vkDeviceWaitIdle);
     LOAD(vkCreateImage);
     LOAD(vkCreateSampler);
     LOAD(vkDestroySampler);
@@ -363,9 +364,10 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
     for (unsigned i = 0; i < 2; i++)
         CHECK(vkAllocateCommandBuffers(device, &cai, &cmds[i]) == VK_SUCCESS);
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    VkFence fences[2];
-    for (unsigned i = 0; i < 2; i++)
-        CHECK(vkCreateFence(device, &fci, NULL, &fences[i]) == VK_SUCCESS);
+    VkFence fences[2] = {0};
+    if (!privateFence)
+        for (unsigned i = 0; i < 2; i++)
+            CHECK(vkCreateFence(device, &fci, NULL, &fences[i]) == VK_SUCCESS);
     VkSemaphoreTypeCreateInfo ti = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                                     .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
     VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &ti};
@@ -385,7 +387,8 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
     unsigned observedPending = 0;
     for (unsigned phase = 0; phase < (promoted ? 2u : 1u); phase++) {
         if (phase) {
-            CHECK(vkResetFences(device, 2, fences) == VK_SUCCESS);
+            if (!privateFence)
+                CHECK(vkResetFences(device, 2, fences) == VK_SUCCESS);
             CHECK(vkQueueSubmit(queue, 1, &blocker, VK_NULL_HANDLE) == VK_SUCCESS);
         }
         for (unsigned i = 0; i < 2; i++) {
@@ -466,19 +469,22 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cb};
                 CHECK(submit2(queue, 1, &submit, fences[i]) == VK_SUCCESS);
             }
-            VkResult status = vkGetFenceStatus(device, fences[i]);
-            CHECK(status == VK_SUCCESS || status == VK_NOT_READY);
-            if (!phase && status == VK_NOT_READY)
-                observedPending++;
-            if (phase)
-                CHECK(status == VK_NOT_READY);
+            if (!privateFence) {
+                VkResult status = vkGetFenceStatus(device, fences[i]);
+                CHECK(status == VK_SUCCESS || status == VK_NOT_READY);
+                if (!phase && status == VK_NOT_READY)
+                    observedPending++;
+                if (phase)
+                    CHECK(status == VK_NOT_READY);
+            }
             if (phase && !i) {
                 // The ready graphics submission is reserved behind an earlier
                 // future timeline queue entry, guaranteeing deterministic refs.
                 // No false GPU completion can release these identities.
 #ifdef PODISH_VK_DIRECT_PROMOTED
                 CHECK(vkResetCommandBuffer(cmds[0], 0) != VK_SUCCESS);
-                CHECK(vkResetFences(device, 1, &fences[0]) != VK_SUCCESS);
+                if (!privateFence)
+                    CHECK(vkResetFences(device, 1, &fences[0]) != VK_SUCCESS);
                 CHECK(vkResetCommandPool(device, pool, 0) != VK_SUCCESS);
                 CHECK(vkResetDescriptorPool(device, dp, 0) != VK_SUCCESS);
                 CHECK(vkFreeDescriptorSets(device, dp, 1, &sets[0]) != VK_SUCCESS);
@@ -516,8 +522,15 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
                 .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = timeline, .value = 1};
             CHECK(signalHost(device, &sig) == VK_SUCCESS);
         }
+        if (privateFence) {
+            if (phase)
+                CHECK(vkDeviceWaitIdle(device) == VK_SUCCESS);
+            else
+                CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
+        }
         for (unsigned i = 0; i < 2; i++) {
-            CHECK(vkWaitForFences(device, 1, &fences[i], VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+            if (!privateFence)
+                CHECK(vkWaitForFences(device, 1, &fences[i], VK_TRUE, UINT64_MAX) == VK_SUCCESS);
             uint32_t* pixels;
             CHECK(vkMapMemory(device, memories[i][1], 0, VK_WHOLE_SIZE, 0, (void**)&pixels) == VK_SUCCESS);
             if (!(memFlags[i][1] & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
@@ -548,8 +561,9 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
     CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
     if (timeline)
         vkDestroySemaphore(device, timeline, NULL);
-    for (unsigned i = 0; i < 2; i++)
-        vkDestroyFence(device, fences[i], NULL);
+    if (!privateFence)
+        for (unsigned i = 0; i < 2; i++)
+            vkDestroyFence(device, fences[i], NULL);
     vkFreeCommandBuffers(device, pool, 2, cmds);
     vkDestroyCommandPool(device, pool, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
@@ -575,7 +589,9 @@ static int async_graphics_probe(void* loader, VkPhysicalDevice physical, VkDevic
     }
     if (pass)
         vkDestroyRenderPass(device, pass, NULL);
-    if (observedPending)
+    if (privateFence)
+        line("PASS: ready textured native graphics with private fence, queue/device idle and pixels");
+    else if (observedPending)
         line("PASS: ready native graphics fence observed NOT_READY before wait");
     else
         line("INFO: ready graphics completed before guest fence polling");
