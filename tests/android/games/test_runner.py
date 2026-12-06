@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from run import classify, guest_script, CATALOG, local_export, digest, HERE, host_runtime_failure, LEGACY_SQUASH_EXPORT_SHA256
 from native_launch import command, DEVICE_CONTRACT
 from frame_metrics import calculate
+from surface_latency import parse as parse_surface_latency, save as save_surface_latency
 from crash_evidence import analyze
 from batch import stops_backend
 from qa_retry import approval_matches
@@ -54,6 +55,10 @@ class AdmissionParser(unittest.TestCase):
         diagnostic=guest_script(game,"native-angle",observe_seconds=60)
         self.assertIn("sleep 60",diagnostic)
         self.assertIn("THREAD_SNAPSHOT_",diagnostic)
+        self.assertIn("SURFACE_LATENCY_BEGIN",diagnostic)
+        self.assertIn('dumpsys SurfaceFlinger --latency "$layer"',diagnostic)
+        self.assertIn('ps -A -o PID,NAME',diagnostic)
+        self.assertNotIn("SURFACE_LATENCY_BEGIN",default)
         with self.assertRaises(ValueError):
             guest_script(game,"native-angle",observe_seconds=91)
 
@@ -230,6 +235,27 @@ F/libc: Fatal signal 11 (SIGSEGV), fault addr 0x20 in tid 10 (hwuiTask), pid 9 (
         self.assertEqual(analyze(f"ANR in {PKG}",PKG)["status"],"FAIL_APP_ANR")
 
 class FrameParser(unittest.TestCase):
+    def test_finite_surface_history_does_not_infer_frames_from_desired_time(self):
+        raw = """GAME_ADMISSION SURFACE_LATENCY_SNAPSHOT_BEFORE
+GAME_ADMISSION SURFACE_LATENCY_BEGIN SurfaceView[test.game/.Main](BLAST)#9
+16666666
+0 0 0
+123 0 0
+124 9223372036854775807 0
+GAME_ADMISSION SURFACE_LATENCY_RC=0
+GAME_ADMISSION SURFACE_LATENCY_END
+"""
+        h=parse_surface_latency(raw)
+        self.assertEqual(h[0]["rows"],[(0,0,0),(123,0,0),(124,9223372036854775807,0)])
+        self.assertEqual(h[0]["refresh_period_ns"],16666666)
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/"runner.log"
+            path.write_text(raw)
+            report=save_surface_latency(path,Path(directory))
+            self.assertEqual(report["status"],"DIAGNOSTIC_ONLY")
+            self.assertEqual(report["samples"][0]["nonzero_desired_rows"],2)
+            self.assertEqual(report["samples"][0]["completed_present_rows"],0)
+            self.assertNotIn("fps",report)
     def test_statistics(self):
         r=calculate([10_000_000,20_000_000,30_000_000,80_000_000],0,100_000_000,60)
         self.assertEqual(r["count"],4)

@@ -148,20 +148,45 @@ fi"""
         observe = f"""if [ "$focused_observations" -ge 2 ]; then
     thread_snapshot() {{
         emit "THREAD_SNAPSHOT_$1"
-        for pid in $(pidof "$PACKAGE"); do
+        # Android pidof can fail to discover a process on a guest with
+        # incomplete procfs cmdline enumeration. Retain real ps evidence.
+        pids="$(timeout 8 ps -A -o PID,NAME | awk -v name="$PACKAGE" '$2 == name {{print $1}}')"
+        if [ -z "$pids" ]; then
+            pids="$(timeout 8 dumpsys activity top | awk -v name="$PACKAGE" '$1 == "ACTIVITY" && index($2, name "/") == 1 {{for (i=3; i<=NF; i++) if ($i ~ /^pid=[0-9]+$/) {{sub(/^pid=/, "", $i); print $i}}}}')"
+        fi
+        [ -n "$pids" ] || emit "THREAD_SNAPSHOT_NO_APP_PID_$1"
+        for pid in $pids; do
             case "$pid" in *[!0-9]*|"") continue ;; esac
+            emit "THREAD_PROCESS_PID=$pid"
+            timeout 8 ps -T -p "$pid" -o PID,TID,NAME,STAT,TIME
             for thread in /proc/"$pid"/task/*; do
                 [ -r "$thread/stat" ] || continue
                 printf 'THREAD %s ' "${{thread##*/}}"
                 cat "$thread/stat"
+                printf '\\n'
             done
         done
     }}
+    surface_snapshot() {{
+        emit "SURFACE_LATENCY_SNAPSHOT_$1"
+        # Exact app SurfaceView / BLAST layers only; never count display
+        # refresh or wallpaper as produced gameplay frames.
+        timeout 8 dumpsys SurfaceFlinger --list |
+            grep -F "SurfaceView[$PACKAGE/" | grep -F '(BLAST)' |
+            head -4 | while IFS= read -r layer; do
+                emit "SURFACE_LATENCY_BEGIN $layer"
+                timeout 8 dumpsys SurfaceFlinger --latency "$layer"
+                emit "SURFACE_LATENCY_RC=$?"
+                emit SURFACE_LATENCY_END
+            done
+    }}
     thread_snapshot BEFORE
+    surface_snapshot BEFORE
     emit OBSERVE_BEGIN
     sleep {observe_seconds}
     emit OBSERVE_END
     thread_snapshot AFTER
+    surface_snapshot AFTER
 fi"""
     return (script.replace("@PACKAGE@", game["package"]).replace("@ACTIVITY@", game["activity"])
             .replace("@PROFILE_CHECK@",profile_check).replace("@GAME_LOGS@",game_logs)

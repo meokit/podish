@@ -353,3 +353,23 @@ No fixed gameplay scene or gameplay-frame collector was validated in the
 admission trials yet. Therefore there are **no real game FPS results**
 and no raw gameplay frame CSV. The unit tests are synthetic parser fixtures,
 not measured evidence. See the [run evidence](../../../docs/android13-game-admission.md).
+
+The optional diagnostic observation also retains raw SurfaceFlinger
+`--latency` histories of the actual game's SurfaceView BLAST layer (up
+to four) before/after the bounded wait. For the Native raw guest log:
+
+```sh
+python3 tests/android/games/surface_latency.py \
+    "$out/android-trial/output/runner.log" "$out"
+```
+
+This writes all three timestamp columns to `surface-latency.csv` and
+counts finite history rows in `surface-latency-summary.json`. The first
+line is a display refresh period, not app FPS. The desired timestamp
+is not completed presentation. Zero/pending present timestamps and
+missing layer histories remain unavailable; repeated snapshots can have
+the identical old rows. This is not a continuous sample or benchmark.
+The diagnostics try the exact app process from ps or ActivityManager
+and retain raw guest thread listings; if no PID is established, they
+explicitly log that limitation. Do not use duplicated/procfs aggregate
+CPU fields as per-thread CPU measurements.

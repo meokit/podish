@@ -791,3 +791,35 @@ guest command also returned 124. Admission is BLOCKED_AT_INSTALL, no
 activity start, no game frame (actual final canvas pale grey). Do not
 infer from the pre-install bytes alone that PackageInstaller had sufficient
 staging/extraction capacity or change the quota/check to force admission.
+
+### Native Zink renewed capacity, orientation and surface diagnostics
+
+All three actual new trials in `zink-games-capacity/` reached framework,
+package install and am start gates, with the new native orientation
+libraries and configured memory profile:
+
+- SPD: drawn/focused/resumed and actual Zink GLES2, 30-second observation,
+  no related fatal. Final screenshot is uniformly black, no immersive
+  modal or visible game scene. Exact SurfaceView(BLAST)#101 latency
+  history had 127 rows per before/after query, one identical nonzero
+  desired-present timestamp, zero actual-present and ready timestamps.
+- Mindustry: real game Java IllegalArgumentException at
+  EGLImpl._eglCreateContext in Arc GLSurfaceView20 ContextFactory;
+  FAIL_APP_CRASH before confirmed game renderer or frame. Actual final
+  window pale grey. The existing guest Zink contract still only supports
+  GLES2, and the app needs actual EGL config/context support.
+- Unciv: drawn/focused/resumed, actual Zink Vulkan1.4 GLES2 Mesa25.0.7
+  renderer and 30-second observation, no related fatal. **Real game UI
+  visible** for the first-run language selection: upright blue rectangles,
+  UK, France, Indonesia and Italy flags; all language/button text absent.
+  Independent review PARTIAL_GAME_UI, visual QA fails, no approved game
+  input or gameplay. Actual ActivityManager PID 1315 retained guest
+  thread listings; procfs CPU fields appear aggregate, not trustworthy
+  per-thread profiling. The actual SurfaceView(BLAST)#95 histories have
+  127 rows per query, 4 desired timestamps, zero actual and ready.
+
+Use `surface_latency.py` on the raw Native guest runner log to produce
+a CSV with desired/actual/ready timestamp columns, and diagnostic-only
+summary. Actual raw output is retained; no counts from refresh or
+desired timestamps are used for gameplay FPS. Independent QA files have
+the PNG hashes and actual observations.
