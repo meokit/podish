@@ -132,6 +132,20 @@ static int descriptor_uniform_minima_probe(void* loader, VkPhysicalDevice physic
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &bad};
         VkDescriptorSetLayoutSupport support = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT};
         supportQuery(device, &li, &support);
+        // Maintenance3 asks about the descriptor set's own size, not
+        // the pipeline limit. This standalone layout must be supported;
+        // using it in a pipeline layout must fail.
+        CHECK(support.supported);
+        VkDescriptorSetLayout excess;
+        CHECK(vkCreateDescriptorSetLayout(device, &li, NULL, &excess) == VK_SUCCESS);
+        VkPipelineLayoutCreateInfo stageInfo = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &excess};
+        VkPipelineLayout rejectedPipeline = VK_NULL_HANDLE;
+        CHECK(vkCreatePipelineLayout(device, &stageInfo, NULL, &rejectedPipeline) != VK_SUCCESS && !rejectedPipeline);
+        vkDestroyDescriptorSetLayout(device, excess, NULL);
+        // Per-set slot limit is independently enforced by both query and create.
+        bad.descriptorCount = 1025;
+        supportQuery(device, &li, &support);
         CHECK(!support.supported);
         VkDescriptorSetLayout rejected = VK_NULL_HANDLE;
         CHECK(vkCreateDescriptorSetLayout(device, &li, NULL, &rejected) != VK_SUCCESS && !rejected);

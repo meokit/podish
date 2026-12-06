@@ -1920,7 +1920,7 @@ unchanged, other numeric/semantic conformance blockers remain.
 
 The guest no longer copies raw native million-entry per-stage and
 pipeline aggregate descriptor limits. A shared checked ledger validates
-layout creation/support and aggregate pipeline layout, counts combined
+executable pipeline layouts, counts combined
 samplers in both sampler/image categories, static and dynamic buffers
 together with independent dynamic totals, excludes standalone samplers
 from stage resources, and charges color attachments when creating a
@@ -1933,8 +1933,9 @@ unverified descriptor categories are kept at bounded layout caps,
 with the coverage audit explicitly marking missing consumption.
 The first uniform count slice executes 12 distinct aligned ranges
 across three input sets and a fourth storage output, with weighted
-native compute and full input/output guard checking. Direct negative
-layout-support/create and aggregate pipeline tests reject excess counts.
+native compute and full input/output guard checking. Direct negative per-set size and executable pipeline tests reject excess
+counts; the Maintenance3 query remains a standalone descriptor-set
+size query, not a pipeline limit query.
 Per-stage UBO minimum is exercised in compute; graphics and 72 aggregate
 consumption remain subsequent verification targets.
 
@@ -1973,7 +1974,8 @@ SSBO reads/writes remain outside this shader profile. The
 native-clamped 1025 layout count remains for the prior sparse array
 regression, not a claim that a shader consumes every declared slot.
 
-The array follow-up verifies 96 aggregate combined sampler/image
+The array follow-up supersedes the previous scalar-only aggregate cap
+and verifies 96 aggregate combined sampler/image
 descriptors (48 real statically indexed array elements consumed in
 each graphics stage). The SPIRV-Tools-backed policy reflects the
 root binding, statically constant element, declared count, view
@@ -2002,3 +2004,27 @@ broader storage image formats/counts, graphics SSBO access,
 compute sampled images, separate opaque arrays and dynamic/nonuniform
 descriptor indexing remain distinct semantic blockers. No core
 version or optional descriptor feature bits are raised.
+
+
+Maintenance3 standalone layout support intentionally does not apply
+per-stage or aggregate limits. The standalone 73-UBO query/create
+succeeds on the current host (within the 1024 per-set cap), but
+using it as a pipeline layout fails the independent ledger. An
+oversized 1025-element standalone layout is rejected by both
+query and create. This follows the
+[vkGetDescriptorSetLayoutSupport contract](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetDescriptorSetLayoutSupport.html),
+while preserving the narrower reviewed flags/types/binding profile.
+
+Verification on KosmicKrisp (driver ID 28): original token,
+unmodified Bionic stock Android Vulkan loader with SMP and four
+parallel HAL instances at native API ceiling 1.1 all pass the
+12/24/72 UBO, 36+36 graphics UBO, combined/separate 16, combined
+48+48 aggregate, 4/25 SSBO and mixed 128 resource tests, including
+the query/creation and invalid indexing/layout rejection probes.
+Native Core 2750 passed / 1 skipped, pinned-validator DirectVulkan
+260/260, Wayland 49/49, ELF generator 10/10, LP64 ABI (84 promoted
+structures), pinned registry matrix and all 38 compression fixture
+audits pass. The original token draw/compute/transfer/sync and
+stock PGR1 real three-frame GPU presentation/retirement/reacquire
+pass. PGR1 ABI, device/container byte budgets and guest core
+version are unchanged.

@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 
 namespace Podish.Core.Graphics;
 
-// Layout capacity counts *declared* descriptors, not just static shader
+// Pipeline layout capacity counts *declared* descriptors, not just static shader
 // accesses. Combined image samplers count in two categories but once in
 // maxPerStageResources. Dynamic buffers also have independent totals.
 internal sealed class DirectVulkanDescriptorBudget(DirectVulkanPhysicalProfile profile)

@@ -956,11 +956,6 @@ internal sealed unsafe partial class DirectVulkanDevice : IDisposable
             if (initialized && (enabled & GuestExtension.DeviceGroup) != 0) initialized = InitializeDeviceGroup(s, device);
             if (initialized && (enabled & GuestExtension.DescriptorUpdateTemplate) != 0)
                 initialized = InitializeDescriptorTemplates(s, device);
-            if (initialized && (enabled & GuestExtension.Maintenance3) != 0)
-            {
-                device.GetDescriptorLayoutSupport = DeviceProc(s, handle, "vkGetDescriptorSetLayoutSupport\0"u8);
-                initialized = device.GetDescriptorLayoutSupport != 0;
-            }
             if (initialized && dynamicRendering) initialized = InitializeDynamicRendering(s, device, dynamicPath);
             if (initialized && renderPass2Path != NativeRenderPass2Path.None) initialized = InitializeRenderPass2(s, device, renderPass2Path);
             if (initialized && maintenance1Path != NativeMaintenance1Path.None) initialized = InitializeMaintenance1(s, device, maintenance1Path);

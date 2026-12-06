@@ -95,9 +95,14 @@ internal sealed unsafe partial class DirectVulkanDevice
         d.FreeDescriptorSets = DeviceProc(s, d.Handle, "vkFreeDescriptorSets\0"u8);
         d.UpdateDescriptorSets = DeviceProc(s, d.Handle, "vkUpdateDescriptorSets\0"u8);
         d.BindDescriptorSets = DeviceProc(s, d.Handle, "vkCmdBindDescriptorSets\0"u8);
+        // Native Vulkan 1.1+ always supplies this support query. Use it
+        // internally even when the guest did not enable Maintenance3;
+        // the promoted guest entrypoint remains extension-gated.
+        d.GetDescriptorLayoutSupport = DeviceProc(s, d.Handle, "vkGetDescriptorSetLayoutSupport\0"u8);
         return d.CreateDescriptorLayout != 0 && d.DestroyDescriptorLayout != 0 && d.CreateDescriptorPool != 0 &&
             d.DestroyDescriptorPool != 0 && d.ResetDescriptorPool != 0 && d.AllocateDescriptorSets != 0 &&
-            d.FreeDescriptorSets != 0 && d.UpdateDescriptorSets != 0 && d.BindDescriptorSets != 0;
+            d.FreeDescriptorSets != 0 && d.UpdateDescriptorSets != 0 && d.BindDescriptorSets != 0 &&
+            d.GetDescriptorLayoutSupport != 0;
     }
 
     // Basic, dynamic buffers and reviewed compute storage images; no immutable samplers,
@@ -194,7 +199,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         fixed (byte* p = info, b = native)
         {
             if (count != 0) PutPointer(info, 24, b);
-            if (d.GetDescriptorLayoutSupport != 0 && !NativeDescriptorLayoutSupported(d, p))
+            if (!NativeDescriptorLayoutSupported(d, p))
                 return FeatureNotPresent;
             rc = ((delegate* unmanaged<nint, void*, void*, ulong*, int>)d.CreateDescriptorLayout)(d.Handle, p, null, &handle);
         }
@@ -215,7 +220,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         native = native[..((int)count * 24)];
         if (count != 0) Read(task, U64(info, 24), native);
         layouts = new DescriptorBinding[count]; totals = new uint[DescriptorTypes];
-        var budget = new DirectVulkanDescriptorBudget(profile);
+        // Maintenance3 layout support is a per-set size query, not a
+        // pipeline-stage/aggregate limit query. An otherwise valid set
+        // may exceed the executable pipeline limits and must be rejected
+        // by CreatePipelineLayout, not by this query.
         for (int i = 0; i < count; i++)
         {
             var b = native.Slice(i * 24, 24);
@@ -224,7 +232,6 @@ internal sealed unsafe partial class DirectVulkanDevice
                 type == 3 && stages != 32 || U64(b, 16) != 0 || n > profile.DescriptorSlots - (uint)slots) return false;
             for (int j = 0; j < i; j++) if (layouts[j].Binding == binding) return false;
             totals[type] += n;
-            if (!budget.Add(type, n, stages)) return false;
             layouts[i] = new(binding, type, n, slots, stages); slots += (int)n;
         }
         return true;
