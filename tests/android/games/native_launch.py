@@ -2,8 +2,9 @@
 """Launch against a cloned stock ANGLE test fixture, never the source fixture."""
 from pathlib import Path
 import subprocess
+import shutil
 
-def prepare(fixture, out, apk, guest):
+def prepare(fixture, out, apk, guest, vulkan_hal=None):
     state, trial = out / "android-state", out / "android-trial"
     (state / ".fiberpod").mkdir(parents=True)
     subprocess.run(["cp", "-cR", str(fixture / "android-state/.fiberpod/oci"), str(state / ".fiberpod/oci")], check=True)
@@ -25,10 +26,16 @@ def prepare(fixture, out, apk, guest):
         if not local.exists():
             raise ValueError(f"Missing stock fixture volume: {local}")
         volumes += ["--volume", f"{local}:{target}"]
+    if vulkan_hal is not None:
+        target = "/vendor/lib64/hw/vulkan.podish-direct.so:ro"
+        if any(volume.endswith(":" + target) for volume in volumes):
+            raise ValueError("Fixture already provides a conflicting direct Vulkan HAL")
+        shutil.copyfile(vulkan_hal, trial / "services/vulkan.podish-direct.so")
+        volumes += ["--volume", f"{trial/'services/vulkan.podish-direct.so'}:{target}"]
     volumes += ["--volume", f"{apk}:/system/etc/podish-game.apk:ro"]
     return state, trial, volumes
 
-def command(cli, trial, volumes, compositor):
+def command(cli, trial, volumes, compositor, direct_vulkan=False):
     return [str(cli), "--log-level", "info", "--log-file", str(trial/"engine.log"),
             "run", "--rm", "--android-binder", "--network", "private",
             "--fs-backend", "overlay-tmpfs", "--cpu-opt", "JitMode=exact", "--gles",
@@ -41,4 +48,5 @@ def command(cli, trial, volumes, compositor):
             "localhost/podish-redroid13:stock", "/init", "androidboot.hardware=redroid",
             "androidboot.podish=1", "androidboot.use_memfd=1", "androidboot.redroid_gpu_mode=guest",
             "androidboot.redroid_width=540", "androidboot.redroid_height=320", "androidboot.redroid_dpi=120",
-            "androidboot.redroid_fps=60", "androidboot.podish_host_gl=1", "androidboot.podish_wayland=1"]
+            "androidboot.redroid_fps=60", "androidboot.podish_host_gl=1", "androidboot.podish_wayland=1",
+            *(["androidboot.podish_direct_vulkan=1"] if direct_vulkan else [])]

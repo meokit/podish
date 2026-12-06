@@ -32,10 +32,10 @@ def read(path):
 
 def inspect_apk(apk, game, tools, out):
     if digest(apk) != game["sha256"]:
-        raise ValueError("APK SHA-256 does not match the pinned official artifact")
+        raise ValueError("APK SHA-256 does not match the pinned artifact")
     for tool, args, name in [
         ("apksigner", ["verify", "--min-sdk-version", "33", "--max-sdk-version", "33", "--print-certs"], "signature"),
-        ("aapt", ["dump", "badging"], "badging"),
+        ("aapt2" if game.get("local_export") else "aapt", ["dump", "badging"], "badging"),
     ]:
         proc = subprocess.run([str(tools/tool), *args, str(apk)], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, timeout=60)
@@ -48,9 +48,48 @@ def inspect_apk(apk, game, tools, out):
                    f"launchable-activity: name='{game['activity']}'", "'arm64-v8a'"):
         if expect not in badging:
             raise ValueError(f"APK metadata missing {expect}")
-    min_sdk = re.search(r"^sdkVersion:'(\d+)'", badging, re.M)
+    min_sdk = re.search(r"^(?:sdkVersion|minSdkVersion):'(\d+)'", badging, re.M)
     if not min_sdk or int(min_sdk[1]) > 33:
         raise ValueError("Unsupported min SDK")
+
+def local_export(game, backend, manifest_path, apk):
+    """Accept only an explicit local demo export matching pinned source provenance.
+
+    The manifest is not a third-party trust attestation: the operator must
+    have built the APK with export_godot.py. Verify its actual bytes and
+    local signer before executing; never use an arbitrary downloaded APK.
+    """
+    if game["id"] != "godot-squash" or backend not in ("native-angle", "browser-angle", "native-zink", "native-vulkan"):
+        raise ValueError("Unsupported local export target")
+    data = json.loads(manifest_path.read_text())
+    expected = {
+        "schema": 1, "game": game["id"], "engine": "4.3.stable.official.77dcf97d8",
+        "engine_sha512": game["engine_macos_asset"]["sha512"],
+        "templates_sha512": game["export_templates"]["sha512"],
+        "demo_commit": game["demo_commit"], "demo_archive_sha256": game["demo_archive_sha256"],
+        "seed": 49301, "export_script_sha256": digest(HERE / "export_godot.py"),
+    }
+    if any(data.get(k) != v for k, v in expected.items()):
+        raise ValueError("Local export provenance does not match pinned recipe")
+    variant = "vulkan" if backend == "native-vulkan" else "gles"
+    entries = [e for e in data["variants"] if e.get("variant") == variant]
+    if len(entries) != 1:
+        raise ValueError("Expected one local APK renderer variant")
+    entry = entries[0]
+    fields = {"package": "org.podish.tests.squash." + variant, "activity": "com.godot.game.GodotApp",
+              "version": "4.3-stable", "asset": "squash-" + variant + ".apk",
+              "status": "APK_PREFLIGHT_PASS_NOT_RUNTIME"}
+    if any(entry.get(k) != v for k, v in fields.items()):
+        raise ValueError("Local artifact identity does not match recipe")
+    if apk is None or apk != (manifest_path.parent / entry["asset"]).resolve():
+        raise ValueError("Use the explicit APK from the local export directory")
+    if any(not re.fullmatch(r"[0-9a-f]{64}", entry.get(k, "")) for k in
+           ("sha256", "signer_sha256", "project_sha256", "main_script_sha256")):
+        raise ValueError("Missing local export artifact digest")
+    return {**game, **fields, "asset": entry["asset"], "sha256": entry["sha256"],
+            "signer_sha256": entry["signer_sha256"], "local_export": str(manifest_path),
+            "local_export_variant": variant}
+
 
 def guest_script(game, backend, dismiss_modal=False):
     script = (HERE/"guest-admission.sh").read_text()
@@ -79,7 +118,18 @@ def guest_script(game, backend, dismiss_modal=False):
             emit SYSTEM_MODAL_XML_UNAVAILABLE
         fi
     fi"""
+    profile_check = ":"
+    if backend == "native-vulkan":
+        profile_check = """if [ "$(getprop ro.hardware.vulkan)" != podish-direct ] ||
+    [ "$(getprop ro.hardware.egl)" != podish_host ] ||
+    [ ! -c /dev/podish-vulkan-direct ]; then
+    emit RENDERER_PROFILE_REJECTED
+    emit DONE
+    exit 1
+fi"""
+    game_logs = "timeout 15 logcat -d -v brief -s godot:V Godot:V" if game.get("local_export") else ":"
     return (script.replace("@PACKAGE@", game["package"]).replace("@ACTIVITY@", game["activity"])
+            .replace("@PROFILE_CHECK@",profile_check).replace("@GAME_LOGS@",game_logs)
             .replace("@OUTPUT@", "exec >> /podish-desktop/runner.log 2>&1" if native else "exec >/dev/kmsg 2>&1")
             .replace("@SYSTEM_MODAL@",modal)
             .replace("@CAPTURE@", "timeout 20 screencap -p /podish-desktop/admission.png" if native else "echo 'GAME_ADMISSION CAPTURE_ON_HOST'"))
@@ -93,6 +143,8 @@ def classify(log, package):
     boot=find("GAME_ADMISSION BOOT_READY")
     if boot is None:
         return "BLOCKED_AT_BOOT"
+    if find("GAME_ADMISSION RENDERER_PROFILE_REJECTED",boot+1) is not None:
+        return "BLOCKED_AT_RENDERER"
     install=find("GAME_ADMISSION INSTALL_RC=0",boot+1)
     if install is None or "Success" not in lines[boot+1:install]:
         return "BLOCKED_AT_INSTALL"
@@ -187,24 +239,32 @@ def native_window_capture(pid, out, finder):
     return output if output.exists() else None
 
 def native(args, game, out, cfg):
+    direct = args.backend == "native-vulkan"
     options=("fixture","cli","dotnet","compositor")+(
+        ("angle_dir","vulkan_driver","vulkan_hal") if direct else
         ("angle_dir",) if args.backend=="native-angle" else ("zink_library","zink_driver"))
     for option in options:
         if not getattr(args, option):
             raise ValueError(f"--{option.replace('_','-')} required")
-    state, trial, volumes = prepare(args.fixture, out, args.apk, guest_script(game,args.backend))
+    state, trial, volumes = prepare(args.fixture, out, args.apk, guest_script(game,args.backend),
+                                   vulkan_hal=args.vulkan_hal if direct else None)
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("PODISH_"):
             env.pop(key)
     env.update(DOTNET_ROOT=str(args.dotnet.parent), PODISH_SHARED_GPU="1", PODISH_HOST_GL_ANDROID_READER="1")
-    if args.backend=="native-angle":
+    if args.backend in ("native-angle", "native-vulkan"):
         env.update(PODISH_HOST_GL_BACKEND="angle", PODISH_ANGLE_DIR=str(args.angle_dir))
+        if direct:
+            env.update(PODISH_DIRECT_VULKAN_HAL="1", PODISH_DIRECT_VULKAN_NATIVE_BUFFER="1",
+                       PODISH_KOSMICKRISP_LIBRARY=str(args.vulkan_driver))
+            cfg["vulkan_hal_sha256"] = digest(args.vulkan_hal)
+            cfg["vulkan_driver_sha256"] = digest(args.vulkan_driver)
     else:
         env.update(PODISH_HOST_GL_BACKEND="zink",PODISH_HOST_ZINK_LIBRARY=str(args.zink_library),
                    PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY=str(args.zink_driver))
     env["PATH"] = str(args.dotnet.parent)+os.pathsep+env["PATH"]
-    cmd = [str(args.dotnet), *command(args.cli, trial, volumes, args.compositor)]
+    cmd = [str(args.dotnet), *command(args.cli, trial, volumes, args.compositor, direct_vulkan=direct)]
     cfg.update(command=cmd, cwd=str(state), source_fixture=str(args.fixture), guest_script_sha256=digest(trial/"output/home-probe.sh"),
                cli_sha256=digest(args.cli), compositor_sha256=digest(args.compositor),
                native_config={"width":540,"height":320,"dpi":120,"fps":60,"vcpu":1,
@@ -262,7 +322,7 @@ def main():
     parser.add_argument("--game",choices=[g["id"] for g in CATALOG["games"]])
     parser.add_argument("--backend",choices=CATALOG["backends"])
     parser.add_argument("--timeout",type=int)
-    for name in ("apk","build-tools","out","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","window-finder","zink-library","zink-driver"):
+    for name in ("apk","build-tools","out","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","window-finder","zink-library","zink-driver","vulkan-driver","vulkan-hal","local-export-manifest"):
         parser.add_argument("--"+name,type=lambda s:Path(s).expanduser().resolve())
     args=parser.parse_args()
     if args.timeout is not None and not 1 <= args.timeout <= 1200:
@@ -291,9 +351,19 @@ def main():
     try:
         if backend.get("status")=="NOT_SUPPORTED":
             status="NOT_SUPPORTED"
-        elif not backend["adapter"] or not game.get("sha256"):
+        elif args.backend == "native-zink" and game["id"] == "godot-squash" and not args.preflight_only:
+            status="NOT_SUPPORTED"
+            error="Godot Compatibility export requires GLES3; this native Zink bridge currently negotiates GLES2 only"
+        elif args.backend == "native-vulkan" and not (
+                game["id"] == "godot-squash" and args.local_export_manifest):
+            error="Trusted direct Vulkan admission needs the pinned local Vulkan export; no other game renderer has been selected and verified"
+        elif not backend["adapter"] or (not game.get("sha256") and not args.local_export_manifest):
             error=game.get("status","Adapter or pinned official source not prepared")
         else:
+            if args.local_export_manifest:
+                game = local_export(game,args.backend,args.local_export_manifest,args.apk)
+                cfg["game"] = game
+                cfg["local_export_manifest_sha256"] = digest(args.local_export_manifest)
             if not args.apk or not args.build_tools:
                 raise ValueError("--apk and --build-tools required")
             inspect_apk(args.apk,game,args.build_tools,args.out)
@@ -310,7 +380,7 @@ def main():
                 status=classify(log,game["package"])
                 if cfg.get("guest_observability_missing"):
                     status="OBSERVABILITY_BLOCKED"; error="No guest kmsg evidence; use the existing PodishBootProfile diagnostic build"
-                if status not in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","OBSERVABILITY_BLOCKED"):
+                if status not in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_RENDERER","OBSERVABILITY_BLOCKED"):
                     if backend["adapter"]=="native":
                         trial=args.out/"android-trial"
                         with (trial/"engine.log").open(errors="replace") as lines:
@@ -325,6 +395,7 @@ def main():
                 if status.startswith("BLOCKED_"):
                     error={"BLOCKED_AT_BOOT":"No observed framework boot ready marker before deadline/exit",
                            "BLOCKED_AT_INSTALL":"No ordered pm install Success and zero return code",
+                           "BLOCKED_AT_RENDERER":"Explicit native Vulkan/host GL profile was not actually selected",
                            "BLOCKED_AT_SYSTEM_DIALOG":"Real resumed/drawn game Activity but Android immersive confirmation owns focus",
                            "BLOCKED_AT_LAUNCH":"No ordered am start ok and same-snapshot resumed/focused/visible game activity evidence"}[status]
     except KeyboardInterrupt:
@@ -338,11 +409,11 @@ def main():
         # A partial capture may still be useful if the run throws after it.
         images=list(dict.fromkeys(images+list(args.out.glob("*.png"))))
         capture_manifest(args.out,game,args.backend,images,status,cfg.get("capture_times_seconds"))
-        resolved=status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_LAUNCH","BLOCKED_AT_SYSTEM_DIALOG","ADMISSION_ONLY","CAPTURES_PENDING_QA","FAIL_APP_CRASH","FAIL_APP_ANR")
+        resolved=status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_RENDERER","BLOCKED_AT_LAUNCH","BLOCKED_AT_SYSTEM_DIALOG","ADMISSION_ONLY","CAPTURES_PENDING_QA","FAIL_APP_CRASH","FAIL_APP_ANR")
         gate_result={
             "framework_ready":None if not resolved else status!="BLOCKED_AT_BOOT",
-            "package_installed":None if not resolved or status=="BLOCKED_AT_BOOT" else status!="BLOCKED_AT_INSTALL",
-            "focused_resumed_drawn_activity":None if not resolved or status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL") else status in ("ADMISSION_ONLY","CAPTURES_PENDING_QA"),
+            "package_installed":None if not resolved or status in ("BLOCKED_AT_BOOT","BLOCKED_AT_RENDERER") else status!="BLOCKED_AT_INSTALL",
+            "focused_resumed_drawn_activity":None if not resolved or status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_RENDERER") else status in ("ADMISSION_ONLY","CAPTURES_PENDING_QA"),
             "visual_game_frame":"NOT_ESTABLISHED",
             "capture_review":"NEEDS_REVIEW" if any(valid_png(img) for img in images) else "NOT_CAPTURED",
             "fixed_scene_input":"NOT_RUN","game_frame_sequence":"NOT_RUN","pause_resume":"NOT_RUN",

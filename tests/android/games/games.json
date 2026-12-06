@@ -28,7 +28,8 @@
     },
     "native-vulkan": {
       "renderer": "generated lightweight Vulkan / KosmicKrisp, trusted mode A",
-      "adapter": null
+      "adapter": "native",
+      "trusted_local_export_only": true
     },
     "browser-vulkan": {
       "renderer": "direct Vulkan",
@@ -180,7 +181,9 @@
           "abi": "arm64-v8a",
           "reject_fallback": true
         }
-      ]
+      ],
+      "demo_archive_sha256": "e4c58c6fb1805356a299b0076b0e10c70377508dcb31b492c946618073da9008",
+      "demo_archive": "https://codeload.github.com/godotengine/godot-demo-projects/tar.gz/52e30044658448149b04e8f69b475eebbfbd8f6e"
     },
     {
       "id": "unciv",

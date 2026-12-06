@@ -20,6 +20,7 @@ done
 emit BOOT_READY
 getprop ro.hardware.egl
 getprop ro.hardware.vulkan
+@PROFILE_CHECK@
 wm size
 wm density
 cat /proc/meminfo | head -5
@@ -42,7 +43,11 @@ emit START_RC=$rc
 # am start -W may return Status: ok even when only a Task/ActivityRecord
 # was created. Bound the extra wait for actual resumed and focused state.
 modal_requested=false
-for attempt in $(seq 1 6); do
+# Focus can arrive before the real first drawn layer (observed on Zink).
+# Keep up to twelve bounded observations, require two consecutive focused
+# and resumed snapshots before capture. Host still checks reportedDrawn.
+focused_observations=0
+for attempt in $(seq 1 12); do
     sleep 5
     emit ACTIVITY_EVIDENCE_BEGIN
     activities="$(timeout 8 dumpsys activity activities)"
@@ -53,13 +58,17 @@ for attempt in $(seq 1 6); do
     @SYSTEM_MODAL@
     if printf '%s\n' "$activities" | grep -E 'topResumedActivity|mResumedActivity' | grep -F "$PACKAGE/" &&
        printf '%s\n' "$windows" | grep -F 'mCurrentFocus' | grep -F "$PACKAGE/"; then
-        break
+        focused_observations=$((focused_observations + 1))
+        [ "$focused_observations" -lt 2 ] || break
+    else
+        focused_observations=0
     fi
 done
 timeout 15 dumpsys SurfaceFlinger --list
 # libGDX/GLSurfaceView apps report their actual GL renderer here. Framework
 # renderer props alone are not a proof of the game's own GL context.
 timeout 15 logcat -d -v brief -s AndroidGraphics:V GL2JNIView:V GLThread:V
+@GAME_LOGS@
 # Captures here are admission diagnostics, not validated gameplay checkpoints.
 @CAPTURE@
 emit DONE

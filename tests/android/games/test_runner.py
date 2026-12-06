@@ -1,6 +1,10 @@
 """Synthetic parser fixtures only; not compatibility evidence."""
 import unittest
-from run import classify, guest_script, CATALOG
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from run import classify, guest_script, CATALOG, local_export, digest, HERE
+from native_launch import command
 from frame_metrics import calculate
 from crash_evidence import analyze
 from system_modal import immersive_ok_target
@@ -20,6 +24,11 @@ GAME_ADMISSION ACTIVITY_EVIDENCE_END
 class AdmissionParser(unittest.TestCase):
     def test_boot(self):
         self.assertEqual(classify("GAME_ADMISSION PROBE_STARTED\nfirst frame",PKG),"BLOCKED_AT_BOOT")
+    def test_explicit_renderer_profile_rejection(self):
+        self.assertEqual(classify(READY+"GAME_ADMISSION RENDERER_PROFILE_REJECTED",PKG),"BLOCKED_AT_RENDERER")
+        script=guest_script(CATALOG["games"][0],"native-vulkan")
+        self.assertIn("ro.hardware.vulkan",script)
+        self.assertIn("RENDERER_PROFILE_REJECTED",script)
     def test_install(self):
         self.assertEqual(classify(READY+"Failure [x]\nGAME_ADMISSION INSTALL_RC=1",PKG),"BLOCKED_AT_INSTALL")
         self.assertEqual(classify(READY+"GAME_ADMISSION INSTALL_RC=0",PKG),"BLOCKED_AT_INSTALL")
@@ -40,6 +49,39 @@ class AdmissionParser(unittest.TestCase):
         script=guest_script(CATALOG["games"][0],"native-angle")
         self.assertIn("grep -qx 'Service package: found'",script)
         self.assertIn("RUNNING_UNLOCKED",script)
+
+class LocalExportParser(unittest.TestCase):
+    def test_pinned_local_provenance_and_variant(self):
+        game=next(g for g in CATALOG["games"] if g["id"]=="godot-squash")
+        manifest={"schema":1,"game":"godot-squash","engine":"4.3.stable.official.77dcf97d8",
+                  "engine_sha512":game["engine_macos_asset"]["sha512"],
+                  "templates_sha512":game["export_templates"]["sha512"],
+                  "demo_commit":game["demo_commit"],"demo_archive_sha256":game["demo_archive_sha256"],
+                  "seed":49301,"export_script_sha256":digest(HERE/"export_godot.py"),"variants":[]}
+        for variant in ("gles","vulkan"):
+            manifest["variants"].append({"variant":variant,"package":"org.podish.tests.squash."+variant,
+                  "asset":"squash-"+variant+".apk","activity":"com.godot.game.GodotApp",
+                  "version":"4.3-stable","status":"APK_PREFLIGHT_PASS_NOT_RUNTIME",
+                  **{k:"0"*64 for k in ("sha256","signer_sha256","project_sha256","main_script_sha256")}})
+        with TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            path=root/"export-manifest.json"
+            path.write_text(json.dumps(manifest))
+            self.assertEqual(local_export(game,"native-vulkan",path,root/"squash-vulkan.apk")["local_export_variant"],"vulkan")
+            self.assertEqual(local_export(game,"browser-angle",path,root/"squash-gles.apk")["local_export_variant"],"gles")
+            with self.assertRaises(ValueError):
+                local_export(game,"native-vulkan",path,root/"squash-gles.apk")
+            manifest["seed"]=123
+            path.write_text(json.dumps(manifest))
+            with self.assertRaises(ValueError):
+                local_export(game,"native-vulkan",path,root/"squash-vulkan.apk")
+
+    def test_native_direct_profile_is_explicit(self):
+        args=(Path("cli"),Path("trial"),[],Path("compositor"))
+        self.assertNotIn("androidboot.podish_direct_vulkan=1",command(*args))
+        self.assertIn("androidboot.podish_direct_vulkan=1",command(*args,direct_vulkan=True))
+        self.assertIn("androidboot.podish_host_gl=1",command(*args,direct_vulkan=True))
+
 
 class ModalParser(unittest.TestCase):
     def test_exact_system_button_only(self):

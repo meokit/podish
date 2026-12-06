@@ -75,7 +75,9 @@ Native framework boot deadline 240 seconds by default. Once actual
 budget. The per-run shell checks exact PackageManager and ActivityManager
 service responses and RUNNING_UNLOCKED, runs real `pm install` (90s guest timeout) and
 `am start -W` (180s guest timeout, adjusted once after observed 117s Browser launch), then repeatedly collects ActivityManager, WindowManager and
-SurfaceFlinger layer evidence. It does not interpret an ActivityRecord,
+SurfaceFlinger layer evidence (up to twelve bounded snapshots, two consecutive
+focused/resumed observations before capture; the host still checks reported
+drawn). It does not interpret an ActivityRecord,
 `Status: ok` or an Android first frame as a game-rendered frame. The
 scripts terminate only the processes/sessions they own. `--timeout`
 overrides boot deadline within 1–1200 seconds.
@@ -146,14 +148,65 @@ crash, app launch blocker or single app crash is not automatically
 generalized. Native Zink uses the same guest GLES adapter with
 `--backend native-zink --zink-library "$zink" --zink-driver "$kosmickrisp"`
 instead of `--angle-dir`, and a known-good Zink-compatible stock fixture.
-The Zink boot adapter was exercised; actual game admission is blocked. Direct lightweight
-Vulkan trusted mode A remains NOT_RUN until the game has a reviewed
-Vulkan export and its separate platform fixture is validated. Browser direct Vulkan is
-NOT_SUPPORTED; WebGPU GLES is not Vulkan passthrough. GRID remains
-PENDING_LICENSE (no purchase, DRM bypass or APK). STK's Android APK
-contains GEVulkanDriver and freedreno; the presence of native code does
-not establish which driver actually runs. Verify backend selection and
-no fallback before any Vulkan result.
+Browser direct Vulkan is NOT_SUPPORTED; WebGPU GLES is not Vulkan
+passthrough. GRID remains PENDING_LICENSE (no purchase, DRM bypass or
+APK). STK's Android APK contains GEVulkanDriver and freedreno; the
+presence of native code does not establish which driver actually runs.
+Verify backend selection and no fallback before any Vulkan result.
+
+### Pinned local Godot exports (trusted test-only APKs)
+
+The catalog pins Godot 4.3-stable official macOS engine and export
+templates by SHA512, and the official demo archive by commit and SHA256.
+Download those three exact URLs once to an external cache. The exporter
+verifies them before extracting or running anything. It isolates the
+editor and a generated local test-only signing identity, imports the
+unchanged demo assets, sets the same seed (49301), and creates two
+separate ARM64 APKs. The engine's real RenderingDevice presence and
+adapter version are logged at runtime; the Vulkan variant exits on
+a Compatibility fallback. The runner still requires actual Vulkan
+backend evidence and game pixels, not merely the renderer settings.
+Godot Compatibility requires GLES3; the current native Zink bridge
+negotiates GLES2 only, so that particular combination is NOT_SUPPORTED.
+
+```sh
+python3 "$games/export_godot.py" \
+  --engine "$godot_cache/Godot_v4.3-stable_macos.universal.zip" \
+  --templates "$godot_cache/Godot_v4.3-stable_export_templates.tpz" \
+  --source "$godot_cache/demos.tar.gz" \
+  --sdk "$HOME/Library/Android/sdk" --java "$JAVA_HOME" --build-tools "$bt" \
+  --out "$out/godot"
+
+# Both local artifacts are rechecked against the generated export
+# manifest, actual APK hashes, local signer and API33 signature.
+python3 "$games/run.py" --game godot-squash --backend native-angle \
+  --preflight-only --local-export-manifest "$out/godot/export-manifest.json" \
+  --apk "$out/godot/squash-gles.apk" --build-tools "$bt" --out "$out/gles-apk"
+
+# Trusted mode A only: the explicit host-GL+direct-Vulkan stock profile
+# keeps ANGLE for Android framework rendering and the actual direct
+# KosmicKrisp ICD is selected for the game. No VVL during performance runs.
+python3 graphics/bridge/generate.py "$out/vulkan.podish-direct.so" --full --hal
+python3 "$games/run.py" --game godot-squash --backend native-vulkan \
+  --local-export-manifest "$out/godot/export-manifest.json" \
+  --apk "$out/godot/squash-vulkan.apk" --build-tools "$bt" \
+  --fixture "$native_stock_fixture" --cli "$cli" --dotnet "$dotnet" \
+  --angle-dir "$angle_dir" --compositor "$compositor" \
+  --vulkan-hal "$out/vulkan.podish-direct.so" --vulkan-driver "$kosmickrisp" \
+  --out "$out/godot-vulkan"
+```
+
+Use a stock fixture with the combined host-GL/direct-Vulkan profile
+in its trusted GPU configuration. The runner accepts the locally built
+manifest for Squash only (not a trust attestation for an arbitrary
+APK); STK Vulkan selection and a stable compatible TPS export remain
+separate unvalidated work. Godot 4.3's Vulkan template emits some
+string-valued manifest attributes that legacy AAPT cannot parse;
+AAPT2 reads the original APK metadata without patching the signature
+or feature declarations. Both exported variants passed API33
+`apksigner` verification and ARM64 AAPT2 metadata checks. This is
+APK preflight, not proof of runtime compatibility.
+
 
 ## Evidence and status
 
