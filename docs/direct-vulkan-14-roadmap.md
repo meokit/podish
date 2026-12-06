@@ -1,5 +1,7 @@
 # Direct Vulkan 1.4 roadmap — first promoted extension slice
 
+> Historical restricted implementation: superseded by [Vulkan lightweight passthrough](vulkan-lightweight-passthrough.md).
+
 Baseline: Android branch `8be2f310`. Only the explicitly selected trusted
 KosmicKrisp ICD is supported (`PODISH_KOSMICKRISP_LIBRARY`, actual driver
 ID 28). Guest HAL and token personalities remain a **restricted, experimental

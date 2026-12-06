@@ -87,6 +87,58 @@ public sealed class DirectVulkanPassthroughTests
         Assert.True(G.DependenciesSatisfied("(A+B),C", name => name == "C"));
     }
 
+    [Theory]
+    [InlineData(0, false, false)]
+    [InlineData(0, true, true)]
+    [InlineData(1, false, true)]
+    public void DeviceExtensionDependenciesUseNegotiatedInstanceApi(int minor, bool properties2, bool expected)
+    {
+        const string ext = "VK_KHR_push_descriptor";
+        var host = new Dictionary<string, uint> { [ext] = 2, ["VK_KHR_copy_commands2"] = 1 };
+        uint instance = (1u << 22) | ((uint)minor << 12);
+        uint physical = (1u << 22) | (4u << 12) | 354;
+        var enabled = new HashSet<string>(StringComparer.Ordinal);
+        if (properties2) enabled.Add("VK_KHR_get_physical_device_properties2");
+        var advertised = DirectVulkanDevice.FilterDeviceExtensions(host, instance, physical, enabled);
+        Assert.Equal(expected, advertised.ContainsKey(ext));
+        Assert.Equal(expected, advertised.ContainsKey("VK_KHR_copy_commands2"));
+        // A newer instance also cannot promote a dependency on an older physical device.
+        Assert.Empty(DirectVulkanDevice.FilterDeviceExtensions(host, physical, 1u << 22, new HashSet<string>()));
+    }
+
+    [Theory]
+    [InlineData("vkCmdPushDescriptorSet", false)]
+    [InlineData("vkCmdPushDescriptorSet2", false)]
+    [InlineData("vkUpdateDescriptorSets", true)]
+    public void OnlyPushDescriptorsIgnoreDestinationSet(string command, bool expected)
+    {
+        var fields = new DirectVulkanDevice.DescriptorFieldSelection();
+        Assert.Equal(expected, fields.IsActive(command, "VkWriteDescriptorSet", "dstSet", 2));
+    }
+
+    [Fact]
+    public void DescriptorTypeIsScopedToImageInfoArrayAndResetOnLeavingWrite()
+    {
+        var fields = new DirectVulkanDevice.DescriptorFieldSelection();
+        const string command = "vkUpdateDescriptorSets";
+        Assert.True(fields.IsActive(command, "VkWriteDescriptorSet", "pImageInfo", 2));
+        for (int i = 0; i < 2; i++)
+        {
+            Assert.False(fields.IsActive(command, "VkDescriptorImageInfo", "sampler"));
+            Assert.True(fields.IsActive(command, "VkDescriptorImageInfo", "imageView"));
+            fields.EndAggregate("VkDescriptorImageInfo"); // do not reset midway through an array
+        }
+        Assert.False(fields.IsActive(command, "VkWriteDescriptorSet", "pBufferInfo", 2));
+        Assert.True(fields.IsActive(command, "VkDescriptorImageInfo", "sampler"));
+        Assert.True(fields.IsActive(command, "VkWriteDescriptorSet", "pImageInfo", 0));
+        Assert.False(fields.IsActive(command, "VkDescriptorImageInfo", "imageView"));
+        fields.EndAggregate("VkWriteDescriptorSet");
+        Assert.True(fields.IsActive(command, "VkDescriptorImageInfo", "imageView"));
+        Assert.True(fields.IsActive(command, "VkWriteDescriptorSet", "pImageInfo", 2));
+        Assert.True(fields.IsActive(command, "VkCopyDescriptorSet", "dstSet"));
+        Assert.True(fields.IsActive(command, "VkDescriptorImageInfo", "sampler"));
+    }
+
     [Fact]
     public void PNextCycleDepthAndOutputUnknownAreHandledWithoutGuestLinkWrites()
     {

@@ -10,17 +10,22 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "graphics/bridge"))
-from abi import VULKAN_INVENTORY, VULKAN_PROMOTED_STRUCTURES
+from vulkan_codegen import REGISTRY, STRUCTURES, canonical_structure, layout, stype
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("headers", type=Path)
 p.add_argument("--cc", default="clang")
 args = p.parse_args()
 lines = ["#include <stddef.h>", "#include <vulkan/vulkan.h>", '_Static_assert(sizeof(void*) == 8, "LP64 required");']
-for name, stype, size in VULKAN_PROMOTED_STRUCTURES:
-    constant = VULKAN_INVENTORY["structures"][name]["members"][0]["values"]
+promoted = sorted({canonical_structure(name) for ext in REGISTRY["promoted"].values()
+                   for name in ext["types"] if name in STRUCTURES})
+promoted = [name for name in promoted if stype(name) is not None
+            and any(field.name == "pNext" for field in layout(name).fields)]
+for name in promoted:
+    size = layout(name).size
+    constant = next(m["values"] for m in STRUCTURES[name]["members"] if m["name"] == "sType")
     lines.extend([f'_Static_assert(sizeof({name}) == {size}, "{name} size");',
-                  f'_Static_assert({constant} == {stype}, "{name} sType");',
+                  f'_Static_assert({constant} == {stype(name)}, "{name} sType");',
                   f'_Static_assert(offsetof({name}, pNext) == 8, "{name} pNext");'])
 lines.append('_Static_assert(sizeof(VkDescriptorUpdateTemplateEntry) == 32, "template entry LP64");')
 # Native-only VkFormatProperties3 chain used by depth comparison policy.
@@ -227,4 +232,4 @@ with tempfile.TemporaryDirectory() as d:
     source = Path(d) / "abi.c"
     source.write_text("\n".join(lines))
     subprocess.run([args.cc, "-std=c11", "-Wall", "-Werror", "-fsyntax-only", "-I", str(args.headers), str(source)], check=True)
-print(f"PASS: {len(VULKAN_PROMOTED_STRUCTURES)} promoted LP64 structure layouts and sTypes")
+print(f"PASS: {len(promoted)} promoted LP64 structure layouts and sTypes")

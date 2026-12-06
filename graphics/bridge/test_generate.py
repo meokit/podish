@@ -6,22 +6,22 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from abi import VULKAN, VULKAN_ANDROID, VULKAN_HAL, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry, vulkan_argument_locations, vulkan_frame_words
+from abi import VULKAN_FULL, VULKAN_ANDROID, VULKAN_FULL_HAL, VULKAN_HAL_SONAME, VULKAN_REGISTRY, vulkan_entry, vulkan_argument_locations, vulkan_frame_words
 from generate import PAGE, SONAME, elf, thunks, write_if_changed, emit_vulkan_arguments
 from elf import Code
-from abi import VULKAN_INVENTORY, VULKAN_PROMOTED_POLICY, VULKAN_PROMOTED_STRUCTURES, vulkan_canonical_name
+from abi import VULKAN_INVENTORY
 
 
 class GeneratedElfTests(unittest.TestCase):
     def test_registry_signatures(self):
         self.assertGreater(len(VULKAN_REGISTRY), 234)
         self.assertEqual(len(VULKAN_ANDROID), 4)
-        self.assertEqual(VULKAN_HAL, VULKAN + VULKAN_ANDROID)
+        self.assertEqual(VULKAN_FULL_HAL, VULKAN_FULL + VULKAN_ANDROID)
         self.assertEqual(vulkan_argument_locations("vkAcquireImageANDROID"), [("x", i) for i in range(5)])
         self.assertEqual(vulkan_argument_locations("vkGetSwapchainGrallocUsage2ANDROID"), [("x", i) for i in range(6)])
         self.assertIn(b"vkAcquireImageANDROID\0", thunks(hal=True))
         self.assertNotIn(b"vkAcquireImageANDROID\0", thunks()[0])
-        self.assertTrue(({e[0] for e in VULKAN} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}).issubset(VULKAN_REGISTRY))
+        self.assertTrue(({e[0] for e in VULKAN_FULL} | {"vkGetInstanceProcAddr", "vkGetDeviceProcAddr"}).issubset(VULKAN_REGISTRY))
         self.assertEqual(VULKAN_REGISTRY["vkWaitForFences"][1][-1], ["uint64_t timeout", "uint64_t"])
         self.assertEqual(len(VULKAN_REGISTRY["vkCmdWaitEvents"][1]), 11)
         self.assertEqual(vulkan_argument_locations("vkCmdSetLineWidth"), [("x", 0), ("s", 0)])
@@ -39,20 +39,19 @@ class GeneratedElfTests(unittest.TestCase):
         self.assertTrue(any(f["name"] == "fullDrawIndexUint32"
                             for req in VULKAN_INVENTORY["core"]["1.4"]["featureRequirements"]
                             for f in req["features"]))
-        entries = {e[0]: e for e in VULKAN}
-        for name, op, bit, scope in VULKAN_PROMOTED_POLICY:
-            canonical = vulkan_canonical_name(name)
-            self.assertIn(name, entries)
-            self.assertIn(canonical, entries)
-            self.assertNotEqual(entries[canonical][1], op)  # distinct resolver spellings
-            self.assertEqual(entries[name][1], op)
+        entries = {e[0]: e for e in VULKAN_FULL}
+        for name, canonical in VULKAN_INVENTORY["aliases"].items():
+            if name not in entries or canonical not in entries:
+                continue  # Registry includes excluded extensions for ABI audit.
+            self.assertNotEqual(entries[canonical][1], entries[name][1])
             self.assertEqual(vulkan_argument_locations(name), vulkan_argument_locations(canonical))
-            self.assertIn(bit, (1, 2, 4, 8, 64, 128, 256, 512, 1024, 8192, 32768, 131072, 262144, 524288, 1048576, 2097152, 4194304))
-            self.assertEqual(entries[name][-1], scope)
-        self.assertEqual(len({s for _, s, _ in VULKAN_PROMOTED_STRUCTURES}), len(VULKAN_PROMOTED_STRUCTURES))
-        for name, _, size in VULKAN_PROMOTED_STRUCTURES:
-            self.assertIn(name, VULKAN_INVENTORY["structures"])
-            self.assertEqual(size % 8, 0)
+            self.assertEqual(entries[name][-1], entries[canonical][-1])
+        # Representative frozen wire identities, including HAL-only commands.
+        for name, op in {"vkCreateInstance": 1, "vkWaitForFences": 70,
+                         "vkGetPhysicalDeviceFeatures2KHR": 141, "vkQueueSubmit2KHR": 167,
+                         "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR": 187}.items():
+            self.assertEqual(entries[name][1], op)
+        self.assertEqual([e[1] for e in VULKAN_ANDROID], [137, 138, 139, 140])
 
     def test_mixed_fp_and_long_frames(self):
         code = Code()
@@ -81,7 +80,7 @@ class GeneratedElfTests(unittest.TestCase):
     def test_extended_argument_frame(self):
         code, symbols = thunks()
         offsets = {name: offset for name, offset, _ in symbols}
-        for name, _, argc, *_ in VULKAN:
+        for name, _, argc, *_ in VULKAN_FULL:
             if not 6 < argc <= 10:
                 continue
             at = offsets[name]
@@ -163,7 +162,7 @@ class GeneratedElfTests(unittest.TestCase):
         def string(offset):
             return strings[offset:].split(b"\0", 1)[0].decode()
         self.assertEqual(string(tags[14]), SONAME)
-        expected = [name for name, *_ in VULKAN] + ["vkGetInstanceProcAddr", "vkGetDeviceProcAddr"]
+        expected = [name for name, *_ in VULKAN_FULL] + ["vkGetInstanceProcAddr", "vkGetDeviceProcAddr"]
         buckets, chains = struct.unpack_from("<II", image, tags[4])
         self.assertEqual((buckets, chains), (1, len(expected) + 1))
         table = struct.unpack_from("<" + "I" * (buckets + chains), image, tags[4] + 8)

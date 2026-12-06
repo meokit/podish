@@ -301,18 +301,20 @@ def write_if_changed(path, content):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=pathlib.Path)
-    parser.add_argument("--host", type=pathlib.Path, help="emit matching C# wire constants")
+    parser.add_argument("--host", type=pathlib.Path, help="emit matching GLES C# wire constants")
     parser.add_argument("--full", action="store_true", help="compatibility flag; full Vulkan personality is now the only one")
     parser.add_argument("--passthrough-host", type=pathlib.Path, help="emit full lightweight host generated code")
     parser.add_argument("--hal", action="store_true", help="emit experimental AArch64 Vulkan HAL personality")
     parser.add_argument("--gles", choices=("i386", "aarch64"), help="generate the selected GLES core library")
     args = parser.parse_args()
     if args.hal:
-        if args.gles or args.host:
+        if args.gles or args.host or args.passthrough_host:
             parser.error("--hal emits a separate guest resource only")
         write_if_changed(args.output, thunks(hal=True))
         return
     if args.gles:
+        if args.passthrough_host:
+            parser.error("--passthrough-host is only for Vulkan")
         from gles import generate_gles, SONAMES
         from abi import GLES_STRING_ADDRESS, GLES_STRING_INDEX_ADDRESS, GLES_IOCTL32, GLES_IOCTL64, GLES_WORDS
         write_if_changed(args.output, generate_gles(args.gles))
@@ -330,13 +332,12 @@ def main():
                       "}\n")
             write_if_changed(args.host, source.encode("utf-8"))
         return
+    if args.host:
+        parser.error("--host is for GLES; use --passthrough-host for Vulkan")
     write_if_changed(args.output, elf(SONAME, *thunks()))
     if args.passthrough_host:
         from vulkan_codegen import generate_host
         write_if_changed(args.passthrough_host, generate_host().encode("utf-8"))
-    if args.host:
-        from vulkan_codegen import generate_host
-        write_if_changed(args.host, generate_host().encode("utf-8"))
 
 
 if __name__ == "__main__":

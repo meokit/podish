@@ -9,6 +9,45 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class DirectVulkanDevice
 {
+    // The descriptor type belongs only to the current write's image-info
+    // array. Other structures and completed writes must not inherit it.
+    internal struct DescriptorFieldSelection
+    {
+        private uint? _imageType;
+
+        internal bool IsActive(string command, string layout, string field, uint descriptorType = 0)
+        {
+            if (layout == "VkWriteDescriptorSet")
+            {
+                _imageType = null;
+                if (field == "dstSet" && (command is "vkCmdPushDescriptorSet" or "vkCmdPushDescriptorSet2"))
+                    return false; // The native command ignores dstSet.
+                if (field == "pImageInfo")
+                {
+                    if (descriptorType is not (0 or 1 or 2 or 3 or 10)) return false;
+                    _imageType = descriptorType;
+                }
+                else if (field == "pBufferInfo") return descriptorType is 6 or 7 or 8 or 9;
+                else if (field == "pTexelBufferView") return descriptorType is 4 or 5;
+            }
+            else if (layout == "VkDescriptorImageInfo")
+            {
+                if (_imageType is uint type)
+                {
+                    if (field == "sampler") return type is 0 or 1;
+                    if (field == "imageView") return type != 0;
+                }
+            }
+            else _imageType = null;
+            return true;
+        }
+
+        internal void EndAggregate(string layout)
+        {
+            if (layout == "VkWriteDescriptorSet") _imageType = null;
+        }
+    }
+
     // A synchronous native call owns its scratch graph. Stack pages cover
     // common commands; pooled pinned slabs cover variable arrays. All guest
     // pointer translation happens before entering the driver.
@@ -67,7 +106,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         private readonly Dictionary<int, nint> _prepared = [];
         private List<(G.Aggregate Layout, G.Field Field, ulong Guest, nint Host)>? _fieldOutputs;
         private List<ulong>? _androidPresentation;
-        private uint _descriptorType = uint.MaxValue;
+        private DescriptorFieldSelection _descriptorFields;
 
         internal CallContext(DirectVulkanDevice owner, Session session, FiberTask task, G.Command command, byte* scratch, int length)
         {
@@ -319,6 +358,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         }
         public bool FieldActive(G.Aggregate layout, G.Field field, ulong guest, nint host, bool output)
         {
+            if (!_descriptorFields.IsActive(Command.Canonical, layout.Name, field.Name,
+                layout.Name == "VkWriteDescriptorSet" ? Read32(Task, guest + 36) : 0)) return false;
             if (layout.Name == "VkPushDescriptorSetWithTemplateInfo" && field.Name == "pData") return false;
             if (layout.Name == "VkDescriptorSetLayoutBinding" && field.Name == "pImmutableSamplers")
                 return Read32(Task, guest + 4) is 0 or 1;
@@ -327,18 +368,6 @@ internal sealed unsafe partial class DirectVulkanDevice
                 uint type = Read32(Task, guest + 32);
                 if (field.Name == "descriptorSetLayout") return type == 0;
                 if (field.Name == "pipelineLayout") return type == 1;
-            }
-            if (layout.Name == "VkWriteDescriptorSet")
-            {
-                _descriptorType = Read32(Task, guest + 36);
-                if (field.Name == "pImageInfo") return _descriptorType is 0 or 1 or 2 or 3 or 10;
-                if (field.Name == "pBufferInfo") return _descriptorType is 6 or 7 or 8 or 9;
-                if (field.Name == "pTexelBufferView") return _descriptorType is 4 or 5;
-            }
-            if (layout.Name == "VkDescriptorImageInfo" && _descriptorType != uint.MaxValue)
-            {
-                if (field.Name == "sampler") return _descriptorType is 0 or 1;
-                if (field.Name == "imageView") return _descriptorType != 0;
             }
             if ((layout.Name is "VkGraphicsPipelineCreateInfo" or "VkComputePipelineCreateInfo") && field.Name == "basePipelineHandle")
                 return (Read32(Task, guest + 16) & 4) != 0;
@@ -389,6 +418,7 @@ internal sealed unsafe partial class DirectVulkanDevice
         public void BeforeOutput(G.Aggregate layout, nint host) => Owner.FilterOutput(this, layout, host);
         public void AfterInput(G.Aggregate layout, nint host)
         {
+            _descriptorFields.EndAggregate(layout.Name);
             if (layout.SType is int type && *(int*)host != type)
                 throw new VkFailure(InitializationFailed);
             if (Device?.HostImport == true && (layout.Name is "VkBufferCreateInfo" or "VkImageCreateInfo"))

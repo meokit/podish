@@ -31,6 +31,12 @@ internal sealed unsafe partial class DirectVulkanDevice
         return result;
     }
 
+    // Device extension dependencies use the API that the instance and
+    // physical device can actually negotiate, not just the physical maximum.
+    internal static Dictionary<string, uint> FilterDeviceExtensions(IReadOnlyDictionary<string, uint> host,
+        uint instanceApi, uint physicalApi, IReadOnlySet<string> instanceExtensions) =>
+        FilterExtensions(host, "device", Math.Min(instanceApi, physicalApi), instanceExtensions);
+
     private Dictionary<string, uint> EnumerateHostExtensions(nint instance, nint physical)
     {
         nint p = Proc(instance, physical == 0 ? "vkEnumerateInstanceExtensionProperties" : "vkEnumerateDeviceExtensionProperties");
@@ -115,7 +121,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             if (physical.MapAlignment == 0 || (physical.MapAlignment & (physical.MapAlignment - 1)) != 0)
                 throw new VkFailure(InitializationFailed);
             var host = EnumerateHostExtensions(instance, physical.Native);
-            physical.AvailableExtensions = FilterExtensions(host, "device", physical.Api, s.Extensions);
+            physical.AvailableExtensions = FilterDeviceExtensions(host, s.Api, physical.Api, s.Extensions);
             physical.MemoryProperties = new byte[520];
             fixed (byte* p = physical.MemoryProperties)
                 ((delegate* unmanaged<nint, void*, void>)Proc(instance, "vkGetPhysicalDeviceMemoryProperties"))(physical.Native, p);
@@ -197,7 +203,7 @@ internal sealed unsafe partial class DirectVulkanDevice
             foreach (nint physical in EnumeratePhysical(s.Instance!.Native))
             {
                 var host = EnumerateHostExtensions(s.Instance.Native, physical);
-                names.UnionWith(FilterExtensions(host, "device", PhysicalApi(s.Instance.Native, physical), s.Extensions).Keys);
+                names.UnionWith(FilterDeviceExtensions(host, s.Api, PhysicalApi(s.Instance.Native, physical), s.Extensions).Keys);
                 if (_nativeBuffersRequested && s.Hal && host.ContainsKey("VK_EXT_external_memory_host") &&
                     ExternalBufferImportable(s.Instance.Native, physical, ForeignHostMemory, 0, 3)) names.Add("VK_ANDROID_native_buffer");
             }

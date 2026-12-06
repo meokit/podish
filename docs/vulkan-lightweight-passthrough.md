@@ -111,13 +111,107 @@ loader (optional `PODISH_VULKAN_LOADER_LIBRARY`, default Homebrew or
 VK_DRIVER_ID_MESA_KOSMICKRISP; host-only debug-utils messages appear in the
 host log. Validation is off by default.
 
-## Mode B (design only)
+## Security boundary and diagnostics
 
-An untrusted broker would isolate native GPU execution in a separate process
-with independently owned handle/memory tables, policy enforcement, a bounded
-IPC protocol, and failure/restart handling. It cannot simply share host
-pointers or the trusted Mode A arena. No such broker, IPC process, or
-untrusted-mode claim is implemented here.
+**Vulkan Validation Layers (VVL) are not a security boundary.** VVL is a
+development-time diagnostic for Vulkan valid-usage requirements (VUIDs).
+A successful run with zero VVL errors is evidence about the tested workload,
+not a security audit or proof of either Vulkan conformance or safe processing
+of arbitrary input. VVL is optional in both modes.
+
+### Mode A — trusted guest, in-process native ICD (implemented)
+
+Use Mode A for trusted guest applications and a trusted host ICD. Applications
+are expected to follow Vulkan valid usage, including synchronization and
+shader/resource lifetime rules. The emulation process and native driver
+share an address space; the native driver remains responsible for Vulkan
+semantics. The transport retains the following defensive checks even with
+VVL disabled:
+
+- Guest addresses are translated through the guest memory interface; native
+  pointers, callbacks and function addresses are not supplied by the guest
+  as host addresses. Generated layouts, checked lengths and arithmetic,
+  bounded scratch allocation (256 MiB per call), output capacities and
+  bounded/cycle-checked pNext chains protect the ABI translation boundary.
+- Native handles are resolved through session-scoped, kind-checked and
+  ownership-checked tables; non-dispatchable handles have generation IDs.
+  Guest-writable dispatch wrappers are not authoritative. Native object
+  and backing references are retained through detached calls and retirement.
+- API and extension exposure is based on real host support and explicit
+  policy. Device-extension dependencies use the lesser of the negotiated
+  instance and physical-device versions, with enabled instance extensions
+  available as alternative dependencies. Unsupported transports and features
+  remain filtered. PGR1 remains a separately validated backing/epoch contract.
+
+These are transport correctness and memory/lifetime defenses, not a complete
+malicious-guest containment strategy. The bridge does not validate arbitrary
+SPIR-V semantics, enforce global VRAM quotas, or guarantee progress of hostile
+GPU workloads. It does not protect the host process against native ICD shader
+compiler or driver vulnerabilities, or the host against Metal/kernel driver
+vulnerabilities. A driver hang can require quarantining still-live objects
+until process exit. Do not use Mode A to run untrusted guest GPU workloads.
+
+### Mode B — isolated broker for untrusted guests (design only)
+
+Mode B is a separate, future architecture, not a configuration switch of
+the present bridge. The trust boundary would be an OS-isolated broker plus
+a strictly validated IPC interface, rather than the in-process ICD.
+
+- **Isolation:** launch a dedicated low-privilege broker for each isolation
+  domain, owning its native device, handle tables, allocations and worker
+  threads. Use a macOS Seatbelt sandbox with only the Metal/GPU services,
+  IPC endpoints and shared-memory capabilities necessary for that broker.
+  Deny ambient filesystem and network access; any immutable system/driver
+  code loading needed for initialization is restricted to trusted host
+  provisioning. The broker receives explicit capabilities, not guest-chosen
+  paths or arbitrary host file descriptors. Keep secrets and unrelated
+  emulator state outside the broker.
+- **Protocol:** reuse the same pinned vk.xml generator to describe command
+  IDs, scalars, array lengths and aggregate/pNext schemas in a versioned,
+  fixed-width cross-process serialization protocol. Validate message
+  sizes, offsets, counts, session IDs, handle generations and ownership
+  independently on receipt, reconstruct native structures in broker memory,
+  and return only serialized results. No native or guest virtual address
+  is a cross-process capability. Batch vkCmd* records per command buffer
+  to amortize IPC overhead while preserving order and call/recording
+  dependencies; submit the resulting native command buffers to the driver,
+  not a software GPU submission FIFO.
+- **Shared backing:** pass only explicitly authorized, typed descriptors
+  over IPC (e.g. Unix-domain socket FD transfer). Verify identity, size,
+  permissions and lifetime of each backing. PGR1 linear backing and eligible
+  HOST_VISIBLE allocations can use shared pages mapped on both sides,
+  retaining zero-copy data access while keeping control messages and native
+  pointers private. Preserve PGR1 epochs, fence publication and consumer
+  retirement; do not publish a failed or incomplete frame.
+- **Defense in depth:** optionally run spirv-val for structural shader
+  validation, enforce per-domain GPU-memory and object quotas, bound IPC
+  messages and outstanding work, and monitor responsiveness. Neither
+  spirv-val nor VVL substitutes for process isolation. Kernel/Metal GPU
+  driver vulnerabilities remain outside what a user-space sandbox alone
+  can guarantee.
+- **Failure:** on broker crash or watchdog timeout, fail closed: mark the
+  affected device lost, complete pending calls with VK_ERROR_DEVICE_LOST
+  where the API returns a result, invalidate the broker's handle generation
+  and terminate/reap the broker. Close transferred descriptors and retire
+  shared backing references safely. The OS reclaims all process-owned
+  address-space and descriptor resources at exit, eliminating the need
+  to keep a hung timeline wait quarantined in the main process. GPU/kernel
+  resource reclamation still depends on OS/driver recovery; a kernel hang
+  is not solved by a user-space broker. Any restarted broker is a new
+  session, never a continuation using old handles.
+
+No Mode B broker, protocol, sandbox profile or shader validator is implemented.
+
+## Linux / Wayland reuse (design direction)
+
+The same Python ELF generator, command metadata, resolver table and
+VK_LOADER_DATA dispatch wrapper can serve an AArch64 Linux ICD with the
+appropriate loader interface. A Linux native driver backend would negotiate
+its own ABI profile, actual capabilities and platform policy. Presentation
+can reuse PGR1 linear PRIME backing and Wayland zwp_linux_dmabuf_v1 imports,
+including explicit fence/epoch ownership and consumer retirement. This is
+a reuse path, not a claim that a Linux ICD or generic external-memory WSI
+is implemented by this macOS/Android bridge.
 
 ## Gate checks
 
@@ -128,6 +222,7 @@ python3 tests/vulkan/verify-passthrough-generated.py --dotnet ./.tmp/dotnet12-sd
 python3 graphics/generate.py --check
 ./.tmp/dotnet12-sdk/dotnet build Podish.Cli -c Release -p:FiberishSkipNativeBuild=true
 ./.tmp/dotnet12-sdk/dotnet build Podish.Cli -c Release -p:FiberishSkipNativeBuild=true -p:FiberAArch64Smp=true
+./.tmp/dotnet12-sdk/dotnet build Podish.Core -c Release -p:FiberishForceBrowserWasm=true -p:FiberishSkipNativeBuild=true
 ./.tmp/dotnet12-sdk/dotnet test Podish.Wayland.Tests -c Release -p:FiberishSkipNativeBuild=true
 ./.tmp/dotnet12-sdk/dotnet test Fiberish.Tests -c Release -p:FiberishSkipNativeBuild=true \
   --filter 'FullyQualifiedName~Pgr1|FullyQualifiedName~SharedGpu|FullyQualifiedName~DirectVulkan'

@@ -1,5 +1,7 @@
 # Generated native Vulkan bridge (experimental)
 
+> Historical restricted implementation: superseded by [Vulkan lightweight passthrough](vulkan-lightweight-passthrough.md).
+
 > **Current backend policy:** Only the pinned, packaged KosmicKrisp host ICD is
 > supported. Historical multi-driver results below describe earlier experiments,
 > not supported configurations. Use `PODISH_KOSMICKRISP_LIBRARY`; see
