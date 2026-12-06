@@ -106,12 +106,6 @@ internal static class ContainerStorageMounts
                 .ReadSuper(type, 0, volume.StorePath, SilkFsOptions.FromSource(volume.StorePath, quotaBytes));
         });
 
-    internal static ContainerFileSystemMount PersistentFs(NativeDataVolume volume, long quotaBytes) =>
-        new(volume.GuestPath, "data-volume", runtime =>
-            PersistentIndexedSuperBlock.Open(runtime.DeviceNumbers, runtime.MemoryContext,
-                new NativePersistentVolumeStorage(Path.Combine(volume.StorePath, NativePersistentVolumeStorage.FileName)),
-                quotaBytes));
-
     internal static void ValidateTargets(IEnumerable<string> targets)
     {
         var seen = new List<string>();
@@ -124,18 +118,12 @@ internal static class ContainerStorageMounts
     }
 
     /// <summary>Exclusively lease an explicit native volume for a whole session or stopped-volume export.</summary>
-    internal static FileStream AcquireVolumeLease(string storePath, bool mustExist = false, string format = "silkfs")
+    internal static FileStream AcquireVolumeLease(string storePath, bool mustExist = false)
     {
         if (OperatingSystem.IsBrowser())
             throw new PlatformNotSupportedException("Native volume paths are not available in browsers.");
 
-        var marker = format switch
-        {
-            "silkfs" => "metadata.sqlite3",
-            "persistentfs" => NativePersistentVolumeStorage.FileName,
-            _ => throw new ArgumentException("Unknown data volume format.")
-        };
-        var otherMarker = format == "silkfs" ? NativePersistentVolumeStorage.FileName : "metadata.sqlite3";
+        const string marker = "metadata.sqlite3";
         if (mustExist && !File.Exists(Path.Combine(storePath, marker)))
             throw new DirectoryNotFoundException("Existing data volume required.");
 
@@ -144,8 +132,6 @@ internal static class ContainerStorageMounts
             FileAccess.ReadWrite, FileShare.None);
         try
         {
-            if (File.Exists(Path.Combine(storePath, otherMarker)))
-                throw new IOException("Data volume exists in a different storage format.");
             if (!File.Exists(Path.Combine(storePath, marker)) &&
                 Directory.EnumerateFileSystemEntries(storePath).Any(entry =>
                     Path.GetFileName(entry) != ".podish-volume.lock"))

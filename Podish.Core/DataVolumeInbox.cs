@@ -1,3 +1,4 @@
+using Fiberish.Native;
 using Fiberish.VFS;
 
 namespace Podish.Core;
@@ -6,14 +7,16 @@ namespace Podish.Core;
 /// This is not an Android app-private-data or package installation API.</summary>
 public static class DataVolumeInbox
 {
-    public static void ImportFile(PersistentIndexedSuperBlock volume, string fileName, IPersistentVolumeStorage source)
+    public static void ImportFile(SilkSuperBlock volume, string fileName, Stream source)
     {
         if (string.IsNullOrEmpty(fileName) || fileName is "." or ".." || fileName.Contains('/') ||
             fileName.Contains('\\') || fileName.Contains('\0') ||
             FsEncoding.EncodeUtf8(fileName).Length > 255)
             throw new ArgumentException("Upload must have a single valid filename.");
         var name = FsName.FromString(fileName);
-        if (volume.QuotaBytes > 0 && source.Length > Math.Max(0, volume.QuotaBytes - volume.UsedBytes))
+        var length = source.Length - source.Position;
+        if (length < 0) throw new IOException("Invalid upload source length.");
+        if (volume.QuotaBytes > 0 && length > Math.Max(0, volume.QuotaBytes - volume.UsedBytes))
             throw new IOException("Upload exceeds logical data volume quota.");
         var root = volume.Root;
         var rootInode = root.Inode!;
@@ -32,46 +35,53 @@ public static class DataVolumeInbox
             Check(rootInode.Mkdir(inbox, 0x1ED, 0, 0), "create upload inbox");
             createdInbox = true;
         }
-        if (inbox.Inode is not { Type: InodeType.Directory } directory)
+        if (inbox.Inode is not SilkInode { Type: InodeType.Directory } directory)
             throw new IOException("The upload inbox is not a directory.");
 
-        var temporary = FsName.FromString(".podish-upload-" + Guid.NewGuid().ToString("N"));
-        var staged = new Dentry(temporary, null, inbox, volume);
-        bool stagedCreated = false;
-        bool renamed = false;
+        bool published = false;
         var mount = new Mount(volume, root);
         mount.Get();
         try
         {
-            Check(directory.Create(staged, 0x1A4, 0, 0), "create upload staging file");
-            stagedCreated = true;
-            var file = new LinuxFile(staged, FileFlags.O_WRONLY, mount);
-            try
+            using (var file = directory.OpenUnlinkedStagingFile(inbox, mount, 0x1A4))
             {
-                staged.Inode!.Open(file);
+                var inode = file.OpenedInode!;
                 byte[] buffer = new byte[64 * 1024];
-                long position = 0;
-                while (position < source.Length)
+                long position = 0, writtenBack = 0;
+                while (position < length)
                 {
-                    int read = source.Read(position, buffer.AsSpan(0, (int)Math.Min(buffer.Length, source.Length - position)));
+                    int read = source.Read(buffer.AsSpan(0, (int)Math.Min(buffer.Length, length - position)));
                     if (read <= 0) throw new EndOfStreamException("Upload staging file ended prematurely.");
-                    int written = staged.Inode.WriteFromHost(null, file, buffer.AsSpan(0, read), position);
+                    int written = inode.WriteFromHost(null, file, buffer.AsSpan(0, read), position);
                     Check(written, "write upload");
                     if (written != read) throw new IOException("Upload did not fit in the data volume.");
                     position += written;
+                    // Bound the dirty cache footprint while uploading very large files.
+                    if (position - writtenBack >= 512 * 1024)
+                    {
+                        var firstPage = writtenBack / LinuxConstants.PageSize;
+                        var lastPage = position / LinuxConstants.PageSize - 1;
+                        Check(inode.WritePages(file,
+                            new WritePagesRequest(firstPage, lastPage, PageWritebackMode.WritebackOnly)), "stage upload data");
+                        for (var page = firstPage; page <= lastPage; page++)
+                            inode.ReleaseFolio(page);
+                        writtenBack = (lastPage + 1) * LinuxConstants.PageSize;
+                    }
                 }
+                Check(inode.WritePages(file, new WritePagesRequest(0, long.MaxValue, PageWritebackMode.Durable)), "sync upload");
+                var destination = new Dentry(name, null, inbox, volume);
+                Check(directory.Link(destination, inode), "publish uploaded file");
+                published = true;
+                // The anonymous dentry is not a namespace alias of the published file.
+                file.Dentry.UnbindInode("DataVolumeInbox.publish");
             }
-            finally { file.Close(); }
-            Check(directory.Rename(temporary.Bytes, directory, name.Bytes), "publish uploaded file");
-            renamed = true;
-            Check(volume.Commit(), "persist uploaded file");
+            volume.FlushVolume();
         }
         finally
         {
             try
             {
-                if (stagedCreated && !renamed) Check(directory.Unlink(temporary.Bytes), "clean incomplete upload");
-                if (createdInbox && !renamed) _ = rootInode.Rmdir("inbox");
+                if (createdInbox && !published) _ = rootInode.Rmdir("inbox");
             }
             finally { mount.Put(); }
         }

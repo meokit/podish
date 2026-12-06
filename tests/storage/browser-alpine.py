@@ -12,6 +12,7 @@ from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import shlex
+import sqlite3
 import sys
 import tarfile
 from threading import Thread, Lock
@@ -54,11 +55,11 @@ window.uploadVolume = async (id, quota) => {
     catch (e) { duplicateRejected = /already exists/.test(String(e)); }
     if (!duplicateRejected) throw Error('Upload did not reject duplicate filename');
 };
-window.exportVolume = async (id) => {
-    const archive = await client.exportDataVolume(id, true);
+window.exportVolume = async (id, gzip) => {
+    const archive = await client.exportDataVolume(id, gzip);
     const link = document.createElement('a');
     link.href = URL.createObjectURL(archive.file);
-    link.download = 'alpine-data.tar.gz';
+    link.download = gzip ? 'alpine-data.tar.gz' : 'alpine-data.tar';
     document.body.append(link);
     window.releaseArchive = async () => {
         URL.revokeObjectURL(link.href);
@@ -66,6 +67,16 @@ window.exportVolume = async (id) => {
         await archive.dispose();
     };
     link.click();
+};
+window.readVolumeLayout = async id => {
+    const root = await navigator.storage.getDirectory();
+    const volumes = await root.getDirectoryHandle('podish-data-volumes-v1');
+    const volume = await volumes.getDirectoryHandle(id);
+    const metadata = await volume.getFileHandle('metadata.sqlite3');
+    const live = await volume.getDirectoryHandle('live');
+    const names = [];
+    for await (const [name] of live.entries()) names.push(name);
+    return {data: Array.from(new Uint8Array(await (await metadata.getFile()).arrayBuffer())), names};
 };
 window.endGuest = () => client.terminate();
 </script>"""
@@ -177,22 +188,34 @@ def main():
                             page.evaluate("args => window.uploadVolume(...args)", [args.upload_volume, config[2]])
                             print("PASS Browser stopped-volume upload and duplicate rejection")
                         if phase == "read" and args.export_volume:
-                            with page.expect_download(timeout=90000) as download:
-                                page.evaluate("id => window.exportVolume(id)", args.export_volume)
-                            archive = args.out / "alpine-data.tar.gz"
-                            download.value.save_as(str(archive))
-                            page.evaluate("window.releaseArchive()")
-                            with tarfile.open(archive) as tar:
-                                members = {m.name.removeprefix("./"): m for m in tar.getmembers()}
-                                file = members["persist/file"]
-                                assert (file.uid, file.gid, file.mode) == (1234, 2345, 0o640)
-                                assert tar.extractfile(file).read() == b"podish-persistent-alpine\n"
-                                assert members["persist/renamed"].islnk()
-                                assert members["persist/sym"].issym() and members["persist/sym"].linkname == "file"
-                                assert "tmp/storage-transient" not in members
+                            for gzip in (False, True):
+                                with page.expect_download(timeout=90000) as download:
+                                    page.evaluate("args => window.exportVolume(...args)", [args.export_volume, gzip])
+                                archive = args.out / ("alpine-data.tar.gz" if gzip else "alpine-data.tar")
+                                download.value.save_as(str(archive))
+                                page.evaluate("window.releaseArchive()")
+                                with tarfile.open(archive) as tar:
+                                    members = {m.name.removeprefix("./"): m for m in tar.getmembers()}
+                                    file = members["persist/file"]
+                                    assert (file.uid, file.gid, file.mode) == (1234, 2345, 0o640)
+                                    assert tar.extractfile(file).read() == b"podish-persistent-alpine\n"
+                                    assert members["persist/renamed"].islnk()
+                                    assert members["persist/sym"].issym() and members["persist/sym"].linkname == "file"
+                                    assert "tmp/storage-transient" not in members
+                                    if args.upload_volume:
+                                        assert tar.extractfile(members["inbox/upload.txt"]).read() == b"synthetic file upload\n"
+                                print(f"PASS Browser stopped-volume TAR {'gzip' if gzip else 'plain'} download + metadata")
+                            layout = page.evaluate("id => window.readVolumeLayout(id)", args.export_volume)
+                            db = args.out / "metadata.sqlite3"
+                            db.write_bytes(bytes(layout["data"]))
+                            with sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True) as conn:
+                                assert conn.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone() == ("4",)
+                                inline = conn.execute("SELECT ino, data FROM inode_inline").fetchall()
+                                assert b"podish-persistent-alpine\n" in [data for _, data in inline]
                                 if args.upload_volume:
-                                    assert tar.extractfile(members["inbox/upload.txt"]).read() == b"synthetic file upload\n"
-                            print("PASS Browser stopped-volume TAR gzip download + metadata")
+                                    assert b"synthetic file upload\n" in [data for _, data in inline]
+                                assert all(f"{ino}.bin" not in layout["names"] for ino, _ in inline)
+                            print("PASS Browser OPFS SQLite v4, inline payload rows and no duplicate external files")
                     finally:
                         try:
                             page.evaluate("window.endGuest?.()")

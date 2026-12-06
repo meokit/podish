@@ -46,11 +46,13 @@ public sealed class SilkMetadataStore
     private static readonly Lock SqliteInitLock = new();
     private static bool _sqliteInitialized;
     private readonly string _dbPath;
+    private readonly string? _vfs;
 
-    public SilkMetadataStore(string dbPath)
+    public SilkMetadataStore(string dbPath, string? vfs = null)
     {
         EnsureSqliteProviderInitialized();
         _dbPath = dbPath;
+        _vfs = vfs;
     }
 
     public SilkMetadataSession OpenSession()
@@ -99,7 +101,7 @@ public sealed class SilkMetadataStore
 
     internal SilkSqliteConnection OpenConnection()
     {
-        return new SilkSqliteConnection(_dbPath);
+        return new SilkSqliteConnection(_dbPath, _vfs);
     }
 
     private static int? TryReadSchemaVersion(SilkSqliteConnection conn)

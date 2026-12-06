@@ -67,11 +67,23 @@ window.run = async (method, args, command) => {
 };
 window.stats = () => ({...profile, cache: client.getImageCacheStats()});
 window.end = () => client.terminate();
-window.volumeBytes = async id => {
+window.volumeLayout = async id => {
     const root = await navigator.storage.getDirectory();
     const dir = await root.getDirectoryHandle('podish-data-volumes-v1');
-    const handle = await dir.getFileHandle(id + '.volume');
-    return (await handle.getFile()).size;
+    const volume = await dir.getDirectoryHandle(id);
+    let bytes = 0;
+    async function sum(directory) {
+        for await (const [, handle] of directory.entries()) {
+            if (handle.kind === 'file') bytes += (await handle.getFile()).size;
+            else await sum(handle);
+        }
+    }
+    await sum(volume);
+    let liveFiles = 0;
+    const live = await volume.getDirectoryHandle('live');
+    for await (const [, handle] of live.entries())
+        if (handle.kind === 'file') liveFiles++;
+    return {bytes, liveFiles};
 };
 window.cacheBytes = async () => {
     const root = await navigator.storage.getDirectory();
@@ -104,24 +116,30 @@ export function dataVolumeImports(getHeap) {
         return stats.get(token);
     };
     const snapshot = token => console.info('OPFS_PROFILE ' + JSON.stringify({
-        token, ops: state(token), length: actual.dataVolumeLength(token),
+        token, ops: state(token),
         wasmHeapBytes: getHeap().buffer.byteLength
     }));
+    function measure(token, key, fn, args) {
+        const t0 = performance.now();
+        const result = fn(...args);
+        const ms = performance.now() - t0;
+        const s = state(token)[key] ??= {count:0, ms:0, bytes:0, maxMs:0, errors:0};
+        s.count++; s.ms += ms; s.maxMs = Math.max(s.maxMs, ms);
+        if (typeof result === 'number' && result < 0) s.errors++;
+        if (/read|write/.test(key) && result > 0) s.bytes += result;
+        if (/flush/.test(key) && result === 0) snapshot(token);
+        return result;
+    }
+    // SQLite uses direct metadata SyncAccessHandles, not the payload imports.
+    for (const [name, fn] of Object.entries(sqliteIo)) {
+        sqliteIo[name] = (...args) => measure(Number(args[0].split('/')[2]), 'sqlite_' + name, fn, args);
+    }
     const wrapped = {};
     for (const [name, fn] of Object.entries(actual)) {
         wrapped[name] = (...args) => {
             const token = args[0];
-            const t0 = performance.now();
             if (name === 'dataVolumeClose') snapshot(token);
-            const result = fn(...args);
-            const ms = performance.now() - t0;
-            const key = name.replace('dataVolume', '').toLowerCase();
-            const s = state(token)[key] ??= {count:0, ms:0, bytes:0, maxMs:0, errors:0};
-            s.count++; s.ms += ms; s.maxMs = Math.max(s.maxMs, ms);
-            if (typeof result === 'number' && result < 0) s.errors++;
-            if ((key === 'read' || key === 'write') && result > 0) s.bytes += result;
-            if (key === 'flush' && result === 0) snapshot(token);
-            return result;
+            return measure(token, name.replace('dataVolume', '').toLowerCase(), fn, args);
         };
     }
     return wrapped;
@@ -396,7 +414,9 @@ def main():
                 # way the harness releases leases for normal exited sessions.
                 page.evaluate("window.end()")
                 if volume:
-                    record["volume_bytes"] = page.evaluate("id=>window.volumeBytes(id)", volume)
+                    layout = page.evaluate("id=>window.volumeLayout(id)", volume)
+                    record["volume_bytes"] = layout["bytes"]
+                    record["live_files"] = layout["liveFiles"]
                 record["cache_storage"] = page.evaluate("window.cacheBytes()")
                 record["status"] = "pass"
                 print(name, "PASS", round(record["host_wall_ms"]), "ms", flush=True)

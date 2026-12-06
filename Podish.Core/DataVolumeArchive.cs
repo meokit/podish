@@ -14,12 +14,11 @@ namespace Podish.Core;
 public static class DataVolumeArchive
 {
     public static void ExportNativeSilkFs(string storeDirectory, string outputPath) =>
-        ExportNative(storeDirectory, outputPath, "silkfs");
+        ExportNative(storeDirectory, outputPath);
 
-    public static void ExportNative(string storeDirectory, string outputPath, string? format = null)
+    public static void ExportNative(string storeDirectory, string outputPath)
     {
         var store = Path.GetFullPath(storeDirectory);
-        format ??= File.Exists(Path.Combine(store, NativePersistentVolumeStorage.FileName)) ? "persistentfs" : "silkfs";
         var output = Path.GetFullPath(outputPath);
         var relative = Path.GetRelativePath(store, output);
         if (relative == "." || (!Path.IsPathRooted(relative) && relative != ".." &&
@@ -33,17 +32,11 @@ public static class DataVolumeArchive
         if (File.Exists(output))
             throw new IOException("Archive output already exists.");
 
-        using var lease = ContainerStorageMounts.AcquireVolumeLease(store, mustExist: true, format: format);
+        using var lease = ContainerStorageMounts.AcquireVolumeLease(store, mustExist: true);
         using var memory = new MemoryRuntimeContext();
-        // Hold storage explicitly even when archive creation fails before the
-        // mounted superblock obtains references. Dispose is idempotent.
-        using var persistentStorage = format == "persistentfs"
-            ? new NativePersistentVolumeStorage(Path.Combine(store, NativePersistentVolumeStorage.FileName), existing: true)
-            : null;
         var type = new FileSystemType { Name = "silkfs", Factory = devices => new SilkFileSystem(devices, memory) };
-        var superBlock = persistentStorage != null
-            ? PersistentIndexedSuperBlock.Open(new DeviceNumberManager(), memory, persistentStorage)
-            : type.CreateFileSystem(new DeviceNumberManager(), memory).ReadSuper(type, 0, store, null);
+        var superBlock = (SilkSuperBlock)type.CreateFileSystem(new DeviceNumberManager(), memory)
+            .ReadSuper(type, 0, store, null);
         var tempOutput = output + "." + Guid.NewGuid().ToString("N") + ".tmp";
         superBlock.Get(); // keep a reference until output is finalized
         bool released = false;
@@ -84,7 +77,7 @@ public static class DataVolumeArchive
         }
     }
 
-    public static void WriteTar(SuperBlock superBlock, Stream output)
+    public static void WriteTar(SilkSuperBlock superBlock, Stream output)
     {
         ArgumentNullException.ThrowIfNull(superBlock);
         ArgumentNullException.ThrowIfNull(output);
@@ -222,8 +215,6 @@ public static class DataVolumeArchive
             _inode = dentry.Inode!;
             _length = checked((long)_inode.Size);
             _file = new LinuxFile(dentry, FileFlags.O_RDONLY, mount);
-            try { _inode.Open(_file); }
-            catch { _file.Close(); throw; }
         }
 
         public override bool CanRead => !_disposed;

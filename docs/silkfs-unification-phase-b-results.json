@@ -1,0 +1,1623 @@
+{
+  "environment": {
+    "chip": "Apple M5 Max",
+    "os": "macOS 27.2.1 (26B131)",
+    "dotnet_sdk": "12.0.100-alpha.1.26604.107",
+    "sqlite_browser": "3.50.4"
+  },
+  "tests": {
+    "Fiberish.SilkFS.Tests": {
+      "passed": 14,
+      "skipped": 0,
+      "failed": 0
+    },
+    "Fiberish.Tests": {
+      "passed": 2568,
+      "skipped": 1,
+      "failed": 0
+    },
+    "native_cli_build": "pass",
+    "browser_publish": "pass",
+    "eslint": "pass",
+    "native_quota_phases": 3,
+    "native_posix_phases": 2,
+    "browser_opfs_smoke": "pass",
+    "browser_posix_phases": 2,
+    "browser_quota_phases": 3,
+    "browser_import_and_export": "pass (duplicate rejection, TAR and TAR.GZ)",
+    "browser_metadata_integrity": "ok",
+    "browser_foreign_key_check": []
+  },
+  "native_synthetic": {
+    "phase_a": [
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 8.2242707,
+        "smallFilesPerSecond": 124.5095203395968,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0988999,
+        "bulkMiBPerSecond": 323.55947781544774,
+        "totalLiveFiles": 1025
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 0.2110451,
+        "smallFilesPerSecond": 4852.043473172322,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.1016283,
+        "bulkMiBPerSecond": 314.87292417564794,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 0.1877625,
+        "smallFilesPerSecond": 5453.698155915053,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.4424382,
+        "bulkMiBPerSecond": 72.32648537129027,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 4.3117837,
+        "smallFilesPerSecond": 237.488721894839,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.4062859,
+        "bulkMiBPerSecond": 78.76227060796352,
+        "totalLiveFiles": 1025
+      }
+    ],
+    "phase_b": [
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 5.0567418,
+        "smallFilesPerSecond": 202.5019351393421,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.078295,
+        "bulkMiBPerSecond": 408.710645635098,
+        "totalLiveFiles": 1025
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 0.2072624,
+        "smallFilesPerSecond": 4940.597040273586,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0925338,
+        "bulkMiBPerSecond": 345.8195816015337,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 0.1868196,
+        "smallFilesPerSecond": 5481.223597524028,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0316081,
+        "bulkMiBPerSecond": 1012.3987205811169,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 5.2406054,
+        "smallFilesPerSecond": 195.39727223118155,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.017398,
+        "bulkMiBPerSecond": 1839.2918726290377,
+        "totalLiveFiles": 1025
+      }
+    ]
+  },
+  "native_alpine": {
+    "phase_a": [
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "case": "small",
+        "seconds": 2.8351099169813097,
+        "live_files": 512,
+        "pass": true,
+        "files_per_second": 180.5926454326516
+      },
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "case": "bulk",
+        "seconds": 0.34098091698251665,
+        "live_files": 513,
+        "pass": true,
+        "end_to_end_mib_per_second": 93.84689408187836,
+        "guest_dd_mib_per_second": 923.8141978694534
+      },
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "case": "verify",
+        "seconds": 0.24602983298245817,
+        "live_files": 513,
+        "pass": true
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "case": "small",
+        "seconds": 0.39394679199904203,
+        "live_files": 0,
+        "pass": true,
+        "files_per_second": 1299.6679003321979
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "case": "bulk",
+        "seconds": 0.37085687508806586,
+        "live_files": 1,
+        "pass": true,
+        "end_to_end_mib_per_second": 86.28665706251526,
+        "guest_dd_mib_per_second": 813.9801083611019
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "case": "verify",
+        "seconds": 0.24494975002016872,
+        "live_files": 1,
+        "pass": true
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "case": "small",
+        "seconds": 0.39043749996926636,
+        "live_files": 0,
+        "pass": true,
+        "files_per_second": 1311.349447838137
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "case": "bulk",
+        "seconds": 1.450063250027597,
+        "live_files": 1,
+        "pass": true,
+        "end_to_end_mib_per_second": 22.068002895315768,
+        "guest_dd_mib_per_second": 1114.3225267263294
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "case": "verify",
+        "seconds": 0.25121666595805436,
+        "live_files": 1,
+        "pass": true
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "case": "small",
+        "seconds": 2.4313243749784306,
+        "live_files": 512,
+        "pass": true,
+        "files_per_second": 210.58481758714
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "case": "bulk",
+        "seconds": 0.8848672080785036,
+        "live_files": 513,
+        "pass": true,
+        "end_to_end_mib_per_second": 36.16361834617904,
+        "guest_dd_mib_per_second": 1260.7359546135058
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "case": "verify",
+        "seconds": 0.2476049578981474,
+        "live_files": 513,
+        "pass": true
+      }
+    ],
+    "phase_b": [
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "case": "small",
+        "seconds": 3.0139155829092488,
+        "live_files": 512,
+        "pass": true,
+        "files_per_second": 169.87867971596626
+      },
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "case": "bulk",
+        "seconds": 0.361928666010499,
+        "live_files": 513,
+        "pass": true,
+        "end_to_end_mib_per_second": 88.4152127344114,
+        "guest_dd_mib_per_second": 919.9896501164361
+      },
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "case": "verify",
+        "seconds": 0.25205045798793435,
+        "live_files": 513,
+        "pass": true
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "case": "small",
+        "seconds": 0.40279916708823293,
+        "live_files": 0,
+        "pass": true,
+        "files_per_second": 1271.1049124087356
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "case": "bulk",
+        "seconds": 0.3827046250225976,
+        "live_files": 1,
+        "pass": true,
+        "end_to_end_mib_per_second": 83.61539920796749,
+        "guest_dd_mib_per_second": 801.0012515644556
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "case": "verify",
+        "seconds": 0.25119404203724116,
+        "live_files": 1,
+        "pass": true
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "case": "small",
+        "seconds": 0.40315199992619455,
+        "live_files": 0,
+        "pass": true,
+        "files_per_second": 1269.992459652271
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "case": "bulk",
+        "seconds": 0.29797341604717076,
+        "live_files": 1,
+        "pass": true,
+        "end_to_end_mib_per_second": 107.3921305615204,
+        "guest_dd_mib_per_second": 1072.1704751055418
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "case": "verify",
+        "seconds": 0.2516454999567941,
+        "live_files": 1,
+        "pass": true
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "case": "small",
+        "seconds": 2.5182543750852346,
+        "live_files": 512,
+        "pass": true,
+        "files_per_second": 203.31544146832684
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "case": "bulk",
+        "seconds": 0.31337049999274313,
+        "live_files": 513,
+        "pass": true,
+        "end_to_end_mib_per_second": 102.11554693482967,
+        "guest_dd_mib_per_second": 1250.6350881306914
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "case": "verify",
+        "seconds": 0.25122712494339794,
+        "live_files": 513,
+        "pass": true
+      }
+    ]
+  },
+  "native_stress": [
+    {
+      "tier": "small",
+      "phase": "setup",
+      "pass": true,
+      "host_elapsed_ns": 441574625,
+      "backing_files": 4,
+      "backing_logical_bytes": 262144,
+      "backing_allocated_bytes": 262144,
+      "metrics": [
+        {
+          "name": "create_global_sync",
+          "ops": 1,
+          "bytes": 0,
+          "elapsed_ns": 3904875
+        },
+        {
+          "name": "small_file_create",
+          "ops": 256,
+          "bytes": 131072,
+          "elapsed_ns": 125090750
+        }
+      ]
+    },
+    {
+      "tier": "small",
+      "phase": "io",
+      "pass": true,
+      "host_elapsed_ns": 644737750,
+      "backing_files": 5,
+      "backing_logical_bytes": 8650752,
+      "backing_allocated_bytes": 8650752,
+      "metrics": [
+        {
+          "name": "sequential_write_fsync",
+          "ops": 2048,
+          "bytes": 8388608,
+          "elapsed_ns": 274251708
+        },
+        {
+          "name": "random_page_write_fdatasync",
+          "ops": 512,
+          "bytes": 2097152,
+          "elapsed_ns": 21363792
+        },
+        {
+          "name": "mmap_dirty_msync_fsync",
+          "ops": 256,
+          "bytes": 1048576,
+          "elapsed_ns": 35171583
+        }
+      ]
+    },
+    {
+      "tier": "small",
+      "phase": "hot-batch",
+      "pass": true,
+      "host_elapsed_ns": 308953833,
+      "backing_files": 5,
+      "backing_logical_bytes": 8654848,
+      "backing_allocated_bytes": 8716288,
+      "metrics": [
+        {
+          "name": "hot_overwrite",
+          "ops": 64,
+          "bytes": 262144,
+          "elapsed_ns": 10263875
+        }
+      ]
+    },
+    {
+      "tier": "small",
+      "phase": "hot-every",
+      "pass": true,
+      "host_elapsed_ns": 298645667,
+      "backing_files": 5,
+      "backing_logical_bytes": 8658944,
+      "backing_allocated_bytes": 8716288,
+      "metrics": [
+        {
+          "name": "hot_overwrite",
+          "ops": 64,
+          "bytes": 262144,
+          "elapsed_ns": 14302250
+        }
+      ]
+    },
+    {
+      "tier": "small",
+      "phase": "churn",
+      "pass": true,
+      "host_elapsed_ns": 344925000,
+      "backing_files": 21,
+      "backing_logical_bytes": 8663152,
+      "backing_allocated_bytes": 8781824,
+      "metrics": [
+        {
+          "name": "namespace_churn_sync",
+          "ops": 160,
+          "bytes": 0,
+          "elapsed_ns": 47397959
+        }
+      ]
+    },
+    {
+      "tier": "small",
+      "phase": "verify",
+      "pass": true,
+      "host_elapsed_ns": 478804625,
+      "backing_files": 21,
+      "backing_logical_bytes": 8663152,
+      "backing_allocated_bytes": 8781824,
+      "metrics": [
+        {
+          "name": "verify_tree",
+          "ops": 192,
+          "bytes": 98304,
+          "elapsed_ns": 32516417
+        },
+        {
+          "name": "verify_block",
+          "ops": 2048,
+          "bytes": 8388608,
+          "elapsed_ns": 85093292
+        }
+      ]
+    },
+    {
+      "tier": "small",
+      "phase": "crash-1",
+      "pass": true,
+      "host_elapsed_ns": 260443583,
+      "backing_files": 21,
+      "backing_logical_bytes": 10072224,
+      "backing_allocated_bytes": 10883072,
+      "metrics": []
+    },
+    {
+      "tier": "small",
+      "phase": "recover-1",
+      "pass": true,
+      "host_elapsed_ns": 414457000,
+      "backing_files": 21,
+      "backing_logical_bytes": 8671344,
+      "backing_allocated_bytes": 8781824,
+      "metrics": [
+        {
+          "name": "verify_tree",
+          "ops": 192,
+          "bytes": 98304,
+          "elapsed_ns": 35188750
+        },
+        {
+          "name": "verify_block",
+          "ops": 2048,
+          "bytes": 8388608,
+          "elapsed_ns": 88984125
+        }
+      ]
+    },
+    {
+      "tier": "small",
+      "phase": "crash-2",
+      "pass": true,
+      "host_elapsed_ns": 361909916,
+      "backing_files": 21,
+      "backing_logical_bytes": 10974384,
+      "backing_allocated_bytes": 11931648,
+      "metrics": []
+    },
+    {
+      "tier": "small",
+      "phase": "recover-2",
+      "pass": true,
+      "host_elapsed_ns": 405958875,
+      "backing_files": 21,
+      "backing_logical_bytes": 8683632,
+      "backing_allocated_bytes": 8781824,
+      "metrics": [
+        {
+          "name": "verify_tree",
+          "ops": 192,
+          "bytes": 98304,
+          "elapsed_ns": 34307334
+        },
+        {
+          "name": "verify_block",
+          "ops": 2048,
+          "bytes": 8388608,
+          "elapsed_ns": 89385750
+        }
+      ]
+    },
+    {
+      "tier": "large",
+      "phase": "setup",
+      "pass": true,
+      "host_elapsed_ns": 965606500,
+      "backing_files": 4,
+      "backing_logical_bytes": 1474560,
+      "backing_allocated_bytes": 1474560,
+      "metrics": [
+        {
+          "name": "create_global_sync",
+          "ops": 1,
+          "bytes": 0,
+          "elapsed_ns": 6292750
+        },
+        {
+          "name": "small_file_create",
+          "ops": 2048,
+          "bytes": 1048576,
+          "elapsed_ns": 613013375
+        }
+      ]
+    },
+    {
+      "tier": "large",
+      "phase": "io",
+      "pass": true,
+      "host_elapsed_ns": 1413385625,
+      "backing_files": 5,
+      "backing_logical_bytes": 35028992,
+      "backing_allocated_bytes": 35028992,
+      "metrics": [
+        {
+          "name": "sequential_write_fsync",
+          "ops": 8192,
+          "bytes": 33554432,
+          "elapsed_ns": 908507333
+        },
+        {
+          "name": "random_page_write_fdatasync",
+          "ops": 2048,
+          "bytes": 8388608,
+          "elapsed_ns": 75118000
+        },
+        {
+          "name": "mmap_dirty_msync_fsync",
+          "ops": 1024,
+          "bytes": 4194304,
+          "elapsed_ns": 86092292
+        }
+      ]
+    },
+    {
+      "tier": "large",
+      "phase": "hot-batch",
+      "pass": true,
+      "host_elapsed_ns": 364095542,
+      "backing_files": 5,
+      "backing_logical_bytes": 35033088,
+      "backing_allocated_bytes": 36077568,
+      "metrics": [
+        {
+          "name": "hot_overwrite",
+          "ops": 64,
+          "bytes": 262144,
+          "elapsed_ns": 9403709
+        }
+      ]
+    },
+    {
+      "tier": "large",
+      "phase": "hot-every",
+      "pass": true,
+      "host_elapsed_ns": 311641958,
+      "backing_files": 5,
+      "backing_logical_bytes": 35037184,
+      "backing_allocated_bytes": 36077568,
+      "metrics": [
+        {
+          "name": "hot_overwrite",
+          "ops": 64,
+          "bytes": 262144,
+          "elapsed_ns": 24203625
+        }
+      ]
+    },
+    {
+      "tier": "large",
+      "phase": "churn",
+      "pass": true,
+      "host_elapsed_ns": 589275459,
+      "backing_files": 133,
+      "backing_logical_bytes": 35054464,
+      "backing_allocated_bytes": 36601856,
+      "metrics": [
+        {
+          "name": "namespace_churn_sync",
+          "ops": 1280,
+          "bytes": 0,
+          "elapsed_ns": 221667583
+        }
+      ]
+    },
+    {
+      "tier": "large",
+      "phase": "verify",
+      "pass": true,
+      "host_elapsed_ns": 765139375,
+      "backing_files": 133,
+      "backing_logical_bytes": 35054464,
+      "backing_allocated_bytes": 36601856,
+      "metrics": [
+        {
+          "name": "verify_tree",
+          "ops": 1536,
+          "bytes": 786432,
+          "elapsed_ns": 139861416
+        },
+        {
+          "name": "verify_block",
+          "ops": 8192,
+          "bytes": 33554432,
+          "elapsed_ns": 257743666
+        }
+      ]
+    },
+    {
+      "tier": "large",
+      "phase": "crash-1",
+      "pass": true,
+      "host_elapsed_ns": 273034208,
+      "backing_files": 133,
+      "backing_logical_bytes": 37019736,
+      "backing_allocated_bytes": 38703104,
+      "metrics": []
+    },
+    {
+      "tier": "large",
+      "phase": "recover-1",
+      "pass": true,
+      "host_elapsed_ns": 696535584,
+      "backing_files": 133,
+      "backing_logical_bytes": 35062656,
+      "backing_allocated_bytes": 36601856,
+      "metrics": [
+        {
+          "name": "verify_tree",
+          "ops": 1536,
+          "bytes": 786432,
+          "elapsed_ns": 118415791
+        },
+        {
+          "name": "verify_block",
+          "ops": 8192,
+          "bytes": 33554432,
+          "elapsed_ns": 258330250
+        }
+      ]
+    },
+    {
+      "tier": "large",
+      "phase": "crash-2",
+      "pass": true,
+      "host_elapsed_ns": 337954000,
+      "backing_files": 133,
+      "backing_logical_bytes": 37365696,
+      "backing_allocated_bytes": 39751680,
+      "metrics": []
+    },
+    {
+      "tier": "large",
+      "phase": "recover-2",
+      "pass": true,
+      "host_elapsed_ns": 756353708,
+      "backing_files": 133,
+      "backing_logical_bytes": 35074944,
+      "backing_allocated_bytes": 36601856,
+      "metrics": [
+        {
+          "name": "verify_tree",
+          "ops": 1536,
+          "bytes": 786432,
+          "elapsed_ns": 146322625
+        },
+        {
+          "name": "verify_block",
+          "ops": 8192,
+          "bytes": 33554432,
+          "elapsed_ns": 274244041
+        }
+      ]
+    },
+    {
+      "tier": "quota",
+      "phase": "quota-fill",
+      "pass": true,
+      "host_elapsed_ns": 312851833,
+      "backing_files": 4,
+      "backing_logical_bytes": 380928,
+      "backing_allocated_bytes": 380928,
+      "metrics": [
+        {
+          "name": "quota_fill_and_open_unlinked",
+          "ops": 65,
+          "bytes": 262144,
+          "elapsed_ns": 38709292
+        }
+      ]
+    },
+    {
+      "tier": "quota",
+      "phase": "quota-shrink",
+      "pass": true,
+      "host_elapsed_ns": 309409292,
+      "backing_files": 4,
+      "backing_logical_bytes": 380928,
+      "backing_allocated_bytes": 380928,
+      "metrics": [
+        {
+          "name": "quota_shrink_and_reclaim",
+          "ops": 34,
+          "bytes": 8192,
+          "elapsed_ns": 25993208
+        }
+      ]
+    }
+  ],
+  "native_fuse": [
+    {
+      "phase": "basic",
+      "code": 0,
+      "seconds": 0.3824334579985589,
+      "user_seconds": 0.317799,
+      "sys_seconds": 0.059251,
+      "passed": true
+    },
+    {
+      "phase": "namespace",
+      "code": 0,
+      "seconds": 0.3996580420061946,
+      "user_seconds": 0.3357879999999999,
+      "sys_seconds": 0.063474,
+      "passed": true
+    },
+    {
+      "phase": "metadata",
+      "code": 0,
+      "seconds": 0.3902748749824241,
+      "user_seconds": 0.32686800000000005,
+      "sys_seconds": 0.05939999999999998,
+      "passed": true
+    },
+    {
+      "phase": "mapped_read",
+      "code": 0,
+      "seconds": 0.39861041691619903,
+      "user_seconds": 0.32828400000000013,
+      "sys_seconds": 0.058114,
+      "passed": true
+    },
+    {
+      "phase": "permissions",
+      "code": 0,
+      "seconds": 0.3794906670227647,
+      "user_seconds": 0.3169249999999999,
+      "sys_seconds": 0.057464000000000015,
+      "passed": true
+    },
+    {
+      "phase": "locks",
+      "code": 0,
+      "seconds": 0.384892417001538,
+      "user_seconds": 0.32003500000000007,
+      "sys_seconds": 0.06068000000000001,
+      "passed": true
+    },
+    {
+      "phase": "statfs",
+      "code": 0,
+      "seconds": 0.36818966595456004,
+      "user_seconds": 0.3029809999999997,
+      "sys_seconds": 0.05767699999999998,
+      "passed": true
+    },
+    {
+      "phase": "stress",
+      "code": 0,
+      "seconds": 0.728677082923241,
+      "user_seconds": 0.7791740000000003,
+      "sys_seconds": 0.167416,
+      "passed": true
+    },
+    {
+      "phase": "concurrent",
+      "code": 0,
+      "seconds": 1.6214827909134328,
+      "user_seconds": 1.4596209999999998,
+      "sys_seconds": 0.365514,
+      "passed": true
+    },
+    {
+      "phase": "disconnect",
+      "code": 0,
+      "seconds": 0.451729292050004,
+      "user_seconds": 0.35099199999999975,
+      "sys_seconds": 0.07102000000000008,
+      "passed": true
+    },
+    {
+      "phase": "persist_write",
+      "code": 0,
+      "seconds": 0.3895945829572156,
+      "user_seconds": 0.3161580000000006,
+      "sys_seconds": 0.066635,
+      "passed": true
+    },
+    {
+      "phase": "persist_read",
+      "code": 0,
+      "seconds": 0.4470906249480322,
+      "user_seconds": 0.3562189999999994,
+      "sys_seconds": 0.07251399999999997,
+      "passed": true
+    }
+  ],
+  "browser_fuse": [
+    {
+      "phase": "basic",
+      "code": "0",
+      "error": null,
+      "seconds": 0.7117319999961182,
+      "passed": true
+    },
+    {
+      "phase": "namespace",
+      "code": "0",
+      "error": null,
+      "seconds": 0.7120908750221133,
+      "passed": true
+    },
+    {
+      "phase": "metadata",
+      "code": "0",
+      "error": null,
+      "seconds": 0.6933068750659004,
+      "passed": true
+    },
+    {
+      "phase": "mapped_read",
+      "code": "0",
+      "error": null,
+      "seconds": 0.6962036660406739,
+      "passed": true
+    },
+    {
+      "phase": "permissions",
+      "code": "0",
+      "error": null,
+      "seconds": 0.7314301669830456,
+      "passed": true
+    },
+    {
+      "phase": "locks",
+      "code": "0",
+      "error": null,
+      "seconds": 0.6848637500079349,
+      "passed": true
+    },
+    {
+      "phase": "statfs",
+      "code": "0",
+      "error": null,
+      "seconds": 0.6829637089977041,
+      "passed": true
+    },
+    {
+      "phase": "stress",
+      "code": "0",
+      "error": null,
+      "seconds": 2.068754917010665,
+      "passed": true
+    },
+    {
+      "phase": "concurrent",
+      "code": "0",
+      "error": null,
+      "seconds": 6.30988645798061,
+      "passed": true
+    },
+    {
+      "phase": "disconnect",
+      "code": "0",
+      "error": null,
+      "seconds": 0.6797173750819638,
+      "passed": true
+    },
+    {
+      "phase": "persist_write",
+      "code": "0",
+      "error": null,
+      "seconds": 0.6963510410860181,
+      "passed": true
+    },
+    {
+      "phase": "persist_read",
+      "code": "0",
+      "error": null,
+      "seconds": 0.6461106670321897,
+      "passed": true
+    }
+  ],
+  "browser_stress": [
+    {
+      "name": "stress-crash",
+      "status": "pass",
+      "host_wall_ms": 2351.1753749335185,
+      "volume_bytes": 13770280,
+      "live_files": 1,
+      "guest_metrics": {
+        "seq_write": {
+          "microseconds": 107785,
+          "operations": 2048,
+          "bytes": 8388608
+        },
+        "seq_fsync": {
+          "microseconds": 15040,
+          "operations": 1,
+          "bytes": 0
+        },
+        "random_write": {
+          "microseconds": 49650,
+          "operations": 1024,
+          "bytes": 4194304
+        },
+        "random_fsync": {
+          "microseconds": 6460,
+          "operations": 1,
+          "bytes": 0
+        },
+        "mmap_dirty": {
+          "microseconds": 2820,
+          "operations": 121,
+          "bytes": 121
+        },
+        "mmap_msync": {
+          "microseconds": 54815,
+          "operations": 1,
+          "bytes": 0
+        },
+        "small_create": {
+          "microseconds": 1250435,
+          "operations": 256,
+          "bytes": 1048576
+        },
+        "small_dir_fsync": {
+          "microseconds": 1070,
+          "operations": 1,
+          "bytes": 0
+        },
+        "small_individual_fsync": {
+          "microseconds": 139875,
+          "operations": 64,
+          "bytes": 262144
+        },
+        "rename_unlink": {
+          "microseconds": 289385,
+          "operations": 128,
+          "bytes": 0
+        },
+        "namespace_fsync": {
+          "microseconds": 1130,
+          "operations": 1,
+          "bytes": 0
+        }
+      },
+      "opfs_operations": {
+        "sqlite_open": {
+          "count": 5,
+          "ms": 0.08500003814697266,
+          "bytes": 0,
+          "maxMs": 0.06500005722045898,
+          "errors": 0
+        },
+        "sqlite_read": {
+          "count": 419,
+          "ms": 31.79499876499176,
+          "bytes": 1704036,
+          "maxMs": 0.2849999666213989,
+          "errors": 0
+        },
+        "sqlite_exists": {
+          "count": 4,
+          "ms": 0.014999985694885254,
+          "bytes": 0,
+          "maxMs": 0.014999985694885254,
+          "errors": 0
+        },
+        "sqlite_size": {
+          "count": 17,
+          "ms": 2.4800002574920654,
+          "bytes": 0,
+          "maxMs": 0.30000007152557373,
+          "errors": 0
+        },
+        "sqlite_write": {
+          "count": 10587,
+          "ms": 1381.5249987840652,
+          "bytes": 20498828,
+          "maxMs": 1.9299999475479126,
+          "errors": 0
+        },
+        "sqlite_flush": {
+          "count": 1056,
+          "ms": 0.9799996614456177,
+          "bytes": 0,
+          "maxMs": 0.13499999046325684,
+          "errors": 0
+        },
+        "sqlite_close": {
+          "count": 3,
+          "ms": 0.02499997615814209,
+          "bytes": 0,
+          "maxMs": 0.019999980926513672,
+          "errors": 0
+        },
+        "sqlite_delete": {
+          "count": 2,
+          "ms": 0.6400001049041748,
+          "bytes": 0,
+          "maxMs": 0.33500003814697266,
+          "errors": 0
+        },
+        "sqlite_truncate": {
+          "count": 5,
+          "ms": 0.4900001287460327,
+          "bytes": 0,
+          "maxMs": 0.12000000476837158,
+          "errors": 0
+        },
+        "payloadopen": {
+          "count": 3,
+          "ms": 0.7300000190734863,
+          "bytes": 0,
+          "maxMs": 0.6449999809265137,
+          "errors": 0
+        },
+        "payloadtruncate": {
+          "count": 1,
+          "ms": 0.14499998092651367,
+          "bytes": 0,
+          "maxMs": 0.14499998092651367,
+          "errors": 0
+        },
+        "payloadflush": {
+          "count": 5,
+          "ms": 0.12999987602233887,
+          "bytes": 0,
+          "maxMs": 0.034999966621398926,
+          "errors": 0
+        },
+        "payloadwrite": {
+          "count": 387,
+          "ms": 61.50500047206879,
+          "bytes": 14069760,
+          "maxMs": 1.059999942779541,
+          "errors": 0
+        },
+        "payloaddelete": {
+          "count": 64,
+          "ms": 6.710000276565552,
+          "bytes": 0,
+          "maxMs": 0.24500000476837158,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "name": "stress-recover",
+      "status": "pass",
+      "host_wall_ms": 1512.4940830282867,
+      "volume_bytes": 9637888,
+      "live_files": 1,
+      "guest_metrics": {
+        "seq_verify": {
+          "microseconds": 590875,
+          "operations": 2048,
+          "bytes": 8388608
+        },
+        "random_verify": {
+          "microseconds": 291045,
+          "operations": 1024,
+          "bytes": 4194304
+        },
+        "small_verify": {
+          "microseconds": 124775,
+          "operations": 256,
+          "bytes": 786432
+        }
+      },
+      "opfs_operations": {
+        "sqlite_open": {
+          "count": 4,
+          "ms": 0.07999992370605469,
+          "bytes": 0,
+          "maxMs": 0.07499992847442627,
+          "errors": 0
+        },
+        "sqlite_read": {
+          "count": 807,
+          "ms": 62.035000801086426,
+          "bytes": 3306640,
+          "maxMs": 0.48500001430511475,
+          "errors": 0
+        },
+        "sqlite_exists": {
+          "count": 4,
+          "ms": 0.014999985694885254,
+          "bytes": 0,
+          "maxMs": 0.014999985694885254,
+          "errors": 0
+        },
+        "sqlite_size": {
+          "count": 1049,
+          "ms": 62.5549978017807,
+          "bytes": 0,
+          "maxMs": 0.33500003814697266,
+          "errors": 0
+        },
+        "sqlite_flush": {
+          "count": 2,
+          "ms": 0.0549999475479126,
+          "bytes": 0,
+          "maxMs": 0.04999995231628418,
+          "errors": 0
+        },
+        "sqlite_write": {
+          "count": 18,
+          "ms": 2.4400001764297485,
+          "bytes": 73728,
+          "maxMs": 0.2850000858306885,
+          "errors": 0
+        },
+        "sqlite_truncate": {
+          "count": 1,
+          "ms": 0.10500001907348633,
+          "bytes": 0,
+          "maxMs": 0.10500001907348633,
+          "errors": 0
+        },
+        "sqlite_close": {
+          "count": 4,
+          "ms": 0.019999980926513672,
+          "bytes": 0,
+          "maxMs": 0.014999985694885254,
+          "errors": 0
+        },
+        "sqlite_delete": {
+          "count": 2,
+          "ms": 0.4099999666213989,
+          "bytes": 0,
+          "maxMs": 0.2999999523162842,
+          "errors": 0
+        },
+        "payloadopen": {
+          "count": 2,
+          "ms": 0.5249999761581421,
+          "bytes": 0,
+          "maxMs": 0.5,
+          "errors": 0
+        },
+        "payloadread": {
+          "count": 6144,
+          "ms": 502.0799951553345,
+          "bytes": 12582912,
+          "maxMs": 0.5400000810623169,
+          "errors": 0
+        },
+        "payloadexists": {
+          "count": 193,
+          "ms": 14.389999747276306,
+          "bytes": 0,
+          "maxMs": 0.24000000953674316,
+          "errors": 0
+        },
+        "payloadflush": {
+          "count": 1,
+          "ms": 0.039999961853027344,
+          "bytes": 0,
+          "maxMs": 0.039999961853027344,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "name": "quota-fill",
+      "status": "pass",
+      "host_wall_ms": 484.9044159054756,
+      "volume_bytes": 4243456,
+      "live_files": 1,
+      "opfs_operations": {
+        "sqlite_open": {
+          "count": 5,
+          "ms": 0.08500003814697266,
+          "bytes": 0,
+          "maxMs": 0.07500004768371582,
+          "errors": 0
+        },
+        "sqlite_read": {
+          "count": 30,
+          "ms": 3.069999933242798,
+          "bytes": 110692,
+          "maxMs": 0.2099999189376831,
+          "errors": 0
+        },
+        "sqlite_exists": {
+          "count": 4,
+          "ms": 0.019999980926513672,
+          "bytes": 0,
+          "maxMs": 0.009999990463256836,
+          "errors": 0
+        },
+        "sqlite_size": {
+          "count": 16,
+          "ms": 2.4600000381469727,
+          "bytes": 0,
+          "maxMs": 0.5700000524520874,
+          "errors": 0
+        },
+        "sqlite_write": {
+          "count": 79,
+          "ms": 14,
+          "bytes": 185020,
+          "maxMs": 0.43500006198883057,
+          "errors": 0
+        },
+        "sqlite_flush": {
+          "count": 14,
+          "ms": 0.039999961853027344,
+          "bytes": 0,
+          "maxMs": 0.004999995231628418,
+          "errors": 0
+        },
+        "sqlite_close": {
+          "count": 5,
+          "ms": 0.019999980926513672,
+          "bytes": 0,
+          "maxMs": 0.014999985694885254,
+          "errors": 0
+        },
+        "sqlite_delete": {
+          "count": 3,
+          "ms": 0.8500000238418579,
+          "bytes": 0,
+          "maxMs": 0.31000006198883057,
+          "errors": 0
+        },
+        "sqlite_truncate": {
+          "count": 2,
+          "ms": 0.2099999189376831,
+          "bytes": 0,
+          "maxMs": 0.10500001907348633,
+          "errors": 0
+        },
+        "payloadopen": {
+          "count": 12,
+          "ms": 0.875,
+          "bytes": 0,
+          "maxMs": 0.6500000953674316,
+          "errors": 0
+        },
+        "payloadtruncate": {
+          "count": 1,
+          "ms": 0.14499998092651367,
+          "bytes": 0,
+          "maxMs": 0.14499998092651367,
+          "errors": 0
+        },
+        "payloadflush": {
+          "count": 4,
+          "ms": 0.060000061988830566,
+          "bytes": 0,
+          "maxMs": 0.02499997615814209,
+          "errors": 0
+        },
+        "payloadwrite": {
+          "count": 8,
+          "ms": 5.229999899864197,
+          "bytes": 4194304,
+          "maxMs": 0.7949999570846558,
+          "errors": 0
+        },
+        "payloadexists": {
+          "count": 2,
+          "ms": 0.08000004291534424,
+          "bytes": 0,
+          "maxMs": 0.060000061988830566,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "name": "quota-grow",
+      "status": "pass",
+      "host_wall_ms": 451.5305409440771,
+      "volume_bytes": 6340608,
+      "live_files": 1,
+      "opfs_operations": {
+        "sqlite_open": {
+          "count": 4,
+          "ms": 0.07499992847442627,
+          "bytes": 0,
+          "maxMs": 0.07499992847442627,
+          "errors": 0
+        },
+        "sqlite_read": {
+          "count": 16,
+          "ms": 1.840000033378601,
+          "bytes": 57544,
+          "maxMs": 0.19000005722045898,
+          "errors": 0
+        },
+        "sqlite_exists": {
+          "count": 4,
+          "ms": 0.005000114440917969,
+          "bytes": 0,
+          "maxMs": 0.005000114440917969,
+          "errors": 0
+        },
+        "sqlite_size": {
+          "count": 19,
+          "ms": 1.8249999284744263,
+          "bytes": 0,
+          "maxMs": 0.2549999952316284,
+          "errors": 0
+        },
+        "sqlite_close": {
+          "count": 4,
+          "ms": 0.029999971389770508,
+          "bytes": 0,
+          "maxMs": 0.029999971389770508,
+          "errors": 0
+        },
+        "sqlite_delete": {
+          "count": 2,
+          "ms": 0.4450000524520874,
+          "bytes": 0,
+          "maxMs": 0.2900000810623169,
+          "errors": 0
+        },
+        "payloadopen": {
+          "count": 8,
+          "ms": 0.7600001096725464,
+          "bytes": 0,
+          "maxMs": 0.5600000619888306,
+          "errors": 0
+        },
+        "payloadwrite": {
+          "count": 4,
+          "ms": 3.1100000143051147,
+          "bytes": 2097152,
+          "maxMs": 1.3250000476837158,
+          "errors": 0
+        },
+        "sqlite_write": {
+          "count": 7,
+          "ms": 1.565000057220459,
+          "bytes": 12368,
+          "maxMs": 0.375,
+          "errors": 0
+        },
+        "sqlite_flush": {
+          "count": 4,
+          "ms": 0.009999990463256836,
+          "bytes": 0,
+          "maxMs": 0.004999995231628418,
+          "errors": 0
+        },
+        "payloadflush": {
+          "count": 3,
+          "ms": 0.06499993801116943,
+          "bytes": 0,
+          "maxMs": 0.034999966621398926,
+          "errors": 0
+        },
+        "payloadexists": {
+          "count": 2,
+          "ms": 0.06500005722045898,
+          "bytes": 0,
+          "maxMs": 0.039999961853027344,
+          "errors": 0
+        },
+        "sqlite_truncate": {
+          "count": 1,
+          "ms": 0.11000001430511475,
+          "bytes": 0,
+          "maxMs": 0.11000001430511475,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "name": "quota-shrink",
+      "status": "pass",
+      "host_wall_ms": 465.1627499843016,
+      "volume_bytes": 3194880,
+      "live_files": 1,
+      "opfs_operations": {
+        "sqlite_open": {
+          "count": 4,
+          "ms": 0.07000017166137695,
+          "bytes": 0,
+          "maxMs": 0.06500005722045898,
+          "errors": 0
+        },
+        "sqlite_read": {
+          "count": 21,
+          "ms": 2.254999876022339,
+          "bytes": 78024,
+          "maxMs": 0.20000004768371582,
+          "errors": 0
+        },
+        "sqlite_exists": {
+          "count": 4,
+          "ms": 0.014999985694885254,
+          "bytes": 0,
+          "maxMs": 0.014999985694885254,
+          "errors": 0
+        },
+        "sqlite_size": {
+          "count": 18,
+          "ms": 1.8550000190734863,
+          "bytes": 0,
+          "maxMs": 0.25,
+          "errors": 0
+        },
+        "sqlite_close": {
+          "count": 4,
+          "ms": 0.034999966621398926,
+          "bytes": 0,
+          "maxMs": 0.02499997615814209,
+          "errors": 0
+        },
+        "sqlite_delete": {
+          "count": 2,
+          "ms": 0.38999998569488525,
+          "bytes": 0,
+          "maxMs": 0.24000000953674316,
+          "errors": 0
+        },
+        "payloadopen": {
+          "count": 11,
+          "ms": 1.2249996662139893,
+          "bytes": 0,
+          "maxMs": 0.5699999332427979,
+          "errors": 0
+        },
+        "payloaddelete": {
+          "count": 1,
+          "ms": 0.8249999284744263,
+          "bytes": 0,
+          "maxMs": 0.8249999284744263,
+          "errors": 0
+        },
+        "sqlite_write": {
+          "count": 45,
+          "ms": 7.429999828338623,
+          "bytes": 90552,
+          "maxMs": 0.38499999046325684,
+          "errors": 0
+        },
+        "sqlite_flush": {
+          "count": 8,
+          "ms": 0.014999985694885254,
+          "bytes": 0,
+          "maxMs": 0.004999995231628418,
+          "errors": 0
+        },
+        "payloadtruncate": {
+          "count": 1,
+          "ms": 0.1499999761581421,
+          "bytes": 0,
+          "maxMs": 0.1499999761581421,
+          "errors": 0
+        },
+        "payloadflush": {
+          "count": 4,
+          "ms": 0.10500001907348633,
+          "bytes": 0,
+          "maxMs": 0.039999961853027344,
+          "errors": 0
+        },
+        "payloadwrite": {
+          "count": 6,
+          "ms": 3.909999966621399,
+          "bytes": 3145728,
+          "maxMs": 0.7849999666213989,
+          "errors": 0
+        },
+        "payloadexists": {
+          "count": 2,
+          "ms": 0.10000002384185791,
+          "bytes": 0,
+          "maxMs": 0.0700000524520874,
+          "errors": 0
+        },
+        "sqlite_truncate": {
+          "count": 1,
+          "ms": 0.09000003337860107,
+          "bytes": 0,
+          "maxMs": 0.09000003337860107,
+          "errors": 0
+        }
+      }
+    },
+    {
+      "name": "cache-1-off-cold",
+      "status": "pass",
+      "host_wall_ms": 5113.54745796416
+    },
+    {
+      "name": "cache-1-off-warm",
+      "status": "pass",
+      "host_wall_ms": 5134.021957986988
+    },
+    {
+      "name": "cache-1-on-cold",
+      "status": "pass",
+      "host_wall_ms": 2210.0649169879034
+    },
+    {
+      "name": "cache-1-on-warm",
+      "status": "pass",
+      "host_wall_ms": 785.54391709622
+    },
+    {
+      "name": "cache-1-preload-cold",
+      "status": "pass",
+      "host_wall_ms": 3292.2079579439014
+    },
+    {
+      "name": "cache-1-preload-warm",
+      "status": "pass",
+      "host_wall_ms": 801.1623750207946
+    },
+    {
+      "name": "cache-2-off-cold",
+      "status": "pass",
+      "host_wall_ms": 5148.44199991785
+    },
+    {
+      "name": "cache-2-off-warm",
+      "status": "pass",
+      "host_wall_ms": 5163.320875028148
+    },
+    {
+      "name": "cache-2-on-cold",
+      "status": "pass",
+      "host_wall_ms": 2219.4471249822527
+    },
+    {
+      "name": "cache-2-on-warm",
+      "status": "pass",
+      "host_wall_ms": 782.6903749955818
+    },
+    {
+      "name": "cache-2-preload-cold",
+      "status": "pass",
+      "host_wall_ms": 3295.938167022541
+    },
+    {
+      "name": "cache-2-preload-warm",
+      "status": "pass",
+      "host_wall_ms": 800.3025000216439
+    }
+  ]
+}

@@ -423,19 +423,15 @@ public sealed class ContainerRuntimeService
                 var managedMounts = new List<ContainerFileSystemMount>(request.FileSystemMounts);
                 managedMounts.AddRange(request.TmpfsMounts.Select(ContainerStorageMounts.Tmpfs));
                 NativeDataVolume? nativeVolume = null;
-                if (request.DataVolumeFormat is not ("silkfs" or "persistentfs"))
-                    throw new ContainerConfigurationException("Data volume format must be silkfs or persistentfs.");
+                if (request.DataVolumeFormat != "silkfs")
+                    throw new ContainerConfigurationException("Data volume format must be silkfs.");
                 if (request.DataQuotaBytes is <= 0 ||
                     (request.DataQuotaBytes.HasValue && request.DataVolume == null))
                     throw new ContainerConfigurationException("A positive data quota requires a data volume.");
                 if (request.DataVolume != null)
                 {
-                    if (request.DataVolumeFormat == "persistentfs" && request.AArch64VirtualCpuCount != 1)
-                        throw new ContainerConfigurationException("Experimental persistentfs volumes require one guest vCPU.");
                     nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
-                    managedMounts.Add(request.DataVolumeFormat == "persistentfs"
-                        ? ContainerStorageMounts.PersistentFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault())
-                        : ContainerStorageMounts.SilkFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault()));
+                    managedMounts.Add(ContainerStorageMounts.SilkFs(nativeVolume.Value, request.DataQuotaBytes.GetValueOrDefault()));
                 }
 
                 ContainerStorageMounts.ValidateTargets(managedMounts.Select(mount => mount.GuestPath));
@@ -456,8 +452,7 @@ public sealed class ContainerRuntimeService
                     }
 
                 if (nativeVolume is { } volume)
-                    dataVolumeLease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath,
-                        format: request.DataVolumeFormat);
+                    dataVolumeLease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath);
 
                 foreach (var mount in managedMounts)
                     ContainerStorageMounts.Mount(runtime, mount);
@@ -728,15 +723,10 @@ public sealed class ContainerRuntimeService
                 return 1;
             }
 
-            // The caller must not receive a successful stop if the portable
-            // persistent backend cannot durably checkpoint the stopped guest.
+            // Do not report a successful guest stop before its data volume is durable.
             foreach (var volume in runtime.Syscalls.Mounts.Select(m => m.SB)
-                         .OfType<PersistentIndexedSuperBlock>().Distinct())
-            {
-                var rc = volume.Commit();
-                if (rc < 0)
-                    throw new IOException($"Persistent volume checkpoint failed at guest exit: errno {-rc}.");
-            }
+                         .OfType<SilkSuperBlock>().Distinct())
+                volume.FlushVolume();
 
             request.EventStore.Append(new ContainerEvent(DateTimeOffset.UtcNow, "container-exit", request.ContainerId,
                 request.Image,

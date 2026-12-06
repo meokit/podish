@@ -12,6 +12,7 @@ public sealed record SilkFsOptions
     public SilkFsPageCacheMode PageCacheMode { get; init; } = ReadPageCacheMode();
     public long QuotaBytes { get; init; }
     public ISilkPayloadStore? PayloadStore { get; init; }
+    public string? MetadataVfs { get; init; }
 
     private static int ReadInlineThreshold() =>
         int.TryParse(Environment.GetEnvironmentVariable("SILKFS_INLINE_THRESHOLD_BYTES"), out var threshold)

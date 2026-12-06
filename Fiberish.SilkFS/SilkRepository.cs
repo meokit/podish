@@ -7,9 +7,9 @@ public sealed class SilkRepository
         Options = options ?? throw new ArgumentNullException(nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegative(options.InlineThresholdBytes);
         ArgumentOutOfRangeException.ThrowIfNegative(options.QuotaBytes);
-        Directory.CreateDirectory(Options.RootPath);
+        if (Options.MetadataVfs == null) Directory.CreateDirectory(Options.RootPath);
         PayloadStore = options.PayloadStore ?? new NativeSilkPayloadStore(Options.LiveDataPath);
-        Metadata = new SilkMetadataStore(Options.MetadataPath);
+        Metadata = new SilkMetadataStore(Options.MetadataPath, Options.MetadataVfs);
     }
 
     public SilkFsOptions Options { get; }

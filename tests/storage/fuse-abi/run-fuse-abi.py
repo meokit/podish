@@ -96,7 +96,7 @@ def main():
             volume=trial/"volume";volume.mkdir()
             command=[str(args.dotnet.resolve()),str(args.cli.resolve()),"run","--rm","--network","private",
                      "--fs-backend","layerfs","--data-volume",f"{volume.resolve()}:/data",
-                     "--data-volume-format","persistentfs","--data-quota-bytes","67108864",
+                     "--data-volume-format","silkfs","--data-quota-bytes","67108864",
                      "--tmpfs","/run","--tmpfs","/tmp",str(args.image.resolve()),"/bin/sh","-c",
                      guest,"phase",phase]
             t0=time.monotonic()

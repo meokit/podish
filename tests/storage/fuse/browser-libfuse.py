@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the same real libfuse3 Alpine phase in a published Browser worker."""
+"""Run real libfuse3 Alpine phases over a Browser SilkFS data volume."""
 import argparse
 import functools
 from http.server import ThreadingHTTPServer

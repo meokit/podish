@@ -1,3 +1,4 @@
+using System.Buffers;
 using Fiberish.Core;
 using Fiberish.Memory;
 using Fiberish.Native;
@@ -33,8 +34,16 @@ public sealed class SilkFileSystem : FileSystem
         repository.Initialize();
 
         var sb = new SilkSuperBlock(fsType, repository, DevManager, MemoryContext);
-        sb.LoadFromMetadata();
-        return sb;
+        try
+        {
+            sb.LoadFromMetadata();
+            return sb;
+        }
+        catch
+        {
+            sb.AbortInitialization();
+            throw;
+        }
     }
 }
 
@@ -111,26 +120,33 @@ public sealed class SilkSuperBlock : SuperBlock, IDentryCacheDropper, IDisposabl
         if (Interlocked.Exchange(ref _shutdownState, 1) != 0)
             return;
 
-        List<SilkInode> trackedInodes;
-        lock (Lock)
-        {
-            trackedInodes = Inodes.OfType<SilkInode>()
-                .Where(inode => !inode.IsFinalized)
-                .ToList();
-        }
-
-        try
-        {
-            using var lease = AcquireMetadataSession(out var session);
-            foreach (var inode in trackedInodes)
-                inode.FlushForShutdown(session);
-        }
+        try { FlushVolume(); }
         finally
         {
             base.Shutdown();
             _dentriesByParent.Clear();
             DisposeMetadataSession();
         }
+    }
+
+    internal void AbortInitialization()
+    {
+        // A partially loaded mount must close SQLite without flushing incomplete state.
+        if (Interlocked.Exchange(ref _shutdownState, 1) != 0) return;
+        try { base.Shutdown(); }
+        finally { DisposeMetadataSession(); }
+    }
+
+    public void FlushVolume()
+    {
+        List<SilkInode> trackedInodes;
+        lock (Lock)
+        {
+            trackedInodes = Inodes.OfType<SilkInode>().Where(inode => !inode.IsFinalized).ToList();
+        }
+        using var lease = AcquireMetadataSession(out var session);
+        foreach (var inode in trackedInodes)
+            inode.FlushForShutdown(session);
     }
 
     public bool ContainsDentry(ulong parentIno, ReadOnlySpan<byte> name)
@@ -1413,9 +1429,7 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
             session.ExecuteTransaction(tx =>
             {
-                UpsertInodeMetadata(tx, dentry.Inode!);
-                if (dentry.Inode is SilkInode { _inlineData: not null } inline)
-                    tx.SetInlineData((long)inline.Ino, inline._inlineData);
+                UpsertCreatedInodeMetadata(tx, dentry.Inode!);
                 tx.UpsertDentry((long)Ino, dentry.Name.Bytes, (long)dentry.Inode!.Ino);
                 tx.ClearWhiteout((long)Ino, dentry.Name.Bytes);
             });
@@ -1428,6 +1442,40 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
 
         InvalidateEntriesCache();
         return 0;
+    }
+
+    private static void UpsertCreatedInodeMetadata(SilkMetadataStore.SilkMetadataTransaction tx, Inode inode)
+    {
+        UpsertInodeMetadata(tx, inode);
+        if (inode is SilkInode { _inlineData: not null } inline)
+            tx.SetInlineData((long)inline.Ino, inline._inlineData);
+    }
+
+    /// <summary>Create a stopped-volume staging file without a persistent directory entry.
+    /// Its nlink=0 record is recoverable by the normal orphan cleanup after interruption.</summary>
+    public LinuxFile OpenUnlinkedStagingFile(Dentry directory, Mount mount, int mode)
+    {
+        if (Type != InodeType.Directory || !ReferenceEquals(directory.Inode, this) ||
+            !ReferenceEquals(mount.SB, SuperBlock))
+            throw new ArgumentException("Staging file requires a directory in the same SilkFS mount.");
+
+        using var scope = EnterMetadataSessionScope(out var session);
+        var inode = (SilkInode)SilkSb.AllocInode();
+        inode.Type = InodeType.File;
+        inode.Mode = mode;
+        var dentry = new Dentry(FsName.FromString(".podish-upload"), inode, directory, SuperBlock);
+        inode.SetInitialLinkCount(0, "SilkInode.OpenUnlinkedStagingFile");
+        try
+        {
+            inode.EnsureRegularFileBackingExists();
+            session.ExecuteTransaction(tx => UpsertCreatedInodeMetadata(tx, inode));
+            return new LinuxFile(dentry, FileFlags.O_RDWR, mount);
+        }
+        catch
+        {
+            dentry.UnbindInode("SilkInode.OpenUnlinkedStagingFile.failed");
+            throw;
+        }
     }
 
     public override int Symlink(Dentry dentry, string target, int uid, int gid)
@@ -1919,82 +1967,78 @@ public sealed class SilkInode : MappingBackedInode, IHostMappedCacheDropper
         return 0;
     }
 
-    protected override int AopsWritePages(LinuxFile? linuxFile, WritePagesRequest request)
+    internal override unsafe int SyncCachedPages(LinuxFile? linuxFile, AddressSpace mapping,
+        WritePagesRequest request)
     {
         if (!request.Sync) return 0;
-        if (Mapping == null) return 0;
-
-        List<long> toFlush;
-        lock (_dirtyPageLock)
+        using var scope = EnterMetadataSessionScope(out _);
+        const int maxPages = 128;
+        const int pageSize = LinuxConstants.PageSize;
+        var dirty = mapping.GetDirtyPageIndicesInRangeOrdered(request.StartPageIndex, request.EndPageIndex);
+        byte[]? buffer = null;
+        try
         {
-            toFlush = [];
-            foreach (var pageIndex in _dirtyPageIndexes)
+            for (var i = 0; i < dirty.Count;)
             {
-                if (pageIndex < request.StartPageIndex || pageIndex > request.EndPageIndex)
+                var first = dirty[i];
+                var offset = (long)first * pageSize;
+                var length = (int)Math.Min(pageSize, Math.Max(0, (long)Size - offset));
+                if (length == 0 || mapping.PeekPage(first) == IntPtr.Zero ||
+                    IsHostMappedPage(first))
+                {
+                    var rc = SyncCachedPage(linuxFile, mapping,
+                        new PageSyncRequest(first, offset, length, PageWritebackMode.WritebackOnly));
+                    if (rc < 0) return rc;
+                    i++;
                     continue;
-                toFlush.Add(pageIndex);
-            }
-        }
-
-        foreach (var pageIndex in toFlush)
-        {
-            var pagePtr = Mapping.PeekPage((uint)pageIndex);
-            if (pagePtr == IntPtr.Zero)
-            {
-                lock (_dirtyPageLock)
-                {
-                    _dirtyPageIndexes.Remove(pageIndex);
                 }
 
-                if (pageIndex >= 0 && pageIndex <= uint.MaxValue)
-                    Mapping.ClearDirty((uint)pageIndex);
-                continue;
-            }
-
-            var fileOffset = pageIndex * LinuxConstants.PageSize;
-            var remaining = (long)Size - fileOffset;
-            if (remaining <= 0)
-            {
-                lock (_dirtyPageLock)
-                {
-                    _dirtyPageIndexes.Remove(pageIndex);
-                }
-
-                if (pageIndex >= 0 && pageIndex <= uint.MaxValue)
-                    Mapping.ClearDirty((uint)pageIndex);
-                continue;
-            }
-
-            var writeLen = (int)Math.Min(LinuxConstants.PageSize, remaining);
-            unsafe
-            {
-                ReadOnlySpan<byte> pageData = new((void*)pagePtr, LinuxConstants.PageSize);
-                int rc;
-                SuperBlock.MemoryContext.AddressSpacePolicy.BeginAddressSpaceWriteback();
+                buffer ??= ArrayPool<byte>.Shared.Rent(maxPages * pageSize);
+                var count = 0;
+                var bytes = 0;
+                var policy = SuperBlock.MemoryContext.AddressSpacePolicy;
+                policy.BeginAddressSpaceWriteback();
                 try
                 {
-                    rc = BackendWrite(linuxFile, pageData[..writeLen], fileOffset);
+                    while (i + count < dirty.Count && count < maxPages)
+                    {
+                        var page = dirty[i + count];
+                        if ((long)page != (long)first + count || IsHostMappedPage(page)) break;
+                        var pointer = mapping.PeekPage(page);
+                        if (pointer == IntPtr.Zero || !mapping.IsDirty(page)) break;
+                        var n = (int)Math.Min(pageSize, Math.Max(0, (long)Size - (long)page * pageSize));
+                        if (n == 0) break;
+                        new ReadOnlySpan<byte>((void*)pointer, n).CopyTo(buffer.AsSpan(bytes));
+                        bytes += n;
+                        count++;
+                        if (n < pageSize) break;
+                    }
+                    if (count == 0)
+                    {
+                        i++;
+                        continue;
+                    }
+                    var written = BackendWrite(linuxFile, buffer.AsSpan(0, bytes), offset);
+                    if (written < 0) return written;
+                    if (written != bytes) return -(int)Errno.EIO;
+                    for (var j = 0; j < count; j++)
+                        CompleteCachedPageSync(linuxFile, mapping, dirty[i + j], null);
                 }
-                finally
-                {
-                    SuperBlock.MemoryContext.AddressSpacePolicy.EndAddressSpaceWriteback();
-                }
-
-                if (rc < 0) return rc;
+                finally { policy.EndAddressSpaceWriteback(); }
+                i += count;
             }
 
-            lock (_dirtyPageLock)
-            {
-                _dirtyPageIndexes.Remove(pageIndex);
-            }
-
-            if (pageIndex >= 0 && pageIndex <= uint.MaxValue)
-                Mapping.ClearDirty((uint)pageIndex);
+            SyncRegularFileIfNeeded();
+            return request.Mode == PageWritebackMode.Durable ? FlushWritebackToDurable(linuxFile) : 0;
         }
-
-        SyncRegularFileIfNeeded();
-        return 0;
+        finally
+        {
+            if (buffer != null) ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
+
+    private bool IsHostMappedPage(uint page) =>
+        TryGetMappingPageRecord(page, out var record) && record.BackingKind == FilePageBackingKind.HostMappedWindow;
 
     protected override int AopsSetPageDirty(long pageIndex)
     {

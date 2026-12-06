@@ -4,7 +4,7 @@ This is an engine filesystem, not an Android storage-policy adapter. A real gues
 userspace daemon communicates with the guest kernel via `/dev/fuse`; the
 filesystem can be mounted over an ordinary guest directory. Persistent data is
 the backing filesystem's responsibility, not FUSE's (e.g. a daemon accesses
-independently mounted persistentfs at `/data/fuse-backing`). Host and Browser
+independently mounted SilkFS at `/data/fuse-backing`). Host and Browser
 access restrictions remain the responsibility of their normal filesystem
 backends and device APIs.
 
@@ -84,7 +84,7 @@ not implemented or not proven by the above:
 ## Validation and profiling
 
 The Alpine ARM64 guest fixture uses actual libfuse3 3.16.2; it manipulates a
-persistentfs-backed directory from guest userspace, not a host passthrough FUSE
+SilkFS-backed directory from guest userspace, not a host passthrough FUSE
 daemon. The integrated v7 fixture passed twelve phases on both Native and Browser,
 including shared read mapping, private COW after closing the original fd,
 permissions, local advisory locks, persistent remount and daemon disconnect.

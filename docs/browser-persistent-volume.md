@@ -1,5 +1,8 @@
 # Experimental portable persistent data volume
 
+> Historical baseline: Phase B removed the separate portable volume format.
+> Current Native and Browser data volumes use [unified SilkFS](silkfs-unification-phase-b.md).
+
 This is a generic Alpine/Linux filesystem experiment, not Android storage
 compatibility. It does not replace native SilkFS or change existing image
 mount defaults.

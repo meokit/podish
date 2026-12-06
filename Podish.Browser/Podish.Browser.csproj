@@ -44,6 +44,31 @@
         <NativeFileReference Include="$(FibercpuWasmNativeDir)/libfibercpu.a"/>
     </ItemGroup>
 
+    <PropertyGroup>
+        <SqliteNativeDir>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', 'obj', 'sqlite-opfs'))</SqliteNativeDir>
+        <EmccExtraLDFlags>$(EmccExtraLDFlags) --js-library &quot;$(MSBuildProjectDirectory)/native/sqlite/opfs_library.js&quot;</EmccExtraLDFlags>
+    </PropertyGroup>
+    <ItemGroup>
+        <NativeFileReference Include="$(SqliteNativeDir)/libsqlite3.a"/>
+        <DirectPInvoke Include="sqlite3"/>
+    </ItemGroup>
+    <Target Name="BuildOpfsSqlite" BeforeTargets="BeforeBuild"
+            Inputs="native/sqlite/CMakeLists.txt;native/sqlite/opfs_vfs.c" Outputs="$(SqliteNativeDir)/libsqlite3.a">
+        <PropertyGroup>
+            <SqliteNodeSuffix Condition="$([MSBuild]::IsOsPlatform('Windows'))">.exe</SqliteNodeSuffix>
+            <SqliteToolchain>$([MSBuild]::NormalizePath('$(EmscriptenSdkToolsPath)', 'emscripten', 'cmake', 'Modules', 'Platform', 'Emscripten.cmake'))</SqliteToolchain>
+        </PropertyGroup>
+        <ItemGroup>
+            <SqliteEmscriptenEnv Include="DOTNET_EMSCRIPTEN_LLVM_ROOT=$([MSBuild]::NormalizePath('$(EmscriptenSdkToolsPath)', 'bin'))"/>
+            <SqliteEmscriptenEnv Include="DOTNET_EMSCRIPTEN_BINARYEN_ROOT=$(EmscriptenSdkToolsPath)"/>
+            <SqliteEmscriptenEnv Include="DOTNET_EMSCRIPTEN_NODE_JS=$([MSBuild]::NormalizePath('$(EmscriptenNodeToolsPath)', 'bin', 'node$(SqliteNodeSuffix)'))"/>
+            <SqliteEmscriptenEnv Include="EM_CACHE=$(WasmCachePath)"/>
+        </ItemGroup>
+        <Exec Command="cmake -S native/sqlite -B &quot;$(SqliteNativeDir)&quot; -DCMAKE_TOOLCHAIN_FILE=&quot;$(SqliteToolchain)&quot; -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
+              EnvironmentVariables="@(SqliteEmscriptenEnv)"/>
+        <Exec Command="cmake --build &quot;$(SqliteNativeDir)&quot; --config Release" EnvironmentVariables="@(SqliteEmscriptenEnv)"/>
+    </Target>
+
     <ItemGroup>
         <TrimmerRootAssembly Include="Podish.Core" RootMode="all"/>
         <TrimmerRootAssembly Include="Fiberish.Core" RootMode="all"/>

@@ -1,5 +1,8 @@
 # Storage and guest FUSE integration: Alpine validation and profiles
 
+> Historical baseline: Phase B removed the separate portable volume format.
+> Current Native and Browser data volumes use [unified SilkFS](silkfs-unification-phase-b.md).
+
 Baseline: `10c95cdc` (independent data volume + immutable LayerFS/TAR image).
 This integration is a separate experimental branch, not a deployment or a
 merge into main. Native and Browser use the same guest VFS FUSE transport.

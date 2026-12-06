@@ -15,6 +15,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def end_headers(self):
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        super().end_headers()
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -24,9 +29,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="podish-opfs-smoke-") as directory:
         root = pathlib.Path(directory)
         shutil.copyfile(module, root / "podish-data-volume.mjs")
+        shutil.copyfile(module.with_name("podish-opfs-payload-worker.mjs"), root / "podish-opfs-payload-worker.mjs")
         (root / "index.html").write_text("<!doctype html>", encoding="utf8")
         (root / "test-worker.mjs").write_text("""
-import {openDataVolume, closeDataVolume, dataVolumeImports} from './podish-data-volume.mjs';
+import {openDataVolume, closeDataVolume, dataVolumeImports, sqliteIo} from './podish-data-volume.mjs';
 const heap = new Uint8Array(32);
 const io = dataVolumeImports(() => heap);
 let token;
@@ -35,14 +41,27 @@ onmessage = async ({data}) => {
         if (data === 'open') token = await openDataVolume('smoke');
         if (data === 'write') {
             heap.set([1, 2, 3, 4, 5], 4);
-            if (io.dataVolumeWrite(token, 8190, 4, 5) !== 5) throw Error('write failed');
-            if (io.dataVolumeFlush(token) !== 0) throw Error('flush failed');
+            if (io.payloadOpen(token, '42', 4) !== 0) throw Error('open failed');
+            if (io.payloadWrite(token, '42', 8190, 4, 5) !== 5) throw Error('write failed');
+            if (io.payloadFlush(token, '42') !== 0) throw Error('flush failed');
+            const path = `/podish-opfs/${token}/metadata.sqlite3`;
+            if (sqliteIo.write(path, 0, heap.subarray(4, 9)) !== 5 || sqliteIo.flush(path) !== 0)
+                throw Error('metadata write failed');
+            for (let i=100; i<160; i++) {
+                if (io.payloadOpen(token, String(i), 4) !== 0) throw Error('LRU open failed');
+                if (io.payloadWrite(token, String(i), 0, 4, 5) !== 5) throw Error('LRU write failed');
+            }
         }
         if (data === 'read') {
             heap.fill(9);
-            if (io.dataVolumeLength(token) !== 8195) throw Error('incorrect length');
-            if (io.dataVolumeRead(token, 8188, 3, 7) !== 7) throw Error('read failed');
+            if (io.payloadLength(token, '42') !== 8195) throw Error('incorrect length');
+            if (io.payloadRead(token, '42', 8188, 3, 7) !== 7) throw Error('read failed');
             if (heap.slice(3,10).join(',') !== '0,0,1,2,3,4,5') throw Error('wrong bytes');
+            const path = `/podish-opfs/${token}/metadata.sqlite3`;
+            if (sqliteIo.read(path, 0, heap.subarray(4,9)) !== 5 || heap.slice(4,9).join(',') !== '1,2,3,4,5')
+                throw Error('metadata not durable');
+            if (io.payloadRead(token, '100', 0, 4, 5) !== 5 || heap.slice(4,9).join(',') !== '1,2,3,4,5')
+                throw Error('evicted handle bytes lost');
         }
         if (data === 'close') closeDataVolume(token);
         postMessage({ok:true});

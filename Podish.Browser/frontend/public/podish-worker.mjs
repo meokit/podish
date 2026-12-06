@@ -13,7 +13,7 @@ import {
     HTTP_RPC_RESULT_PENDING,
 } from './http-rpc-shared.mjs';
 import {dotnet} from './_framework/dotnet.js';
-import {openDataVolume, closeDataVolume, dataVolumeImports, createVolumeExport, discardVolumeExport, openVolumeUpload} from './podish-data-volume.mjs';
+import {openDataVolume, closeDataVolume, dataVolumeImports, createVolumeExport, discardVolumeExport, openVolumeUpload, sqliteIo} from './podish-data-volume.mjs';
 
 let browserExportsPromise = null;
 let runtimeInstance = null;
@@ -300,6 +300,7 @@ async function getBrowserExports() {
             httpRpcCloseRequest,
         });
 
+        globalThis.podishSqliteIo = sqliteIo;
         runtime.setModuleImports('podish-data-volume', dataVolumeImports(() => runtimeInstance.Module.HEAPU8));
 
         // Start the .NET Main (which now stays alive via Task.Delay(-1))

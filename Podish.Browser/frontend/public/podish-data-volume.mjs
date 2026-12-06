@@ -1,11 +1,46 @@
-// This module is only loaded in the dedicated emulator worker. OPFS handles stay
-// private to the host; the guest sees a normal inode-based filesystem.
+// Only the dedicated emulator worker opens an exclusive volume lease. SQLite
+// metadata handles live here; a child worker manages the asynchronous acquisition
+// and bounded LRU of external payload handles. No guest path reaches OPFS directly.
 const volumes = new Map();
+const staging = new Map();
 let nextToken = 1;
 const EIO = -5;
 const ENOSPC = -28;
+const metadataNames = ['metadata.sqlite3', 'metadata.sqlite3-wal', 'metadata.sqlite3-shm', 'metadata.sqlite3-journal'];
+const mailboxCapacity = 512 * 1024;
 function errno(error) {
+    if (error?.name === 'NotFoundError') return -2;
     return error?.name === 'QuotaExceededError' ? ENOSPC : EIO;
+}
+
+async function openPayloadPool(directory) {
+    const mailbox = new SharedArrayBuffer(mailboxCapacity + 16);
+    const worker = new Worker(new URL('./podish-opfs-payload-worker.mjs', import.meta.url), {type: 'module'});
+    try {
+        await new Promise((resolve, reject) => {
+            worker.onmessage = resolve;
+            worker.onerror = reject;
+            worker.postMessage({op: 'init', directory, mailbox});
+        });
+    } catch (error) { worker.terminate(); throw error; }
+    return {worker, state: new Int32Array(mailbox, 0, 1),
+        result: new Float64Array(mailbox, 8, 1), bytes: new Uint8Array(mailbox, 16), poisoned: false};
+}
+
+function payloadCall(pool, message, buffer) {
+    if (pool.poisoned) return EIO;
+    if (buffer && buffer.length > mailboxCapacity) return EIO;
+    if (message.op === 'write') pool.bytes.set(buffer);
+    Atomics.store(pool.state, 0, 0);
+    pool.worker.postMessage(message);
+    if (Atomics.wait(pool.state, 0, 0, 30000) === 'timed-out') {
+        pool.poisoned = true;
+        pool.worker.terminate();
+        return EIO;
+    }
+    const n = pool.result[0];
+    if (message.op === 'read' && n > 0) buffer.set(pool.bytes.subarray(0, n));
+    return n;
 }
 
 export async function openDataVolume(id, create = true) {
@@ -14,20 +49,46 @@ export async function openDataVolume(id, create = true) {
     if (!navigator.storage?.getDirectory)
         throw new Error('OPFS persistent data storage is unavailable');
     const storage = await navigator.storage.getDirectory();
-    const directory = await storage.getDirectoryHandle('podish-data-volumes-v1', {create});
-    const file = await directory.getFileHandle(id + '.volume', {create});
-    return openFileHandle(file);
+    const parent = await storage.getDirectoryHandle('podish-data-volumes-v1', {create});
+    // Never silently replace a volume in the removed flat-file layout.
+    let oldFile = false;
+    try { await parent.getFileHandle(id + '.volume'); oldFile = true; }
+    catch (error) { if (error.name !== 'NotFoundError') throw error; }
+    if (oldFile) throw new Error('Unsupported old data volume layout; choose a new volume ID.');
+    const directory = await parent.getDirectoryHandle(id, {create});
+    const lock = await directory.getFileHandle('lease.lock', {create: true});
+    const lease = await lock.createSyncAccessHandle();
+    const metadata = new Map();
+    let pool;
+    try {
+        for (const name of metadataNames) {
+            const file = await directory.getFileHandle(name, {create: create || name !== metadataNames[0]});
+            const access = await file.createSyncAccessHandle();
+            metadata.set(name, {access, exists: name === metadataNames[0] || access.getSize() > 0, opened: false});
+            if (!create && name === metadataNames[0] && access.getSize() === 0)
+                throw new Error('Expected an initialized data volume.');
+        }
+        const live = await directory.getDirectoryHandle('live', {create: true});
+        pool = await openPayloadPool(live);
+        const token = nextToken++;
+        volumes.set(token, {lease, metadata, pool});
+        return token;
+    } catch (error) {
+        if (pool) pool.worker.terminate();
+        for (const {access} of metadata.values()) access.close();
+        lease.close();
+        throw error;
+    }
 }
 
 async function openFileHandle(file) {
-    const access = await file.createSyncAccessHandle(); // default exclusive read/write lease
+    const access = await file.createSyncAccessHandle();
     const token = nextToken++;
-    volumes.set(token, access);
+    staging.set(token, access);
     return token;
 }
 
-// A backup is a separate, ephemeral OPFS file. No user data is put into
-// the immutable image cache, and the selected data volume is never deleted.
+// Backups and upload staging are separate ephemeral OPFS files.
 export async function createVolumeExport(gzip) {
     const root = await navigator.storage.getDirectory();
     const directory = await root.getDirectoryHandle('podish-data-exports-v1', {create: true});
@@ -56,15 +117,74 @@ export async function openVolumeUpload(name) {
 }
 
 export function closeDataVolume(token) {
-    const access = volumes.get(token);
-    if (!access) return;
+    const access = staging.get(token);
+    if (access) {
+        staging.delete(token);
+        access.close();
+        return;
+    }
+    const volume = volumes.get(token);
+    if (!volume) return;
     volumes.delete(token);
-    access.close();
+    let failure;
+    try {
+        if (payloadCall(volume.pool, {op: 'closeAll'}) < 0)
+            throw new Error('Failed to close OPFS payload pool');
+    } catch (error) { failure = error; }
+    finally {
+        volume.pool.worker.terminate();
+        for (const {access} of volume.metadata.values()) {
+            try { access.flush(); } catch (error) { failure ??= error; }
+            try { access.close(); } catch (error) { failure ??= error; }
+        }
+        try { volume.lease.close(); } catch (error) { failure ??= error; }
+    }
+    if (failure) throw failure;
 }
+
+// SQLite uses pre-opened access handles. Logical sidecar deletion truncates
+// the pre-opened file; xAccess reports it absent until the next xOpen(CREATE).
+// This preserves SQLite's synchronous VFS contract without async JS on its stack.
+export const sqliteIo = (() => {
+    function operation(path, action) {
+        const match = /^\/podish-opfs\/(\d+)\/(metadata\.sqlite3(?:-wal|-shm|-journal)?)$/.exec(path);
+        const entry = match && volumes.get(Number(match[1]))?.metadata.get(match[2]);
+        if (!entry) return EIO;
+        try { return action(entry); } catch (error) { return errno(error); }
+    }
+    function access(path, action) {
+        return operation(path, entry => entry.exists ? action(entry.access) : -2);
+    }
+    return {
+        open: (path, create) => operation(path, entry => {
+            if (entry.opened) return -16; // only one SQLite connection may own this file
+            if (!entry.exists && !create) return -2;
+            entry.exists = true;
+            entry.opened = true;
+            return 0;
+        }),
+        close: path => operation(path, entry => {
+            try { entry.access.flush(); return 0; }
+            finally { entry.opened = false; }
+        }),
+        exists: path => operation(path, entry => Number(entry.exists)),
+        delete: path => operation(path, entry => {
+            entry.access.truncate(0);
+            entry.access.flush();
+            entry.exists = false;
+            return 0;
+        }),
+        read: (path, offset, buffer) => access(path, handle => handle.read(buffer, {at: offset})),
+        write: (path, offset, buffer) => access(path, handle => handle.write(buffer, {at: offset})),
+        size: path => access(path, handle => handle.getSize()),
+        truncate: (path, size) => access(path, handle => { handle.truncate(size); return 0; }),
+        flush: path => access(path, handle => { handle.flush(); return 0; }),
+    };
+})();
 
 export function dataVolumeImports(getHeap) {
     function operation(token, action) {
-        const access = volumes.get(token);
+        const access = staging.get(token);
         if (!access) return EIO;
         try { return action(access); }
         catch (error) { return errno(error); }
@@ -80,11 +200,40 @@ export function dataVolumeImports(getHeap) {
         if (!Number.isSafeInteger(offset) || offset < 0) return EIO;
         return operation(token, access => access[method](transferBuffer(ptr, length), {at: offset}));
     }
+    function payload(token, ino, op, extra = {}, buffer) {
+        const volume = volumes.get(token);
+        if (!volume || typeof ino !== 'string' || !/^[0-9]+$/.test(ino)) return EIO;
+        try { return payloadCall(volume.pool, {op, name: ino + '.bin', ...extra}, buffer); }
+        catch (error) { return errno(error); }
+    }
+    function payloadTransfer(token, ino, offset, ptr, length, op) {
+        if (!Number.isSafeInteger(offset) || offset < 0) return EIO;
+        let buffer = transferBuffer(ptr, length);
+        let total = 0;
+        while (buffer.length) {
+            const chunk = buffer.subarray(0, mailboxCapacity);
+            const n = payload(token, ino, op, {offset, length: chunk.length}, chunk);
+            if (n < 0) return n;
+            total += n;
+            if (n !== chunk.length) break;
+            offset += n;
+            buffer = buffer.subarray(n);
+        }
+        return total;
+    }
     return {
         dataVolumeLength: token => operation(token, access => access.getSize()),
         dataVolumeRead: (token, offset, pointer, length) => transfer(token, offset, pointer, length, 'read'),
         dataVolumeWrite: (token, offset, pointer, length) => transfer(token, offset, pointer, length, 'write'),
         dataVolumeFlush: token => operation(token, access => { access.flush(); return 0; }),
         dataVolumeClose: closeDataVolume,
+        payloadOpen: (token, ino, mode) => payload(token, ino, 'open', {mode}),
+        payloadExists: (token, ino) => payload(token, ino, 'exists'),
+        payloadDelete: (token, ino) => payload(token, ino, 'delete'),
+        payloadLength: (token, ino) => payload(token, ino, 'size'),
+        payloadTruncate: (token, ino, offset) => payload(token, ino, 'truncate', {offset}),
+        payloadFlush: (token, ino) => payload(token, ino, 'flush'),
+        payloadRead: (token, ino, offset, pointer, length) => payloadTransfer(token, ino, offset, pointer, length, 'read'),
+        payloadWrite: (token, ino, offset, pointer, length) => payloadTransfer(token, ino, offset, pointer, length, 'write'),
     };
 }

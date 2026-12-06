@@ -1,5 +1,8 @@
 # SilkFS unification — Phase A (Native)
 
+> Historical baseline: Phase B removed the separate portable volume format.
+> Current Native and Browser data volumes use [unified SilkFS](silkfs-unification-phase-b.md).
+
 Phase A retains the Native SilkFS filesystem and its existing namespace
 semantics, while separating its payload storage from the host filesystem.
 Browser migration, removal of `persistentfs`, and the guest `statfs`

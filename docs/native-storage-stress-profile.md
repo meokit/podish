@@ -1,5 +1,8 @@
 # Native Alpine persistent storage stress and profile — first pass
 
+> Historical baseline: Phase B removed the separate portable volume format.
+> Current Native and Browser data volumes use [unified SilkFS](silkfs-unification-phase-b.md).
+
 Baseline: integrated storage prototype `10c95cdc`, opt-in portable
 volume instrumentation `14222b9c`. **Alpine 3.22.0 ARM64**, not Android.
 These are matched small, bounded diagnostic workloads, not a throughput

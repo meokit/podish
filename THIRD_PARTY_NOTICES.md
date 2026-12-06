@@ -173,6 +173,14 @@ The following Rust crates are transitive dependencies of smoltcp:
 | Version | 2.23.0 |
 | License | MIT |
 
+### SQLite (Browser native amalgamation)
+
+| Property | Value |
+|----------|-------|
+| Version | 3.50.4 |
+| License | Public domain (SQLite blessing) |
+| Source | https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip |
+
 ### SQLitePCLRaw.core
 
 | Property | Value |

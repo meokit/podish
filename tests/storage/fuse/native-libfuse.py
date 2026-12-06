@@ -48,7 +48,7 @@ for phase in args.phase or ("basic", "namespace", "metadata", "mapped_read", "pe
     volume = args.out / "persist-volume" if phase in ("persist_write", "persist_read") else trial / "volume"
     volume.mkdir(exist_ok=phase == "persist_read")
     command = [str(args.dotnet), str(args.cli), "run", "--rm", "--network", "private", "--fs-backend", "layerfs",
-               "--data-volume", f"{volume.resolve()}:/data", "--data-volume-format", "persistentfs",
+               "--data-volume", f"{volume.resolve()}:/data", "--data-volume-format", "silkfs",
                "--data-quota-bytes", str(64 * 1024 * 1024), "--tmpfs", "/run", "--tmpfs", "/tmp",
                *args.extra_run_arg, str(args.image.resolve()), "/bin/sh", "-c", guest, "phase", phase]
     start = time.monotonic()

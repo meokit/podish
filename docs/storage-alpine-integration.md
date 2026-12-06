@@ -1,5 +1,8 @@
 # Independent persistent storage prototype — Alpine validation
 
+> Historical baseline: Phase B removed the separate portable volume format.
+> Current Native and Browser data volumes use [unified SilkFS](silkfs-unification-phase-b.md).
+
 Scope: initial Engine slice of the Android storage architecture, implemented
 and validated with **Alpine 3.22.0 ARM64** only. No Android boot or APK
 installation was performed. The original Android launch configuration and

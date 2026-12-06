@@ -174,25 +174,15 @@ public static partial class BrowserExports
             !double.IsFinite(quotaBytes) || quotaBytes < 0 || quotaBytes != Math.Truncate(quotaBytes) ||
             quotaBytes > 9007199254740991d)
             return Json(false, error: "Invalid file import handles or quota.");
-        using var storage = new BrowserDataVolume(volumeToken);
-        using var source = new BrowserDataVolume(uploadToken);
+        using var storage = new BrowserOpfsVolume(volumeToken);
+        using var source = new BrowserOpfsStagingStream(uploadToken, FileAccess.Read);
         try
         {
-            if (storage.Length == 0) throw new IOException("Expected an existing data volume.");
             using var memory = new MemoryRuntimeContext();
-            var volume = PersistentIndexedSuperBlock.Open(new DeviceNumberManager(), memory, storage, (long)quotaBytes);
+            var volume = storage.Open(new DeviceNumberManager(), memory, (long)quotaBytes);
             volume.Get();
-            bool imported = false;
-            try
-            {
-                DataVolumeInbox.ImportFile(volume, name, source);
-                imported = true;
-            }
-            finally
-            {
-                if (!imported) volume.AbandonPendingChanges();
-                volume.Put();
-            }
+            try { DataVolumeInbox.ImportFile(volume, name, source); }
+            finally { volume.Put(); }
             return Json(true);
         }
         catch (Exception ex)
@@ -208,18 +198,18 @@ public static partial class BrowserExports
             return Json(false, error: "Invalid export handles.");
         // The worker acquires the exclusive source OPFS handle before this call.
         // The archive is written incrementally into a distinct staging handle.
-        using var source = new BrowserDataVolume(volumeToken);
-        using var destination = new BrowserDataVolume(archiveToken);
+        using var source = new BrowserOpfsVolume(volumeToken);
+        using var destination = new BrowserOpfsStagingStream(archiveToken, FileAccess.Write);
         try
         {
-            if (source.Length == 0 || destination.Length != 0)
+            if (destination.Length != 0)
                 throw new IOException("Expected an existing volume and a fresh export file.");
             using var memory = new MemoryRuntimeContext();
-            var superBlock = PersistentIndexedSuperBlock.Open(new DeviceNumberManager(), memory, source);
+            var superBlock = source.Open(new DeviceNumberManager(), memory);
             superBlock.Get();
             try
             {
-                using var output = new BrowserVolumeWriteStream(destination);
+                var output = destination;
                 if (gzip)
                 {
                     using var compressor = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: true);
@@ -300,7 +290,7 @@ public static partial class BrowserExports
         context.SetLogObserver(EmitManagedLog);
 
         var touchscreen = android ? new VirtualConsoleInput() : null;
-        var dataVolume = volumeToken != 0 ? new BrowserDataVolume(volumeToken) : null;
+        var dataVolume = volumeToken != 0 ? new BrowserOpfsVolume(volumeToken) : null;
         try
         {
             var device = android ? config ?? AndroidDeviceConfig.Default : null;
@@ -330,8 +320,7 @@ public static partial class BrowserExports
                     FileSystemMounts = volumeToken == 0 ? [] :
                     [
                         new ContainerFileSystemMount("/data", "browser-data",
-                            runtime => PersistentIndexedSuperBlock.Open(runtime.DeviceNumbers, runtime.MemoryContext,
-                                dataVolume!, volumeQuota))
+                            runtime => dataVolume!.Open(runtime.DeviceNumbers, runtime.MemoryContext, volumeQuota))
                     ]
                 };
             var session = await context.StartWithRootFileSystemAsync(spec,
@@ -654,13 +643,13 @@ public static partial class BrowserExports
     }
 
     private sealed class BrowserSessionState(PodishContext context, PodishContainerSession session,
-        BrowserDataVolume? dataVolume = null)
+        BrowserOpfsVolume? dataVolume = null)
     {
         private readonly Lock _outputLock = new();
         private readonly Queue<(int EventType, byte[] Payload)> _pendingOutputPackets = [];
 
         public PodishContext Context { get; } = context;
-        public BrowserDataVolume? DataVolume { get; } = dataVolume;
+        public BrowserOpfsVolume? DataVolume { get; } = dataVolume;
         public PodishContainerSession Session { get; } = session;
         public BrowserEventDispatcher Dispatcher { get; } = new();
         public int? ExitCode { get; private set; }

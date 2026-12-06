@@ -106,7 +106,7 @@ internal class Program
         var dataVolumeOption = new Option<string?>("--data-volume",
             "Mount a separate writable data store (absolute host directory:guest directory)");
         var dataVolumeFormatOption = new Option<string>("--data-volume-format", () => "silkfs",
-            "Storage format: silkfs (default) or persistentfs");
+            "Storage format: silkfs (default)");
         var dataQuotaOption = new Option<long?>("--data-quota-bytes",
             "Logical data-volume file-size quota (bytes; adjustable at next launch)");
         var tmpfsMountOption = new Option<string[]>("--tmpfs", "Mount tmpfs on an existing guest directory")

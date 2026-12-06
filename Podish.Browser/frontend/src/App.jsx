@@ -578,7 +578,7 @@ export default function App() {
 
             {volumeId !== null && (
                 <section className="glass flex flex-wrap items-center gap-3 px-4 py-2 text-xs">
-                    <span className="text-theme-primary">Linux data volume: {volumeId} · {volumeQuotaBytes} bytes quota</span>
+                    <span className="text-theme-primary">Linux data volume (SilkFS): {volumeId} · {volumeQuotaBytes === 0 ? "unlimited" : `${volumeQuotaBytes} bytes quota`}</span>
                     {status === 'stopped' && (
                         <>
                             <label className="import-link">

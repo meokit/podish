@@ -706,20 +706,10 @@ public partial class SyscallManager
 
         foreach (var sb in superblocks)
         {
-            // Namespace-only changes need a checkpoint even when no inode has
-            // a page cache or open file. Commit once per mounted volume.
-            if (sb is PersistentIndexedSuperBlock persistent)
+            if (sb is SilkSuperBlock silk)
             {
-                try
-                {
-                    var rc = persistent.Commit();
-                    if (rc < 0)
-                        Logger.LogWarning("Persistent volume sync failed: errno={Errno}", -rc);
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogWarning(ex, "Persistent volume sync failed");
-                }
+                try { silk.FlushVolume(); }
+                catch (Exception ex) { Logger.LogWarning(ex, "SilkFS volume sync failed"); }
                 continue;
             }
 
