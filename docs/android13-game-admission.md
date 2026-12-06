@@ -53,7 +53,7 @@ specific digests pinned in the catalog. Android ARM64 exports are not
 yet built: use the same demo/seed/route, two independent local exports
 (Compatibility/opengl3 and Mobile/vulkan), a test-only signing key and
 verify actual renderer before admission. Preserve upstream licenses.
-Godot TPS is P1 pending source/export; GRID is P2 pending license,
+Godot TPS is P1, source commit a82f15448e9b015440d3bbdf5e10801b260c4e9f declares engine feature 4.7; compatible stable engine/export is pending. GRID is P2 pending license,
 not downloaded or run.
 
 ## Native ANGLE: SPD initial admission
@@ -337,3 +337,43 @@ when the observed focus is still ImmersiveModeConfirmation, and only
 if the hierarchy provides unambiguous in-bounds coordinates. If not,
 it saves evidence and leaves the gate blocked. The capture is still
 only an admission artifact, not gameplay.
+
+## Native Zink/KosmicKrisp: independent shared-framework control
+
+Artifacts: `native-zink/`. A fresh clone of the native Zink
+stock-window fixture used explicit `PODISH_HOST_GL_BACKEND=zink`,
+host Zink library, host KosmicKrisp ICD and real CLI compositor;
+it did not enable direct guest Vulkan. The actual SurfaceFlinger
+renderer was:
+
+```text
+I/RenderEngine(   86): renderer  : zink Vulkan 1.4(Apple M5 Max (Driver Unknown))
+I/RenderEngine(   86): version   : OpenGL ES 2.0 Mesa 25.0.7
+```
+
+Framework services began, but the actual guest admission script
+never signaled BOOT_READY in the 240-second bound. No package install
+or game Activity occurred. **BLOCKED_AT_BOOT**, not game incompatibility.
+
+Independent stock FallbackHome crashes again match the native ANGLE
+fault, despite a different library ASLR base:
+
+| Stock Settings PID | TID | Signal | Fault address | PC | LR |
+|---:|---:|---:|---|---|---|
+| 616 | 676 | 11 | 0x20 | E99EFC90 | E98787C4 |
+| 773 | 891 | 11 | 0x20 | E99EFC90 | E98787C4 |
+| 1001 | 1055 | 11 | 0x20 | E99EFC90 | E98787C4 |
+
+Executable mapping `0xe9800000-0xe9cfc000`, identical stock libhwui
+ELF text LOAD at 0x200000, so base 0xe9600000. Normalized PC and LR
+are the same **libhwui+0x3efc90 / libhwui+0x2787c4**. This independently
+confirms the shared native framework/HWUI problem across ANGLE
+and Zink; it does not identify whether guest HWUI, renderer contract
+or emulator execution caused the missing object.
+
+The runner saved its own actual CLI window at 241.744s (1080×704
+retina window, not game framebuffer):
+`native-zink/native-window.png`, SHA256
+`bf2949ab795c27472b449bb84dd2f9b0d8e96f7e803fd8d1f270c25c22d10493`.
+QA status needs_review, not a game image. Subsequent P0/P1 game
+trials on Zink are NOT_RUN due to this common boot gate.

@@ -146,7 +146,7 @@ crash, app launch blocker or single app crash is not automatically
 generalized. Native Zink uses the same guest GLES adapter with
 `--backend native-zink --zink-library "$zink" --zink-driver "$kosmickrisp"`
 instead of `--angle-dir`, and a known-good Zink-compatible stock fixture.
-The Zink game-admission test is not yet validated. Direct lightweight
+The Zink boot adapter was exercised; actual game admission is blocked. Direct lightweight
 Vulkan trusted mode A remains NOT_RUN until the game has a reviewed
 Vulkan export and its separate platform fixture is validated. Browser direct Vulkan is
 NOT_SUPPORTED; WebGPU GLES is not Vulkan passthrough. GRID remains
@@ -156,6 +156,15 @@ not establish which driver actually runs. Verify backend selection and
 no fallback before any Vulkan result.
 
 ## Evidence and status
+
+The current parser may become stricter as actual evidence is collected.
+Re-evaluate old, immutable artifacts and aggregate their original and
+current statuses without changing the raw run:
+
+```sh
+python3 "$games/reanalyze.py" --run "$out/native" --run "$out/browser" \
+    --out "$out/reanalysis"
+```
 
 Each new directory contains `config.json`, `manifest.json`, APK
 badging/signature outputs, `summary.json` / CSV, and `qa.json`.
