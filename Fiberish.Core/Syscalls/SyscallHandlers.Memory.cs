@@ -179,6 +179,7 @@ public partial class SyscallManager
             }
             if (isShared && (prot & (int)Protection.Write) != 0)
             {
+                if (!inode.SupportsWritableSharedMmap) return -(int)Errno.EOPNOTSUPP;
                 if (inode is TmpfsInode { BlocksNewWrites: true }) return -(int)Errno.EPERM;
                 var canWrite = (f.Flags & (FileFlags.O_WRONLY | FileFlags.O_RDWR)) != 0;
                 if (!canWrite) return -(int)Errno.EACCES;
@@ -214,7 +215,9 @@ public partial class SyscallManager
                 var barrier = backing.CloseBarrier ??= new LinuxFile.CloseNotificationBarrier(
                     backing.Dentry, backing.OpenedInode, ((int)backing.Flags & 3) != 0);
                 barrier.AddMapping();
-                mmapFile = new LinuxFile(backing.LivePath, backing.Flags, LinuxFile.ReferenceKind.MmapHold, backing.OpenedInode)
+                mmapFile = new LinuxFile(backing.LivePath, backing.Flags, LinuxFile.ReferenceKind.MmapHold,
+                    backing.OpenedInode, mmapIoFile: backing.OpenedInode is MappingBackedInode { RequiresMmapIoFile: true }
+                        ? backing : null)
                 {
                     CloseBarrier = barrier
                 };
@@ -326,6 +329,9 @@ public partial class SyscallManager
             for (var i = startIndex; i < endIndexExclusive; i++)
             {
                 var vma = vmas[i];
+                if ((prot & Protection.Write) != 0 && (vma.Flags & MapFlags.Shared) != 0 &&
+                    vma.LogicalInode is { SupportsWritableSharedMmap: false })
+                    return -(int)Errno.EOPNOTSUPP;
                 if ((prot & Protection.Write) != 0 && (vma.Flags & MapFlags.Shared) != 0 && vma.File != null &&
                     ((vma.File.Flags & FileFlags.O_RDWR) == 0 || vma.LogicalInode is TmpfsInode { HasWriteSeal: true } ||
                      vma.FileMapping is { SharedWriteSealed: true }))
