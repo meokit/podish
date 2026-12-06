@@ -36,11 +36,27 @@ internal sealed class FuseConnection
     private bool _initialized;
     private bool _dead;
     private bool _mounted;
+    private int _deviceRefs = 1;
     internal uint Minor { get; private set; }
     internal int MaxWrite { get; private set; } = MaxIo;
     internal bool AtomicTrunc { get; private set; }
     internal bool IsDead => _dead;
     internal bool HasRequests => _incoming.Count > 0;
+    internal QueueReadinessWatch ReadWatch => new(1, () => HasRequests || IsDead, _requests, _requests.Reset);
+
+    internal bool TryCloneFrom(FuseConnection source)
+    {
+        if (_dead || _mounted || source._dead || !source._mounted ||
+            !ReferenceEquals(_scheduler, source._scheduler)) return false;
+        source._deviceRefs++;
+        DropDevice();
+        return true;
+    }
+
+    internal void DropDevice()
+    {
+        if (--_deviceRefs == 0) Disconnect();
+    }
 
     private sealed class Pending(KernelScheduler scheduler)
     {
@@ -79,7 +95,7 @@ internal sealed class FuseConnection
             if (!_initialized) return new FuseReply(_initError != 0 ? _initError : -(int)Errno.EIO, []);
         }
         if (_initError != 0) return new FuseReply(_initError, []);
-        if (_pending.Count >= MaxRequests || body.Length > MaxMessage - 40)
+        if (_pending.Count >= MaxRequests || _incoming.Count >= MaxRequests || body.Length > MaxMessage - 40)
             return FuseReply.Fail(Errno.EAGAIN);
         var pending = Queue(op, node, body, task, out var unique);
         var reply = await Wait(pending, task);
@@ -250,7 +266,7 @@ internal sealed class FuseConnection
         BinaryPrimitives.ReadUInt64LittleEndian(data[offset..]);
 }
 
-internal sealed class FuseDeviceInode : Inode, ITaskContextBoundInode
+internal sealed class FuseDeviceInode : Inode, ITaskContextBoundInode, ITaskWaitSource, IDispatcherWaitSource, IDispatcherEdgeWaitSource
 {
     public FuseDeviceInode(SuperBlock sb)
     {
@@ -265,7 +281,7 @@ internal sealed class FuseDeviceInode : Inode, ITaskContextBoundInode
         file.PrivateData ??= new FuseConnection(task.CommonKernel);
     public override void Release(LinuxFile file)
     {
-        (file.PrivateData as FuseConnection)?.Disconnect();
+        (file.PrivateData as FuseConnection)?.DropDevice();
         file.PrivateData = null;
     }
 
@@ -276,6 +292,35 @@ internal sealed class FuseDeviceInode : Inode, ITaskContextBoundInode
     public override ValueTask<int> WriteV(Engine engine, LinuxFile file, FiberTask? task, ArraySegment<Iovec> iovs,
         long offset, int flags) => ValueTask.FromResult(file.PrivateData is FuseConnection connection
             ? connection.Write(engine, iovs) : -(int)Errno.EBADF);
+    public override int Ioctl(LinuxFile file, FiberTask task, uint request, ulong arg)
+    {
+        const uint FuseDevIocClone = 0x8004e500;
+        if (request != FuseDevIocClone) return -(int)Errno.ENOTTY;
+        Span<byte> bytes = stackalloc byte[4];
+        if (!task.CPU.CopyFromUser(arg, bytes)) return -(int)Errno.EFAULT;
+        var old = task.Process.Syscalls.GetFD(unchecked((int)FuseConnection.R32(bytes, 0)), task);
+        if (old == null) return -(int)Errno.EBADF;
+        if (old.OpenedInode is not FuseDeviceInode || old.PrivateData is not FuseConnection source ||
+            file.PrivateData is not FuseConnection target || !target.TryCloneFrom(source))
+            return -(int)Errno.EINVAL;
+        file.PrivateData = source;
+        return 0;
+    }
+
+    public bool RegisterWait(LinuxFile file, FiberTask task, Action callback, short events) =>
+        file.PrivateData is FuseConnection c && QueueReadinessRegistration.Register(callback, task, (short)(events | 1), c.ReadWatch);
+    public IDisposable? RegisterWaitHandle(LinuxFile file, FiberTask task, Action callback, short events) =>
+        file.PrivateData is FuseConnection c ? QueueReadinessRegistration.RegisterHandle(callback, task, (short)(events | 1), c.ReadWatch) : null;
+    bool IDispatcherWaitSource.RegisterWait(LinuxFile file, IReadyDispatcher dispatcher, Action callback, short events) =>
+        file.PrivateData is FuseConnection c && dispatcher.Scheduler is { } scheduler &&
+        QueueReadinessRegistration.Register(callback, scheduler, (short)(events | 1), c.ReadWatch);
+    IDisposable? IDispatcherWaitSource.RegisterWaitHandle(LinuxFile file, IReadyDispatcher dispatcher, Action callback, short events) =>
+        file.PrivateData is FuseConnection c && dispatcher.Scheduler is { } scheduler ?
+            QueueReadinessRegistration.RegisterHandle(callback, scheduler, (short)(events | 1), c.ReadWatch) : null;
+    IDisposable? IDispatcherEdgeWaitSource.RegisterEdgeTriggeredWaitHandle(LinuxFile file, IReadyDispatcher dispatcher, Action callback, short events) =>
+        file.PrivateData is FuseConnection c && dispatcher.Scheduler is { } scheduler ?
+            QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, scheduler, (short)(events | 1), c.ReadWatch) : null;
+
     public override short Poll(LinuxFile file, short events) =>
         file.PrivateData is not FuseConnection connection || connection.IsDead ? (short)8 :
             (short)(events & (connection.HasRequests ? 5 : 4));
