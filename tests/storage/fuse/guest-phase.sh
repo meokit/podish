@@ -6,7 +6,7 @@ test -c /dev/fuse
 test -d /mnt/fuse
 mkdir /data/fuse-backing
 daemon=/bin/podish-libfuse-daemon
-"$daemon" -f -s -o default_permissions,allow_other,use_ino /mnt/fuse >/tmp/podish-fuse-daemon.log 2>&1 &
+"$daemon" -f -s -o default_permissions,allow_other /mnt/fuse >/tmp/podish-fuse-daemon.log 2>&1 &
 daemon_pid=$!
 mounted() { grep -q ' /mnt/fuse fuse' /proc/mounts; }
 cleanup() {
