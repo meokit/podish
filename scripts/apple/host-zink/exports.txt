@@ -38,3 +38,9 @@ _podish_zink_capture_write_texture
 _podish_zink_destroy_write_texture
 _podish_zink_copy_write_linear
 _podish_zink_finish_read_linear
+
+_podish_zink_submit_draw_linear
+_podish_zink_submit_write_linear
+_podish_zink_wait_linear
+_podish_zink_submit_fence
+_podish_zink_wait_fence

@@ -56,7 +56,12 @@ enum {
 };
 static void create_completed_fence(int native) {
     Sync sync = create_sync(d, native ? FENCE_ANDROID : FENCE_KHR, NULL);
-    CHECK(sync && wait_sync(d, sync, 0, 0) == FENCE_SATISFIED);
+    CHECK(sync);
+    EGLint immediate = wait_sync(d, sync, 0, 0);
+    CHECK(immediate == FENCE_TIMEOUT || immediate == FENCE_SATISFIED);
+    if (immediate == FENCE_TIMEOUT)
+        puts("PASS: GPU submission returned an unsignaled fence");
+    CHECK(wait_sync(d, sync, 0, 1000000000ull) == FENCE_SATISFIED);
     EGLint status = 0;
     CHECK(query_sync(d, sync, FENCE_STATUS, &status) && status == FENCE_SIGNALED);
     if (native) {
@@ -175,6 +180,7 @@ int main(void) {
     CHECK(create_sync && destroy_sync && wait_sync && query_sync && dup_fence);
     CHECK(strstr(eglQueryString(d, EGL_EXTENSIONS), "EGL_ANDROID_native_fence_sync"));
     imported_fence_test();
+    create_completed_fence(1); // ordinary queue completion, no dirty image
     for (int i = 0; i < 2; ++i) {
         struct slot* s = &slots[i];
         EGLImageKHR image = create(d, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, (EGLClientBuffer)&s->buffer, NULL);
@@ -208,6 +214,7 @@ int main(void) {
         CHECK(destroy(d, image));
     }
     draw(&slots[0], 1, 0, 0);
+    glFlush(); // async FBO publication, followed by a fence covering that publication
     create_completed_fence(1);
     CHECK(glGetError() == GL_NO_ERROR);
     verify(module, &slots[0], 255, 0, 0);

@@ -20,10 +20,12 @@ internal sealed unsafe partial class AngleDevice
         internal readonly nint Source = source, Image = nativeImage;
         internal LinearReadContext? DirtyOwner;
         internal bool Failed;
+        internal NativePublication? InFlight;
 
         internal bool RetireProducer()
         {
             if (Imported == 0) return true;
+            InFlight?.Drain();
             if (!library.DestroyDrawLinear(Imported)) return false;
             Imported = 0;
             Lease.Dispose();
@@ -323,7 +325,7 @@ internal sealed unsafe partial class AngleDevice
     }
 
     private sealed class PendingImageWrite(AngleDevice owner, KernelScheduler scheduler, Session session,
-        Binding binding, Context context, LinearImage image, LinearWriterState writer, SharedGpuEpochs.WriteEpoch write, bool fenceResult)
+        Binding binding, Context context, LinearImage image, LinearWriterState writer, SharedGpuEpochs.WriteEpoch write, bool fenceResult, bool asyncFlush)
         : PendingGpuWrite(owner, scheduler, write)
     {
         protected override bool Current => ReferenceEquals(context.LinearReader?.PendingWriter, this);
@@ -337,26 +339,32 @@ internal sealed unsafe partial class AngleDevice
                 session.Contexts.GetValueOrDefault(binding.Context) == context &&
                 context.LinearReader?.DirtyWriter == image && image.Writer == writer &&
                 writer.DirtyOwner == context.LinearReader && !writer.Failed && !image.Uncertain)
-                return Owner.CompleteImageWrite(session, task, context, binding, image, writer, Write, fenceResult);
+                return Owner.CompleteImageWrite(session, task, context, binding, image, writer, Write, fenceResult, asyncFlush);
             Write.Dispose();
             return Fail();
         }
     }
 
     private int PrepareImageWrite(Session session, FiberTask task, Binding binding, Context context, bool allowPending,
-        out PendingGpuWrite? pending, bool fenceResult = false)
+        out PendingGpuWrite? pending, bool fenceResult = false, bool asyncFlush = false)
     {
         pending = null;
         var state = context.LinearReader!;
         if (state.PendingWriter != null || state.DirtyWriter is not { Writer: { } writer } image ||
-            image.Uncertain || writer.Failed || writer.DirtyOwner != state ||
-            writer.Lease.ReserveWrite(task.CommonKernel) is not { } write)
+            image.Uncertain || writer.Failed || writer.DirtyOwner != state)
             return WriterFailure(context, fenceResult);
-        if (write.Ready.Signaled) return CompleteImageWrite(session, task, context, binding, image, writer, write, fenceResult);
+        if (writer.InFlight is { } previous)
+        {
+            if (!previous.Drain()) return WriterFailure(context, fenceResult);
+            writer.InFlight = null;
+        }
+        if (writer.Lease.ReserveWrite(task.CommonKernel) is not { } write)
+            return WriterFailure(context, fenceResult);
+        if (write.Ready.Signaled) return CompleteImageWrite(session, task, context, binding, image, writer, write, fenceResult, asyncFlush);
         if (!allowPending) { write.Dispose(); return WriterFailure(context, fenceResult); }
         try
         {
-            var request = new PendingImageWrite(this, task.CommonKernel, session, binding, context, image, writer, write, fenceResult);
+            var request = new PendingImageWrite(this, task.CommonKernel, session, binding, context, image, writer, write, fenceResult, asyncFlush);
             state.PendingWriter = request;
             pending = request;
         }
@@ -376,16 +384,57 @@ internal sealed unsafe partial class AngleDevice
         var context = session.Contexts[binding.Context];
         if (context.LinearReader?.DirtyWriter != null)
             return PrepareImageWrite(session, task, binding, context, allowPending, out pending, fenceResult: true);
-        if (!_angle.RetireLinearReadBatch()) return -0x3002;
+        if (_angle.SupportsAsyncFence)
+        {
+            var completion = new GpuSubmissionCompletion(task.CommonKernel);
+            int fenceFd = VirtualGpuSyncFile.CreateFenceFd(task, MergeContextPublications(context, completion.Fence));
+            if (fenceFd < 0) return -0x3003;
+            nint nativeFence = _angle.SubmitFence();
+            if (nativeFence == 0)
+            {
+                task.Process.Syscalls.TryFreeFD(fenceFd, task);
+                return -0x3002;
+            }
+            var publication = new NativePublication(completion, () => _angle.WaitFence(nativeFence), true,
+                () => { }, _logger, () => _angle.RetainUnretiredImport(nativeFence));
+            TrackPublication(context, publication);
+            _logger.LogDebug("Host GL submitted asynchronous queue fence");
+            return fenceFd;
+        }
+        if (!_angle.RetireLinearReadBatch() || !DrainPublications(context)) return -0x3002;
         int fd = VirtualGpuSyncFile.CreateFenceFd(task, null);
         return fd < 0 ? -0x3003 : fd;
     }
 
     private int CompleteImageWrite(Session session, FiberTask task, Context context, Binding binding, LinearImage image,
-        LinearWriterState writer, SharedGpuEpochs.WriteEpoch write, bool fenceResult)
+        LinearWriterState writer, SharedGpuEpochs.WriteEpoch write, bool fenceResult, bool asyncFlush)
     {
         if (!Bind(session, binding) || !write.TryBegin())
         { write.Dispose(); return WriterFailure(context, fenceResult); }
+
+        if ((fenceResult || asyncFlush) && _angle.SupportsAsyncWriter)
+        {
+            var completion = new GpuSubmissionCompletion(task.CommonKernel, write);
+            int asyncFd = fenceResult ? VirtualGpuSyncFile.CreateFenceFd(task, MergeContextPublications(context, completion.Fence)) : -1;
+            if (fenceResult && asyncFd < 0) { write.Dispose(); return -0x3003; }
+            int submitted = _angle.SubmitWriteLinear(writer.Imported, writer.Source, image.Buffer, out uint format);
+            if (submitted != 0)
+            {
+                if (asyncFd >= 0) task.Process.Syscalls.TryFreeFD(asyncFd, task);
+                writer.Failed = true;
+                if (!writer.RetireProducer()) image.Quarantine(null);
+                ReleaseDirtyWriter(context.LinearReader!);
+                return WriterFailure(context, fenceResult);
+            }
+            uint width = image.Buffer.Width, height = image.Buffer.Height;
+            var publication = new NativePublication(_angle, writer.Imported, completion, format == image.Buffer.PrimeFormat,
+                () => _logger.LogDebug("Host GL writable EGLImage GPU publication {Width}x{Height}", width, height), _logger);
+            writer.InFlight = publication;
+            TrackPublication(context, publication);
+            _logger.LogDebug("Host GL submitted asynchronous EGLImage GPU publication {Width}x{Height}", width, height);
+            ReleaseDirtyWriter(context.LinearReader!);
+            return fenceResult ? asyncFd : 0;
+        }
 
         if (!_angle.CopyWriteLinear(writer.Imported, writer.Source, image.Buffer))
         {

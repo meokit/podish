@@ -7,7 +7,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +#endif
     pipe_resource_reference(&ctx->dummy_vertex_buffer, NULL);
     pipe_resource_reference(&ctx->dummy_xfb_buffer, NULL);
-@@ -5801,3 +5801,439 @@
+@@ -5801,3 +5801,492 @@
     if (emitted)
        VKCTX(CmdEndDebugUtilsLabelEXT)(cmdbuf);
  }
@@ -21,6 +21,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   VkDeviceMemory memory;
 +   uint64_t size;
 +   bool pending;
++   struct pipe_fence_handle *pending_fence;
 +   VkBufferUsageFlags usage;
 +};
 +
@@ -33,7 +34,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +                                      void *opaque, uint32_t width, uint32_t height, uint32_t pitch,
 +                                      uint32_t format);
 +int podish_zink_destroy_linear(void *opaque);
-+int podish_zink_copy_linear(struct pipe_context *pipe, struct pipe_resource *resource,
++int podish_zink_submit_linear(struct pipe_context *pipe, struct pipe_resource *resource,
 +                           void *opaque, uint32_t width, uint32_t height,
 +                           uint32_t pitch, uint32_t *format, bool flip);
 +
@@ -211,6 +212,52 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   return waited == VK_SUCCESS || waited == VK_ERROR_DEVICE_LOST;
 +}
 +
++struct podish_zink_fence {
++   struct zink_screen *screen;
++   struct pipe_fence_handle *fence;
++};
++
++void *podish_zink_submit_fence_pipe(struct pipe_context *pipe);
++int podish_zink_wait_fence_pipe(void *opaque);
++
++void *
++podish_zink_submit_fence_pipe(struct pipe_context *pipe)
++{
++   if (!pipe)
++      return NULL;
++   pipe = threaded_context_unwrap_sync(pipe);
++   if (pipe->flush != zink_flush)
++      return NULL;
++   struct podish_zink_fence *fence = CALLOC_STRUCT(podish_zink_fence);
++   if (!fence)
++      return NULL;
++   fence->screen = zink_screen(pipe->screen);
++   pipe->flush(pipe, &fence->fence, 0);
++   if (!fence->fence) {
++      FREE(fence);
++      return NULL;
++   }
++   return fence;
++}
++
++int
++podish_zink_wait_fence_pipe(void *opaque)
++{
++   struct podish_zink_fence *fence = opaque;
++   if (!fence)
++      return -1;
++   struct zink_screen *screen = fence->screen;
++   struct pipe_screen *pipe = &screen->base;
++   bool completed = pipe->fence_finish(pipe, NULL, fence->fence, UINT64_MAX);
++   if (!completed)
++      completed = podish_zink_wait_linear(screen);
++   if (!completed)
++      return -1;
++   pipe->fence_reference(pipe, &fence->fence, NULL);
++   FREE(fence);
++   return screen->device_lost ? -2 : 0;
++}
++
 +int podish_zink_finish_context_pipe(struct pipe_context *pipe);
 +int
 +podish_zink_finish_context_pipe(struct pipe_context *pipe)
@@ -230,6 +277,23 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   return completed && !screen->device_lost ? 0 : -1;
 +}
 +
++int podish_zink_wait_linear_import(void *opaque);
++int
++podish_zink_wait_linear_import(void *opaque)
++{
++   struct podish_linear_buffer *imported = opaque;
++   if (!imported || !imported->pending || !imported->pending_fence)
++      return -1;
++   struct zink_screen *screen = imported->screen;
++   struct pipe_screen *pipe = &screen->base;
++   bool completed = pipe->fence_finish(pipe, NULL, imported->pending_fence, UINT64_MAX);
++   pipe->fence_reference(pipe, &imported->pending_fence, NULL);
++   if (!completed)
++      completed = podish_zink_wait_linear(screen);
++   imported->pending = !completed;
++   return !completed ? -1 : screen->device_lost ? -2 : 0;
++}
++
 +int
 +podish_zink_destroy_linear(void *opaque)
 +{
@@ -237,6 +301,8 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   if (!imported)
 +      return 0;
 +   struct zink_screen *screen = imported->screen;
++   if (imported->pending_fence)
++      podish_zink_wait_linear_import(imported);
 +   if (imported->pending && !podish_zink_wait_linear(screen))
 +      return -1;
 +   VKSCR(DestroyBuffer)(screen->dev, imported->buffer, NULL);
@@ -277,7 +343,7 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +/* Copy on the existing Zink queue and wait on the existing batch fence.
 + * No CPU mapping of pixels or second Vulkan device/queue. */
 +int
-+podish_zink_copy_linear(struct pipe_context *pipe, struct pipe_resource *resource,
++podish_zink_submit_linear(struct pipe_context *pipe, struct pipe_resource *resource,
 +                        void *opaque, uint32_t width, uint32_t height,
 +                        uint32_t pitch, uint32_t *format, bool flip)
 +{
@@ -319,7 +385,6 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +      fourcc = *format;
 +   /* Same layout tracking, ordered command buffer, batch reference, and
 +    * completion machinery used by Zink's own image->buffer transfers. */
-+   int result = -6;
 +   bool no_reorder = ctx->no_reorder;
 +   ctx->no_reorder = true;
 +   if (conversion) {
@@ -363,23 +428,11 @@ diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/
 +   VKCTX(CmdPipelineBarrier)(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
 +                             0, 0, NULL, 1, &barrier, 0, NULL);
 +   ctx->no_reorder = no_reorder;
-+   struct pipe_fence_handle *fence = NULL;
-+   pipe->flush(pipe, &fence, 0);
-+   bool completed = fence && pipe->screen->fence_finish(pipe->screen, pipe, fence, UINT64_MAX);
-+   pipe->screen->fence_reference(pipe->screen, &fence, NULL);
-+   if (!completed) {
-+      /* Retire any submitted uses before dropping the imported mapping. */
-+      completed = podish_zink_wait_linear(screen);
-+   }
-+   imported->pending = !completed;
-+   if (completed && !screen->device_lost) {
-+      *format = fourcc;
-+      result = 0;
-+   } else {
-+      result = -6;
-+   }
-+
-+   return result;
++   pipe->flush(pipe, &imported->pending_fence, 0);
++   if (!imported->pending_fence)
++      return -1;
++   *format = fourcc;
++   return 0;
 +}
 +
 +/* Reader: use the existing optimal GL texture and ordered Zink batch.
@@ -462,7 +515,7 @@ diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zi
 diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 --- a/src/mesa/main/texobj.c
 +++ b/src/mesa/main/texobj.c
-@@ -2502,3 +2502,119 @@
+@@ -2502,3 +2502,134 @@
     return object ? object->pt : NULL;
  }
  #endif
@@ -476,11 +529,12 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +void *podish_mesa_import_read_linear(void *pointer, uint64_t size);
 +int podish_mesa_copy_linear_to_texture(void *opaque, uint32_t texture, uint32_t width,
 +                                      uint32_t height, uint32_t pitch, uint32_t format);
-+int podish_zink_copy_linear(struct pipe_context *, struct pipe_resource *, void *,
++int podish_zink_submit_linear(struct pipe_context *, struct pipe_resource *, void *,
 +                            uint32_t, uint32_t, uint32_t, uint32_t *, bool);
++int podish_zink_wait_linear_import(void *opaque);
 +void *podish_mesa_import_linear(void *pointer, uint64_t size);
 +int podish_mesa_copy_draw_linear(void *opaque, uint32_t width,
-+                                 uint32_t height, uint32_t pitch, uint32_t *format);
++                                 uint32_t height, uint32_t pitch, uint32_t *format, bool async);
 +
 +void *
 +podish_mesa_import_linear(void *pointer, uint64_t size)
@@ -491,7 +545,7 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +
 +int
 +podish_mesa_copy_draw_linear(void *opaque, uint32_t width,
-+                             uint32_t height, uint32_t pitch, uint32_t *format)
++                             uint32_t height, uint32_t pitch, uint32_t *format, bool async)
 +{
 +   GET_CURRENT_CONTEXT(ctx);
 +   if (!ctx || !ctx->WinSysDrawBuffer)
@@ -504,8 +558,9 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +                                              ? BUFFER_BACK_LEFT : BUFFER_FRONT_LEFT].Renderbuffer;
 +   if (!rb || !rb->texture || rb->Width != width || rb->Height != height)
 +      return -1;
-+   return podish_zink_copy_linear(st_context(ctx)->pipe, rb->texture, opaque,
-+                                  width, height, pitch, format, false);
++   int result = podish_zink_submit_linear(st_context(ctx)->pipe, rb->texture, opaque,
++                                          width, height, pitch, format, false);
++   return result || async ? result : podish_zink_wait_linear_import(opaque);
 +}
 +
 +void *
@@ -533,7 +588,7 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +void *podish_mesa_capture_write_texture(uint32_t texture, uint32_t width, uint32_t height);
 +void podish_mesa_destroy_write_texture(void *opaque);
 +int podish_mesa_copy_write_linear(void *import, void *source, uint32_t width, uint32_t height,
-+                                  uint32_t pitch, uint32_t *format);
++                                  uint32_t pitch, uint32_t *format, bool async);
 +
 +void *
 +podish_mesa_capture_write_texture(uint32_t texture, uint32_t width, uint32_t height)
@@ -561,13 +616,26 @@ diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
 +
 +int
 +podish_mesa_copy_write_linear(void *import, void *source, uint32_t width, uint32_t height,
-+                              uint32_t pitch, uint32_t *format)
++                              uint32_t pitch, uint32_t *format, bool async)
 +{
 +   GET_CURRENT_CONTEXT(ctx);
 +   if (!ctx || !source || ((struct pipe_resource *)source)->screen != st_context(ctx)->pipe->screen)
 +      return -1;
 +   _mesa_flush(ctx);
-+   return podish_zink_copy_linear(st_context(ctx)->pipe, source, import, width, height, pitch, format, true);
++   int result = podish_zink_submit_linear(st_context(ctx)->pipe, source, import, width, height, pitch, format, true);
++   return result || async ? result : podish_zink_wait_linear_import(import);
++}
++
++void *podish_zink_submit_fence_pipe(struct pipe_context *pipe);
++void *podish_mesa_submit_fence(void);
++void *
++podish_mesa_submit_fence(void)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   if (!ctx)
++      return NULL;
++   _mesa_flush(ctx);
++   return podish_zink_submit_fence_pipe(st_context(ctx)->pipe);
 +}
 +
 +int podish_zink_finish_context_pipe(struct pipe_context *pipe);

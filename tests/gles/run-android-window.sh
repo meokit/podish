@@ -48,6 +48,8 @@ import re, sys
 log = open(sys.argv[1]).read()
 if sys.argv[4] == "1":
     assert log.count("Host GL writable EGLImage GPU publication 97x63") == 3
+    assert log.count("Host GL submitted asynchronous EGLImage GPU publication 97x63") == 3
+    assert log.count("Host GL submitted asynchronous queue fence") >= 2
     assert log.count("Composited a Wayland GPU buffer 97x63") == 3
     assert log.count("Host GL imported writable EGLImage 97x63") == 2
     assert "Host GL waiting for shared GPU consumer retirement before EGLImage publication" in log
@@ -56,6 +58,7 @@ if sys.argv[4] == "1":
     print("PASS: actual reader retirement wait and GPU-only FBO presentation")
     sys.exit(0)
 assert log.count("Host GL shared GPU transfer ") == 8
+assert log.count("Host GL submitted asynchronous shared GPU transfer ") == 8
 assert log.count("Composited a Wayland GPU buffer") == 8
 assert log.count("Host GL imported shared GPU slot") == 3
 assert sum(map(int, re.findall(r"Host GL retired (\d+) shared GPU slot imports", log))) == 3

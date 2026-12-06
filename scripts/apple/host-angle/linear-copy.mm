@@ -29,6 +29,7 @@ struct Import
     angle::ObjCPtr<id<MTLBuffer>> buffer;
     std::shared_ptr<Pipeline> pipeline;
     bool uncertain = false;
+    angle::ObjCPtr<id<MTLCommandBuffer>> pending = {};
 };
 
 // ANGLE's offscreen framebuffer is bottom-first; the shared scanout is
@@ -147,12 +148,12 @@ PODISH_EXPORT int podish_angle_destroy_draw_linear(void *opaque)
     return 0;
 }
 
-static int copyTextureLinear(Import *import, gl::Context *context, const rx::mtl::TextureRef &source,
+static int submitTextureLinear(Import *import, gl::Context *context, const rx::mtl::TextureRef &source,
                              uint32_t width, uint32_t height, uint32_t pitch, uint32_t *format)
 {
     @autoreleasepool
     {
-        if (!import || import->uncertain || !context || !format || !width || !height ||
+        if (!import || import->uncertain || import->pending || !context || !format || !width || !height ||
             pitch % 4 || uint64_t(pitch) < uint64_t(width) * 4 ||
             uint64_t(pitch) * height > import->buffer.get().length)
             return -1;
@@ -171,8 +172,8 @@ static int copyTextureLinear(Import *import, gl::Context *context, const rx::mtl
             texture.pixelFormat != MTLPixelFormatBGRA8Unorm)
             return -1;
         // End and commit ANGLE's current command buffer. Submit the compute
-        // pass to the SAME Metal queue, then wait for actual command-buffer
-        // completion before permitting host publication or another GL call.
+        // pass to the SAME Metal queue. Queue ordering preserves texture
+        // accesses; the retained native command owns resources until retirement.
         metal->flushCommandBuffer(rx::mtl::NoWait);
         id<MTLCommandBuffer> command = [display->cmdQueue().get() commandBuffer];
         if (!command)
@@ -191,20 +192,35 @@ static int copyTextureLinear(Import *import, gl::Context *context, const rx::mtl
            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [encoder endEncoding];
         import->uncertain = true;
+        import->pending = command;
         [command commit];
-        [command waitUntilCompleted];
-        MTLCommandBufferStatus status = command.status;
-        import->uncertain = status != MTLCommandBufferStatusCompleted &&
-                            status != MTLCommandBufferStatusError;
-        if (status != MTLCommandBufferStatusCompleted ||
-            metal->finishCommandBuffer() != angle::Result::Continue)
-            return -1;
         *format = requested;
         return 0;
     }
 }
 
-PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, uint32_t height,
+// Trusted import owner calls this off the display thread. No ANGLE
+// context is accessed here; only the retained Metal command buffer.
+PODISH_EXPORT int podish_angle_wait_linear(void *opaque)
+{
+    @autoreleasepool
+    {
+        auto *import = static_cast<Import *>(opaque);
+        if (!import || !import->pending)
+            return -1;
+        auto command = import->pending.get();
+        [command waitUntilCompleted];
+        MTLCommandBufferStatus status = command.status;
+        import->uncertain = status != MTLCommandBufferStatusCompleted &&
+                            status != MTLCommandBufferStatusError;
+        if (import->uncertain)
+            return -1;
+        import->pending = nil;
+        return status == MTLCommandBufferStatusCompleted ? 0 : -2;
+    }
+}
+
+PODISH_EXPORT int podish_angle_submit_draw_linear(void *opaque, uint32_t width, uint32_t height,
                                                 uint32_t pitch, uint32_t *format)
 {
     auto *context = currentMetal();
@@ -214,8 +230,53 @@ PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, ui
     if (!surface || surface->getType() != EGL_PBUFFER_BIT || surface->getConfig()->samples != 0)
         return -1;
     auto *surfaceMtl = static_cast<rx::SurfaceMtl *>(surface->getImplementation());
-    return copyTextureLinear(static_cast<Import *>(opaque), context, surfaceMtl->getColorTexture(),
+    return submitTextureLinear(static_cast<Import *>(opaque), context, surfaceMtl->getColorTexture(),
                              width, height, pitch, format);
+}
+
+PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, uint32_t height,
+                                                uint32_t pitch, uint32_t *format)
+{
+    int submitted = podish_angle_submit_draw_linear(opaque, width, height, pitch, format);
+    if (submitted != 0)
+        return submitted;
+    return podish_angle_wait_linear(opaque);
+}
+
+// A fence for ordinary GL commands (no shared backing copy). The empty
+// command buffer follows ANGLE's flushed commands on the same Metal queue.
+PODISH_EXPORT void *podish_angle_submit_fence()
+{
+    @autoreleasepool
+    {
+        auto *context = currentMetal();
+        if (!context)
+            return nullptr;
+        auto *metal = rx::mtl::GetImpl(context);
+        metal->flushCommandBuffer(rx::mtl::NoWait);
+        id<MTLCommandBuffer> command = [metal->getDisplay()->cmdQueue().get() commandBuffer];
+        if (!command)
+            return nullptr;
+        auto *fence = new angle::ObjCPtr<id<MTLCommandBuffer>>(command);
+        [command commit];
+        return fence;
+    }
+}
+
+PODISH_EXPORT int podish_angle_wait_fence(void *opaque)
+{
+    @autoreleasepool
+    {
+        auto *fence = static_cast<angle::ObjCPtr<id<MTLCommandBuffer>> *>(opaque);
+        if (!fence)
+            return -1;
+        [fence->get() waitUntilCompleted];
+        auto status = fence->get().status;
+        if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError)
+            return -1;
+        delete fence;
+        return status == MTLCommandBufferStatusCompleted ? 0 : -2;
+    }
 }
 
 // Retain the actual optimal texture storage, not a guest GLuint token.
@@ -259,13 +320,22 @@ PODISH_EXPORT void podish_angle_destroy_write_texture(void *opaque)
     delete static_cast<WriteSource *>(opaque);
 }
 
-PODISH_EXPORT int podish_angle_copy_write_linear(void *import, void *source, uint32_t width, uint32_t height,
+PODISH_EXPORT int podish_angle_submit_write_linear(void *import, void *source, uint32_t width, uint32_t height,
                                                  uint32_t pitch, uint32_t *format)
 {
     if (!source)
         return -1;
-    return copyTextureLinear(static_cast<Import *>(import), currentMetal(),
+    return submitTextureLinear(static_cast<Import *>(import), currentMetal(),
                              static_cast<WriteSource *>(source)->texture, width, height, pitch, format);
+}
+
+PODISH_EXPORT int podish_angle_copy_write_linear(void *import, void *source, uint32_t width, uint32_t height,
+                                                 uint32_t pitch, uint32_t *format)
+{
+    int submitted = podish_angle_submit_write_linear(import, source, width, height, pitch, format);
+    if (submitted != 0)
+        return submitted;
+    return podish_angle_wait_linear(import);
 }
 
 // Read-only native import. Lifetime is independent from publication reads:

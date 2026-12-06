@@ -141,6 +141,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         internal bool Deleted;
         internal ManagedFramebufferState? Managed;
         internal LinearReadContext? LinearReader;
+        internal readonly List<NativePublication> Publications = [];
         internal ExternalProgramState? ExternalPrograms => Managed ?? LinearReader?.Group.Programs;
     }
 
@@ -211,8 +212,10 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                         }
                         else if (op >= GlEs3First && (!extended || context.Version < 3))
                             value = UnsupportedGl(context, op);
+                        else if (op == GlFinish && !DrainPublications(context))
+                            value = Flag(context, InvalidOperation);
                         else if (LinearWriter && op is (GlFinish or GlFlush) && context.LinearReader?.DirtyWriter != null)
-                            value = PrepareImageWrite(session, task, current, context, allowPending, out pending);
+                            value = PrepareImageWrite(session, task, current, context, allowPending, out pending, asyncFlush: op == GlFlush);
                         else
                             value = context.Managed != null && DispatchManagedGl(context, op, args, guest, out var managed)
                                 ? managed : context.LinearReader != null && DispatchLinearReaderGl(context, op, args, guest, out var read)
@@ -331,10 +334,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
                     return Bind(session, imageBinding) ? AttachLinearImage(readContext, session, a[0], a[1]) : 0;
                 return BindImageTexture(session, task, a[0], a[1]);
             case EglOperation.ValidateGpuFence when LinearWriter && _angle.SupportsLinearFence && guest.Wide:
-                var file = task.Process.Syscalls.PinFD((int)a[0], task);
-                if (file == null) return -0x300C;
-                try { return VirtualGpuSyncFile.GetFence(file) != null ? 1 : -0x300C; }
-                finally { file.Close(); }
+                return VirtualGpuSyncFile.IsFenceFd(task, (int)a[0]) ? 1 : -0x300C;
             case EglOperation.ImportAndroidBuffer when LinearReader && guest.Wide:
                 return ImportAndroidImage(session, task, a, guest);
             case EglOperation.CreateAndroidWindow when LinearAndroid && guest.Wide:
@@ -432,6 +432,7 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     {
         if (session.Contexts.Remove(id, out var ctx))
         {
+            DrainPublications(ctx);
             bool retired = _angle.DestroyContext(_angle.Display, ctx.Handle) != 0;
             ctx.Managed?.Dispose();
             bool last = !session.Contexts.Values.Any(other => ReferenceEquals(ctx.Shared, other.Shared));

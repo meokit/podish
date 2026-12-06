@@ -72,6 +72,14 @@ internal sealed unsafe class HostGlLibrary
     internal readonly nint UnmapBuffer;
     internal readonly nint GetBufferPointer;
     private readonly delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int> _copyDrawLinear;
+    private readonly delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int> _submitDrawLinear;
+    private readonly delegate* unmanaged[Cdecl]<nint, nint, uint, uint, uint, uint*, int> _submitWriteLinear;
+    private readonly delegate* unmanaged[Cdecl]<nint, int> _waitLinear;
+    private readonly delegate* unmanaged[Cdecl]<nint> _submitFence;
+    private readonly delegate* unmanaged[Cdecl]<nint, int> _waitFence;
+    internal bool SupportsAsyncFence => _submitFence != null && _waitFence != null;
+    internal bool SupportsAsyncDraw => _submitDrawLinear != null && _waitLinear != null;
+    internal bool SupportsAsyncWriter => _submitWriteLinear != null && _waitLinear != null;
     private readonly delegate* unmanaged[Cdecl]<nint, ulong, nint> _importDrawLinear;
     private readonly delegate* unmanaged[Cdecl]<nint, int> _destroyDrawLinear;
     private readonly delegate* unmanaged[Cdecl]<nint, nint, ulong, uint, uint, uint, uint, nint> _importMetalRead;
@@ -275,6 +283,16 @@ internal sealed unsafe class HostGlLibrary
                 _importDrawLinear = (delegate* unmanaged[Cdecl]<nint, ulong, nint>)importDraw;
                 _destroyDrawLinear = (delegate* unmanaged[Cdecl]<nint, int>)destroyDraw;
                 _copyDrawLinear = (delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int>)copyDraw;
+                if (NativeLibrary.TryGetExport(native, prefix + "submit_draw_linear", out var submitDraw))
+                    _submitDrawLinear = (delegate* unmanaged[Cdecl]<nint, uint, uint, uint, uint*, int>)submitDraw;
+                if (NativeLibrary.TryGetExport(native, prefix + "submit_write_linear", out var submitWrite))
+                    _submitWriteLinear = (delegate* unmanaged[Cdecl]<nint, nint, uint, uint, uint, uint*, int>)submitWrite;
+                if (NativeLibrary.TryGetExport(native, prefix + "wait_linear", out var wait))
+                    _waitLinear = (delegate* unmanaged[Cdecl]<nint, int>)wait;
+                if (NativeLibrary.TryGetExport(native, prefix + "submit_fence", out var queueFence))
+                    _submitFence = (delegate* unmanaged[Cdecl]<nint>)queueFence;
+                if (NativeLibrary.TryGetExport(native, prefix + "wait_fence", out var waitFence))
+                    _waitFence = (delegate* unmanaged[Cdecl]<nint, int>)waitFence;
                 if (!zink && NativeLibrary.TryGetExport(native, prefix + "reset_linear_cache", out var reset))
                     _resetLinearCache = (delegate* unmanaged[Cdecl]<void>)reset;
                 LinearCopyAlignment = zink ? ((delegate* unmanaged[Cdecl]<ulong>)alignment)()
@@ -377,6 +395,26 @@ internal sealed unsafe class HostGlLibrary
         format = fourcc;
         return result;
     }
+
+    internal int SubmitDrawLinear(nint imported, uint width, uint height, uint pitch, uint requestedFormat, out uint format)
+    {
+        uint fourcc = requestedFormat;
+        int result = _submitDrawLinear(imported, width, height, pitch, &fourcc);
+        format = fourcc;
+        return result;
+    }
+
+    internal int SubmitWriteLinear(nint imported, nint source, LinearPrimeScanoutBuffer buffer, out uint format)
+    {
+        uint fourcc = buffer.PrimeFormat;
+        int result = _submitWriteLinear(imported, source, buffer.Width, buffer.Height, buffer.Pitch, &fourcc);
+        format = fourcc;
+        return result;
+    }
+
+    internal int WaitLinear(nint imported) => _waitLinear(imported);
+    internal nint SubmitFence() => _submitFence();
+    internal int WaitFence(nint fence) => _waitFence(fence);
 
     internal nint ImportLinearReader(nint pointer, LinearPrimeScanoutBuffer buffer) =>
         IsZink ? _importZinkRead(pointer, buffer.BackingSize) :

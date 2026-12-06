@@ -157,6 +157,7 @@ if [[ -f "$trial/output/probe.exit" ]]; then
 import re, sys
 log, android = (open(path).read() for path in sys.argv[1:3])
 assert log.count("Host GL shared GPU transfer 97x63") == 6
+assert log.count("Host GL submitted asynchronous shared GPU transfer 97x63") == 6
 assert log.count("Composited a Wayland GPU buffer 97x63") == 6
 imports = log.count("Host GL imported shared GPU slot 97x63")
 readers = log.count("Host GL imported shared GPU reader 97x63")
@@ -171,6 +172,8 @@ print("PASS: real RenderEngine shader cache, six GPU transfers/compositions, reu
 if sys.argv[4]:
     assert log.count("Host GL shared GPU transfer 540x320") >= 8
     assert log.count("Host GL writable EGLImage GPU publication 540x320") >= 8
+    assert log.count("Host GL submitted asynchronous EGLImage GPU publication 540x320") >= 8
+    assert log.count("Host GL submitted asynchronous shared GPU transfer 540x320") >= 8
     assert log.count("Composited a Wayland GPU buffer 540x320") >= 8
     imports = log.count("Host GL imported writable EGLImage 540x320")
     assert 2 <= imports <= 5, imports

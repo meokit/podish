@@ -16,11 +16,13 @@ internal sealed partial class AngleDevice
         internal nint Native { get; } = native;
         internal uint Pitch { get; } = pitch;
         internal uint Fourcc { get; } = fourcc;
+        internal NativePublication? InFlight;
 
         internal bool Retire()
         {
             // Dispose the shared lease (and any active write epoch) only
             // after native GPU retirement. Failed retirement quarantines it.
+            InFlight?.Drain();
             if (!library.DestroyDrawLinear(Native))
             {
                 library.RetainUnretiredImport(this);
@@ -183,6 +185,11 @@ internal sealed partial class AngleDevice
                 _logger.LogDebug("Host GL imported shared GPU slot {Width}x{Height}, {Size} bytes", width, height, size);
             }
             if (pitch != import.Pitch || fourcc != import.Fourcc) return -0x300C;
+            if (import.InFlight is { } previous)
+            {
+                if (!previous.Ready || !previous.Drain()) return -0x3002;
+                import.InFlight = null;
+            }
             if (import.Lease.ReserveWrite(task.CommonKernel) is not { } write) return -0x3002;
             if (write.Ready.Signaled)
                 return CompleteLinearPresent(session, task, surface, binding, import, write);
@@ -263,6 +270,36 @@ internal sealed partial class AngleDevice
             return -0x3002;
         }
         uint width = (uint)surface.Width, height = (uint)surface.Height;
+        if (_angle.SupportsAsyncDraw)
+        {
+            var completion = new GpuSubmissionCompletion(task.CommonKernel, write);
+            int fd = VirtualGpuSyncFile.CreateFenceFd(task, completion.Fence);
+            if (fd < 0) { write.Dispose(); return -0x3003; }
+            int submitted = _angle.SubmitDrawLinear(import.Native, width, height, import.Pitch, import.Fourcc, out uint actual);
+            if (submitted != 0)
+            {
+                task.Process.Syscalls.TryFreeFD(fd, task);
+                surface.LinearImports!.Remove(import.File);
+                if (!import.Retire())
+                    _logger.LogError("Host GL submission failed without proven GPU retirement");
+                return -0x3002;
+            }
+            bool swapped = actual == import.Fourcc && _angle.SwapBuffers(_angle.Display, surface.Handle) != 0;
+            var publication = new NativePublication(_angle, import.Native, completion, swapped,
+                () => _logger.LogDebug("Host GL shared GPU transfer {Width}x{Height} pitch={Pitch}, acquire fence fd={Fd}",
+                    width, height, import.Pitch, fd), _logger);
+            import.InFlight = publication;
+            _logger.LogDebug("Host GL submitted asynchronous shared GPU transfer {Width}x{Height}", width, height);
+            TrackPublication(session.Contexts[binding.Context], publication);
+            if (!swapped)
+            {
+                task.Process.Syscalls.TryFreeFD(fd, task);
+                return -0x3002;
+            }
+            ReleaseAndroidAcquisition(surface);
+            return fd;
+        }
+
         int result = _angle.CopyDrawLinear(import.Native, width, height, import.Pitch, import.Fourcc, out uint fourcc);
         if (result != 0)
         {

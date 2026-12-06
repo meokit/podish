@@ -38,6 +38,7 @@ python3 - "$logs/probe-engine.log" <<'PY'
 import re, sys
 log = open(sys.argv[1]).read()
 assert log.count("Host GL shared GPU transfer ") == 8
+assert log.count("Host GL submitted asynchronous shared GPU transfer ") == 8
 assert log.count("Composited a Wayland GPU buffer") == 8
 assert "Could not import the GPU buffer" not in log
 assert "Wayland shm to_frame" not in log

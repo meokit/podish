@@ -133,7 +133,10 @@ static int queue(struct ANativeWindow* w, struct ANativeWindowBuffer* b, int fen
     (void)w;
     CHECK(b == acquired && fence >= 0);
     struct pollfd p = {.fd = fence, .events = POLLIN};
-    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+    int ready = poll(&p, 1, 0);
+    CHECK(ready == 0 || (ready == 1 && (p.revents & POLLIN) && !(p.revents & POLLERR)));
+    if (ready == 0)
+        puts("PASS: native-window producer handed an unsignaled acquire fence to Wayland");
     struct slot* s = find(b);
     CHECK(s->retire == -1);
     s->retire = podish_wayland_present_dmabuf(s->handle->data[0], WIDTH, HEIGHT, PITCH, 0, fourcc, fence);
