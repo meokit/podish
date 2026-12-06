@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -200,6 +201,33 @@ static void permissions(void) {
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(unlink(path) == 0);
 }
+static void locks(void) {
+    char path[PATH_MAX];
+    name(path, "locked");
+    int fd = open_file("locked", O_CREAT | O_EXCL | O_RDWR);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1};
+    CHECK(fcntl(fd, F_SETLK, &lock) == 0);
+    CHECK(flock(fd, LOCK_EX | LOCK_NB) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        int other = open(path, O_RDWR);
+        if (other < 0)
+            _exit(2);
+        struct flock request = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1};
+        if (fcntl(other, F_SETLK, &request) != -1 || (errno != EACCES && errno != EAGAIN))
+            _exit(3);
+        if (flock(other, LOCK_EX | LOCK_NB) != -1 || errno != EWOULDBLOCK)
+            _exit(4);
+        close(other);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    lock.l_type = F_UNLCK;
+    CHECK(fcntl(fd, F_SETLK, &lock) == 0 && flock(fd, LOCK_UN) == 0);
+    CHECK(close(fd) == 0 && unlink(path) == 0);
+}
 static void stats(void) {
     struct statvfs fs;
     CHECK(statvfs(root, &fs) == 0 && fs.f_bsize > 0 && fs.f_blocks >= fs.f_bavail);
@@ -283,6 +311,8 @@ int main(int argc, char** argv) {
         mapped_read();
     else if (!strcmp(phase, "permissions"))
         permissions();
+    else if (!strcmp(phase, "locks"))
+        locks();
     else if (!strcmp(phase, "statfs"))
         stats();
     else if (!strcmp(phase, "stress"))
