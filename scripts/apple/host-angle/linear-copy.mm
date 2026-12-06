@@ -149,7 +149,8 @@ PODISH_EXPORT int podish_angle_destroy_draw_linear(void *opaque)
 }
 
 static int submitTextureLinear(Import *import, gl::Context *context, const rx::mtl::TextureRef &source,
-                             uint32_t width, uint32_t height, uint32_t pitch, uint32_t *format)
+                             uint32_t width, uint32_t height, uint32_t pitch, uint32_t *format,
+                             rx::SurfaceMtl *drawSurface = nullptr)
 {
     @autoreleasepool
     {
@@ -164,6 +165,29 @@ static int submitTextureLinear(Import *import, gl::Context *context, const rx::m
         auto *display = metal->getDisplay();
         if (import->pipeline->device.get() != display->getMetalDevice())
             return -1;
+        if (!source && drawSurface)
+        {
+            // OffscreenSurfaceMtl allocates its default attachment lazily.
+            // A legal first swap may precede any default-framebuffer draw
+            // (e.g. while the app is rendering into a private FBO). Obtain
+            // the actual attachment without changing the guest GL binding.
+            rx::FramebufferAttachmentRenderTarget *target = nullptr;
+            if (drawSurface->getAttachmentRenderTarget(context, GL_BACK, gl::ImageIndex::Make2D(0),
+                                                       0, &target) != angle::Result::Continue ||
+                !target || !source)
+                return -1;
+            // The newly allocated, untouched color contents are undefined
+            // by EGL. Initialize them on the real ANGLE queue, rather than
+            // publishing uninitialized GPU storage or claiming a fake frame.
+            rx::mtl::RenderPassDesc pass;
+            pass.rasterSampleCount = source->samples();
+            pass.numColorAttachments = 1;
+            static_cast<rx::RenderTargetMtl *>(target)->toRenderPassAttachmentDesc(&pass.colorAttachments[0]);
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+            auto *encoder = metal->getRenderPassCommandEncoder(pass);
+            encoder->setStoreAction(MTLStoreActionStore);
+        }
         if (!source || source->widthAt0() != width || source->heightAt0() != height ||
             source->samples() != 1)
             return -1;
@@ -247,9 +271,13 @@ PODISH_EXPORT int podish_angle_submit_draw_linear(void *opaque, uint32_t width, 
     auto *surface = context->getCurrentDrawSurface();
     if (!surface || surface->getType() != EGL_PBUFFER_BIT || surface->getConfig()->samples != 0)
         return -1;
+    const auto size = surface->getSize();
+    if (size.width <= 0 || size.height <= 0 || uint32_t(size.width) != width ||
+        uint32_t(size.height) != height)
+        return -1;
     auto *surfaceMtl = static_cast<rx::SurfaceMtl *>(surface->getImplementation());
     return submitTextureLinear(static_cast<Import *>(opaque), context, surfaceMtl->getColorTexture(),
-                             width, height, pitch, format);
+                             width, height, pitch, format, surfaceMtl);
 }
 
 PODISH_EXPORT int podish_angle_copy_draw_linear(void *opaque, uint32_t width, uint32_t height,

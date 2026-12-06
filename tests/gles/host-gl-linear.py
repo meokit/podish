@@ -74,6 +74,17 @@ with tempfile.TemporaryFile() as backing:
         try:
             format_ = u()
             assert copy(imported, 64, 64, 255, C.byref(format_)) < 0
+            # First swap may occur before any default draw (real Android
+            # GLThread does this while initializing). A legal pbuffer swap
+            # must have an actual allocated default color attachment.
+            format_.value = 0x34324241
+            assert copy(imported, 64, 64, 256, C.byref(format_)) == 0
+            assert format_.value == 0x34324241 and error() == 0
+            if angle:
+                # ANGLE explicitly initializes only its newly allocated,
+                # otherwise undefined attachment, not an existing frame.
+                assert data[:64 * 64 * 4] == bytes(64 * 64 * 4)
+            format_.value = 0
             for bottom_color, bottom_bytes in [
                 ((1, 0, 0, 1), bytes([0, 0, 255, 255])),
                 ((0, 0, 1, 1), bytes([255, 0, 0, 255])),
@@ -145,6 +156,22 @@ with tempfile.TemporaryFile() as backing:
             assert bound.value == fbo.value
             assert data[:4] == bytes([0, 255, 0, 255])
             assert data[64 * 32 * 4:64 * 32 * 4 + 4] == bytes([255, 0, 0, 255])
+            fresh = bind("eglCreatePbufferSurface", ptr, ptr, ptr, ptr)(
+                display, config, (i * 5)(0x3057, 64, 0x3056, 64, 0x3038))
+            assert fresh and make(display, fresh, fresh, context)
+            clear_color(1, 0, 1, 1)
+            clear(0x4000)  # only the private FBO, not the new default target
+            format_.value = 0x34324241
+            assert copy(imported, 64, 64, 256, C.byref(format_)) == 0
+            gl("glGetIntegerv", None, u, ptr)(0x8ca6, C.byref(bound))
+            assert bound.value == fbo.value
+            pixel = (C.c_ubyte * 4)()
+            gl("glReadPixels", None, i, i, i, i, u, u, ptr)(0, 0, 1, 1, 0x1908, 0x1401, pixel)
+            assert tuple(pixel) == (255, 0, 255, 255) and error() == 0
+            if angle:
+                assert data[:64 * 64 * 4] == bytes(64 * 64 * 4)
+            assert make(display, surface, surface, context)
+            assert bind("eglDestroySurface", u, ptr, ptr)(display, fresh)
             gl("glBindFramebuffer", None, u, u)(0x8d40, 0)
             gl("glDeleteFramebuffers", None, i, ptr)(1, C.byref(fbo))
             gl("glDeleteRenderbuffers", None, i, ptr)(1, C.byref(rb))

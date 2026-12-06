@@ -759,6 +759,22 @@ reported drawn and its actual ANGLE ES2 context. Subsequent
 eglSwapBuffers returned EGL_BAD_ACCESS, however: the captured host
 window was black and game graphics remain unvalidated.
 
+The next diagnosis traced that error to ANGLE's native
+`podish_angle_submit_draw_linear` returning -1. An untouched pbuffer
+does not yet have a Metal color texture: ANGLE allocates the default
+attachment only when it is used. A legal initial swap can happen
+before any default draw while the app uses a private FBO. The native
+copy now obtains the actual default attachment and initializes only
+new, undefined storage on the same ANGLE GPU queue before copying;
+the existing rendered attachment and user FBO are not modified. The
+host regression exercises both an untouched pbuffer and one with a
+private FBO bound, verifies actual zeroed RGBA backing, the private
+FBO's original magenta pixels, preserved GL binding and pending
+error, and the existing colored frame and orientation checks.
+The old ANGLE copy failed on the untouched pbuffer; Zink and the
+repaired ANGLE both pass. This is a native presentation fix, not proof
+that the game's own first frame has been produced.
+
 The host uses the common `Pgr1Layout.TryParse` against a guest-MMU
 snapshot, resolves a typed shared backing and caches one native
 image per backing/layout in the owning session. Independent public
