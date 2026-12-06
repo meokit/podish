@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Explicitly fetch a manifest-pinned public APK; never use arbitrary APK sites."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -31,10 +32,8 @@ def main():
                             "--proto","=https","--proto-redir","=https","--max-time","300",
                             "--retry","1","--output",str(apk),game["download"]],check=True,timeout=620)
             inspect_apk(apk,game,a.build_tools.resolve(),out)
-            # Exclusive create rather than overwrite an existing cache artifact.
-            with target.open("xb") as dest, apk.open("rb") as src:
-                import shutil
-                shutil.copyfileobj(src,dest)
+            # Atomic exclusive publication on the same filesystem.
+            os.link(apk,target)
         print(f"{digest(target)}  {target}")
 
 if __name__=="__main__":

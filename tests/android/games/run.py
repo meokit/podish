@@ -14,6 +14,7 @@ import sys
 import time
 
 from native_launch import prepare, command
+from crash_evidence import analyze
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -115,7 +116,7 @@ def stop(proc):
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
 
-def capture_manifest(out, game, backend, images, status):
+def capture_manifest(out, game, backend, images, status, capture_times=None):
     import struct
     captures = []
     failures=[]
@@ -129,6 +130,7 @@ def capture_manifest(out, game, backend, images, status):
         w,h = struct.unpack(">II",header[16:24])
         captures.append({"path": str(img.relative_to(out)), "sha256": digest(img), "width": w, "height": h,
                          "mtime_utc_epoch": img.stat().st_mtime,
+                         "host_observed_capture_seconds":(capture_times or {}).get(str(img.relative_to(out))),
                          "capture_source":"host_window" if img.name=="native-window.png" else
                             "browser_canvas" if backend=="browser-angle" else "guest_screencap",
                          "expected_framebuffer":{"width":540,"height":320},
@@ -214,6 +216,11 @@ def native(args, game, out, cfg):
             cfg["process_exit_before_cleanup"] = p.poll()
             if p.poll() is None:
                 window_image=native_window_capture(p.pid,out,args.window_finder)
+            cfg["capture_times_seconds"]={}
+            if window_image:
+                cfg["capture_times_seconds"][str(window_image.relative_to(out))]=round(time.monotonic()-started,3)
+            for guest_image in (trial/"output").glob("*.png"):
+                cfg["capture_times_seconds"][str(guest_image.relative_to(out))]=round(time.monotonic()-started,3)
         finally:
             stop(p)
             cfg["cleanup_exit_code"] = p.returncode
@@ -252,6 +259,7 @@ def main():
     status="NOT_RUN"
     error=None
     images=[]
+    crash={"related_fatal_events":[],"shared_platform_faults":[],"status":None}
     try:
         if backend.get("status")=="NOT_SUPPORTED":
             status="NOT_SUPPORTED"
@@ -274,6 +282,16 @@ def main():
                 status=classify(log,game["package"])
                 if cfg.get("guest_observability_missing"):
                     status="OBSERVABILITY_BLOCKED"; error="No guest kmsg evidence; use the existing PodishBootProfile diagnostic build"
+                if status not in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","OBSERVABILITY_BLOCKED"):
+                    if backend["adapter"]=="native":
+                        trial=args.out/"android-trial"
+                        with (trial/"engine.log").open(errors="replace") as lines:
+                            crash=analyze(read(trial/"output/logcat.txt"),game["package"],lines)
+                    else:
+                        crash=analyze(log,game["package"])
+                    if crash["status"]:
+                        status=crash["status"]
+                        error="Actual tested app fatal signal/ANR in guest logs"
                 if status=="ADMISSION_ONLY" and any(valid_png(img) for img in images):
                     status="CAPTURES_PENDING_QA"
                 if status.startswith("BLOCKED_"):
@@ -290,17 +308,19 @@ def main():
         write_json(args.out/"config.json",cfg)
         # A partial capture may still be useful if the run throws after it.
         images=list(dict.fromkeys(images+list(args.out.glob("*.png"))))
-        capture_manifest(args.out,game,args.backend,images,status)
-        resolved=status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_LAUNCH","ADMISSION_ONLY","CAPTURES_PENDING_QA")
+        capture_manifest(args.out,game,args.backend,images,status,cfg.get("capture_times_seconds"))
+        resolved=status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_LAUNCH","ADMISSION_ONLY","CAPTURES_PENDING_QA","FAIL_APP_CRASH","FAIL_APP_ANR")
         gate_result={
             "framework_ready":None if not resolved else status!="BLOCKED_AT_BOOT",
             "package_installed":None if not resolved or status=="BLOCKED_AT_BOOT" else status!="BLOCKED_AT_INSTALL",
             "focused_resumed_drawn_activity":None if not resolved or status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL") else status in ("ADMISSION_ONLY","CAPTURES_PENDING_QA"),
-            "visual_game_frame":"NEEDS_REVIEW" if any(valid_png(img) for img in images) else "NOT_CAPTURED",
+            "visual_game_frame":"NOT_ESTABLISHED",
+            "capture_review":"NEEDS_REVIEW" if any(valid_png(img) for img in images) else "NOT_CAPTURED",
             "fixed_scene_input":"NOT_RUN","game_frame_sequence":"NOT_RUN","pause_resume":"NOT_RUN",
-            "exit_save_reentry":"NOT_RUN","game_crash_anr_free":"NOT_ESTABLISHED","actual_game_renderer":"REVIEW_RAW_LOGS"
+            "exit_save_reentry":"NOT_RUN","game_crash_anr_free":False if crash["status"] else "NOT_ESTABLISHED","actual_game_renderer":"REVIEW_RAW_LOGS"
         }
         result={"game":args.game,"backend":args.backend,"status":status,"error":error,
+                "crash_evidence":crash, "shared_platform_fault":bool(crash["shared_platform_faults"]),
                 "gates":gate_result,
                 "compatibility_pass":False,"performance":{"status":"N/A","reason":"No validated fixed gameplay scene or real game-frame sample"},"sound":"NOT_TESTED", "runner_exit_code":0 if status in ("APK_PREFLIGHT_PASS","CAPTURES_PENDING_QA","ADMISSION_ONLY","NOT_SUPPORTED","NOT_RUN") else 1}
         write_json(args.out/"summary.json",result)

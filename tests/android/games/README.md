@@ -125,9 +125,11 @@ python3 "$games/batch.py" --priority P0 --backend browser-angle \
     --chrome "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 ```
 
-A shared framework boot/observability blocker stops subsequent games on
-that backend (NOT_RUN, reason recorded); an app launch blocker is not
-automatically generalized. Native Zink uses the same guest GLES adapter with
+A shared framework boot/observability blocker or an actual app and stock
+process fault with identical signal, address, PC and LR stops subsequent
+games on that backend (NOT_RUN, reason recorded). An unrelated stock
+crash, app launch blocker or single app crash is not automatically
+generalized. Native Zink uses the same guest GLES adapter with
 `--backend native-zink --zink-library "$zink" --zink-driver "$kosmickrisp"`
 instead of `--angle-dir`, and a known-good Zink-compatible stock fixture.
 The Zink game-admission test is not yet validated. Direct lightweight
@@ -157,6 +159,7 @@ Raw output and large binaries stay outside git.
 | BLOCKED_AT_BOOT | Framework admission evidence missing after bounded trial. |
 | BLOCKED_AT_INSTALL | Boot gate passed, no actual successful package install. |
 | BLOCKED_AT_LAUNCH | Install succeeded, no ordered am-start and same-snapshot resumed/focused/drawn visible game Activity evidence. |
+| FAIL_APP_CRASH / FAIL_APP_ANR | Actual fatal app PID / package ANR evidence; inspect shared platform correlation separately. |
 | ADMISSION_ONLY | Focus, resume and reported-drawn visible Activity evidence; actual game pixels, renderer, gameplay and stability are **not** proven. |
 | CAPTURES_PENDING_QA | Admission evidence plus a mechanically valid PNG, awaiting separate review. |
 | OBSERVABILITY_BLOCKED / RUNNER_ERROR | Evidence transport or host runner failure. |

@@ -64,6 +64,7 @@ def browser(args, game, out, cfg, guest):
         deadline=started+(args.timeout or CATALOG["defaults"]["browser_boot_seconds"])
         markers=[]
         milestones={}
+        captured_at={}
         first=False
         done=False
         phase="boot"
@@ -115,6 +116,7 @@ def browser(args, game, out, cfg, guest):
                             target=out/"boot-frame.png"
                             canvas.screenshot(path=str(target),timeout=10000)
                             images.append(target)
+                            captured_at[target.name]=round(time.monotonic()-started,3)
                         if time.monotonic()-started>=180 and not markers:
                             cfg["guest_observability_missing"]=True
                             break
@@ -136,11 +138,13 @@ def browser(args, game, out, cfg, guest):
                         target=out/("end-admission.png" if phase=="app" else "end-boot.png")
                         canvas.screenshot(path=str(target),timeout=10000)
                         images.append(target)
+                        captured_at[target.name]=round(time.monotonic()-started,3)
                     log("GAME_HOST trial ended")
                 finally:
                     b.close()
         finally:
             server.shutdown();server.server_close();thread.join()
             cfg["host_observed_milestone_seconds"]=milestones
+            cfg["capture_times_seconds"]=captured_at
             (out/"guest-markers.log").write_text("\n".join(markers)+"\n")
     return "\n".join(markers),images

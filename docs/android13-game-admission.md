@@ -205,3 +205,91 @@ is reported. Since the measured launch was ~117 seconds, a single
 bounded follow-up raises the guest am-start deadline from 60 to 180
 seconds and the host app-stage budget to 420 seconds; it still requires
 actual resumed/focused Activity evidence and captures failure details.
+
+## Native ANGLE follow-up: confirmed common libhwui fault
+
+Artifacts: `native-retry/`. This follow-up used the normal
+wake/dismiss-keyguard commands, repeated focus observations, and a
+screenshot of the exact CLI-owned host window. The actual boot and
+install gates passed a second time. Native host observation:
+BOOT_READY at 181.148s, INSTALL_RC=0 at 193.219s, START_RC=0 at
+243.586s, DONE at 275.822s.
+
+This time the actual game process started; the logcat sequence is
+decisive (selected lines):
+
+```text
+I/ActivityManager(  201): Start proc 1547:com.shatteredpixel.shatteredpixeldungeon/u0a77 for next-top-activity
+I/wm_on_create_called( 1547): [228012285,com.shatteredpixel.shatteredpixeldungeon.android.AndroidLauncher,performCreate]
+I/wm_on_start_called( 1547): [228012285,com.shatteredpixel.shatteredpixeldungeon.android.AndroidLauncher,handleStartActivity]
+I/wm_on_resume_called( 1547): [228012285,com.shatteredpixel.shatteredpixeldungeon.android.AndroidLauncher,RESUME_ACTIVITY]
+I/wm_on_top_resumed_gained_called( 1547): [228012285,com.shatteredpixel.shatteredpixeldungeon.android.AndroidLauncher,topStateChangedWhenResumed]
+D/libEGL  ( 1547): loaded /vendor/lib64/egl/libGLES_podish_host.so
+I/AndroidGraphics( 1547): OGL renderer: ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Max, Version 27.2.1 (Build 26B131))
+I/AndroidGraphics( 1547): OGL version: OpenGL ES 2.0 (ANGLE 2.1.1 git hash: 3a08fe158c95)
+F/libc    ( 1547): Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x20 in tid 1649 (hwuiTask1), pid 1547 (hwuiTask1)
+W/GLThread( 1547): eglSwapBuffers failed: EGL_BAD_ACCESS
+I/Zygote  (  119): Process 1547 exited due to signal 11 (Segmentation fault)
+```
+
+The app itself reported the intended real GLES backend. Its crash
+prevents a compatibility PASS. The initial generic launch parser
+reported BLOCKED_AT_LAUNCH because no successful stable focus snapshot
+was collected; the new PID-correlated fatal-event parser now classifies
+these actual logs as **FAIL_APP_CRASH (shared platform fault)** and
+preserves the old raw summary. See the normalized
+[crash evidence](android13-game-admission-evidence/native-shared-fault.json)
+and raw `native-retry/crash-evidence.json`.
+
+This is a common **framework/HWUI** fault, not evidence of a defect
+specific to SPD. Stock `com.android.settings/.FallbackHome` died at
+exactly the same fault address and guest PC/LR at least four times
+before SPD install; real Launcher3 also died at the same location:
+
+| Process | PID | TID | Signal | Fault address | PC | LR |
+|---|---:|---:|---:|---|---|---|
+| Settings FallbackHome | 640 | 672 | 11 | 0x20 | E31EFC90 | E30787C4 |
+| Settings FallbackHome | 726 | 815 | 11 | 0x20 | E31EFC90 | E30787C4 |
+| Settings FallbackHome | 968 | 1030 | 11 | 0x20 | E31EFC90 | E30787C4 |
+| Settings FallbackHome | 1061 | 1143 | 11 | 0x20 | E31EFC90 | E30787C4 |
+| SPD | 1547 | 1649 | 11 | 0x20 | E31EFC90 | E30787C4 |
+| Launcher3 | 774 | 1791 | 11 | 0x20 | E31EFC90 | E30787C4 |
+
+**Localization:** the engine log prints the instruction bytes and
+executable mapping `0xe3000000-0xe34fc000`. The exact guest
+`system/lib64/libhwui.so` was extracted from the test OCI layer
+(read-only), SHA256
+`cf976e786e5e3cfea577f0f5323a510ffed14bfae469a2827a83a3dd2010d70d`.
+Its ELF text LOAD is at 0x200000, hence load base 0xe2e00000 and the
+fault instruction is at file/virtual offset **0x3efc90**. The 16 bytes
+reported by the fault match exactly once in the binary at that offset.
+The ARM64 disassembly there is a load from x0+0x20, consistent with a
+null object dereference. The LR maps to libhwui+0x2787c4, immediately
+after a branch to libhwui+0x3efc80. The binary is stripped, so the
+nearest exported symbol label is not a reliable function name.
+Raw disassembly and binary hash are in `native-retry/symbols/hwui-fault.txt`.
+The EGL_BAD_ACCESS warning is recorded *after* the fatal fault; do not
+assert it caused the crash.
+
+Minimal platform reproducer: boot the same stock ANGLE fixture, even
+without installing a game, and observe FallbackHome starting and
+faulting in the engine/logcat. For the game reproducer, run the single
+SPD admission command from the README. Neither requires changing the
+GPU advertisement, disabling security checks, provisioning settings
+or adding any workaround to the game. Next platform diagnostic should
+trace the libhwui object creation/graphics path producing that null
+object, then reproduce stock FallbackHome without crash before
+rerunning the game suite. No production source was changed here.
+
+Real host screenshot `native-retry/native-window.png` is 1080×704
+(retina host window with titlebar, guest framebuffer 540×320),
+SHA256 `bf10763bd5d02f5ca6dead4bb9e43b7e9623c2de49ad7af53bf53ffb44957497`.
+It is captured by the owned CLI PID, no image interpretation was
+performed. Guest screencap remains 0 bytes and is explicitly failed
+capture. See `qa.json` and `capture.log`.
+
+This common fault is sufficient to stop later Native ANGLE games:
+Mindustry, STK, Luanti and Godot are NOT_RUN on that backend rather
+than incorrectly assigning them a game-level FAIL. The batch runner
+now stops after the same actual app/stock fatal fault signature;
+an unrelated stock crash alone cannot falsely mark an app failed.

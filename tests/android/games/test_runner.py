@@ -2,6 +2,7 @@
 import unittest
 from run import classify, guest_script, CATALOG
 from frame_metrics import calculate
+from crash_evidence import analyze
 
 PKG = CATALOG["games"][0]["package"]
 READY = "GAME_ADMISSION BOOT_READY\n"
@@ -36,6 +37,25 @@ class AdmissionParser(unittest.TestCase):
         script=guest_script(CATALOG["games"][0],"native-angle")
         self.assertIn("grep -qx 'Service package: found'",script)
         self.assertIn("RUNNING_UNLOCKED",script)
+
+class CrashParser(unittest.TestCase):
+    def test_shared_fault(self):
+        # Synthetic process mapping; stock crash must not be attributed to app
+        # unless the real app PID is also observed crashing.
+        guest=f"""I/ActivityManager: Start proc 7:com.android.settings/1000 for top-activity
+F/libc: Fatal signal 11 (SIGSEGV), fault addr 0x20 in tid 8 (hwuiTask), pid 7 (hwuiTask)
+I/ActivityManager: Start proc 9:{PKG}/u0a70 for next-top-activity
+F/libc: Fatal signal 11 (SIGSEGV), fault addr 0x20 in tid 10 (hwuiTask), pid 9 (hwuiTask)
+"""
+        engine=["[FaultDiag] TID=8 page fault at 0x00000020 (read) PC=1234 SP=8 LR=5678",
+                "[FaultDiag] TID=10 page fault at 0x00000020 (read) PC=1234 SP=9 LR=5678"]
+        r=analyze(guest,PKG,engine)
+        self.assertEqual(r["status"],"FAIL_APP_CRASH")
+        self.assertEqual(len(r["shared_platform_faults"]),1)
+        self.assertIsNone(analyze(guest.split("I/ActivityManager: Start proc 9")[0],PKG,engine)["status"])
+        self.assertFalse(analyze(guest,PKG,engine[:1])["shared_platform_faults"])
+    def test_anr(self):
+        self.assertEqual(analyze(f"ANR in {PKG}",PKG)["status"],"FAIL_APP_ANR")
 
 class FrameParser(unittest.TestCase):
     def test_statistics(self):

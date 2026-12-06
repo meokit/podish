@@ -62,7 +62,7 @@ def main():
             if summary.exists():
                 result=json.loads(summary.read_text())
                 row.update(status=result["status"],reason=result["error"])
-                if result["status"] in ("BLOCKED_AT_BOOT","OBSERVABILITY_BLOCKED"):
+                if result["status"] in ("BLOCKED_AT_BOOT","OBSERVABILITY_BLOCKED") or result.get("shared_platform_fault"):
                     boot_blocker=gid
             else:
                 row.update(status="RUNNER_ERROR",reason=f"runner exited {p.returncode} without summary")
@@ -70,6 +70,6 @@ def main():
         write_json(out/"summary.json",results)
         with (out/"summary.csv").open("w") as f:
             w=csv.DictWriter(f,fieldnames=list(row));w.writeheader();w.writerows(results)
-    return int(any(row["status"] in ("RUNNER_ERROR","INTERRUPTED","BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_LAUNCH","OBSERVABILITY_BLOCKED") for row in results))
+    return int(any(row["status"] in ("RUNNER_ERROR","INTERRUPTED","BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_LAUNCH","OBSERVABILITY_BLOCKED","FAIL_APP_CRASH","FAIL_APP_ANR") for row in results))
 if __name__=="__main__":
     sys.exit(main())

@@ -19,7 +19,12 @@ def prepare(fixture, out, apk, guest):
         if not line.strip():
             continue
         name, target = line.split(":", 1)
-        volumes += ["--volume", f"{trial / 'services' / Path(name).name}:{target}"]
+        if not target.endswith(":ro") or target.startswith("/system/etc/podish-game.apk:"):
+            raise ValueError(f"Expected a trusted read-only stock fixture volume, got {target}")
+        local=trial/"services"/Path(name).name
+        if not local.exists():
+            raise ValueError(f"Missing stock fixture volume: {local}")
+        volumes += ["--volume", f"{local}:{target}"]
     volumes += ["--volume", f"{apk}:/system/etc/podish-game.apk:ro"]
     return state, trial, volumes
 
