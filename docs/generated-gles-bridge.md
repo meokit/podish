@@ -246,6 +246,52 @@ assert im.getpixel((10, 10)) == (32, 64, 128)
 PY
 ```
 
+### Browser GLES2 client-array transport
+
+Some real Android engines mix VBO-backed sprites with CPU-side interleaved
+vertex arrays for text. Shattered Pixel Dungeon 3.3.8's RenderedText
+uses this path. The Browser bridge previously treated all
+`glVertexAttribPointer` addresses as Wasm-width VBO offsets and rejected
+unbound arrays, leaving incorrect attributes in use. The native ANGLE
+GLES2 context actually supports client arrays.
+
+The bridge retains logical guest attribute layouts (full-width guest
+addresses), queries actual active array state and stages only the
+necessary bytes for each draw as one bounded worker payload. An internal,
+non-guest-callable helper calculates the indexed range from the actual
+ANGLE element buffer, including its native buffer readback/cache.
+GLES2 does not expose core glMapBufferRange; do not invent a buffer
+shadow or assume the maximum index equals the count. The worker sets native
+client pointers to staged Wasm memory only for the real ANGLE draw, resets the client
+pointer to null before freeing staging, and preserves the actual VBO
+binding. Guest GL buffer offsets are still forwarded normally. This
+scope handles ES2 default vertex arrays only; it does not advertise
+additional guest GL extensions or ES3 client pointer support.
+
+Build the matching Wasm ANGLE module and Browser runtime as above, then:
+
+```sh
+mkdir -p "$client_root"
+"$ndk_clang" -static -O2 -Wall -Wextra -Werror -Igraphics/guest/include \
+    tests/android/generated-gles-client-arrays-probe.c -o "$client_root/init"
+tar -C "$client_root" --format ustar -cf "$client_root.tar" init
+dotnet "$cli" import "$client_root.tar" localhost/generated-gles-client:dev
+cp -R .fiberpod/oci/images/arm64@localhost_generated-gles-client_dev "$wwwroot/generated-gles-client"
+GLES_PROBE_IMAGE=/generated-gles-client/image.json \
+GLES_PROBE_EXPECTED='PASS: GLES2 client arrays and real sparse EBO range on Browser WebGPU' \
+  node tests/android/run-generated-gles-browser.mjs "$wwwroot" client-arrays.png
+python3 tests/android/check-client-arrays-screen.py client-arrays.png
+```
+
+The real static Bionic probe uses a high guest mapping, two interleaved
+attributes, a VBO-bound global state after client registration, and
+a sparse actual EBO updated with BufferSubData. It exercises drawArrays,
+buffered and unbuffered drawElements, a rejected out-of-range EBO,
+guest pointer query and GL binding preservation. The actual canvas
+must show separate red, green and yellow triangles. The old runtime
+fails the client pointer query. This synthetic fixture is not game
+visual QA or a performance benchmark.
+
 The static fixture loader is deliberately restricted to these
 dependency-free, relocation-free ELF files. It is not used by production
 guest code. The equivalent dynamic Bionic executable stalled before main

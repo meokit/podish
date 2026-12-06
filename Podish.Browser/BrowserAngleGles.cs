@@ -117,6 +117,8 @@ internal static partial class BrowserAngleGles
     private readonly record struct Current(int Context, int Draw, int Read);
     private readonly record struct Context(int Handle, int Version, int ShareGroup);
     private sealed record BufferMapping(GuestMemory.Staging Staging, int HostPointer, int Length, uint Access);
+    private readonly record struct ClientAttribute(uint Size, uint Type, uint Normalized, uint Stride, ulong Address, int ElementBytes);
+
     private readonly record struct ImportedImage(int Handle, LinuxFile File);
 
     private sealed class Session
@@ -136,6 +138,12 @@ internal static partial class BrowserAngleGles
         private readonly Dictionary<FiberTask, Current> _bindings = [];
         private readonly Dictionary<(int Group, uint Name), BufferMapping> _bufferMappings = [];
         private readonly HashSet<int> _finishErrors = [];
+        private const uint ClientArrayTag = 0x504f4443;
+        private const int ClientIndexRange = 1000;
+        private readonly Dictionary<int, Dictionary<uint, ClientAttribute>> _clientAttributes = [];
+        private readonly Dictionary<int, int> _clientErrors = [];
+        private readonly Dictionary<int, uint> _maxVertexAttributes = [];
+
 
         internal bool TryStartFinish(FiberTask task, out int context, out VirtualGpuFence? fence)
         {
@@ -198,6 +206,9 @@ internal static partial class BrowserAngleGles
                     if (!_contexts.Remove(first, out var deletedContext))
                         return -0x3006;
                     _finishErrors.Remove(first);
+                    _clientAttributes.Remove(first);
+                    _clientErrors.Remove(first);
+                    _maxVertexAttributes.Remove(first);
                     args[0] = (uint)deletedContext.Handle;
                     var destroyResult = Call(op, default, args);
                     if (!_contexts.Values.Any(c => c.ShareGroup == deletedContext.ShareGroup))
@@ -283,6 +294,8 @@ internal static partial class BrowserAngleGles
                         return -0x300c;
                     args[1] = (uint)imported.Handle;
                     return Call(op, binding, args);
+                case 124 when _clientErrors.Remove(binding.Context, out var clientError):
+                    return clientError;
                 case 124 when _finishErrors.Remove(binding.Context):
                     return 0x0502; // GL_INVALID_OPERATION
                 default:
@@ -290,6 +303,145 @@ internal static partial class BrowserAngleGles
                         return -(int)Errno.ENOTTY;
                     return DispatchGl(task, op, binding, a, args);
             }
+        }
+
+        private int ClientError(Current current, int error)
+        {
+            _clientErrors.TryAdd(current.Context, error);
+            return 0;
+        }
+
+        private int SetClientAttribute(Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        {
+            uint index = args[0], size = args[1], type = args[2], stride = args[4];
+            int element = type switch
+            {
+                0x1400 or 0x1401 => 1,
+                0x1402 or 0x1403 => 2,
+                0x1406 or 0x140c => 4,
+                _ => 0
+            };
+            if (!_maxVertexAttributes.TryGetValue(current.Context, out uint max))
+            {
+                int actual = GetInteger(current, 0x8869); // GL_MAX_VERTEX_ATTRIBS
+                if (actual <= 0) return ClientError(current, 0x0502);
+                _maxVertexAttributes.Add(current.Context, max = (uint)actual);
+            }
+            if (index >= max || size is < 1 or > 4 || (int)stride < 0)
+                return ClientError(current, 0x0501);
+            if (element == 0) return ClientError(current, 0x0500);
+            // One worker call checks the actual buffer binding and either
+            // registers a null native pointer or forwards a real VBO offset.
+            args[9] = a[5] > uint.MaxValue ? 1u : 0u;
+            args[10] = ClientArrayTag;
+            int result = Call(204, current, args);
+            if (result < 0) return ClientError(current, result == -(int)Errno.ENOMEM ? 0x0505 : 0x0502);
+            if (result == 1)
+            {
+                if (!_clientAttributes.TryGetValue(current.Context, out var attributes))
+                    _clientAttributes.Add(current.Context, attributes = []);
+                attributes[index] = new ClientAttribute(size, type, args[3] & 255, stride, a[5], checked((int)size * element));
+            }
+            else
+                _clientAttributes.GetValueOrDefault(current.Context)?.Remove(index);
+            return 0;
+        }
+
+        private int DrawClientArrays(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
+        {
+            int count = (int)args[op == 104 ? 2 : 1];
+            if (count < 0 || (op == 104 && (int)args[1] < 0))
+                return ClientError(current, 0x0501);
+            var active = new List<(uint Index, ClientAttribute Layout)>();
+            Span<uint> query = stackalloc uint[11];
+            Span<byte> value = stackalloc byte[4];
+            if (count > 0 && _clientAttributes.TryGetValue(current.Context, out var attributes))
+            {
+                foreach (var (index, layout) in attributes)
+                {
+                    query.Clear(); value.Clear();
+                    query[0] = index; query[1] = 0x8622; // GL_VERTEX_ATTRIB_ARRAY_ENABLED
+                    if (Call(142, current, query, value) != 0)
+                        return ClientError(current, 0x0502);
+                    if (BinaryPrimitives.ReadInt32LittleEndian(value) != 0)
+                        active.Add((index, layout));
+                }
+            }
+            bool unbuffered = op == 105 && GetInteger(current, 0x8895) == 0;
+            if (active.Count == 0 && !unbuffered)
+            {
+                if (op == 105 && a[3] > uint.MaxValue) return ClientError(current, 0x0501);
+                return Call(op, current, args);
+            }
+            // Size the client copies from the actual indexed range, never
+            // from vertex count assumptions or guest addresses in Wasm.
+            long maximum = op == 104 ? (long)args[1] + count - 1 : -1;
+            byte[] indices = [];
+            if (op == 105 && count > 0)
+            {
+                int element = args[2] switch { 0x1401 => 1, 0x1403 => 2, 0x1405 => 4, _ => 0 };
+                if (element == 0) return ClientError(current, 0x0500);
+                long length = (long)count * element;
+                if (length > MaxTransfer) return ClientError(current, 0x0505);
+                if (unbuffered)
+                {
+                    indices = new byte[(int)length];
+                    if (a[3] == 0 || !task.CPU.CopyFromUser(a[3], indices))
+                        return ClientError(current, 0x0502);
+                    for (int i = 0; i < indices.Length; i += element)
+                    {
+                        uint index = element switch
+                        {
+                            1 => indices[i],
+                            2 => BinaryPrimitives.ReadUInt16LittleEndian(indices.AsSpan(i, 2)),
+                            _ => BinaryPrimitives.ReadUInt32LittleEndian(indices.AsSpan(i, 4))
+                        };
+                        maximum = Math.Max(maximum, index);
+                    }
+                    args[3] = 0;
+                }
+                else
+                {
+                    if (a[3] > uint.MaxValue) return ClientError(current, 0x0501);
+                    query.Clear(); value.Clear();
+                    query[0] = args[2]; query[1] = args[3]; query[2] = (uint)count;
+                    if (Call(ClientIndexRange, current, query, value) != 0)
+                        return ClientError(current, 0x0502);
+                    maximum = BinaryPrimitives.ReadUInt32LittleEndian(value);
+                }
+            }
+            if (unbuffered) args[3] = 0; // even zero-count draws never forward a guest pointer
+            if (maximum > int.MaxValue) return ClientError(current, 0x0501);
+            int header = 8 + 24 * active.Count;
+            long total = (long)header + indices.Length;
+            var lengths = new int[active.Count];
+            for (int i = 0; i < active.Count; i++)
+            {
+                var layout = active[i].Layout;
+                long bytes = maximum * (layout.Stride == 0 ? layout.ElementBytes : layout.Stride) + layout.ElementBytes;
+                if (bytes <= 0 || (total += bytes) > MaxTransfer)
+                    return ClientError(current, 0x0505);
+                lengths[i] = (int)bytes;
+            }
+            if (total > MaxTransfer) return ClientError(current, 0x0505);
+            var payload = new byte[(int)total];
+            var words = MemoryMarshal.Cast<byte, uint>(payload.AsSpan(0, header));
+            words[0] = (uint)active.Count; words[1] = (uint)indices.Length;
+            int cursor = header;
+            for (int i = 0; i < active.Count; i++)
+            {
+                var (index, layout) = active[i];
+                int at = 2 + i * 6;
+                words[at] = index; words[at+1] = layout.Size; words[at+2] = layout.Type;
+                words[at+3] = layout.Normalized; words[at+4] = layout.Stride; words[at+5] = (uint)lengths[i];
+                if (layout.Address == 0 || !task.CPU.CopyFromUser(layout.Address, payload.AsSpan(cursor, lengths[i])))
+                    return ClientError(current, 0x0502);
+                cursor += lengths[i];
+            }
+            indices.CopyTo(payload.AsSpan(cursor));
+            args[10] = ClientArrayTag;
+            int result = Call(op, current, args, payload);
+            return result < 0 ? ClientError(current, result == -(int)Errno.ENOMEM ? 0x0505 : 0x0502) : 0;
         }
 
         private int GeneratedString(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
@@ -318,6 +470,22 @@ internal static partial class BrowserAngleGles
 
         private int DispatchGl(FiberTask task, int op, Current current, ReadOnlySpan<ulong> a, Span<uint> args)
         {
+            // These internal tags are never forwarded from the guest wire.
+            if (op is 104 or 105 or 204) args[10] = 0;
+            if (_contexts.GetValueOrDefault(current.Context).Version == 2)
+            {
+                if (op == 204)
+                    return SetClientAttribute(current, a, args);
+                if (op is 104 or 105)
+                    return DrawClientArrays(task, op, current, a, args);
+                if (op == 143 && _clientAttributes.GetValueOrDefault(current.Context)?.TryGetValue(args[0], out var saved) == true)
+                {
+                    if (args[1] != 0x8645) return ClientError(current, 0x0500); // GL_VERTEX_ATTRIB_ARRAY_POINTER
+                    ulong pointer = saved.Address;
+                    return task.CPU.CopyToUser(a[2], MemoryMarshal.AsBytes(new ReadOnlySpan<ulong>(in pointer)))
+                        ? 0 : -(int)Errno.EFAULT;
+                }
+            }
             if (op is 220 or 221 or 232 or 233)
             {
                 try { return DispatchBufferMapping(task, op, current, a, args); }
@@ -360,6 +528,10 @@ internal static partial class BrowserAngleGles
                 case 113: case 115: case 116: case 117: case 236: case 285: // glGen*
                     destination = a[1];
                     size = (long)args[0] * 4;
+                    break;
+                case 142: // glGetVertexAttribiv
+                    destination = a[2];
+                    size = args[1] == 0x8626 ? 16 : 4;
                     break;
                 case 128: case 131: // glGetProgramiv, glGetShaderiv
                     destination = a[2];

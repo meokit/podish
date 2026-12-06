@@ -15,7 +15,7 @@ POINTER_CALLS = {
     "glGenBuffers", "glGenFramebuffers", "glGenRenderbuffers", "glGenSamplers", "glGenTextures", "glGenVertexArrays",
     "glGetActiveAttrib", "glGetActiveUniform", "glGetAttribLocation", "glGetBufferPointerv", "glGetIntegerv", "glGetInternalformativ",
     "glGetProgramInfoLog", "glGetProgramiv", "glGetShaderInfoLog", "glGetShaderiv", "glGetShaderPrecisionFormat",
-    "glGetString", "glGetStringi", "glGetUniformLocation", "glShaderSource", "glTexImage2D", "glTexSubImage2D",
+    "glGetString", "glGetStringi", "glGetUniformLocation", "glGetVertexAttribiv", "glShaderSource", "glTexImage2D", "glTexSubImage2D",
     "glMapBufferRange", "glVertexAttribIPointer", "glVertexAttribPointer",
 }
 

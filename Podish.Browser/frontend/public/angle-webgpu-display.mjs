@@ -1,4 +1,4 @@
-import { invokeGles } from './angle-webgpu-gles.mjs';
+import { invokeGles, CLIENT_INDEX_RANGE } from './angle-webgpu-gles.mjs';
 
 const shader = `
 struct VertexOutput {
@@ -173,7 +173,7 @@ export async function createGpuDisplay(angle, canvas) {
                         angle._podish_angle_webgpu_target_image(op === 15, args[0], args[1]);
                         return 0;
                     }
-                    if (!commands[op] && !unsupported.has(op)) {
+                    if (op !== CLIENT_INDEX_RANGE && !commands[op] && !unsupported.has(op)) {
                         unsupported.add(op);
                         console.warn(`Browser ANGLE GLES opcode ${op} is unavailable`);
                     }
