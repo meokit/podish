@@ -19,7 +19,7 @@ sys.path.insert(0, str(REPO/"scripts"))
 from serve_browserwasm import CoopCoepHandler
 from system_modal import immersive_ok_target
 
-def browser(args, game, out, cfg, guest):
+def browser(args, game, out, cfg, guest, probe_prepare=None, probe_hook=None, app_seconds=420):
     from playwright.sync_api import sync_playwright
     import psutil
     for option in ("wwwroot", "base_image", "chrome"):
@@ -35,6 +35,10 @@ def browser(args, game, out, cfg, guest):
                 shutil.copytree(child,root/child.name)
             else:
                 shutil.copy2(child,root/child.name)
+    if probe_prepare:
+        # Synthetic diagnostic only: caller may instrument this private
+        # copied publish. The normal real-game runner supplies no hook.
+        probe_prepare(root, cfg)
     script=out/"home-probe.sh"
     script.write_text(guest)
     with tarfile.open(out/"game-overlay.tar","w") as tar:
@@ -125,7 +129,7 @@ def browser(args, game, out, cfg, guest):
                             cfg["renderer_init_failed"]=True
                             break
                         if phase=="boot" and any("GAME_ADMISSION BOOT_READY" in m for m in markers):
-                            phase="app";deadline=time.monotonic()+420
+                            phase="app";deadline=time.monotonic()+app_seconds
                         if first and not images:
                             target=out/"boot-frame.png"
                             canvas.screenshot(path=str(target),timeout=10000)
@@ -134,6 +138,8 @@ def browser(args, game, out, cfg, guest):
                         if time.monotonic()-started>=180 and not markers:
                             cfg["guest_observability_missing"]=True
                             break
+                        if probe_hook:
+                            probe_hook(page,canvas,markers,images,captured_at,cfg,started)
                         if args.dismiss_system_dialog and modal_ready and not modal_attempted:
                             modal_attempted=True
                             raw="<hierarchy>"+"\n".join(modal_xml)+"</hierarchy>"

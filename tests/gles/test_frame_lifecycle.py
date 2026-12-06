@@ -6,6 +6,9 @@ from unittest import TestCase
 spec = importlib.util.spec_from_file_location("frame_lifecycle", Path(__file__).with_name("run-android-frame-lifecycle.py"))
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+browser_spec = importlib.util.spec_from_file_location("frame_lifecycle_browser", Path(__file__).with_name("run-android-frame-lifecycle-browser.py"))
+browser_module = importlib.util.module_from_spec(browser_spec)
+browser_spec.loader.exec_module(browser_module)
 
 
 class FrameLifecycleParser(TestCase):
@@ -27,3 +30,18 @@ class FrameLifecycleParser(TestCase):
     def test_wrong_color_rejected(self):
         with self.assertRaises(ValueError):
             module.decoded_frames("FRAME phase=1 seq=1 rgb=0,0,0 expected=78,63,141 ns=100")
+
+    def test_browser_uses_real_canvas_touch_and_tagged_stage_logs(self):
+        script=browser_module.browser_guest()
+        self.assertNotIn('input tap "$x" "$y"',script)
+        self.assertIn('exec >/dev/kmsg',script)
+        self.assertIn('APP_LOG_BEGIN',script)
+        self.assertIn('emit DONE',script)
+        stage=browser_module.stage_app_logs([
+            "unrelated app output",
+            "GAME_ADMISSION APP_LOG_BEGIN=phase1",
+            "GAME_ADMISSION APP FRAME phase=1 seq=1",
+            "unrelated interleaved log",
+            "GAME_ADMISSION APP_LOG_END=phase1",
+        ])
+        self.assertEqual(stage,{"phase1":"FRAME phase=1 seq=1\n"})

@@ -973,3 +973,28 @@ was bounded and blocked at phase1. This confirms a common native
 Activity interruption on both ANGLE and Zink without attributing it
 to the GL backend. No host fault occurred. Further identical native
 app runs should wait for a platform lifecycle stability fix.
+
+The Browser adapter now supports a separate synthetic test hook, disabled
+for the normal game runner. `run-android-frame-lifecycle-browser.py`
+reuses the exact verified locally built Native test APK hash. In its
+private copied publish only, a diagnostic hook timestamps actual WebGPU
+display queue submissions and completion promises in the worker clock
+domain; it does not change normal fence retirement. The synthetic guest
+reports its current touch geometry, and the host can send one real
+canvas pointer after the app is genuinely focused. Screenshots remain
+actual canvas files, with the same synthetic pixel/number oracle.
+
+Actual `frame-lifecycle-browser/` completed framework boot, install
+and activity start. After the ordinary Activity was recreated it
+reported its actual GLES2 ANGLE WebGPU context and 257×193
+GLSurfaceView. The very first expected nonzero-color GLES readback
+instead returned (0,0,0) with no GL error, causing the probe's own
+explicit PROBE_FAIL. The final real canvas shows the synthetic app
+title and black body, not correct frame content. The instrumented
+display logged 122 whole-display queue submissions and 122 actual
+queue completions; these do not prove any unique app frames.
+No input or pause/resume acceptance ran. This points to a distinct
+normal readback contract gap: the Browser GLES transport currently
+does not marshal glReadPixels output, and its ANGLE export selection
+omits that entry point. It is not a host fault or proof of the same
+native lifecycle interruption.
