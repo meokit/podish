@@ -150,11 +150,17 @@ symlinks, read-only root, and isolated temporary files.
 | Browser OPFS component smoke | PASS exclusive lease, worker termination after flush, reopen |
 | Browser image-cache component | PASS corrupt block recovery, range correctness, quota, dedup, predownload, browser reopen |
 | Focused Engine VFS/volume regression suite | 84 passed, 0 failures |
+| Final tar/inode regressions after libarchive linkname fix | 19 passed, 0 failures |
+| Native and Browser extracted with macOS BSD tar | PASS original file and hardlink have same host inode, symlink target/content retained |
 
 Raw artifacts in the explicitly created implementation worktree parent
 `/private/tmp/podish-storage-parallel.NabtsW/`: `verified-native-*`,
 `verified-browser-*` and `integration-storage-regression.log`. These
-paths contain only synthetic test state. The verified browser warm run
+paths contain only synthetic test state. Final verified Browser publish,
+including the small prepared Alpine rootfs, is
+`/private/tmp/podish-storage-parallel.NabtsW/browser-delivery/wwwroot`.
+The final Native CLI is in this worktree at
+`Podish.Cli/bin/Release/net12.0/Podish.Cli.dll`. The verified browser warm run
 still requests image-cache.json once, but no image.json, indexes or TAR
 payload from the server. This proves network traffic reduction for the
 small Alpine image, not a measured Android boot-speed improvement.
