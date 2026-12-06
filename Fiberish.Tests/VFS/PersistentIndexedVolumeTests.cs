@@ -16,6 +16,9 @@ public class PersistentIndexedVolumeTests
         public bool Disposed { get; private set; }
         public bool TearNextHeader { get; set; }
         public long Length => bytes.Length;
+        public long BytesWritten { get; private set; }
+        public long Writes { get; private set; }
+        public long Flushes { get; private set; }
         public byte[] Snapshot() => bytes.ToArray();
 
         public int Read(long offset, Span<byte> target)
@@ -37,10 +40,12 @@ public class PersistentIndexedVolumeTests
             if (offset + source.Length > bytes.Length)
                 Array.Resize(ref bytes, checked((int)offset + source.Length));
             source.CopyTo(bytes.AsSpan((int)offset));
+            BytesWritten += source.Length;
+            Writes++;
             if (tear) throw new PersistentVolumeIOException((int)Errno.EIO, "Injected torn header");
         }
 
-        public void Flush() { }
+        public void Flush() => Flushes++;
         public void Dispose() => Disposed = true;
     }
 
@@ -52,6 +57,44 @@ public class PersistentIndexedVolumeTests
         var dentry = new Dentry(FsName.FromBytes(name), null, root, root.SuperBlock);
         Assert.Equal(0, root.Inode!.Create(dentry, 0x180, 1234, 2345));
         return dentry;
+    }
+
+    [Fact]
+    public void Profile_CountersMatchAdapterWritesAndFlushes()
+    {
+        using var storage = new TestStorage();
+        using var memory = new MemoryRuntimeContext();
+        var sb = PersistentIndexedSuperBlock.Open(new DeviceNumberManager(), memory, storage,
+            quotaBytes: 16384, enableProfile: true);
+        sb.Get();
+        try
+        {
+            Assert.Equal(1, sb.GetProfileSnapshot()!.Value.CommitSuccesses);
+            var file = File(sb.Root, "file"u8);
+            var mount = new Mount(sb, sb.Root);
+            var handle = new LinuxFile(file, FileFlags.O_RDWR, mount);
+            try
+            {
+                Assert.Equal(5, file.Inode!.WriteFromHost(null, handle, "hello"u8, 0));
+                Assert.Equal(0, sb.Commit());
+                var profile = sb.GetProfileSnapshot()!.Value;
+                Assert.Equal(2, profile.CommitAttempts);
+                Assert.Equal(2, profile.CommitSuccesses);
+                Assert.Equal(4096L, profile.PayloadWriteBytes);
+                Assert.Equal(384L, profile.HeaderWriteBytes);
+                Assert.Equal(storage.BytesWritten, profile.MetadataWriteBytes + profile.PayloadWriteBytes + profile.HeaderWriteBytes);
+                Assert.Equal(storage.Writes, profile.WriteCalls);
+                Assert.Equal(storage.Flushes, profile.FlushCalls);
+                Assert.True(profile.QuotaScans >= 1);
+                Assert.Contains("PODISH_VOLUME_PROFILE", profile.ToReportLine());
+            }
+            finally
+            {
+                handle.Close();
+                mount.Put();
+            }
+        }
+        finally { sb.Put(); }
     }
 
     [Fact]

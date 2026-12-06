@@ -33,6 +33,7 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
     private const int MaxMetadataLength = 64 * 1024 * 1024;
     private static ReadOnlySpan<byte> Magic => "PODVOL01"u8;
     private readonly IPersistentVolumeStorage _storage;
+    private readonly PersistentVolumeProfile? _profile;
     private readonly SortedSet<long> _freeBlocks = [];
     private readonly HashSet<long> _committedBlocks = [];
     private readonly HashSet<long> _allocatedBlocks = [];
@@ -43,17 +44,39 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
     private bool _checkpointing;
 
     public long QuotaBytes { get; }
-    public long UsedBytes => Inodes.Where(i => i.Type == InodeType.File && !i.IsFinalized)
-        .Sum(i => checked((long)i.Size));
+    public long UsedBytes
+    {
+        get
+        {
+            long start = _profile == null ? 0 : PersistentVolumeProfile.Timestamp();
+            try
+            {
+                return Inodes.Where(i => i.Type == InodeType.File && !i.IsFinalized)
+                    .Sum(i => checked((long)i.Size));
+            }
+            finally
+            {
+                if (_profile != null)
+                {
+                    _profile.QuotaScans++;
+                    _profile.QuotaScanNanoseconds += PersistentVolumeProfile.ElapsedNanoseconds(start);
+                }
+            }
+        }
+    }
+
+    /// <summary>Returns opt-in adapter counters; null when profiling is disabled.</summary>
+    public PersistentVolumeProfileSnapshot? GetProfileSnapshot() => _profile?.Snapshot();
 
     public static PersistentIndexedSuperBlock Open(DeviceNumberManager devices, MemoryRuntimeContext memory,
-        IPersistentVolumeStorage storage, long quotaBytes = 0)
+        IPersistentVolumeStorage storage, long quotaBytes = 0, bool enableProfile = false)
     {
         if (quotaBytes < 0) throw new ArgumentOutOfRangeException(nameof(quotaBytes));
         var type = new FileSystemType { Name = "persistentfs" };
         // Factory is intentionally absent: the byte store is supplied by a trusted host launcher,
         // not obtained through a guest mount argument.
-        var sb = new PersistentIndexedSuperBlock(type, devices, memory, storage, quotaBytes);
+        var sb = new PersistentIndexedSuperBlock(type, devices, memory, storage, quotaBytes,
+            enableProfile || (!OperatingSystem.IsBrowser() && Environment.GetEnvironmentVariable("PODISH_STORAGE_PROFILE") == "1"));
         try
         {
             sb.Load();
@@ -68,10 +91,11 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
     }
 
     private PersistentIndexedSuperBlock(FileSystemType type, DeviceNumberManager devices, MemoryRuntimeContext memory,
-        IPersistentVolumeStorage storage, long quotaBytes) : base(type, devices, memory)
+        IPersistentVolumeStorage storage, long quotaBytes, bool enableProfile) : base(type, devices, memory)
     {
         _storage = storage;
         QuotaBytes = quotaBytes;
+        _profile = enableProfile ? new PersistentVolumeProfile() : null;
     }
 
     protected override IndexedMemoryInode CreateIndexedInode(ulong ino) => new PersistentIndexedInode(ino, this);
@@ -125,12 +149,66 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
     {
         while (!target.IsEmpty)
         {
-            var read = _storage.Read(offset, target);
+            var read = StorageRead(offset, target);
             if (read <= 0 || read > target.Length) return false;
             offset += read;
             target = target[read..];
         }
         return true;
+    }
+
+    private enum StorageWriteKind { Metadata, Payload, Header }
+
+    private int StorageRead(long offset, Span<byte> bytes)
+    {
+        if (_profile == null) return _storage.Read(offset, bytes);
+        long start = PersistentVolumeProfile.Timestamp();
+        _profile.ReadCalls++;
+        try
+        {
+            int read = _storage.Read(offset, bytes);
+            if (read > 0) _profile.ReadBytes += read;
+            return read;
+        }
+        finally { _profile.ReadNanoseconds += PersistentVolumeProfile.ElapsedNanoseconds(start); }
+    }
+
+    private void StorageWrite(long offset, ReadOnlySpan<byte> bytes, StorageWriteKind kind)
+    {
+        if (_profile == null)
+        {
+            _storage.Write(offset, bytes);
+            return;
+        }
+        long start = PersistentVolumeProfile.Timestamp();
+        _profile.WriteCalls++;
+        try
+        {
+            _storage.Write(offset, bytes);
+            switch (kind)
+            {
+                case StorageWriteKind.Metadata: _profile.MetadataWriteBytes += bytes.Length; break;
+                case StorageWriteKind.Payload:
+                    _profile.PayloadWriteBytes += bytes.Length;
+                    _profile.PayloadWrites++;
+                    break;
+                case StorageWriteKind.Header: _profile.HeaderWriteBytes += bytes.Length; break;
+            }
+        }
+        finally { _profile.WriteNanoseconds += PersistentVolumeProfile.ElapsedNanoseconds(start); }
+    }
+
+    private void StorageFlush()
+    {
+        if (_profile == null)
+        {
+            _storage.Flush();
+            return;
+        }
+        long start = PersistentVolumeProfile.Timestamp();
+        _profile.FlushCalls++;
+        try { _storage.Flush(); }
+        finally { _profile.FlushNanoseconds += PersistentVolumeProfile.ElapsedNanoseconds(start); }
     }
 
     private void Load()
@@ -205,8 +283,8 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
     {
         Span<byte> empty = stackalloc byte[HeaderLength];
         empty.Clear();
-        _storage.Write(slot * Block, empty);
-        _storage.Flush();
+        StorageWrite(slot * Block, empty, StorageWriteKind.Header);
+        StorageFlush();
     }
 
     internal static byte[] ReadBytes(BinaryReader reader, int maximum)
@@ -269,7 +347,7 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
         block = AllocateBlocks(1);
         try
         {
-            _storage.Write(checked(block * Block), page);
+            StorageWrite(checked(block * Block), page, StorageWriteKind.Payload);
             return 0;
         }
         catch (IOException ex)
@@ -296,6 +374,8 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
         if (_closed || _poisoned) return -(int)Errno.EIO;
         if (_checkpointing) return 0;
         _checkpointing = true;
+        long profileStart = _profile == null ? 0 : PersistentVolumeProfile.Timestamp();
+        if (_profile != null) _profile.CommitAttempts++;
         long metadataBlock = -1, metadataBlocks = 0;
         // Once header publication is attempted we must not make more changes to an
         // uncertain generation on I/O failure; close/reopen to recover it.
@@ -327,6 +407,7 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
                 if (rc < 0) return rc;
             }
 
+            long serializeStart = _profile == null ? 0 : PersistentVolumeProfile.Timestamp();
             using var stream = new MemoryStream();
             var newCommit = new HashSet<long>();
             using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
@@ -347,12 +428,14 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
                     WriteBytes(writer, name.Bytes);
                 }
             }
+            if (_profile != null)
+                _profile.MetadataSerializeNanoseconds += PersistentVolumeProfile.ElapsedNanoseconds(serializeStart);
             if (stream.Length > MaxMetadataLength) return -(int)Errno.ENOSPC;
             var metadata = stream.GetBuffer().AsSpan(0, (int)stream.Length);
             metadataBlocks = BlocksFor(metadata.Length);
             metadataBlock = AllocateBlocks(metadataBlocks);
-            _storage.Write(checked(metadataBlock * Block), metadata);
-            _storage.Flush();
+            StorageWrite(checked(metadataBlock * Block), metadata, StorageWriteKind.Metadata);
+            StorageFlush();
 
             Span<byte> header = stackalloc byte[HeaderLength];
             header.Clear();
@@ -364,8 +447,8 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
             SHA256.HashData(metadata).AsSpan().CopyTo(header[32..64]);
             SHA256.HashData(header[..96]).AsSpan().CopyTo(header[96..128]);
             publishing = true;
-            _storage.Write(generation % HeaderSlots * Block, header);
-            _storage.Flush();
+            StorageWrite(generation % HeaderSlots * Block, header, StorageWriteKind.Header);
+            StorageFlush();
 
             // Keep the preceding committed checkpoint intact until the new one is
             // durable. Invalidate its header before returning any referenced blocks
@@ -387,6 +470,7 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
             }
             _committedBlocks.Clear();
             _committedBlocks.UnionWith(newCommit);
+            if (_profile != null) _profile.CommitSuccesses++;
             return 0;
         }
         catch (IOException ex)
@@ -396,7 +480,12 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
                 for (var i = metadataBlock; i < metadataBlock + metadataBlocks; i++) ReleasePayload(i);
             return IoError(ex);
         }
-        finally { _checkpointing = false; }
+        finally
+        {
+            _checkpointing = false;
+            if (_profile != null)
+                _profile.CommitNanoseconds += PersistentVolumeProfile.ElapsedNanoseconds(profileStart);
+        }
     }
 
     protected override void Shutdown()
@@ -409,8 +498,16 @@ public sealed class PersistentIndexedSuperBlock : IndexedMemorySuperBlock
         finally
         {
             _closed = true;
-            try { _storage.Dispose(); }
-            finally { base.Shutdown(); }
+            try
+            {
+                if (_profile != null)
+                    Console.Error.WriteLine(_profile.Snapshot().ToReportLine());
+            }
+            finally
+            {
+                try { _storage.Dispose(); }
+                finally { base.Shutdown(); }
+            }
         }
     }
 }
