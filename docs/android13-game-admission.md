@@ -491,3 +491,76 @@ actual admissions is `final-analysis/results.json` and
 `final-analysis/results.csv`, including earlier recorded and current
 parser status. The metadata-only batch is `preflight-batch/summary.csv`.
 All parser tests are synthetic and separate from these real logs.
+
+## Follow-up: real graphics fixes and new admissions
+
+The preceding sections are the initial test results at the original base.
+The following independent diagnostic runs are from the follow-up worktree,
+with separate output directories under:
+
+```text
+/private/tmp/podish-game-hwui-debug.qswy0C/
+```
+
+These runs did not reach a validated gameplay scene. The component
+regressions are not substitutes for the game gates, and no performance
+samples are reported as game FPS.
+
+| Change | Real component evidence | Full-game result |
+|---|---|---|
+| `ce5cd9eb`: complete RGBA8 EGLImage upload | Native ANGLE and Zink Bionic writer fixture validates the actual asymmetric pixel pattern and GPU publication | Previously failing SystemUI/HWUI initialization progressed further |
+| `3cbbc07c`: expose supported RGB8/RGBA8 renderbuffer capability | Both real native GLES drivers pass an ES2 renderbuffer clear/readback; prior stock HWUI null-surface fault no longer observed | SPD resumed/drawn/focused on ANGLE; Zink reached real GL renderer but window content was black |
+| `9195734f`: allocate untouched ANGLE draw attachment before copying | Standalone host regression, Bionic EGLImage fixtures, and stock SurfaceFlinger real composition passed | SPD first real GL swap acquired fence without the prior BAD_ACCESS; host window remained black, no verified game frame |
+| `6d97fe88`: Browser ES2 client vertex arrays | Real WebGPU ANGLE guest fixture correctly renders client attributes with sparse EBO and client indices; ES3 and dynamic window regressions passed | New full SPD run installed and started; game PID died with SIGKILL of unknown cause before focus gate; final canvas is Android launcher, not game UI |
+
+Selected raw files per trial:
+
+- `angle-fresh-fixed/`: native ANGLE SPD first-swap diagnosis, actual
+  host screenshot black; `qa-agent-review.json` is independent visual
+  review. The empty guest screencap is not a successful screenshot.
+- `zink-present-diag/`: native Zink SPD actual renderer/late first swap,
+  independent review of its black host window in `qa-agent-review.json`.
+- `browser-shattered-client-arrays/`: real Browser boot, install and
+  start; `guest-markers.log` records the game process death and exit signal 9.
+  `end-admission.png` and `qa-agent-review.json` establish Android launcher,
+  **not** a game title or a visible confirmation target. This trial cannot
+  verify whether the component text fix corrects the full game menu.
+
+### Godot fixed demo export and actual native Vulkan trials
+
+`f5cd9e50` adds reproducible export of the pinned official Godot 4.3
+engine/template and demo checkout. Actual ARM64 signed APKs (local disposable
+key, verified API 33 metadata) are in `godot-export-verified2/`:
+`export-manifest.json`, `squash-gles.apk`, and `squash-vulkan.apk`.
+The Mobile variant explicitly requires a Vulkan RenderingDevice; it is
+not considered successful on an implicit GLES fallback. Direct Browser
+Vulkan remains `NOT_SUPPORTED`; the existing native Zink ES2-only profile
+cannot run Godot's GLES3 Compatibility variant.
+
+The actual `godot-vulkan-admission/` trial selected Apple/KosmicKrisp
+Vulkan 1.4 in Godot's Forward Mobile renderer. It then terminated the host
+process with SIGSEGV, without producing a validated game frame. This is
+`BLOCKED_AT_HOST_RUNTIME`, not proof of a guest app crash. A subsequent
+`godot-vulkan-crash-report/` run instead paused/stopped the activity while
+the system was sleeping, then Godot's native teardown/reinitialization
+asserted and its guest PID exited on SIGTRAP. The offline parser regression
+now correctly reports this distinct `FAIL_APP_CRASH` result in
+`reanalyze-godot-guest-trap/results.json`; it does not infer a cause for the
+unexplained Browser SPD SIGKILL.
+
+Another normal Godot trial, `godot-vulkan-crash-report-awake/`, independently
+terminated with a host SIGSEGV. The opt-in .NET in-process crash report in
+`boot.log` identifies the crashed managed stack beginning with
+`AArch64Native.RunSlice`, `FiberTask.RunSlice`, and `KernelScheduler.Run`.
+The OS report for the same test process identifies a native memory-copy
+fault within the CPU guest write path. This does **not** identify the
+mapping owner or prove either a Vulkan ABI bug or a CPU implementation bug.
+The report is raw external diagnostic data, not a compatibility pass or
+an exploit reproduction. `reanalyze-godot-managed-crash/results.json`
+retains the actual managed crash-report reference.
+
+The last trial used a recorded experimental ordinary display-timeout
+setting and a second wake request after install; the old timeout was already
+very long. The experiment does not establish the cause of the previous
+sleep event, and the timeout mutation was not committed to the runner.
+The default runner retains the original fresh-profile behavior.
