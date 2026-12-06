@@ -4,6 +4,7 @@ using System.Runtime.Versioning;
 using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.VFS;
+using Podish.Core.Graphics;
 
 namespace Podish.Browser;
 
@@ -13,7 +14,7 @@ internal static partial class BrowserAngleWebGpuProbe
     private const uint DrawTriangle = 0xc0185048;
     private const uint DisplayBuffer = 0xc0185049;
     private const uint AbiVersion = 1;
-    private const int Create = 1, RenderTest = 2, Present = 3, Destroy = 4;
+    private const int Create = 1, RenderTest = 2, Present = 3, Destroy = 4, PresentAsync = 5;
 
     internal static void Register(KernelRuntime runtime, bool hardwareDisplay = false) =>
         runtime.Syscalls.RegisterVirtualCharacterDevice("podish-angle-webgpu", sb => new DeviceInode(sb, hardwareDisplay));
@@ -113,14 +114,19 @@ internal static partial class BrowserAngleWebGpuProbe
             return 0;
         }
 
-        if (buffer.Id == 0 || format != 0 || op is not (Present or RenderTest))
+        if (buffer.Id == 0 || format != 0 || op is not (Present or PresentAsync or RenderTest))
             return -(int)Errno.EINVAL;
         // Different Android HWC services use either the graphics UID or group.
         if (task.Process.EUID is not (0 or 1003) && task.Process.EGID != 1003 &&
             !task.Process.SupplementaryGroups.Contains(1003))
             return -(int)Errno.EPERM;
-        if (op == Present && (first != 0 || second != 0))
+        if (op is (Present or PresentAsync) && (first != 0 || second != 0))
             return -(int)Errno.EINVAL;
+        if (op == PresentAsync)
+        {
+            int fence = BrowserGpuCompletion.Submit(task, PresentAsync, 0, 0, 0, buffer.Id);
+            return VirtualGpuSyncFile.WriteFd(task, address, packet, 8, fence);
+        }
         var result = CommandAngleWebGpuDisplay(op, buffer.Id, first, second);
         return result == 0 ? 0 : DisplayError(result);
     }

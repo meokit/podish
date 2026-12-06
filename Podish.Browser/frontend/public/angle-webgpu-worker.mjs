@@ -19,7 +19,7 @@ async function loadAngle() {
 }
 
 self.onmessage = async ({ data: { prepare, canvas, displayOp, id, first, second, glesOp, context, draw, read,
-                                  esMajor, foreground, background, response } }) => {
+                                  esMajor, foreground, background, response, fenceOp, completion } }) => {
     if (prepare) {
         try {
             const angle = await (modulePromise ??= loadAngle());
@@ -36,6 +36,14 @@ self.onmessage = async ({ data: { prepare, canvas, displayOp, id, first, second,
     const state = new Int32Array(response, 0, 1);
     let status = ProbeStatus.Failed;
     try {
+        if (fenceOp) {
+            if (!display || !completion)
+                return;
+            new Int32Array(response, 0, 2)[1] = await display.submitFence(
+                fenceOp, context, draw, read, id, completion);
+            status = ProbeStatus.Complete;
+            return;
+        }
         if (glesOp) {
             if (!display)
                 return;

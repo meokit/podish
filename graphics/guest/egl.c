@@ -101,11 +101,11 @@ struct display {
 // windows do not imply native-buffer image import or no-config contexts.
 static int android_window_supported(const struct display* d) {
     return d->platform == PG_PLATFORM_ANDROID && (d->surface_types & EGL_WINDOW_BIT) &&
-           (d->presentation == 0 || (d->presentation & PG_PRESENT_ANDROID_LINEAR));
+           ((d->presentation & ~PG_PRESENT_ANDROID_FENCE) == 0 || (d->presentation & PG_PRESENT_ANDROID_LINEAR));
 }
 
 static int android_managed_supported(const struct display* d) {
-    return android_window_supported(d) && d->presentation == 0;
+    return android_window_supported(d) && (d->presentation & ~PG_PRESENT_ANDROID_FENCE) == 0;
 }
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -393,7 +393,7 @@ EGLBoolean eglInitialize(EGLDisplay display, EGLint* major, EGLint* minor) {
         d->presentation = 0;
         d->native_visual = PG_ANDROID_RGBA_8888;
         if (pg_gl(PG_INIT, PG_ABI, pg_ptr(&d->renderable), pg_ptr(&d->surface_types), pg_ptr(&d->conformant),
-                  pg_ptr(&d->presentation), pg_ptr(&d->native_visual)) != PG_ABI)
+                  pg_ptr(&d->presentation), pg_ptr(&d->native_visual), PG_ASYNC_FENCE_ABI) != PG_ABI)
             return fail(EGL_NOT_INITIALIZED);
         if (d->conformant < 0)
             d->conformant = d->renderable;
@@ -474,9 +474,14 @@ const char* eglQueryString(EGLDisplay display, EGLint name) {
         return "OpenGL_ES";
     case EGL_EXTENSIONS:
 #if defined(PODISH_ANDROID_WINDOW)
-        if (android_managed_supported(d))
+        if (android_managed_supported(d)) {
+            if (d->presentation & PG_PRESENT_ANDROID_FENCE)
+                return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context "
+                       "EGL_KHR_image_base EGL_ANDROID_image_native_buffer EGL_KHR_fence_sync "
+                       "EGL_ANDROID_native_fence_sync";
             return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_no_config_context "
                    "EGL_KHR_image_base EGL_ANDROID_image_native_buffer EGL_KHR_fence_sync";
+        }
         if (d->platform == PG_PLATFORM_ANDROID && (d->presentation & PG_PRESENT_ANDROID_READER)) {
             if (d->presentation & PG_PRESENT_ANDROID_FENCE)
                 return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_KHR_image_base "
@@ -797,7 +802,8 @@ static EGLSurface make_gbm_surface(struct display* display, void* native) {
 static EGLSurface make_android_surface(struct display* display, void* native) {
     int width, height;
     struct pg_android_window* window = pg_android_window_open(
-        native, &width, &height, display->presentation & PG_PRESENT_ANDROID_LINEAR ? display->native_visual : 0);
+        native, &width, &height, display->presentation & PG_PRESENT_ANDROID_LINEAR ? display->native_visual : 0,
+        (display->presentation & PG_PRESENT_ANDROID_FENCE) != 0);
     if (!window)
         return (fail(EGL_BAD_NATIVE_WINDOW), EGL_NO_SURFACE);
     struct surface* surface = calloc(1, sizeof(*surface));
@@ -1455,7 +1461,7 @@ static int poll_fence(int fd, uint64_t timeout) {
         struct pollfd p = {.fd = fd, .events = POLLIN};
         int ready = poll(&p, 1, ms);
         if (ready > 0)
-            return (p.revents & POLLIN) ? 1 : -1;
+            return (p.revents & (POLLERR | POLLNVAL)) ? -1 : (p.revents & POLLIN) ? 1 : -1;
         if (ready < 0 && errno != EINTR)
             return -1;
         if (timeout != UINT64_MAX && fence_now() - start >= timeout)

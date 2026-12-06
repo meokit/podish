@@ -15,9 +15,11 @@ struct pg_android_window {
     int width;
     int height;
     int linear_format;
+    bool native_fence;
 };
 
-struct pg_android_window* pg_android_window_open(void* native, int* width, int* height, int linear_format) {
+struct pg_android_window* pg_android_window_open(void* native, int* width, int* height, int linear_format,
+                                                 bool native_fence) {
     struct ANativeWindow* window = native;
     if (!window || window->common.magic != ANDROID_NATIVE_WINDOW_MAGIC || !window->common.incRef ||
         !window->common.decRef || !window->dequeueBuffer || !window->queueBuffer || !window->cancelBuffer ||
@@ -41,6 +43,7 @@ struct pg_android_window* pg_android_window_open(void* native, int* width, int* 
     state->width = *width;
     state->height = *height;
     state->linear_format = linear_format;
+    state->native_fence = native_fence;
     return state;
 }
 
@@ -77,7 +80,9 @@ static int wait_acquire(int fd) {
     do {
         ready = poll(&fence, 1, 3000);
     } while (ready < 0 && errno == EINTR);
-    return ready < 0 ? -errno : (ready == 1 && (fence.revents & POLLIN)) ? 0 : -ETIMEDOUT;
+    return ready < 0                                                                             ? -errno
+           : (ready == 1 && !(fence.revents & (POLLERR | POLLNVAL)) && (fence.revents & POLLIN)) ? 0
+                                                                                                 : -ETIMEDOUT;
 }
 
 int pg_android_window_acquire(struct pg_android_window* window, uint32_t surface, int* width, int* height) {
@@ -130,9 +135,10 @@ int pg_android_window_enqueue(struct pg_android_window* window, uint32_t surface
         return result;
     struct ANativeWindowBuffer* buffer = window->acquired;
     window->acquired = NULL;
-    // Native completion returns a sync-file fd owned by queueBuffer. The
-    // Browser ABI instead returns zero after completion and queues -1.
-    return window->handle->queueBuffer(window->handle, buffer, window->linear_format ? result : -1);
+    // Both native and negotiated WebGPU submission return a typed fence.
+    // Older synchronous Browser glue returns zero and queues -1.
+    return window->handle->queueBuffer(window->handle, buffer,
+                                       window->linear_format || window->native_fence ? result : -1);
 }
 
 int pg_android_window_swap_interval(struct pg_android_window* window, int interval) {

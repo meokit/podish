@@ -1,6 +1,7 @@
 // Bionic loader + generated core GLES entry points. Deliberately bypasses
 // EGL platform glue to test the embedded library against BrowserAngleGles.
 #include <GLES3/gl3.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -58,8 +59,9 @@ int main(void) {
     line("generated GLES: library loaded");
     CHECK(call && proc && !proc("glNotAPodishFunction"));
     CHECK(proc("glClearColor") == dlsym(library, "glClearColor"));
-    uint32_t renderable = 0;
-    CHECK(PG(1, 2, (uintptr_t)&renderable) == 2 && (renderable & 0x40));
+    uint32_t renderable = 0, presentation = 0;
+    CHECK(PG(1, 2, (uintptr_t)&renderable, 0, 0, (uintptr_t)&presentation, 0, 1) == 2 && (renderable & 0x40) &&
+          (presentation & 8));
     line("generated GLES: ABI negotiated");
     int context = PG(2, 0, 0, 3, 0);
     CHECK(context > 0);
@@ -163,9 +165,37 @@ int main(void) {
     gl_Clear(GL_COLOR_BUFFER_BIT);
     gl_DrawArrays(GL_TRIANGLES, 0, 3);
     CHECK(gl_GetError() == GL_NO_ERROR);
-    CHECK(PG(21, surface) == 0);
-    uint32_t present[6] = {1, 3, 0, 0, 0, 0};
+    line("generated GLES: submitting queue fence");
+    int fence = PG(24);
+    CHECK(fence >= 0 && PG(25, fence) == 1);
+    line("generated GLES: received queue fence");
+    struct pollfd complete = {.fd = fence, .events = POLLIN};
+    CHECK(poll(&complete, 1, 3000) == 1 && (complete.revents & POLLIN) && !(complete.revents & POLLERR));
+    int other = PG(24);
+    CHECK(other >= 0);
+    uint32_t merge[12] = {0};
+    merge[8] = (uint32_t)other;
+    CHECK(ioctl(fence, 0xc0303e03ul, merge) == 0);
+    close(other);
+    close(fence);
+    complete.fd = (int)merge[9];
+    CHECK(complete.fd >= 0 && PG(25, complete.fd) == 1);
+    CHECK(poll(&complete, 1, 3000) == 1 && (complete.revents & POLLIN) && !(complete.revents & POLLERR));
+    close(complete.fd);
+    line("generated GLES: submitting window fence");
+    fence = PG(21, surface);
+    CHECK(fence >= 0 && PG(25, fence) == 1);
+    complete.fd = fence;
+    CHECK(poll(&complete, 1, 3000) == 1 && (complete.revents & POLLIN) && !(complete.revents & POLLERR));
+    close(fence);
+    line("generated GLES: submitting canvas fence");
+    uint32_t present[6] = {1, 5, 0, 0, 0, 0};
     CHECK(ioctl(fd, 0xc0185049ul, present) == 0);
+    complete.fd = (int)present[2];
+    CHECK(complete.fd >= 0 && PG(25, complete.fd) == 1);
+    CHECK(poll(&complete, 1, 3000) == 1 && (complete.revents & POLLIN) && !(complete.revents & POLLERR));
+    close(complete.fd);
+    line("PASS: WebGPU queue Promise fences for GL, window and canvas retirement");
     gl_DeleteProgram(program);
     gl_DeleteShader(vertex);
     gl_DeleteShader(fragment);

@@ -6,6 +6,7 @@
 
 #define PODISH_EXPORT __attribute__((visibility("default")))
 #define PG_ABI 2u
+#define PG_ASYNC_FENCE_ABI 1u
 #define PG_WORDS 11
 #define PG_PRESENT_LINEAR 1
 #define PG_PRESENT_ANDROID_LINEAR 2

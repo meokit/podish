@@ -1,5 +1,5 @@
 import {attachQueue,} from './sab-ring.mjs';
-import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus} from './angle-webgpu-probe.mjs';
+import {commandAngleGles, commandAngleWebGpuDisplay, drawAngleWebGpuProbe, GlesWords, prepareAngleWebGpuProbe, ProbePixelBytes, ProbeStatus, submitAngleGpuFence, pollAngleGpuFence} from './angle-webgpu-probe.mjs';
 import {
     attachInterruptController,
     IRQ_INPUT_READY,
@@ -273,6 +273,8 @@ async function getBrowserExports() {
             drawDesktop,
             drawAngleWebGpuProbe: drawAngleWebGpuProbeIntoMemory,
             commandAngleWebGpuDisplay,
+            submitAngleGpuFence,
+            pollAngleGpuFence,
             commandAngleGles: (op, context, draw, read, args, payload, length) => {
                 const heap = runtimeInstance.Module.HEAPU8;
                 return commandAngleGles(op, context, draw, read,

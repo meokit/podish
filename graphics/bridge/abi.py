@@ -340,6 +340,7 @@ GLES_STRING_INDEX_ADDRESS = 23
 # EGL adapter commands use the same device opcode space.
 GLES_CREATE_GPU_FENCE = 24
 GLES_VALIDATE_GPU_FENCE = 25
+GLES_ASYNC_FENCE_ABI = 1  # PG_INIT appended capability negotiation word
 GLES_WORDS = 11
 GLES_IOCTL32 = 0xc0305047
 GLES_IOCTL64 = 0xc0605047

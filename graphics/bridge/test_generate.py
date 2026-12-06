@@ -186,11 +186,12 @@ class GeneratedElfTests(unittest.TestCase):
 class GeneratedGlesTests(unittest.TestCase):
     def test_egl_fence_opcodes_do_not_alias_generated_gles(self):
         from abi import (GLES_STRING_ADDRESS, GLES_STRING_INDEX_ADDRESS, GLES_CREATE_GPU_FENCE,
-                         GLES_VALIDATE_GPU_FENCE, GLES_FIRST)
+                         GLES_VALIDATE_GPU_FENCE, GLES_ASYNC_FENCE_ABI, GLES_FIRST)
         ops = [GLES_STRING_ADDRESS, GLES_STRING_INDEX_ADDRESS, GLES_CREATE_GPU_FENCE, GLES_VALIDATE_GPU_FENCE]
         self.assertEqual(len(set(ops)), len(ops))
         self.assertTrue(all(21 < op < GLES_FIRST for op in ops))
         header = (pathlib.Path(__file__).resolve().parents[1] / "guest/transport.h").read_text()
+        self.assertRegex(header, rf"#define PG_ASYNC_FENCE_ABI {GLES_ASYNC_FENCE_ABI}u")
         for name, op in [("PG_CREATE_GPU_FENCE", GLES_CREATE_GPU_FENCE),
                          ("PG_VALIDATE_GPU_FENCE", GLES_VALIDATE_GPU_FENCE)]:
             self.assertRegex(header, rf"\b{name}\s*=\s*{op}\s*,")

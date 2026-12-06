@@ -41,6 +41,15 @@ export async function createGpuDisplay(angle, canvas) {
     let nextId = 1;
     let hasPresented = false;
 
+    function observeCompletion(completion) {
+        device.queue.onSubmittedWorkDone().then(
+            () => Atomics.store(new Int32Array(completion), 0, 1),
+            error => {
+                console.warn('ANGLE WebGPU queue completion failed', error);
+                Atomics.store(new Int32Array(completion), 0, -1);
+            });
+    }
+
     return {
         create(width, height) {
             const limit = device.limits.maxTextureDimension2D;
@@ -77,7 +86,7 @@ export async function createGpuDisplay(angle, canvas) {
                 buffer.surface, buffer.width, buffer.height, foreground, background) === 0;
         },
 
-        async present(id) {
+        async present(id, completion = null) {
             const buffer = buffers.get(id);
             if (!buffer)
                 return false;
@@ -96,12 +105,30 @@ export async function createGpuDisplay(angle, canvas) {
             pass.end();
             device.queue.submit([commands.finish()]);
             // Retire the guest buffer only after the compositor has finished sampling it.
-            await device.queue.onSubmittedWorkDone();
+            if (completion)
+                observeCompletion(completion);
+            else
+                await device.queue.onSubmittedWorkDone();
             if (!hasPresented) {
                 console.info('Android displayed its first WebGPU client target');
                 hasPresented = true;
             }
             return true;
+        },
+
+        async submitFence(op, current, draw, read, id, completion) {
+            if (op === 5)
+                return await this.present(id, completion) ? 0 : -2;
+            if (!current || angle._podish_angle_webgpu_current(
+                current, buffers.get(draw)?.surface ?? 0, buffers.get(read)?.surface ?? 0) !== 0)
+                return -0x3009;
+            await angle._GL_Flush();
+            if (op === 21)
+                angle._podish_angle_webgpu_current(current, 0, 0);
+            else if (op !== 24)
+                return -2;
+            observeCompletion(completion);
+            return 0;
         },
 
         async destroy(id) {

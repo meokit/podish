@@ -128,7 +128,7 @@ static bool wait_acquire(int fd) {
     do {
         rc = poll(&fence, 1, 3000);
     } while (rc < 0 && errno == EINTR);
-    return rc > 0 && (fence.revents & POLLIN);
+    return rc > 0 && (fence.revents & POLLIN) && !(fence.revents & (POLLERR | POLLNVAL));
 }
 
 /* The SHM path detaches the Android buffer's lifetime by making a copy after
@@ -213,7 +213,7 @@ static int prepare(hwc_composer_device_1_t* device, size_t count, hwc_display_co
 
 static int present_webgpu(size_t count, hwc_display_contents_1_t** displays) {
     hwc_display_contents_1_t* primary = count > HWC_DISPLAY_PRIMARY ? displays[HWC_DISPLAY_PRIMARY] : NULL;
-    int result = 0;
+    int result = 0, retire = -1;
     if (primary && primary->numHwLayers) {
         const hwc_layer_1_t* target = &primary->hwLayers[primary->numHwLayers - 1];
         if (target->compositionType != HWC_FRAMEBUFFER_TARGET || !podish_webgpu_is_buffer(target->handle))
@@ -222,21 +222,28 @@ static int present_webgpu(size_t count, hwc_display_contents_1_t** displays) {
             result = -ETIMEDOUT;
         else {
             struct podish_webgpu_buffer_request request = {.abi = PODISH_WEBGPU_BUFFER_ABI,
-                                                           .op = PODISH_WEBGPU_BUFFER_PRESENT};
+                                                           .op = PODISH_WEBGPU_BUFFER_PRESENT_ASYNC};
             const int fd = target->handle->data[PODISH_WEBGPU_BUFFER_FD];
-            if (ioctl(fd, PODISH_WEBGPU_BUFFER_IOCTL, &request) < 0)
+            if (ioctl(fd, PODISH_WEBGPU_BUFFER_IOCTL, &request) == 0)
+                retire = (int)request.buffer;
+            else if (errno == EINVAL || errno == ENOTTY) {
+                // Older WebGPU hosts finish synchronously.
+                request.op = PODISH_WEBGPU_BUFFER_PRESENT;
+                if (ioctl(fd, PODISH_WEBGPU_BUFFER_IOCTL, &request) < 0)
+                    result = -errno;
+            } else
                 result = -errno;
-            else if (++frame_count == 1 || frame_count % 120 == 0)
+            if (!result && (++frame_count == 1 || frame_count % 120 == 0))
                 __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "Presented Android frame %u via WebGPU", frame_count);
         }
     }
 
-    // Present waits for host queue completion, so Android may reuse the target now.
+    // The new WebGPU path returns the actual canvas sampling completion.
     for (size_t i = 0; i < count; ++i) {
         hwc_display_contents_1_t* display = displays[i];
         if (!display)
             continue;
-        display->retireFenceFd = -1;
+        display->retireFenceFd = display == primary ? retire : -1;
         for (size_t j = 0; j < display->numHwLayers; ++j) {
             hwc_layer_1_t* layer = &display->hwLayers[j];
             if (layer->acquireFenceFd >= 0)

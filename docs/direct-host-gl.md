@@ -905,9 +905,9 @@ required for its normal GL error semantics.
   There is no CPU pixel relay or extra renderer context.
 - Native `EGL_KHR_fence_sync` and `EGL_ANDROID_native_fence_sync`
   are exposed only with the actual native finish/writer capability.
-  Creating a fence may synchronously finish the current GPU queue
-  (including FBO publication and consumer retirement); it then returns
-  a real, signaled virtual sync-file. Imported native fence FDs are
+  Slice 8 originally synchronized the current GPU queue before returning
+  a signaled virtual sync-file. Slice 9 adds genuine asynchronous queue
+  fences while retaining a capability-based synchronous fallback. Imported native fence FDs are
   validated as typed virtual sync-files and owned by the sync object;
   client waits poll a duplicate outside the EGL lock, and a duplicate
   exported FD survives EGL sync destruction. No API grants signal
@@ -919,9 +919,8 @@ The first writable profile is **full-overwrite RGBA8888, ordinary
 2D level-zero FBO color output, one dirty image at a time per context**.
 Arbitrary mutable EGLImage uploads, multisampled native buffers,
 renderbuffer import, protected content, and general bidirectional
-read/write storage semantics remain unvalidated. Native fence creation
-is deliberately synchronous for this first pass, not an asynchronous
-GPU timeline performance claim.
+read/write storage semantics remain unvalidated. The original Slice 8 fence creation was deliberately synchronous;
+see Slice 9 for asynchronous submission and actual completion.
 
 ### Reproduce the stock SurfaceFlinger acceptance
 
@@ -976,3 +975,118 @@ tests (11/11), targeted managed graphics tests (37/37), real Bionic
 split WebGPU EGL wire fixture, and built Wasm/Chrome actual GLES3 probe
 also passed; the latter showed the correct 540x320 red center and
 blue-gray corner, without host Vulkan.
+
+## Slice 9: cross-platform asynchronous GPU submission
+
+The native Android reader and writer no longer require
+`PODISH_HOST_GL_ANDROID_READER` or `PODISH_HOST_GL_ANDROID_WRITER`;
+both are selected automatically from the negotiated shared-presentation
+profile and actual driver capabilities. Tests explicitly unset the
+historical flags. No EGL feature is advertised when its required native
+entry points or format capabilities are absent.
+
+**One completion contract, actual backend queues.** On successful GPU
+submission a `GpuSubmissionCompletion` owns a virtual sync-file and
+optionally a shared backing write epoch. The active epoch advertises a
+unique pending ticket tied to that fence. Wayland snapshots that ticket
+before waiting; it rejects unrelated acquire dependencies, canceled
+tickets and later publications, and cannot take a reader lease until
+the actual GPU copy has completed. Completion publishes first and only
+then signals. A failed fence reports an error, not success; uncertain
+retirement keeps the backing import and epoch quarantined. Synchronous
+Vulkan users of the shared API retain their previous behavior.
+
+- **ANGLE Metal:** flush the existing renderer into its original Metal
+  queue, submit the real compute copy or a command-buffer fence, and
+  retain the actual native Metal command buffer. The managed completion
+  worker waits for that command buffer without holding the display
+  lock; the producer can return its unsignaled sync-file.
+- **Host Zink:** record the real copy and barriers in Zink's existing
+  batch; retain its native Gallium fence and wait on the actual Vulkan
+  timeline via the driver, with no new GL/Vulkan context. Native
+  framebuffer flip/format conversion still uses the cached optimal
+  texture per existing context/extent.
+- **ANGLE WebGPU:** flush ANGLE to its existing WebGPU queue, or submit
+  canvas sampling on the same device. The nested graphic worker
+  registers `GPUQueue.onSubmittedWorkDone()` and returns after
+  submission, updating an independent shared completion word when
+  that Promise resolves. The emulator scheduler observes it using a
+  bounded timer (not an Atomics wait for GPU completion), then signals
+  the same typed virtual fence. Native-style EGL fence and window
+  acquire-FD support is negotiated by the updated common EGL adapter.
+  The WebGPU HWC ioctl returns the real canvas-consumer retire FD.
+  Old WebGPU adapters retain their synchronous ABI. Browser textures
+  remain opaque WebGPU resources; they do not pretend to be host-mapped
+  PGR1 pages. No host Vulkan is required.
+
+Window swaps and writable FBO `glFlush`/EGL fence publication use the
+new asynchronous native entry points when available. Ordinary EGL
+queue fences cover earlier context submissions and pending backing
+publications; sync-file merge retains their error/dependency semantics.
+`glFinish` still waits for actual completion as required. The current
+native implementation uses a managed retirement worker per submitted
+native fence; it is not yet a bounded callback-based retirement pump.
+The conservatively synchronous native external-image reader batches
+(ANGLE alias reads and Zink refresh copies) remain a separate batching
+optimization; same-buffer reuse and explicit synchronous GL calls can
+still impose backpressure. No claim is made that every GL call or
+driver stage is nonblocking.
+
+The WebGPU smoke also uncovered a general browser syscall continuation
+issue: blocking on `poll` saw the signaled fence on the kernel scheduler
+but the final CLR continuation of the pending syscall was deferred to
+the same worker's event loop. The browser-only observer now captures
+the kernel synchronization context; native syscall completion continues
+using the original observer path. Fence merge propagation itself is
+independent of the CLR threadpool.
+
+### Actual verification
+
+- Bionic writer fixture, both native backends: four observed unsignaled
+  ordinary/FBO fences, correct wait and independent dup ownership,
+  `glFlush` followed by a queue fence, three actual GPU publications,
+  shared consumer retirement wait and exact RGB mapper diagnostics.
+- Bionic Android window, both native backends: eight actual unsignaled
+  acquire FDs handed to Wayland, eight matching GPU compositions and
+  exact external EGLImage samples. No shared-memory relay and all
+  native imports retired.
+- Stock Android 13 actual SurfaceFlinger and stock HWC, both native
+  backends: the Slice 8 visible SurfaceControl scenario passes with no
+  experimental reader/writer flags, real asynchronous submissions and
+  final blue/green host window screenshot.
+- i386 direct Wayland and stock Weston: eight frames/resize, actual
+  epoch wait/cancel and reacquisition, actual three-slot Weston
+  rendering (ANGLE 1154 / Zink 1172 transfers in the short run).
+  Previous synchronous smoke was 1175 / 1185; this short, serial
+  application is not a controlled performance benchmark, and no
+  throughput improvement is claimed.
+- Stock Vulkan loader, real PGR1 gralloc color draw, synchronization2,
+  late-commit ordering, cancel and actual Wayland retirement passed
+  (`/tmp/host-gl-async-vulkan-regression.log`).
+- Actual Wasm/Chrome: generated AArch64 GLES3 fixture exercises queue
+  fence creation/merge, guest poll, window producer fence, asynchronous
+  canvas retire fence; the screenshot is 540x320 with red center and
+  (32,64,128) corner. A second **dynamic Bionic split EGL** fixture
+  uses actual gralloc fd allocation, native-window hooks, stock NDK
+  EGL entry points and `eglCreateSyncKHR` / native fence FD dup. Four
+  GPU-only swaps reuse two slots with real canvas-retirement FDs,
+  and the 540x320 screenshot has red center and blue corner. This is
+  not a full Browser Android service graph/SF desktop acceptance.
+
+Reproduce the second Browser fixture with a fresh output directory:
+
+```sh
+graphics/build-android-generated-glue.sh "$ndk" "$mesa" "$browser_glue" libGLES_podish_webgpu.so
+tests/android/build-webgpu-window-fixture.sh "$cli" "$android_root" "$ndk" "$mesa" "$browser_glue" "$scratch"
+cp -R "$scratch/.fiberpod/oci/images/arm64@localhost_generated-gles-window_dev" "$wwwroot/generated-gles-window"
+GLES_PROBE_IMAGE=/generated-gles-window/image.json \
+GLES_PROBE_EXPECTED='PASS: Android GLES3 EGL window submitted 4 asynchronous GPU-only frames' \
+  node tests/android/run-generated-gles-browser.mjs "$wwwroot" /tmp/webgpu-window.png
+```
+
+Use the normal Wasm/ANGLE WebGPU publish instructions and the actual
+stock Bionic runtime fixture from Slice 8. Diagnostic logs:
+`/tmp/host-gl-{angle,zink}-async-{final,window}.out`,
+`/tmp/host-gl-sf-{angle,zink}-async-final-dir`,
+`/tmp/host-gl-async-browser-{final,window}-run.log`, and
+`/tmp/host-gl-async-browser-{final,window}.png`.

@@ -1,12 +1,16 @@
 /* API 33 Bionic smoke using the Android producer hooks and real Podish ioctls. */
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 #include <errno.h>
 #include <hardware/gralloc.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <system/window.h>
+#include <unistd.h>
 
 #include "podish_webgpu_buffer.h"
 
@@ -17,6 +21,12 @@ static struct ANativeWindowBuffer buffers[2];
 static unsigned next_buffer;
 static unsigned submitted;
 static struct ANativeWindowBuffer* acquired;
+static int retire[2] = {-1, -1};
+
+static bool wait_fence(int fd) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    return fd >= 0 && poll(&p, 1, 3000) == 1 && (p.revents & POLLIN) && !(p.revents & (POLLERR | POLLNVAL));
+}
 
 static void noop_ref(struct android_native_base_t* object) {
     (void)object;
@@ -47,9 +57,11 @@ static int dequeue(struct ANativeWindow* window, struct ANativeWindowBuffer** bu
     (void)window;
     if (acquired)
         return -EBUSY;
-    acquired = &buffers[next_buffer++ % 2];
+    unsigned slot = next_buffer++ % 2;
+    acquired = &buffers[slot];
     *buffer = acquired;
-    *fence = -1;
+    *fence = retire[slot];
+    retire[slot] = -1;
     return 0;
 }
 
@@ -62,14 +74,22 @@ static int cancel(struct ANativeWindow* window, struct ANativeWindowBuffer* buff
 }
 
 static int queue(struct ANativeWindow* window, struct ANativeWindowBuffer* buffer, int fence) {
-    int result = cancel(window, buffer, fence);
+    if (fence < 0 || !wait_fence(fence))
+        return -EIO;
+    close(fence);
+    int result = cancel(window, buffer, -1);
     if (result < 0)
         return result;
-    struct podish_webgpu_buffer_request request = {.abi = PODISH_WEBGPU_BUFFER_ABI, .op = PODISH_WEBGPU_BUFFER_PRESENT};
+    unsigned slot = (unsigned)(buffer - buffers);
+    struct podish_webgpu_buffer_request request = {.abi = PODISH_WEBGPU_BUFFER_ABI,
+                                                   .op = PODISH_WEBGPU_BUFFER_PRESENT_ASYNC};
     if (ioctl(buffer->handle->data[PODISH_WEBGPU_BUFFER_FD], PODISH_WEBGPU_BUFFER_IOCTL, &request) < 0) {
         perror("Present buffer");
         return -errno;
     }
+    retire[slot] = (int)request.buffer;
+    if (retire[slot] < 0)
+        return -EIO;
     ++submitted;
     return 0;
 }
@@ -136,6 +156,17 @@ int main(void) {
         return 1;
     }
 
+    const char* extensions = eglQueryString(display, EGL_EXTENSIONS);
+    PFNEGLCREATESYNCKHRPROC create_sync = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+    PFNEGLDESTROYSYNCKHRPROC destroy_sync = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_sync =
+        (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+    if (!extensions || !strstr(extensions, "EGL_ANDROID_native_fence_sync") || !create_sync || !destroy_sync ||
+        !dup_sync) {
+        fputs("FAIL: negotiated native fence EGL extension missing\n", stderr);
+        return 1;
+    }
+
     const GLuint vertex = shader(
         GL_VERTEX_SHADER, "#version 300 es\nvoid main(){vec2 p[3]=vec2[3](vec2(-1.,-1.),vec2(1.,-1.),vec2(0.,1.));"
                           "gl_Position=vec4(p[gl_VertexID],0.,1.);}");
@@ -154,11 +185,18 @@ int main(void) {
         return 1;
     glUseProgram(program);
 
-    for (unsigned frame = 0; frame < 2; ++frame) {
+    for (unsigned frame = 0; frame < 4; ++frame) {
         glViewport(0, 0, Width, Height);
         glClearColor(0.f, frame == 0 ? 1.f : 0.f, 1.f, 1.f);
         glClear(GL_COLOR_BUFFER_BIT);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        EGLSyncKHR sync = create_sync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+        int queue_fence = sync ? dup_sync(display, sync) : -1;
+        if (queue_fence < 0 || !destroy_sync(display, sync) || !wait_fence(queue_fence)) {
+            fputs("FAIL: actual EGL native fence\n", stderr);
+            return 1;
+        }
+        close(queue_fence);
         const GLenum error = glGetError();
         if (error != GL_NO_ERROR || !eglSwapBuffers(display, surface)) {
             fprintf(stderr, "Draw/swap failed: GL 0x%x EGL 0x%x\n", error, eglGetError());
@@ -169,9 +207,15 @@ int main(void) {
     if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) ||
         !eglDestroySurface(display, surface) || !eglDestroyContext(display, context) || !eglTerminate(display))
         return 1;
-    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < 2; ++i) {
+        if (retire[i] >= 0) {
+            if (!wait_fence(retire[i]))
+                return 1;
+            close(retire[i]);
+        }
         gralloc->free(gralloc, buffers[i].handle);
+    }
     gralloc_close(gralloc);
-    printf("Android GLES3 EGL window submitted %u GPU-only frames\n", submitted);
-    return submitted == 2 ? 0 : 1;
+    printf("PASS: Android GLES3 EGL window submitted %u asynchronous GPU-only frames\n", submitted);
+    return submitted == 4 ? 0 : 1;
 }

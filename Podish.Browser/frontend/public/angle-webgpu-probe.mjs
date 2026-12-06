@@ -5,6 +5,8 @@ export const GlesWords = 11;
 export const GlesPayloadOffset = (2 + GlesWords) * Int32Array.BYTES_PER_ELEMENT;
 
 let worker;
+let nextCompletion = 1;
+const completions = new Map();
 
 export async function prepareAngleWebGpuProbe(canvas = null) {
     if (worker)
@@ -71,6 +73,38 @@ export function commandAngleGles(op, context, draw, read, args, payload) {
         return -5; // EIO
     payload.set(staged);
     return new Int32Array(response, 0, 2)[1];
+}
+
+// Wait only for ANGLE to submit the commands. Actual GPU completion is
+// a separate shared status word updated by the nested worker's Promise.
+// The managed scheduler observes it without an Atomics.wait for GPU work.
+export function submitAngleGpuFence(op, context, draw, read, id) {
+    const now = performance.now();
+    for (const [id, entry] of completions)
+        if (entry.deadline + 10000 < now)
+            completions.delete(id); // disposed sessions cannot leave unbounded tokens
+    if (!worker || completions.size >= 256 || nextCompletion >= 0x7fffffff)
+        return -1;
+    const token = nextCompletion++;
+    const response = new SharedArrayBuffer(8);
+    const completion = new SharedArrayBuffer(4);
+    worker.postMessage({ fenceOp: op, context, draw, read, id, response, completion });
+    if (waitForAngleReply(response) !== ProbeStatus.Complete || new Int32Array(response)[1] !== 0)
+        return -1;
+    completions.set(token, { status: new Int32Array(completion), deadline: performance.now() + 10000 });
+    return token;
+}
+
+export function pollAngleGpuFence(token) {
+    const entry = completions.get(token);
+    if (!entry)
+        return -1;
+    const status = Atomics.load(entry.status, 0);
+    if (status !== 0 || !worker || performance.now() >= entry.deadline) {
+        completions.delete(token);
+        return status === 1 ? 1 : -1;
+    }
+    return 0;
 }
 
 export function drawAngleWebGpuProbe(esMajor, foreground, background, output) {

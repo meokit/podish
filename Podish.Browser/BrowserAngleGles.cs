@@ -5,6 +5,7 @@ using System.Runtime.Versioning;
 using Fiberish.Core;
 using Fiberish.Native;
 using Fiberish.VFS;
+using Podish.Core.Graphics;
 
 namespace Podish.Browser;
 
@@ -52,8 +53,14 @@ internal static partial class BrowserAngleGles
             Span<ulong> wire = stackalloc ulong[12];
             if (address == 0 || !task.CPU.CopyFromUser(address, MemoryMarshal.AsBytes(wire)))
                 return -(int)Errno.EFAULT;
-            wire[1] = unchecked((ulong)(long)session.Dispatch(task, (int)wire[0], wire[1..]));
-            return task.CPU.CopyToUser(address + 8, MemoryMarshal.AsBytes(wire.Slice(1, 1))) ? 0 : -(int)Errno.EFAULT;
+            int op = (int)wire[0];
+            bool returnsFence = session.ReturnsFence(op, (int)wire[1]);
+            int result = session.Dispatch(task, op, wire[1..]);
+            wire[1] = unchecked((ulong)(long)result);
+            if (task.CPU.CopyToUser(address + 8, MemoryMarshal.AsBytes(wire.Slice(1, 1)))) return 0;
+            if (result >= 0 && returnsFence)
+                task.Process.Syscalls.TryFreeFD(result, task);
+            return -(int)Errno.EFAULT;
         }
     }
 
@@ -84,6 +91,10 @@ internal static partial class BrowserAngleGles
         private readonly Dictionary<int, ImportedImage> _images = [];
         private readonly Podish.Core.Graphics.GuestGraphicsStringCache _generatedStrings = new();
         private Process? _owner;
+        private bool _asyncFences;
+        internal bool ReturnsFence(int op, int surface) =>
+            _asyncFences && (op == GeneratedGlesAbi.CreateGpuFence ||
+                op == 21 && _surfaces.GetValueOrDefault(surface)?.IsWindow == true);
         private readonly Dictionary<FiberTask, Current> _bindings = [];
 
         internal int Dispatch(FiberTask task, int op, ReadOnlySpan<ulong> a)
@@ -102,8 +113,15 @@ internal static partial class BrowserAngleGles
                     return GeneratedString(task, op, binding, a, args);
                 case 1:
                     Span<int> renderable = [0x0044]; // EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT
-                    return first == 2 && task.CPU.CopyToUser(a[1], MemoryMarshal.AsBytes(renderable))
-                        ? 2 : -(int)Errno.EINVAL;
+                    if (first != 2 || !task.CPU.CopyToUser(a[1], MemoryMarshal.AsBytes(renderable)))
+                        return -(int)Errno.EINVAL;
+                    if (a[6] == GeneratedGlesAbi.AsyncFenceAbi && a[4] != 0)
+                    {
+                        Span<int> caps = [8]; // PG_PRESENT_ANDROID_FENCE, managed buffer profile
+                        if (!task.CPU.CopyToUser(a[4], MemoryMarshal.AsBytes(caps))) return -(int)Errno.EFAULT;
+                        _asyncFences = true;
+                    }
+                    return 2;
                 case 2:
                     if (first != 0 && !_contexts.TryGetValue(first, out _))
                         return -0x3006;
@@ -153,7 +171,13 @@ internal static partial class BrowserAngleGles
                 case 21:
                     if (first != binding.Draw)
                         return -0x300d;
+                    if (op == 21 && _asyncFences && _surfaces.GetValueOrDefault(first)?.IsWindow == true)
+                        return SubmitFence(task, 21, binding);
                     return Call(21, binding, args);
+                case GeneratedGlesAbi.CreateGpuFence when _asyncFences:
+                    return SubmitFence(task, 24, binding);
+                case GeneratedGlesAbi.ValidateGpuFence when _asyncFences:
+                    return a[0] <= uint.MaxValue && VirtualGpuSyncFile.IsFenceFd(task, first) ? 1 : -0x300c;
                 case 19:
                     var file = task.Process.Syscalls.GetFD(second, task);
                     buffer = BrowserAngleWebGpuProbe.GetBufferId(file);
@@ -489,6 +513,14 @@ internal static partial class BrowserAngleGles
                 }
             }
             return result.ToArray();
+        }
+
+        private int SubmitFence(FiberTask task, int op, Current current)
+        {
+            int fd = BrowserGpuCompletion.Submit(task, op, _contexts.GetValueOrDefault(current.Context).Handle,
+                _surfaces.GetValueOrDefault(current.Draw)?.BufferId ?? 0,
+                _surfaces.GetValueOrDefault(current.Read)?.BufferId ?? 0);
+            return fd >= 0 ? fd : -0x3002;
         }
 
         private unsafe int Call(int op, Current current, Span<uint> args, Span<byte> payload = default)

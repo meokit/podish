@@ -22,6 +22,7 @@ enum podish_webgpu_buffer_field {
 enum podish_webgpu_buffer_command {
     PODISH_WEBGPU_BUFFER_ALLOCATE = 1,
     PODISH_WEBGPU_BUFFER_PRESENT = 3,
+    PODISH_WEBGPU_BUFFER_PRESENT_ASYNC = 5, // returns a retire sync-file fd in buffer
 };
 
 struct podish_webgpu_buffer_request {
