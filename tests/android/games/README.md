@@ -71,10 +71,10 @@ python3 "$games/run.py" --game shattered --backend native-angle \
 ```
 
 Native framework boot deadline 240 seconds by default. Once actual
-`BOOT_READY` is observed, the app admission gate gets a bounded 300-second
+`BOOT_READY` is observed, the app admission gate gets a bounded 420-second
 budget. The per-run shell checks exact PackageManager and ActivityManager
-service responses and RUNNING_UNLOCKED, runs real `pm install` and
-`am start -W`, then repeatedly collects ActivityManager, WindowManager and
+service responses and RUNNING_UNLOCKED, runs real `pm install` (90s guest timeout) and
+`am start -W` (180s guest timeout, adjusted once after observed 117s Browser launch), then repeatedly collects ActivityManager, WindowManager and
 SurfaceFlinger layer evidence. It does not interpret an ActivityRecord,
 `Status: ok` or an Android first frame as a game-rendered frame. The
 scripts terminate only the processes/sessions they own. `--timeout`
@@ -105,7 +105,7 @@ and uses the legacy `?android=/game-image/image.json&rawwasm=1&angleWebGpu=1`
 hardware path. It omits Playwright's default `--use-angle` (which selected
 `--use-gl=disabled` on this host and made the WebGPU adapter unavailable).
 It does not force a software fallback. Browser boot deadline is 1200
-seconds; once boot is ready, another 300 seconds for admission. If no
+seconds; once boot is ready, another 420 seconds for admission. If no
 guest kmsg appears within 180 seconds, the build's observability is
 inadequate and the trial is stopped as `OBSERVABILITY_BLOCKED`, not
 classified as a guest boot failure.
@@ -156,8 +156,8 @@ Raw output and large binaries stay outside git.
 | APK_PREFLIGHT_PASS | Provenance/metadata verified; no app launch attempted. |
 | BLOCKED_AT_BOOT | Framework admission evidence missing after bounded trial. |
 | BLOCKED_AT_INSTALL | Boot gate passed, no actual successful package install. |
-| BLOCKED_AT_LAUNCH | Install succeeded, no ordered am-start and resumed/focused game Activity evidence. |
-| ADMISSION_ONLY | Focus and resume evidence; game visibility, renderer, gameplay and stability are **not** proven. |
+| BLOCKED_AT_LAUNCH | Install succeeded, no ordered am-start and same-snapshot resumed/focused/drawn visible game Activity evidence. |
+| ADMISSION_ONLY | Focus, resume and reported-drawn visible Activity evidence; actual game pixels, renderer, gameplay and stability are **not** proven. |
 | CAPTURES_PENDING_QA | Admission evidence plus a mechanically valid PNG, awaiting separate review. |
 | OBSERVABILITY_BLOCKED / RUNNER_ERROR | Evidence transport or host runner failure. |
 | NOT_RUN / NOT_SUPPORTED | Not attempted / impossible backend, not a game failure. |

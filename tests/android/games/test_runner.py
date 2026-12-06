@@ -7,7 +7,13 @@ PKG = CATALOG["games"][0]["package"]
 READY = "GAME_ADMISSION BOOT_READY\n"
 INSTALL = READY + "Success\nGAME_ADMISSION INSTALL_RC=0\n"
 START = INSTALL + "Status: ok\nGAME_ADMISSION START_RC=0\n"
-ACTIVITY = START + f"topResumedActivity=ActivityRecord{{foo {PKG}/.Main}}\nmCurrentFocus=Window{{bar {PKG}/.Main}}\n"
+ACTIVITY = START + f"""GAME_ADMISSION ACTIVITY_EVIDENCE_BEGIN
+* Hist #0: ActivityRecord{{{PKG}/.Main}}
+mVisibleRequested=true mVisible=true reportedDrawn=true
+topResumedActivity=ActivityRecord{{foo {PKG}/.Main}}
+mCurrentFocus=Window{{bar {PKG}/.Main}}
+GAME_ADMISSION ACTIVITY_EVIDENCE_END
+"""
 
 class AdmissionParser(unittest.TestCase):
     def test_boot(self):
@@ -21,6 +27,11 @@ class AdmissionParser(unittest.TestCase):
         self.assertEqual(classify(START+f"topResumedActivity={PKG}/.Main",PKG),"BLOCKED_AT_LAUNCH")
     def test_never_promotes_admission_to_pass(self):
         self.assertEqual(classify(ACTIVITY,PKG),"ADMISSION_ONLY")
+    def test_visible_activity_gate(self):
+        self.assertEqual(classify(ACTIVITY.replace("mVisible=true","mVisible=false"),PKG),"BLOCKED_AT_LAUNCH")
+        self.assertEqual(classify(ACTIVITY.replace("reportedDrawn=true","reportedDrawn=false"),PKG),"BLOCKED_AT_LAUNCH")
+        self.assertEqual(classify(ACTIVITY.replace(f"* Hist #0: ActivityRecord{{{PKG}/.Main}}","* Hist #0: ActivityRecord{other/.Main}"),PKG),"BLOCKED_AT_LAUNCH")
+        self.assertEqual(classify(ACTIVITY.replace("mCurrentFocus=", "GAME_ADMISSION ACTIVITY_EVIDENCE_END\nGAME_ADMISSION ACTIVITY_EVIDENCE_BEGIN\nmCurrentFocus="),PKG),"BLOCKED_AT_LAUNCH")
     def test_service_exact_match(self):
         script=guest_script(CATALOG["games"][0],"native-angle")
         self.assertIn("grep -qx 'Service package: found'",script)

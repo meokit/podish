@@ -17,6 +17,17 @@ def main():
     for name in ("build-tools","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","timeout","window-finder","zink-library","zink-driver"):
         parser.add_argument("--"+name)
     args=parser.parse_args()
+    backend=CATALOG["backends"][args.backend]
+    if backend["adapter"]=="native":
+        required=["fixture","cli","dotnet","compositor","build_tools"]
+        required+=["angle_dir"] if args.backend=="native-angle" else ["zink_library","zink_driver"]
+    elif backend["adapter"]=="browser":
+        required=["wwwroot","base_image","chrome","build_tools"]
+    else:
+        required=[]
+    missing=[opt.replace("_","-") for opt in required if not getattr(args,opt)]
+    if missing:
+        parser.error("Missing backend arguments: "+", ".join("--"+opt for opt in missing))
     out=args.out.resolve()
     if out.is_relative_to(REPO):
         parser.error("--out must be outside repository")

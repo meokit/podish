@@ -76,12 +76,30 @@ def classify(log, package):
     start=find("GAME_ADMISSION START_RC=0",install+1)
     if start is None or "Status: ok" not in lines[install+1:start]:
         return "BLOCKED_AT_LAUNCH"
-    activity=lines[start+1:]
-    if not any(package + "/" in line and re.search(r"topResumedActivity|mResumedActivity", line) for line in activity):
-        return "BLOCKED_AT_LAUNCH"
-    if not any(package + "/" in line and "mCurrentFocus" in line for line in activity):
-        return "BLOCKED_AT_LAUNCH"
-    return "ADMISSION_ONLY"
+    # The three observations must belong to a single completed snapshot.
+    # A task marked visible=true does not prove its Activity drew a buffer.
+    snapshot=None
+    for line in lines[start+1:]:
+        if line=="GAME_ADMISSION ACTIVITY_EVIDENCE_BEGIN":
+            snapshot=[]
+        elif line=="GAME_ADMISSION ACTIVITY_EVIDENCE_END" and snapshot is not None:
+            resumed=any(package + "/" in x and re.search(r"topResumedActivity|mResumedActivity",x) for x in snapshot)
+            focus=any(package + "/" in x and "mCurrentFocus" in x for x in snapshot)
+            visible=False
+            app_record=False
+            for x in snapshot:
+                if "ActivityRecord{" in x:
+                    app_record=package + "/" in x
+                elif x.startswith("* Task"):
+                    app_record=False
+                elif app_record and re.search(r"\bmVisible=true\b",x) and re.search(r"\breportedDrawn=true\b",x):
+                    visible=True
+            if resumed and focus and visible:
+                return "ADMISSION_ONLY"
+            snapshot=None
+        elif snapshot is not None:
+            snapshot.append(line)
+    return "BLOCKED_AT_LAUNCH"
 
 def valid_png(img):
     with img.open("rb") as stream:
@@ -114,11 +132,11 @@ def capture_manifest(out, game, backend, images, status):
                          "capture_source":"host_window" if img.name=="native-window.png" else
                             "browser_canvas" if backend=="browser-angle" else "guest_screencap",
                          "expected_framebuffer":{"width":540,"height":320},
-                         "input_step":None, "scene_id": "boot" if "boot" in img.name else "admission", "status": "needs_review",
+                         "input_step":None, "scene_id": "boot" if img.name=="boot-frame.png" else "admission_attempt", "status": "needs_review",
                          "expected_checks": ["Identify whether this is actual game UI, not Android boot or another activity"]})
     write_json(out/"qa.json", {"game":game["id"],"backend":backend,"captures":captures,
                                "status":"needs_review" if captures else "not_captured","failed_captures":failures,
-                               "reason":status, "scenario_id":game["scene"]["id"],"scenario_executed":False})
+                               "reason":status, "scenario_id":(game.get("scene") or {}).get("id"),"scenario_executed":False})
 
 def native_window_capture(pid, out, finder):
     # Reuse the real SurfaceFlinger/HWC smoke test helper and target only
@@ -158,7 +176,7 @@ def native(args, game, out, cfg):
                    PODISH_HOST_ZINK_KOSMICKRISP_LIBRARY=str(args.zink_driver))
     env["PATH"] = str(args.dotnet.parent)+os.pathsep+env["PATH"]
     cmd = [str(args.dotnet), *command(args.cli, trial, volumes, args.compositor)]
-    cfg.update(command=cmd, cwd=str(state), guest_script_sha256=digest(trial/"output/home-probe.sh"),
+    cfg.update(command=cmd, cwd=str(state), source_fixture=str(args.fixture), guest_script_sha256=digest(trial/"output/home-probe.sh"),
                cli_sha256=digest(args.cli), compositor_sha256=digest(args.compositor),
                native_config={"width":540,"height":320,"dpi":120,"fps":60,"vcpu":1,
                               "memory_quota":"unset","jit_mode":"exact","block_cache_size":"native default"},
@@ -182,10 +200,10 @@ def native(args, game, out, cfg):
                         milestones[line]=round(time.monotonic()-started,3)
                 if phase == "boot" and "GAME_ADMISSION BOOT_READY" in observed:
                     phase = "app"
-                    deadline = time.monotonic()+300
+                    deadline = time.monotonic()+420
                 if "GAME_ADMISSION DONE" in observed:
                     break
-                if re.search(r"GAME_ADMISSION (INSTALL|START)_RC=[1-9]", observed):
+                if re.search(r"GAME_ADMISSION INSTALL_RC=[1-9]", observed):
                     break
                 ps = subprocess.run(["ps","-p",str(p.pid),"-o","pid=,pcpu=,rss="],capture_output=True,text=True)
                 fields = ps.stdout.split()
@@ -229,7 +247,8 @@ def main():
     args.out.mkdir(parents=True,exist_ok=False)
     cfg={"game":game,"backend":args.backend,"defaults":CATALOG["defaults"],"timeout_override":args.timeout,
          "git":subprocess.check_output(["git","rev-parse","HEAD"],cwd=REPO,text=True).strip(),
-         "host":platform.platform(),"host_cpu_count":os.cpu_count(),"trial":"admission_only"}
+         "host":platform.platform(),"host_cpu_count":os.cpu_count(),"trial":"admission_only",
+         "runner_sha256":{p.name:digest(p) for p in sorted(HERE.iterdir()) if p.suffix in (".py",".sh",".json")}}
     status="NOT_RUN"
     error=None
     images=[]
@@ -237,7 +256,7 @@ def main():
         if backend.get("status")=="NOT_SUPPORTED":
             status="NOT_SUPPORTED"
         elif not backend["adapter"] or not game.get("sha256"):
-            error="Adapter or pinned official source not prepared"
+            error=game.get("status","Adapter or pinned official source not prepared")
         else:
             if not args.apk or not args.build_tools:
                 raise ValueError("--apk and --build-tools required")
@@ -260,7 +279,7 @@ def main():
                 if status.startswith("BLOCKED_"):
                     error={"BLOCKED_AT_BOOT":"No observed framework boot ready marker before deadline/exit",
                            "BLOCKED_AT_INSTALL":"No ordered pm install Success and zero return code",
-                           "BLOCKED_AT_LAUNCH":"No ordered am start ok and resumed/focused game activity evidence"}[status]
+                           "BLOCKED_AT_LAUNCH":"No ordered am start ok and same-snapshot resumed/focused/visible game activity evidence"}[status]
     except KeyboardInterrupt:
         status="INTERRUPTED"
         error="Interrupted by operator"
@@ -272,8 +291,18 @@ def main():
         # A partial capture may still be useful if the run throws after it.
         images=list(dict.fromkeys(images+list(args.out.glob("*.png"))))
         capture_manifest(args.out,game,args.backend,images,status)
+        resolved=status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL","BLOCKED_AT_LAUNCH","ADMISSION_ONLY","CAPTURES_PENDING_QA")
+        gate_result={
+            "framework_ready":None if not resolved else status!="BLOCKED_AT_BOOT",
+            "package_installed":None if not resolved or status=="BLOCKED_AT_BOOT" else status!="BLOCKED_AT_INSTALL",
+            "focused_resumed_drawn_activity":None if not resolved or status in ("BLOCKED_AT_BOOT","BLOCKED_AT_INSTALL") else status in ("ADMISSION_ONLY","CAPTURES_PENDING_QA"),
+            "visual_game_frame":"NEEDS_REVIEW" if any(valid_png(img) for img in images) else "NOT_CAPTURED",
+            "fixed_scene_input":"NOT_RUN","game_frame_sequence":"NOT_RUN","pause_resume":"NOT_RUN",
+            "exit_save_reentry":"NOT_RUN","game_crash_anr_free":"NOT_ESTABLISHED","actual_game_renderer":"REVIEW_RAW_LOGS"
+        }
         result={"game":args.game,"backend":args.backend,"status":status,"error":error,
-                "compatibility_pass":False,"performance":{"status":"N/A","reason":"No validated fixed gameplay scene or real game-frame sample"},"sound":"NOT_TESTED"}
+                "gates":gate_result,
+                "compatibility_pass":False,"performance":{"status":"N/A","reason":"No validated fixed gameplay scene or real game-frame sample"},"sound":"NOT_TESTED", "runner_exit_code":0 if status in ("APK_PREFLIGHT_PASS","CAPTURES_PENDING_QA","ADMISSION_ONLY","NOT_SUPPORTED","NOT_RUN") else 1}
         write_json(args.out/"summary.json",result)
         with (args.out/"summary.csv").open("w") as stream:
             writer=csv.DictWriter(stream,fieldnames=["game","backend","status","compatibility_pass","sound"])

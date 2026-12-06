@@ -1,0 +1,207 @@
+# Android 13 real-game admission: initial results
+
+Worktree `test/android13-game-compat-profile`, production base
+`9cbcaeab`, macOS ARM64, Apple M5 Max. Only tests and documentation
+were changed. No user profiles, app data, APKs, private keys, rootfs,
+large traces or binaries are included in git. The independent artifact
+root for these trials is:
+
+```text
+/private/tmp/podish-game-admission.tFe9kY/
+```
+
+See [runner instructions](../tests/android/games/README.md) and
+[the versioned APK catalog](../tests/android/games/games.json).
+These are single diagnostic admissions, not performance comparisons.
+There is no gameplay FPS or compatibility PASS.
+
+## APK preflight
+
+The cache at `apks/` was populated only from the pinned official
+GitHub releases, except Mindustry, from the signed F-Droid repository
+(the current GitHub release has no Android APK). Every listed APK
+has a verified API33 signature, signer certificate fingerprint, actual
+ARM64 library entries and min SDK 21. Target SDK 35/36 does not imply
+Android 13 is unsupported: actual install and launch remain separate gates.
+
+| APK | Version | Source | Result |
+|---|---|---|---|
+| Shattered Pixel Dungeon | 3.3.8 | [Official release](https://github.com/00-Evan/shattered-pixel-dungeon/releases/tag/v3.3.8) | APK_PREFLIGHT_PASS |
+| Mindustry | 8-fdroid-160.8 (1116) | [F-Droid](https://f-droid.org/packages/io.anuke.mindustry/) | APK_PREFLIGHT_PASS |
+| SuperTuxKart | 1.5 | [Official release](https://github.com/supertuxkart/stk-code/releases/tag/1.5) | APK_PREFLIGHT_PASS |
+| Luanti | 5.18.1 | [Official ARM64 release](https://github.com/luanti-org/luanti/releases/tag/5.18.1) | APK_PREFLIGHT_PASS |
+| Unciv | 5.0.5 | [Official release](https://github.com/yairm210/Unciv/releases/tag/5.0.5) | APK_PREFLIGHT_PASS |
+
+Detailed signatures/badging/hash are in `preflight-<game>/`. GitHub's
+published asset hashes for STK, Luanti and Unciv matched the downloaded
+bytes. Mindustry's hash and signer were taken from the HTTPS F-Droid
+artifact, not a third-party APK aggregator.
+
+STK 1.5 Android `lib/arm64-v8a/libmain.so` actually contains
+`GEVulkanDriver`, `createVulkanDriver` and Vulkan symbols, and the
+APK also contains `libvulkan_freedreno.so`. The
+[fixed release source](https://github.com/supertuxkart/stk-code/blob/1.5/src/graphics/irr_driver.cpp)
+selects a Vulkan driver and has fallback handling. This is **compiled-in
+support**, not proof that the intended guest Vulkan path runs. A Vulkan
+trial must identify actual driver and no fallback.
+
+Godot Squash the Creeps is pinned to
+[Godot 4.3-stable](https://github.com/godotengine/godot-builds/releases/tag/4.3-stable)
+and [demo commit 52e30044658448149b04e8f69b475eebbfbd8f6e](https://github.com/godotengine/godot-demo-projects/tree/52e30044658448149b04e8f69b475eebbfbd8f6e/3d/squash_the_creeps).
+The official engine and export-template SHA512 file was fetched and the
+specific digests pinned in the catalog. Android ARM64 exports are not
+yet built: use the same demo/seed/route, two independent local exports
+(Compatibility/opengl3 and Mobile/vulkan), a test-only signing key and
+verify actual renderer before admission. Preserve upstream licenses.
+Godot TPS is P1 pending source/export; GRID is P2 pending license,
+not downloaded or run.
+
+## Native ANGLE: SPD initial admission
+
+Artifacts: `native/`. CLI SHA256
+`bb37ff99eab4674d4969708eb27333623c8921f554e8f43a74a5f93106f31588`.
+Fixture from the existing real SurfaceFlinger ANGLE stock-window test.
+A prior 170-second preflight in `/private/tmp/podish-game-compat.H0yuji/native/`
+had not reached app admission. This trial used a single 240s boot budget,
+one vCPU, 540×320 dpi120 requested 60fps, exact JIT, no explicit guest
+memory quota; real guest MemTotal 2,097,152 kB. It ran ~200 seconds and
+completed its admission probe, then the runner stopped its own CLI.
+
+The native `runner.log` includes these real lines:
+
+```text
+GAME_ADMISSION PROBE_STARTED
+GAME_ADMISSION BOOT_READY
+Success
+GAME_ADMISSION INSTALL_RC=0
+Status: ok
+LaunchState: UNKNOWN (0)
+Activity: com.shatteredpixel.shatteredpixeldungeon/.android.AndroidLauncher
+WaitTime: 13460
+GAME_ADMISSION START_RC=0
+GAME_ADMISSION ACTIVITY_EVIDENCE_BEGIN
+      mVisibleRequested=false mVisible=false mClientVisible=true reportedDrawn=false reportedVisible=false
+GAME_ADMISSION ACTIVITY_EVIDENCE_END
+GAME_ADMISSION DONE
+```
+
+The Task and ActivityRecord exist, but no actual game process start,
+game-focused or resumed activity, drawn/visible window or game frame is
+recorded. **BLOCKED_AT_LAUNCH**, not a game compatibility failure.
+
+The system itself exhibits graphics and activity-transition failures.
+From actual Android logcat:
+
+```text
+I/RenderEngine(   85): renderer  : ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Max, Version 27.2.1 (Build 26B131))
+E/OpenGLRenderer(  386): GL error:  GL_INVALID_OPERATION
+E/AndroidRuntime(  386): FATAL EXCEPTION: main
+E/AndroidRuntime(  386): Process: com.android.systemui, PID: 386
+E/AndroidRuntime(  386): java.lang.NullPointerException: Attempt to invoke virtual method 'boolean android.graphics.Bitmap.isRecycled()' on a null object reference
+E/AndroidRuntime(  386):     at com.android.systemui.navigationbar.buttons.KeyButtonDrawable.draw(KeyButtonDrawable.java:368)
+W/KeyguardServiceWrapper(  200): android.os.DeadObjectException
+I/wm_set_keyguard_shown(  200): [0,1,0,0,0,setKeyguardShown]
+W/WindowManager(  200): Keyguard drawn timeout. Setting mKeyguardDrawComplete
+E/GraphicBufferAllocator(   85): Failed to allocate (540 x 320) layerCount 1 format 1 usage b33: 3
+E/SurfaceFlinger(   85): captureScreenCommon: Buffer failed to allocate: 3
+```
+
+The 0-byte `admission.png` is a capture failure; it is not evidence of
+black game pixels. Usage `0xb33` includes the SW_WRITE bits which the
+[linear gralloc contract](../android/patches/vendor/redroid/0003-add-podish-linear-gralloc.patch)
+intentionally rejects. This supplies a concrete independent allocator
+reproducer: boot the same stock fixture, execute real `screencap -p`,
+observe allocation usage/error. Do not weaken that boundary to pass a
+test. The runner now offers the existing real CLI window capture by
+owned PID, plus normal wake and non-secure keyguard dismissal and
+a bounded further focus observation window. The original trial did not
+contain these follow-up additions: its exact guest script and argv
+remain in its artifact directory. SystemUI crashes and lmkd socket
+reconnect failures are platform evidence, not a diagnosed root cause
+of all game behavior.
+
+Raw files: `native/android-trial/output/{runner.log,logcat.txt,admission.png}`,
+`native/android-trial/engine.log`, `native/boot.log`, `native/host.csv`,
+`native/boot-sample.txt`. The sample was taken during diagnostic boot,
+not a gameplay performance window.
+
+## Browser ANGLE WebGPU: observer qualification
+
+The earlier production publish at
+`/private/tmp/podish-dirty-cleanup.weXTez/browser/wwwroot` was cloned
+to a new loopback site, with the known hardware Android image plus a
+fresh appended APK/script layer. No original store was changed.
+
+- `browser/`: Playwright default `--use-angle` resulted in
+  `--use-gl=disabled` and ANGLE GPU display initialization failed
+  with undefined adapter features, before guest admission. RUNNER_ERROR.
+- `browser-retry/`: omitting that flag confirmed a real
+  `ANGLE WebGPU adapter vendor=apple architecture=metal-3` and
+  `Android displayed its first WebGPU client target` at T+150.264s.
+  This is the actual compositor boot frame, not the game. The normal
+  warn-level publish filters all guest kmsg; this run was stopped rather
+  than waiting indefinitely without evidence. Treat it as
+  OBSERVABILITY_BLOCKED; the raw runner exception records the operator
+  closing the owned browser. Its PNG is 540×320 (file metadata only),
+  SHA256 `381eb0b4147fcc1dd3793b0f80624bb2e88a93af913feb62740cf4c6cb458570`,
+  QA pending, never visually inspected.
+
+For real guest observations, the same production source at 9cbcaeab
+was published in this independent worktree with the existing
+`-p:PodishBootProfile=true` option and the existing ARM64 Wasm
+native archive copied read-only into the worktree. Build and input
+digest logs are `browser-diagnostic-build.log` and
+`browser-diagnostic-native-input.sha256`; no production source was
+changed. The resulting publish is `browser-diagnostic-publish/`.
+The stock Browser legacy hardware config is 540×320 dpi120, requested
+30fps, one vCPU, 1536 MiB guest memory, JIT exact + 8 MiB BlockCache.
+These settings and the diagnostic instrumentation are not directly
+comparable to the native run.
+
+### Browser diagnostic SPD admission (first measured launch)
+
+Artifacts: `browser-diagnostic/` (`console.log`, `guest-markers.log`,
+`host.csv`, `http.log`, `config.json`, `summary.json`, `qa.json`).
+The actual framework reached boot before the packager/launcher gate:
+
+| Host monotonic elapsed | Actual evidence |
+|---:|---|
+| 0.651s | ANGLE WebGPU adapter vendor=apple architecture=metal-3 |
+| 18.316s | RenderEngine renderer ANGLE (WebGPU, WebGPU, ) |
+| 148.654s | first actual WebGPU client target |
+| 185.894s | init started guest admission script |
+| 191.614s | guest boot_completed=1 |
+| 193.102s | GAME_ADMISSION BOOT_READY (PM/AM and user unlock) |
+| 249.447s / 249.522s | pm install Success / INSTALL_RC=0 |
+| 250.395s | am start -W targeting SPD |
+| 255.468s | ActivityManager started SPD PID 1133 |
+| 283.387s | SPD PID 1133 loaded libGLES_podish_webgpu.so |
+| 367.373s | am command produced Status: ok, LaunchState: COLD, TotalTime: 116845, WaitTime: 116977, Complete |
+| 367.521s | GAME_ADMISSION START_RC=124 (guest timeout) |
+
+No actual focused/resumed/visible game evidence was collected because
+the start command hit its timeout, despite eventual Status: ok. The
+result is **BLOCKED_AT_LAUNCH**, not FAIL. App process loading the GLES
+HAL is stronger evidence than SurfaceFlinger alone, but does not
+establish correct game rendering. The guest's framework provision and
+Launcher3 transitions also timed out; the diagnostic Binder observation
+recorded SPD main PID 1133 still awaiting SystemServer reply for the
+same transaction at elapsed 260.870s (age 4198ms) and 280.872s
+(age 24202ms). These are useful platform scheduling/Binder leads,
+not proof of a Binder implementation defect.
+
+Two untouched screenshots are captured:
+
+| Artifact | Dimensions | SHA256 | QA |
+|---|---|---|---|
+| boot-frame.png | 540×320 | 07410d544790f3badae1526b4a9cd42e94771bcb6d05465ded01c9715d7a252d | needs_review (boot) |
+| end-boot.png | 540×320 | 13750706e773b9398f9005dcac78a3e029ce9fe3080a05796ca1932d8f418dde | needs_review (end of admission attempt) |
+
+No one or AI inspected the actual pixels during this run. The second
+file is larger than the first, but file size/hash is not game evidence.
+Neither is labelled as a first gameplay frame. The profiler and host
+memory/CPU samples are diagnostic only; no GPU busy or gameplay FPS
+is reported. Since the measured launch was ~117 seconds, a single
+bounded follow-up raises the guest am-start deadline from 60 to 180
+seconds and the host app-stage budget to 420 seconds; it still requires
+actual resumed/focused Activity evidence and captures failure details.

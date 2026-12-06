@@ -34,10 +34,11 @@ timeout 90 pm install --user 0 /system/etc/podish-game.apk
 rc=$?
 emit INSTALL_RC=$rc
 [ "$rc" = 0 ] || exit "$rc"
-timeout 60 am start -W --user 0 -n "$PACKAGE/$ACTIVITY"
+timeout 180 am start -W --user 0 -n "$PACKAGE/$ACTIVITY"
 rc=$?
 emit START_RC=$rc
-[ "$rc" = 0 ] || exit "$rc"
+# Even a failed/timeout start may leave a Task; collect evidence, but
+# the host will still deny admission if START_RC is nonzero.
 # am start -W may return Status: ok even when only a Task/ActivityRecord
 # was created. Bound the extra wait for actual resumed and focused state.
 for attempt in $(seq 1 6); do

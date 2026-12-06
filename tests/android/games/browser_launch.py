@@ -110,7 +110,7 @@ def browser(args, game, out, cfg, guest):
                             cfg["renderer_init_failed"]=True
                             break
                         if phase=="boot" and any("GAME_ADMISSION BOOT_READY" in m for m in markers):
-                            phase="app";deadline=time.monotonic()+300
+                            phase="app";deadline=time.monotonic()+420
                         if first and not images:
                             target=out/"boot-frame.png"
                             canvas.screenshot(path=str(target),timeout=10000)
@@ -118,7 +118,7 @@ def browser(args, game, out, cfg, guest):
                         if time.monotonic()-started>=180 and not markers:
                             cfg["guest_observability_missing"]=True
                             break
-                        if done or any(re.search(r"GAME_ADMISSION (INSTALL|START)_RC=[1-9]",m) for m in markers):
+                        if done or any(re.search(r"GAME_ADMISSION INSTALL_RC=[1-9]",m) for m in markers):
                             break
                         if time.monotonic()>=next_sample:
                             count=cpu=rss=0
@@ -133,7 +133,7 @@ def browser(args, game, out, cfg, guest):
                             next_sample=time.monotonic()+20
                         page.wait_for_timeout(2000)
                     if first:
-                        target=out/("admission.png" if done else "end-boot.png")
+                        target=out/("end-admission.png" if phase=="app" else "end-boot.png")
                         canvas.screenshot(path=str(target),timeout=10000)
                         images.append(target)
                     log("GAME_HOST trial ended")
