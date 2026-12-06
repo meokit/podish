@@ -866,7 +866,9 @@ language request, approval, or tap. This is a safe negative input guard
 result, not proof of input delivery. The earlier partial game screen
 remains a separate actual observation and is not yet reproducible.
 
-## Current admission matrix
+## Current admission matrix (historical pre-fix snapshot)
+
+For the end-of-round status, completeness assessment and follow-up priorities, see [the follow-up register](android13-game-compatibility-followup.md).
 
 All five externally sourced games and both fixed local GLES demos have
 legal pinned API33-compatible ARM64 APK preflight. The table distinguishes
