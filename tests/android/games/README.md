@@ -31,7 +31,11 @@ is not a compatibility failure of the game.
   URL; it checks SHA-256, signer certificate, API33 signature validity,
   declared version, launch activity, min SDK and ARM64 native ABI.
 - Native boot uses the stock fixture 540×320, dpi 120, requested 60 fps,
-  one vCPU, JIT exact and no explicit memory quota. Browser legacy hardware
+  one vCPU and JIT exact. The default temporary-overlay trial now passes
+  the product Android device profile's runtime memory quota (currently 1536 MiB);
+  `--native-memory-mib` selects one of the device profile budgets. A
+  disk-backed diagnostic overlay retains the previous no-quota behavior
+  unless this option is supplied. Browser legacy hardware
   uses the default Android spec (540×320, dpi 120, requested **30** fps,
   one vCPU, 1536 MiB, JIT exact + 8 MiB block cache). These are not
   apples-to-apples configurations. The diagnostic profile adds overhead.
@@ -129,6 +133,16 @@ upper for the disposable clone. This changes the tested configuration; the
 runner records it and logs `df -k /data` before installation. Do not call
 trials using different storage backends a performance comparison or modify
 PackageInstaller's storage decision.
+
+An uncapped generic tmpfs with an explicitly disabled runtime memory quota
+has no known capacity contract and conservatively reports zero through statfs.
+The native temporary-overlay runner passes the actual product profile memory
+budget to the CLI, not a separate statistical capacity. Existing native
+overlay creation uses an independent memory context for the writable upper
+(its page-pool default quota is 2 GiB). Consequently the guest memory
+budget and the observed filesystem capacity need not match; record both.
+The generic unconfigured tmpfs capacity policy and native overlay
+memory-context propagation are separate runtime design questions.
 
 Repeat or batch runs, **serially**, with new artifact directories.
 Pass repeatable `--game` selectors to batch to run only selected catalog

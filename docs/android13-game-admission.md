@@ -667,3 +667,21 @@ capture shows a uniform grey content area, no scene or controls; the guest
 screencap file was invalid (zero bytes). `qa-agent-review.json` records the
 actual capture hash and NO_GAME_FRAME. This is admission only, not gameplay,
 input, or performance PASS.
+
+### Temporary overlay default admission
+
+The default Native temporary-overlay runner now passes the configured memory
+budget from `spec/android/device-v1.json` (1536 MiB), rather than leaving
+the guest runtime quota unspecified. In the actual
+`shattered-angle-default-real-capacity/` trial, guest MemTotal was
+1,572,864 KiB and `df -k /data` reported 2,097,152 KiB total and
+2,093,328 KiB available. The native writable overlay upper currently has
+its own memory context and actual default 2 GiB page-pool quota, separate
+from the requested guest memory budget. This is not a fabricated 1536 MiB
+filesystem claim. With the actual reported capacity, unmodified pm install
+succeeded; am start and drawn/focused/resumed activity evidence and game
+GLES2 ANGLE Metal renderer were observed. The captured host window
+shows the upright Android immersive "Viewing full screen" confirmation
+over black, not a game frame. No input was issued because the trial was
+already finished on review. `qa-agent-review.json` records the capture hash
+and SYSTEM_MODAL; gameplay and performance remain unestablished.

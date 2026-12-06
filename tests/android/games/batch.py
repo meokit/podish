@@ -22,7 +22,7 @@ def main():
     parser.add_argument("--preflight-only",action="store_true")
     parser.add_argument("--dismiss-system-dialog",action="store_true")
     parser.add_argument("--fs-backend",choices=("overlay-tmpfs","overlay-silkfs"))
-    for name in ("build-tools","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","timeout","window-finder","observe-after-admission","zink-library","zink-driver","vulkan-driver","vulkan-hal","local-export-manifest"):
+    for name in ("build-tools","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","timeout","window-finder","observe-after-admission","zink-library","zink-driver","vulkan-driver","vulkan-hal","local-export-manifest","native-memory-mib"):
         parser.add_argument("--"+name)
     args=parser.parse_args()
     backend=CATALOG["backends"][args.backend]
@@ -80,7 +80,7 @@ def main():
                 cmd.extend(["--fs-backend", args.fs_backend])
             if args.dismiss_system_dialog:
                 cmd.append("--dismiss-system-dialog")
-            for option in ("build-tools","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","timeout","window-finder","observe-after-admission","zink-library","zink-driver","vulkan-driver","vulkan-hal","local-export-manifest"):
+            for option in ("build-tools","fixture","cli","dotnet","angle-dir","compositor","wwwroot","base-image","chrome","timeout","window-finder","observe-after-admission","zink-library","zink-driver","vulkan-driver","vulkan-hal","local-export-manifest","native-memory-mib"):
                 if option=="local-export-manifest":
                     continue
                 value=getattr(args,option.replace("-","_"))

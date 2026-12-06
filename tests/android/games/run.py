@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from native_launch import prepare, command
+from native_launch import prepare, command, memory_mib, MEMORY_CHOICES
 from crash_evidence import analyze
 from qa_retry import GUEST_RETRY, approval_matches
 
@@ -328,11 +328,12 @@ def native(args, game, out, cfg):
         cfg["host_crash_report_env"] = {k:env[k] for k in
             ("FIBERCPU_DISABLE_FATAL_SIGNAL_HANDLER","DOTNET_EnableCrashReportOnly","DOTNET_DbgMiniDumpName")}
     env["PATH"] = str(args.dotnet.parent)+os.pathsep+env["PATH"]
-    cmd = [str(args.dotnet), *command(args.cli, trial, volumes, args.compositor, direct_vulkan=direct, fs_backend=args.fs_backend)]
+    quota = memory_mib(args.fs_backend, args.native_memory_mib)
+    cmd = [str(args.dotnet), *command(args.cli, trial, volumes, args.compositor, direct_vulkan=direct, fs_backend=args.fs_backend, memory_override=args.native_memory_mib)]
     cfg.update(command=cmd, cwd=str(state), source_fixture=str(args.fixture), guest_script_sha256=digest(trial/"output/home-probe.sh"),
                cli_sha256=digest(args.cli), compositor_sha256=digest(args.compositor),
                native_config={"width":540,"height":320,"dpi":120,"fps":60,"vcpu":1,
-                              "memory_quota":"unset","filesystem_backend":args.fs_backend,"jit_mode":"exact","block_cache_size":"native default"},
+                              "memory_quota":f"{quota}M" if quota is not None else "unset","filesystem_backend":args.fs_backend,"jit_mode":"exact","block_cache_size":"native default"},
                comparable_to_browser=False, env={k:v for k,v in env.items() if k.startswith(("PODISH_","DOTNET_ROOT"))})
     write_json(out/"config.json", cfg)
     log = trial/"output/runner.log"
@@ -409,6 +410,8 @@ def main():
     parser.add_argument("--qa-retry",action="store_true",help="Native ANGLE Squash only: wait for reviewed retry-prompt PNG and exact operator approval")
     parser.add_argument("--fs-backend",choices=("overlay-tmpfs","overlay-silkfs"),default="overlay-tmpfs",
                         help="Native disposable filesystem backend; record distinct storage configuration")
+    parser.add_argument("--native-memory-mib",type=int,choices=MEMORY_CHOICES,
+                        help="Native enforced device memory budget; temporary storage defaults to Android device profile")
     parser.add_argument("--host-crash-report",action="store_true",
                         help="Native diagnostic only: use managed runtime crash report instead of native fatal handler")
     parser.add_argument("--observe-after-admission",type=int,default=0,
@@ -428,6 +431,8 @@ def main():
         parser.error("--qa-retry requires a Native ANGLE Squash trial with --window-finder")
     if args.fs_backend != "overlay-tmpfs" and not args.backend.startswith("native-"):
         parser.error("--fs-backend is native only")
+    if args.native_memory_mib is not None and not args.backend.startswith("native-"):
+        parser.error("--native-memory-mib is native only")
     if args.host_crash_report and not args.backend.startswith("native-"):
         parser.error("--host-crash-report is native only")
     game=next(g for g in CATALOG["games"] if g["id"]==args.game)

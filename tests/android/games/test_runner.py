@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from run import classify, guest_script, CATALOG, local_export, digest, HERE, host_runtime_failure, LEGACY_SQUASH_EXPORT_SHA256
-from native_launch import command
+from native_launch import command, DEVICE_CONTRACT
 from frame_metrics import calculate
 from crash_evidence import analyze
 from batch import stops_backend
@@ -75,8 +75,16 @@ class AdmissionParser(unittest.TestCase):
             self.assertTrue(approval_matches(path,request))
 
     def test_storage_configuration_is_explicit(self):
-        cmd=command(Path("cli"),Path("trial"),[],Path("compositor"),fs_backend="overlay-silkfs")
+        args=(Path("cli"),Path("trial"),[],Path("compositor"))
+        cmd=command(*args)
+        self.assertEqual(cmd[cmd.index("--memory")+1],f'{DEVICE_CONTRACT["defaults"]["memoryMiB"]}M')
+        cmd=command(*args,fs_backend="overlay-silkfs")
         self.assertEqual(cmd[cmd.index("--fs-backend")+1],"overlay-silkfs")
+        self.assertNotIn("--memory",cmd)
+        cmd=command(*args,memory_override=1024)
+        self.assertEqual(cmd[cmd.index("--memory")+1],"1024M")
+        with self.assertRaises(ValueError):
+            command(*args,memory_override=0)
         with self.assertRaises(ValueError):
             command(Path("cli"),Path("trial"),[],Path("compositor"),fs_backend="unknown")
         self.assertIn("df -k /data",guest_script(CATALOG["games"][0],"native-angle"))
