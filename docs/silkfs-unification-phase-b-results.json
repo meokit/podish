@@ -3,7 +3,12 @@
     "chip": "Apple M5 Max",
     "os": "macOS 27.2.1 (26B131)",
     "dotnet_sdk": "12.0.100-alpha.1.26604.107",
-    "sqlite_browser": "3.50.4"
+    "sqlite_browser": "3.50.4",
+    "fixture_tar_sha256": {
+      "fuse": "c66646158c8ffe189659a4b3bfbaefa7d15c0d3ceae24906a069a2b9989149e9",
+      "native-stress": "11739f608e736c86500e6a98f3077775cc0ed19eb2d687815c1ad05d4277782d",
+      "browser-stress": "3b5e8137a505568fe3393faee3a54e2d654bc652a65791abe968e6905a2bb4d9"
+    }
   },
   "tests": {
     "Fiberish.SilkFS.Tests": {
@@ -126,6 +131,56 @@
         "bulkMiB": 32,
         "bulkSeconds": 0.017398,
         "bulkMiBPerSecond": 1839.2918726290377,
+        "totalLiveFiles": 1025
+      }
+    ],
+    "post_commit_repeat": [
+      {
+        "threshold": 0,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 5.1985359,
+        "smallFilesPerSecond": 196.97853774559871,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.07564,
+        "bulkMiBPerSecond": 423.0565838180857,
+        "totalLiveFiles": 1025
+      },
+      {
+        "threshold": 4096,
+        "mode": "HostMapped",
+        "smallCount": 1024,
+        "smallSeconds": 0.199453,
+        "smallFilesPerSecond": 5134.041603786356,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.1009864,
+        "bulkMiBPerSecond": 316.87435139781195,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 4096,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 0.1841582,
+        "smallFilesPerSecond": 5560.436624597764,
+        "smallLiveFiles": 0,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0438273,
+        "bulkMiBPerSecond": 730.1385209675249,
+        "totalLiveFiles": 1
+      },
+      {
+        "threshold": 0,
+        "mode": "Software",
+        "smallCount": 1024,
+        "smallSeconds": 4.9641442,
+        "smallFilesPerSecond": 206.27926158954045,
+        "smallLiveFiles": 1024,
+        "bulkMiB": 32,
+        "bulkSeconds": 0.0210022,
+        "bulkMiBPerSecond": 1523.6499033434593,
         "totalLiveFiles": 1025
       }
     ]
@@ -1619,5 +1674,204 @@
       "status": "pass",
       "host_wall_ms": 800.3025000216439
     }
-  ]
+  ],
+  "post_commit_validation": {
+    "implementation_commit": "568b544ed45ea36230361cbe1673d60018fde7a6",
+    "unit_tests": {
+      "repository": {
+        "passed": 14,
+        "failed": 0,
+        "skipped": 0
+      },
+      "full": {
+        "passed": 2568,
+        "failed": 0,
+        "skipped": 1
+      }
+    },
+    "native_cli_build": "pass",
+    "removed_format_exit_code": 125,
+    "native_quota_phases": 3,
+    "native_posix_phases": 2,
+    "native_stress_phases": 22,
+    "native_fuse_phases": 12,
+    "browser_release_publish": "pass",
+    "eslint": "pass",
+    "opfs_smoke": "pass",
+    "browser_posix_phases": 2,
+    "browser_upload_export_and_sqlite_schema": "pass",
+    "browser_quota_phases": 3,
+    "browser_fuse_phases": 12,
+    "browser_stress_cases": [
+      {
+        "name": "stress-crash",
+        "status": "pass",
+        "host_wall_ms": 2343.334082979709,
+        "volume_bytes": 13770280,
+        "live_files": 1,
+        "guest_metrics": {
+          "seq_write": {
+            "microseconds": 102570,
+            "operations": 2048,
+            "bytes": 8388608
+          },
+          "seq_fsync": {
+            "microseconds": 13810,
+            "operations": 1,
+            "bytes": 0
+          },
+          "random_write": {
+            "microseconds": 45540,
+            "operations": 1024,
+            "bytes": 4194304
+          },
+          "random_fsync": {
+            "microseconds": 4995,
+            "operations": 1,
+            "bytes": 0
+          },
+          "mmap_dirty": {
+            "microseconds": 2900,
+            "operations": 121,
+            "bytes": 121
+          },
+          "mmap_msync": {
+            "microseconds": 56295,
+            "operations": 1,
+            "bytes": 0
+          },
+          "small_create": {
+            "microseconds": 1240085,
+            "operations": 256,
+            "bytes": 1048576
+          },
+          "small_dir_fsync": {
+            "microseconds": 1065,
+            "operations": 1,
+            "bytes": 0
+          },
+          "small_individual_fsync": {
+            "microseconds": 151115,
+            "operations": 64,
+            "bytes": 262144
+          },
+          "rename_unlink": {
+            "microseconds": 290390,
+            "operations": 128,
+            "bytes": 0
+          },
+          "namespace_fsync": {
+            "microseconds": 895,
+            "operations": 1,
+            "bytes": 0
+          }
+        }
+      },
+      {
+        "name": "stress-recover",
+        "status": "pass",
+        "host_wall_ms": 1518.7779589323327,
+        "volume_bytes": 9637888,
+        "live_files": 1,
+        "guest_metrics": {
+          "seq_verify": {
+            "microseconds": 590390,
+            "operations": 2048,
+            "bytes": 8388608
+          },
+          "random_verify": {
+            "microseconds": 287380,
+            "operations": 1024,
+            "bytes": 4194304
+          },
+          "small_verify": {
+            "microseconds": 122955,
+            "operations": 256,
+            "bytes": 786432
+          }
+        }
+      },
+      {
+        "name": "quota-fill",
+        "status": "pass",
+        "host_wall_ms": 501.08141696546227,
+        "volume_bytes": 4243456,
+        "live_files": 1
+      },
+      {
+        "name": "quota-grow",
+        "status": "pass",
+        "host_wall_ms": 481.43650009296834,
+        "volume_bytes": 6340608,
+        "live_files": 1
+      },
+      {
+        "name": "quota-shrink",
+        "status": "pass",
+        "host_wall_ms": 502.1584160858765,
+        "volume_bytes": 3194880,
+        "live_files": 1
+      },
+      {
+        "name": "cache-1-off-cold",
+        "status": "pass",
+        "host_wall_ms": 5301.0318339802325
+      },
+      {
+        "name": "cache-1-off-warm",
+        "status": "pass",
+        "host_wall_ms": 5166.28008405678
+      },
+      {
+        "name": "cache-1-on-cold",
+        "status": "pass",
+        "host_wall_ms": 2245.1479169540107
+      },
+      {
+        "name": "cache-1-on-warm",
+        "status": "pass",
+        "host_wall_ms": 766.0309999482706
+      },
+      {
+        "name": "cache-1-preload-cold",
+        "status": "pass",
+        "host_wall_ms": 3313.599916989915
+      },
+      {
+        "name": "cache-1-preload-warm",
+        "status": "pass",
+        "host_wall_ms": 800.8429169422016
+      },
+      {
+        "name": "cache-2-off-cold",
+        "status": "pass",
+        "host_wall_ms": 5095.5100420396775
+      },
+      {
+        "name": "cache-2-off-warm",
+        "status": "pass",
+        "host_wall_ms": 5139.271042076871
+      },
+      {
+        "name": "cache-2-on-cold",
+        "status": "pass",
+        "host_wall_ms": 2180.0147079629824
+      },
+      {
+        "name": "cache-2-on-warm",
+        "status": "pass",
+        "host_wall_ms": 750.634582946077
+      },
+      {
+        "name": "cache-2-preload-cold",
+        "status": "pass",
+        "host_wall_ms": 3312.0249999919906
+      },
+      {
+        "name": "cache-2-preload-warm",
+        "status": "pass",
+        "host_wall_ms": 779.7354999929667
+      }
+    ]
+  }
 }

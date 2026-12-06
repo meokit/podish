@@ -190,3 +190,27 @@ opfs_handle_smoke.py, browser-alpine.py (with POSIX, upload and export
 options and separately quota-only), fuse/browser-libfuse.py and
 browser-storage-stress.py against the published wwwroot. No external web
 service, legacy backend, or Android guest is required.
+
+### Post-commit repeat
+
+The implementation commit 568b544e was formatted by the repository's
+C formatting hook. The same Release unit tests, Native CLI/benchmark,
+Native quota/POSIX/stress/FUSE, Browser publish/ESLint, and all Browser
+smoke/POSIX/upload/export/quota/FUSE/stress gates were rerun against
+that exact committed source tree. Counts were identical: 14/14 repository
+tests, 2568 pass and one existing skip in the full suite, 22/22 Native
+stress, 12/12 each Native and Browser FUSE, and 17/17 Browser stress/cache
+cases. A removed-format CLI invocation was explicitly rejected with exit
+125 and no volume directory created.
+
+The repeated synthetic measurement was 423.06, 316.87, 730.14 and
+1523.65 MiB/s in the four table rows respectively. This is 10.09x and
+19.34x the original Phase A Software rates, demonstrating the expected
+trial-to-trial variation without changing the conclusion. Both trials
+and the repeated Browser measurements are retained in the JSON results.
+
+Copied fixture TAR SHA-256:
+
+- Alpine FUSE/POSIX: c66646158c8ffe189659a4b3bfbaefa7d15c0d3ceae24906a069a2b9989149e9
+- Native stress: 11739f608e736c86500e6a98f3077775cc0ed19eb2d687815c1ad05d4277782d
+- Browser stress: 3b5e8137a505568fe3393faee3a54e2d654bc652a65791abe968e6905a2bb4d9
