@@ -1440,8 +1440,8 @@ internal class Program
         rootCommand.AddCommand(loadCommand);
         rootCommand.AddCommand(importCommand);
         rootCommand.AddCommand(exportCommand);
-        var volumeExportCommand = new Command("data-export", "Export a stopped native SilkFS data volume as tar");
-        var volumeStoreArgument = new Argument<string>("data-store", "Absolute native SilkFS data volume directory");
+        var volumeExportCommand = new Command("data-export", "Export a stopped native data volume as tar");
+        var volumeStoreArgument = new Argument<string>("data-store", "Absolute native data volume directory");
         var volumeOutputOption = new Option<string>("--output", "Output .tar/.tar.gz/.tgz archive (must not exist)")
         {
             IsRequired = true
@@ -1452,7 +1452,7 @@ internal class Program
         {
             try
             {
-                DataVolumeArchive.ExportNativeSilkFs(
+                DataVolumeArchive.ExportNative(
                     context.ParseResult.GetValueForArgument(volumeStoreArgument),
                     context.ParseResult.GetValueForOption(volumeOutputOption)!);
                 context.ExitCode = 0;

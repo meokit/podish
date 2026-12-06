@@ -14,9 +14,13 @@ namespace Podish.Core;
 /// </summary>
 public static class DataVolumeArchive
 {
-    public static void ExportNativeSilkFs(string storeDirectory, string outputPath)
+    public static void ExportNativeSilkFs(string storeDirectory, string outputPath) =>
+        ExportNative(storeDirectory, outputPath, "silkfs");
+
+    public static void ExportNative(string storeDirectory, string outputPath, string? format = null)
     {
         var store = Path.GetFullPath(storeDirectory);
+        format ??= File.Exists(Path.Combine(store, NativePersistentVolumeStorage.FileName)) ? "persistentfs" : "silkfs";
         var output = Path.GetFullPath(outputPath);
         var relative = Path.GetRelativePath(store, output);
         if (relative == "." || (!Path.IsPathRooted(relative) && relative != ".." &&
@@ -30,12 +34,19 @@ public static class DataVolumeArchive
         if (File.Exists(output))
             throw new IOException("Archive output already exists.");
 
-        using var lease = ContainerStorageMounts.AcquireVolumeLease(store, mustExist: true);
+        using var lease = ContainerStorageMounts.AcquireVolumeLease(store, mustExist: true, format: format);
         using var memory = new MemoryRuntimeContext();
+        // Hold storage explicitly even when archive creation fails before the
+        // mounted superblock obtains references. Dispose is idempotent.
+        using var persistentStorage = format == "persistentfs"
+            ? new NativePersistentVolumeStorage(Path.Combine(store, NativePersistentVolumeStorage.FileName), existing: true)
+            : null;
         var type = new FileSystemType { Name = "silkfs", Factory = devices => new SilkFileSystem(devices, memory) };
-        var fs = type.CreateFileSystem(new DeviceNumberManager(), memory);
-        var superBlock = fs.ReadSuper(type, 0, store, null);
+        var superBlock = persistentStorage != null
+            ? PersistentIndexedSuperBlock.Open(new DeviceNumberManager(), memory, persistentStorage)
+            : type.CreateFileSystem(new DeviceNumberManager(), memory).ReadSuper(type, 0, store, null);
         var tempOutput = output + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        superBlock.Get(); // keep a reference until output is finalized
         try
         {
             var options = new FileStreamOptions
@@ -63,9 +74,11 @@ public static class DataVolumeArchive
         }
         finally
         {
-            // A failure before the mount is created should still close Silk's DB.
-            if (superBlock is IDisposable d) d.Dispose();
-            if (File.Exists(tempOutput)) File.Delete(tempOutput);
+            try { superBlock.Put(); }
+            finally
+            {
+                if (File.Exists(tempOutput)) File.Delete(tempOutput);
+            }
         }
     }
 
