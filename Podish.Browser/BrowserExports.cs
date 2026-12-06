@@ -250,6 +250,7 @@ public static partial class BrowserExports
                     TerminalRows = (ushort)rows,
                     TerminalCols = (ushort)cols,
                     NetworkMode = NetworkMode.Host,
+                    TmpfsMounts = volumeToken == 0 ? [] : ["/tmp", "/run"],
                     FileSystemMounts = volumeToken == 0 ? [] :
                     [
                         new ContainerFileSystemMount("/data", "browser-data",
@@ -258,7 +259,7 @@ public static partial class BrowserExports
                     ]
                 };
             var session = await context.StartWithRootFileSystemAsync(spec,
-                BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl),
+                BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl, readOnlyRoot: volumeToken != 0),
                 "browserwasm",
                 imageJsonUrl);
 
