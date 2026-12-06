@@ -115,3 +115,38 @@ permissions or all Linux inode semantics.
 Raw trial data (owned synthetic image/CLI/probes/logs):
 `/private/tmp/podish-fuse-abi.qp9IfL/`; the final Native logs and
 results.json are in `native-expanded/`.
+
+## Actual Browser result
+
+Same ABI-v2 image on the real headless Chromium 158.0.8127.108 ARM64 WASM
+publish at
+`/private/tmp/podish-storage-fuse-stress.fCb7D9/browser-fuse-mapped/wwwroot`
+(includes FUSE device readiness/clone, expanded lifecycle and generic
+asynchronous mapped read integration; no change to the test daemon).
+Published wasm hashes:
+
+- dotnet.native.a03ca5290z.wasm:
+  `3a78881b84cbbb5330bd7aacad7eab324937bc7759cbf9ea1599d46f9241eb17`
+- Fiberish.Core.g02t256f1y.wasm:
+  `90bad94995ef8e809028f2a9276162b910c305188b92f9edc6a5a6a9409cb598`
+
+Every phase started a new worker, used a unique OPFS data volume ID, and
+required the authoritative guest exit packet. Results: **seven of seven
+PASS**, including actual overlapping callbacks through cloned descriptors.
+
+| Gate | Real observation | Wall seconds (worker startup included) |
+|---|---|---:|
+| poll | blocked wake, 2 requests, unmount error readiness | 1.499 |
+| epoll | blocked wake, 2 requests, unmount error readiness | 1.487 |
+| EPOLLET | no duplicate initial event, blocked wake, 2 requests | 1.497 |
+| EPOLLONESHOT | disabled until rearm, blocked wake, 2 requests | 1.578 |
+| clone | original closed, cloned descriptor still serving, 2 requests | 1.523 |
+| libfuse3 MT shared fd | protocol 7.31, tids=4 peak=4 reads=4 | 1.988 |
+| libfuse3 MT clone_fd | protocol 7.31, tids=4 peak=4 reads=4, no fallback | 2.022 |
+
+Raw console/guest outputs and results.json:
+`/private/tmp/podish-fuse-abi.qp9IfL/browser-expanded/`.
+These are correctness/ABI gates including intentional sleeps, not a FUSE
+throughput benchmark. They specifically exercise device poll/epoll
+readiness; they are not a test of FUSE_POLL forwarding on mounted files.
+No Android run was performed.
