@@ -227,10 +227,7 @@ int main(void) {
     const char* ext = eglQueryString(d, EGL_EXTENSIONS);
     int read = getenv("PODISH_TEST_READER") != NULL;
     CHECK(ext && !strstr(ext, "EGL_KHR_no_config_context"));
-    if (read)
-        CHECK(strstr(ext, "EGL_ANDROID_image_native_buffer"));
-    else
-        CHECK(!strstr(ext, "EGL_ANDROID_image_native_buffer"));
+    CHECK(strstr(ext, "EGL_ANDROID_image_native_buffer")); // Native capability, not a test switch.
     EGLConfig config;
     EGLint n;
     const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};

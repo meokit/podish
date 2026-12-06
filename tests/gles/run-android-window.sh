@@ -34,15 +34,9 @@ extra=()
 if [[ ${PODISH_TEST_READER:-0} == 1 ]]; then
     extra=(-e PODISH_TEST_READER=1)
     if [[ ${PODISH_TEST_ES3:-0} == 1 ]]; then extra+=(-e PODISH_TEST_ES3=1); fi
-    export PODISH_HOST_GL_ANDROID_READER=1
-else
-    unset PODISH_HOST_GL_ANDROID_READER
 fi
-if [[ ${PODISH_TEST_WRITER:-0} == 1 ]]; then
-    export PODISH_HOST_GL_ANDROID_READER=1 PODISH_HOST_GL_ANDROID_WRITER=1
-else
-    unset PODISH_HOST_GL_ANDROID_WRITER
-fi
+# These historical experiment flags must not be needed for the native path.
+unset PODISH_HOST_GL_ANDROID_READER PODISH_HOST_GL_ANDROID_WRITER
 export PODISH_SHARED_GPU=1
 expected=ANGLE
 [[ ${PODISH_HOST_GL_BACKEND:-angle} != zink ]] || expected=zink

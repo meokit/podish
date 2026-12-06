@@ -733,13 +733,12 @@ test uses real `GL_TEXTURE_2D`, not a fake external texture extension.
 Guest external-texture lowering, reader epoch wiring, RGBX semantics
 and the stock Android RenderEngine are separate acceptance gates.
 
-### Experimental guest reader integration
+### Guest reader integration
 
-Set `PODISH_HOST_GL_ANDROID_READER=1` on the host for the explicit
-reader experiment. It requires the rebuilt native capability entry
+The native backend capability check enables the reader. It requires the rebuilt native capability entry
 points, the shared presentation profile, and an AArch64 GLES2
-context (slice 7 also supports ESSL1 external shaders in ANGLE GLES3). The default native producer profile still does not advertise
-image extensions. The reader experiment supports the restricted
+context (slice 7 also supports ESSL1 external shaders in ANGLE GLES3). Backends without those native capabilities do not advertise
+image extensions. The reader supports the restricted
 external-image shader lowering already used by the managed GLES bridge;
 it is not a full EGLImage/renderbuffer or external ESSL3 implementation.
 
@@ -876,10 +875,9 @@ triangle, and GPU fill/copy (`/tmp/host-gl-vulkan-regression.log`).
 
 ## Slice 8: stock SurfaceFlinger writes the actual HWC framebuffer target
 
-Enable the native reader and writer together with
-`PODISH_HOST_GL_ANDROID_READER=1 PODISH_HOST_GL_ANDROID_WRITER=1`.
-These are capability-gated experimental native features, not new
-capabilities of the WebGPU adapter. A native EGLImage token, its
+The native Android reader and writer are enabled by actual backend
+capabilities, without separate environment switches. This does not
+change the capabilities of the WebGPU adapter. A native EGLImage token, its
 texture siblings, and an attached framebuffer hold separate references
 to one cached PGR1 image. A storage redefinition orphans the actual
 native sibling, just as GL does; it does not invalidate the independent

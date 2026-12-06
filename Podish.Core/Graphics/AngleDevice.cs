@@ -31,8 +31,6 @@ internal sealed unsafe partial class AngleDevice : IDisposable
     private readonly HostGlLibrary _angle;
     private readonly FramebufferDevice? _fb;
     private readonly bool _linearWayland;
-    private readonly bool _linearReaderEnabled;
-    private readonly bool _linearWriterEnabled;
     private bool LinearAndroid => _linearWayland && _angle.LinearAndroidFormat is Pgr1Layout.Rgba8888 or Pgr1Layout.Bgra8888;
     private readonly ILogger _logger;
     private readonly KmsEglOutput? _kms;
@@ -52,8 +50,6 @@ internal sealed unsafe partial class AngleDevice : IDisposable
         _fb = framebuffer;
         _logger = logger;
         _linearWayland = linearWayland;
-        _linearReaderEnabled = Environment.GetEnvironmentVariable("PODISH_HOST_GL_ANDROID_READER") == "1";
-        _linearWriterEnabled = Environment.GetEnvironmentVariable("PODISH_HOST_GL_ANDROID_WRITER") == "1";
         try
         {
             if (_linearWayland && !_angle.SupportsLinearCopy)

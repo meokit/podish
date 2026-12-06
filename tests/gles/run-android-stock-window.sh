@@ -28,7 +28,6 @@ cp "$glue/libGLES_podish_host.so" "$trial/services/egl-host/"
 touch "$trial/services/egl-host/libGLES_podish_thunks.so"
 if [[ -n ${PODISH_ANDROID_SF_PROBE_JAR:-} ]]; then
     cp "$PODISH_ANDROID_SF_PROBE_JAR" "$trial/services/podish-sf-probe.jar"
-    export PODISH_HOST_GL_ANDROID_WRITER=1
 fi
 cc="$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android33-clang"
 "$cc" -O2 -Wall -Wextra -Werror -DPODISH_VK_STOCK_PRESENT -I"$repo/android/hwc" \
@@ -103,7 +102,8 @@ while IFS= read -r volume; do
     filename=$(basename "${volume%%:*}")
     options+=(--volume "$trial/services/$filename:${volume#*:}")
 done < "$trial/services/volumes.txt"
-export PODISH_SHARED_GPU=1 PODISH_HOST_GL_ANDROID_READER=1
+export PODISH_SHARED_GPU=1
+unset PODISH_HOST_GL_ANDROID_READER PODISH_HOST_GL_ANDROID_WRITER
 unset PODISH_KOSMICKRISP_LIBRARY PODISH_DIRECT_VULKAN_HAL PODISH_DIRECT_VULKAN_NATIVE_BUFFER
 cd "$scratch/android-state"
 capture_pid=

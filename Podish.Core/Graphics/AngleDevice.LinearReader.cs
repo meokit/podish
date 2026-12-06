@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class AngleDevice
 {
-    private bool LinearReader => _linearReaderEnabled && LinearAndroid && _angle.SupportsLinearRead;
+    private bool LinearReader => LinearAndroid && _angle.SupportsLinearRead;
 
     // An EGLImage retains its allocation, not a reader epoch. Texture
     // siblings may outlive the public EGLImage token.

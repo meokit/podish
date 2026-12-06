@@ -7,7 +7,7 @@ namespace Podish.Core.Graphics;
 
 internal sealed unsafe partial class AngleDevice
 {
-    private bool LinearWriter => _linearWriterEnabled && LinearReader && _angle.SupportsLinearWriter;
+    private bool LinearWriter => LinearReader && _angle.SupportsLinearWriter;
 
     // Native EGLImage siblings are optimal GL storage. Retain the actual
     // native resource, not the GLuint name; a deleted source name can
