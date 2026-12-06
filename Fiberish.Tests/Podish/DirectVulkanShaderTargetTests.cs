@@ -248,6 +248,11 @@ public sealed class DirectVulkanShaderTargetTests
         Assert.Equal((1u, 17u), (merged.ViewType, merged.Stages));
         Assert.Equal(new DirectVulkanShaderValidator.DescriptorAddress(0, 3, 0), merged.Image);
         Assert.Null(merged.Sampler);
+        merged = Assert.Single(DirectVulkanShaderValidator.MergeSamples(modules["vertex_array_separate_vert"].Samples,
+            modules["vertex_array_separate_frag"].Samples));
+        Assert.Equal((5u, 17u), (merged.ViewType, merged.Stages));
+        Assert.Equal(new DirectVulkanShaderValidator.DescriptorAddress(0, 3, 0), merged.Image);
+        Assert.Equal(new DirectVulkanShaderValidator.DescriptorAddress(0, 7, 0), merged.Sampler);
     }
 
     [Fact]
@@ -560,14 +565,19 @@ public sealed class DirectVulkanShaderTargetTests
             }
             Assert.Equal(0, rc);
             Assert.Equal(32u, shader!.Stage);
-            Assert.Equal(new DirectVulkanShaderValidator.SampleRequirement(new(0, 0, 0), null, 1, 32),
+            if (module.Groups[1].Value.Contains("array_separate"))
+            {
+                Assert.Equal(new DirectVulkanShaderValidator.SampleRequirement(new(0, 0, 0),
+                    new DirectVulkanShaderValidator.DescriptorAddress(0, 2, 0), 5, 32), Assert.Single(shader.Samples));
+            }
+            else Assert.Equal(new DirectVulkanShaderValidator.SampleRequirement(new(0, 0, 0), null, 1, 32),
                 Assert.Single(shader.Samples));
             Assert.Equal(new DirectVulkanShaderValidator.StorageImageRequirement(new(0, 1, 0), true, false, true),
                 Assert.Single(shader.StorageImages!));
             Assert.True(shader.ComputeDomain!.Allows(2, 2, 1));
             ++accepted;
         }
-        Assert.Equal(1, accepted);
+        Assert.Equal(2, accepted);
     }
 
     [Fact]

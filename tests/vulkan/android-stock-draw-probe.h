@@ -128,13 +128,18 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int vertexUniform = uniformShared || viewportMode == vertexResourceBase + 1 || matrixUniform || dynamicArray;
     const int pushOverlap = viewportMode == vertexResourceBase + 3;
     const int vertexPush = viewportMode == vertexResourceBase + 2 || pushOverlap || matrixPush;
-    const int vertexSample = viewportMode == vertexResourceBase + 8 || viewportMode == vertexResourceBase + 9;
-    const int vertexSampleSync2 = viewportMode == vertexResourceBase + 9;
+    const int vertexArraySeparate = viewportMode == vertexResourceBase + 24 || viewportMode == vertexResourceBase + 25;
+    const int vertexSample =
+        viewportMode == vertexResourceBase + 8 || viewportMode == vertexResourceBase + 9 || vertexArraySeparate;
+    const int vertexSampleSync2 = viewportMode == vertexResourceBase + 9 || viewportMode == vertexResourceBase + 25;
     const int vertexResources = vertexUniform || vertexPush || vertexSample;
-    const int computeSample = viewportMode == vertexResourceBase + 20 || viewportMode == vertexResourceBase + 21;
+    const int computeArraySeparate = viewportMode == vertexResourceBase + 26 || viewportMode == vertexResourceBase + 27;
+    const int computeSample =
+        viewportMode == vertexResourceBase + 20 || viewportMode == vertexResourceBase + 21 || computeArraySeparate;
     const int storageSample =
         viewportMode == vertexResourceBase + 10 || viewportMode == vertexResourceBase + 11 || computeSample;
-    const int storageSync2 = viewportMode == vertexResourceBase + 11 || viewportMode == vertexResourceBase + 21;
+    const int storageSync2 = viewportMode == vertexResourceBase + 11 || viewportMode == vertexResourceBase + 21 ||
+                             viewportMode == vertexResourceBase + 27;
     const int wideVertex = viewportMode == vertexResourceBase + 12;
     const int wideStride = viewportMode == vertexResourceBase + 14;
     const int sparseVertex = viewportMode == vertexResourceBase + 13 || wideStride;
@@ -171,7 +176,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                                  : (srgbTexture ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
     const int cubeSample = viewportMode == 39;
     const int addressSample = viewportMode >= 40 && viewportMode <= 43;
-    const int arraySample = viewportMode == 37 || viewportMode == 38;
+    const int arraySample = viewportMode == 37 || viewportMode == 38 || vertexArraySeparate;
     const int varying = (viewportMode >= 18 && viewportMode <= 36) || vertexResources || wideMesh,
               uvTexture = viewportMode == 19;
     const int packed = viewportMode == 23, instanced = viewportMode == 24 || viewportMode == 25;
@@ -195,7 +200,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     const int mipDynamic = viewportMode == 14, mipGrad = viewportMode == 15;
     const int sampled = (viewportMode >= 6 && viewportMode <= 10) || chain || uvTexture || addressSample ||
                         extraTexture || compressedTexture || vertexResources || storageSample || wideMesh;
-    const int separate = viewportMode == 7 || viewportMode == 38;
+    const int separate = viewportMode == 7 || viewportMode == 38 || vertexArraySeparate;
     const int linear = viewportMode == 8;
     const int mipmapped = viewportMode == 9;
     const int attachmentSample = viewportMode == 10;
@@ -366,7 +371,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     }
     if (storageSample) {
         CHECK(storage_image_probe(loader, physical, device, queue, pool, readback, memory, flags, storageSync2,
-                                  computeSample, texels, &texture, &textureMemory, &textureView) == 0);
+                                  computeSample, computeArraySeparate, texels, &texture, &textureMemory,
+                                  &textureView) == 0);
     }
     if (sampled && !storageSample) {
         VkFormatProperties fp;
@@ -1089,7 +1095,7 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
             {.binding = 7,
              .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
              .descriptorCount = 1,
-             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT}};
+             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | (vertexArraySeparate ? VK_SHADER_STAGE_VERTEX_BIT : 0)}};
         unsigned bindingCount = separate ? 2 : 1;
         VkDescriptorType uniformType =
             dynamicUniform ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -1699,8 +1705,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
     }
 #endif
     if (vertexSample) {
-        sm.pCode = vertex_texture_lod_vert;
-        sm.codeSize = sizeof(vertex_texture_lod_vert);
+        sm.pCode = vertexArraySeparate ? vertex_array_separate_vert : vertex_texture_lod_vert;
+        sm.codeSize = vertexArraySeparate ? sizeof(vertex_array_separate_vert) : sizeof(vertex_texture_lod_vert);
     }
     if (graphicsStorage) {
         sm.pCode = graphics_storage_read_vert;
@@ -1796,8 +1802,8 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
                                  : vertex_push_distinct_frag;
     }
     if (vertexSample) {
-        sm.pCode = vertex_texture_lod_frag;
-        sm.codeSize = sizeof(vertex_texture_lod_frag);
+        sm.pCode = vertexArraySeparate ? vertex_array_separate_frag : vertex_texture_lod_frag;
+        sm.codeSize = vertexArraySeparate ? sizeof(vertex_array_separate_frag) : sizeof(vertex_texture_lod_frag);
     }
     if (wideMesh) {
         sm.pCode = wideVaryings ? wide_varyings_frag : wide_vertex_frag;
@@ -2808,11 +2814,19 @@ static int stock_draw(void* loader, VkPhysicalDevice physical, VkDevice device, 
              : sharedIndices
                  ? "PASS: two native indexed draws, shared coherent indices and independent rebound streams"
                  : "PASS: two native indexed draws, distinct index ranges/base and independent rebound streams");
+    else if (computeArraySeparate)
+        line(storageSync2
+                 ? "PASS: compute separate sampler2DArray, distinct layer/mip -> native storage -> fragment, sync2"
+                 : "PASS: compute separate sampler2DArray, distinct layer/mip -> native storage -> fragment, legacy");
     else if (computeSample)
         line(storageSync2 ? "PASS: compute textureLod -> native storage image -> fragment sampling, sync2"
                           : "PASS: compute textureLod -> native storage image -> fragment sampling, legacy barrier");
     else if (storageSample)
         line("PASS: compute-produced RGBA8 image sampled by native fragment shader, 288 foreground pixels");
+    else if (vertexArraySeparate)
+        line(vertexSampleSync2
+                 ? "PASS: native vertex and fragment separate sampler2DArray, distinct layer/mip, sync2, 144 pixels"
+                 : "PASS: native vertex and fragment separate sampler2DArray, distinct layer/mip, legacy, 144 pixels");
     else if (vertexSample)
         line(vertexSampleSync2
                  ? "PASS: native vertex explicit LOD1 + fragment LOD3, shared sampler and sync2, transformed 144 pixels"

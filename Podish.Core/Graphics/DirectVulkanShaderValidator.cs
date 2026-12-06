@@ -797,10 +797,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                             !Float4(typeId) ||
                             !_sampledValues.TryGetValue(w[3], out var sample)) return false;
                         uint viewType = _types[_types[_valueTypes[w[3]]].A].B;
-                        // Reviewed vertex/compute profile: 2D views and
+                        // Reviewed vertex/compute profile: 2D and 2D-array views and
                         // explicit finite constant LOD, never derivatives
                         // or dynamic opaque descriptor indexing.
-                        if (_model is Vertex or Compute && (!explicitLod || sample.Sampler != 0 || viewType != 1 || w.Length != 7 || w[5] != 2 ||
+                        if (_model is Vertex or Compute && (!explicitLod || viewType is not (1 or 5) || w.Length != 7 || w[5] != 2 ||
                             !_floatConstants.TryGetValue(w[6], out float vertexLod) || !float.IsFinite(vertexLod) || vertexLod < 0 || vertexLod > 3))
                             return false;
                         if (FloatInterfaceComponents(_valueTypes[w[4]]) != (viewType == 1 ? 2u : 3u) ||

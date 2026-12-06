@@ -6,8 +6,8 @@
 
 static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice device, VkQueue queue,
                                VkCommandPool pool, VkBuffer readback, VkDeviceMemory readMemory,
-                               VkMemoryPropertyFlags readFlags, bool sync2, bool sampledInput, uint32_t texels[4],
-                               VkImage* outImage, VkDeviceMemory* outMemory, VkImageView* outView) {
+                               VkMemoryPropertyFlags readFlags, bool sync2, bool sampledInput, bool arraySeparate,
+                               uint32_t texels[4], VkImage* outImage, VkDeviceMemory* outMemory, VkImageView* outView) {
     LOAD(vkGetPhysicalDeviceFormatProperties);
     LOAD(vkGetPhysicalDeviceImageFormatProperties);
     LOAD(vkGetPhysicalDeviceMemoryProperties);
@@ -51,6 +51,7 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
     LOAD(vkCmdDispatch);
     LOAD(vkCmdPipelineBarrier);
     LOAD(vkCmdCopyBufferToImage);
+    LOAD(vkCmdClearColorImage);
     LOAD(vkCmdCopyImageToBuffer);
     LOAD(vkQueueSubmit);
     LOAD(vkQueueWaitIdle);
@@ -84,6 +85,14 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
                                 .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .usage = usage};
+        if (!i && arraySeparate) {
+            ci.mipLevels = 3;
+            ci.arrayLayers = 4;
+            ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            CHECK(vkGetPhysicalDeviceImageFormatProperties(physical, ci.format, ci.imageType, ci.tiling, ci.usage, 0,
+                                                           &format) == VK_SUCCESS);
+            CHECK(format.maxMipLevels >= 3 && format.maxArrayLayers >= 4);
+        }
         CHECK(vkCreateImage(device, &ci, NULL, &images[i]) == VK_SUCCESS);
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(device, images[i], &req);
@@ -101,35 +110,42 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
                                     .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                     .format = ci.format,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (!i && arraySeparate) {
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            vi.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 1, 2};
+        }
         CHECK(vkCreateImageView(device, &vi, NULL, &views[i]) == VK_SUCCESS);
     }
-    VkBuffer upload;
-    VkDeviceMemory uploadMemory;
-    VkBufferCreateInfo bi = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 256, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
-    CHECK(vkCreateBuffer(device, &bi, NULL, &upload) == VK_SUCCESS);
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(device, upload, &req);
-    uint32_t type = 0;
-    while (type < mp.memoryTypeCount && (!(req.memoryTypeBits & (1u << type)) ||
-                                         !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
-        ++type;
-    CHECK(type < mp.memoryTypeCount);
-    VkMemoryAllocateInfo ai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
-    CHECK(vkAllocateMemory(device, &ai, NULL, &uploadMemory) == VK_SUCCESS);
-    CHECK(vkBindBufferMemory(device, upload, uploadMemory, 0) == VK_SUCCESS);
+    VkBuffer upload = VK_NULL_HANDLE;
+    VkDeviceMemory uploadMemory = VK_NULL_HANDLE;
     uint32_t* map;
-    CHECK(vkMapMemory(device, uploadMemory, 0, VK_WHOLE_SIZE, 0, (void**)&map) == VK_SUCCESS);
-    for (unsigned y = 0; y < 8; ++y)
-        for (unsigned x = 0; x < 8; ++x)
-            map[y * 8 + x] = texels[(y >= 4 ? 2 : 0) + (x >= 4 ? 1 : 0)];
-    if (!(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-        VkMappedMemoryRange r = {
-            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = uploadMemory, .size = VK_WHOLE_SIZE};
-        CHECK(vkFlushMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+    if (!arraySeparate) {
+        VkBufferCreateInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 256, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        CHECK(vkCreateBuffer(device, &bi, NULL, &upload) == VK_SUCCESS);
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device, upload, &req);
+        uint32_t type = 0;
+        while (type < mp.memoryTypeCount &&
+               (!(req.memoryTypeBits & (1u << type)) ||
+                !(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
+            ++type;
+        CHECK(type < mp.memoryTypeCount);
+        VkMemoryAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+        CHECK(vkAllocateMemory(device, &ai, NULL, &uploadMemory) == VK_SUCCESS);
+        CHECK(vkBindBufferMemory(device, upload, uploadMemory, 0) == VK_SUCCESS);
+        CHECK(vkMapMemory(device, uploadMemory, 0, VK_WHOLE_SIZE, 0, (void**)&map) == VK_SUCCESS);
+        for (unsigned y = 0; y < 8; ++y)
+            for (unsigned x = 0; x < 8; ++x)
+                map[y * 8 + x] = texels[(y >= 4 ? 2 : 0) + (x >= 4 ? 1 : 0)];
+        if (!(mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange r = {
+                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = uploadMemory, .size = VK_WHOLE_SIZE};
+            CHECK(vkFlushMappedMemoryRanges(device, 1, &r) == VK_SUCCESS);
+        }
+        vkUnmapMemory(device, uploadMemory);
     }
-    vkUnmapMemory(device, uploadMemory);
     VkCommandBufferAllocateInfo cai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -176,10 +192,22 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
     } while (0)
     CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
     CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
+    if (arraySeparate)
+        ib.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 1, 2, 1, 2};
     STORAGE_BARRIER(images[0], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
     VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {8, 8, 1}};
-    vkCmdCopyBufferToImage(cmd, upload, images[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    if (arraySeparate) {
+        for (unsigned layer = 0; layer < 2; ++layer)
+            for (unsigned mip = 0; mip < 2; ++mip) {
+                uint32_t c = texels[layer * 2 + mip];
+                VkClearColorValue v = {
+                    .float32 = {(c & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, ((c >> 16) & 255) / 255.0f, 1}};
+                VkImageSubresourceRange cell = {VK_IMAGE_ASPECT_COLOR_BIT, mip + 1, 1, layer + 1, 1};
+                vkCmdClearColorImage(cmd, images[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &cell);
+            }
+    } else
+        vkCmdCopyBufferToImage(cmd, upload, images[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     STORAGE_BARRIER(images[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     sampledInput ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -189,8 +217,11 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
     CHECK(vkQueueSubmit(queue, 1, &submit, 0) == VK_SUCCESS);
     CHECK(vkQueueWaitIdle(queue) == VK_SUCCESS);
     vkFreeCommandBuffers(device, pool, 1, &cmd);
-    vkDestroyBuffer(device, upload, NULL);
-    vkFreeMemory(device, uploadMemory, NULL);
+    ib.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (upload) {
+        vkDestroyBuffer(device, upload, NULL);
+        vkFreeMemory(device, uploadMemory, NULL);
+    }
     VkSampler sampler = VK_NULL_HANDLE;
     if (sampledInput) {
         VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -199,22 +230,33 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
                                    .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
                                    .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                    .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-                                   .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+                                   .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                   .maxLod = arraySeparate ? 1.0f : 0};
         CHECK(vkCreateSampler(device, &sci, NULL, &sampler) == VK_SUCCESS);
     }
-    VkDescriptorSetLayoutBinding bindings[2] = {
-        {0, sampledInput ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
-         VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
-    VkDescriptorSetLayoutCreateInfo si = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bindings};
+    VkDescriptorSetLayoutBinding bindings[3] = {
+        {0,
+         arraySeparate  ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+         : sampledInput ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                        : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+    unsigned bindingCount = arraySeparate ? 3 : 2;
+    VkDescriptorSetLayoutCreateInfo si = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                          .bindingCount = bindingCount,
+                                          .pBindings = bindings};
     VkDescriptorSetLayout setLayout;
     CHECK(vkCreateDescriptorSetLayout(device, &si, NULL, &setLayout) == VK_SUCCESS);
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sampledInput ? 1 : 2},
-                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
+    VkDescriptorPoolSize ps[3] = {
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sampledInput ? 1 : 2},
+        {arraySeparate ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
     VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                      .maxSets = 1,
-                                     .poolSizeCount = sampledInput ? 2 : 1,
+                                     .poolSizeCount = arraySeparate  ? 3
+                                                      : sampledInput ? 2
+                                                                     : 1,
                                      .pPoolSizes = ps};
     VkDescriptorPool descriptorPool;
     CHECK(vkCreateDescriptorPool(device, &pi, NULL, &descriptorPool) == VK_SUCCESS);
@@ -224,18 +266,20 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
                                        .pSetLayouts = &setLayout};
     VkDescriptorSet set;
     CHECK(vkAllocateDescriptorSets(device, &dai, &set) == VK_SUCCESS);
-    VkDescriptorImageInfo infos[2] = {
-        {sampler, views[0], sampledInput ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
-        {0, views[1], VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet writes[2];
-    for (unsigned i = 0; i < 2; ++i)
+    VkDescriptorImageInfo infos[3] = {
+        {arraySeparate ? VK_NULL_HANDLE : sampler, views[0],
+         sampledInput ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
+        {0, views[1], VK_IMAGE_LAYOUT_GENERAL},
+        {sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED}};
+    VkWriteDescriptorSet writes[3];
+    for (unsigned i = 0; i < bindingCount; ++i)
         writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                            .dstSet = set,
                                            .dstBinding = i,
                                            .descriptorCount = 1,
                                            .descriptorType = bindings[i].descriptorType,
                                            .pImageInfo = &infos[i]};
-    vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
+    vkUpdateDescriptorSets(device, bindingCount, writes, 0, NULL);
     VkPipelineLayoutCreateInfo pli = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &setLayout};
     VkPipelineLayout layout;
@@ -244,6 +288,10 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
                                    .codeSize = sampledInput ? sizeof(compute_sampled_image_comp)
                                                             : sizeof(storage_image_transform),
                                    .pCode = sampledInput ? compute_sampled_image_comp : storage_image_transform};
+    if (arraySeparate) {
+        mi.pCode = compute_sampled_array_separate_comp;
+        mi.codeSize = sizeof(compute_sampled_array_separate_comp);
+    }
     VkShaderModule shader = VK_NULL_HANDLE;
 #ifdef PODISH_VK_DIRECT_PROMOTED
     VkShaderModuleCreateInfo unsafe = mi;
@@ -272,9 +320,11 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
     vkDestroyShaderModule(device, shader, NULL);
 #ifdef PODISH_VK_DIRECT_PROMOTED
     for (unsigned invalid = 0; invalid < 5; ++invalid) {
+        if (arraySeparate && invalid == 2)
+            continue; // source lacks storage usage
         infos[0].imageView = invalid == 3 ? views[1] : views[0];
         infos[1].imageView = invalid == 2 ? views[0] : views[1];
-        vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
+        vkUpdateDescriptorSets(device, bindingCount, writes, 0, NULL);
         CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
         CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);
         STORAGE_BARRIER(images[1], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -290,7 +340,7 @@ static int storage_image_probe(void* loader, VkPhysicalDevice physical, VkDevice
     }
     infos[0].imageView = views[0];
     infos[1].imageView = views[1];
-    vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
+    vkUpdateDescriptorSets(device, bindingCount, writes, 0, NULL);
 #endif
     CHECK(vkAllocateCommandBuffers(device, &cai, &cmd) == VK_SUCCESS);
     CHECK(vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS);

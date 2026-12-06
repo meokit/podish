@@ -2135,3 +2135,23 @@ RenderPass2 each check all 1024 output pixels (288 geometry and 736
 background); duplicate/output references, wrong dependency, index 4 and
 nonidentical views are rejected. Scalar regression also passes. No core
 version, allocation budget or shared backing ABI change.
+
+### Separate image/sampler and array sampling in vertex and compute
+
+The existing scalar sampled-image policy is extended to typed separate
+image/sampler pairs and 2D-array views in vertex and compute, retaining
+constant explicit finite LOD (0..3), RGBA8 single-sample owned optimal
+images and all visible subresource layout/definition checks. Stage
+reflection merges both descriptors across vertex/fragment use; compute
+uses its own binding point. No opaque dynamic indexing, dynamic LOD,
+cube sampling in these stages, or additional format support is implied.
+
+Bionic native tests use a view starting at physical mip 1/layer 1,
+with distinct colors in all four visible cells. Vertex LOD1/layer0
+controls the mesh transform and fragment LOD1/layer1 colors its 144
+pixels (880 background). Compute fetches LOD0 and LOD1 on two
+invocation-selected layers, writes 64 permuted storage texels and
+subsequent fragment sampling checks the rendered pixels. Both legacy
+and synchronization2 image scopes pass, with ordinary combined sampler
+and scalar input-attachment paths retained. No capacity or version
+advertisement changes.
