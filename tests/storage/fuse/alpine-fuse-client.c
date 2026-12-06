@@ -142,9 +142,27 @@ static void permissions(void) {
     char path[PATH_MAX];
     name(path, "private");
     int fd = open_file("private", O_CREAT | O_EXCL | O_WRONLY);
+    CHECK(write(fd, "p", 1) == 1);
     CHECK(fchmod(fd, 0600) == 0);
     CHECK(fchown(fd, 10001, 10001) == 0);
     CHECK(close(fd) == 0);
+    // The mount uses both allow_other and default_permissions: confirm
+    // the owner can read through the real FUSE mount, while an unrelated
+    // guest UID is denied by the mode bits.
+    pid_t owner = fork();
+    CHECK(owner >= 0);
+    if (owner == 0) {
+        if (setgid(10001) != 0 || setuid(10001) != 0)
+            _exit(2);
+        int mine = open(path, O_RDONLY);
+        char value;
+        if (mine < 0 || read(mine, &value, 1) != 1 || value != 'p')
+            _exit(3);
+        close(mine);
+        _exit(0);
+    }
+    int owner_status;
+    CHECK(waitpid(owner, &owner_status, 0) == owner && WIFEXITED(owner_status) && WEXITSTATUS(owner_status) == 0);
     pid_t child = fork();
     CHECK(child >= 0);
     if (child == 0) {
