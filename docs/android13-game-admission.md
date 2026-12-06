@@ -1080,3 +1080,29 @@ input succeeds, so do not blame the game's touch handling or blindly
 retap a game screen. Raw SF_STATE and INPUT_STATE lines are in the
 guest markers. The actual final screenshots and QA hashes remain
 independent evidence.
+
+### Actual Browser input-device fixture prerequisite
+
+The read-only full-framework `browser-input-inventory/` preflight did
+not install or inject input. It confirmed the actual stock redroid
+init executed `rm -rf /dev/input` successfully, the later directory
+was empty and getevent found no physical input device. Actual Android
+EventHub and InputReader had only the virtual keyboard. This explains
+the prior real canvas click's missing Android touch receipt without
+changing the app or input permissions.
+
+The repository already contains the reviewed redroid
+`0007-preserve-podish-input-devices.patch` (be2cfc25), but the older
+prepared Browser fixture predated it. The new
+`tests/android/prepare-browser-input-image.py` applies that exact
+textual source patch to the actual indexed
+`/vendor/etc/init/redroid.common.rc` bytes, then appends only the
+patched rc to a separate immutable prepared image. There are no
+invented device nodes, permission changes or edits to the base.
+Unlike a compiled service patch, this is the real init text
+consumed by Android. Actual preparation in
+`browser-input-patched-image2/` recorded source blob/patch hashes,
+original init SHA256 `1411b09e0b278f97fa097e29141c6c3907f0957c5662817dbb8e0a3806483e9c`,
+new init SHA256 `9d8270b9be6ac050bf8bd3c25851fccb3e5ad6ced8f3ad5d3f45cfdc782f2951`.
+The new image's actual framework input discovery and canvas touch
+still need runtime verification.
