@@ -102,12 +102,37 @@ def local_export(game, backend, manifest_path, apk):
             "local_export_variant": variant}
 
 
-def guest_script(game, backend, dismiss_modal=False, observe_seconds=0, qa_retry=False, qa_native_modal=False, qa_unciv_language=False):
+def guest_script(game, backend, dismiss_modal=False, observe_seconds=0, qa_retry=False, qa_native_modal=False,
+                 qa_unciv_language=False, cts_immersive_confirmed=False):
     script = (HERE/"guest-admission.sh").read_text()
     for key in ("package", "activity"):
         if not re.fullmatch(r"[a-zA-Z0-9_.]+", game[key]):
             raise ValueError("Invalid APK component")
     native = backend.startswith("native-")
+    initialization = ":"
+    if cts_immersive_confirmed:
+        if backend!="browser-angle":
+            raise ValueError("CTS immersive tutorial initialization is for disposable Browser scenes only")
+        # Android CTS DisableImmersiveModeConfirmationRule pre-confirms only
+        # the one-time full-screen navigation education. It is not a
+        # credential, permission or arbitrary system-dialog bypass.
+        initialization = """cts_immersive_fail() {
+    emit CTS_IMMERSIVE_INIT_FAILED
+    emit DONE
+    exit 1
+}
+original="$(timeout 12 settings --user 0 get secure immersive_mode_confirmations)"
+[ "$?" = 0 ] || cts_immersive_fail
+emit "CTS_IMMERSIVE_ORIGINAL=$original"
+emit CTS_IMMERSIVE_TEST_VALUE=confirmed
+timeout 12 settings --user 0 put secure immersive_mode_confirmations confirmed || cts_immersive_fail
+observed="$(timeout 12 settings --user 0 get secure immersive_mode_confirmations)"
+[ "$?" = 0 ] || cts_immersive_fail
+emit "CTS_IMMERSIVE_READBACK=$observed"
+[ "$observed" = confirmed ] || cts_immersive_fail
+emit CTS_IMMERSIVE_INIT_READY
+# Browser trial closes/discards its disposable isolated guest /data.
+emit CTS_IMMERSIVE_RESTORE_POLICY=discard_disposable_trial"""
     # The normal Android confirmation is not a game UI or a visual QA step.
     # Browser can tap the one recognized system button through its real canvas
     # input path. Do not touch secure settings or guess coordinates.
@@ -189,6 +214,7 @@ fi"""
     surface_snapshot AFTER
 fi"""
     return (script.replace("@PACKAGE@", game["package"]).replace("@ACTIVITY@", game["activity"])
+            .replace("@TEST_INITIALIZATION@",initialization)
             .replace("@PROFILE_CHECK@",profile_check).replace("@GAME_LOGS@",game_logs)
             .replace("@POST_ADMISSION@",observe).replace("@QA_RETRY@",GUEST_RETRY if qa_retry else GUEST_UNCIV_LANGUAGE if qa_unciv_language else ":")
             .replace("@OUTPUT@", "exec >> /podish-desktop/runner.log 2>&1" if native else "exec >/dev/kmsg 2>&1")
@@ -204,6 +230,8 @@ def classify(log, package):
     boot=find("GAME_ADMISSION BOOT_READY")
     if boot is None:
         return "BLOCKED_AT_BOOT"
+    if find("GAME_ADMISSION CTS_IMMERSIVE_INIT_FAILED",boot+1) is not None:
+        return "BLOCKED_AT_TEST_INIT"
     if find("GAME_ADMISSION RENDERER_PROFILE_REJECTED",boot+1) is not None:
         return "BLOCKED_AT_RENDERER"
     install=find("GAME_ADMISSION INSTALL_RC=0",boot+1)

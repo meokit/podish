@@ -79,6 +79,8 @@ def region_matches(before,after,box):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--game",choices=[g["id"] for g in CATALOG["games"] if g.get("sha256") and g.get("renderer_modes")==["gles"]],required=True)
+    p.add_argument("--cts-immersive-confirmed",action="store_true",
+                   help="Disposable guest only: CTS pre-confirmation of one-time fullscreen tutorial")
     for n in ("out","apk","build-tools","wwwroot","base-image","chrome"):
         p.add_argument("--"+n,type=lambda s:Path(s).expanduser().resolve(),required=True)
     a=p.parse_args()
@@ -89,8 +91,12 @@ def main():
     a.timeout=None;a.dismiss_system_dialog=True
     cfg={"backend":"browser-angle","game":game,"apk_sha256":digest(a.apk),
          "git":subprocess.check_output(["git","rev-parse","HEAD"],text=True,cwd=REPO).strip(),
-         "trial":"operator_reviewed_game_scene_smoke","performance":"N/A"}
-    guest=guest_script(game,"browser-angle",True,0)
+         "trial":"operator_reviewed_game_scene_smoke","performance":"N/A",
+         "cts_immersive_confirmed":a.cts_immersive_confirmed}
+    if a.cts_immersive_confirmed:
+        cfg["cts_immersive_reference"]="https://android.googlesource.com/platform/cts.git/+/0c55e5e18e604b0b890dc73e2d63a0cd6f2b1159%5E%21/"
+        cfg["cts_immersive_scope"]="user 0 in disposable Browser guest, only immersive_mode_confirmations"
+    guest=guest_script(game,"browser-angle",True,0,cts_immersive_confirmed=a.cts_immersive_confirmed)
     marker="echo 'GAME_ADMISSION CAPTURE_ON_HOST'"
     if guest.count(marker)!=1: raise ValueError("Guest admission source changed")
     guest=guest.replace(marker,SCENE_WAIT+marker)
@@ -163,11 +169,20 @@ def main():
         step+=1;request=None;next_capture=time.monotonic()+3
         return False
     log,images=browser(a,game,a.out,cfg,guest,probe_hook=hook,app_seconds=720)
+    if a.cts_immersive_confirmed:
+        init={}
+        for line in log.splitlines():
+            match=re.fullmatch(r"GAME_ADMISSION CTS_IMMERSIVE_(ORIGINAL|TEST_VALUE|READBACK|RESTORE_POLICY)=(.*)",line)
+            if match: init[match[1].lower()]=match[2]
+        init["ready"]="GAME_ADMISSION CTS_IMMERSIVE_INIT_READY" in log.splitlines()
+        cfg["cts_immersive_evidence"]=init
     status=classify(log,game["package"]);crash=analyze(log,game["package"])
     if crash["status"]: status=crash["status"]
     result={"game":a.game,"status":status,"operator_finished":finished,"scene_actions":actions,
             "scene_status":"CAPTURES_PENDING_QA" if requests else "NOT_RUN","compatibility_pass":False,
             "crash_evidence":crash,"performance":"N/A"}
+    if a.cts_immersive_confirmed:
+        result["cts_immersive_evidence"]=cfg["cts_immersive_evidence"]
     write_json(a.out/"scene-actions.json",actions);write_json(a.out/"config.json",cfg)
     write_json(a.out/"summary.json",result)
     capture_manifest(a.out,game,"browser-angle",images,status,cfg.get("capture_times_seconds"))

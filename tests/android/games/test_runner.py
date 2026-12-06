@@ -48,6 +48,20 @@ class AdmissionParser(unittest.TestCase):
         self.assertEqual(classify(ACTIVITY.replace("mCurrentFocus=", "GAME_ADMISSION ACTIVITY_EVIDENCE_END\nGAME_ADMISSION ACTIVITY_EVIDENCE_BEGIN\nmCurrentFocus="),PKG),"BLOCKED_AT_LAUNCH")
     def test_modal_classification(self):
         self.assertEqual(classify(ACTIVITY.replace(f"Window{{bar {PKG}/.Main}}","Window{ImmersiveModeConfirmation}"),PKG),"BLOCKED_AT_SYSTEM_DIALOG")
+    def test_cts_immersive_opt_in_only(self):
+        game=CATALOG["games"][0]
+        default=guest_script(game,"browser-angle")
+        self.assertNotIn("settings --user 0 put",default)
+        configured=guest_script(game,"browser-angle",cts_immersive_confirmed=True)
+        writes=[line for line in configured.splitlines() if "settings --user 0 put" in line]
+        self.assertEqual(writes,["timeout 12 settings --user 0 put secure immersive_mode_confirmations confirmed || cts_immersive_fail"])
+        self.assertIn("CTS_IMMERSIVE_ORIGINAL=",configured)
+        self.assertIn("CTS_IMMERSIVE_READBACK=",configured)
+        self.assertIn("CTS_IMMERSIVE_RESTORE_POLICY=discard_disposable_trial",configured)
+        self.assertLess(configured.index("CTS_IMMERSIVE_INIT_READY"),configured.index("pm install"))
+        with self.assertRaises(ValueError):
+            guest_script(game,"native-angle",cts_immersive_confirmed=True)
+        self.assertEqual(classify(READY+"GAME_ADMISSION CTS_IMMERSIVE_INIT_FAILED",PKG),"BLOCKED_AT_TEST_INIT")
     def test_post_admission_observation_bounded(self):
         game=CATALOG["games"][0]
         default=guest_script(game,"native-angle")

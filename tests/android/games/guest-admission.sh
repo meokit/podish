@@ -18,6 +18,7 @@ while :; do
     sleep 2
 done
 emit BOOT_READY
+@TEST_INITIALIZATION@
 getprop ro.hardware.egl
 getprop ro.hardware.vulkan
 @PROFILE_CHECK@

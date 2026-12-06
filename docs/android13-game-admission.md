@@ -1626,3 +1626,29 @@ the runner does not itself use a model or declare game or
 benchmark success. A fresh randomly generated scene is smoke
 only unless fixed seed/save and the complete scenario are
 independently established.
+
+### Explicit disposable CTS fullscreen-tutorial initialization
+
+For tests intentionally using the Android CTS setup convention,
+`run-browser-scene.py --cts-immersive-confirmed` opts into only
+the one-time immersive-navigation education setting. The official
+[AOSP CTS rule at 0c55e5e18](https://android.googlesource.com/platform/cts.git/+/0c55e5e18e604b0b890dc73e2d63a0cd6f2b1159%5E%21/)
+pre-confirms that tutorial for its test session. Before installing
+the game, after framework/user readiness, the disposable Browser
+guest reads the original user-0 value, writes only
+`immersive_mode_confirmations=confirmed`, and reads it back.
+The runner records original, requested and observed values and
+refuses to proceed if the write/readback gate fails. Its restore
+policy is to discard the entire isolated Browser guest trial; no
+base image, production/default configuration, credentials,
+permissions, or any other dialogs are changed. The default
+flag remains false.
+
+The unrelated real Unciv fixed-publish trial
+`unciv-browser-fixed-scene/` installed and started successfully
+but the actual focused window repeatedly remained
+`Application Error: com.android.keychain` while the Unciv Activity
+was resumed/drawn. The actual end screenshot was black apart
+from navigation. Status BLOCKED_AT_LAUNCH, no touch or game visual
+PASS, not a game-specific crash conclusion. This CTS tutorial
+option does not alter or dismiss that unrelated system error.
