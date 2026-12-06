@@ -12,7 +12,7 @@ public sealed class VirtualConsoleInput
     private volatile KernelScheduler? _scheduler;
     private TtyDiscipline? _terminal;
     private Ps2MouseInode? _mouse;
-    private EvdevInode? _evdevKeyboard, _evdevPointer;
+    private EvdevInode? _evdevKeyboard, _evdevPointer, _evdevTouchscreen;
     private int _keyboardMode = 1;
     private int _displayMode;
     private byte _leds;
@@ -43,10 +43,30 @@ public sealed class VirtualConsoleInput
     public void RegisterEvdev(SyscallManager syscalls, KernelScheduler scheduler)
     {
         syscalls.RegisterVirtualCharacterDevice("input/event0",
-            sb => _evdevKeyboard = new EvdevInode(sb, scheduler, pointer: false));
+            sb => _evdevKeyboard = new EvdevInode(sb, scheduler, EvdevInode.Kind.Keyboard));
         syscalls.RegisterVirtualCharacterDevice("input/event1",
-            sb => _evdevPointer = new EvdevInode(sb, scheduler, pointer: true));
+            sb => _evdevPointer = new EvdevInode(sb, scheduler, EvdevInode.Kind.Mouse));
         _scheduler = scheduler;
+    }
+
+    public void RegisterTouchscreen(SyscallManager syscalls, KernelScheduler scheduler)
+    {
+        syscalls.RegisterVirtualCharacterDevice("input/event2",
+            sb => _evdevTouchscreen = new EvdevInode(sb, scheduler, EvdevInode.Kind.Touchscreen));
+        _scheduler = scheduler;
+    }
+
+    public void PublishTouch(int x, int y, int width, int height, bool pressed)
+    {
+        var scheduler = _scheduler;
+        scheduler?.RunIngress(() =>
+        {
+            if (!ReferenceEquals(_scheduler, scheduler)) return;
+            (int, int)? position = width > 0 && height > 0
+                ? (ScalePointerAxis(x, width), ScalePointerAxis(y, height))
+                : null;
+            _evdevTouchscreen?.PublishTouch(position, pressed);
+        });
     }
 
     public void Detach()

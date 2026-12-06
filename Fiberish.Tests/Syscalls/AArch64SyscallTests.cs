@@ -470,7 +470,7 @@ public class AArch64SyscallTests
     public void EvdevReadReturnsNativeInputEventRecords()
     {
         using var env = new SyscallTestEnv(architecture: GuestArchitecture.AArch64);
-        var keyboard = new EvdevInode(env.Sb, env.Scheduler, pointer: false);
+        var keyboard = new EvdevInode(env.Sb, env.Scheduler, EvdevInode.Kind.Keyboard);
         var dentry = new Dentry("event0", keyboard, env.Sb.Root, env.Sb);
         var fd = env.Sm.AllocFD(new LinuxFile(dentry, FileFlags.O_RDONLY | FileFlags.O_NONBLOCK, env.Sm.AnonMount));
         keyboard.PublishKey(30, true);

@@ -48,7 +48,7 @@ public class EvdevTests
     public void AbsoluteMouse_ReportsPositionBeforeButtonAndKeepsWheelEvents()
     {
         using var env = new SyscallTestEnv();
-        var mouse = new EvdevInode(env.Sb, env.Scheduler, pointer: true);
+        var mouse = new EvdevInode(env.Sb, env.Scheduler, EvdevInode.Kind.Mouse);
         using var file = new LinuxFile(new Dentry("event1", mouse, env.Sb.Root, env.Sb),
             FileFlags.O_RDONLY | FileFlags.O_NONBLOCK, env.Sm.AnonMount);
         const uint address = 0x10000;
@@ -79,6 +79,43 @@ public class EvdevTests
         Assert.Equal(200, BinaryPrimitives.ReadInt32LittleEndian(info));
         Assert.Equal(0, BinaryPrimitives.ReadInt32LittleEndian(info[4..]));
         Assert.Equal(EvdevInode.AbsoluteMaximum, BinaryPrimitives.ReadInt32LittleEndian(info[8..]));
+    }
+
+    [Fact]
+    public void Touchscreen_ReportsDirectAbsoluteTouchAndRelease()
+    {
+        using var env = new SyscallTestEnv();
+        var touch = new EvdevInode(env.Sb, env.Scheduler, EvdevInode.Kind.Touchscreen);
+        using var file = new LinuxFile(new Dentry("event2", touch, env.Sb.Root, env.Sb),
+            FileFlags.O_RDONLY | FileFlags.O_NONBLOCK, env.Sm.AnonMount);
+        const uint address = 0x10000;
+        Span<byte> info = stackalloc byte[96];
+        Assert.Equal(4, touch.Ioctl(file, env.Task, 0x80044509, address)); // EVIOCGPROP
+        Assert.True(env.Engine.CopyFromUser(address, info[..4]));
+        Assert.Equal(2, info[0]); // INPUT_PROP_DIRECT
+        Assert.Equal(4, touch.Ioctl(file, env.Task, 0x80044520, address)); // EVIOCGBIT(0)
+        Assert.True(env.Engine.CopyFromUser(address, info[..4]));
+        Assert.Equal(11, info[0]); // EV_SYN, EV_KEY and EV_ABS
+        Assert.Equal(96, touch.Ioctl(file, env.Task, 0x80604521, address)); // EVIOCGBIT(EV_KEY)
+        Assert.True(env.Engine.CopyFromUser(address, info));
+        Assert.NotEqual(0, info[0x14a / 8] & (1 << (0x14a % 8)));
+
+        touch.PublishTouch((120, 200), true);
+        touch.PublishTouch((140, 220), true);
+        touch.PublishTouch((140, 220), true); // unchanged state must not create another event
+        touch.PublishTouch(null, false);
+        Span<byte> events = stackalloc byte[9 * 16];
+        Assert.Equal(events.Length, touch.ReadToHost(env.Task, file, events, 0));
+        AssertEvent(events, 0, 1, 0x14a, 1);
+        AssertEvent(events, 1, 3, 0, 120);
+        AssertEvent(events, 2, 3, 1, 200);
+        AssertEvent(events, 3, 0, 0, 0);
+        AssertEvent(events, 4, 3, 0, 140);
+        AssertEvent(events, 5, 3, 1, 220);
+        AssertEvent(events, 6, 0, 0, 0);
+        AssertEvent(events, 7, 1, 0x14a, 0);
+        AssertEvent(events, 8, 0, 0, 0);
+        Assert.Equal(0, touch.Poll(file, LinuxConstants.POLLIN));
     }
 
     private static void AssertEvent(ReadOnlySpan<byte> events, int index, ushort type, ushort code, int value)

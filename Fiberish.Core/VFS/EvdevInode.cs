@@ -8,16 +8,18 @@ using Fiberish.Native;
 
 namespace Fiberish.VFS;
 
-/// <summary>An evdev keyboard or absolute pointer with an independent queue per open.</summary>
+/// <summary>An evdev input device with an independent queue per open.</summary>
 internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSource
 {
     private const int EventSize32 = 16, EventSize64 = 24, MaxQueuedEvents = 256;
     private const int QueueLimit = MaxQueuedEvents * EventSize64;
     private const ushort Synchronize = 0, Key = 1, Relative = 2, Absolute = 3;
+    private const ushort BtnTouch = 0x14a;
     internal const int AbsoluteMaximum = 32767;
+    internal enum Kind { Keyboard, Mouse, Touchscreen }
     private readonly KernelScheduler _scheduler;
     private readonly byte[] _name, _keys = new byte[96], _pressed = new byte[96];
-    private readonly bool _pointer;
+    private readonly Kind _kind;
     private readonly Dictionary<LinuxFile, Client> _clients = [];
     private LinuxFile? _grab;
     private int _buttons;
@@ -30,23 +32,32 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
         internal bool Revoked;
     }
 
-    internal EvdevInode(SuperBlock sb, KernelScheduler scheduler, bool pointer)
+    internal EvdevInode(SuperBlock sb, KernelScheduler scheduler, Kind kind)
     {
         SuperBlock = sb;
         _scheduler = scheduler;
-        _pointer = pointer;
+        _kind = kind;
         Type = InodeType.CharDev;
         Mode = 0x1B6;
-        Rdev = pointer ? 0x0D41u : 0x0D40u;
+        Rdev = 0x0D40u + (uint)kind;
         Ino = 0x20000 + Rdev;
-        _name = Encoding.ASCII.GetBytes(pointer ? "Podish Mouse\0" : "Podish Keyboard\0");
-        if (pointer)
+        _name = Encoding.ASCII.GetBytes(kind switch
         {
-            for (var button = 0x110; button <= 0x112; button++) SetBit(_keys, button, true);
-        }
-        else
+            Kind.Mouse => "Podish Mouse\0",
+            Kind.Touchscreen => "Podish Touchscreen\0",
+            _ => "Podish Keyboard\0"
+        });
+        switch (kind)
         {
-            for (var code = 1; code < 256; code++) SetBit(_keys, code, true);
+            case Kind.Mouse:
+                for (var button = 0x110; button <= 0x112; button++) SetBit(_keys, button, true);
+                break;
+            case Kind.Touchscreen:
+                SetBit(_keys, BtnTouch, true);
+                break;
+            default:
+                for (var code = 1; code < 256; code++) SetBit(_keys, code, true);
+                break;
         }
     }
 
@@ -97,6 +108,26 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
             events[count++] = (Key, (ushort)(0x110 + i), down ? 1 : 0);
         }
         _buttons = buttons;
+        if (count == 0) return;
+        events[count++] = (Synchronize, 0, 0);
+        Publish(events[..count]);
+    }
+
+    internal void PublishTouch((int X, int Y)? position, bool pressed)
+    {
+        Span<(ushort Type, ushort Code, int Value)> events = stackalloc (ushort, ushort, int)[4];
+        var count = 0;
+        if (HasBit(_pressed, BtnTouch) != pressed)
+        {
+            SetBit(_pressed, BtnTouch, pressed);
+            events[count++] = (Key, BtnTouch, pressed ? 1 : 0);
+        }
+        if (pressed && position is { } point && position != _absolutePosition)
+        {
+            events[count++] = (Absolute, 0, point.X);
+            events[count++] = (Absolute, 1, point.Y);
+            _absolutePosition = point;
+        }
         if (count == 0) return;
         events[count++] = (Synchronize, 0, 0);
         Publish(events[..count]);
@@ -204,7 +235,7 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
         if (request >> 30 != 2) return -(int)Errno.ENOTTY;
 
         var number = request & 0xff;
-        if (_pointer && number is 0x40 or 0x41) // EVIOCGABS(ABS_X/ABS_Y)
+        if (_kind != Kind.Keyboard && number is 0x40 or 0x41) // EVIOCGABS(ABS_X/ABS_Y)
         {
             Span<byte> info = stackalloc byte[24];
             info.Clear();
@@ -219,13 +250,13 @@ internal sealed class EvdevInode : Inode, ITaskWaitSource, IPollNotificationSour
             0x02 => [6, 0, 0, 0, 0, 0, 1, 0], // BUS_VIRTUAL, version 1
             0x06 => _name,
             0x07 => "podish/input\0"u8,
-            0x09 => [0, 0, 0, 0], // EVIOCGPROP
+            0x09 => _kind == Kind.Touchscreen ? [2, 0, 0, 0] : [0, 0, 0, 0], // INPUT_PROP_DIRECT
             0x18 => _pressed,
             0x19 or 0x1A or 0x1B => [0, 0, 0, 0], // LED, sound, switch state
-            0x20 => _pointer ? [15, 0, 0, 0] : [3, 0, 0, 0],
+            0x20 => _kind switch { Kind.Mouse => [15, 0, 0, 0], Kind.Touchscreen => [11, 0, 0, 0], _ => [3, 0, 0, 0] },
             0x21 => _keys,
-            0x22 when _pointer => [0x40, 1], // REL_HWHEEL, REL_WHEEL
-            0x23 when _pointer => [3, 0, 0, 0], // ABS_X, ABS_Y
+            0x22 when _kind == Kind.Mouse => [0x40, 1], // REL_HWHEEL, REL_WHEEL
+            0x23 when _kind != Kind.Keyboard => [3, 0, 0, 0], // ABS_X, ABS_Y
             >= 0x22 and <= 0x3f => [0, 0, 0, 0],
             _ => []
         };
