@@ -1191,3 +1191,17 @@ Actual `layer-color-samples.json` is the offline parser output
 from the unmodified raw console and `summary-reanalyzed.json`
 keeps the result BLOCKED_OR_FAILED. The precise HWUI/GL operation
 responsible remains to be established.
+
+The follow-up ordinary GLES shared-image component control extended
+the existing transparent-clear frame with a fourth frame. The
+producer starts from a fully opaque image, draws a regular triangle
+clipped to the left half with
+`glBlendFuncSeparate(GL_ZERO,GL_ZERO,GL_ZERO,GL_ZERO)`, and verifies
+its actual RGBA becomes zero there. An independent GLES3 reader
+samples the source over blue with premultiplied blending. Actual
+`shared-image-blend-clear.log` reports all four frames, both real
+transparent holes, both independent reader transparency checks and
+process exit 0; `shared-image-blend-clear.png` is the canvas capture.
+The usual basic draw-based PorterDuff CLEAR operation therefore
+works in this component too. The full Activity HWUI hole failure
+cannot yet be attributed to generic GLES zero-factor blending.
