@@ -13,6 +13,7 @@ import {
     HTTP_RPC_RESULT_PENDING,
 } from './http-rpc-shared.mjs';
 import {dotnet} from './_framework/dotnet.js';
+import {openDataVolume, closeDataVolume, dataVolumeImports} from './podish-data-volume.mjs';
 
 let browserExportsPromise = null;
 let runtimeInstance = null;
@@ -299,6 +300,8 @@ async function getBrowserExports() {
             httpRpcCloseRequest,
         });
 
+        runtime.setModuleImports('podish-data-volume', dataVolumeImports(() => runtimeInstance.Module.HEAPU8));
+
         // Start the .NET Main (which now stays alive via Task.Delay(-1))
         void runtime.runMain();
 
@@ -311,6 +314,22 @@ async function getBrowserExports() {
 
 async function invoke(method, args) {
     const browserExports = await getBrowserExports();
+    if (method === 'StartPersistentStoredImageShell') {
+        const [imageUrl, volumeId, quotaBytes, rows, cols] = args;
+        if (new URL(imageUrl).origin !== self.location.origin)
+            throw new Error('Persistent shell image must be served from the same origin');
+        if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 0)
+            throw new Error('Invalid data volume quota');
+        const token = await openDataVolume(volumeId);
+        try {
+            const result = await browserExports.StartPersistentStoredImageShell(imageUrl, token, quotaBytes, rows, cols);
+            if (!JSON.parse(result).ok) closeDataVolume(token);
+            return result;
+        } catch (error) {
+            closeDataVolume(token);
+            throw error;
+        }
+    }
     const fn = browserExports[method];
     if (typeof fn !== 'function')
         throw new Error(`Unknown BrowserExports method: ${method}`);

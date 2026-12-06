@@ -155,6 +155,17 @@ public static partial class BrowserExports
         StartStoredImage(imageJsonUrl, rows, cols, android: false);
 
     [JSExport]
+    public static Task<string> StartPersistentStoredImageShell(string imageJsonUrl, int volumeToken,
+        double quotaBytes, int rows = 24, int cols = 80)
+    {
+        if (volumeToken <= 0 || !double.IsFinite(quotaBytes) || quotaBytes < 0 ||
+            quotaBytes != Math.Truncate(quotaBytes) || quotaBytes > 9007199254740991d)
+            return Task.FromResult(Json(false, error: "Invalid persistent volume token or quota."));
+        return StartStoredImage(imageJsonUrl, rows, cols, android: false,
+            volumeToken: volumeToken, volumeQuota: (long)quotaBytes);
+    }
+
+    [JSExport]
     public static Task<string> StartAndroidDesktop(string imageJsonUrl, int rows, int cols) =>
         StartStoredImage(imageJsonUrl, rows, cols, android: true);
 
@@ -185,7 +196,8 @@ public static partial class BrowserExports
     }
 
     private static async Task<string> StartStoredImage(string imageJsonUrl, int rows, int cols, bool android,
-        bool angleWebGpuProbe = false, bool hardwareDisplay = false, AndroidDeviceConfig? config = null)
+        bool angleWebGpuProbe = false, bool hardwareDisplay = false, AndroidDeviceConfig? config = null,
+        int volumeToken = 0, long volumeQuota = 0)
     {
         if (string.IsNullOrWhiteSpace(imageJsonUrl))
             return Json(false, error: "imageJsonUrl is required");
@@ -212,6 +224,7 @@ public static partial class BrowserExports
         context.SetLogObserver(EmitManagedLog);
 
         var touchscreen = android ? new VirtualConsoleInput() : null;
+        var dataVolume = volumeToken != 0 ? new BrowserDataVolume(volumeToken) : null;
         try
         {
             var device = android ? config ?? AndroidDeviceConfig.Default : null;
@@ -236,14 +249,20 @@ public static partial class BrowserExports
                     Tty = true,
                     TerminalRows = (ushort)rows,
                     TerminalCols = (ushort)cols,
-                    NetworkMode = NetworkMode.Host
+                    NetworkMode = NetworkMode.Host,
+                    FileSystemMounts = volumeToken == 0 ? [] :
+                    [
+                        new ContainerFileSystemMount("/data", "browser-data",
+                            runtime => PersistentIndexedSuperBlock.Open(runtime.DeviceNumbers, runtime.MemoryContext,
+                                dataVolume!, volumeQuota))
+                    ]
                 };
             var session = await context.StartWithRootFileSystemAsync(spec,
                 BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl),
                 "browserwasm",
                 imageJsonUrl);
 
-            var state = new BrowserSessionState(context, session);
+            var state = new BrowserSessionState(context, session, dataVolume);
             state.Dispatcher.Register(BrowserSabQueueKind.Input, BrowserSabInterop.EventInputBytes, payload =>
             {
                 if (payload.IsEmpty)
@@ -293,7 +312,8 @@ public static partial class BrowserExports
         }
         catch (Exception ex)
         {
-            context.Dispose();
+            try { context.Dispose(); }
+            finally { dataVolume?.Dispose(); }
             return Json(false, error: ex.ToString());
         }
     }
@@ -362,7 +382,8 @@ public static partial class BrowserExports
         }
         finally
         {
-            session.Context.Dispose();
+            try { session.Context.Dispose(); }
+            finally { session.DataVolume?.Dispose(); }
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
@@ -555,12 +576,14 @@ public static partial class BrowserExports
         return sb.ToString();
     }
 
-    private sealed class BrowserSessionState(PodishContext context, PodishContainerSession session)
+    private sealed class BrowserSessionState(PodishContext context, PodishContainerSession session,
+        BrowserDataVolume? dataVolume = null)
     {
         private readonly Lock _outputLock = new();
         private readonly Queue<(int EventType, byte[] Payload)> _pendingOutputPackets = [];
 
         public PodishContext Context { get; } = context;
+        public BrowserDataVolume? DataVolume { get; } = dataVolume;
         public PodishContainerSession Session { get; } = session;
         public BrowserEventDispatcher Dispatcher { get; } = new();
         public int? ExitCode { get; private set; }
@@ -632,6 +655,11 @@ public static partial class BrowserExports
             {
                 ExitCode = -1;
                 EmitExitPacket(-1);
+            }
+            finally
+            {
+                // Also releases the OPFS lease if kernel startup failed before mounting /data.
+                DataVolume?.Dispose();
             }
         }
 
