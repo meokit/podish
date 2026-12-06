@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.JavaScript;
@@ -7,6 +8,7 @@ using System.Runtime.Versioning;
 using System.Text;
 using Fiberish.Core;
 using Fiberish.Core.Net;
+using Fiberish.Memory;
 using Fiberish.VFS;
 using Microsoft.Extensions.Logging;
 using Podish.Core;
@@ -163,6 +165,46 @@ public static partial class BrowserExports
             return Task.FromResult(Json(false, error: "Invalid persistent volume token or quota."));
         return StartStoredImage(imageJsonUrl, rows, cols, android: false,
             volumeToken: volumeToken, volumeQuota: (long)quotaBytes);
+    }
+
+    [JSExport]
+    public static string ExportPersistentDataVolume(int volumeToken, int archiveToken, bool gzip)
+    {
+        if (volumeToken <= 0 || archiveToken <= 0 || volumeToken == archiveToken)
+            return Json(false, error: "Invalid export handles.");
+        // The worker acquires the exclusive source OPFS handle before this call.
+        // The archive is written incrementally into a distinct staging handle.
+        using var source = new BrowserDataVolume(volumeToken);
+        using var destination = new BrowserDataVolume(archiveToken);
+        try
+        {
+            if (source.Length == 0 || destination.Length != 0)
+                throw new IOException("Expected an existing volume and a fresh export file.");
+            using var memory = new MemoryRuntimeContext();
+            var superBlock = PersistentIndexedSuperBlock.Open(new DeviceNumberManager(), memory, source);
+            superBlock.Get();
+            try
+            {
+                using var output = new BrowserVolumeWriteStream(destination);
+                if (gzip)
+                {
+                    using var compressor = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: true);
+                    DataVolumeArchive.WriteTar(superBlock, compressor);
+                }
+                else
+                    DataVolumeArchive.WriteTar(superBlock, output);
+                output.Flush();
+            }
+            finally
+            {
+                superBlock.Put();
+            }
+            return Json(true);
+        }
+        catch (Exception ex)
+        {
+            return Json(false, error: ex.Message);
+        }
     }
 
     [JSExport]

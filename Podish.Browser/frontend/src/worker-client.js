@@ -632,9 +632,30 @@ export function createPodishWorkerClient() {
         })
     }
 
+    async function exportDataVolume(volumeId, gzip = false) {
+        const result = JSON.parse(await invoke('ExportPersistentDataVolume', [volumeId, gzip]))
+        if (!result.ok || !/^[0-9a-f-]{36}\.tar(?:\.gz)?$/.test(result.archiveName))
+            throw new Error(result.error || 'Invalid volume archive response')
+        const root = await navigator.storage.getDirectory()
+        const directory = await root.getDirectoryHandle('podish-data-exports-v1')
+        try {
+            const handle = await directory.getFileHandle(result.archiveName)
+            const file = await handle.getFile()
+            return {
+                file,
+                // Wait until a save/download consumer has finished reading.
+                dispose: () => directory.removeEntry(result.archiveName),
+            }
+        } catch (error) {
+            await directory.removeEntry(result.archiveName).catch(() => {})
+            throw error
+        }
+    }
+
     return {
         ready,
         invoke,
+        exportDataVolume,
         attachDesktop(canvas, hardwareDisplay = false) {
             desktopHasFrame = false
             if (hardwareDisplay) {

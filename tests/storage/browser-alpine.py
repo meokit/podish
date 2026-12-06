@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import shlex
 import sys
+import tarfile
 from threading import Thread, Lock
 from urllib.parse import urlsplit
 
@@ -44,6 +45,19 @@ window.runGuest = async (method, args, script) => {
     if (await client.writeInput(bytes) <= 0) throw Error('input was not accepted');
   } catch (error) { result.dataset.error = error.message; }
 };
+window.exportVolume = async (id) => {
+    const archive = await client.exportDataVolume(id, true);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(archive.file);
+    link.download = 'alpine-data.tar.gz';
+    document.body.append(link);
+    window.releaseArchive = async () => {
+        URL.revokeObjectURL(link.href);
+        link.remove();
+        await archive.dispose();
+    };
+    link.click();
+};
 window.endGuest = () => client.terminate();
 </script>"""
 
@@ -57,6 +71,7 @@ def main():
     p.add_argument("--chrome", default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     p.add_argument("--query", default="rawwasm=1")
     p.add_argument("--posix-probe", action="store_true")
+    p.add_argument("--export-volume", help="After successful second guest, download and inspect the complete stopped volume")
     p.add_argument("--cache-only", action="store_true", help="Run read-only command with legacy shell and assert zero warm TAR requests")
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
@@ -134,6 +149,21 @@ def main():
                         if args.posix_probe and not args.cache_only:
                             assert f"ALPINE_POSIX_{phase.upper()}_PASS" in output, output
                         print(f"PASS real Browser Alpine {phase}")
+                        if phase == "read" and args.export_volume:
+                            with page.expect_download(timeout=90000) as download:
+                                page.evaluate("id => window.exportVolume(id)", args.export_volume)
+                            archive = args.out / "alpine-data.tar.gz"
+                            download.value.save_as(str(archive))
+                            page.evaluate("window.releaseArchive()")
+                            with tarfile.open(archive) as tar:
+                                members = {m.name.removeprefix("./"): m for m in tar.getmembers()}
+                                file = members["persist/file"]
+                                assert (file.uid, file.gid, file.mode) == (1234, 2345, 0o640)
+                                assert tar.extractfile(file).read() == b"podish-persistent-alpine\n"
+                                assert members["persist/renamed"].islnk()
+                                assert members["persist/sym"].issym() and members["persist/sym"].linkname == "file"
+                                assert "tmp/storage-transient" not in members
+                            print("PASS Browser stopped-volume TAR gzip download + metadata")
                     finally:
                         try:
                             page.evaluate("window.endGuest?.()")

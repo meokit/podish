@@ -8,18 +8,43 @@ function errno(error) {
     return error?.name === 'QuotaExceededError' ? ENOSPC : EIO;
 }
 
-export async function openDataVolume(id) {
+export async function openDataVolume(id, create = true) {
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id))
         throw new Error('Invalid data volume ID');
     if (!navigator.storage?.getDirectory)
         throw new Error('OPFS persistent data storage is unavailable');
     const storage = await navigator.storage.getDirectory();
-    const directory = await storage.getDirectoryHandle('podish-data-volumes-v1', {create: true});
-    const file = await directory.getFileHandle(id + '.volume', {create: true});
+    const directory = await storage.getDirectoryHandle('podish-data-volumes-v1', {create});
+    const file = await directory.getFileHandle(id + '.volume', {create});
+    return openFileHandle(file);
+}
+
+async function openFileHandle(file) {
     const access = await file.createSyncAccessHandle(); // default exclusive read/write lease
     const token = nextToken++;
     volumes.set(token, access);
     return token;
+}
+
+// A backup is a separate, ephemeral OPFS file. No user data is put into
+// the immutable image cache, and the selected data volume is never deleted.
+export async function createVolumeExport(gzip) {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle('podish-data-exports-v1', {create: true});
+    const name = crypto.randomUUID() + (gzip ? '.tar.gz' : '.tar');
+    try {
+        const file = await directory.getFileHandle(name, {create: true});
+        return {name, token: await openFileHandle(file)};
+    } catch (error) {
+        await directory.removeEntry(name).catch(() => {});
+        throw error;
+    }
+}
+
+export async function discardVolumeExport(name) {
+    const root = await navigator.storage.getDirectory();
+    const directory = await root.getDirectoryHandle('podish-data-exports-v1');
+    await directory.removeEntry(name);
 }
 
 export function closeDataVolume(token) {

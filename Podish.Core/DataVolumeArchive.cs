@@ -1,4 +1,3 @@
-using System.Formats.Tar;
 using System.Globalization;
 using System.IO.Compression;
 using System.Text;
@@ -47,6 +46,7 @@ public static class DataVolumeArchive
             : type.CreateFileSystem(new DeviceNumberManager(), memory).ReadSuper(type, 0, store, null);
         var tempOutput = output + "." + Guid.NewGuid().ToString("N") + ".tmp";
         superBlock.Get(); // keep a reference until output is finalized
+        bool released = false;
         try
         {
             var options = new FileStreamOptions
@@ -70,11 +70,13 @@ public static class DataVolumeArchive
                 outputStream.Flush(flushToDisk: true);
             }
 
+            released = true;
+            superBlock.Put();
             File.Move(tempOutput, output, overwrite: false);
         }
         finally
         {
-            try { superBlock.Put(); }
+            try { if (!released) superBlock.Put(); }
             finally
             {
                 if (File.Exists(tempOutput)) File.Delete(tempOutput);
@@ -90,8 +92,9 @@ public static class DataVolumeArchive
         mount.Get();
         try
         {
-            using var writer = new TarWriter(output, TarEntryFormat.Pax, leaveOpen: true);
+            var writer = new PortablePaxTarWriter(output);
             WriteTree(writer, superBlock.Root, mount, ".", new Dictionary<ulong, string>());
+            writer.Finish();
         }
         finally
         {
@@ -99,56 +102,42 @@ public static class DataVolumeArchive
         }
     }
 
-    private static void WriteTree(TarWriter writer, Dentry dentry, Mount mount, string path,
+    private static void WriteTree(PortablePaxTarWriter writer, Dentry dentry, Mount mount, string path,
         Dictionary<ulong, string> seenInodes)
     {
         var inode = dentry.Inode ?? throw new IOException($"Unresolved inode at {path}.");
         var kind = inode.Type switch
         {
-            InodeType.Directory => TarEntryType.Directory,
-            InodeType.File => TarEntryType.RegularFile,
-            InodeType.Symlink => TarEntryType.SymbolicLink,
-            InodeType.Fifo => TarEntryType.Fifo,
-            InodeType.CharDev => TarEntryType.CharacterDevice,
-            InodeType.BlockDev => TarEntryType.BlockDevice,
+            InodeType.Directory => (byte)'5',
+            InodeType.File => (byte)'0',
+            InodeType.Symlink => (byte)'2',
+            InodeType.Fifo => (byte)'6',
+            InodeType.CharDev => (byte)'3',
+            InodeType.BlockDev => (byte)'4',
             _ => throw new NotSupportedException($"Cannot represent inode type {inode.Type} in a data-volume tar.")
         };
         string? firstPath = null;
         var isHardlink = inode.Type != InodeType.Directory && seenInodes.TryGetValue(inode.Ino, out firstPath);
-        if (isHardlink)
-            kind = TarEntryType.HardLink;
+        if (isHardlink) kind = (byte)'1';
 
-        var entry = new PaxTarEntry(kind, path, ExportExtendedAttributes(inode))
-        {
-            Mode = (UnixFileMode)(inode.Mode & 0xFFF),
-            Uid = inode.Uid,
-            Gid = inode.Gid,
-            ModificationTime = new DateTimeOffset(inode.MTime.ToUniversalTime())
-        };
-
-        if (isHardlink)
-            entry.LinkName = firstPath!;
-        else if (inode.Type == InodeType.Symlink)
+        string? link = firstPath;
+        int major = 0, minor = 0;
+        if (!isHardlink && inode.Type == InodeType.Symlink)
         {
             var rc = inode.Readlink(out byte[]? target);
             if (rc < 0 || target is not { Length: > 0 })
                 throw new IOException($"Could not read symlink {path}: errno {-rc}.");
-            entry.LinkName = FsEncoding.DecodeUtf8Strict(target);
+            link = FsEncoding.DecodeUtf8Strict(target);
         }
-        else if (inode.Type is InodeType.CharDev or InodeType.BlockDev)
+        else if (!isHardlink && inode.Type is InodeType.CharDev or InodeType.BlockDev)
         {
-            entry.DeviceMajor = (int)(inode.Rdev >> 8);
-            entry.DeviceMinor = (int)(inode.Rdev & 0xFF);
+            major = (int)(inode.Rdev >> 8);
+            minor = (int)(inode.Rdev & 0xFF);
         }
 
-        if (kind == TarEntryType.RegularFile)
-        {
-            using var contents = new InodeReadStream(dentry, mount);
-            entry.DataStream = contents;
-            writer.WriteEntry(entry);
-        }
-        else
-            writer.WriteEntry(entry);
+        using var contents = kind == (byte)'0' ? new InodeReadStream(dentry, mount) : null;
+        writer.WriteEntry(path, kind, inode.Mode, unchecked((uint)inode.Uid), unchecked((uint)inode.Gid),
+            UnixTimestamp(inode.MTime), ExportExtendedAttributes(inode), link, major, minor, contents);
 
         if (inode.Type != InodeType.Directory)
         {

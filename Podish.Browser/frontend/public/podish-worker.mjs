@@ -13,7 +13,7 @@ import {
     HTTP_RPC_RESULT_PENDING,
 } from './http-rpc-shared.mjs';
 import {dotnet} from './_framework/dotnet.js';
-import {openDataVolume, closeDataVolume, dataVolumeImports} from './podish-data-volume.mjs';
+import {openDataVolume, closeDataVolume, dataVolumeImports, createVolumeExport, discardVolumeExport} from './podish-data-volume.mjs';
 
 let browserExportsPromise = null;
 let runtimeInstance = null;
@@ -314,6 +314,27 @@ async function getBrowserExports() {
 
 async function invoke(method, args) {
     const browserExports = await getBrowserExports();
+    if (method === 'ExportPersistentDataVolume') {
+        const [volumeId, gzip = false] = args;
+        if (typeof gzip !== 'boolean') throw new Error('Invalid archive compression flag');
+        const source = await openDataVolume(volumeId, false);
+        let archive;
+        try {
+            archive = await createVolumeExport(gzip);
+            const result = JSON.parse(await browserExports.ExportPersistentDataVolume(source, archive.token, gzip));
+            if (!result.ok) throw new Error(result.error || 'Data export failed');
+            closeDataVolume(archive.token);
+            return JSON.stringify({ok: true, archiveName: archive.name});
+        } catch (error) {
+            if (archive) {
+                closeDataVolume(archive.token);
+                await discardVolumeExport(archive.name).catch(() => {});
+            }
+            throw error;
+        } finally {
+            closeDataVolume(source);
+        }
+    }
     if (method === 'StartPersistentStoredImageShell') {
         const [imageUrl, volumeId, quotaBytes, rows, cols] = args;
         if (new URL(imageUrl).origin !== self.location.origin)
