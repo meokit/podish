@@ -19,6 +19,7 @@ internal sealed class FuseQueryScope(FiberTask task)
 {
     [ThreadStatic] private static FuseQueryScope? _current;
     private readonly Dictionary<(FuseInode Node, FuseOp Op, FsName Name), Task<FuseReply>> _queries = new();
+    private readonly HashSet<(FuseInode Node, FuseOp Op, FsName Name)> _accounted = new();
     internal static FuseQueryScope? Current => _current;
     internal FiberTask Task => task;
 
@@ -46,13 +47,17 @@ internal sealed class FuseQueryScope(FiberTask task)
             _queries.Add(key, pending);
         }
         if (!pending.IsCompleted) throw new FuseDeferredQuery(pending);
-        return pending.GetAwaiter().GetResult();
+        var reply = pending.GetAwaiter().GetResult();
+        if (op == FuseOp.Lookup && reply.Error == 0 && reply.Data.Length >= 128 && _accounted.Add(key))
+            ((FuseSuperBlock)node.SuperBlock).RecordLookup(R64(reply.Data, 0));
+        return reply;
     }
 }
 
 internal sealed class FuseSuperBlock : SuperBlock
 {
     private readonly Dictionary<ulong, FuseInode> _nodes = new();
+    private readonly Dictionary<ulong, ulong> _lookupRefs = new();
     internal FuseConnection Connection { get; }
     private readonly int _ownerUid;
     private readonly bool _allowOther;
@@ -75,11 +80,42 @@ internal sealed class FuseSuperBlock : SuperBlock
     internal bool Allows(FiberTask task) =>
         _allowOther || task.Process.FSUID == _ownerUid;
 
-    internal FuseInode? LoadEntry(byte[] data)
+    // Each successful entry-producing request adds one kernel lookup reference.
+    // Keep one for the cached inode and return excess refs immediately. If the
+    // queue is full, retain the count and retry on a later lookup or eviction.
+    internal void RecordLookup(ulong id)
+    {
+        if (id <= 1) return;
+        var count = _lookupRefs.GetValueOrDefault(id) + 1;
+        _lookupRefs[id] = count;
+        if (count > 1) ReturnLookups(id, count - 1);
+    }
+
+    private void ReturnLookups(ulong id, ulong count)
+    {
+        if (count == 0) return;
+        var body = new byte[8];
+        U64(body, 0, count);
+        if (!Connection.SendCleanup(FuseOp.Forget, id, body, null, false)) return;
+        var remaining = _lookupRefs[id] - count;
+        if (remaining == 0) _lookupRefs.Remove(id);
+        else _lookupRefs[id] = remaining;
+    }
+
+    internal void Evict(FuseInode inode)
+    {
+        var id = inode.NodeId;
+        if (id <= 1 || !_nodes.TryGetValue(id, out var current) || !ReferenceEquals(current, inode)) return;
+        _nodes.Remove(id);
+        ReturnLookups(id, _lookupRefs.GetValueOrDefault(id));
+    }
+
+    internal FuseInode? LoadEntry(byte[] data, bool record = true)
     {
         if (data.Length < 128) return null;
         var id = R64(data, 0);
         if (id == 0) return null;
+        if (record) RecordLookup(id);
         if (!_nodes.TryGetValue(id, out var inode) || inode.IsFinalized)
         {
             inode = new FuseInode(this, id);
@@ -94,6 +130,7 @@ internal sealed class FuseSuperBlock : SuperBlock
     {
         Connection.Disconnect();
         _nodes.Clear();
+        _lookupRefs.Clear();
         base.Shutdown();
     }
 }
@@ -134,6 +171,11 @@ internal sealed class FuseInode : Inode, IContextualDirectoryInode
         try { return DateTime.UnixEpoch.AddSeconds(unchecked((long)R64(attr, sec))).AddTicks(R32(attr, nsec) / 100); }
         catch (ArgumentOutOfRangeException) { return DateTime.UnixEpoch; }
     }
+    protected override void OnEvictCache()
+    {
+        Sb.Evict(this);
+        base.OnEvictCache();
+    }
     public override uint GetLinkCountForStat() => _remoteLinks != 0 ? _remoteLinks : base.GetLinkCountForStat();
 
     internal bool Allows(FiberTask task) => Sb.Allows(task);
@@ -149,7 +191,7 @@ internal sealed class FuseInode : Inode, IContextualDirectoryInode
         if (reply.Error != 0) { SetLookupFailureError(reply.Error); return null; }
         if (reply.Data.Length >= 8 && R64(reply.Data, 0) == 0)
         { SetLookupFailureError(-(int)Errno.ENOENT); return null; }
-        var inode = Sb.LoadEntry(reply.Data);
+        var inode = Sb.LoadEntry(reply.Data, false);
         if (inode == null) { SetLookupFailureError(-(int)Errno.EIO); return null; }
         var parent = Dentries.FirstOrDefault();
         if (parent == null) { SetLookupFailureError(-(int)Errno.ENOENT); return null; }
@@ -401,6 +443,16 @@ internal sealed class FuseInode : Inode, IContextualDirectoryInode
         var body = new byte[88];
         U32(body, 0, 8); U64(body, 16, (ulong)length); // FATTR_SIZE
         return await SetattrAsync(task, body, file);
+    }
+
+    internal async ValueTask<int> FlushAsync(FiberTask task, LinuxFile file)
+    {
+        if (Type == InodeType.Directory || file.PrivateData is not Handle h) return 0;
+        var body = new byte[24];
+        U64(body, 0, h.Id);
+        U64(body, 16, unchecked((ulong)task.Process.TGID));
+        var reply = await Connection.Request(FuseOp.Flush, NodeId, body, task);
+        return reply.Error == -(int)Errno.ENOSYS ? 0 : reply.Error;
     }
 
     public override void Release(LinuxFile file)

@@ -27,6 +27,7 @@ internal sealed class FuseConnection
     internal const int MaxMessage = MaxIo + 4096;
     private const int MaxRequests = 1024;
     private readonly AsyncWaitQueue _requests;
+    private readonly AsyncWaitQueue _disconnected;
     private readonly Queue<byte[]> _incoming = new();
     private readonly Dictionary<ulong, Pending> _pending = new();
     private readonly KernelScheduler _scheduler;
@@ -42,7 +43,8 @@ internal sealed class FuseConnection
     internal bool AtomicTrunc { get; private set; }
     internal bool IsDead => _dead;
     internal bool HasRequests => _incoming.Count > 0;
-    internal QueueReadinessWatch ReadWatch => new(1, () => HasRequests || IsDead, _requests, _requests.Reset);
+    internal QueueReadinessWatch ReadWatch => new(1, () => HasRequests, _requests, _requests.Reset);
+    internal QueueReadinessWatch DisconnectWatch => new(8, () => IsDead, _disconnected);
 
     internal bool TryCloneFrom(FuseConnection source)
     {
@@ -68,6 +70,7 @@ internal sealed class FuseConnection
     {
         _scheduler = scheduler;
         _requests = new AsyncWaitQueue(scheduler);
+        _disconnected = new AsyncWaitQueue(scheduler);
     }
 
     public bool Mount(FiberTask task)
@@ -108,15 +111,16 @@ internal sealed class FuseConnection
 
     // Release/forget are enqueued from synchronous lifetime cleanup. Linux
     // expects RELEASE to receive a reply but close need not wait for it.
-    public void SendCleanup(FuseOp op, ulong node, byte[] body, FiberTask? task, bool expectReply)
+    public bool SendCleanup(FuseOp op, ulong node, byte[] body, FiberTask? task, bool expectReply)
     {
         if (_dead || !_initialized || _initError != 0 || _incoming.Count >= MaxRequests ||
             _pending.Count >= MaxRequests)
-            return;
+            return false;
         var packet = Build(op, node, body, task, out var unique);
         if (expectReply) _pending.Add(unique, new Pending(_scheduler));
         _incoming.Enqueue(packet);
         _requests.Signal();
+        return true;
     }
 
     private Pending Queue(FuseOp op, ulong node, byte[] body, FiberTask task, out ulong unique)
@@ -223,6 +227,7 @@ internal sealed class FuseConnection
         }
         _pending.Clear();
         _requests.Signal();
+        _disconnected.Signal();
     }
 
     internal static int Capacity(ArraySegment<Iovec> iovs)
@@ -308,18 +313,18 @@ internal sealed class FuseDeviceInode : Inode, ITaskContextBoundInode, ITaskWait
     }
 
     public bool RegisterWait(LinuxFile file, FiberTask task, Action callback, short events) =>
-        file.PrivateData is FuseConnection c && QueueReadinessRegistration.Register(callback, task, (short)(events | 1), c.ReadWatch);
+        file.PrivateData is FuseConnection c && QueueReadinessRegistration.Register(callback, task, (short)(events | 8), c.ReadWatch, c.DisconnectWatch);
     public IDisposable? RegisterWaitHandle(LinuxFile file, FiberTask task, Action callback, short events) =>
-        file.PrivateData is FuseConnection c ? QueueReadinessRegistration.RegisterHandle(callback, task, (short)(events | 1), c.ReadWatch) : null;
+        file.PrivateData is FuseConnection c ? QueueReadinessRegistration.RegisterHandle(callback, task, (short)(events | 8), c.ReadWatch, c.DisconnectWatch) : null;
     bool IDispatcherWaitSource.RegisterWait(LinuxFile file, IReadyDispatcher dispatcher, Action callback, short events) =>
         file.PrivateData is FuseConnection c && dispatcher.Scheduler is { } scheduler &&
-        QueueReadinessRegistration.Register(callback, scheduler, (short)(events | 1), c.ReadWatch);
+        QueueReadinessRegistration.Register(callback, scheduler, (short)(events | 8), c.ReadWatch, c.DisconnectWatch);
     IDisposable? IDispatcherWaitSource.RegisterWaitHandle(LinuxFile file, IReadyDispatcher dispatcher, Action callback, short events) =>
         file.PrivateData is FuseConnection c && dispatcher.Scheduler is { } scheduler ?
-            QueueReadinessRegistration.RegisterHandle(callback, scheduler, (short)(events | 1), c.ReadWatch) : null;
+            QueueReadinessRegistration.RegisterHandle(callback, scheduler, (short)(events | 8), c.ReadWatch, c.DisconnectWatch) : null;
     IDisposable? IDispatcherEdgeWaitSource.RegisterEdgeTriggeredWaitHandle(LinuxFile file, IReadyDispatcher dispatcher, Action callback, short events) =>
         file.PrivateData is FuseConnection c && dispatcher.Scheduler is { } scheduler ?
-            QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, scheduler, (short)(events | 1), c.ReadWatch) : null;
+            QueueReadinessRegistration.RegisterHandleOnNextSignal(callback, scheduler, (short)(events | 8), c.ReadWatch, c.DisconnectWatch) : null;
 
     public override short Poll(LinuxFile file, short events) =>
         file.PrivateData is not FuseConnection connection || connection.IsDead ? (short)8 :

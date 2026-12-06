@@ -2763,6 +2763,9 @@ LocResolvedUtimens64:
         if (!targetLoc.IsValid || targetLoc.Mount == null) return -22; // EINVAL
 
         var mount = targetLoc.Mount;
+        if (mount.SB is FuseSuperBlock &&
+            (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin)))
+            return -(int)Errno.EPERM;
         // If the path is not the root of the mount, it's not a mount point
         if (targetLoc.Dentry != mount.Root) return -22; // EINVAL
 
@@ -2792,6 +2795,9 @@ LocResolvedUtimens64:
         if (!targetLoc.IsValid || targetLoc.Mount == null) return -22; // EINVAL
 
         var mount = targetLoc.Mount;
+        if (mount.SB is FuseSuperBlock &&
+            (engine.Owner is not FiberTask task || !task.Process.HasEffectiveCapabilityOrRoot(Process.CapabilitySysAdmin)))
+            return -(int)Errno.EPERM;
         if (targetLoc.Dentry != mount.Root) return -22; // EINVAL
         if (mount == Root.Mount) return -22; // EINVAL // Cannot unmount root
 

@@ -1150,6 +1150,14 @@ public partial class SyscallManager
     {
         // IN_CLOSE happens when the last reference to the open file description goes
         // away, which LinuxFile.Close reports; closing one dup'd descriptor must not.
+        var task = engine.Owner as FiberTask;
+        if (task != null && GetFD((int)a1, task) is { OpenedInode: FuseInode inode } file)
+        {
+            using var lease = new FileIoLease(file);
+            // Remove the descriptor before yielding: another thread may reuse it.
+            if (!TryFreeFD((int)a1, task)) return -(int)Errno.EBADF;
+            return await lease.Complete(inode.FlushAsync(task, file), task);
+        }
         if (!TryFreeFD((int)a1)) return -(int)Errno.EBADF;
         return 0;
     }
