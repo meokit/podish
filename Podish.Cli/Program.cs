@@ -1399,6 +1399,10 @@ internal class Program
         androidRunCommand.AddOption(deviceConfigOption);
         androidRunCommand.AddOption(deviceImageOption);
         androidRunCommand.AddOption(deviceDryRunOption);
+        var deviceDataOption = new Option<string?>("--data-volume", "Persistent SilkFS HOST_DIRECTORY:/data");
+        var deviceQuotaOption = new Option<long?>("--data-quota-bytes", "Optional logical data quota in bytes");
+        androidRunCommand.AddOption(deviceDataOption);
+        androidRunCommand.AddOption(deviceQuotaOption);
         androidRunCommand.SetHandler(async context =>
         {
             try
@@ -1407,7 +1411,8 @@ internal class Program
                 if (new FileInfo(configPath).Length > 16384)
                     throw new ArgumentException("Device configuration is too large.");
                 var device = AndroidDeviceConfig.Parse(await File.ReadAllTextAsync(configPath));
-                var runArgs = device.NativeSoftwareRunArguments(context.ParseResult.GetValueForOption(deviceImageOption)!);
+                var runArgs = device.NativeSoftwareRunArguments(context.ParseResult.GetValueForOption(deviceImageOption)!,
+                    context.ParseResult.GetValueForOption(deviceDataOption), context.ParseResult.GetValueForOption(deviceQuotaOption));
                 if (context.ParseResult.GetValueForOption(deviceDryRunOption))
                 {
                     Console.WriteLine(JsonSerializer.Serialize(runArgs, PodishCliJsonContext.Default.StringArray));

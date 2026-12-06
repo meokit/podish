@@ -366,6 +366,7 @@ public partial class SyscallManager
     {
         options ??= new RootMountOptions();
         var flags = options.Flags ?? ParseMountFlagsFromOptions(options.Options);
+        if (sb is LayerSuperBlock) flags |= LinuxConstants.MS_RDONLY;
         var mountRoot = options.Root ?? sb.Root;
         var mount = new Mount(sb, mountRoot)
         {
@@ -944,7 +945,7 @@ public partial class SyscallManager
             : $"{sourceMount.Source}:{relativePath}";
         bindMount.FsType = "none";
         bindMount.Flags = sourceMount.Flags & (LinuxConstants.MS_NOSUID | LinuxConstants.MS_NODEV |
-                                               LinuxConstants.MS_NOEXEC);
+                                               LinuxConstants.MS_NOEXEC | LinuxConstants.MS_RDONLY);
         if (readOnly)
             bindMount.Flags |= LinuxConstants.MS_RDONLY;
         bindMount.Options = BuildMountOptions(bindMount.Flags);
@@ -1005,6 +1006,7 @@ public partial class SyscallManager
     public Mount CreateDetachedMount(SuperBlock sb, string source, string fsType, uint flags,
         string? extraOptions = null)
     {
+        if (sb is LayerSuperBlock) flags |= LinuxConstants.MS_RDONLY;
         return new Mount(sb, sb.Root)
         {
             Source = source,

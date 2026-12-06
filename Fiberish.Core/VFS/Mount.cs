@@ -11,6 +11,7 @@ public class Mount
     private static long _nextId;
     private bool _mountPointPinned;
     private int _refCount;
+    private uint _flags;
 
     public Mount(SuperBlock sb, Dentry root, Dentry? mountPoint = null, Mount? parent = null)
     {
@@ -59,7 +60,11 @@ public class Mount
     /// <summary>
     ///     Mount-specific flags (e.g., MS_RDONLY).
     /// </summary>
-    public uint Flags { get; set; }
+    public uint Flags
+    {
+        get => _flags | (SB is LayerSuperBlock ? LinuxConstants.MS_RDONLY : 0u);
+        set => _flags = value;
+    }
 
     /// <summary>
     ///     Source path for this mount (e.g., device name or "none").

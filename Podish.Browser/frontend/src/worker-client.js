@@ -68,7 +68,10 @@ export function createPodishWorkerClient() {
     const workerUrl = new URL('/podish-worker.mjs', globalThis.location?.href ?? 'http://localhost/')
     const pageSearch = globalThis.location?.search
     if (pageSearch) {
-        const rawWasm = new URLSearchParams(pageSearch).get('rawwasm')
+        const search = new URLSearchParams(pageSearch)
+        const rawWasm = search.get('rawwasm')
+        if (search.get('fuseProfile') === '1')
+            workerUrl.searchParams.set('fuseProfile', '1')
         if (rawWasm === '1' || rawWasm === 'true')
             workerUrl.searchParams.set('rawwasm', rawWasm)
     }

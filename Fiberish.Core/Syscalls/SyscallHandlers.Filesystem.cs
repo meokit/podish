@@ -176,7 +176,11 @@ public partial class SyscallManager
 
         var (parentLoc, name, err) = PathWalker.PathWalkForCreate(path.UnsafeBuffer, path.Length);
         if (err != 0) return err;
-        if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+        if (parentLoc.Mount?.IsReadOnly == true)
+        {
+            var existing = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, null, LookupFlags.NoFollow);
+            return existing.Path.IsValid && !existing.HasError ? -(int)Errno.EEXIST : -(int)Errno.EROFS;
+        }
 
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
@@ -413,7 +417,11 @@ public partial class SyscallManager
         var (parentLoc, name, err) =
             PathWalker.PathWalkForCreate(path.UnsafeBuffer, path.Length, startLoc.IsValid ? startLoc : null);
         if (err != 0) return err;
-        if (parentLoc.Mount != null && parentLoc.Mount.IsReadOnly) return -(int)Errno.EROFS;
+        if (parentLoc.Mount?.IsReadOnly == true)
+        {
+            var existing = PathWalker.PathWalkState(path.UnsafeBuffer, path.Length, startLoc.IsValid ? startLoc : null, LookupFlags.NoFollow);
+            return existing.Path.IsValid && !existing.HasError ? -(int)Errno.EEXIST : -(int)Errno.EROFS;
+        }
 
         var dentry = new Dentry(name, null, parentLoc.Dentry, parentLoc.Dentry!.SuperBlock);
         var create = DacPolicy.ComputeCreationMetadata((engine.Owner as FiberTask)?.Process, parentLoc.Dentry.Inode!,
@@ -2712,6 +2720,8 @@ LocResolvedUtimens64:
                 flags |= LinuxConstants.MS_NODEV | LinuxConstants.MS_NOSUID;
             }
 
+            if (targetMount.SB is LayerSuperBlock && (flags & LinuxConstants.MS_RDONLY) == 0)
+                return -(int)Errno.EROFS;
             var remountSet = flags & MountFlagMask;
             var remountClear = ~flags & MountFlagMask;
             targetMount.Flags = ApplyMountFlagUpdate(targetMount.Flags, remountSet, remountClear);
@@ -2752,7 +2762,7 @@ LocResolvedUtimens64:
             var bindMount = srcMount.Clone(srcDentry);
             bindMount.Source = sourceText;
             bindMount.FsType = "none"; // bind mounts show as "none" in /proc/mounts
-            bindMount.Flags = flags & MountFlagMask;
+            bindMount.Flags = (flags & MountFlagMask) | (srcMount.Flags & MountFlagMask);
             bindMount.Options = BuildMountOptions(bindMount.Flags);
 
             var attachRc = AttachDetachedMount(bindMount, targetLoc);
@@ -2804,11 +2814,8 @@ LocResolvedUtimens64:
 
         var targetPath = GetAbsolutePath(targetLoc);
 
-        // Detach mount
+        // Namespace ownership releases the mount's superblock ref.
         UnregisterMount(mount);
-
-        // Release SuperBlock reference
-        mount.SB.Put();
         return 0;
     }
 
@@ -2847,8 +2854,6 @@ LocResolvedUtimens64:
 
         // Force unmount or no active inodes
         UnregisterMount(mount);
-        mount.SB.Put();
-
         return 0;
     }
 
@@ -3181,6 +3186,8 @@ LocResolvedUtimens64:
             setMask |= LinuxConstants.MS_NODEV | LinuxConstants.MS_NOSUID;
             clearMask &= ~(LinuxConstants.MS_NODEV | LinuxConstants.MS_NOSUID);
         }
+        if (mount.SB is LayerSuperBlock && (clearMask & LinuxConstants.MS_RDONLY) != 0)
+            return -(int)Errno.EROFS;
         mount.Flags = ApplyMountFlagUpdate(mount.Flags, setMask, clearMask);
         RefreshMountOptions(mount);
 

@@ -192,7 +192,7 @@ export default function AndroidDevices() {
         logBuffer.current = ''
         setLog('')
         setNotice('')
-        setDetail('Starting a new, temporary guest.')
+        setDetail(draft.dataVolumeId ? 'Starting with persistent /data.' : 'Starting a new, temporary guest.')
         setFrameSeen(false)
         setStatus('preparing')
         try {
@@ -213,7 +213,7 @@ export default function AndroidDevices() {
                 if (payload?.[0] !== 2 || payload.length < 5) return
                 const code = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getInt32(1, true)
                 finish(session, session.stage === 'stopping' ? 'stopped' : code === 0 ? 'exited' : 'failed',
-                    `Guest exited with code ${code}. Temporary guest data discarded.`)
+                    `Guest exited with code ${code}. ${draft.dataVolumeId ? 'Persistent /data retained.' : 'Temporary guest data discarded.'}`)
             })
             client.onFrame(({width, height}) => {
                 if (current.current !== session || session.stage === 'stopping') return
@@ -247,7 +247,7 @@ export default function AndroidDevices() {
     function stop() {
         const session = current.current
         if (!session || session.stage === 'stopping') return
-        if (!globalThis.confirm('Stop this temporary session? Guest changes will be discarded.')) return
+        if (!globalThis.confirm(draft.dataVolumeId ? 'Stop this session? Persistent /data will be retained.' : 'Stop this temporary session? Guest changes will be discarded.')) return
         if (session.stage === 'preparing' || session.stage === 'loading') {
             finish(session, 'cancelled', 'Preparation cancelled; worker released.')
             return
@@ -255,8 +255,8 @@ export default function AndroidDevices() {
         session.stage = 'stopping'
         setStatus('stopping')
         setDetail('Requesting guest stop…')
-        session.stopTimer = setTimeout(() => finish(session, 'stopped', 'Stop did not acknowledge; worker terminated. Temporary guest data discarded.'), 5000)
-        void session.client.stopSession().catch(() => finish(session, 'stopped', 'Worker terminated. Temporary guest data discarded.'))
+        session.stopTimer = setTimeout(() => finish(session, 'stopped', draft.dataVolumeId ? 'Stop did not acknowledge; worker terminated. Persistent data may require recovery.' : 'Stop did not acknowledge; worker terminated. Temporary guest data discarded.'), 5000)
+        void session.client.stopSession().catch(() => finish(session, 'stopped', draft.dataVolumeId ? 'Worker terminated. Persistent data may require recovery.' : 'Worker terminated. Temporary guest data discarded.'))
     }
 
     const update = (field, value) => setDraft(previous => ({...previous, [field]: value}))
@@ -282,7 +282,7 @@ export default function AndroidDevices() {
                 </div>
                 <button type="button" className="android-secondary android-import" disabled={busy || items.length >= 40} onClick={() => importInput.current.click()}>Import profile <span>↗</span></button>
                 <input ref={importInput} type="file" accept=".json,application/json" hidden onChange={event => {void importDevice(event.target.files?.[0]); event.target.value = ''}}/>
-                <div className="android-library-footer"><span className="android-kicker">LOCAL WORKSPACE</span><p>Profiles stay in this browser. Guest storage is temporary.</p></div>
+                <div className="android-library-footer"><span className="android-kicker">LOCAL WORKSPACE</span><p>Profiles stay in this browser. Persistent /data is optional.</p></div>
             </aside>
             <main className="android-main">
                 {(storageError || notice) && <div className={`android-notice ${storageError ? 'warning' : ''}`} role="status">{storageError || notice}</div>}
@@ -294,7 +294,7 @@ export default function AndroidDevices() {
                     <button className="android-primary" type="button" onClick={() => createDevice()}>+ Create your first device</button>
                     <small>Preview · experimental single touch · no APK installation yet</small>
                 </section> : <>
-                    <div className="android-main-heading"><div><div className="android-kicker">DEVICE / ANDROID 13</div><h1>{draft.name || 'New device'}</h1><p>ARM64 · Software graphics · Temporary storage</p></div>
+                    <div className="android-main-heading"><div><div className="android-kicker">DEVICE / ANDROID 13</div><h1>{draft.name || 'New device'}</h1><p>ARM64 · Software graphics · {draft.dataVolumeId ? 'Persistent storage' : 'Temporary storage'}</p></div>
                         <div className="android-heading-actions"><button type="button" className="android-secondary" disabled={busy || Boolean(invalid)} onClick={() => saveDownload(draft)}>Export JSON</button>
                             {selected && <button type="button" className="android-text-button" disabled={busy} onClick={removeDevice}>Remove</button>}</div></div>
                     <div className="android-device-grid">
@@ -323,13 +323,17 @@ export default function AndroidDevices() {
                                 <p className="android-hint">Same-origin image.json with Android 13 software Wayland HWC. <a href="https://github.com/meokit/podish" target="_blank" rel="noreferrer">Build source ↗</a></p>
                                 <div className="android-field"><span>Guest memory budget</span><div className="android-segments">{policy.memoryMiB.map(value => <button type="button" key={value} aria-pressed={draft.memoryMiB === value} onClick={() => update('memoryMiB', value)}>{value / 1024} GiB</button>)}</div><p className="android-hint">1.5 GiB reference. Other budgets are experimental; not total host memory.</p></div>
                                 <div className="android-field"><span>Screen orientation</span><div className="android-segments">{Object.entries(policy.orientations).map(([key, size]) => <button type="button" key={key} aria-pressed={draft.orientation === key} onClick={() => update('orientation', key)}><span>{key === 'landscape' ? 'Landscape' : 'Portrait'}</span><small>{size.width} × {size.height}</small></button>)}</div></div>
+                                <label>Persistent data volume ID<input value={draft.dataVolumeId ?? ''} maxLength={80} spellCheck={false} autoComplete="off" onChange={event => setDraft(value => ({...value, dataVolumeId: event.target.value || null, dataQuotaBytes: event.target.value ? value.dataQuotaBytes ?? 0 : 0}))} placeholder="Optional · per-device ID"/></label>
+                                {draft.dataVolumeId && <label>Data quota (bytes, 0 = unlimited)<input type="number" min="0" step="1" value={draft.dataQuotaBytes ?? 0} onChange={event => update('dataQuotaBytes', Number(event.target.value))}/></label>}
+                                <p className="android-hint">Persistent mode uses an immutable prepared image and a separate OPFS SilkFS /data. Choose a unique ID per device; reusing an ID reopens that volume.</p>
+                                <label>External storage mode<select value={draft.externalStorage ?? 'guest'} onChange={event => update('externalStorage', event.target.value)}><option value="guest">Guest default</option><option value="bind">Direct bind (patched vold)</option><option value="fuse">FUSE (patched vold)</option></select></label>
                                 <details className="android-advanced"><summary>Advanced preferences</summary><div className="android-field"><span>Requested frame rate</span><div className="android-segments">{policy.fps.map(value => <button type="button" key={value} aria-pressed={draft.fps === value} onClick={() => update('fps', value)}>{value} fps</button>)}</div><p className="android-hint">Guest boot property, not measured FPS.</p></div></details>
                             </fieldset>
                             {invalid && <p className="android-warning" role="alert">{invalid}</p>}
                             <button type="button" className="android-save" disabled={busy || Boolean(invalid) || !dirty} onClick={saveDevice}>{selected ? 'Save changes' : 'Save device'}</button>
                         </section>
                     </div>
-                    <section className="android-capabilities"><div><span className="android-kicker">MANAGED BY PODISH</span><h2>Runtime profile</h2></div><dl><div><dt>Processor</dt><dd>1 vCPU · Exact Wasm profile</dd></div><div><dt>Graphics</dt><dd>Software / Wayland SHM</dd></div><div><dt>Storage</dt><dd>Temporary tmpfs</dd></div><div><dt>Network</dt><dd>Browser host bridge</dd></div></dl><p>Single-touch input is experimental. Audio, APK installation, pause and persistent guest data are not available in this preview. Hardware graphics remain experimental.</p></section>
+                    <section className="android-capabilities"><div><span className="android-kicker">MANAGED BY PODISH</span><h2>Runtime profile</h2></div><dl><div><dt>Processor</dt><dd>1 vCPU · Exact Wasm profile</dd></div><div><dt>Graphics</dt><dd>Software / Wayland SHM</dd></div><div><dt>Storage</dt><dd>{draft.dataVolumeId ? 'Read-only root + SilkFS /data' : 'Temporary tmpfs'}</dd></div><div><dt>Network</dt><dd>Browser host bridge</dd></div></dl><p>Single-touch input is experimental. Audio, APK installation, and pause are not available in this preview. Hardware graphics remain experimental.</p></section>
                     {showLog && <section className="android-panel android-diagnostics"><div className="android-panel-head"><div><span className="android-kicker">LOCAL LOGS</span><h2>Boot diagnostics</h2></div><button type="button" className="android-secondary" disabled={!log || !navigator.clipboard} onClick={() => void navigator.clipboard.writeText(log).then(() => setNotice('Diagnostics copied. Review for private paths before sharing.'), error => setNotice(`Copy failed: ${error.message}`))}>Copy output</button></div><pre>{log || 'No boot output yet.'}</pre><p className="android-hint">Last 48,000 characters; not saved or uploaded. Engine output may include image paths.</p></section>}
                 </>}
             </main>

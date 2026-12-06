@@ -319,6 +319,11 @@ public sealed class ContainerRuntimeService
                 : request.FileSystemBackend == ContainerFileSystemBackend.Hostfs && request.UseOverlay
                     ? ContainerFileSystemBackend.OverlaySilkfs
                     : request.FileSystemBackend;
+            var separatedAndroid = request.EnableAndroidBinder &&
+                (request.DataVolume?.EndsWith(":/data", StringComparison.Ordinal) == true ||
+                 request.FileSystemMounts.Any(m => m.GuestPath == "/data"));
+            if (separatedAndroid && !hasRootFileSystemFactory && fsBackend != ContainerFileSystemBackend.Layerfs)
+                throw new ContainerConfigurationException("Persistent Android /data requires an immutable layerfs root.");
             if (fsBackend is ContainerFileSystemBackend.OverlaySilkfs or ContainerFileSystemBackend.OverlayTmpfs)
             {
                 if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
@@ -373,7 +378,7 @@ public sealed class ContainerRuntimeService
                 {
                     if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
                             out immutableLayerProvider, out var layerError, repairIndexes: false,
-                            memoryContext: runtime.MemoryContext))
+                            memoryContext: runtime.MemoryContext, androidBootStorage: separatedAndroid))
                         throw new ContainerConfigurationException(layerError);
 
                     rootSb = layerLowerSb!;
@@ -395,6 +400,9 @@ public sealed class ContainerRuntimeService
                     fsType = "hostfs";
                     source = request.RootfsPath;
                 }
+
+                if (separatedAndroid && fsType != "layerfs")
+                    throw new ContainerConfigurationException("Persistent Android /data requires an immutable layerfs root.");
 
                 request.TestSuperBlockObserver?.Invoke(rootSb);
                 runtime.Syscalls.MountRoot(rootSb, new SyscallManager.RootMountOptions
@@ -422,6 +430,8 @@ public sealed class ContainerRuntimeService
             {
                 var managedMounts = new List<ContainerFileSystemMount>(request.FileSystemMounts);
                 managedMounts.AddRange(request.TmpfsMounts.Select(ContainerStorageMounts.Tmpfs));
+                if (separatedAndroid)
+                    managedMounts.AddRange(AndroidBootStorage.Mounts(runtime));
                 NativeDataVolume? nativeVolume = null;
                 if (request.DataVolumeFormat != "silkfs")
                     throw new ContainerConfigurationException("Data volume format must be silkfs.");
@@ -1014,7 +1024,7 @@ public sealed class ContainerRuntimeService
 
     private bool TryCreateLayerLower(DeviceNumberManager devNumbers, string ociStoreDir, out SuperBlock? lowerSb,
         out IDisposable? provider,
-        out string error, bool repairIndexes = true, MemoryRuntimeContext? memoryContext = null)
+        out string error, bool repairIndexes = true, MemoryRuntimeContext? memoryContext = null, bool androidBootStorage = false)
     {
         lowerSb = null;
         provider = null;
@@ -1146,6 +1156,8 @@ public sealed class ContainerRuntimeService
             }
 
         var merged = OciLayerIndexMerger.Merge(layerIndexes);
+        if (androidBootStorage)
+            AndroidBootStorage.PrepareIndex(merged);
         var layerType = FileSystemRegistry.Get("layerfs");
         if (layerType == null)
         {

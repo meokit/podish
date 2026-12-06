@@ -244,7 +244,16 @@ public static partial class BrowserExports
         StartStoredImage(imageJsonUrl, rows, cols, android: true, hardwareDisplay: true);
 
     [JSExport]
-    public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols)
+    public static Task<string> StartAndroidDevice(string imageJsonUrl, string configJson, int rows, int cols) =>
+        StartAndroidDeviceCore(imageJsonUrl, configJson, 0, rows, cols);
+
+    [JSExport]
+    public static Task<string> StartPersistentAndroidDevice(string imageJsonUrl, string configJson,
+        int volumeToken, int rows, int cols) =>
+        StartAndroidDeviceCore(imageJsonUrl, configJson, volumeToken, rows, cols);
+
+    private static Task<string> StartAndroidDeviceCore(string imageJsonUrl, string configJson,
+        int volumeToken, int rows, int cols)
     {
         try
         {
@@ -253,7 +262,10 @@ public static partial class BrowserExports
             if (uri.Scheme is not ("http" or "https") || uri.AbsolutePath != config.ImagePath ||
                 uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0)
                 return Task.FromResult(Json(false, error: "Image URL does not match the device profile."));
-            return StartStoredImage(imageJsonUrl, rows, cols, android: true, config: config);
+            if ((config.DataVolumeId != null) != (volumeToken > 0) || volumeToken < 0)
+                return Task.FromResult(Json(false, error: "Persistent profile requires a leased OPFS data volume."));
+            return StartStoredImage(imageJsonUrl, rows, cols, android: true, config: config,
+                volumeToken: volumeToken, volumeQuota: config.DataQuotaBytes);
         }
         catch (Exception ex) when (ex is ArgumentException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
         {
@@ -284,7 +296,7 @@ public static partial class BrowserExports
         var context = new PodishContext(new PodishContextOptions
         {
             WorkDir = workDir,
-            LogLevel = "warn"
+            LogLevel = android && Environment.GetEnvironmentVariable("PODISH_FUSE_PROFILE") == "1" ? "info" : "warn"
         });
 
         context.SetLogObserver(EmitManagedLog);
@@ -294,6 +306,8 @@ public static partial class BrowserExports
         try
         {
             var device = android ? config ?? AndroidDeviceConfig.Default : null;
+            var dataMount = dataVolume == null ? null : new ContainerFileSystemMount("/data", "browser-data",
+                runtime => dataVolume.Open(runtime.DeviceNumbers, runtime.MemoryContext, volumeQuota));
             var spec = device is not null
                 ? device.CreateBrowserSpec(imageJsonUrl, (ushort)rows, (ushort)cols, (runtime, scheduler, uts, ownerPid) =>
                 {
@@ -304,7 +318,7 @@ public static partial class BrowserExports
                         BrowserAngleWebGpuProbe.Register(runtime, hardwareDisplay);
                     if (hardwareDisplay)
                         BrowserAngleGles.Register(runtime);
-                }, hardwareDisplay)
+                }, hardwareDisplay, dataMount)
                 : new PodishRunSpec
                 {
                     Name = "browser-layer-shell",
@@ -317,14 +331,11 @@ public static partial class BrowserExports
                     TerminalCols = (ushort)cols,
                     NetworkMode = NetworkMode.Host,
                     TmpfsMounts = volumeToken == 0 ? [] : ["/tmp", "/run"],
-                    FileSystemMounts = volumeToken == 0 ? [] :
-                    [
-                        new ContainerFileSystemMount("/data", "browser-data",
-                            runtime => dataVolume!.Open(runtime.DeviceNumbers, runtime.MemoryContext, volumeQuota))
-                    ]
+                    FileSystemMounts = dataMount == null ? [] : [dataMount]
                 };
             var session = await context.StartWithRootFileSystemAsync(spec,
-                BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl, readOnlyRoot: volumeToken != 0),
+                BrowserLayerRootfs.CreateRootFileSystemFactory(imageJsonUrl, readOnlyRoot: volumeToken != 0,
+                    androidBootStorage: android && volumeToken != 0),
                 "browserwasm",
                 imageJsonUrl);
 

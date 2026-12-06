@@ -99,6 +99,46 @@ public sealed class DataVolumeMountTests
     }
 
     [Fact]
+    public void AndroidBootDirectoriesPreserveModesAndNeverMaskImageContents()
+    {
+        using var memory = new MemoryRuntimeContext();
+        using var runtime = KernelRuntime.BootstrapBare(false, memoryContext: memory);
+        var index = new LayerIndex();
+        index.AddEntry(new LayerIndexEntry("/cache", InodeType.Directory, 0x1f8, 1000, 2001));
+        index.AddEntry(new LayerIndexEntry("/system/bin/init", InodeType.File, 0x1ed));
+        AndroidBootStorage.PrepareIndex(index);
+        Assert.True(index.TryGetEntry("/run", out _));
+        Assert.True(index.TryGetEntry("/system/bin/init", out _));
+        Assert.True(index.TryGetEntry("/data", out _));
+
+        var type = FileSystemRegistry.Get("layerfs")!;
+        var lower = type.CreateFileSystem(runtime.DeviceNumbers, memory).ReadSuper(type, 0, "android",
+            new LayerMountOptions { Index = index });
+        runtime.Syscalls.MountRoot(lower, new SyscallManager.RootMountOptions { FsType = "layerfs", Options = "ro,relatime" });
+        try
+        {
+            foreach (var mount in AndroidBootStorage.Mounts(runtime).ToArray())
+                ContainerStorageMounts.Mount(runtime, mount);
+            var cache = runtime.Syscalls.PathWalk("/cache");
+            Assert.Equal("tmpfs", cache.Mount!.FsType);
+            Assert.Equal(0x1f8, cache.Dentry!.Inode!.Mode);
+            Assert.Equal(1000, cache.Dentry.Inode.Uid);
+            Assert.Equal(2001, cache.Dentry.Inode.Gid);
+            Assert.Equal(0x3ff, runtime.Syscalls.PathWalk("/tmp").Dentry!.Inode!.Mode);
+            Assert.True(runtime.Syscalls.PathWalk("/system/bin/init").Mount!.IsReadOnly);
+            Assert.Equal("layerfs", runtime.Syscalls.PathWalk("/data").Mount!.FsType);
+        }
+        finally { runtime.Syscalls.Close(); }
+
+        var seededApex = new LayerIndex();
+        seededApex.AddEntry(new LayerIndexEntry("/apex/com.android.runtime", InodeType.Directory, 0x1ed));
+        Assert.Throws<ContainerConfigurationException>(() => AndroidBootStorage.PrepareIndex(seededApex));
+        var symlink = new LayerIndex();
+        symlink.AddEntry(new LayerIndexEntry("/data", InodeType.Symlink, 0x1ff, SymlinkTarget: "/system"));
+        Assert.Throws<ContainerConfigurationException>(() => AndroidBootStorage.PrepareIndex(symlink));
+    }
+
+    [Fact]
     public void ExportProducesStoppedVolumePaxArchiveWithIdentityAndMetadata()
     {
         using var workspace = new TestWorkspace("podish-data-export-");

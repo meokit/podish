@@ -8,6 +8,11 @@
     "orientation": "landscape",
     "fps": 30
   },
+  "optional": {
+    "dataVolumeId": null,
+    "dataQuotaBytes": 0,
+    "externalStorage": "guest"
+  },
   "browser": {
     "memoryMiB": [1024, 1536, 2048],
     "orientations": {

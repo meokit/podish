@@ -264,9 +264,10 @@ async function getBrowserExports() {
         return browserExportsPromise;
 
     browserExportsPromise = (async () => {
-        const runtime = await dotnet
-            .withResourceLoader(resolveBootResource)
-            .create();
+        const builder = dotnet.withResourceLoader(resolveBootResource);
+        if (new URL(self.location.href).searchParams.get('fuseProfile') === '1')
+            builder.withEnvironmentVariable('PODISH_FUSE_PROFILE', '1');
+        const runtime = await builder.create();
         runtimeInstance = runtime;
 
         runtime.setModuleImports('podish-worker.mjs', {
@@ -366,11 +367,28 @@ async function invoke(method, args) {
             throw error;
         }
     }
+    if (method === 'StartPersistentAndroidDevice')
+        throw new Error('Use StartAndroidDevice to lease persistent storage');
+    if (method === 'StartAndroidDevice') {
+        const [imageUrl, configJson, rows, cols] = args;
+        if (new URL(imageUrl).origin !== self.location.origin)
+            throw new Error('Device image must be served from the same origin');
+        const config = JSON.parse(configJson);
+        if (config.dataVolumeId != null) {
+            const token = await openDataVolume(config.dataVolumeId);
+            try {
+                const result = await browserExports.StartPersistentAndroidDevice(imageUrl, configJson, token, rows, cols);
+                if (!JSON.parse(result).ok) closeDataVolume(token);
+                return result;
+            } catch (error) {
+                closeDataVolume(token);
+                throw error;
+            }
+        }
+    }
     const fn = browserExports[method];
     if (typeof fn !== 'function')
         throw new Error(`Unknown BrowserExports method: ${method}`);
-    if (method === 'StartAndroidDevice' && new URL(args[0]).origin !== self.location.origin)
-        throw new Error('Device image must be served from the same origin');
     if (method === 'StartAndroidDesktopWithWebGpu') {
         if (!desktopGpuCanvas || !await prepareAngleWebGpuProbe(desktopGpuCanvas))
             throw new Error('Android WebGPU display initialization failed');

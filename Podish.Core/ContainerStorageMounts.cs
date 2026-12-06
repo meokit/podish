@@ -87,14 +87,16 @@ internal static class ContainerStorageMounts
     internal static bool TargetsOverlap(string a, string b) =>
         a == b || a.StartsWith(b + "/", StringComparison.Ordinal) || b.StartsWith(a + "/", StringComparison.Ordinal);
 
-    internal static ContainerFileSystemMount Tmpfs(string path) => new(path, "tmpfs", runtime =>
+    // /tmp is sticky and world-writable; other generic tmpfs mounts start at 0755.
+    internal static ContainerFileSystemMount Tmpfs(string path) => Tmpfs(path, path == "/tmp" ? 0x3ff : 0x1ed, 0, 0);
+
+    internal static ContainerFileSystemMount Tmpfs(string path, int mode, int uid, int gid) => new(path, "tmpfs", runtime =>
     {
         var type = FileSystemRegistry.Get("tmpfs") ?? throw new InvalidOperationException("tmpfs not registered.");
         var sb = type.CreateFileSystem(runtime.DeviceNumbers, runtime.MemoryContext).ReadSuper(type, 0, "tmpfs", null);
-        if (path == "/tmp")
-            sb.Root.Inode!.Mode = 0x3ff; // 01777 sticky writable temporary directory
-        else
-            sb.Root.Inode!.Mode = 0x1ed; // 0755
+        sb.Root.Inode!.Mode = mode;
+        sb.Root.Inode.Uid = uid;
+        sb.Root.Inode.Gid = gid;
         return sb;
     });
 
