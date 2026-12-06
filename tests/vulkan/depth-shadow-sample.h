@@ -246,7 +246,7 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
                     CHECK(diff >= -1 && diff <= 1);
                 }
             } else
-                CHECK(pixels[y * 32 + x] == (inside ? (patch ? 0xff000000u : 0xff000040u) : 0xff00ffffu));
+                CHECK(pixels[y * 32 + x] == (inside ? (patch ? 0xff000000u : 0xff000040u) : 0xffffffffu));
             occluded += inside;
         }
     CHECK(occluded == 288);
@@ -260,6 +260,7 @@ static int sample_rendered_image(void* loader, VkDevice device, VkQueue queue, V
     for (unsigned i = 0; i < 2; i++)
         vkDestroySampler(device, samplers[i], NULL);
     line(hdr ? "PASS: native RGBA16F rendered values sampled into RGBA8, 1024 HDR-to-color pixels"
-             : "PASS: actual depth attachment -> raw depth and compare sampler, 288 occluded / 736 lit pixels");
+             : "PASS: actual depth attachment -> raw depth and implicit/explicit compare sampler, 288 occluded / 736 "
+               "lit pixels");
     return 0;
 }

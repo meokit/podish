@@ -2270,3 +2270,16 @@ D16 and D32 pass both RP2 and dynamic rendering on KosmicKrisp.
 Host modes are filtered by their actual mode bits. Layered,
 multiview and mixed-layout depth-only resolve remain outside the
 reviewed domain.
+
+### Explicit depth comparison LOD
+
+The validated fragment shadow domain now accepts native
+OpImageSampleDrefExplicitLod with the Lod operand and constant
+zero, in addition to implicit comparison. This matches the
+currently single-mip depth view and LOD-zero sampler; arbitrary
+LOD, offsets and derivatives remain excluded. The real raw-depth
+fixture now places independent implicit and explicit nearest
+comparison results in G and B. All 1024 pixels match both
+comparison and raw depth oracles for D16/D32 across all three
+render scopes. The unsupported fixture tests nonzero explicit
+LOD instead of rejecting the whole explicit opcode.

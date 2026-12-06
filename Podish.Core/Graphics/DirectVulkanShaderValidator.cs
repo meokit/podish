@@ -287,7 +287,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
             VectorExtractDynamic = 77, VectorInsertDynamic = 78, VectorShuffle = 79, CompositeConstruct = 80, CompositeExtract = 81, CopyObject = 83, Bitcast = 124,
             ImageRead = 98, ImageWrite = 99,
             IAdd = 128, IMul = 132, ULessThan = 176, SLessThan = 177,
-            SampledImage = 86, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88, ImageSampleDrefImplicitLod = 89,
+            SampledImage = 86, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88, ImageSampleDrefImplicitLod = 89, ImageSampleDrefExplicitLod = 90,
             Decorate = 71, MemberDecorate = 72,
             DecorationGroup = 73, GroupDecorate = 74, GroupMemberDecorate = 75,
             ControlBarrier = 224, MemoryBarrier = 225, LoopMerge = 246, SelectionMerge = 247, Label = 248, Branch = 249, BranchConditional = 250, Switch = 251, Return = 253, Unreachable = 255, GroupNonUniformElect = 333
@@ -764,7 +764,7 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                 _storageImageAccesses.Add(root, (global, read, !read));
                 return true;
             }
-            if (opaqueResult || op is Op.SampledImage or Op.ImageSampleImplicitLod or Op.ImageSampleExplicitLod or Op.ImageSampleDrefImplicitLod)
+            if (opaqueResult || op is Op.SampledImage or Op.ImageSampleImplicitLod or Op.ImageSampleExplicitLod or Op.ImageSampleDrefImplicitLod or Op.ImageSampleDrefExplicitLod)
             {
                 if (_model is not (Vertex or Fragment or Compute)) return false;
                 switch (op)
@@ -792,7 +792,10 @@ internal sealed unsafe class DirectVulkanShaderValidator : IDisposable
                         _sampledValues.Add(resultId, (image, sampler, 0));
                         return true;
                     case Op.ImageSampleDrefImplicitLod:
-                        if (_model != Fragment || w.Length != 6 || !Float32(typeId) ||
+                    case Op.ImageSampleDrefExplicitLod:
+                        bool explicitCompare = op == Op.ImageSampleDrefExplicitLod;
+                        if (_model != Fragment || w.Length != (explicitCompare ? 8 : 6) || !Float32(typeId) ||
+                            explicitCompare && (w[6] != 2 || !_floatConstants.TryGetValue(w[7], out float compareLod) || compareLod != 0) ||
                             !_sampledValues.TryGetValue(w[3], out var shadow) ||
                             !_shadowImageTypes.Contains(_types[_valueTypes[w[3]]].A) ||
                             FloatInterfaceComponents(_valueTypes[w[4]]) is not (2 or 3) ||
