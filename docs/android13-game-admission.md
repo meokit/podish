@@ -782,3 +782,12 @@ with managed mesh, texture and shader counts. Its actual final
 is NO_GAME_FRAME; do not convert CAPTURES_PENDING_QA into gameplay PASS.
 The install capacity was genuine (1,062,600 KiB available out of
 1,572,864 KiB). No related fatal or host runtime failure was detected.
+
+Browser TPS GLES (`tps-browser-capacity/`) reached the real framework
+boot gate, with /data actual 1,572,864 KiB total and 1,100,364 KiB available
+before installing the signed 466 MiB APK. The unmodified PackageInstaller
+reported `INSTALL_FAILED_INSUFFICIENT_STORAGE`; its bounded 90-second
+guest command also returned 124. Admission is BLOCKED_AT_INSTALL, no
+activity start, no game frame (actual final canvas pale grey). Do not
+infer from the pre-install bytes alone that PackageInstaller had sufficient
+staging/extraction capacity or change the quota/check to force admission.
