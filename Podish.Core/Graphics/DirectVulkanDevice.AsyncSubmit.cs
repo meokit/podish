@@ -12,7 +12,11 @@ internal sealed unsafe partial class DirectVulkanDevice
         ulong[] SignalTokens, ulong[] SignalValues, ulong[] SignalStages, bool Sync2, ResourceRange[] Resources, DeferredImageUse[] Images, ulong[] Graphics, DescriptorSet[] DescriptorSets, bool ExplicitGroup, bool ReadyGraphics)
     {
         internal ulong NativeFence;
-        internal bool Submitted, ObservedNotReady;
+        internal bool Submitted, ObservedNotReady, ConcurrentObserved;
+        internal ulong Sequence;
+        // Disjoint allocation identity, not just distinct object tokens:
+        // aliased buffers/images cannot overlap native submissions.
+        internal ulong[] AllocationTokens = [];
         internal uint GraphicsDomain => Command!.ReadyGraphicsDomain | (Fence == 0 ? 4u : 0u);
     }
 
@@ -28,6 +32,8 @@ internal sealed unsafe partial class DirectVulkanDevice
         internal long RetirementGeneration;
         internal bool DeferredUnknown;
         internal uint ObservedGraphicsNotReady, ObservedGraphicsRetirement;
+        internal ulong NextDeferredSequence;
+        internal uint ObservedNativePairs;
         internal bool ExtensionQueueBusy => DeferredSubmits.Count != 0;
     }
 
@@ -327,6 +333,10 @@ internal sealed unsafe partial class DirectVulkanDevice
         var record = new DeferredSubmit(command, fence, waitTokens.ToArray(), waitValues.ToArray(), waitStages.ToArray(),
             signalTokens.ToArray(), signalValues.ToArray(), signalStages.ToArray(), sync2, DeferredResources(d, command, readyGraphics), DeferredImages(d, command),
             command?.UsedGraphics.ToArray() ?? [], command?.UsedDescriptorSets.ToArray() ?? [], explicitGroup, readyGraphics);
+        record.Sequence = ++d.NextDeferredSequence;
+        if (readyGraphics)
+            record.AllocationTokens = record.Resources.Select(range => range.MemoryToken)
+                .Concat(record.Images.Select(use => use.MemoryToken)).Distinct().ToArray();
         // Allocate the retirement capability before admitting native work.
         // A timer allocation failure cannot strand an already-submitted
         // native command. Future-only queues keep this timer disarmed.
@@ -441,11 +451,61 @@ internal sealed unsafe partial class DirectVulkanDevice
 
     private static void CancelUnsubmitted(Device d)
     {
-        DeferredSubmit? running = d.DeferredSubmits.TryPeek(out var first) && first.Submitted ? first : null;
-        foreach (var entry in d.DeferredSubmits)
-            if (!entry.Submitted && entry.Command != null) entry.Command.State = CommandState.Invalid;
-        d.DeferredSubmits.Clear();
-        if (running != null) d.DeferredSubmits.Enqueue(running);
+        // Retain the entire native-submitted prefix, even on owner close
+        // or device loss. Unknown completion must quarantine every such
+        // object's native lifetime, not just the first fence.
+        int count = d.DeferredSubmits.Count;
+        for (int i = 0; i < count; i++)
+        {
+            var entry = d.DeferredSubmits.Dequeue();
+            if (entry.Submitted) d.DeferredSubmits.Enqueue(entry);
+            else if (entry.Command != null) entry.Command.State = CommandState.Invalid;
+        }
+    }
+
+    private void ObserveGraphicsNotReady(Device d, DeferredSubmit item)
+    {
+        if (!item.ReadyGraphics) return;
+        item.ObservedNotReady = true;
+        uint domain = item.GraphicsDomain, bit = 1u << (int)domain;
+        if ((d.ObservedGraphicsNotReady & bit) != 0) return;
+        d.ObservedGraphicsNotReady |= bit;
+        _logger.LogInformation("Direct Vulkan ready graphics native fence NOT_READY; retirement scheduled (queue {QueueToken}) domain={Domain}", d.QueueToken, domain);
+    }
+
+    private void TryDispatchIndependentGraphics(Device d, DeferredSubmit head)
+    {
+        if (d.Lost || d.DeferredClosing || !head.ReadyGraphics) return;
+        // Exactly two native submissions at most, and only a ready,
+        // allocation-disjoint graphics pair. No bypass of a queued
+        // dependency, no shared/aliased allocation, no timeline or binary
+        // projection. All objects remain reserved in the original FIFO.
+        var entries = d.DeferredSubmits.GetEnumerator();
+        if (!entries.MoveNext() || !entries.MoveNext()) return;
+        var next = entries.Current;
+        if (next.Submitted || !next.ReadyGraphics) return;
+        foreach (ulong allocation in next.AllocationTokens)
+            if (Array.IndexOf(head.AllocationTokens, allocation) >= 0) return;
+        if (NativeDeferredSubmit(d, next) != Success)
+        {
+            MarkDeviceLost(d);
+            return;
+        }
+
+        // Native evidence: query the second fence first, then the first.
+        // Neither fence can be reset while pending, so two NOT_READY
+        // observations in this order prove simultaneous native flight.
+        uint pairBit = 1u << (int)head.GraphicsDomain;
+        if ((d.ObservedNativePairs & pairBit) == 0 &&
+            ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, next.NativeFence) == NotReady &&
+            ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, head.NativeFence) == NotReady)
+        {
+            d.ObservedNativePairs |= pairBit;
+            head.ConcurrentObserved = next.ConcurrentObserved = true;
+            ObserveGraphicsNotReady(d, next);
+            _logger.LogInformation("Direct Vulkan ready graphics two native fences NOT_READY (queue {QueueToken}) submissions={First},{Second} domain={Domain}",
+                d.QueueToken, head.Sequence, next.Sequence, head.GraphicsDomain);
+        }
     }
 
     private void PumpDeferred(Device d)
@@ -464,16 +524,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             int status = ((delegate* unmanaged<nint, ulong, int>)d.GetFenceStatus)(d.Handle, item.NativeFence);
             if (status == NotReady)
             {
-                if (item.ReadyGraphics)
-                {
-                    item.ObservedNotReady = true;
-                    uint domain = item.GraphicsDomain, bit = 1u << (int)domain;
-                    if ((d.ObservedGraphicsNotReady & bit) == 0)
-                    {
-                        d.ObservedGraphicsNotReady |= bit;
-                        _logger.LogInformation("Direct Vulkan ready graphics native fence NOT_READY; retirement scheduled (queue {QueueToken}) domain={Domain}", d.QueueToken, domain);
-                    }
-                }
+                ObserveGraphicsNotReady(d, item);
+                TryDispatchIndependentGraphics(d, item);
                 ScheduleRetirement(d); break;
             }
             if (status != Success)
@@ -484,6 +536,8 @@ internal sealed unsafe partial class DirectVulkanDevice
             }
             if (item.Fence == 0) DestroyNativeSync(d, SyncKind.Fence, item.NativeFence);
             d.DeferredSubmits.Dequeue();
+            if (status == Success && item.ConcurrentObserved)
+                _logger.LogInformation("Direct Vulkan ready graphics concurrent item retired (queue {QueueToken}) submission={Sequence}", d.QueueToken, item.Sequence);
             if (status == Success && item.ReadyGraphics && item.ObservedNotReady)
             {
                 uint domain = item.GraphicsDomain, bit = 1u << (int)domain;

@@ -119,3 +119,16 @@ if [[ -n "${PODISH_VK_READY_GRAPHICS_LOG:-}" ]]; then
     grep 'Direct Vulkan ready graphics native fence NOT_READY' "$PODISH_VK_READY_GRAPHICS_LOG"
     grep 'Direct Vulkan ready graphics retired by actual native fence' "$PODISH_VK_READY_GRAPHICS_LOG"
 fi
+
+# Optional acceptance requires two genuinely submitted native fences in
+# flight at the same time, and a distinct successful retirement for each.
+if [[ "${PODISH_VK_REQUIRE_TWO_INFLIGHT:-0}" == 1 ]]; then
+    test -n "${PODISH_VK_READY_GRAPHICS_LOG:-}"
+    sed -n 's/.*ready graphics two native fences NOT_READY (queue \([0-9]*\)) submissions=\([0-9]*\),\([0-9]*\).*/\1 \2 \3/p' "$PODISH_VK_READY_GRAPHICS_LOG" |
+        awk '{print $1, $2; print $1, $3}' | sort > "$tmp/graphics-pairs"
+    sed -n 's/.*ready graphics concurrent item retired (queue \([0-9]*\)) submission=\([0-9]*\).*/\1 \2/p' "$PODISH_VK_READY_GRAPHICS_LOG" | sort > "$tmp/graphics-pair-retired"
+    test -s "$tmp/graphics-pairs"
+    diff -u "$tmp/graphics-pairs" "$tmp/graphics-pair-retired"
+    grep 'Direct Vulkan ready graphics two native fences NOT_READY' "$PODISH_VK_READY_GRAPHICS_LOG"
+    grep 'Direct Vulkan ready graphics concurrent item retired' "$PODISH_VK_READY_GRAPHICS_LOG"
+fi

@@ -293,3 +293,54 @@ waits use the existing scheduler path, with no native blocking wait in the
 owner gate. Pending resources remain reserved even without a guest fence.
 The textured fixture exercises both idle APIs and the future timeline
 reservation. Audit domains have bit 2 set for private fences.
+
+### Two independent native submissions
+
+The FIFO now permits at most two native in-flight ready graphics entries
+on the single native queue. Only the immediate next entry can dispatch
+before the head's retirement, and only if both are ready graphics with
+no shared allocation identity across their immutable buffer/image
+snapshots. This conservatively excludes even disjoint ranges of an
+aliased allocation. Immutable pipelines/layouts may be shared; all
+pending typed objects and descriptor sets remain reserved independently.
+Transfers, future dependencies, overlapping allocations and other scopes
+remain serialized. No independent queue or simultaneous GPU execution
+guarantee is implied.
+
+Actual native fence success retires each entry in FIFO order and commits
+only its projected image cells. Owner close and device loss cancel only
+the unsubmitted suffix; every genuinely submitted entry retains its
+native resources until retirement or quarantine. A private fence is
+owned by its own record. The bounded one-shot polling path and guest
+scheduler waits are unchanged: no blocking native wait under the gate.
+
+For acceptance set `PODISH_VK_REQUIRE_TWO_INFLIGHT=1` along with
+`PODISH_VK_READY_GRAPHICS_LOG`. The native second fence is queried
+before the first; two NOT_READY results in that order establish
+simultaneous native flight (neither can be reset while reserved). The
+scripts then require both distinct submission serials to be successfully
+retired by their native fences. The existing small two-frame GPU oracle
+reserves both frames behind an actual timeline signal; no increased
+GPU load or synthetic delay is needed.
+
+#### Actual KosmicKrisp acceptance (ready mesh/private fence/pair)
+
+Native token and stock Android SMP libvulkan each proved paired native
+NOT_READY observations and individually successful retirements in domains
+0 (procedural), 1 (textured), 3 (textured dynamic rendering), and 7
+(textured dynamic rendering with private fence). Four independent SMP
+HAL devices at native API ceiling 1.1 also each proved all four
+pairs (16 pairs / 32 actual retirements), with exact two-frame pixel
+oracles. Stock Vulkan 1.0 without timeline and the old direct draw/
+compute/transfer/fence tests passed. Stock allocator/PGR1 three Wayland
+frames, retire/reacquire and 1024 magenta pixel oracle passed unchanged.
+The latter remains outside the ready async admission domain.
+
+Native/SMP CLI builds, Native and Wasm publish, generator 10/10,
+84 promoted LP64 layouts, core 1.1 matrix and 38 compressed fixture
+audits passed. Wayland tests 49/49. The combined core test process
+stalled after 2556 passes, with no failure reported, and was stopped;
+all eight namespaces independently passed (2757 passes, one skip).
+No increased load/pressure fixture, and no new claim of native
+two-in-flight owner-close acceptance; the submitted-prefix retention
+logic preserves the earlier close/quarantine contract.
