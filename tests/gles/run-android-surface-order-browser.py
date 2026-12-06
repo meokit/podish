@@ -2,6 +2,7 @@
 """Compare genuine below-window and on-top SurfaceViews and normal button input."""
 import argparse
 import importlib.util
+import json
 from pathlib import Path
 import re
 import sys
@@ -133,14 +134,85 @@ def instrument(root,cfg):
     for old,new in replacements:
         if source.count(old)!=1: raise ValueError("Display source changed; review layer diagnostic")
         source=source.replace(old,new)
+    if cfg.get("sample_layer_colors"):
+        # This separate, fresh synthetic trial is a few valid GPU copies
+        # from known-size test textures, not a frame-timing measurement.
+        source=source.replace(
+            "    const probeImages = new Set();",
+            """    const probeImages = new Set();
+    const colorSamples = new Map();
+    async function sampleProbeColor(id) {
+        const b = buffers.get(id);
+        if (!b || !probeImages.size || b.width !== 540 || b.height !== 320)
+            return;
+        const count = colorSamples.get(id) ?? 0;
+        if (count >= 6 || (performance.now() - (b.lastProbeSample ?? -10000)) < 500)
+            return;
+        colorSamples.set(id, count + 1);
+        b.lastProbeSample = performance.now();
+        // Two Y orientations, below-view center, above-view center
+        // and a background control. Root has a unique synthetic RGB tag.
+        const points = [[16,160],[16,159],[167,192],[167,127],[368,192],[368,127]];
+        const read = device.createBuffer({size: 256 * points.length,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+        try {
+            const commands = device.createCommandEncoder();
+            points.forEach(([x,y],i) => commands.copyTextureToBuffer(
+                {texture:b.texture,origin:[x,y,0]},
+                {buffer:read,offset:i*256,bytesPerRow:256,rowsPerImage:1},
+                [1,1,1]));
+            device.queue.submit([commands.finish()]);
+            await read.mapAsync(GPUMapMode.READ);
+            const bytes = new Uint8Array(read.getMappedRange());
+            const rgba = points.map((p,i) => Array.from(bytes.slice(i*256,i*256+4)));
+            console.info(`PROBE_LAYER_COLORS id=${id} n=${count+1} points=${JSON.stringify(points)} rgba=${JSON.stringify(rgba)}`);
+            read.unmap();
+        } catch(e) {
+            console.warn(`PROBE_LAYER_SAMPLE_ERROR id=${id} ${e}`);
+        } finally { read.destroy(); }
+    }""")
+        source=source.replace(
+            "buffers.set(id, { width, height, handle, surface, source });",
+            "buffers.set(id, { width, height, handle, surface, source, texture });")
+        source=source.replace(
+            "                    return image;\n                }",
+            "                    void sampleProbeColor(args[0]);\n                    return image;\n                }")
     path.write_text(source)
     cfg["test_layer_trace_sha256"]=digest(path)
+
+
+# Parse only the exact synthetic marker; no interpretation of unrelated
+# system textures, and no orientation claim based on one candidate pixel.
+LAYER_POINTS=[[16,160],[16,159],[167,192],[167,127],[368,192],[368,127]]
+LAYER_TAG=[19,43,79,255]
+
+
+def parse_layer_samples(console):
+    samples=[]
+    for line in console.splitlines():
+        match=re.search(r"PROBE_LAYER_COLORS id=(\d+) n=(\d+) points=(.+) rgba=(.+)$",line)
+        if not match: continue
+        try:
+            points,rgba=map(json.loads,match.groups()[2:])
+        except json.JSONDecodeError:
+            continue
+        if points!=LAYER_POINTS or not isinstance(rgba,list) or len(rgba)!=len(points):
+            continue
+        if not all(isinstance(p,list) and len(p)==4 and all(type(v)==int and 0<=v<=255 for v in p)
+                   for p in rgba):
+            continue
+        tagged=all(all(abs(a-b)<=2 for a,b in zip(pixel,LAYER_TAG)) for pixel in rgba[:2])
+        samples.append({"buffer_id":int(match[1]),"sample":int(match[2]),"points":points,
+                        "rgba":rgba,"tagged_parent_candidate":tagged})
+    return samples
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ("out","sdk","wwwroot","base-image","chrome"):
         p.add_argument("--"+name,type=lambda s:Path(s).expanduser().resolve(),required=True)
+    p.add_argument("--sample-layer-colors",action="store_true",
+                   help="Separate synthetic GPU color diagnostic; not a benchmark")
     a=p.parse_args()
     if a.out.is_relative_to(HERE.parents[1]): p.error("Use an external artifact directory")
     a.out.mkdir(parents=True)
@@ -166,7 +238,11 @@ def main():
                     cfg["touch"]={"guest":[x,y],"source":"real canvas pointer"}
                 break
     cfg={"backend":"browser-angle","apk_sha256":digest(a.apk),"diagnostic_only":True}
-    log,_=browser(a,{"id":"surface-order"},a.out,cfg,GUEST,probe_prepare=instrument,probe_hook=hook)
+    cfg["sample_layer_colors"]=a.sample_layer_colors
+    guest=GUEST if not a.sample_layer_colors else GUEST.replace(
+        '-n "$PACKAGE/.AndroidSurfaceOrderProbe"',
+        '-n "$PACKAGE/.AndroidSurfaceOrderProbe" --ez tag_background true')
+    log,_=browser(a,{"id":"surface-order"},a.out,cfg,guest,probe_prepare=instrument,probe_hook=hook)
     markers=log.splitlines();app_logs=lifecycle.stage_app_logs(markers)
     app=lifecycle.combine_app_logs(app_logs,"")
     (a.out/"app-extracted.log").write_text(app)
@@ -193,6 +269,12 @@ def main():
     pixels=all(captures.get("dual",{}).get(name,{}).get("match",False) for name in ("below","above"))
     result["status"]="PASS" if (all(result["producer"].values()) and pixels and
                                 result["input_delivered"] and result["guest_complete"]) else "BLOCKED_OR_FAILED"
+    if a.sample_layer_colors:
+        samples=parse_layer_samples((a.out/"console.log").read_text(errors="replace"))
+        write_json(a.out/"layer-color-samples.json",samples)
+        result["layer_color_samples"]={"count":len(samples),"tagged_parent_candidates":
+            sum(s["tagged_parent_candidate"] for s in samples),"path":"layer-color-samples.json",
+            "geometry_matches_points":view=={"below":(81,128,173,129),"above":(278,127,181,131)}}
     write_json(a.out/"config.json",cfg);write_json(a.out/"summary.json",result);print(result)
     return 0 if result["status"]=="PASS" else 1
 

@@ -26,7 +26,8 @@ public final class AndroidSurfaceOrderProbe extends Activity {
         LinearLayout root=new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
-        root.setBackgroundColor(Color.BLACK);
+        root.setBackgroundColor(getIntent().getBooleanExtra("tag_background",false) ?
+                Color.rgb(19,43,79) : Color.BLACK);
         Button button=new Button(this);
         button.setText("Touch probe");
         button.setOnTouchListener((v,e)-> {

@@ -1161,3 +1161,33 @@ establish a game's playability. Original summary.json records raw
 gates; summary-reanalyzed.json explicitly classifies them as
 BLOCKED_OR_FAILED. Both captures are saved and hashed without any
 model invocation by the runner.
+
+Optional `--sample-layer-colors` repeats this *synthetic* normal
+Activity with a distinctive solid root background RGB(19,43,79)
+and a separate test-only WebGPU color measurement. For the actual
+known 540×320 source geometry, it copies six legal single pixels
+from candidate textures on normal SF image imports, at most six
+samples per texture, including background control, both view
+centers and reversed Y controls. Only opaque matching background
+controls identify tagged candidates; the script records actual
+geometry and raw RGBA separately. This is not performance sampling
+or a change to production presentation.
+
+The actual `browser-surface-order-layer-colors/` run repeated both
+correct GPU producer readbacks and actual canvas Button delivery.
+The default-layer canvas center now exactly matches the parent
+background tag (19,43,79), not the producer's green. The on-top
+canvas center is still the correct pink. In actual GPU imported
+full-size candidates 44, 48 and 49, settled samples have tag
+RGBA(19,43,79,255) at all six coordinates, including the below-view
+center in either Y orientation. Other full-size candidates 1/2
+have the same tag in the below region but actual pink in the above
+region, consistent with a composed target. The distinct tagged
+source candidates do not contain a transparent hole: the missing
+hole is already evident in the imported source content, not only
+in the final canvas. The buffer IDs are host IDs, not guest
+SurfaceFlinger layer IDs; do not claim a one-to-one handle mapping.
+Actual `layer-color-samples.json` is the offline parser output
+from the unmodified raw console and `summary-reanalyzed.json`
+keeps the result BLOCKED_OR_FAILED. The precise HWUI/GL operation
+responsible remains to be established.
