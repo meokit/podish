@@ -53,7 +53,7 @@ def save_capture(handler,out):
     handler.end_headers()
 
 
-def prepare_capture(root,bundle,dimensions,presents=2):
+def prepare_capture(root,bundle,dimensions,presents=2,rearm=False):
     """Initialize before ANGLE device; capture one bounded synthetic window."""
     bundle=checked_bundle(bundle)
     shutil.copyfile(bundle,root/"podish-debug-inspector.js")
@@ -114,6 +114,38 @@ let modulePromise;""",1))
     source=source.replace(submit,submit+"""
             if (captureActive && ++capturePresents >= """+str(presents)+""")
                 void finishCapture("present-limit");""")
+    if rearm:
+        # In a message-driven worker Inspector can infer an idle frame-end
+        # after a submit. Use the documented paired local API for selected
+        # normal draw/clear/fence operations, not private Inspector state.
+        source=source.replace("    function beginCapture() {","""    let capturePairs=0;
+    const captureImports=new Set();
+    function noteInspectorTargetImport(width,height) {
+        captureImports.add(`${width}x${height}`);
+    }
+    function rearmCapture() {
+        if (!captureActive) return;
+        if (++capturePairs > 256) {
+            void finishCapture("pair-limit");
+            return;
+        }
+        self.webgpuInspector.endFrameCapture();
+        self.webgpuInspector.beginFrameCapture({maxBufferSize:2097152,maxTextureSize:2097152});
+    }
+    function beginCapture() {""")
+        source=source.replace("if (captureActive && ++capturePresents",
+                              "if (captureActive && captureImports.size >= 2 && ++capturePresents")
+        slots={
+            "        async present(id, completion = null) {":"            rearmCapture();",
+            "        async submitFence(op, current, draw, read, id, completion) {":"            if (op !== 5) rearmCapture();",
+            "        async gles(op, current, draw, read, args, payload) {":
+                """            if (/^gl(Draw|Clear|Flush|Finish|ReadPixels)/.test(commands[op]?.[0] ?? ""))
+                rearmCapture();""",
+        }
+        for slot,body in slots.items():
+            if source.count(slot)!=1:
+                raise ValueError("Display operation changed")
+            source=source.replace(slot,slot+"\n"+body)
     label="label: 'Android GPU client target',"
     if source.count(label)!=1:
         raise ValueError("Texture label source changed")
@@ -124,6 +156,7 @@ let modulePromise;""",1))
         for suffix in (".gz",".br"): path.with_name(path.name+suffix).unlink(missing_ok=True)
     return {"revision":REVISION,"bundle_sha256":BUNDLE_SHA256,"bundle_url":BUNDLE_URL,
             "dimensions":dimensions,"present_limit":presents,"capture_timeout_seconds":10,
+            "rearm_public_local_capture":rearm,"pair_limit":256 if rearm else None,
             "max_capture_bytes":MAX_CAPTURE_BYTES,"injected_worker_sha256":hashlib.sha256(worker.read_bytes()).hexdigest(),
             "injected_display_sha256":hashlib.sha256(display.read_bytes()).hexdigest(),
             "injected_probe_sha256":hashlib.sha256(probe.read_bytes()).hexdigest()}

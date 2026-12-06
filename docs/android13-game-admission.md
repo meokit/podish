@@ -1297,3 +1297,41 @@ payloads using the documented 8-byte alignment and WebGPU padded
 row pitch. Its real 96×64 smoke analysis separately reads both the
 source texture and canvas colors correctly. Inspector pass-data IDs
 are preserved as supplied, not assumed equal to command indices.
+
+A single bounded recovery using the documented multiple local
+begin/end pairs is available as `--inspector-rearm` (only with the
+Inspector bundle and synthetic control flags). It re-arms only
+ordinary draw/clear/fence/present calls, limits pairs to 256 and
+ends after two final presents once both test-sized source buffers
+have been imported, or the same 10-second deadline.
+
+Actual `browser-surface-order-inspector-rearm/` saved a 12,233,504-byte
+capture with 715 commands, 45 passes and 34 draws. The offline
+analyzer preserves pass order even when Inspector reuses encoder
+and command IDs between Local Capture pairs; see
+`analysis-all-passes.json`. A captured tagged source
+`Podish buffer 33 540x320` maps to actual RGBA samples; draw ordinal
+379 uses pipeline 2023, load/store, full color write mask 15, ZERO
+source and destination factors for both alpha and color. Its actual
+captured float2 vertex data (payload 81, triangle-strip first 287)
+is [(12,204),(12,244),(42,204),(42,244)] — the exact explicit
+CLEAR rectangle. Draw ordinal 393 uses pipeline 2031 with no
+blend and payload 85, first 291, at [(498,204),(498,244),
+(528,204),(528,244)], the exact transparent SRC control. Both
+use the same orthographic RT adjust. No inference from a label
+alone is needed. A separate captured tagged source sample contains
+both zero-alpha explicit rectangles, whereas the default view
+center remains tag-colored. Other snapshots have different CLEAR
+content.
+
+**Capture perturbation:** unlike the clean control, the re-arm
+run's first below producer readback returned zero before later
+correct readback. The guest correctly stopped at PRODUCER and
+no input was sent. Inspector reports 650 GC advisories and one
+actual buffer-used-after-destroy validation message during this
+instrumented run. This is NOT normal gameplay evidence, is not
+used to diagnose or reproduce the validation fault, and cannot
+prove the production CLEAR root cause. No further Inspector
+runtime retries are planned. The bounded capture has established
+the intended pass state and geometry; normal uninstrumented
+component tests remain the appropriate next step.

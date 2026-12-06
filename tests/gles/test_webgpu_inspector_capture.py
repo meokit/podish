@@ -48,6 +48,17 @@ class CaptureTests(unittest.TestCase):
             samples=analyze.texture_samples(path,meta)
             self.assertEqual(samples[0]["rgba"],[[19,43,79,255],[0,0,0,255]])
 
+    def test_reused_pass_id_preserves_both_passes(self):
+        commands=[]
+        for i in range(2):
+            commands.extend([
+                {"method":"beginRenderPass","result":"_1","args":[{"colorAttachments":[]}]},
+                {"method":"draw","object":"_1","args":[3]},
+                {"method":"end","object":"_1","args":[]}])
+        passes=analyze.render_passes({"objects":{},"commands":commands})
+        self.assertEqual([p["begin_ordinal"] for p in passes],[0,3])
+        self.assertEqual([p["draws"][0]["ordinal"] for p in passes],[1,4])
+
 
 if __name__=="__main__":
     unittest.main()

@@ -32,23 +32,30 @@ def referenced_textures(value,objects):
 
 def render_passes(meta):
     objects=meta["objects"]
-    passes={}
-    for command in meta["commands"]:
+    passes=[]
+    active={}
+    for ordinal,command in enumerate(meta["commands"]):
         method=command["method"]
         args=command.get("args",[])
         key=str(command.get("object"))
         if method=="beginRenderPass":
             desc=args[0]
-            passes[str(command["result"])]={
+            p={
+                "begin_ordinal":ordinal,
                 "begin_command":command.get("commandId",command.get("index")),
                 "attachments":[{"texture_ids":sorted(referenced_textures(a.get("view"),objects)),
                                 "resolve_texture_ids":sorted(referenced_textures(a.get("resolveTarget"),objects)),
                                 "load":a.get("loadOp"),"store":a.get("storeOp"),"clear":a.get("clearValue")}
                                for a in desc.get("colorAttachments",[]) if a],
                 "draws":[],"state":{"pipeline":None,"viewport":None,"scissor":None,"bind_groups":{}}}
+            passes.append(p)
+            active[str(command["result"])]=p
             continue
-        if key not in passes: continue
-        p=passes[key];state=p["state"]
+        if key not in active: continue
+        p=active[key];state=p["state"]
+        if method=="end":
+            active.pop(key)
+            continue
         if method=="setPipeline":
             state["pipeline"]=ref(args[0])
         elif method in ("setViewport","setScissorRect"):
@@ -61,13 +68,13 @@ def render_passes(meta):
             texture_ids=set()
             for group in state["bind_groups"].values():
                 texture_ids.update(referenced_textures(objects.get(group,{}).get("descriptor",{}),objects))
-            p["draws"].append({"command":command.get("commandId",command.get("index")),"method":method,
+            p["draws"].append({"ordinal":ordinal,"command":command.get("commandId",command.get("index")),"method":method,
                                "args":args,"pipeline":state["pipeline"],
                                "fragment_shader":ref(fragment.get("module")),
                                "targets":fragment.get("targets",[]),"viewport":state["viewport"],
                                "scissor":state["scissor"],"texture_ids":sorted(texture_ids),
                                "depth_stencil":pipeline.get("depthStencil")})
-    return [{k:v for k,v in p.items() if k!="state"} for p in passes.values()]
+    return [{k:v for k,v in p.items() if k!="state"} for p in passes]
 
 
 def texture_samples(path,meta):

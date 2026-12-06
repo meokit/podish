@@ -135,6 +135,10 @@ def instrument(root,cfg):
     for old,new in replacements:
         if source.count(old)!=1: raise ValueError("Display source changed; review layer diagnostic")
         source=source.replace(old,new)
+    if cfg.get("inspector",{}).get("rearm_public_local_capture"):
+        source=source.replace("probeImages.add(image);","""probeImages.add(image);
+                        const targetBuffer=buffers.get(args[0]);
+                        noteInspectorTargetImport(targetBuffer.width,targetBuffer.height);""")
     if cfg.get("sample_layer_colors"):
         # This separate, fresh synthetic trial is a few valid GPU copies
         # from known-size test textures, not a frame-timing measurement.
@@ -223,10 +227,14 @@ def main():
     p.add_argument("--canvas-clear-control",action="store_true",help="Add separate public Canvas CLEAR/SRC draws")
     p.add_argument("--inspector-bundle",type=lambda s:Path(s).expanduser().resolve(),
                    help="Opt in to pinned local Inspector, synthetic diagnostic only")
+    p.add_argument("--inspector-rearm",action="store_true",
+                   help="Bounded public capture pairs around normal GPU operations")
     a=p.parse_args()
     if a.canvas_clear_control and not a.sample_layer_colors: p.error("--canvas-clear-control requires --sample-layer-colors")
     if a.inspector_bundle and not a.canvas_clear_control:
         p.error("--inspector-bundle requires --sample-layer-colors --canvas-clear-control")
+    if a.inspector_rearm and not a.inspector_bundle:
+        p.error("--inspector-rearm requires --inspector-bundle")
     if a.out.is_relative_to(HERE.parents[1]): p.error("Use an external artifact directory")
     a.out.mkdir(parents=True)
     a.apk=build_probe(a.out,a.sdk,PKG,ACT,HERE/"AndroidSurfaceOrderProbe.java","surface-order.apk",landscape=True)
@@ -260,7 +268,9 @@ def main():
         guest=guest.replace("--ez tag_background true","--ez tag_background true --ez canvas_clear true")
     def prepare(root,cfg):
         if a.inspector_bundle:
-            cfg["inspector"]=prepare_capture(root,a.inspector_bundle,[(173,129),(181,131)],presents=4)
+            cfg["inspector"]=prepare_capture(root,a.inspector_bundle,[(173,129),(181,131)],
+                                            presents=2 if a.inspector_rearm else 4,
+                                            rearm=a.inspector_rearm)
         instrument(root,cfg)
     log,_=browser(a,{"id":"surface-order"},a.out,cfg,guest,probe_prepare=prepare,probe_hook=hook,
                   probe_receive=save_capture if a.inspector_bundle else None)
@@ -306,7 +316,12 @@ def main():
                 result["inspector"]={"status":"INVALID_CAPTURE","reason":str(exc)}
         else:
             result["inspector"]={"status":"CAPTURE_NOT_SAVED"}
-    write_json(a.out/"config.json",cfg);write_json(a.out/"summary.json",result);print(result)
+    write_json(a.out/"config.json",cfg);write_json(a.out/"summary.json",result)
+    printable=dict(result)
+    if "validation_errors" in printable.get("inspector",{}):
+        printable["inspector"]={k:v for k,v in printable["inspector"].items() if k!="validation_errors"}
+        printable["inspector"]["validation_error_count"]=len(result["inspector"]["validation_errors"])
+    print(printable)
     return 0 if result["status"]=="PASS" else 1
 
 
