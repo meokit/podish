@@ -256,6 +256,20 @@ Raw output and large binaries stay outside git.
 
 Optional diagnostics: `--observe-after-admission 60` extends a focused/resumed admission with bounded guest thread-stat snapshots (not gameplay performance). Native `--host-crash-report` selects the managed fatal-crash report instead of the libfibercpu signal handler for that trial only; failures still terminate the process. Neither option is used for benchmark measurements.
 
+An opt-in Native ANGLE Squash diagnostic (`--qa-retry`, with
+`--window-finder` and a bounded `--observe-after-admission` if needed) waits
+for the real focused game activity and GLES renderer marker. It saves
+`qa-retry-before.png` and a `qa-retry-request.json` naming that PNG hash,
+scene and the single allowed Enter action. Only after a separate operator
+review confirms the current, upright retry prompt may that operator copy
+the request to `qa-retry-approval.json` in the same external run directory.
+The runner matches the exact request, rechecks guest focus, and issues one
+normal Android Enter key event; it captures `qa-retry-after.png` for
+independent review. No approval or wrong scene means no input. This is a
+bounded diagnostic checkpoint, not a validated full gameplay route or
+benchmark. A post-fix real trial died before the gate, so no actual Enter
+was issued in that run.
+
 No default invocation uses AI, remote QA or pixel-based game assertions.
 The PNG header, dimensions and SHA-256 are recorded. A host-window
 capture may include native titlebar/retina scaling; distinguish it from

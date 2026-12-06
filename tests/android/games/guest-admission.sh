@@ -67,6 +67,7 @@ for attempt in $(seq 1 12); do
     fi
 done
 @POST_ADMISSION@
+@QA_RETRY@
 timeout 15 dumpsys SurfaceFlinger --list
 # libGDX/GLSurfaceView apps report their actual GL renderer here. Framework
 # renderer props alone are not a proof of the game's own GL context.

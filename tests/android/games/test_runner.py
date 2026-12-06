@@ -8,6 +8,7 @@ from native_launch import command
 from frame_metrics import calculate
 from crash_evidence import analyze
 from batch import stops_backend
+from qa_retry import approval_matches
 from system_modal import immersive_ok_target
 
 PKG = CATALOG["games"][0]["package"]
@@ -55,6 +56,23 @@ class AdmissionParser(unittest.TestCase):
         self.assertIn("THREAD_SNAPSHOT_",diagnostic)
         with self.assertRaises(ValueError):
             guest_script(game,"native-angle",observe_seconds=91)
+
+    def test_manual_retry_requires_matching_reviewed_request(self):
+        game=next(g for g in CATALOG["games"] if g["id"]=="godot-squash")
+        game={**game,"package":"org.podish.tests.squash.gles","activity":"com.godot.game.GodotApp"}
+        self.assertNotIn("QA_RETRY_WAIT",guest_script(game,"native-angle"))
+        script=guest_script(game,"native-angle",qa_retry=True)
+        self.assertIn("PODISH_GAME_RENDERER rd=false",script)
+        self.assertIn("mCurrentFocus",script)
+        self.assertIn("input keyevent KEYCODE_ENTER",script)
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/"approval.json"
+            request={"game":"godot-squash","scene":"retry_prompt","png_sha256":"1"*64,"input":"KEYCODE_ENTER"}
+            self.assertFalse(approval_matches(path,request))
+            path.write_text(json.dumps({**request,"png_sha256":"2"*64}))
+            self.assertFalse(approval_matches(path,request))
+            path.write_text(json.dumps(request))
+            self.assertTrue(approval_matches(path,request))
 
     def test_storage_configuration_is_explicit(self):
         cmd=command(Path("cli"),Path("trial"),[],Path("compositor"),fs_backend="overlay-silkfs")
