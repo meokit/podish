@@ -37,6 +37,9 @@ public sealed class ContainerRunRequest
     public string[] ExeArgs { get; init; } = Array.Empty<string>();
     public string? WorkingDir { get; init; }
     public string[] Volumes { get; init; } = Array.Empty<string>();
+    public string? DataVolume { get; init; }
+    public string[] TmpfsMounts { get; init; } = [];
+    public ContainerFileSystemMount[] FileSystemMounts { get; init; } = [];
     public string[] GuestEnvs { get; init; } = Array.Empty<string>();
     public string[] DnsServers { get; init; } = Array.Empty<string>();
     public string? User { get; init; }
@@ -91,7 +94,8 @@ public enum ContainerFileSystemBackend
     Tmpfs,
     Silkfs,
     OverlayTmpfs,
-    OverlaySilkfs
+    OverlaySilkfs,
+    Layerfs
 }
 
 public sealed class ContainerRuntimeService
@@ -125,6 +129,8 @@ public sealed class ContainerRuntimeService
 
         TtyDiscipline? ttyDiag = null;
         KernelRuntime? runtime = null;
+        IDisposable? immutableLayerProvider = null;
+        IDisposable? dataVolumeLease = null;
         Stream? stdinStream = null;
         CancellationTokenSource? inputCts = null;
         Task? inputTask = null;
@@ -361,6 +367,16 @@ public sealed class ContainerRuntimeService
                     fsType = rootSb.Type?.Name ?? "tmpfs";
                     source = request.RootfsPath;
                 }
+                else if (fsBackend == ContainerFileSystemBackend.Layerfs)
+                {
+                    if (!TryCreateLayerLower(runtime.DeviceNumbers, request.RootfsPath, out var layerLowerSb,
+                            out immutableLayerProvider, out var layerError))
+                        throw new ContainerConfigurationException(layerError);
+
+                    rootSb = layerLowerSb!;
+                    fsType = "layerfs";
+                    source = request.RootfsPath;
+                }
                 else if (fsBackend is ContainerFileSystemBackend.Tmpfs or ContainerFileSystemBackend.Silkfs)
                 {
                     rootSb = CreateMaterializedImageRoot(runtime, request, fsBackend);
@@ -382,12 +398,43 @@ public sealed class ContainerRuntimeService
                 {
                     Source = source,
                     FsType = fsType,
-                    Options = "rw,relatime"
+                    Options = fsType == "layerfs" ? "ro,relatime" : "rw,relatime"
                 });
-                runtime.Syscalls.MountStandardDev(ttyDiag);
-                runtime.Syscalls.MountStandardProc();
+                runtime.Syscalls.MountStandardDev(ttyDiag, ensureMountPoint: fsType != "layerfs");
+                runtime.Syscalls.MountStandardProc(ensureMountPoint: fsType != "layerfs");
                 runtime.Syscalls.MountStandardShm();
             }
+
+            startupPhase = "mount-storage";
+            // Independent persistent stores and temporary filesystems are mounted
+            // after the root but before explicit host shares or guest execution.
+            // Runtime supplied SuperBlocks permit a browser storage adapter without
+            // exposing host paths to the browser.
+            var managedMounts = new List<ContainerFileSystemMount>(request.FileSystemMounts);
+            managedMounts.AddRange(request.TmpfsMounts.Select(ContainerStorageMounts.Tmpfs));
+            NativeDataVolume? nativeVolume = null;
+            if (request.DataVolume != null)
+            {
+                nativeVolume = NativeDataVolume.Parse(request.DataVolume, request.ContainerDir);
+                managedMounts.Add(ContainerStorageMounts.SilkFs(nativeVolume.Value));
+            }
+
+            ContainerStorageMounts.ValidateTargets(managedMounts.Select(mount => mount.GuestPath));
+            if (request.MountRunTmpfs && managedMounts.Any(mount => mount.GuestPath == "/run"))
+                throw new ContainerConfigurationException("Duplicate /run tmpfs mount.");
+            foreach (var hostVolume in request.Volumes)
+            {
+                var parts = hostVolume.Split(':');
+                if (parts.Length >= 2 && managedMounts.Any(mount =>
+                        mount.GuestPath == parts[1] || mount.GuestPath.StartsWith(parts[1] + "/", StringComparison.Ordinal)))
+                    throw new ContainerConfigurationException("A host share must not shadow a managed mount.");
+            }
+
+            if (nativeVolume is { } volume)
+                dataVolumeLease = ContainerStorageMounts.AcquireVolumeLease(volume.StorePath);
+
+            foreach (var mount in managedMounts)
+                ContainerStorageMounts.Mount(runtime, mount);
 
             if (request.EnableAndroidBinder)
             {
@@ -817,6 +864,8 @@ public sealed class ContainerRuntimeService
                 _logger.LogWarning(ex, "Failed to dispose scheduler during container teardown");
             }
 
+            immutableLayerProvider?.Dispose();
+            dataVolumeLease?.Dispose();
             _logger.LogDebugDeferred("Container teardown finished containerId={ContainerId}", $"{request.ContainerId}");
         }
     }

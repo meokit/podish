@@ -102,7 +102,13 @@ internal class Program
         var runPlatformOption = new Option<string?>("--platform", "Select the image platform (linux/386 or linux/arm64)");
         var fsBackendOption = new Option<string?>(
             new[] { "--fs-backend" },
-            "Filesystem backend for image mode (tmpfs|silkfs|overlay-tmpfs|overlay-silkfs)");
+            "Filesystem backend for image mode (layerfs|tmpfs|silkfs|overlay-tmpfs|overlay-silkfs)");
+        var dataVolumeOption = new Option<string?>("--data-volume",
+            "Mount a separate writable SilkFS data store (absolute host directory:guest directory)");
+        var tmpfsMountOption = new Option<string[]>("--tmpfs", "Mount tmpfs on an existing guest directory")
+        {
+            AllowMultipleArgumentsPerToken = false
+        };
         var memoryOption = new Option<string?>(
             new[] { "--memory", "-m" },
             "Set container memory limit (e.g. 64M, 1G; minimum 32M)");
@@ -198,6 +204,8 @@ internal class Program
         runCommand.AddOption(rootfsOption);
         runCommand.AddOption(runPlatformOption);
         runCommand.AddOption(fsBackendOption);
+        runCommand.AddOption(dataVolumeOption);
+        runCommand.AddOption(tmpfsMountOption);
         runCommand.AddOption(memoryOption);
         runCommand.AddOption(virtualCpusOption);
         runCommand.AddOption(cpuOptions);
@@ -489,6 +497,8 @@ internal class Program
                 Exe = exe,
                 ExeArgs = exeArgs,
                 Volumes = volumes,
+                DataVolume = context.ParseResult.GetValueForOption(dataVolumeOption),
+                TmpfsMounts = context.ParseResult.GetValueForOption(tmpfsMountOption) ?? [],
                 Env = guestEnvs,
                 User = requestedUser,
                 Dns = dnsServers,
@@ -560,6 +570,8 @@ internal class Program
                 spec.ExeArgs,
                 spec.WorkingDir,
                 spec.Volumes,
+                spec.DataVolume,
+                spec.TmpfsMounts,
                 spec.Env,
                 spec.User,
                 spec.Dns,
@@ -791,6 +803,8 @@ internal class Program
                 hasEntrypointOverride ? exeArgsOverride : spec.ExeArgs,
                 spec.WorkingDir,
                 spec.Volumes,
+                spec.DataVolume,
+                spec.TmpfsMounts,
                 spec.Env,
                 spec.User,
                 spec.Dns,
@@ -1414,6 +1428,31 @@ internal class Program
         rootCommand.AddCommand(loadCommand);
         rootCommand.AddCommand(importCommand);
         rootCommand.AddCommand(exportCommand);
+        var volumeExportCommand = new Command("data-export", "Export a stopped native SilkFS data volume as tar");
+        var volumeStoreArgument = new Argument<string>("data-store", "Absolute native SilkFS data volume directory");
+        var volumeOutputOption = new Option<string>("--output", "Output .tar/.tar.gz/.tgz archive (must not exist)")
+        {
+            IsRequired = true
+        };
+        volumeExportCommand.AddArgument(volumeStoreArgument);
+        volumeExportCommand.AddOption(volumeOutputOption);
+        volumeExportCommand.SetHandler(context =>
+        {
+            try
+            {
+                DataVolumeArchive.ExportNativeSilkFs(
+                    context.ParseResult.GetValueForArgument(volumeStoreArgument),
+                    context.ParseResult.GetValueForOption(volumeOutputOption)!);
+                context.ExitCode = 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[Podish.Cli] Data export failed: {ex.Message}");
+                context.ExitCode = 1;
+            }
+        });
+        rootCommand.AddCommand(volumeExportCommand);
+
         rootCommand.AddCommand(logsCommand);
         rootCommand.AddCommand(eventsCommand);
 
@@ -1473,6 +1512,8 @@ internal class Program
             "--memory",
             "--vcpus",
             "--fs-backend",
+            "--data-volume",
+            "--tmpfs",
             CpuOption,
             "-e",
             "--env",
@@ -1660,15 +1701,16 @@ internal class Program
             "hostfs" => ContainerFileSystemBackend.Hostfs,
             "tmpfs" => ContainerFileSystemBackend.Tmpfs,
             "silkfs" => ContainerFileSystemBackend.Silkfs,
+            "layerfs" => ContainerFileSystemBackend.Layerfs,
             "overlay-tmpfs" => ContainerFileSystemBackend.OverlayTmpfs,
             "overlay-silkfs" => ContainerFileSystemBackend.OverlaySilkfs,
             _ => ContainerFileSystemBackend.Hostfs
         };
 
         if (normalized.Length > 0 &&
-            normalized is not ("hostfs" or "tmpfs" or "silkfs" or "overlay-tmpfs" or "overlay-silkfs"))
+            normalized is not ("hostfs" or "layerfs" or "tmpfs" or "silkfs" or "overlay-tmpfs" or "overlay-silkfs"))
         {
-            error = "Use hostfs|tmpfs|silkfs|overlay-tmpfs|overlay-silkfs";
+            error = "Use hostfs|layerfs|tmpfs|silkfs|overlay-tmpfs|overlay-silkfs";
             return false;
         }
 
@@ -1695,6 +1737,7 @@ internal class Program
             ContainerFileSystemBackend.Hostfs => "hostfs",
             ContainerFileSystemBackend.Tmpfs => "tmpfs",
             ContainerFileSystemBackend.Silkfs => "silkfs",
+            ContainerFileSystemBackend.Layerfs => "layerfs",
             ContainerFileSystemBackend.OverlayTmpfs => "overlay-tmpfs",
             ContainerFileSystemBackend.OverlaySilkfs => "overlay-silkfs",
             _ => throw new ArgumentOutOfRangeException(nameof(backend), backend, null)
@@ -1800,7 +1843,7 @@ internal class Program
     }
 
     private static int RunContainer(string rootfsPath, string exe, string[] exeArgs, string? workingDir, string[] volumes,
-        string[] guestEnvs, string? user, string[] dnsServers, bool rootfsMode, bool useTty, bool strace, bool useEngineInit,
+        string? dataVolume, string[] tmpfsMounts, string[] guestEnvs, string? user, string[] dnsServers, bool rootfsMode, bool useTty, bool strace, bool useEngineInit,
         ContainerFileSystemBackend fsBackend,
         string containersDir,
         string containerId, string? containerName, string hostname, NetworkMode networkMode, string image,
@@ -1879,6 +1922,8 @@ internal class Program
                 ExeArgs = exeArgs,
                 WorkingDir = workingDir,
                 Volumes = volumes,
+                DataVolume = dataVolume,
+                TmpfsMounts = tmpfsMounts,
                 GuestEnvs = guestEnvs,
                 User = user,
                 DnsServers = dnsServers,

@@ -31,6 +31,10 @@ public sealed class PodishRunSpec
     public string[] ExeArgs { get; init; } = Array.Empty<string>();
     public string? WorkingDir { get; init; }
     public string[] Volumes { get; init; } = Array.Empty<string>();
+    public string? DataVolume { get; init; }
+    public string[] TmpfsMounts { get; init; } = [];
+    [JsonIgnore]
+    public ContainerFileSystemMount[] FileSystemMounts { get; init; } = [];
     public string[] Env { get; init; } = Array.Empty<string>();
     public string[] Dns { get; init; } = Array.Empty<string>();
     public bool Interactive { get; init; }
@@ -529,6 +533,9 @@ public sealed class PodishContext : IDisposable
             ExeArgs = spec.ExeArgs,
             WorkingDir = spec.WorkingDir,
             Volumes = spec.Volumes,
+            DataVolume = spec.DataVolume,
+            TmpfsMounts = spec.TmpfsMounts,
+            FileSystemMounts = spec.FileSystemMounts,
             Env = spec.Env,
             Dns = spec.Dns,
             Interactive = spec.Interactive,
@@ -637,6 +644,9 @@ public sealed class PodishContext : IDisposable
             ExeArgs = effectiveSpec.ExeArgs,
             WorkingDir = effectiveSpec.WorkingDir,
             Volumes = effectiveSpec.Volumes,
+            DataVolume = effectiveSpec.DataVolume,
+            TmpfsMounts = effectiveSpec.TmpfsMounts,
+            FileSystemMounts = effectiveSpec.FileSystemMounts,
             GuestEnvs = effectiveSpec.Env,
             DnsServers = effectiveSpec.Dns,
             User = effectiveSpec.User,
@@ -724,6 +734,7 @@ public sealed class PodishContext : IDisposable
             "hostfs" => ContainerFileSystemBackend.Hostfs,
             "tmpfs" => ContainerFileSystemBackend.Tmpfs,
             "silkfs" => ContainerFileSystemBackend.Silkfs,
+            "layerfs" => ContainerFileSystemBackend.Layerfs,
             "overlay-tmpfs" => ContainerFileSystemBackend.OverlayTmpfs,
             "overlay-silkfs" => ContainerFileSystemBackend.OverlaySilkfs,
             _ => throw new InvalidOperationException($"unsupported filesystem backend: {raw}")
